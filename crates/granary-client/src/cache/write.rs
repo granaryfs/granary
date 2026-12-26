@@ -1,13 +1,17 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-//! Single-object durability: stage a write under a name nobody else can
-//! claim, get the bytes to the platter, then rename it into place.
+//! Staged writes: write the bytes under a name nobody else can claim,
+//! sync them if they must survive a power cut, then rename the file into
+//! place.
 //!
-//! **What breaks when this module is wrong:** a reader sees a partly
-//! written object — a rename that published bytes the kernel had not
-//! yet flushed, or a staging name two processes both picked, so one
-//! writer's content lands under the other's rename. The abandonment
+//! **What breaks when this module is wrong:** a root, an anchor or an
+//! index file is empty or damaged after a power cut, because its rename
+//! published bytes the kernel had not yet flushed. Or two processes pick
+//! the same staging name, and one writer's content lands under the
+//! other's rename. Objects are the exception: they are staged without a
+//! sync ([`StagedWrite::stage_unsynced`]), because every read of one
+//! checks its hash. The abandonment
 //! half is the same subject: a staged file whose writer dies must be
 //! left where the sweep can recognise and remove it, never renamed and
 //! never silently leaked.
@@ -39,11 +43,17 @@ use crate::fsguard;
 use super::CacheError;
 use super::paths::io_err;
 
+/// Syncs an open file or directory, so that its content survives a power cut.
 #[cfg(target_os = "linux")]
 pub(super) fn fsync_file(file: &File) -> io::Result<()> {
+    #[cfg(test)]
+    SYNCS.set(SYNCS.get() + 1);
     file.sync_all()
 }
 
+/// Syncs an open file or directory with a plain `fsync(2)`. That does not make
+/// the drive empty its own write cache, so a power cut can still lose the
+/// content.
 #[cfg(target_os = "macos")]
 #[expect(
     unsafe_code,
@@ -56,6 +66,8 @@ pub(super) fn fsync_file(file: &File) -> io::Result<()> {
 pub(super) fn fsync_file(file: &File) -> io::Result<()> {
     use std::os::fd::AsRawFd as _;
 
+    #[cfg(test)]
+    SYNCS.set(SYNCS.get() + 1);
     let fd = file.as_raw_fd();
     // SAFETY: `fd` is a valid, currently-open file descriptor borrowed
     // from `file` for the duration of this call — `file` is not
@@ -135,8 +147,9 @@ fn unique_txn_name(counter: &AtomicU64) -> String {
     )
 }
 
-/// A file already created, written, fsync'd and chmod'ed under `txn/`,
-/// waiting for the `rename(2)` that publishes it at its destination.
+/// A file already created, written and chmod'ed under `txn/`, waiting for
+/// the `rename(2)` that publishes it at its destination. [`Self::stage`]
+/// has also synced it; [`Self::stage_unsynced`] has not.
 ///
 /// **Why the write is split in two at all.** `WriterState::insert` has
 /// to know whether this cache can stage BEFORE it evicts anything:
@@ -201,6 +214,31 @@ impl StagedWrite {
         counter: &AtomicU64,
         mode: u32,
     ) -> Result<Self, CacheError> {
+        Self::stage_with(root, bytes, counter, mode, fsync_file)
+    }
+
+    /// Stage `bytes` under `txn/` as [`Self::stage`] does, but do not sync
+    /// the file. After a power cut the renamed file can be missing, empty,
+    /// short or damaged, so this is only for bytes that every reader
+    /// verifies and can fetch again.
+    pub(super) fn stage_unsynced(
+        root: &Path,
+        bytes: &[u8],
+        counter: &AtomicU64,
+        mode: u32,
+    ) -> Result<Self, CacheError> {
+        Self::stage_with(root, bytes, counter, mode, |_| Ok(()))
+    }
+
+    /// Stage `bytes` under `txn/`, running `sync` on the written file before its
+    /// mode is set.
+    fn stage_with(
+        root: &Path,
+        bytes: &[u8],
+        counter: &AtomicU64,
+        mode: u32,
+        sync: impl FnOnce(&File) -> io::Result<()>,
+    ) -> Result<Self, CacheError> {
         let tmp = root.join("txn").join(unique_txn_name(counter));
         let mut f = OpenOptions::new()
             .write(true)
@@ -218,7 +256,7 @@ impl StagedWrite {
         let staged = Self { tmp };
         (|| -> io::Result<()> {
             f.write_all(bytes)?;
-            fsync_file(&f)?;
+            sync(&f)?;
             f.set_permissions(fs::Permissions::from_mode(mode))
         })()
         .map_err(io_err("stage txn file"))?;
@@ -266,7 +304,8 @@ impl Drop for StagedWrite {
 /// decision between the staging and the rename.
 ///
 /// `WriterState::insert` does NOT use this: it needs the two halves
-/// apart, so that a cache which cannot stage declines before it evicts.
+/// apart, so that a cache which cannot stage declines before it evicts,
+/// and it stages objects without the sync.
 pub(super) fn atomic_write(
     root: &Path,
     dest: &Path,
@@ -298,6 +337,18 @@ pub(super) fn stage_index_journal(
 ) -> Result<StagedWrite, CacheError> {
     sync_directory(index_dir).map_err(io_err("fsync index/ after snapshot rename"))?;
     StagedWrite::stage(root, bytes, counter, 0o644)
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static SYNCS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times this thread has called `fsync_file`, for files and
+/// directories together.
+#[cfg(test)]
+pub(crate) fn fsync_count_for_test() -> u64 {
+    SYNCS.get()
 }
 
 #[cfg(test)]

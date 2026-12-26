@@ -30,6 +30,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
 mod damaged_objects;
+mod syncs;
 
 // ---------------------------------------------------------- fixtures
 
@@ -3578,9 +3579,9 @@ fn touches_alone_compact_the_journal_before_close_ever_runs() {
 
 // --------------------------------------------------- Cache::maintain
 
-/// A durable, on-disk cache whose journal already holds more than
+/// A closed, on-disk cache whose journal already holds more than
 /// `JOURNAL_COMPACT_RECORDS` records for ONE real, hash-verifiable
-/// object — built by a real `insert()` (one durable object, one
+/// object — built by a real `insert()` (one stored object, one
 /// `Insert` record), then extended by appending many valid `Touch`
 /// records for that SAME id directly to the on-disk journal file.
 ///
@@ -3600,7 +3601,7 @@ fn touches_alone_compact_the_journal_before_close_ever_runs() {
 fn seed_cache_over_the_compaction_threshold(dir: &Path) -> (GrainId, Vec<u8>) {
     let (id, bytes) = id_of(77);
     let mut seed = open(dir, 1_000_000);
-    seed.insert(&id, &bytes); // one durable object + one Insert record
+    seed.insert(&id, &bytes); // one stored object + one Insert record
     seed.close().unwrap_or_else(|e| panic!("{e}"));
 
     let journal_path = dir.join("index").join("journal");
@@ -4475,7 +4476,7 @@ fn pp_close_with_buffer_and_free_space_refusal() {
     cache.insert(&id, &bytes); // buffered insert record, well under the 4 KiB flush threshold
     assert!(
         object_path(&dir.0, &id).exists(),
-        "the object itself is ALREADY durable (fsync + rename)"
+        "the object itself is ALREADY in place (rename)"
     );
 
     refuse.store(true, Ordering::SeqCst); // every write is now refused by the watermark

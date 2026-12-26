@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
-// @file-disposition-lines: 2843
+// @file-disposition-lines: 2855
 // @file-disposition: SPLIT — cache.rs owns the writer and reader state machines.
 // Its children handle paths, free space, writes, markers, anchors and index
 // loading. This file is under the 3,000-line trigger.
@@ -14,14 +14,25 @@
 //! **Extends `crate::store`'s write discipline** (temp+rename via
 //! `txn/`, hash-verify on read) with a journaled index, a disk quota
 //! plus watermark, a crash guard, and a lockless read path. Diverges
-//! from it in exactly two ways: the index is
+//! from it in three ways: the index is
 //! journaled (the harvest store never evicts, so it never needed one),
-//! and reads take no lock at all (the harvest store is single-writer
-//! AND single-reader by construction).
+//! reads take no lock at all (the harvest store is single-writer
+//! AND single-reader by construction), and objects are not synced (the
+//! harvest store syncs its own).
 //!
-//! **The cache accepts a single-object crash window.** A crash between
-//! an object's rename landing in `objects/` and its insert record
-//! becoming durable leaves an unindexed-but-present, still
+//! **Objects are written without `fsync`.** [`Cache::get`] checks the
+//! hash of every object file it reads, so a power cut or a kernel crash
+//! can cost cached objects but never yields wrong bytes. An object that
+//! the kernel had not written back can afterwards be missing, empty,
+//! short or damaged, and nothing limits how many are. Journal records
+//! are synced on their own, so a record can outlive its file and a file
+//! its record. Reads and inserts by a writer repair both. Roots, anchors,
+//! the index snapshot and the journal are synced: a lost anchor would
+//! lower a freshness floor.
+//!
+//! **A killed process can also leave an object without a record.** A
+//! crash between an object's rename landing in `objects/` and the flush
+//! of its insert record leaves an unindexed-but-present, still
 //! hash-verifiable object. A writer can adopt it on a verified hit or
 //! replace it on insert, subject to the adoption cap and quota.
 //! Reporting that window by walking
@@ -358,6 +369,8 @@ pub use space::{FreeSpace, FreeSpaceInfo};
 use space::{SystemFreeSpace, free_space_precheck};
 
 mod write;
+#[cfg(test)]
+pub(crate) use write::fsync_count_for_test;
 use write::{
     StagedWrite, atomic_write, fsync_file, stage_index_journal, sync_cache_directory,
     sync_index_directory,
@@ -699,9 +712,9 @@ impl WriterState {
     }
 
     fn touch_id(&mut self, id: &GrainId) {
-        // An id the index does not track (the single-object crash
-        // window's unindexed object, or one never inserted this
-        // session) is a valid no-op — touching what is not tracked for
+        // An id the index does not track (an object that a crash left
+        // without a record, or one never inserted this session) is a
+        // valid no-op — touching what is not tracked for
         // eviction has no effect to record.
         let Some(&(old_seq, size)) = self.live.get(id) else {
             return;
@@ -1151,8 +1164,8 @@ impl WriterState {
     // unremovable residue can outlive any number of opens.
     //
     // AND WHAT THE ORDER COSTS. A write the watermark or the fanout
-    // mkdir declines has by then paid a create, a write, an fsync and an
-    // unlink, where a watermark check first would pay one `statfs` and
+    // mkdir declines has by then paid a create, a write and an unlink,
+    // where a watermark check first would pay one `statfs` and
     // stop — on a filesystem persistently under the watermark, a
     // write-and-delete per cache MISS. It is bounded by the watermark itself: such a
     // cache admits nothing, so the cost is one object's I/O per attempt
@@ -1282,12 +1295,15 @@ impl WriterState {
         // was never going to land. A staging failure here evicts
         // nothing, and `staged` removes its own name — best effort — on
         // every path out of this function that does not rename it.
-        let staged = match StagedWrite::stage(root, bytes, &self.txn_counter, 0o444) {
+        //
+        // Unsynced: `get` checks every object's hash, so a file that a
+        // power cut damaged is a miss and is fetched again.
+        let staged = match StagedWrite::stage_unsynced(root, bytes, &self.txn_counter, 0o444) {
             Ok(staged) => staged,
             Err(e) => {
                 // NOT "nothing on disk changed", which would be false:
-                // `stage` can fail AFTER its `create_new` succeeded (at
-                // the write, the fsync or the chmod), and the guard's
+                // `stage_unsynced` can fail AFTER its `create_new`
+                // succeeded (at the write or the chmod), and the guard's
                 // removal of the staging name is itself best-effort, so
                 // bytes may be left under `txn/` until the next writer
                 // open sweeps them. What is unconditionally true, and
@@ -1307,15 +1323,11 @@ impl WriterState {
         // eviction path unreachable precisely when reclamation is
         // useful.
         //
-        // `0`, not `len`, and the two are the SAME question asked at a
-        // different moment. The staged bytes are already on disk, so the
-        // reading below already counts them: "is there still a watermark
-        // of room now" is exactly "would there still be a watermark of
-        // room after writing len" asked before the staging. What
-        // changes is only the window — between the staging above and
-        // this refusal the bytes occupy space, as they already do
-        // between any staging and its rename — and the staged file goes
-        // when `staged` drops.
+        // `0`, not `len`: the staged file is already written, so `len`
+        // would count it twice. The check uses the free space that the
+        // file system reports now. Whether that includes bytes which the
+        // kernel has not written back is up to the file system. On a
+        // refusal the staged file goes when `staged` drops.
         if !free_space_precheck(self.free_space.as_ref(), 0) {
             crate::observe::OperatorDiagnostic::cache_insert_refused_by_the_free_space_watermark(
                 len,

@@ -1016,7 +1016,7 @@ fn mount_session_open_compacts_an_already_over_threshold_journal() {
     {
         let mut seed =
             Cache::open(&cache_dir.0, 1_000_000, &origin()).unwrap_or_else(|e| panic!("{e}"));
-        seed.insert(&seed_id, &seed_bytes); // one durable object + one Insert record
+        seed.insert(&seed_id, &seed_bytes); // one object + one Insert record
         seed.close().unwrap_or_else(|e| panic!("{e}"));
     }
     let journal_path = cache_dir.0.join("index").join("journal");
@@ -5239,4 +5239,53 @@ fn touching_read_at_preserves_partial_slices_declines_tail_and_pair_errors() {
         assert_eq!(counts.bin.load(Ordering::SeqCst) - before, calls);
         assert_read_misses(&session, contents.len() as u64);
     }
+}
+
+/// Reading twenty files after a first mount makes the same syncs as reading
+/// one. Both store so few objects that the journal buffer never fills, so
+/// only a sync for each object could make a difference.
+#[test]
+fn a_first_mount_does_not_sync_each_object() {
+    use crate::cache::fsync_count_for_test;
+
+    let files: Vec<(String, Vec<u8>)> = (0..20)
+        .map(|n| (format!("file-{n:02}"), format!("content {n}").into_bytes()))
+        .collect();
+    let files: Vec<(&str, &[u8])> = files
+        .iter()
+        .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+        .collect();
+    let mut observed = Vec::new();
+    for files in [&files[..1], &files[..]] {
+        let tree = PublishedTree::publish_with_files("sync-count", files);
+        let scratch = scratch_cache_dir();
+        let before = fsync_count_for_test();
+        let mut session = open_pair_session(CountingRemote::new(&tree.remote).0, &tree, &scratch);
+        replace_pair_cache(&mut session, &scratch, || {});
+        for (_, bytes) in files {
+            let len = u32::try_from(bytes.len()).unwrap();
+            assert_eq!(
+                session.fetch_grain(&GrainId::of(bytes), len).unwrap(),
+                *bytes
+            );
+        }
+        let Ok(granary_core::support::BundleCache::Writer {
+            live_objects: stored,
+            ..
+        }) = session.bundle_cache()
+        else {
+            panic!("expected a writer cache");
+        };
+        session.cache.take().unwrap().close().unwrap();
+        observed.push((stored, fsync_count_for_test() - before));
+    }
+    let [(few, few_syncs), (many, many_syncs)] = observed[..] else {
+        panic!("two trees");
+    };
+    assert!(many >= few + 19, "control: {few} and {many} objects");
+    assert!(
+        few_syncs > 0,
+        "control: the counter sees this thread's syncs"
+    );
+    assert_eq!(many_syncs, few_syncs);
 }

@@ -87,8 +87,10 @@
 //! replace.
 //!
 //! **Cache writes happen INLINE on the completion path** — a verified
-//! object is written (and fsynced) by the same thread that polls the
-//! multiplexer, stalling admission for the write's duration. That is a
+//! object is written by the same thread that polls the multiplexer,
+//! stalling admission for the write's duration. The write is not synced,
+//! but the journal of the cache index is, about once every 100 objects.
+//! The kernel can also make a write wait for the disk. That is a
 //! deliberate cost: every sanctioned way to move the write off-thread
 //! is clippy-banned in this crate (the sim must be
 //! able to sequence everything), and a one-shot CLI tolerates

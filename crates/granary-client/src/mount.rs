@@ -1063,10 +1063,9 @@ impl<R> MountSession<R> {
 /// cache when it is true — at the cost of whatever the in-memory
 /// journal buffer was still holding unflushed. That cost is accepted:
 /// a buffered-but-unflushed journal record is only an INDEX HINT for
-/// an object that is already durable on disk (the object itself is
-/// written and renamed into `objects/` before any record naming it is
-/// ever queued — the same single-object crash window `cache.rs`
-/// accepts elsewhere), whereas a guard file removed by mistake is not
+/// an object that is already renamed into `objects/`. A lost record
+/// costs at most a later adoption or download, as in the crash windows
+/// that `cache.rs` accepts, whereas a guard file removed by mistake is not
 /// recoverable after the fact: nothing else on disk says the crash
 /// happened. **This is a heuristic, not an airtight one** —
 /// `panicking()` is true only while THIS thread is actively unwinding

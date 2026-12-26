@@ -35,6 +35,12 @@ older `gran` refuses a bundle with new names. See
 [Diagnostic names](operating-client-observability.md#diagnostic-names) for each
 earlier name and its replacement.
 
+The client no longer waits for the disk after each object that it stores in its
+cache. This makes a first mount faster on disks with a slow `fsync`. A power cut
+can remove or damage recently cached objects. The client downloads them again
+when it needs them, so a server must be reachable then. See
+[The cache after a power cut](operating-a-mount.md#the-cache-after-a-power-cut).
+
 The CLI no longer reads `GRANARY_BENCH_MANIFEST_PREFETCH`. Use the
 explicit opt-out to measure a prefetch-off baseline.
 
