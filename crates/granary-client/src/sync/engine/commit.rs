@@ -15,6 +15,7 @@ use super::{
 };
 use crate::{BoundaryCapture, LandedProof};
 use crate::{http_store::seam_deadline, writable_start::AdoptionWalk};
+use granary_core::sheaf::Timestamp;
 use granary_core::{
     retained_submission::{Phase, Submission},
     rng::Rng as _,
@@ -1582,8 +1583,9 @@ where
             .map_err(|_| refused("SyncDeadline"))?;
         let (publication, observation) = (lane.publication, lane.observation.clone());
         let engine = self.clone();
+        let signed = published.doc().timestamp;
         let commit: super::LandedCommit =
-            Box::new(move |pin| engine.install_landed(&lane, proof, landed, Some(pin)));
+            Box::new(move |pin| engine.install_landed(&lane, proof, landed, Some((pin, signed))));
         let (result, revocation) = if unattended {
             hook.install_unattended(published, deadline, commit).await
         } else {
@@ -1732,7 +1734,8 @@ where
             .lock()
             .map_err(|_| refused("SyncStatePoisoned"))?;
         let change = self.local(|local| {
-            let change = local.replace_adopted(published.id(), published.seq(), entries)?;
+            let mut change = local.replace_adopted(published.id(), published.seq(), entries)?;
+            local.stamp_view_change(&mut change, published.doc().timestamp);
             local.bind_mount(pin);
             Ok(change)
         })?;
@@ -1741,15 +1744,16 @@ where
         Ok(change)
     }
 
-    /// Replace the overlay with the landing and bind `pin` as the mount's
-    /// view in one mediator acquisition, then release the lane and set the
-    /// landed base. The caller holds admission and maps the error.
+    /// Replace the overlay with the landing and bind `view`, a pin and its
+    /// root's signed time, as the mount's view in one mediator acquisition,
+    /// then release the lane and set the landed base. The caller holds
+    /// admission and maps the error.
     fn install_landed(
         &self,
         lane: &RetainedCommit,
         proof: LandedProof,
         landed: VerifiedBase,
-        pin: Option<Arc<crate::writable_store::ViewContext>>,
+        view: Option<(Arc<crate::writable_store::ViewContext>, Timestamp)>,
     ) -> Result<crate::ViewChange, CoordinationError> {
         // A reopened lane wakes a projected sync waiting for its drain.
         let _wake = FloorWake(&self.floor_changed);
@@ -1758,8 +1762,9 @@ where
             .lock()
             .map_err(|_| refused("SyncStatePoisoned"))?;
         let change = self.local(|local| {
-            let change = local.install_commit_base(lane.serial, proof)?;
-            if let Some(pin) = pin {
+            let mut change = local.install_commit_base(lane.serial, proof)?;
+            if let Some((pin, signed)) = view {
+                local.stamp_view_change(&mut change, signed);
                 local.bind_mount(pin);
             }
             Ok(change)

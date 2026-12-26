@@ -2434,6 +2434,11 @@ fn handler_capture_control(operation: &str) {
             false,
         )
         .unwrap();
+    // The times of changes are not in the journal, so a replay shows none.
+    let mut live = live;
+    for node in &mut live {
+        node.modified = None;
+    }
     assert_eq!(
         proof.backend_for_test().overlay_nodes().unwrap(),
         live,

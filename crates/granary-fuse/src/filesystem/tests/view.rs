@@ -826,6 +826,107 @@ fn untouched_file_keeps_its_time_across_an_advance() {
     }
 }
 
+/// The time `fs` shows `seconds` after its start, as the backend gives it.
+pub(super) fn after_start(
+    fs: &GranaryFs<MutableBackend>,
+    seconds: u64,
+) -> granary_core::sheaf::Timestamp {
+    let since = fs
+        .mount_time
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap();
+    granary_core::sheaf::Timestamp {
+        secs: i64::try_from(since.as_secs() + seconds).unwrap(),
+        nanos: since.subsec_nanos(),
+    }
+}
+
+/// Change `path` in the backend, `seconds` after the mount's start.
+fn modify(fs: &GranaryFs<MutableBackend>, path: &[&[u8]], seconds: u64) {
+    let time = after_start(fs, seconds);
+    let path: Vec<_> = path
+        .iter()
+        .map(|part| Name::new(part.to_vec()).unwrap())
+        .collect();
+    with(fs, |inner| {
+        inner.backend.nodes.get_mut(&path).unwrap().modified = Some(time);
+    });
+}
+
+/// Each inode's reported time, in seconds after the mount's start.
+fn seconds_after_start(fs: &GranaryFs<MutableBackend>, inos: &[u64]) -> Vec<u64> {
+    inos.iter()
+        .map(|ino| {
+            time(fs, *ino)
+                .duration_since(fs.mount_time)
+                .unwrap()
+                .as_secs()
+        })
+        .collect()
+}
+
+/// `make` and `rsync` compare the time and the size to see an edit, so a
+/// write of equal length must move the time.
+#[test]
+fn an_in_place_write_of_the_same_length_moves_the_files_time() {
+    let fs = bound_adapter();
+    let (source, fh) = open_file(&fs, 1, b"a.c");
+    let (output, _output_fh) = open_file(&fs, 1, b"a.o");
+    fs.write_overlay(INodeNo(source), fh, 0, b"one").unwrap();
+    modify(&fs, &[b"a.c"], 10);
+    let before = fs.getattr_attr(INodeNo(source)).unwrap();
+    fs.write_overlay(INodeNo(source), fh, 0, b"two").unwrap();
+    modify(&fs, &[b"a.c"], 11);
+    let after = fs.getattr_attr(INodeNo(source)).unwrap();
+    assert_eq!(before.size, after.size, "premise: the length is the same");
+    assert_eq!(
+        (
+            before == after,
+            seconds_after_start(&fs, &[source, output]),
+            fs.lookup_entry(INodeNo(1), b"a.c").unwrap().host_time() == after.host_time(),
+        ),
+        (false, vec![11, 0], true),
+        "(attributes equal, times, lookup and getattr agree)"
+    );
+}
+
+/// The later of a local change and the view's time is the last change, for a
+/// file, for a directory with changes of both kinds, and for an open file
+/// the install replaced.
+#[test]
+fn the_later_of_a_local_change_and_an_install_is_shown() {
+    let fs = bound_adapter();
+    let handle = fs.view_handle();
+    let dir = make(&fs, 1, b"p", NodeKind::Dir);
+    let replaced = make(&fs, dir, b"f", NodeKind::File);
+    make(&fs, dir, b"g", NodeKind::File);
+    modify(&fs, &[b"p"], 10);
+    let install = |path: &[&[u8]], seconds, displaced: &[crate::OverlayNode]| {
+        rekey(
+            &handle,
+            &[(key(path), true)],
+            displaced,
+            fs.mount_time + Duration::from_secs(seconds),
+        );
+    };
+    let mut old = node(&[b"p", b"f"], NodeKind::File, 0);
+    old.modified = Some(after_start(&fs, 5));
+    install(&[b"p", b"f"], 20, &[old]);
+    let fresh = lookup(&fs, dir, b"f");
+    let installed = seconds_after_start(&fs, &[dir, fresh, replaced]);
+    modify(&fs, &[b"p"], 30);
+    modify(&fs, &[b"p", b"f"], 31);
+    let changed = seconds_after_start(&fs, &[dir, fresh]);
+    install(&[b"p", b"g"], 40, &[]);
+    let again = seconds_after_start(&fs, &[dir, fresh]);
+    assert_eq!(
+        (installed, changed, again),
+        (vec![20, 20, 5], vec![30, 31], vec![40, 31]),
+        "(after an install: directory, new file, replaced file; after local changes; \
+         after an install beside the file)"
+    );
+}
+
 // Forget and release each remove the matching record even with another orphan present.
 #[test]
 fn forget_and_release_prune_only_the_reclaimed_inode() {

@@ -3,8 +3,11 @@
 
 //! Owned queries retain no namespace or mediator borrow between pages.
 
-use super::{Name, Namespace, OverlayEntry, OverlayError, OverlayIo, OverlayKind, OverlayStore};
+use super::{
+    Name, Namespace, OverlayEntry, OverlayError, OverlayIo, OverlayKind, OverlayStore, ROOT_INODE,
+};
 use crate::{OwnershipStatus, Store};
+use granary_core::sheaf::Timestamp;
 
 /// Maximum owned child rows transferred by one query.
 pub const OVERLAY_PAGE_ROWS: usize = 256;
@@ -23,6 +26,8 @@ pub enum OverlayQuery<T> {
 pub struct OverlayQueryEntry {
     pub entry: Option<OverlayEntry>,
     pub nlink: u32,
+    /// When it last changed through this mount, if it did.
+    pub modified: Option<Timestamp>,
 }
 
 /// An exclusive name bound to the directory's identity and admitted revision.
@@ -63,10 +68,15 @@ pub struct OverlayPage {
     pub next: Option<OverlayCursor>,
 }
 
-fn owned(ns: &Namespace, path: &[Name]) -> Result<OverlayQueryEntry, OverlayError> {
+fn owned<P: OverlayIo>(
+    store: &OverlayStore<P>,
+    path: &[Name],
+) -> Result<OverlayQueryEntry, OverlayError> {
+    let entry = store.namespace.query_entry(path)?.cloned();
     Ok(OverlayQueryEntry {
-        entry: ns.query_entry(path)?.cloned(),
-        nlink: ns.query_nlink(path)?,
+        nlink: store.namespace.query_nlink(path)?,
+        modified: store.modified(entry.as_ref().map_or(ROOT_INODE, |entry| entry.inode)),
+        entry,
     })
 }
 
@@ -110,7 +120,7 @@ impl<P: OverlayIo> OverlayStore<P> {
             if !path.is_empty() && s.namespace.query_entry(path)?.is_none() {
                 return Ok(OverlayQuery::Missing);
             }
-            Ok(OverlayQuery::Found(owned(&s.namespace, path)?))
+            Ok(OverlayQuery::Found(owned(s, path)?))
         })
     }
 
@@ -144,7 +154,7 @@ impl<P: OverlayIo> OverlayStore<P> {
             let Some(entry) = s.namespace.query_inode(inode)? else {
                 return Ok(OverlayQuery::Missing);
             };
-            Ok(OverlayQuery::Found(owned(&s.namespace, &entry.path)?))
+            Ok(OverlayQuery::Found(owned(s, &entry.path)?))
         })
     }
 
@@ -199,7 +209,7 @@ impl<P: OverlayIo> OverlayStore<P> {
             if s.namespace.query_entry(&path)?.is_none() {
                 return Ok(OverlayQuery::Missing);
             }
-            Ok(OverlayQuery::Found(owned(&s.namespace, &path)?))
+            Ok(OverlayQuery::Found(owned(s, &path)?))
         })
     }
 
@@ -246,8 +256,8 @@ impl<P: OverlayIo> OverlayStore<P> {
             let context = (s.query_incarnation, journal.state.next_seq());
             drop(journal);
             Ok(OverlayQuery::Found(OverlayDirectoryQuery {
-                directory: owned(&s.namespace, path)?,
-                parent: owned(&s.namespace, &parent)?,
+                directory: owned(s, path)?,
+                parent: owned(s, &parent)?,
                 cursor: OverlayCursor {
                     path: path.to_vec(),
                     inode: s.namespace.query_entry(path)?.map(|e| e.inode),
@@ -289,7 +299,7 @@ impl<P: OverlayIo> OverlayStore<P> {
             )?;
             let mut entries = Vec::new();
             for entry in children.iter().take(OVERLAY_PAGE_ROWS) {
-                entries.push(owned(&s.namespace, &entry.path)?);
+                entries.push(owned(s, &entry.path)?);
             }
             let next = if children.len() > OVERLAY_PAGE_ROWS {
                 let last = entries

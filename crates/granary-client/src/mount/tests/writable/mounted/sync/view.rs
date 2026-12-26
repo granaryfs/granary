@@ -5,7 +5,7 @@
 //! held descriptors on replaced paths, and a closed view's revocation.
 
 use super::super::super::commit_lane::{
-    publish_head,
+    publish_head, publish_source,
     view_install::{Latch, ReleaseOnDrop},
 };
 use super::*;
@@ -206,10 +206,10 @@ fn writable_linux_view_coalescer_landing_installs() {
         return;
     }
     let fixture = SyncMount::live(sync_deadline(), crate::SyncOptions::default());
-    let before = identities(&fixture.paths.mountpoint);
     let file = fixture.file();
     file.write_at(b"live-commit", 0).unwrap();
     drop(file);
+    let before = identities(&fixture.paths.mountpoint);
     fixture.mark_close();
     fixture.wait("live landing", || super::remote::pin_seq(&fixture) == 2);
     fixture.assert_saw_commit();
@@ -224,9 +224,178 @@ fn writable_linux_view_coalescer_landing_installs() {
             sync,
         ),
         (true, 2, 2, Ok(())),
-        "(stable identities, served sequence, authority sequence, later fsync)"
+        "(identities and times as after the write, served sequence, authority sequence, \
+         later fsync)"
     );
     drop(file);
+    fixture.finish();
+}
+
+/// The output of `command`, which must succeed.
+fn succeeds(command: &mut Command) -> String {
+    let output = command.output().unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success(), "{command:?}: {text}");
+    text
+}
+
+/// Write a makefile whose `built` is a copy of `f.txt`.
+fn write_makefile(root: &Path) {
+    std::fs::write(root.join("Makefile"), "built: f.txt\n\tcat f.txt > built\n").unwrap();
+}
+
+/// Run `make` in `root`; the bytes of `built` after it.
+fn build(root: &Path) -> Vec<u8> {
+    succeeds(Command::new("make").arg("-C").arg(root).arg("built"));
+    std::fs::read(root.join("built")).unwrap()
+}
+
+/// `path`'s modification time, which its change time must equal.
+fn modified(path: &Path) -> (i64, i64) {
+    let metadata = std::fs::metadata(path).unwrap();
+    let modified = (metadata.mtime(), metadata.mtime_nsec());
+    assert_eq!(modified, (metadata.ctime(), metadata.ctime_nsec()));
+    modified
+}
+
+/// Edits that keep a file's length move its time, so `make` rebuilds after
+/// each: a write, and a store through a shared mapping once `msync` returns.
+#[test]
+fn writable_linux_make_rebuilds_after_edits_of_equal_length() {
+    if !venue("writable_linux_make_rebuilds_after_edits_of_equal_length") {
+        return;
+    }
+    let fixture = SyncMount::new(sync_deadline());
+    let root = &fixture.paths.mountpoint;
+    let source = root.join("f.txt");
+    write_makefile(root);
+    let size = std::fs::metadata(&source).unwrap().size();
+
+    let first = build(root);
+    let start = modified(&source);
+    let file = fixture.file();
+    file.write_at(b"WRITE", 0).unwrap();
+    drop(file);
+    let written = modified(&source);
+    let second = build(root);
+    succeeds(
+        Command::new("python3")
+            .arg("-c")
+            .arg(
+                "import mmap,sys\nf=open(sys.argv[1],'r+b')\nm=mmap.mmap(f.fileno(),0)\n\
+                 m[0:5]=b'STORE'\nm.flush()\nm.close()\nf.close()",
+            )
+            .arg(&source),
+    );
+    let stored = modified(&source);
+    let third = build(root);
+    assert_eq!(
+        (
+            first.starts_with(b"WRITE"),
+            second.starts_with(b"WRITE"),
+            third.starts_with(b"STORE"),
+            start < written && written < stored,
+            std::fs::metadata(&source).unwrap().size() == size,
+        ),
+        (false, true, true, true, true),
+        "(first build, after the write, after the mapped store, times rise, same length): \
+         {start:?}, {written:?}, {stored:?}"
+    );
+    fixture.finish();
+}
+
+/// Another writer's version of a source is newer than what was built here
+/// before it arrived, so `make` rebuilds. It was signed far ahead of the
+/// fixture's clock, and that time is not shown.
+#[test]
+fn writable_linux_make_rebuilds_after_another_writers_change() {
+    if !venue("writable_linux_make_rebuilds_after_another_writers_change") {
+        return;
+    }
+    let fixture = SyncMount::live(sync_deadline(), crate::SyncOptions::default());
+    let root = &fixture.paths.mountpoint;
+    let (source, built) = (root.join("f.txt"), root.join("built"));
+    write_makefile(root);
+    let first = build(root);
+    fixture.wait("the build's landing", || {
+        super::remote::pin_seq(&fixture) == fixture.remote_seq()
+            && fixture
+                .mediator
+                .with(crate::writable_store::WritableStore::adoption_ready)
+                .unwrap()
+    });
+    let before = (modified(&source), modified(&built));
+    let mut foreign = FILE_CONTENT.to_vec();
+    foreign[..5].copy_from_slice(b"OTHER");
+    let head = publish_source(&fixture.tree, &fixture.runtime, |head| {
+        write_operation_source(head, &foreign);
+        for name in ["Makefile", "built"] {
+            std::fs::copy(root.join(name), head.join(name)).unwrap();
+        }
+    });
+    // The first open picks the head up.
+    let arrived = std::fs::read(&source).unwrap();
+    let after = (modified(&source), modified(&built));
+    let second = build(root);
+    assert_eq!(
+        (
+            first.starts_with(b"OTHER"),
+            arrived == foreign,
+            super::remote::pin_seq(&fixture) >= head,
+            before.0 < before.1 && before.1 == after.1 && after.1 < after.0,
+            after.0.0 < stamp().secs,
+            second == foreign,
+        ),
+        (false, true, true, true, true, true),
+        "(first build, the head's bytes, its pin, the source is older than the build and then \
+         newer, not at the signed time, the second build): {before:?}, {after:?}"
+    );
+    fixture.finish();
+}
+
+/// Git's own probe for its untracked cache accepts the mount: each file or
+/// directory made or removed moves the time of the directory that holds it.
+#[test]
+fn writable_linux_git_accepts_directory_times() {
+    if !venue("writable_linux_git_accepts_directory_times") {
+        return;
+    }
+    let fixture = SyncMount::new(sync_deadline());
+    let repository = fixture.paths.cache.join("probe.git");
+    succeeds(
+        Command::new("git")
+            .args(["init", "--quiet", "--bare"])
+            .arg(&repository),
+    );
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        // Git compares whole seconds and waits between its steps, so the
+        // fixture's clock has to run.
+        scope.spawn(|| {
+            let started = std::time::Instant::now();
+            let base = fixture.state.lock().unwrap().tick;
+            while !stop.load(std::sync::atomic::Ordering::Acquire) {
+                let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap();
+                fixture.state.lock().unwrap().tick = base + elapsed;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        });
+        let probed = Command::new("git")
+            .arg("--git-dir")
+            .arg(&repository)
+            .arg("--work-tree")
+            .arg(&fixture.paths.mountpoint)
+            .args(["update-index", "--test-untracked-cache"])
+            .current_dir(&fixture.paths.mountpoint)
+            .output();
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        let probed = probed.unwrap();
+        assert!(probed.status.success(), "{probed:?}");
+    });
     fixture.finish();
 }
 

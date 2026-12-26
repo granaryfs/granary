@@ -63,6 +63,7 @@ fn row(primary: &BTreeMap<Vec<Name>, OverlayEntry>, path: &[Name]) -> OverlayQue
     OverlayQueryEntry {
         entry: primary.get(path).cloned(),
         nlink: nlink(primary, path),
+        modified: None,
     }
 }
 

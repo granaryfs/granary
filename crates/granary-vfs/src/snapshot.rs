@@ -31,13 +31,13 @@ use granary_core::sheaf::Timestamp;
 /// that stand behind a lying grain-list index — see `read.rs`, which is
 /// explicit about the one shape they cannot see.
 ///
-/// Immutable for the life of the mount. Everything on it takes `&self`.
+/// Its tree never changes. [`Snapshot::set_shown_time`] alone takes
+/// `&mut self`: it sets the time the attributes report.
 #[derive(Debug)]
 pub struct Snapshot {
     nodes: BTreeMap<GrainId, Vec<u8>>,
     manifest_root: GrainId,
-    /// The root's signed publish timestamp — every synthesised
-    /// timestamp in the mount is this value. `Timestamp::is_valid` holds
+    /// The root's signed publish timestamp. `Timestamp::is_valid` holds
     /// by construction: [`Snapshot::new`] refuses to build one otherwise
     /// ([`SnapshotError::InvalidTimestamp`]). Kept in the format's own
     /// unconverted unit — the checked conversion to the kernel's timestamp
@@ -45,6 +45,9 @@ pub struct Snapshot {
     /// are the ADAPTER's, performed once at its own construction: this
     /// engine names no kernel type to convert into.
     timestamp: Timestamp,
+    /// The time every synthesised attribute reports: `timestamp`, unless
+    /// [`Snapshot::set_shown_time`] set another valid one.
+    shown_time: Timestamp,
     /// Per DIRECTORY B-tree root: the number of entries it holds, and the
     /// number of those that are subdirectories. Computed ONCE here rather
     /// than per `getattr`, because `nlink` needs the subdirectory count on
@@ -750,6 +753,7 @@ impl Snapshot {
             nodes,
             manifest_root,
             timestamp,
+            shown_time: timestamp,
             dirs,
             stats,
             policy,
@@ -881,12 +885,36 @@ impl Snapshot {
     }
 
     /// The root's publish timestamp, in the format's own unit. Valid under
-    /// `Timestamp::is_valid` by construction — this is the only time accessor
-    /// `Snapshot` has; the conversion to the kernel's timestamp type is the
-    /// adapter's, once, at its own construction.
+    /// `Timestamp::is_valid` by construction. What the attributes report is
+    /// [`Snapshot::shown_time`].
     #[must_use]
     pub const fn timestamp(&self) -> Timestamp {
         self.timestamp
+    }
+
+    /// The time every synthesised attribute reports, in the format's own
+    /// unit: the root's publish timestamp, unless [`Snapshot::set_shown_time`] set
+    /// another. Always valid under `Timestamp::is_valid`; the conversion to
+    /// the kernel's timestamp type is the adapter's, once, at its own
+    /// construction.
+    #[must_use]
+    pub const fn shown_time(&self) -> Timestamp {
+        self.shown_time
+    }
+
+    /// Makes every synthesised attribute report `time` in place of the root's
+    /// publish timestamp, which [`Snapshot::timestamp`] still answers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SnapshotError::InvalidTimestamp`] when `time` is invalid; the
+    /// snapshot then keeps the time it showed.
+    pub const fn set_shown_time(&mut self, time: Timestamp) -> Result<(), SnapshotError> {
+        if !time.is_valid() {
+            return Err(SnapshotError::InvalidTimestamp { timestamp: time });
+        }
+        self.shown_time = time;
+        Ok(())
     }
 
     #[must_use]

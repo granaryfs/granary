@@ -5949,6 +5949,7 @@ impl granary_fuse::MountBackend for LiveBackend {
                 exec,
                 size: 0,
                 stage: None,
+                modified: None,
             }),
             M::Write {
                 path,
@@ -6084,6 +6085,7 @@ fn daemon_view_binding_reaches_the_session_and_keeps_shutdown_reporting() {
         size: 9,
         exec: false,
         stage: None,
+        modified: None,
     };
     let installed = view
         .try_install(|daemon, _| daemon_session(daemon).nodes.push(node))
@@ -6145,6 +6147,7 @@ fn daemon_backend_forwards_owned_queries_and_exclusive_continuations() {
         size: 4096,
         exec: false,
         stage: None,
+        modified: None,
     });
     for index in 0..257 {
         let path = vec![Name::new(format!("child-{index:04}").into_bytes()).unwrap()];
@@ -6154,6 +6157,7 @@ fn daemon_backend_forwards_owned_queries_and_exclusive_continuations() {
             size: 7,
             exec: true,
             stage: None,
+            modified: None,
         });
     }
     let last = vec![Name::new(b"child-0256".to_vec()).unwrap()];
@@ -6239,6 +6243,7 @@ fn daemon_backend_forwards_empty_and_missing_queries_without_whole_views() {
             size: 7,
             exec: false,
             stage: None,
+            modified: None,
         });
     }
     let cardinality = fixture.nodes.len();
@@ -6310,6 +6315,7 @@ fn daemon_backend_forwards_unbound_setter_attributes_and_refusals() {
         size: 7,
         exec: false,
         stage: None,
+        modified: None,
     });
     assert_eq!(
         fixture.nodes.len(),
@@ -6365,6 +6371,7 @@ fn daemon_backend_forwards_object_preparation_readlink_and_bound_effects() {
             size,
             exec: false,
             stage: None,
+            modified: None,
         });
     }
     fixture.identities.insert(73, file.clone());

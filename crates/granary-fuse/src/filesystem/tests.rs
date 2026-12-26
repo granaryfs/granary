@@ -2492,6 +2492,7 @@ impl MountBackend for MutableBackend {
                         size: u64::from(target.wire_len()),
                         exec: false,
                         stage: None,
+                        modified: None,
                     },
                 );
             }
@@ -2505,6 +2506,7 @@ impl MountBackend for MutableBackend {
                         size: if kind == NodeKind::Dir { 4096 } else { 0 },
                         exec,
                         stage: None,
+                        modified: None,
                     },
                 );
             }
@@ -2526,9 +2528,7 @@ impl MountBackend for MutableBackend {
                 if let Some(size) = size {
                     node.size = size;
                 }
-                if let Some(exec) = exec {
-                    node.exec = exec;
-                }
+                node.exec = exec.unwrap_or(node.exec);
             }
             M::Remove { path, .. } => {
                 self.calls.push("remove");
@@ -2565,6 +2565,7 @@ fn mutable_adapter_over(backend: MutableBackend, writable: bool) -> GranaryFs<Mu
         size: 4096,
         exec: false,
         stage: None,
+        modified: None,
     };
     let backend = MutableBackend {
         nodes: [(Vec::new(), root)].into_iter().collect(),
@@ -2629,6 +2630,7 @@ fn callback_control(operation: &str) {
                         size: if kind == NodeKind::Dir { 4096 } else { 0 },
                         exec: false,
                         stage: None,
+                        modified: None,
                     },
                 );
                 let (ino, _) = inner
@@ -3861,6 +3863,7 @@ fn node(parts: &[&[u8]], kind: NodeKind, size: u64) -> crate::OverlayNode {
         size,
         exec: false,
         stage: None,
+        modified: None,
     }
 }
 
@@ -4241,6 +4244,7 @@ fn writable_listing_restarts_partial_pages_and_exhausts_three_attempts() {
                             size: 7,
                             exec: false,
                             stage: None,
+                            modified: None,
                         },
                     );
                 }
@@ -4344,6 +4348,7 @@ fn writable_listing_first_page_fault_never_retries_or_offers_rows() {
                         size: 9,
                         exec: false,
                         stage: None,
+                        modified: None,
                     },
                 );
                 let cardinality = inner.backend.nodes.len();
@@ -4404,6 +4409,7 @@ fn writable_listing_malformed_child_refuses_before_cookie_publication() {
                         size: 9,
                         exec: false,
                         stage: None,
+                        modified: None,
                     },
                 );
                 let cardinality = inner.backend.nodes.len();
@@ -5878,6 +5884,7 @@ fn writable_listing_copy_bound_counts_each_attempt_owned_rows() {
                             size: 7,
                             exec: false,
                             stage: None,
+                            modified: None,
                         },
                     );
                 }
@@ -6132,6 +6139,7 @@ fn malformed_backend_row(fault: ChildReply) {
                             size: 7,
                             exec: false,
                             stage: None,
+                            modified: None,
                         },
                     );
                 }

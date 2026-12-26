@@ -281,8 +281,8 @@ impl<B: MountBackend> GranaryFs<B> {
         // decision. `to_file_attr` reads the result from its `Bent` and has
         // no route back to a `Snapshot` to convert again.
         let mount_time =
-            kernel_time(snapshot.timestamp()).ok_or(MountRefused::UnrepresentableTimestamp {
-                timestamp: snapshot.timestamp(),
+            kernel_time(snapshot.shown_time()).ok_or(MountRefused::UnrepresentableTimestamp {
+                timestamp: snapshot.shown_time(),
             })?;
         let inodes = InodeTable::new(
             snapshot.manifest_root(),

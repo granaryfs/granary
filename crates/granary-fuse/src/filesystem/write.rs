@@ -157,13 +157,18 @@ impl<B: MountBackend> GranaryFs<B> {
         )
     }
 
-    /// The time `ino` reports, read from the state the caller already holds.
+    /// The time `ino` reports, read from the state the caller already holds:
+    /// the later of the last change through this mount and the time the view
+    /// gives it.
     pub(super) fn node_time(
         inner: &MountInner<B>,
         node: &OverlayNode,
         ino: u64,
     ) -> std::time::SystemTime {
-        inner.view.time(&inner.inodes, ino, &path_key(&node.path))
+        let viewed = inner.view.time(&inner.inodes, ino, &path_key(&node.path));
+        node.modified
+            .and_then(super::kernel_time)
+            .map_or(viewed, |modified| modified.max(viewed))
     }
 
     pub(super) fn node_raw_attr(
@@ -185,7 +190,7 @@ impl<B: MountBackend> GranaryFs<B> {
             size: node.size,
             blocks: node.size.div_ceil(512),
             blksize: 4096,
-            time: self.snapshot.timestamp(),
+            time: self.snapshot.shown_time(),
         }
     }
 

@@ -760,6 +760,54 @@ is not refused. Descriptors
 already open keep reading what they read before, and writes through them are kept and committed as on any
 mount. `EIO` still means a closed view or corrupt content.
 
+### File times on a writable mount
+
+A file has one time, which `stat` reports as its access, modification and
+change time. Build and copy tools compare it to find what changed.
+
+- When the mount starts, every file shows the signed time of the version it
+  serves, or the local clock's time if that is earlier.
+- Writing to a file, setting its size, and creating a file, a directory or a
+  symbolic link give it the current time. Creating, removing or renaming an
+  entry gives the directories concerned the current time.
+- Files that another writer changed, and the directories above them, get the
+  signed time of the version that brings the change in. If that time is ahead of
+  the local clock, or not later than the last time this mount gave, they get the
+  current time.
+- The mount's own commit moves no time of its own changes.
+
+Every time the mount gives is later than all times it gave before, also when the
+clock stands still or steps back. So on one mount a file changed after another
+one looks newer than it.
+
+The times are kept in memory and are not published. Know these limits:
+
+- **After a remount, build from clean.** All files show one time again. A tool
+  that compares times misses an edit that was not built before the unmount.
+- **Build outputs of another writer.** A build output or a generated file that
+  another writer published can arrive after your edit and look newer than it,
+  although it was built from the old source. `make` then skips the build.
+- **Build outputs outside the mount.** The order holds only among files on the
+  same writable mount. A version signed before your last build can arrive after
+  it. A changed source then looks older than an output in a folder outside the
+  mount, and `make` skips it. Keep the outputs on the same mount, build from clean
+  after a new version arrives, or use a build tool that compares content.
+- **The local clock.** Keep it synchronised. If it is behind, versions of other
+  writers show earlier times here, and an output outside the mount can look newer
+  than a source that has just arrived.
+- **Tools that compare whole seconds.** `rsync` by default and the
+  timestamp-based bytecode cache of CPython can miss a second edit of the same
+  length within one second. After the clock steps back this can last until it has
+  caught up.
+- **Setting a time** is refused: `touch`, `cp -p`, `tar` and `rsync -t` report an
+  error for it.
+- Changing the executable bit, renaming or deleting does not move the file's own
+  time.
+- A change made through `mmap` moves the time when the kernel writes the data
+  back, for example at `msync` with `MS_SYNC`.
+- Other machines show the time of the version or of its arrival there, not the
+  time of the write. A read-only mount always shows the signed time.
+
 ### How the history of a volume is checked
 
 A fresh authority publication with `gran publish` checks the current head's
@@ -1376,7 +1424,9 @@ below names the code that enforces it.
   (`resolve_root` in [resolve.rs][replay-resolve], `check_head` in
   [root_check.rs][replay-root-check]). That check reads no clock. The root's
   signed timestamp only becomes the mount's file times (`mount_time` in
-  [filesystem.rs][replay-filesystem]).
+  [filesystem.rs][replay-filesystem]). A writable mount replaces a timestamp
+  that is ahead of the local clock (`start_time` and `stamp_view_change` in
+  [times.rs][replay-times]).
 - **The floors refuse only a lower sequence.** In `--root-key` and
   `--trust-server` discovery, a head below the mount-private or the shared
   floor is refused with `StaleHead`. A head equal to the higher floor is
@@ -1441,6 +1491,7 @@ pins the floor, `--seq` and fresh-cache behaviour above with `--root-key` trust.
 [replay-resolve]: ../crates/granary-client/src/resolve.rs
 [replay-root-check]: ../crates/granary-store/src/crypto/root_check.rs
 [replay-filesystem]: ../crates/granary-fuse/src/filesystem.rs
+[replay-times]: ../crates/granary-client/src/overlay_store/times.rs
 [replay-cache]: ../crates/granary-client/src/cache.rs
 [replay-publication]: ../crates/granary-cli/src/publication.rs
 [replay-writable-sync]: ../crates/granary-client/src/writable_start/sync.rs

@@ -22,6 +22,7 @@ const DEEP_CONTENT: &[u8] = b"a file the head adds three directories deep\n";
 
 mod binding;
 mod map_reads;
+mod times;
 mod uploads;
 
 /// A point the hook stops at, once armed, until the test releases it.

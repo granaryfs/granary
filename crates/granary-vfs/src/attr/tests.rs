@@ -99,6 +99,43 @@ fn directory_nlink_counts_subdirectories() {
     assert_eq!(root_attr.blocks, 8);
 }
 
+/// Attributes report the time last shown. The publish timestamp stays as it
+/// was signed, and an invalid time is refused without a change.
+#[test]
+fn attributes_report_the_shown_time_beside_the_signed_one() {
+    let empty = build_dir(&[]).expect("empty root builds");
+    let root = empty.root;
+    let signed = Timestamp { secs: 7, nanos: 8 };
+    let mut snapshot = Snapshot::new(
+        empty.nodes.into_iter().collect(),
+        root,
+        signed,
+        TreeStats::default(),
+        AttrPolicy { uid: 9, gid: 10 },
+        ServeLimits::UNBOUNDED,
+    )
+    .expect("snapshot indexes");
+    let entry = directory_entry(b"root", root);
+    let times = |snapshot: &Snapshot| {
+        let attr = snapshot
+            .attr_for(&reader_entry(&entry, root), 1, 0)
+            .expect("root attributes exist");
+        (snapshot.timestamp(), snapshot.shown_time(), attr.time)
+    };
+    assert_eq!(times(&snapshot), (signed, signed, signed));
+    let shown = Timestamp { secs: 5, nanos: 0 };
+    assert_eq!(snapshot.set_shown_time(shown), Ok(()));
+    let invalid = Timestamp {
+        secs: 6,
+        nanos: 1_000_000_000,
+    };
+    assert_eq!(
+        snapshot.set_shown_time(invalid),
+        Err(crate::SnapshotError::InvalidTimestamp { timestamp: invalid })
+    );
+    assert_eq!(times(&snapshot), (signed, shown, shown));
+}
+
 #[test]
 fn find_leaf_optimisation_regression_descends_into_subdirectories() {
     let empty = build_dir(&[]).expect("empty child builds");

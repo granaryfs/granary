@@ -505,6 +505,7 @@ impl<P: OverlayIo> OverlayStore<P> {
             refusals: crate::local_report::RefusalWarningLimit::default(),
             path_refusals: crate::local_report::RefusalWarningLimit::default(),
             cap_retry,
+            times: super::times::ChangeTimes::default(),
         };
         // Even a supplied permission cannot excuse foreign custody. Ownership
         // bytes are never read here; both carrier names are preserved and charged.
