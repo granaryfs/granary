@@ -4,8 +4,10 @@
 //! Registered schemas and exact scalar domains.
 
 use super::{
-    DefaultCallsite, FailureClass, FieldSet, FuseConnection, Identifier, Level, Metadata,
-    MountListing, SESSION_DID_NOT_END_MESSAGE, SignalKind,
+    DefaultCallsite, FailureClass, FieldSet, FuseConnection, Identifier,
+    JOURNAL_BUFFER_DROPPED_MESSAGE, Level, Metadata, MountListing,
+    OBJECT_TOO_LARGE_TO_INDEX_MESSAGE, OBJECT_UNLINK_FAILED_MESSAGE, SESSION_DID_NOT_END_MESSAGE,
+    SignalKind, WALK_ADOPTION_CAP_MESSAGE,
 };
 use crate::observe::MOUNT_SESSION_DID_NOT_END;
 static CACHE_JOURNAL_IS_BROKEN_AFTER_A_FAILED_REOPEN_MID_SITE: DefaultCallsite =
@@ -1958,9 +1960,7 @@ pub(in crate::observe::boundary) fn domain(
         },
         "client.cache.journal_buffer_overflow" => match name {
             "event" => text == meta.name(),
-            "message" => {
-                text == "cache journal buffer exceeded its cap under sustained free-space refusal; dropping buffered records. The OBJECTS on disk stay correct and hash-verifiable; the INDEX now under-counts them, and nothing repairs that automatically — ordinary reads do not adopt a healthy unindexed object, and `gran verify` reports the divergence without fixing it. A cold rebuild (or removing the cache directory) is what resolves it."
-            }
+            "message" => text == JOURNAL_BUFFER_DROPPED_MESSAGE,
             _ => false,
         },
         "client.cache.journal_flush_low_space" => match name {
@@ -2066,9 +2066,7 @@ pub(in crate::observe::boundary) fn domain(
         },
         "client.cache.insert_unindexable_size" => match name {
             "event" => text == meta.name(),
-            "message" => {
-                text == "cache insert: object too large to index; the file is cached but stays UNINDEXED (the single-object crash window's own shape; gran verify REPORTS it, and nothing re-indexes it short of a cold rebuild)"
-            }
+            "message" => text == OBJECT_TOO_LARGE_TO_INDEX_MESSAGE,
             "id" => text == "<object>",
             _ => false,
         },
@@ -2508,9 +2506,7 @@ pub(in crate::observe::boundary) fn domain(
         },
         "client.object.unlink_failed" => match name {
             "event" => text == meta.name(),
-            "message" => {
-                text == "an object leaf could not be unlinked; it stays on disk as an unindexed residue, and this cache's accounting under-counts it until a cold rebuild re-adopts it or an operator removes it"
-            }
+            "message" => text == OBJECT_UNLINK_FAILED_MESSAGE,
             "path" => text == "<file>",
             "error" => FailureClass::parse(text).is_some(),
             "context" => matches!(
@@ -2587,9 +2583,7 @@ pub(in crate::observe::boundary) fn domain(
         },
         "client.rebuild.adoption_cap_reached" => match name {
             "event" => text == meta.name(),
-            "message" => {
-                text == "cold rebuild walk: the adoption cap was reached; the dropped entries' files stay on disk and stay hash-verifiable by path, and a get() for one still HITS — but it is not re-indexed by that read (touch_id no-ops for an untracked id and insert() returns early because the file exists), so it stays outside quota and LRU accounting. gran verify reports it as `adopted`; nothing repairs it short of raising the cap or removing the cache directory."
-            }
+            "message" => text == WALK_ADOPTION_CAP_MESSAGE,
             _ => false,
         },
         "client.rebuild.rewrite_low_space" => match name {

@@ -49,6 +49,7 @@ use granary_core::rootstore::{
     HintRead, HintToken, RefusalKind, RootStore, RootStoreError, filter_above,
 };
 use granary_core::sheaf;
+use granary_core::support::BundleCache;
 use granary_store::crypto::{self, SigningKey};
 use tracing_subscriber::layer::SubscriberExt as _;
 
@@ -3307,4 +3308,91 @@ async fn a_degraded_whole_tree_partial_emits_no_bytes() {
         sink_bytes, 0,
         "rule (d): zero bytes may reach the sink on a degraded partial, WholeTree included"
     );
+}
+
+/// A degraded read keeps every grain its residency check has seen, also when
+/// a listed and an unlisted grain together, or one alone, exceed the quota.
+#[tokio::test]
+async fn a_degraded_read_keeps_its_own_grains_over_quota() {
+    let name = manifest::Name::new(b"f".to_vec()).unwrap_or_else(|e| panic!("{e}"));
+    let path = [name];
+    for whole_tree in [false, true] {
+        for one_alone in [false, true] {
+            let (remote, _view, grain_a, grain_b) = published_volume_two_grain_file().await;
+            let trusted = anchor(key().public_key());
+            let scratch = ScratchDir::new();
+            let mut cache = fresh_cache_with_room(&scratch);
+            resolve_head_verified(
+                &remote,
+                volume().as_str(),
+                &trusted,
+                &head_ctx(),
+                Some(&mut cache),
+                ResolveTarget::WholeTree,
+                &mut |_, _| Ok(()),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("warm: {e}"));
+
+            // A corrupt read drops grain B from the index. Its honest bytes
+            // then return to disk without an index entry.
+            let object_path = cached_object_path(&scratch, &grain_b);
+            let body_a = cache.get(&grain_a).unwrap_or_else(|| panic!("grain A"));
+            let body_b = std::fs::read(&object_path).unwrap_or_else(|e| panic!("{e}"));
+            std::fs::remove_file(&object_path).unwrap_or_else(|e| panic!("{e}"));
+            std::fs::write(&object_path, b"corrupt").unwrap_or_else(|e| panic!("{e}"));
+            assert!(cache.get(&grain_b).is_none());
+            std::fs::write(&object_path, &body_b).unwrap_or_else(|e| panic!("{e}"));
+            cache.close().unwrap_or_else(|e| panic!("{e}"));
+
+            let quota = if one_alone {
+                body_b.len() - 1
+            } else {
+                body_a.len() + body_b.len() - 1
+            } as u64;
+            let mut cache = Cache::open_with_free_space(
+                &scratch.0,
+                quota,
+                &cache_origin(),
+                Box::new(FixedFreeSpace),
+            )
+            .unwrap_or_else(|e| panic!("{e}"));
+            let dead = FakeRemote::default();
+            dead.go_down();
+            let target = if whole_tree {
+                ResolveTarget::WholeTree
+            } else {
+                ResolveTarget::Path(&path)
+            };
+            let mut grains = Vec::new();
+            resolve_head_verified(
+                &dead,
+                volume().as_str(),
+                &trusted,
+                &head_ctx(),
+                Some(&mut cache),
+                target,
+                &mut |id, bytes| {
+                    if id == grain_a || id == grain_b {
+                        grains.push(bytes.to_vec());
+                    }
+                    Ok(())
+                },
+            )
+            .await
+            .unwrap_or_else(|e| {
+                panic!("degraded, whole_tree={whole_tree} one_alone={one_alone}: {e}")
+            });
+            assert_eq!(grains, [body_a, body_b]);
+
+            // The next insert returns the index to the quota.
+            let new = GrainId::of(b"x");
+            cache.insert(&new, b"x");
+            assert_eq!(cache.get(&new).as_deref(), Some(b"x".as_slice()));
+            let BundleCache::Writer { total_bytes, .. } = cache.bundle_projection() else {
+                panic!("expected writer mode");
+            };
+            assert!(total_bytes <= quota, "{total_bytes} over {quota}");
+        }
+    }
 }

@@ -240,9 +240,9 @@ pub(super) fn refuse_foreign_object_fanout(
 /// `adopted` when it can enumerate the fanout and is holding the index,
 /// and as `corrupt`/`oversized` when the file's own content fails
 /// verification; under a fanout verify cannot enumerate it reports that
-/// FANOUT as `foreign` and names nothing beneath it. A cold rebuild
-/// walk re-adopts the file into the index, which is what clears the
-/// under-count.
+/// FANOUT as `foreign` and names nothing beneath it. A writer can adopt
+/// eligible residue on a verified hit or during a cold rebuild, or replace
+/// it on insert.
 ///
 /// An ACTIVE replacement of the fanout between the classification and
 /// the unlink is out of scope; descriptor-relative directory traversal
