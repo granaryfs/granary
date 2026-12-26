@@ -55,14 +55,13 @@ const FUSERMOUNT_CANDIDATES: &[&str] = &[
     "/bin/fusermount",
 ];
 
-/// How long one `fusermount` helper run may take before it is killed.
+/// How long one `fusermount` helper may run before it counts as hung.
 ///
-/// A lazy unmount detaches without waiting for the filesystem to go
-/// idle, so a helper still running after this long is treated as hung.
-/// [`fusermount_lazy_unmount_with`] takes the timeout as an argument so
-/// this module's tests can drive a hanging helper without waiting this
-/// long; the production call site passes this constant.
-const FUSERMOUNT_TIMEOUT: Duration = Duration::from_secs(10);
+/// A mount needs no longer, and a lazy unmount detaches without waiting for
+/// the filesystem to go idle. The lazy unmount in this module kills its helper
+/// then. A caller that waits for a helper it cannot kill can use the same
+/// time.
+pub const FUSERMOUNT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The longest wait between two checks for a running helper's exit. The
 /// last wait is cut to the time left before the timeout.

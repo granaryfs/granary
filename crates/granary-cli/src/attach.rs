@@ -22,8 +22,8 @@
 //! `NoPinsRemedy::MountHasNoSecondRoute`.
 //! In the crate root, `cmd_mount_gran` forwards to `cmd_mount_gran_with_support`.
 //! That dispatch writes the `mount.gran` usage diagnostic on parse failure.
-// @file-disposition-lines: 5072
-// @file-disposition: SPLIT — The kernel's mount table is a second subject and lives in attach/mount_table.rs, whose one production reach back into this file is MountPreflightError. WHAT REMAINS THE SUBJECT HERE is the attachment LIFECYCLE — parsing, preflight, attachment, shutdown and detachment, whose ORDERING decides whether an attachment is stranded, an unrelated filesystem is detached, or shutdown is misreported. The mount_table child holds the OBSERVATION and this file holds the POLICY: TargetRows reports what the kernel's rows say, and umount_preflight_verdict and umount_postcheck_verdict decide what that permits, deliberately disagreeing about AllGran. The hangup child owns SIGHUP from the start of the command and says which coordinator gets it. The control child owns endpoint custody, authenticated wire exchange and bounded result delivery. This file owns control startup, coordinator ordering, outcome classification and command policy. The evidence functions live in the children and their callers, which fix the ordering, stay in this file. check-file-dispositions.sh reads this directive at EVERY size, and the line-count assertion above is the half it can check; the subject sentences here are maintained by hand, because whether they are true is not a machine question.
+// @file-disposition-lines: 4762
+// @file-disposition: SPLIT — The kernel's mount table is a second subject and lives in attach/mount_table.rs, whose one production reach back into this file is MountPreflightError. WHAT REMAINS THE SUBJECT HERE is the attachment LIFECYCLE — parsing, preflight, attachment, shutdown and detachment, whose ORDERING decides whether an attachment is stranded, an unrelated filesystem is detached, or shutdown is misreported. The mount_table child holds the OBSERVATION and this file holds the POLICY: TargetRows reports what the kernel's rows say, and umount_preflight_verdict and umount_postcheck_verdict decide what that permits, deliberately disagreeing about AllGran. The stop_signals child owns SIGHUP, SIGINT and SIGTERM from the start of the command, says which coordinator gets them, and lets a SIGINT or SIGTERM end a wait for a mount helper that hangs. The control child owns endpoint custody, authenticated wire exchange and bounded result delivery. This file owns control startup, coordinator ordering, outcome classification and command policy. The evidence functions live in the children and their callers, which fix the ordering, stay in this file. check-file-dispositions.sh reads this directive at EVERY size, and the line-count assertion above is the half it can check; the subject sentences here are maintained by hand, because whether they are true is not a machine question.
 
 use std::ffi::{OsStr, OsString};
 #[cfg(any(test, all(target_os = "linux", feature = "conformance-breakage")))]
@@ -63,10 +63,10 @@ use crate::{
 
 #[cfg(any(test, target_os = "linux"))]
 mod control;
-#[cfg(target_os = "linux")]
-pub(crate) mod hangup;
 mod metrics_export;
 mod mount_table;
+#[cfg(target_os = "linux")]
+pub(crate) mod stop_signals;
 #[cfg(target_os = "linux")]
 use mount_table::still_mounted_via_findmnt;
 use mount_table::{TargetRows, refuse_if_already_mounted};
@@ -1631,7 +1631,7 @@ pub(crate) fn mount_exit_code(outcome: MountOutcome) -> ExitCode {
 ///   forgotten) an EXTERNAL unmount that ended the session with no signal
 ///   delivered at all. **This is why the coordinator cannot wait on signals
 ///   alone**. The session thread's guard sends it on a panic too.
-/// - `Signal(name)`: a signal thread received SIGINT or SIGTERM; it sends one
+/// - `Signal(name)`: the signal thread took a SIGINT or SIGTERM; it sends one
 ///   per delivery. `name` is `"SIGINT"` or `"SIGTERM"`.
 /// - `Teardown`: the kernel session has ended and `destroy` is running; the
 ///   first statement of the daemon backend's shutdown sends it.
@@ -2761,12 +2761,9 @@ fn mount_status_line(
 ///
 /// `mpsc::Receiver::recv()` returns `Err` only once EVERY `Sender` has
 /// dropped. A bare `tx.send(Exit::SessionEnded)` written as a statement
-/// AFTER `fuser_session.run()` never executes on an unwind — and the two
-/// signal threads hold their own live `Sender`s parked forever awaiting
-/// a signal that may never come, so `recv()` then blocks for good. The
-/// daemon hangs with its mount still in place: worse than `fuser`'s
-/// own unmount defect (a busy root mount's `umount(2)` fails, and the
-/// daemon exits 0 with the mount still there).
+/// AFTER `fuser_session.run()` never executes on an unwind — and the
+/// armed stop-signal route holds a live `Sender`, so `recv()` can block
+/// forever.
 ///
 /// A `Drop` impl runs during an unwind too (unless the unwind strategy
 /// is `panic = "abort"`, which this workspace does not set), so wrapping
@@ -2848,194 +2845,6 @@ fn write_cache_close_slot(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     *guard = Some(outcome);
-}
-
-/// Report a DECIDED FAILURE and then say so, in that order — the failure-arm
-/// sibling of [`report_then_wait`], which covers the success arm.
-///
-/// **The ordering is the whole function and the three spellings are not
-/// equivalent.** Suppose a handled-failure arm in `run_fuse_daemon`'s two
-/// signal threads logged and THEN reported. The real subscriber writes into
-/// `crate::sink`'s bounded queue, where no producer blocks on the destination, but a
-/// diagnostic that did block would stall that thread having reported nothing,
-/// with its sender alive, and `await_signal_readiness` would block before the
-/// kernel mount exists; sender hygiene cannot reach a sender whose thread is alive.
-///
-/// **Reporting first is not enough either.** A thread that has reported and
-/// still holds its clone keeps the channel connected, so a sibling dying
-/// pre-report disconnects nothing and the second `recv()` blocks — the exact
-/// hang [`report_then_wait`] exists to close.
-/// The sender is RELEASED before the diagnostic runs, so a blocked diagnostic
-/// cannot retain a reported sender.
-///
-/// **What this does NOT claim.** It fixes sender ownership and nothing
-/// wider: whether a diagnostic can block is a property of the writer it
-/// goes through, not of this function. `gran mount`'s tracing subscriber
-/// writes into `crate::sink`'s bounded queue (installed in `main()`),
-/// whose producers never block on the destination; a diagnostic routed
-/// anywhere else is outside what this function controls.
-#[cfg_attr(
-    not(any(test, target_os = "linux")),
-    expect(
-        dead_code,
-        reason = "its only callers are run_fuse_daemon's two signal threads, themselves \
-                  target_os = \"linux\"-gated — this module's own tests drive it on every \
-                  platform with a plain mpsc::Sender and an injected diagnostic, asserting from \
-                  INSIDE that diagnostic that the report is already buffered AND the channel is \
-                  already disconnected, which is the whole property it exists to hold"
-    )
-)]
-fn report_failure_then(ready: std::sync::mpsc::Sender<()>, diagnostic: impl FnOnce()) {
-    let _ = ready.send(());
-    // Unlike `report_then_wait`'s, the explicit `drop` here is the
-    // MECHANISM rather than documentation. That function is a plain `fn` whose
-    // local drops at return, before its wait is ever polled; this one RUNS the
-    // diagnostic itself, so without this line the sender lives across it and a
-    // blocked diagnostic keeps the channel connected. Mutation-proved: removing
-    // it reddens the release row and leaves the send row green.
-    drop(ready);
-    diagnostic();
-}
-
-/// Report readiness on `tx`, RELEASE it, and only then wait.
-///
-/// The release is the whole point. [`await_signal_readiness`] reads exactly
-/// twice and treats `Err` as "a report will never come" — but `recv()`
-/// returns `Err` only when EVERY `Sender` is gone. A thread that reported and
-/// then parked while still holding its clone leaves one live sender behind
-/// the buffered report, so a sibling that dies before reporting disconnects
-/// nothing and the second read blocks. Dropping here costs nothing: a value
-/// already sent is BUFFERED in the channel and outlives its sender.
-///
-/// It does NOT rescue a sibling that HANGS rather than dies — a thread
-/// blocked anywhere before it reports still owns its sender, and the
-/// second read then blocks. This closes only the dying case, which is
-/// the one a disconnect can signal.
-#[cfg_attr(
-    not(any(test, target_os = "linux")),
-    expect(
-        dead_code,
-        reason = "its only callers are run_fuse_daemon's two signal threads, themselves \
-                  target_os = \"linux\"-gated — this module's own tests drive it on every \
-                  platform with a plain mpsc::Sender, asserting from INSIDE the wait that the \
-                  sender was already released, which is the whole property it exists to hold"
-    )
-)]
-fn report_then_wait<F: std::future::Future>(
-    tx: std::sync::mpsc::Sender<()>,
-    wait: F,
-) -> impl std::future::Future<Output = F::Output> {
-    let _ = tx.send(());
-    // The SIGNATURE is what enforces the early release. While this clone
-    // lives, `recv()` cannot return `Err`, so a sibling that dies before
-    // reporting disconnects nothing. Because this is a plain `fn`, `tx` is a
-    // local that drops when the function RETURNS — before the wait is ever
-    // polled — so the explicit `drop` below is documentation rather than the
-    // mechanism: a mutation deleting the `drop` alone changed nothing, both
-    // tests green. The shape that DOES fail is an `async move` block holding
-    // `tx` across the wait: under that mutation the proxy test fails in
-    // milliseconds and the end-to-end one hangs until nextest kills it at
-    // its timeout.
-    drop(tx);
-    // NOT an `async fn`, deliberately, and that is the same point from the other
-    // side. This `fn` sends at the STATEMENT; an `async fn` would
-    // send only on first poll, so a caller that built the future and never
-    // polled it — stored it, raced it, dropped it on an early return — would
-    // never report, and the main thread would block in `await_signal_readiness`
-    // before `Session::new` — the hang this function exists to
-    // close.
-    wait
-}
-
-/// Forward every delivery `next` polls to the coordinator as `name`, until
-/// the stream ends or the coordinator is gone, and answer how many were
-/// sent. What a later one does is [`run_coordinator`]'s decision.
-///
-/// tokio coalesces signals that arrive before a poll, so two sent together
-/// may be one delivery; the operator sends again.
-#[cfg_attr(
-    not(any(test, target_os = "linux")),
-    expect(
-        dead_code,
-        reason = "its only callers are run_fuse_daemon's two signal threads, themselves \
-                  target_os = \"linux\"-gated — this module's own tests drive it on every \
-                  platform with a scripted poll and a plain mpsc channel"
-    )
-)]
-async fn forward_signals(
-    mut next: impl FnMut(&mut std::task::Context<'_>) -> std::task::Poll<Option<()>>,
-    tx: std::sync::mpsc::Sender<Exit>,
-    name: &'static str,
-) -> usize {
-    let mut sent = 0;
-    while std::future::poll_fn(&mut next).await.is_some() {
-        if tx.send(Exit::Signal(name)).is_err() {
-            break;
-        }
-        sent += 1;
-    }
-    sent
-}
-
-/// Blocks until both signal producer threads have reported readiness —
-/// the readiness handshake, pulled out of `run_fuse_daemon` so it is
-/// testable with a real `mpsc::Receiver` and nothing OS-signal-shaped
-/// anywhere near it. Exactly two reports are expected, one per signal
-/// thread (`run_fuse_daemon`'s own two `std::thread::spawn` calls); each
-/// thread sends the INSTANT it knows whether it armed or failed to,
-/// which is what lets this function return before `Session::new` — and
-/// so before the kernel mount exists — with the guarantee that no signal
-/// thread is still mid-registration.
-///
-/// **Cannot hang waiting for a report that will never come —
-/// CONDITIONALLY.** A thread that DIES before sending
-/// drops its `ready_tx` clone on the way out (Rust drops live locals on every
-/// exit path, panics included, since this workspace does not set
-/// `panic = "abort"`). But `recv()` returns `Err` only when EVERY `Sender` is
-/// gone, and **one sender dropping is not an event at all** — so this holds
-/// only if no OTHER sender is alive.
-///
-/// A signal thread that reported and then parked inside `block_on` still
-/// HOLDING its clone would break that condition: a sibling that died
-/// pre-send would disconnect nothing and the second read would block
-/// forever (REPRODUCED with this function copied verbatim into a
-/// standalone program under a watchdog). [`report_then_wait`] prevents it:
-/// a reporting thread releases its sender before it waits, so the only live
-/// senders are ones that have not reported yet. `run_fuse_daemon` moving its
-/// own last clone into the second thread is necessary too, not sufficient.
-///
-/// **Defence in depth: a diagnostic cannot hold a reported sender.**
-/// Every handled-failure arm in the two signal threads goes through
-/// [`report_failure_then`], which reports and RELEASES its sender
-/// before it diagnoses. The current diagnostics are typed warnings
-/// through the sink and do not wait on stderr; a diagnostic whose
-/// writer could block would otherwise hold the sender while it
-/// blocked.
-///
-/// **The warning below cannot stall this function on stderr.** It is
-/// a typed warning, and `main()` installs the subscriber with a
-/// `crate::sink` writer: tracing records go to its TELEMETRY stream,
-/// which a full queue drops rather than waits on, and no sink
-/// producer ever blocks on the destination. A dead sibling therefore
-/// costs at most a warning that may be dropped, never a blocked write
-/// here; whether the warning is delivered still depends on stderr
-/// draining.
-#[cfg_attr(
-    not(any(test, target_os = "linux")),
-    expect(
-        dead_code,
-        reason = "called only from run_fuse_daemon, itself target_os = \"linux\"-gated — this \
-                  module's own tests drive it with a real mpsc::Receiver and plain () sends on \
-                  every platform, needing no tokio runtime/kernel/OS signal anywhere near it"
-    )
-)]
-fn await_signal_readiness(ready_rx: &std::sync::mpsc::Receiver<()>) {
-    for _ in 0..2 {
-        if ready_rx.recv().is_err() {
-            granary_client::OperatorDiagnostic::gran_mount_a_signal_readiness_report_never_arrived_before().emit();
-            break;
-        }
-    }
 }
 
 // ---------------------------------------------------------- `gran mount`
@@ -3412,7 +3221,7 @@ fn read_only_mount_attempt(
             export,
             credentials.euid,
             granary_core::mount_control::Mode::ReadOnly,
-            arm_signals,
+            stop_signals::arm,
             #[cfg(feature = "conformance-breakage")]
             log,
         ))
@@ -3790,7 +3599,7 @@ fn writable_mount_attempt(
                         .unwrap_or_default()
                 },
             },
-            arm_signals,
+            stop_signals::arm,
             #[cfg(feature = "conformance-breakage")]
             log,
         ))
@@ -4525,173 +4334,44 @@ impl<B: granary_fuse::MountBackend> granary_fuse::MountBackend for DaemonBackend
     }
 }
 
-/// Producers 2 and 3: the SIGINT and SIGTERM threads, which `run_fuse_daemon`
-/// starts BEFORE `Session::new` creates the kernel mount, each reporting on
-/// `ready_tx` once it knows whether it armed and then forwarding every
-/// delivery of its signal on `tx` ([`forward_signals`]).
-///
-/// Spawning a thread earlier than `Session::new` is not the same as ARMING
-/// it: if the thread has not yet run, a signal during `Session::new`'s own
-/// mount/handshake — which takes measurable wall-clock time — would take the
-/// DEFAULT termination path AFTER the kernel mount already existed,
-/// bypassing the coordinated shutdown and the cache close and potentially
-/// leaving an `ENOTCONN` mount behind. Each thread sends on `ready_tx` the
-/// INSTANT it knows whether it armed (successfully registered) or failed,
-/// and [`await_signal_readiness`] blocks the main thread on BOTH reports
-/// before `Session::new` runs — so by the time the mount exists, every
-/// signal thread has either already registered its handler or already gone
-/// deaf and said so.
-#[cfg(target_os = "linux")]
-fn spawn_signal_threads(tx: std::sync::mpsc::Sender<Exit>, ready_tx: std::sync::mpsc::Sender<()>) {
-    // SIGINT uses `signal(SignalKind::interrupt())`, the SAME
-    // registration-then-await shape as SIGTERM below, not
-    // `tokio::signal::ctrl_c()`. `ctrl_c()` registers
-    // only on its FIRST POLL (inside an `.await`), so it
-    // offers no synchronous point at which this thread could
-    // know "registered" vs "not yet" to report on `ready_tx`;
-    // `signal(SignalKind::interrupt())` registers at
-    // CONSTRUCTION, exactly like `SignalKind::terminate()`,
-    // which is what makes a readiness report possible here
-    // at all. Both threads check their own registration
-    // `Result` before reporting, and both treat a stream that
-    // ended (`poll_recv` answering `None`) as no signal, so
-    // neither reports a SIGINT or SIGTERM for a signal it did
-    // not receive.
-    let tx_sigint = tx.clone();
-    let ready_sigint = ready_tx.clone();
-    std::thread::spawn(move || {
-        let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        else {
-            // OS resource exhaustion building a second tiny runtime;
-            // nothing this thread can do but leave SIGINT unhandled —
-            // SIGTERM and an external plain unmount (SessionEnded) are
-            // still live producers, so the mount is not stuck, only
-            // deaf to this one signal. The readiness report is sent
-            // regardless (a FAILURE to arm is still a decided outcome,
-            // never a hang for `await_signal_readiness` to wait out).
-            report_failure_then(ready_sigint, || {
-                granary_client::OperatorDiagnostic::gran_mount_could_not_build_a_runtime_for_sigint().emit();
-            });
-            return;
-        };
-        rt.block_on(async {
-            let Ok(mut sigint) =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
-            else {
-                report_failure_then(ready_sigint, || {
-                    granary_client::OperatorDiagnostic::gran_mount_could_not_register_a_sigint_handler_this(granary_client::FailureClass::Io).emit();
-                });
-                return;
-            };
-            // `Signal::poll_recv` yields `Option<()>`, and `None` would mean
-            // the stream will never yield again — NOT that a signal arrived.
-            //
-            // **On the PINNED tokio that `None` cannot occur, and the
-            // warning below is defensive rather than reachable.** tokio's
-            // `Signal::recv` is `{ self.inner.recv().await; Some(()) }` — read
-            // at source, not inferred from the signature. The TYPE admits
-            // `None` and a later version could use it, so the check stays;
-            // for the same reason the warning is not a reachable
-            // stderr-blocking site.
-            let forwarded = report_then_wait(
-                ready_sigint,
-                forward_signals(|context| sigint.poll_recv(context), tx_sigint, "SIGINT"),
-            )
-            .await;
-            if forwarded == 0 {
-                granary_client::OperatorDiagnostic::gran_mount_the_sigint_stream_ended_without_delivering_a().emit();
-            }
-        });
-    });
-
-    // SIGTERM, same shape. **One thread PER signal, not one thread awaiting
-    // both.**
-    //
-    // The reason is NOT the `tokio::select!` ban, though awaiting two
-    // futures concurrently on one runtime is exactly what that macro does.
-    // The BAN is real — every clippy.toml in the workspace carries the
-    // `tokio::select` row — but it does NOT force two threads. This
-    // workspace already writes exactly that race as a biased hand-rolled
-    // `std::future::poll_fn`, in `granary-server`'s shutdown trigger and in
-    // `granary-net`'s accept loop. Two threads here is a CHOICE, and its
-    // cost is stated rather than hidden: both threads keep forwarding until
-    // the process exits, parked in their own `block_on` — dead weight, not
-    // a leak with consequences. Each releases its `ready_tx` clone before
-    // parking ([`report_then_wait`]) — a clone kept alive for the rest of
-    // the process's life would make a sibling's pre-send death unobservable.
-    //
-    // The LAST readiness clone: moving `ready_tx` itself here (rather than
-    // cloning again) leaves no copy behind in this function's scope. If that
-    // copy lingered, a thread that panicked before ever sending would not
-    // make `ready_rx.recv()` return `Err`, and `await_signal_readiness` could
-    // hang waiting for a report that will never come.
-    //
-    // NECESSARY, NOT SUFFICIENT. One sender dropping produces no event, and
-    // `recv()` returns `Err` only on TOTAL disconnection. With both threads
-    // parked holding their clones, a sibling that died pre-send would leave
-    // one sender alive and the second read would block. Each thread
-    // therefore releases its clone the moment it has reported (see
-    // [`report_then_wait`]), so the only live senders are ones that have not
-    // reported yet.
-    std::thread::spawn(move || {
-        let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        else {
-            // Logged, not silently swallowed. A SIGTERM-deaf daemon under
-            // systemd hangs to TimeoutStopSec and then takes SIGKILL — which
-            // skips `destroy`, so the shutdown and `Cache::close` never run.
-            report_failure_then(ready_tx, || {
-                granary_client::OperatorDiagnostic::gran_mount_could_not_build_a_runtime_for_sigterm().emit();
-            });
-            return;
-        };
-        rt.block_on(async {
-            let Ok(mut term) =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            else {
-                report_failure_then(ready_tx, || {
-                    granary_client::OperatorDiagnostic::gran_mount_could_not_register_a_sigterm_handler_this().emit();
-                });
-                return;
-            };
-            // Same `Option<()>` reading as the SIGINT arm: a stream that
-            // ENDED is not a signal that arrived, so it forwards nothing.
-            let _ = report_then_wait(
-                ready_tx,
-                forward_signals(|context| term.poll_recv(context), tx, "SIGTERM"),
-            )
-            .await;
-        });
-    });
-}
-
 /// A writable daemon's engine shutdown, and the operator's own `--store-dir`
 /// its status line names.
 #[cfg(target_os = "linux")]
 type DaemonStopping<'a> = (std::sync::Arc<dyn DaemonStop>, &'a Path);
 
-/// Point SIGHUP at this mount, then start the SIGINT and SIGTERM threads,
-/// whose readiness the caller awaits.
-/// # Errors
-/// Nothing watches SIGHUP ([`hangup::arm`]): no thread was started, and the
-/// caller must not mount.
+/// Unmounts a session that never entered its serving loop before dropping it.
 #[cfg(target_os = "linux")]
-fn arm_signals(
-    tx: std::sync::mpsc::Sender<Exit>,
-    ready_tx: std::sync::mpsc::Sender<()>,
-) -> std::io::Result<()> {
-    hangup::arm(tx.clone())?;
-    spawn_signal_threads(tx, ready_tx);
-    Ok(())
+struct UnmountOnDrop<F: fuser::Filesystem>(Option<fuser::Session<F>>);
+
+#[cfg(target_os = "linux")]
+impl<F: fuser::Filesystem> UnmountOnDrop<F> {
+    /// Takes the session with its mount slot intact.
+    fn into_inner(mut self) -> Option<fuser::Session<F>> {
+        self.0.take()
+    }
 }
 
-/// The daemon body proper: build the channel and the adapter, start the
-/// signal producers FIRST (`signals`; production passes
-/// [`arm_signals`]), wait for the SIGINT and SIGTERM threads to report readiness
-/// ([`await_signal_readiness`]) before ever mounting, take the unmounter
+#[cfg(target_os = "linux")]
+impl<F: fuser::Filesystem> Drop for UnmountOnDrop<F> {
+    /// Gives the unmount its own wait before `Session` runs `destroy`.
+    fn drop(&mut self) {
+        if let Some(session) = &mut self.0 {
+            // This takes the same mount slot as SessionUnmounter. The session
+            // drops with an empty slot, and its cache close has no helper wait.
+            let result = {
+                let _wait = stop_signals::HelperWait::start();
+                session.unmount()
+            };
+            if let Err(error) = result {
+                tracing::warn!(target: "fuser::session", "Failed to umount filesystem: {error}");
+            }
+        }
+    }
+}
+
+/// The daemon body proper: build the channel and the adapter, point the
+/// stop signals at the channel (`signals`; production passes
+/// [`stop_signals::arm`]) before ever mounting, take the unmounter
 /// (fact 3 — after `run(self)` consumes the session it is too late), spawn
 /// the session thread (fact 1's consequence — it needs its own OS thread
 /// because the mount's own is busy `block_on`ing `GrainFetch` calls from
@@ -4703,7 +4383,7 @@ fn arm_signals(
     clippy::too_many_lines,
     reason = "the daemon's lifecycle is ONE ordered sequence and its order is the \
               correctness property: take the unmounter before `run` consumes the session, \
-              arm both signal threads and WAIT for their readiness before the kernel mount \
+              arm the stop signals before the kernel mount \
               exists, then hand everything to `run_coordinator`. Splitting it would put a \
               function boundary between steps whose ordering is that property, so no one \
               piece would show a reader the order it depends on; the file takes this expect \
@@ -4732,10 +4412,7 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
     metrics: Option<granary_net::metrics_listener::Listener>,
     control_owner: u32,
     control_mode: granary_core::mount_control::Mode,
-    signals: impl FnOnce(
-        std::sync::mpsc::Sender<Exit>,
-        std::sync::mpsc::Sender<()>,
-    ) -> std::io::Result<()>,
+    signals: impl FnOnce(std::sync::mpsc::Sender<Exit>) -> std::io::Result<()>,
     #[cfg(feature = "conformance-breakage")] log: &mut dyn Write,
 ) -> MountOutcome {
     // Before the adapter, so `destroy` can say it is running. The daemon
@@ -4751,7 +4428,7 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
     };
     // `GranaryFs::new` verifies the snapshot it was handed admits no
     // looser a `readlink` bound than this adapter can serve. A refusal here
-    // is a pre-flight one — before the signal threads below are spawned and
+    // is a pre-flight one — before the stop signals are armed below and
     // before the kernel mount exists — so the early return below leaves nothing to
     // unwind. Dropping `backend` (and so the `MountSession` it owns) on this
     // path still closes the cache: `MountSession`'s `Drop`
@@ -4793,19 +4470,14 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
         emit_breakage_banner(breakage.name(), log);
     }
 
-    // The readiness handshake ([`spawn_signal_threads`]): both producers
-    // report before the kernel mount below exists.
-    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
-    if let Err(error) = signals(tx.clone(), ready_tx) {
+    // From here a stop signal asks the coordinator below, before the kernel
+    // mount exists.
+    if let Err(error) = signals(tx.clone()) {
         crate::terminal::write_line(format_args!(
-            "gran mount: nothing was mounted, because SIGHUP cannot be handled: {error}"
+            "gran mount: nothing was mounted, because SIGHUP, SIGINT and SIGTERM cannot be handled: {error}"
         ));
         return MountOutcome::RuntimeFailure;
     }
-
-    // Block until both signal threads have reported, before
-    // the kernel mount below is ever created.
-    await_signal_readiness(&ready_rx);
 
     // Resolved BEFORE `Session::new` below is even called: `Session::new`
     // takes `P: AsRef<Path>` and so does not consume `mountpoint`, but
@@ -4863,7 +4535,13 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
     ) else {
         return MountOutcome::RuntimeFailure;
     };
-    let mut fuser_session = match fuser::Session::new(fs, mountpoint, config) {
+    // If the handshake after the mount fails, this call also runs the helper
+    // that unmounts, within the same timeout.
+    let mounted = {
+        let _wait = stop_signals::HelperWait::start();
+        fuser::Session::new(fs, mountpoint, config)
+    };
+    let mut fuser_session = match mounted {
         Ok(s) => s,
         Err(e) => {
             if config.mount_options.contains(&fuser::MountOption::RW) {
@@ -4881,6 +4559,12 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
             return MountOutcome::RuntimeFailure;
         }
     };
+    let bind = bind.map(|bind| (bind, std::sync::Arc::new(fuser_session.notifier())));
+    // This shares fuser's mount slot. Session::run also takes it on drop,
+    // including on error or unwind, before SessionEnded reaches us. fuser
+    // offers no hook for checking the path on that route.
+    let mut unmounter = fuser_session.unmount_callable();
+    let fuser_session = UnmountOnDrop(Some(fuser_session));
     // Captured now, while the mount is fresh at the resolved path and before
     // the session serves, so that the end of the session can ask whether
     // THIS mount is still in the table wherever it has moved since. A failed
@@ -4929,8 +4613,8 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
         crate::terminal::write_line(format_args!("gran mount: control startup failed: {error}"));
         return MountOutcome::RuntimeFailure;
     }
-    if let Some(bind) = bind {
-        view.set_notifier(std::sync::Arc::new(fuser_session.notifier()));
+    if let Some((bind, notifier)) = bind {
+        view.set_notifier(notifier);
         if let Err(error) = bind(view) {
             granary_client::op_failed(
                 granary_client::OperationKind::Session,
@@ -4943,11 +4627,6 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
             return MountOutcome::RuntimeFailure;
         }
     }
-    // This shares fuser's mount slot. Session::run also takes it on drop,
-    // including on error or unwind, before SessionEnded reaches us. fuser
-    // offers no hook for checking the path on that route.
-    let mut unmounter = fuser_session.unmount_callable();
-
     // The shutdown thread's sender: the daemon keeps it, so the
     // coordinator's channel stays connected while the coordinator runs.
     let tx_shutdown = tx.clone();
@@ -4965,7 +4644,9 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
     // coordinator's `rx.recv()` forever.
     let session_thread = std::thread::spawn(move || {
         let _guard = SessionEndedGuard(tx);
-        fuser_session.run()
+        fuser_session
+            .into_inner()
+            .map_or(Ok(()), fuser::Session::run)
     });
 
     let engine = stop.as_ref().map(|(stop, _)| std::sync::Arc::clone(stop));
@@ -4997,7 +4678,16 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
             start: |trigger| start_shutdown(std::sync::Arc::clone(engine), tx_shutdown, trigger),
             expire: || engine.expire(),
         }),
-        || support_absence_after(support_presence.as_ref(), || unmounter.unmount(), listed),
+        || {
+            support_absence_after(
+                support_presence.as_ref(),
+                || {
+                    let _wait = stop_signals::HelperWait::start();
+                    unmounter.unmount()
+                },
+                listed,
+            )
+        },
         || {
             support_absence_after(
                 support_presence.as_ref(),

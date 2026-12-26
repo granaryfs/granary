@@ -1559,6 +1559,9 @@ impl OperatorDiagnostic {
             },
         }
     }
+    // This event and the five below about SIGINT or SIGTERM remain registered
+    // in `schemas::SITES`. Older support bundles can contain them, and
+    // `granary-core/src/support/bundle/records.rs` lists them in `TRACED_EVENTS`.
     /// gran mount: a signal-readiness report never arrived before `Session::new` (the producer thread ended before reporting, most likely a panic).
     #[must_use]
     pub fn gran_mount_a_signal_readiness_report_never_arrived_before() -> Self {

@@ -7,7 +7,7 @@
 //! test backend and a fake engine shutdown. In most rows the signal producer
 //! is replaced by the row, which sends `Exit::Signal` into the daemon's own
 //! channel instead of signalling the test process; the rows with real signals
-//! run the production producers in a process of their own.
+//! run the production producer in a process of their own.
 //!
 //! Linux only, and root only: each row returns early, printing `NOT
 //! EXECUTED`, when it cannot mount.
@@ -18,7 +18,7 @@ use granary_client::{ShutdownCause as C, ShutdownOutcome as O};
 use std::os::unix::{
     ffi::OsStringExt as _,
     fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _},
-    process::CommandExt as _,
+    process::{CommandExt as _, ExitStatusExt as _},
 };
 
 /// How long a row waits for the daemon before it names the hang.
@@ -653,25 +653,47 @@ fn control_owner_child() {
     assert_eq!((daemon.exited(), daemon.stop_begins()), expected);
 }
 
-/// The child of the rows with real signals: the production producers are armed
+/// The child of the rows with real signals: the production producer is armed
 /// by the serving body itself, before it mounts.
 fn signals_child(mode: &str, directory: &Path) {
     if mode != "unwatched" {
-        hangup::watch().unwrap();
+        stop_signals::watch().unwrap();
     }
-    let daemon = Daemon::start_with_signals(directory, mode == "read-only");
-    if mode == "unwatched" {
+    let daemon = Daemon::start_with_signals(directory, mode);
+    if matches!(mode, "unwatched" | "unbound" | "unbound-held-close") {
         assert_eq!(daemon.exited(), MountOutcome::RuntimeFailure);
         assert_eq!(daemon.stop_begins(), 0);
         return;
     }
     if mode != "early" {
         daemon.wait_mounted();
+        // The mount is listed before the call that makes it has returned. An
+        // answer comes from the session's own thread, so that call is over.
+        assert!(daemon.mountpoint.try_exists().unwrap());
         std::fs::write(directory.join("ready"), b"ready").unwrap();
     }
+    if mode == "broken" {
+        let marker = directory.join("waits");
+        std::thread::spawn(move || {
+            while !stop_signals::waits_for_helper() {
+                pause(std::time::Duration::from_millis(5));
+            }
+            std::fs::write(marker, b"waits").unwrap();
+        });
+    }
+    // A SIGINT or SIGTERM that came during the unmount ends the wait for the
+    // cache close. A SIGHUP does not.
+    let outcome = if matches!(mode, "cut" | "broken") {
+        MountOutcome::CacheCloseFailed
+    } else {
+        MountOutcome::Clean
+    };
     assert_eq!(
         (daemon.exited(), daemon.stop_begins()),
-        (MountOutcome::Clean, usize::from(mode != "read-only"))
+        (
+            outcome,
+            usize::from(!matches!(mode, "read-only" | "broken"))
+        )
     );
 }
 
@@ -746,7 +768,7 @@ fn daemon_linux_control_owner_credentials() {
     assert_eq!(cases, 2);
 }
 
-/// SIGTERM or SIGHUP to the process, also with an error output whose reader is
+/// Each stop signal to the process, also with an error output whose reader is
 /// gone, asks the engine to stop once and removes the kernel mount; a read-only
 /// mount has no engine to ask. The signals and the kernel mount are real. The
 /// kernel mount is read-only in every row, the engine is a fake and there is no
@@ -760,6 +782,7 @@ fn daemon_linux_real_signals_stop_the_engine_and_unmount() {
     let mut cases = 0;
     for (mode, signal, closed) in [
         ("signals-writable", "TERM", false),
+        ("signals-writable", "INT", false),
         ("signals-writable", "HUP", false),
         ("signals-writable", "HUP", true),
         ("signals-read-only", "HUP", false),
@@ -769,7 +792,7 @@ fn daemon_linux_real_signals_stop_the_engine_and_unmount() {
         std::fs::create_dir(&directory).unwrap();
         let files = ControlFiles::new(&directory.join("mnt"), 0);
         let mut command = owner_command(
-            signal_state_command(["default", "blocked", "none"]),
+            signal_state_command(["SIGHUP", "default", "blocked", "none"]),
             mode,
             &directory,
             0,
@@ -806,7 +829,7 @@ fn daemon_linux_real_signals_stop_the_engine_and_unmount() {
         );
         cases += 1;
     }
-    assert_eq!(cases, 4);
+    assert_eq!(cases, 5);
 }
 
 /// The lock and the socket that the daemon behind `target` keeps for `gran
@@ -831,21 +854,72 @@ impl Drop for ControlFiles {
     }
 }
 
-/// What a mount helper of the rows below does first: it writes down whether
-/// SIGHUP is blocked in it, and at `$HANGUP_STEP` it hangs up the whole
-/// process group twice, as a closing terminal can. Not a shell script: a shell
-/// can clear the signal mask that it inherits.
+/// In place of `fusermount3`: runs the real one and passes its descriptor on.
+/// It writes down which stop signals are blocked in it. At `$HELPER_STEP` it
+/// does what `$HELPER_DOES` says. `hang` waits for the file `$HELPER_LOG.go`
+/// before the real helper runs. With a file `$HELPER_LOG.stop` it ends without
+/// running it. It holds a lock on `$HELPER_LOG.runs` until it ends. A signal's
+/// name sends that signal twice to the whole process group, as a terminal can:
+/// for the mount when the kernel mount exists, but the daemon does not have its
+/// descriptor yet, and for the unmount before the real helper runs. After each
+/// one it waits until the daemon has acted on it, so the two never count as
+/// one, and both come before the helper's work is done. Not a shell script: a
+/// shell can clear the signal mask that it inherits.
 const HELPER: &str = r#"#!/usr/bin/env -S python3 -I
-import os, signal, sys
+import fcntl, os, signal, socket, subprocess, sys, time
 
+# Python replaces the default action of this one.
+signal.signal(signal.SIGINT, signal.SIG_DFL)
 step = "unmount" if "-u" in sys.argv else "mount"
-blocked = signal.SIGHUP in signal.pthread_sigmask(signal.SIG_BLOCK, [])
-with open(f"{os.environ['HELPER_LOG']}.{step}", "a") as log:
-    print(int(blocked), file=log)
-if step == os.environ["HANGUP_STEP"]:
-    os.killpg(0, signal.SIGHUP)
-    os.killpg(0, signal.SIGHUP)
-os.execvp("fusermount3", ["fusermount3", *sys.argv[1:]])
+does = os.environ["HELPER_DOES"] if step == os.environ["HELPER_STEP"] else ""
+prefix = os.environ["HELPER_LOG"]
+runs = open(f"{prefix}.runs")
+fcntl.flock(runs, fcntl.LOCK_SH)
+blocked = signal.pthread_sigmask(signal.SIG_BLOCK, [])
+with open(f"{prefix}.{step}", "a") as log:
+    print(*(int(stop in blocked) for stop in (1, 2, 15)), file=log)
+
+# The thread that takes the signals shows them as open while it waits. If none
+# is pending then, it has acted on every one that was sent before.
+def acted(task):
+    try:
+        with open(f"/proc/{os.getppid()}/task/{task}/status") as status:
+            fields = dict(line.split(":", 1) for line in status)
+    except OSError:
+        return False
+    held = int(fields["ShdPnd"], 16) | int(fields["SigBlk"], 16)
+    stops = sum(1 << (stop - 1) for stop in (1, 2, 15))
+    return fields["Name"].strip() == "stop-signals" and not held & stops
+
+def interrupt():
+    for _ in range(2 if does.startswith("SIG") else 0):
+        os.killpg(0, signal.Signals[does])
+        while not any(map(acted, os.listdir(f"/proc/{os.getppid()}/task"))):
+            if os.path.exists(f"{prefix}.stop"):
+                sys.exit(1)
+            time.sleep(0.01)
+
+if does == "hang":
+    open(f"{prefix}.hangs", "w").close()
+    while not any(os.path.exists(f"{prefix}.{end}") for end in ("go", "stop")):
+        time.sleep(0.01)
+if os.path.exists(f"{prefix}.stop"):
+    sys.exit(1)
+real = ["fusermount3", *sys.argv[1:]]
+if step == "unmount":
+    interrupt()
+    sys.exit(subprocess.run(real).returncode)
+outer = socket.socket(fileno=int(os.environ["_FUSE_COMMFD"]))
+ours, theirs = socket.socketpair()
+child = subprocess.Popen(real, pass_fds=[theirs.fileno()],
+                         env={**os.environ, "_FUSE_COMMFD": str(theirs.fileno())})
+theirs.close()
+data, descriptors, _, _ = socket.recv_fds(ours, 16, 1)
+code = child.wait()
+interrupt()
+if descriptors:
+    socket.send_fds(outer, [data], descriptors)
+sys.exit(code)
 "#;
 
 /// An unprivileged daemon in a process group of its own, whose mount helpers
@@ -861,7 +935,9 @@ struct HelperRow {
 impl HelperRow {
     const UID: u32 = 65534;
 
-    fn start(mode: &str, step: &str) -> Self {
+    /// The helper `does` something at `step`; `timeout` is how many seconds the
+    /// daemon waits for one before a signal ends it.
+    fn start(mode: &str, step: &str, does: &str, timeout: Option<u64>) -> Self {
         let scratch = crate::tests::ScratchDir::new();
         let directory = scratch.0.join("daemon");
         std::fs::create_dir(&directory).unwrap();
@@ -872,9 +948,12 @@ impl HelperRow {
         let helper = scratch.0.join("helper");
         std::fs::write(&helper, HELPER).unwrap();
         std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let runs = scratch.0.join("helper.runs");
+        std::fs::write(&runs, b"").unwrap();
+        std::fs::set_permissions(&runs, std::fs::Permissions::from_mode(0o644)).unwrap();
         let runtime = UserRuntime::new(Self::UID);
         let mut command = owner_command(
-            signal_state_command(["default", "blocked", "none"]),
+            signal_state_command(["SIGHUP", "default", "blocked", "none"]),
             mode,
             &directory,
             Self::UID,
@@ -882,8 +961,12 @@ impl HelperRow {
         command
             .env("FUSERMOUNT_PATH", &helper)
             .env("HELPER_LOG", &helper)
-            .env("HANGUP_STEP", step)
+            .env("HELPER_STEP", step)
+            .env("HELPER_DOES", does)
             .process_group(0);
+        if let Some(timeout) = timeout {
+            command.env("HELPER_TIMEOUT", timeout.to_string());
+        }
         let target = directory.join("mnt");
         Self {
             files: ControlFiles::new(&target, Self::UID),
@@ -896,13 +979,53 @@ impl HelperRow {
         }
     }
 
-    /// Whether SIGHUP was blocked in each helper run at `step`.
-    fn blocked(&self, step: &str) -> Vec<bool> {
+    /// Which of SIGHUP, SIGINT and SIGTERM were blocked in each helper run at
+    /// `step`.
+    fn blocked(&self, step: &str) -> Vec<String> {
         std::fs::read_to_string(self.scratch.0.join(format!("helper.{step}")))
             .unwrap_or_default()
             .lines()
-            .map(|line| line == "1")
+            .map(str::to_owned)
             .collect()
+    }
+
+    /// Wait for the file `name` of this row, then send `signal` to the daemon.
+    fn signal_at(&mut self, name: &str, signal: &str) {
+        let child = self.child.child.as_mut().unwrap();
+        wait_owner_ready(child, &self.scratch.0.join(name));
+        send_signal(signal, child.0.id());
+    }
+
+    /// Wait until the daemon has acted on every stop signal sent to it, and
+    /// check that none has ended it.
+    fn assert_waits_on(&mut self, row: &str) {
+        let child = self.child.child.as_mut().unwrap();
+        let tasks = format!("/proc/{}/task", child.0.id());
+        let stops = [libc::SIGHUP, libc::SIGINT, libc::SIGTERM];
+        // As in `HELPER`: open and not pending in the thread that takes them.
+        let acted = |task: std::io::Result<std::fs::DirEntry>| {
+            let path = task.ok()?.path().join("status");
+            let status = stop_signals::read_status(path.to_str()?).ok()?;
+            let held = stop_signals::mask_of(&status, "ShdPnd:").ok()?
+                | stop_signals::mask_of(&status, "SigBlk:").ok()?;
+            Some(
+                status.starts_with("Name:\tstop-signals\n")
+                    && !stops
+                        .iter()
+                        .any(|&signal| stop_signals::holds(held, signal)),
+            )
+        };
+        for _ in 0..3000 {
+            let ended = child.0.try_wait().unwrap();
+            assert!(ended.is_none(), "{row}: a signal ended it: {ended:?}");
+            if std::fs::read_dir(&tasks)
+                .is_ok_and(|mut tasks| tasks.any(|task| acted(task) == Some(true)))
+            {
+                return;
+            }
+            pause(std::time::Duration::from_millis(10));
+        }
+        panic!("{row}: the daemon did not act on its signals within 30 s");
     }
 
     fn end(&mut self) -> std::process::ExitStatus {
@@ -916,44 +1039,204 @@ impl HelperRow {
     }
 }
 
-/// A SIGHUP to the whole process group, twice, from the helper of an
-/// unprivileged daemon just before it becomes the real `fusermount3`: the
-/// helper still mounts or unmounts, and no mount stays behind.
-#[test]
-fn daemon_linux_group_hangup_spares_the_mount_helpers() {
-    if !require_root("daemon_linux_group_hangup_spares_the_mount_helpers") {
-        return;
-    }
-    for (mode, step) in [("signals-early", "mount"), ("signals-writable", "unmount")] {
-        let mut row = HelperRow::start(mode, step);
-        if step == "unmount" {
-            let ready = row.scratch.0.join("daemon/ready");
-            let child = row.child.child.as_mut().unwrap();
-            wait_owner_ready(child, &ready);
-            send_signal("HUP", child.0.id());
+impl Drop for HelperRow {
+    fn drop(&mut self) {
+        // A helper that hangs outlives its daemon. None may mount after the
+        // unmount below, or look for its files after they are gone.
+        let _ = std::fs::write(self.scratch.0.join("helper.stop"), b"");
+        drop(self.child.child.take());
+        let poll = std::time::Duration::from_millis(10);
+        let ended = std::fs::File::open(self.scratch.0.join("helper.runs")).is_ok_and(|runs| {
+            (0..HANG.as_millis() / poll.as_millis()).any(|_| {
+                let ended = runs.try_lock().is_ok();
+                if !ended {
+                    pause(poll);
+                }
+                ended
+            })
+        });
+        let _ = granary_fuse::detach_unmount(&self.child.target);
+        let removed = std::fs::remove_dir_all(&self.scratch.0);
+        // A second panic would hide the first.
+        if !std::thread::panicking() {
+            assert!(ended, "a mount helper of {:?} did not end", self.scratch.0);
+            removed.unwrap();
         }
-        let status = row.end();
-        assert!(status.success(), "{step}: {status}");
-        assert_eq!(
-            (row.blocked("mount"), row.blocked("unmount"), row.mounted()),
-            (vec![true], vec![true], false),
-            "{step}: (SIGHUP blocked in each mount helper, in each unmount helper, mounted)"
-        );
-        assert!(
-            row.files.0[0].exists(),
-            "the daemon's lock has another name"
-        );
     }
 }
 
-/// If SIGHUP cannot be taken over, the serving body refuses before it creates
-/// a kernel mount: no mount helper ever runs.
+/// A stop signal to the whole process group, twice, while an unprivileged
+/// daemon's helper mounts or unmounts: the helper still does its work, and no
+/// mount stays behind. The rows where the helper sends nothing are the control.
 #[test]
-fn daemon_linux_refused_hangup_never_mounts() {
-    if !require_root("daemon_linux_refused_hangup_never_mounts") {
+fn daemon_linux_group_signals_spare_the_mount_helpers() {
+    if !require_root("daemon_linux_group_signals_spare_the_mount_helpers") {
         return;
     }
-    let mut row = HelperRow::start("signals-unwatched", "none");
+    let mut rows = 0;
+    for signal in ["SIGHUP", "SIGINT", "SIGTERM"] {
+        let unmounting = if signal == "SIGHUP" {
+            "signals-writable"
+        } else {
+            "signals-cut"
+        };
+        for (mode, step) in [
+            ("signals-writable", "none"),
+            ("signals-early", "mount"),
+            (unmounting, "unmount"),
+        ] {
+            // No row waits for this timeout.
+            let mut row = HelperRow::start(mode, step, signal, Some(3600));
+            if step != "mount" {
+                row.signal_at("daemon/ready", &signal[3..]);
+            }
+            let status = row.end();
+            assert!(status.success(), "{signal} {step}: {status}");
+            let all = || vec!["1 1 1".to_owned()];
+            assert_eq!(
+                (row.blocked("mount"), row.blocked("unmount"), row.mounted()),
+                (all(), all(), false),
+                "{signal} {step}: (blocked in each mount helper, in each unmount helper, mounted)"
+            );
+            assert!(
+                row.files.0[0].exists(),
+                "the daemon's lock has another name"
+            );
+            rows += 1;
+        }
+    }
+    assert_eq!(rows, 9);
+}
+
+/// A helper that hangs keeps the daemon until the timeout: an earlier signal
+/// waits, and when the helper goes on the daemon removes the mount and stops,
+/// without the wait for the cache close if the signal was a second one. A later
+/// SIGINT or SIGTERM ends the daemon, and a SIGHUP still waits. The helper of
+/// `early-return` unmounts because a step after the mount failed. If the helper
+/// hangs in an unmount, the kernel mount then stays listed.
+#[test]
+fn daemon_linux_a_late_signal_ends_a_wait_for_a_hanging_helper() {
+    if !require_root("daemon_linux_a_late_signal_ends_a_wait_for_a_hanging_helper") {
+        return;
+    }
+    let mut rows = 0;
+    for step in ["mount", "unmount", "early-return"] {
+        for (timeout, signal, ended) in [
+            (3600, "INT", None),
+            (0, "HUP", None),
+            (0, "INT", Some(libc::SIGINT)),
+            (0, "TERM", Some(libc::SIGTERM)),
+        ] {
+            let mode = match (step, signal) {
+                ("mount", _) => "signals-early",
+                ("early-return", _) => "signals-unbound",
+                (_, "HUP") => "signals-writable",
+                _ => "signals-cut",
+            };
+            let at = if step == "mount" { step } else { "unmount" };
+            let mut row = HelperRow::start(mode, at, "hang", Some(timeout));
+            if step == "unmount" {
+                row.signal_at("daemon/ready", "TERM");
+            }
+            row.signal_at("helper.hangs", signal);
+            if ended.is_none() {
+                row.assert_waits_on(&format!("{step} {signal}"));
+                std::fs::write(row.scratch.0.join("helper.go"), b"").unwrap();
+            }
+            let status = row.end();
+            assert_eq!(
+                (status.success(), status.signal(), row.mounted()),
+                (ended.is_none(), ended, ended.is_some() && step != "mount"),
+                "{step} {signal}, timeout {timeout}: (success, signal, mounted)"
+            );
+            rows += 1;
+        }
+    }
+    assert_eq!(rows, 12);
+}
+
+/// A failed bind unmounts before a held cache close. With a zero helper
+/// timeout, SIGTERM would end the daemon if the helper wait covered the close.
+#[test]
+fn daemon_linux_failed_start_unmounts_before_a_held_cache_close() {
+    if !require_root("daemon_linux_failed_start_unmounts_before_a_held_cache_close") {
+        return;
+    }
+    let mut row = HelperRow::start("signals-unbound-held-close", "none", "", Some(0));
+    row.signal_at("daemon/closing", "TERM");
+    row.assert_waits_on("cache close after failed start");
+    assert_eq!(row.blocked("unmount"), ["1 1 1"]);
+    assert!(!row.mounted(), "the cache close began before unmount");
+    std::fs::write(row.scratch.0.join("daemon/close.go"), b"").unwrap();
+    let status = row.end();
+    assert!(status.success(), "{status}");
+}
+
+/// The session's own thread can wait for a helper that hangs too: after an
+/// external unmount, and after its connection broke while the mount stays. One
+/// signal does not end the daemon then, and a later one does: at once in the
+/// first case, where the main thread still reads its signals, and after the
+/// timeout in the second, where it waits for the same mount. The daemon is
+/// read-only, so no shutdown of an engine takes the second signal.
+#[test]
+fn daemon_linux_signals_end_a_wait_for_the_sessions_own_helper() {
+    if !require_root("daemon_linux_signals_end_a_wait_for_the_sessions_own_helper") {
+        return;
+    }
+    let mut rows = 0;
+    for (broken, timeout, ended) in [
+        (false, 3600, true),
+        (false, 0, true),
+        (true, 3600, false),
+        (true, 0, true),
+    ] {
+        let mut row = HelperRow::start("signals-broken", "unmount", "hang", Some(timeout));
+        let child = row.child.child.as_mut().unwrap();
+        wait_owner_ready(child, &row.scratch.0.join("daemon/ready"));
+        if broken {
+            let mounts = mount_table::control_mounts(&row.child.target).unwrap();
+            let connection = mounts.first().unwrap().key.fuse_minor;
+            std::fs::write(format!("/sys/fs/fuse/connections/{connection}/abort"), b"1").unwrap();
+        } else {
+            granary_fuse::detach_unmount(&row.child.target).unwrap();
+        }
+        row.signal_at("helper.hangs", "TERM");
+        let name = format!("broken={broken}, timeout {timeout}");
+        row.assert_waits_on(&name);
+        if broken {
+            let child = row.child.child.as_mut().unwrap();
+            wait_owner_ready(child, &row.scratch.0.join("daemon/waits"));
+        } else {
+            // Nothing shows that the main thread goes on waiting. This gives a
+            // daemon that ends on one signal the time to do so.
+            pause(std::time::Duration::from_millis(200));
+            row.assert_waits_on(&name);
+        }
+        send_signal("TERM", row.child.child.as_ref().unwrap().0.id());
+        if !ended {
+            row.assert_waits_on(&name);
+            std::fs::write(row.scratch.0.join("helper.go"), b"").unwrap();
+        }
+        let status = row.end();
+        let by_signal = (broken && ended).then_some(libc::SIGTERM);
+        assert_eq!(
+            (status.success(), status.signal(), row.mounted()),
+            (by_signal.is_none(), by_signal, by_signal.is_some()),
+            "broken={broken}, timeout {timeout}: (success, signal, mounted)"
+        );
+        rows += 1;
+    }
+    assert_eq!(rows, 4);
+}
+
+/// If the stop signals cannot be taken over, the serving body refuses before
+/// it creates a kernel mount: no mount helper ever runs.
+#[test]
+fn daemon_linux_refused_signals_never_mount() {
+    if !require_root("daemon_linux_refused_signals_never_mount") {
+        return;
+    }
+    let mut row = HelperRow::start("signals-unwatched", "none", "", None);
     let status = row.end();
     assert!(status.success(), "{status}");
     assert_eq!(
@@ -1066,16 +1349,22 @@ impl Daemon {
         Self::start_with_support_root(answer, held, close_delay, scratch, support_root)
     }
 
-    /// The fake engine with the production signal producers; the caller waits
-    /// for the mount itself. Read-only, it has no engine.
-    fn start_with_signals(directory: &Path, read_only: bool) -> Self {
+    /// The fake engine with the production signal producer; the caller waits
+    /// for the mount itself. `read-only` and `broken`, it has no engine;
+    /// `unbound` and `unbound-held-close` fail the bind after mounting. The
+    /// latter also lets the parent hold the cache close.
+    fn start_with_signals(directory: &Path, mode: &str) -> Self {
         Self::start_fake(
             committed(),
             false,
             std::time::Duration::ZERO,
             crate::tests::ScratchDir(directory.to_path_buf()),
             None,
-            Some(read_only),
+            Some((
+                matches!(mode, "read-only" | "broken"),
+                matches!(mode, "unbound" | "unbound-held-close"),
+            )),
+            (mode == "unbound-held-close").then(|| directory.to_path_buf()),
         )
     }
 
@@ -1086,18 +1375,20 @@ impl Daemon {
         scratch: crate::tests::ScratchDir,
         support_root: Option<PathBuf>,
     ) -> Self {
-        Self::start_fake(answer, held, close_delay, scratch, support_root, None)
+        Self::start_fake(answer, held, close_delay, scratch, support_root, None, None)
     }
 
-    /// `real_signals` arms the production producers and says whether the mount
-    /// is read-only.
+    /// Starts a daemon with the test backend and shutdown engine.
+    /// `real_signals` arms the production producer and says whether the mount
+    /// is read-only and whether its view cannot be bound.
     fn start_fake(
         answer: granary_client::ShutdownReport,
         held: bool,
         close_delay: std::time::Duration,
         scratch: crate::tests::ScratchDir,
         support_root: Option<PathBuf>,
-        real_signals: Option<bool>,
+        real_signals: Option<(bool, bool)>,
+        close_gate: Option<PathBuf>,
     ) -> Self {
         let mountpoint = scratch.0.join("mnt");
         std::fs::create_dir_all(&mountpoint).unwrap();
@@ -1128,7 +1419,7 @@ impl Daemon {
             support,
             real_signals.is_some(),
             move |serving| {
-                let read_only = real_signals == Some(true);
+                let (read_only, unbound) = real_signals.unwrap_or_default();
                 let snapshot = empty_mount_snapshot(true, 12345).unwrap();
                 let args = parse_mount(&mount_argv(&["--trust-server"])).unwrap();
                 let store =
@@ -1136,6 +1427,7 @@ impl Daemon {
                 DaemonSetup {
                     backend: LiveBackend {
                         close_delay,
+                        close_gate,
                         ..LiveBackend::default()
                     },
                     snapshot,
@@ -1149,6 +1441,9 @@ impl Daemon {
                     },
                     bind: Some(Box::new(move |_| {
                         let _ = serving.send(());
+                        if unbound {
+                            return Err(granary_client::CoordinationError::Refused("fixture"));
+                        }
                         Ok(())
                     })),
                     stop: (!read_only).then_some(engine as std::sync::Arc<dyn DaemonStop>),
@@ -1257,7 +1552,6 @@ impl Daemon {
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
         std::thread::spawn(move || {
             let _dispatch = tracing::dispatcher::set_default(&dispatch);
-            let setup = setup(serving);
             let DaemonSetup {
                 backend,
                 snapshot,
@@ -1269,7 +1563,7 @@ impl Daemon {
                 store,
                 mode,
                 keepalive,
-            } = setup;
+            } = setup(serving);
             let outcome = run_fuse_daemon(
                 backend,
                 snapshot,
@@ -1286,14 +1580,18 @@ impl Daemon {
                 None,
                 owner,
                 mode,
-                move |tx, ready| {
+                move |tx| {
                     let _ = give.send(tx.clone());
-                    if real_signals {
-                        return arm_signals(tx, ready);
+                    if !real_signals {
+                        return Ok(());
                     }
-                    let _ = ready.send(());
-                    let _ = ready.send(());
-                    Ok(())
+                    match std::env::var("HELPER_TIMEOUT") {
+                        Ok(seconds) => stop_signals::arm_with_helper_timeout(
+                            std::time::Duration::from_secs(seconds.parse().unwrap()),
+                            tx,
+                        ),
+                        Err(_) => stop_signals::arm(tx),
+                    }
                 },
                 #[cfg(feature = "conformance-breakage")]
                 &mut Vec::new(),

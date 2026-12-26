@@ -940,16 +940,44 @@ lock. Stalled local I/O can delay closing the store to mutations or keep the
 sync worker blocked during daemon exit.
 
 `SIGHUP`, which a closed terminal or a lost SSH session can send to a foreground
-mount, starts the same shutdown, for a read-only mount too. It never stops a
-shutdown that is already running; send `SIGTERM` or `SIGINT` for that. While the
-mount command still prepares the mount, `SIGHUP` ends it at once. Shortly before
-it creates the mount this changes: a `SIGHUP` that it handles from then on, also
-one that arrived a moment earlier, lets the mount start and then shuts it down
-cleanly. Several that arrive together can count as one. The
-same holds if the mount was started with `SIGHUP` blocked. A mount that was
-started with `SIGHUP` ignored, for example with `nohup`, keeps ignoring it and
-stays mounted. A mount that cannot find out whether `SIGHUP` is ignored, or
-cannot take it over, refuses to start.
+mount, starts the same shutdown. It never stops a shutdown that is already
+running; send `SIGTERM` or `SIGINT` for that. The three signals work the same
+way for a read-only mount.
+
+While the mount command still prepares the mount, each of the three signals ends
+it at once. Shortly before it creates the mount this changes: a signal that it
+handles from then on, also one that arrived a moment earlier, lets the mount
+start and then shuts it down cleanly. Several that arrive together can count as
+one. The same holds if the mount was started with these signals blocked.
+
+A mount that was started with `SIGHUP` ignored, for example with `nohup`, keeps
+ignoring it and stays mounted. An ignored `SIGINT` or `SIGTERM` does not end the
+preparation, but stops the mount later all the same: a script that starts
+`gran mount … &` has `SIGINT` ignored, and `kill -INT` must still reach it. A
+mount that cannot find out which signals are ignored, or cannot take the three
+over, refuses to start.
+
+Ctrl-C and a closed terminal signal the helper program `fusermount3` too, which
+mounts and unmounts for a user who is not root. It inherits the blocked signals,
+so it finishes its work. The mount command waits for that helper. If the helper
+hangs, a `SIGINT` or `SIGTERM` that arrives after ten seconds of that wait ends
+the command at once; one that arrived earlier only waits, so send it again. If
+startup fails after the FUSE handshake but before the daemon starts
+serving, the unmount gets its own ten seconds. The cache closes after the
+unmount attempt, outside that wait.
+
+If something else unmounted the mount, or its connection broke, the helper can
+hang before you stop the command. The first signal then only starts the
+shutdown. If the mount is gone, the next `SIGINT` or `SIGTERM` after that
+shutdown ends the command. If the mount is still listed, the command waits for
+the helper from then on. A `SIGINT` or `SIGTERM` that arrives after ten seconds
+of that wait ends the command.
+
+When such a wait ends the command, it ends by that signal, or with exit code 130
+or 143 if the signal was ignored or the command is the first process of a
+container. The helper can still run then, and the mount can stay listed without
+a process that serves it, as after `SIGKILL`. See
+[Recovering a wedged mount](#recovering-a-wedged-mount).
 
 When a writable daemon exits it prints one status line to standard error (the
 journal, under systemd). The table shows its data outcome; every line also names

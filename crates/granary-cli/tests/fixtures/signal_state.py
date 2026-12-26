@@ -1,29 +1,34 @@
 # SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 # SPDX-License-Identifier: Apache-2.0
-"""Run a command with a chosen SIGHUP state, whatever this process inherited.
+"""Run a command with a chosen state of one signal, whatever this process inherited.
 
-signal_state.py <default|ignored> <open|blocked> <none|process|thread> <command>...
+signal_state.py <signal> <default|ignored> <open|blocked> <none|process|thread> <command>...
 
-The third word leaves a SIGHUP pending for the process or for its one thread.
+The other two stop signals have their default action; all three are blocked or
+not. The fourth word leaves the signal pending for the process or for its one
+thread.
 """
 
 import os
 import signal
 import sys
 
-action, mask, pending, *command = sys.argv[1:]
-hangup = {signal.SIGHUP}
+name, action, mask, pending, *command = sys.argv[1:]
+chosen = signal.Signals[name]
 wanted = {"default": signal.SIG_DFL, "ignored": signal.SIG_IGN}[action]
-blocked = {"open": False, "blocked": True}[mask]
-signal.signal(signal.SIGHUP, wanted)
-signal.pthread_sigmask(signal.SIG_BLOCK if blocked else signal.SIG_UNBLOCK, hangup)
-state = (signal.getsignal(signal.SIGHUP), signal.pthread_sigmask(signal.SIG_BLOCK, []))
-if state[0] != wanted or (signal.SIGHUP in state[1]) != blocked:
-    sys.exit(f"SIGHUP state is {state}")
+stops = {signal.SIGHUP, signal.SIGINT, signal.SIGTERM}
+blocked = {"open": set(), "blocked": stops}[mask]
+for stop in stops:
+    signal.signal(stop, wanted if stop == chosen else signal.SIG_DFL)
+signal.pthread_sigmask(signal.SIG_UNBLOCK, stops)
+signal.pthread_sigmask(signal.SIG_BLOCK, blocked)
+state = (signal.getsignal(chosen), signal.pthread_sigmask(signal.SIG_BLOCK, []) & stops)
+if state != (wanted, blocked):
+    sys.exit(f"{name} state is {state}")
 {
     "none": lambda: None,
-    "process": lambda: os.kill(os.getpid(), signal.SIGHUP),
-    "thread": lambda: signal.raise_signal(signal.SIGHUP),
+    "process": lambda: os.kill(os.getpid(), chosen),
+    "thread": lambda: signal.raise_signal(chosen),
 }[pending]()
 # Python ignores these two; the command must not inherit that.
 signal.signal(signal.SIGPIPE, signal.SIG_DFL)

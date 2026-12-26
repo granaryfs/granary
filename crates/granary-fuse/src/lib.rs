@@ -87,8 +87,8 @@ pub use source::{
 pub use test_support::within_wall_bound;
 #[cfg(target_os = "linux")]
 pub use unmount::{
-    DetachOutcome, FusermountAttempt, FusermountOutcome, UnmountError, detach_unmount,
-    detach_unmount_with_retry_check,
+    DetachOutcome, FUSERMOUNT_TIMEOUT, FusermountAttempt, FusermountOutcome, UnmountError,
+    detach_unmount, detach_unmount_with_retry_check,
 };
 
 // Engine items are imported in the files that need them, under those

@@ -12,20 +12,14 @@
 //! file sits at `src/tests.rs` rather than under one — the form
 //! `granary-net/src/tests.rs` already takes.
 //!
-//! **The binary's two test bodies live here, out of line.** No second crate
+//! **The binary's test body lives here, out of line.** No second crate
 //! root shares this `src/`, so the `src/tests.rs` path is unambiguously this
 //! bin's.
-//!
-//! The second body, `tokio_signal_feature`, is a leaf beneath
-//! this one at `src/tests/tokio_signal_feature.rs`, not a second sibling
-//! declaration in the parent.
 #![cfg(test)]
 #![expect(
     clippy::disallowed_methods,
     reason = "test module: fixtures use bare fs calls on their own scratch directories and pinned executable; disallowed_methods has no allow-in-tests knob"
 )]
-
-mod tokio_signal_feature;
 
 pub(crate) mod observability_scan;
 

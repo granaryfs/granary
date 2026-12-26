@@ -59,27 +59,27 @@ pub(crate) fn change_mask(how: libc::c_int, set: &libc::sigset_t) -> io::Result<
 }
 
 /// Wait for one signal of `set`, which the caller blocks in every thread first,
-/// and take it.
+/// take it and answer its number.
 /// # Errors
 /// The system refuses the wait.
 #[cfg(target_os = "linux")]
-pub(crate) fn take(set: &libc::sigset_t) -> io::Result<()> {
+pub(crate) fn take(set: &libc::sigset_t) -> io::Result<libc::c_int> {
     take_within(set, None)
 }
 
 /// Take one signal of `set`, which the caller blocks first, if one is already
-/// waiting. Whether there was one.
+/// waiting, and answer its number.
 /// # Errors
 /// The system refuses the call.
 #[cfg(target_os = "linux")]
-pub(crate) fn take_pending(set: &libc::sigset_t) -> io::Result<bool> {
+pub(crate) fn take_pending(set: &libc::sigset_t) -> io::Result<Option<libc::c_int>> {
     let at_once = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
     };
     match take_within(set, Some(&at_once)) {
-        Ok(()) => Ok(true),
-        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(false),
+        Ok(signal) => Ok(Some(signal)),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
         Err(error) => Err(error),
     }
 }
@@ -91,14 +91,15 @@ pub(crate) fn take_pending(set: &libc::sigset_t) -> io::Result<bool> {
     unsafe_code,
     reason = "take a blocked signal, which has no safe call that reports a refusal"
 )]
-fn take_within(set: &libc::sigset_t, timeout: Option<&libc::timespec>) -> io::Result<()> {
+fn take_within(set: &libc::sigset_t, timeout: Option<&libc::timespec>) -> io::Result<libc::c_int> {
     let timeout = timeout.map_or(std::ptr::null(), std::ptr::from_ref);
     loop {
         // SAFETY: sigtimedwait reads the initialized set and the timeout for
         // the call only. A null timeout means none, and with a null information
         // pointer it writes nothing.
-        if unsafe { libc::sigtimedwait(&raw const *set, std::ptr::null_mut(), timeout) } != -1 {
-            return Ok(());
+        let signal = unsafe { libc::sigtimedwait(&raw const *set, std::ptr::null_mut(), timeout) };
+        if signal != -1 {
+            return Ok(signal);
         }
         let error = io::Error::last_os_error();
         if error.kind() != io::ErrorKind::Interrupted {
