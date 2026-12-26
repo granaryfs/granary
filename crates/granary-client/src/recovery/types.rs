@@ -409,6 +409,24 @@ impl PublicationResult {
         )
     }
 
+    /// The refusal for a publication that recovery could not land: the
+    /// construction workspace if the merge exceeded it, otherwise
+    /// `RecoveryPublicationUnresolved`.
+    pub(crate) fn unresolved_error(&self) -> crate::CoordinationError {
+        // The refusal itself, or as the publication journal reports it. The
+        // whole text is compared, because a remote's error text can end
+        // with any words.
+        let exhausted = matches!(
+            self.diagnostic.as_deref(),
+            Some("SyncWorkspaceExhausted" | "publication journal: journal: SyncWorkspaceExhausted")
+        );
+        crate::CoordinationError::Refused(if exhausted {
+            "SyncWorkspaceExhausted"
+        } else {
+            "RecoveryPublicationUnresolved"
+        })
+    }
+
     /// Construct a result without a retained observation record.
     #[must_use]
     pub fn new(

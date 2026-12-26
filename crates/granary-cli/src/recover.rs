@@ -14,9 +14,9 @@ use crate::{
     terminal,
 };
 use granary_client::{
-    ClientEvent, LocalReport, LogPaths, OverlayConfig, OverlayDisk, PublishRoute, RecoveryCommand,
-    RecoveryCommandError, RecoveryConflictInventory, RecoveryOutcome, Store,
-    open_publish_route_with_client_credential,
+    ClientEvent, CoordinationError, LocalReport, LogPaths, OverlayConfig, OverlayDisk,
+    PublishRoute, RecoveryCommand, RecoveryCommandError, RecoveryConflictInventory,
+    RecoveryOutcome, Store, open_publish_route_with_client_credential,
     publication_config::{CredentialContext, publication_scope},
 };
 use granary_core::{encoding::hex, retained_submission::Scope, rng::ProcessRng, root::VolumeName};
@@ -279,6 +279,22 @@ impl RecoverArgs {
         writer: [u8; 16],
         recorded: Option<(&str, &[SpkiPin], &CredentialContext)>,
     ) -> Result<String, &'static str> {
+        self.retry_command_with_workspace(
+            logging,
+            writer,
+            recorded,
+            self.construction_workspace_bytes,
+        )
+    }
+
+    /// Renders a consent-free retry using the supplied construction workspace.
+    fn retry_command_with_workspace(
+        &self,
+        logging: &crate::logging::Flags,
+        writer: [u8; 16],
+        recorded: Option<(&str, &[SpkiPin], &CredentialContext)>,
+        workspace_bytes: u64,
+    ) -> Result<String, &'static str> {
         let (endpoint, pins, context) = match recorded {
             Some((endpoint, pins, context)) => (endpoint, pins, Some(context)),
             None => (
@@ -299,7 +315,7 @@ impl RecoverArgs {
             self.configuration.certificate.as_deref(),
             self.configuration.key.as_deref(),
             self.configuration.publishers.explicit_keys(),
-            self.construction_workspace_bytes,
+            workspace_bytes,
             self.overlay_cap_bytes,
             self.explicit_workspace_default,
             self.explicit_overlay_cap_default,
@@ -313,18 +329,36 @@ impl RecoverArgs {
     }
 }
 
-/// Renders the retry for a refusal that this store can get past once the
-/// printed remedy is done. The retry carries no consent.
-fn retry_advice(error: &str, args: &RecoverArgs) -> Option<String> {
-    if !matches!(
-        error,
-        "intent refused: RecoveryJournalBlocked" | "intent refused: IntentFreshInstanceRequired"
-    ) {
-        return None;
-    }
+/// Reports workspace exhaustion and returns any applicable retry or input remedy.
+fn retry_advice(error: &RecoverRunError, error_text: &str, args: &RecoverArgs) -> Option<String> {
+    let (workspace, larger) = match (error, error_text) {
+        (
+            RecoverRunError::Command(RecoveryCommandError::Coordination(
+                CoordinationError::Refused("SyncWorkspaceExhausted"),
+            )),
+            _,
+        ) => {
+            let (sentence, larger) =
+                crate::attach::construction_workspace_diagnostic(args.construction_workspace_bytes);
+            terminal::write_line(format_args!("{sentence}"));
+            (larger?.checked_mul(1_048_576)?, larger)
+        }
+        (
+            _,
+            "intent refused: RecoveryJournalBlocked"
+            | "intent refused: IntentFreshInstanceRequired",
+        ) => (args.construction_workspace_bytes, None),
+        _ => return None,
+    };
     let next = args
-        .retry_command(&args.logging, args.writer, None)
-        .unwrap_or_else(|input| terminal::command_input_remedy("gran recover", input));
+        .retry_command_with_workspace(&args.logging, args.writer, None, workspace)
+        .unwrap_or_else(|input| {
+            if let Some(mib) = larger {
+                crate::attach::construction_workspace_input_remedy("gran recover", input, mib)
+            } else {
+                terminal::command_input_remedy("gran recover", input)
+            }
+        });
     Some(match args.consent_notice() {
         Some(notice) => format!("{notice}\n{next}"),
         None => next,
@@ -407,12 +441,12 @@ fn invoke_result(
             }
             store_diagnostic = args.and_then(|args| error.store_diagnostic(args));
             if store_diagnostic.is_none() {
-                let error = error.to_string();
-                terminal::write_line(format_args!("{}", refusal_line(&error)));
-                if let Some(remedy) = remedy(&error) {
+                let error_text = error.to_string();
+                terminal::write_line(format_args!("{}", refusal_line(&error_text)));
+                if let Some(remedy) = remedy(&error_text) {
                     terminal::write_line(format_args!("{remedy}"));
                 }
-                retry = args.and_then(|args| retry_advice(&error, args));
+                retry = args.and_then(|args| retry_advice(&error, &error_text, args));
             }
         }
     }
@@ -463,8 +497,8 @@ impl RecoverRunError {
     /// Renders a local store or writer refusal and a safe retry when available.
     fn store_diagnostic(&self, args: &RecoverArgs) -> Option<String> {
         use granary_client::{
-            CoordinationError, OverlayError, PublicationStoreError, PublicationStoreErrorKind,
-            RecoveryError, WritableStartError,
+            OverlayError, PublicationStoreError, PublicationStoreErrorKind, RecoveryError,
+            WritableStartError,
         };
 
         let Self::Command(error) = self else {

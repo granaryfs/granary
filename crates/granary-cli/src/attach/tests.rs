@@ -7669,6 +7669,84 @@ fn writable_refusal_reports_pending_offers_recovery() {
     );
 }
 
+/// A workspace refusal prints a retry with a larger workspace when available.
+#[test]
+fn workspace_refusal_names_the_mount_with_a_larger_workspace() {
+    let error = granary_client::WritableStartError::Coordination(
+        granary_client::CoordinationError::Refused("SyncWorkspaceExhausted"),
+    );
+    let flags = ["--writable", "--store-dir", "/srv/work's store"];
+    for (given, next) in [(None, "2048"), (Some("3000"), "6000")] {
+        let mut words = mount_argv_at(Path::new("/mnt/tree"), &flags);
+        let mut expected = words.clone();
+        words.extend(
+            given
+                .into_iter()
+                .flat_map(|mib| ["--construction-workspace-mib", mib].map(osstr)),
+        );
+        expected.extend(["--construction-workspace-mib", next].map(osstr));
+        let diagnostic = writable_start_diagnostic(&error, &parse_mount(&words).unwrap());
+        assert_eq!(
+            diagnostic.lines().next().unwrap(),
+            format!(
+                "SyncWorkspaceExhausted. The work on this volume needs more than the {} MiB of \
+                 --construction-workspace-mib. Unpublished work stays in the store.",
+                given.unwrap_or("1024")
+            )
+        );
+        assert_eq!(
+            crate::terminal::shell_command_args(&diagnostic, "mount"),
+            expected
+        );
+    }
+    let mut words = mount_argv_at(Path::new("/mnt/tree"), &flags);
+    words.extend(["--construction-workspace-mib", "16384"].map(osstr));
+    assert_eq!(
+        writable_start_diagnostic(&error, &parse_mount(&words).unwrap()),
+        "SyncWorkspaceExhausted. The work on this volume needs more than the 16384 MiB of \
+         --construction-workspace-mib. Unpublished work stays in the store. This is the largest \
+         value. A read-only mount does not have this limit."
+    );
+
+    let words = mount_argv_at(
+        Path::new("/mnt/tree"),
+        &["--writable", "--store-dir", "/srv/work\nstore"],
+    );
+    let diagnostic = writable_start_diagnostic(&error, &parse_mount(&words).unwrap());
+    assert_eq!(
+        diagnostic.lines().nth(1),
+        Some(
+            "Try 2048 MiB with --construction-workspace-mib. Supply --store-dir when running gran mount; its value cannot be included in a terminal command."
+        )
+    );
+    assert_eq!(diagnostic.lines().count(), 2);
+}
+
+/// A retry omits force and mentions the empty mountpoint requirement only
+/// when the forced mountpoint has contents.
+#[test]
+fn workspace_retry_reports_a_nonempty_forced_mountpoint() {
+    let error = granary_client::WritableStartError::Coordination(
+        granary_client::CoordinationError::Refused("SyncWorkspaceExhausted"),
+    );
+    let dir = MountScratchDir::new();
+    let mut words = mount_argv_at(&dir.0, &["--writable", "--store-dir", "/srv/work's store"]);
+    let mut expected = words.clone();
+    expected.extend(["--construction-workspace-mib", "2048"].map(osstr));
+    words.push(osstr("--force"));
+    let args = parse_mount(&words).unwrap();
+    let notice = " The retry needs an empty mountpoint.";
+    assert!(!writable_start_diagnostic(&error, &args).contains(notice));
+
+    std::fs::write(dir.0.join("leftover"), b"x").unwrap();
+    let diagnostic = writable_start_diagnostic(&error, &args);
+    assert!(diagnostic.lines().next().unwrap().ends_with(notice));
+    assert_eq!(
+        crate::terminal::shell_command_args(&diagnostic, "mount"),
+        expected
+    );
+}
+
 /// A writable retry uses the applicable scope and leaves safety overrides out.
 #[test]
 #[expect(

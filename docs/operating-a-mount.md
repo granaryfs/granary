@@ -451,8 +451,9 @@ This is a known cost; reclamation of these objects needs follow-up work.
 When a budget runs out, GranaryFS reports `SyncWorkspaceExhausted` (class
 `refused`). Look for the event
 `sync.workspace_exhausted{reason=SyncWorkspaceExhausted,needed,limit}`.
-The event gives the bytes needed and the limit. During materialisation and
-acceptance, a local warning also identifies the boundary and may include
+The event gives the limit and a lower bound on the bytes needed (`needed`).
+The walk stops at the first charge that exceeds the limit. During
+materialisation and acceptance, a local warning also identifies the boundary and may include
 the escaped captured path. A rebase emits the event without that warning.
 The whole boundary stays pending and the capacity backoff keeps the driver
 running; closing a file or freeing room can wake it early. Preserve needed
@@ -491,7 +492,8 @@ limit after a merge is refused before it is sent.
 For a running mount, the local change is kept, so use another store to publish a
 version that fits the journal limits and the mount will retry on its own. After a
 refused start or recovery, use another store to publish a version that fits the
-limits, then run the retry command printed by the refusal. Any saved local changes
+limits, then retry. Run the printed command if one is shown, or supply the
+requested value yourself if it cannot be shown safely. Any saved local changes
 stay in the refused store until that retry, so keep it.
 
 The error gives the count and the limit, for example
@@ -711,6 +713,18 @@ at each. When that count passes the workspace, the mount also emits
 one another writer publishes. If the 30-second limit for adopting a head ends
 first, the refusal is not recorded and the head can be tried again. Mount with a
 larger `--construction-workspace-mib` value to follow larger trees.
+
+The start of a writable mount counts the tree it starts on in the same way, and
+so does `gran recover` for the trees whose entries it loads to replay and check
+interrupted work, including the currently registered selection, which may
+still be unpublished. When the count passes the workspace, both stop with
+`SyncWorkspaceExhausted` and keep all unpublished work in the store. Below
+16384 MiB, they suggest doubling the workspace, up to 16384 MiB, and print
+the retry command when its values can be shown safely. Otherwise they give
+the workspace size to try and name the value you need to supply. A printed
+mount retry needs an empty mountpoint. At 16384 MiB, the largest value, neither
+command prints a larger retry. A volume with several million names can need
+this. A read-only mount does not have this limit.
 
 **When the authority cannot be reached.** A call that asks for the head still waits at most 2 seconds. When the
 answer shows the connection is down, the mount enters the *unreachable* state: at once when the connection is

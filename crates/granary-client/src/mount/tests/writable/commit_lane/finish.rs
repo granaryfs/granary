@@ -43,6 +43,7 @@ mod recovery;
 mod refused_commit;
 mod residual;
 mod tree_cap;
+mod workspace;
 
 /// Replaces the saved answer status and token in a test submission file.
 fn write_saved_answer(path: &Path, record: &mut Submission, status: u16, token: &[u8]) {

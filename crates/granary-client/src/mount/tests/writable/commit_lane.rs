@@ -178,6 +178,20 @@ pub(super) fn publish_head_from(
     assert_eq!(summary.seq, tree.seq + 1);
 }
 
+/// Creates two directories in `dir` and two in each of them, `levels` deep.
+/// The directories of one level are equal, so a published tree stores each
+/// level once.
+fn nest_directories(dir: &Path, levels: u32) {
+    if levels == 0 {
+        return;
+    }
+    for name in ["l", "r"] {
+        let child = dir.join(name);
+        std::fs::create_dir(&child).unwrap();
+        nest_directories(&child, levels - 1);
+    }
+}
+
 pub(super) fn remote_seq(tree: &PublishedTree, runtime: &tokio::runtime::Runtime) -> u64 {
     runtime
         .block_on(remote_handle(&tree.mem).max_seq(tree.volume.as_str()))

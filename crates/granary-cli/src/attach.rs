@@ -22,7 +22,7 @@
 //! `NoPinsRemedy::MountHasNoSecondRoute`.
 //! In the crate root, `cmd_mount_gran` forwards to `cmd_mount_gran_with_support`.
 //! That dispatch writes the `mount.gran` usage diagnostic on parse failure.
-// @file-disposition-lines: 5000
+// @file-disposition-lines: 5072
 // @file-disposition: SPLIT — The kernel's mount table is a second subject and lives in attach/mount_table.rs, whose one production reach back into this file is MountPreflightError. WHAT REMAINS THE SUBJECT HERE is the attachment LIFECYCLE — parsing, preflight, attachment, shutdown and detachment, whose ORDERING decides whether an attachment is stranded, an unrelated filesystem is detached, or shutdown is misreported. The mount_table child holds the OBSERVATION and this file holds the POLICY: TargetRows reports what the kernel's rows say, and umount_preflight_verdict and umount_postcheck_verdict decide what that permits, deliberately disagreeing about AllGran. The hangup child owns SIGHUP from the start of the command and says which coordinator gets it. The control child owns endpoint custody, authenticated wire exchange and bounded result delivery. This file owns control startup, coordinator ordering, outcome classification and command policy. The evidence functions live in the children and their callers, which fix the ordering, stay in this file. check-file-dispositions.sh reads this directive at EVERY size, and the line-count assertion above is the half it can check; the subject sentences here are maintained by hand, because whether they are true is not a machine question.
 
 use std::ffi::{OsStr, OsString};
@@ -409,6 +409,30 @@ pub(crate) fn parse_construction_workspace(value: &str) -> Result<u64, String> {
     u64::from(mib)
         .checked_mul(1_048_576)
         .ok_or_else(|| "--construction-workspace-mib overflows bytes".into())
+}
+
+/// Says that a construction workspace of `bytes` was too small, and gives the
+/// size in MiB to try next: twice as much, up to the largest accepted one.
+/// `None` when `bytes` is already that size. How much the work needs is not
+/// known, because it stops at the limit.
+pub(crate) fn construction_workspace_diagnostic(bytes: u64) -> (String, Option<u64>) {
+    let mib = bytes / 1_048_576;
+    let largest = u64::from(*CONSTRUCTION_WORKSPACE_MIB.end());
+    let next = (mib < largest).then(|| mib.saturating_mul(2).min(largest));
+    let mut sentence = format!(
+        "The work on this volume needs more than the {mib} MiB of --construction-workspace-mib. Unpublished \
+         work stays in the store."
+    );
+    if next.is_none() {
+        sentence.push_str(" This is the largest value.");
+    }
+    (sentence, next)
+}
+
+/// Gives the workspace retry size when a command input cannot be shown safely.
+pub(crate) fn construction_workspace_input_remedy(command: &str, input: &str, mib: u64) -> String {
+    let remedy = crate::terminal::command_input_remedy(command, input);
+    format!("Try {mib} MiB with --construction-workspace-mib. {remedy}")
 }
 
 /// The overlay cap in bytes (128 MiB) of a writable mount or a recovery when
@@ -2626,6 +2650,32 @@ fn writable_start_diagnostic(
         return format!("{error}\n{next}");
     }
 
+    if error.name() == "SyncWorkspaceExhausted" {
+        let (sentence, larger) =
+            construction_workspace_diagnostic(args.construction_workspace_bytes);
+        let mut diagnostic = format!("{}. {sentence}", error.name());
+        if let Some(mib) = larger {
+            let next = match mount_retry_command(args, true, None, Some(mib)) {
+                Ok(command) => {
+                    if args.force
+                        && matches!(
+                            refuse_if_nonempty(&args.mountpoint),
+                            Err(MountPreflightError::NotEmpty(_))
+                        )
+                    {
+                        diagnostic.push_str(" The retry needs an empty mountpoint.");
+                    }
+                    command
+                }
+                Err(input) => construction_workspace_input_remedy("gran mount", input, mib),
+            };
+            let _ = write!(diagnostic, "\n{next}");
+        } else {
+            diagnostic.push_str(" A read-only mount does not have this limit.");
+        }
+        return diagnostic;
+    }
+
     if let Some(diagnostic) =
         crate::terminal::writable_store_diagnostic(error, "gran mount", None, |scope| {
             discovery_command(args, true, scope)
@@ -3442,6 +3492,21 @@ fn discovery_command<'a>(
         &granary_client::publication_config::CredentialContext,
     )>,
 ) -> Result<String, &'a str> {
+    mount_retry_command(args, manifest_prefetch, recorded, None)
+}
+
+/// [`discovery_command`], with `workspace_mib` in place of this call's
+/// construction workspace if it is given.
+fn mount_retry_command<'a>(
+    args: &'a MountArgs,
+    manifest_prefetch: bool,
+    recorded: Option<(
+        &str,
+        &[SpkiPin],
+        &granary_client::publication_config::CredentialContext,
+    )>,
+    workspace_mib: Option<u64>,
+) -> Result<String, &'a str> {
     let endpoint = recorded.map_or(args.endpoint.as_str(), |(endpoint, _, _)| endpoint);
     let endpoint = granary_net::endpoint::check_base(endpoint).map_err(|_| "--endpoint")?;
     let mut command = format!(
@@ -3462,6 +3527,7 @@ fn discovery_command<'a>(
     for (flag, value) in &args.retry_flags {
         let value = match (flag.as_str(), recorded) {
             ("--pin", Some(_)) => continue,
+            ("--construction-workspace-mib", _) if workspace_mib.is_some() => continue,
             ("--credential-context", Some((_, _, context))) => {
                 has_context = true;
                 Some(OsStr::new(context.as_str()))
@@ -3478,6 +3544,12 @@ fn discovery_command<'a>(
     if !has_context && let Some((_, _, context)) = recorded {
         command.push_str(" --credential-context ");
         command.push_str(&shell_word(OsStr::new(context.as_str())).ok_or("--credential-context")?);
+    }
+    if let Some(mib) = workspace_mib {
+        command.push_str(" --construction-workspace-mib ");
+        command.push_str(
+            &shell_word(OsStr::new(&mib.to_string())).ok_or("--construction-workspace-mib")?,
+        );
     }
     if !manifest_prefetch && !args.no_manifest_prefetch {
         command.push_str(" --no-manifest-prefetch");

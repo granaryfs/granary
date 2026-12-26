@@ -928,8 +928,8 @@ where
             {
                 true
             }
-            crate::SelectedPublication::Driven(_) if settle_prepared => {
-                return Err(refused("RecoveryPublicationUnresolved").into());
+            crate::SelectedPublication::Driven(result) if settle_prepared => {
+                return Err(result.unresolved_error().into());
             }
             crate::SelectedPublication::Stale | crate::SelectedPublication::Driven(_) => false,
         };

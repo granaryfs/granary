@@ -124,22 +124,18 @@ impl ViewContext {
     /// # Errors
     /// `SyncWorkspaceExhausted` for a tree whose entries exceed
     /// `workspace_bytes`.
-    /// `SyncBase` for a node this view does not hold or does not decode,
-    /// or an entry of a kind an overlay cannot hold. After a successful
-    /// rebuild of `manifest_root` that arm is an equivalent mutant, named
-    /// rather than chased.
+    /// Other errors building the overlay entries are reported as `SyncBase`,
+    /// including missing or malformed nodes and unsupported entry kinds.
     pub(crate) fn overlay_entries(
         &self,
         manifest_root: GrainId,
         workspace_bytes: u64,
     ) -> Result<Vec<crate::OverlayEntry>, CoordinationError> {
-        let budget = crate::sync::Budget::new(&(), workspace_bytes, None);
-        super::capture::overlay_base_entries_charged(
+        super::capture::overlay_base_entries_within(
             &VerifiedGrains::new(&self.pin_nodes),
             manifest_root,
-            &|_, _| 0,
+            workspace_bytes,
             &mut |_, _| Ok(()),
-            &mut |entry| budget.charge_reserved(crate::overlay_store::retained_entry_bytes(entry)),
             &|| crate::sync::refused("SyncBase"),
         )
         .map_err(|error| match error {
