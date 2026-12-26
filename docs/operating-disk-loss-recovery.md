@@ -465,7 +465,7 @@ Use this manual exit:
      --key-seed "$KEY_SEED" --store-dir "$FRESH_STORE" \
      --client-cert "$CLIENT_CERT" --client-key "$CLIENT_KEY" \
      --credential-context "$CREDENTIAL_CONTEXT" \
-     --cache-dir "$FRESH_CACHE" --foreground
+     --cache-dir "$FRESH_CACHE"
    ```
 
    This acquires a fresh writer; it does not take over the old row. Retry a

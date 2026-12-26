@@ -928,7 +928,7 @@ fn profile_import_prints_shell_safe_explicit_mount() {
         assert_eq!(
             *mount,
             format!(
-                "gran mount 'example' './mnt' --endpoint 'https://example.test/a'\\''b;$HOME&(demo)' --pin '{pins}' --root-key '{publisher}' --cache-dir './granary-mount-cache' --foreground"
+                "gran mount 'example' './mnt' --endpoint 'https://example.test/a'\\''b;$HOME&(demo)' --pin '{pins}' --root-key '{publisher}' --cache-dir './granary-mount-cache'"
             ),
         );
         let output = Command::new("/bin/sh")
@@ -958,7 +958,6 @@ fn profile_import_prints_shell_safe_explicit_mount() {
                 publisher.as_str(),
                 "--cache-dir",
                 "./granary-mount-cache",
-                "--foreground",
             ]
             .map(str::as_bytes),
         );

@@ -80,9 +80,15 @@ fn attached_global_values_keep_completion_in_scope() {
     );
 }
 
+/// Help describes the native default and the helper's explicit opt-in.
 #[test]
 fn mount_help_explains_the_helper_foreground_requirement() {
     let help = stdout(run(&["mount", "--help"]));
+    assert!(
+        help.contains("gran mount runs in the foreground by default."),
+        "{help}"
+    );
+    assert!(help.contains("[--foreground]"), "{help}");
     assert!(help.contains("mount.gran requires -o foreground"), "{help}");
     assert!(
         help.contains("mount -t gran blocks until unmount"),
@@ -92,6 +98,39 @@ fn mount_help_explains_the_helper_foreground_requirement() {
         help.contains("including when it reads an fstab entry"),
         "{help}"
     );
+}
+
+/// Writable startup reaches its signing-key check with or without the compatibility switch.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "mount preflight requires Linux")]
+fn writable_mount_reaches_admission_with_or_without_foreground() {
+    let home = Home::new();
+    let mountpoint = Home::new();
+    let pin = granary_net::config::render_tls_pin(&[7; 32]);
+    let root_key = format!("ed25519:{}", "ab".repeat(32));
+    for extra in [&["--writable"][..], &["--writable", "--foreground"]] {
+        let output = home
+            .command()
+            .env_remove("GRANARY_NO_MANIFEST_PREFETCH")
+            .arg("mount")
+            .args(native_mount_argv(
+                &mountpoint.0,
+                "https://127.0.0.1:1",
+                &pin,
+                &root_key,
+                &home.0.join("cache"),
+                extra.iter().copied(),
+                cfg!(feature = "conformance-breakage"),
+            ))
+            .output()
+            .unwrap_or_else(|error| panic!("run gran mount: {error}"));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{extra:?}: {stderr}");
+        assert!(
+            stderr.contains("gran mount: WritableSigningKeyRequired"),
+            "{extra:?}: {stderr}"
+        );
+    }
 }
 
 #[test]
@@ -114,6 +153,47 @@ fn gran_mount_honors_no_manifest_prefetch() {
 #[test]
 fn mount_gran_argv0_dispatches_by_default() {
     assert_mount_gran_reaches_preflight(&[], 0);
+}
+
+/// The helper requires an explicit foreground option before opening the cache or sending requests.
+#[cfg(not(feature = "conformance-breakage"))]
+#[test]
+fn mount_gran_refuses_missing_foreground_before_startup() {
+    let runtime = granary_net::http_fixture::loopback_runtime();
+    let requested = Arc::new(AtomicBool::new(false));
+    let (server, root_key, _) = serve_mount_publication(&runtime, {
+        let requested = Arc::clone(&requested);
+        move |_| requested.store(true, Ordering::SeqCst)
+    });
+    let home = Home::new();
+    let mountpoint = Home::new();
+    let cache = home.0.join("cache");
+    let pin = granary_net::config::render_tls_pin(&server.pin);
+    let options = format!(
+        "endpoint={},pin={pin},root_key={root_key},cache_dir={}",
+        server.endpoint,
+        cache.display()
+    );
+    let output = home
+        .command()
+        .arg0("mount.gran")
+        .arg("vol")
+        .arg(&mountpoint.0)
+        .args(["-o", &options])
+        .output()
+        .unwrap_or_else(|error| panic!("run mount.gran: {error}"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert_eq!(
+        stderr,
+        "mount.gran: the foreground option is missing. Add foreground to the -o options because mount waits until unmount.\n"
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(&cache).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+    assert!(!requested.load(Ordering::SeqCst));
 }
 
 /// The helper reaches preflight when the manifest prefetch is disabled.

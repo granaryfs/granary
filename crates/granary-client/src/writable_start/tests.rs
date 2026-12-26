@@ -171,10 +171,6 @@ fn fixed_refusals_explain_names_without_a_guide_row() {
             "SetIdExecution: gran does not run with set-user-ID or set-group-ID privileges; run it directly as the user who owns the store",
         ),
         (
-            refusal("ForegroundRefused"),
-            "ForegroundRefused: a writable mount requires --foreground; add it to the command",
-        ),
-        (
             refusal("WritablePlatformUnsupported"),
             "WritablePlatformUnsupported: writable mounts are supported only on Linux",
         ),

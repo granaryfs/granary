@@ -964,13 +964,14 @@ fn archived_unresolved_remedy_never_offers_resend() {
                 text.contains("<old-store>"),
                 text.contains("gran cat"),
                 text.contains("<fresh-store>"),
+                text.contains("--foreground"),
             )
         });
         assert_eq!(
             checks,
             match cases {
-                0 => Some((false, true, true, true)),
-                1 => Some((true, false, false, false)),
+                0 => Some((false, true, true, true, false)),
+                1 => Some((true, false, false, false, false)),
                 _ => None,
             },
             "{error}: {actual:?}"
@@ -991,6 +992,7 @@ fn archived_landing_remedies_preserve_evidence_and_require_a_trusted_chain() {
         ),
     ] {
         let actual = remedy(error).unwrap_or("");
+        assert!(actual.contains("--cache-dir <fresh-cache>."), "{actual}");
         assert_eq!(
             (
                 actual.contains("<old-store>"),

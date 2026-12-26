@@ -88,7 +88,7 @@ head.
 gran mount <volume> <mountpoint>
   --endpoint <url> --pin sha256/...
   (--root-key ed25519:<64 hex> | --manifest-root <algo>:<hex> | --trust-server)
-  --cache-dir <path> --foreground
+  --cache-dir <path>
   [--seq N] [--uid N] [--gid N] [--allow-other] [--reset-floor] [--force]
   [--no-manifest-prefetch]
 
@@ -97,7 +97,7 @@ gran mount <volume> <mountpoint> --writable
   --endpoint <url> --pin sha256/... --root-key ed25519:<64 hex>
   --key-seed <existing-private-file> --store-dir <explicit-local-store>
   --client-cert <file> --client-key <private-file> --credential-context <principal-context>
-  --cache-dir <explicit-cache> --foreground [--commit-on-sync] [--reset-floor]
+  --cache-dir <explicit-cache> [--commit-on-sync] [--reset-floor]
   [--shutdown-bound <seconds>] [--uid N] [--gid N] [--force]
 ```
 
@@ -160,9 +160,8 @@ The same rules apply to the optional cache in `gran cat` and `gran publish`.
 the cache owner if another account previously relied on group or other read
 permissions.
 
-`--foreground` is required too: backgrounding is **not implemented**. There is no
-pidfile and no log-redirection contract yet, so whatever supervises the mount is
-what holds it open. The systemd unit below and the CI lane both pass it.
+`gran mount` runs in the foreground until the mount stops. `--foreground` is
+optional for both read-only and writable mounts.
 
 ## Writable admission
 
@@ -360,7 +359,7 @@ If writable service may proceed without the old unpublished changes, choose
 empty, separate `<fresh-store>` and `<fresh-cache>` paths and run:
 
 ```text
-gran mount <volume> <mountpoint> --writable --endpoint ... --pin ... --root-key ... --key-seed ... --store-dir <fresh-store> --client-cert ... --client-key ... --credential-context ... --cache-dir <fresh-cache> --foreground
+gran mount <volume> <mountpoint> --writable --endpoint ... --pin ... --root-key ... --key-seed ... --store-dir <fresh-store> --client-cert ... --client-key ... --credential-context ... --cache-dir <fresh-cache>
 ```
 
 The empty store acquires a fresh writer UUID; it does not take over the old row.
@@ -1624,10 +1623,10 @@ signature and complete structure can be checked before it serves requests.
 
 ## What a mount does not do
 
-- **No backgrounding.** `--foreground` is required; there is no pidfile and no
-  log-redirection contract, so a supervisor holds the mount or nothing does.
-- **`mount.gran` runs in the foreground.** To install it, create
-  `/sbin/mount.gran` as a symlink to `gran`.
+- **No backgrounding.** `gran mount` never detaches from its terminal, so a
+  supervisor such as systemd must keep it running.
+- **`mount.gran` runs in the foreground and needs `-o foreground`.** To install
+  it, create `/sbin/mount.gran` as a symlink to `gran`.
   It accepts `-o endpoint=`, `pin=`, `root_key=`, `cache_dir=`, `seq=`,
   `uid=`, `gid=`, and bare `allow_other`, `foreground`, `reset_floor`,
   `force`, and `no_manifest_prefetch` ([#246]).

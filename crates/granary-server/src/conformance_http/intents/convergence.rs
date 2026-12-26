@@ -895,6 +895,7 @@ mod mounted {
             }
         }
 
+        /// Starts a writable mount for the selected fixture principal.
         fn writer(&self, principal: usize, label: &str, random: u8) -> WritableHandle {
             let root = self.fixture.dir.join(label);
             let store = root.join("store");
@@ -923,7 +924,6 @@ mod mounted {
                     egid: group,
                     set_id_tainted: false,
                 },
-                foreground: true,
                 force: false,
                 mountpoint: &mountpoint,
                 root_key: Some(public),
