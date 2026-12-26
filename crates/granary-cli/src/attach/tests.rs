@@ -3172,10 +3172,10 @@ fn emitted_events<R>(run: impl FnOnce() -> R) -> (R, Vec<String>) {
     (result, names)
 }
 
-const RACE_EVENT: &str = "client.gran.mount.the.fuse.session.ended.econnaborted.racing.its.unmount";
-const ERROR_EVENT: &str = "client.gran.mount.the.fuse.session.ended.with.an.error";
-const PANIC_EVENT: &str = "client.gran.mount.the.fuse.session.thread.panicked";
-const NOT_JOINED_EVENT: &str = "client.gran.mount.the.fuse.session.did.not.end.after.its.unmount";
+const RACE_EVENT: &str = "client.mount.session_aborted";
+const ERROR_EVENT: &str = "client.mount.session_error";
+const PANIC_EVENT: &str = "client.mount.session_panic";
+const NOT_JOINED_EVENT: &str = "client.mount.session_outlived_unmount";
 
 fn not_joined_record(listed: &str, connection: &str) -> String {
     format!(
@@ -3509,7 +3509,7 @@ fn unmount_evidence_by_path() {
 /// warned about at startup, is returned as an error without a second warning.
 #[test]
 fn capture_mount_identity_warns_once_and_keeps_the_error() {
-    const CAPTURE_EVENT: &str = "client.gran.mount.could.not.capture.the.mount.identity";
+    const CAPTURE_EVENT: &str = "client.mount.identity_unavailable";
     let scratch = crate::tests::ScratchDir::new();
     let not_a_mount = DetachTarget::Resolved(scratch.0.clone());
     let unavailable = DetachTarget::Unavailable(VerifyRefusal::io("target refused".to_owned()));

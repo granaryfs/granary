@@ -52,7 +52,12 @@ diagnostic naming the source and key.
 
     gran: --log-format: expected one of text, json; got "xml"
     gran: GRANARY_LOG_FILE: needs a nonempty file path
-    gran: /etc/gran/log.conf: format: expected one of text, json; got "xml"
+    gran: gran-log.conf: format: expected one of text, json; got "xml"
+
+A configuration file's diagnostics start with its path exactly as
+`--log-config` or `GRANARY_LOG_CONFIG` gave it; the last line above follows
+`--log-config gran-log.conf`. `gran` reads no configuration file unless one of
+them names it.
 
 Logging setup validates the four settings from flags, environment variables,
 and the selected configuration file, including overridden values. When
@@ -454,7 +459,7 @@ event also carries `event`.
 | `mount.unmount` | INFO | `trigger`, `outcome`, `seq`, `elapsed_ms` | a writable mount's shutdown ended with nothing left owed; `trigger` is `session_end` for the shutdown of a session that ended, or `signal` for a shutdown begun by a signal while the session serves, or `umount` for an owner control request, all of which then released their intent, or `start` when a start finished the work an earlier shutdown left in the store before serving, which keeps the intent for the mount it goes on to serve; `outcome` is `committed` when its commit published every acknowledged write in the root at `seq`, or `clean` when nothing was owed and `seq` is the base it ends on; `elapsed_ms` is from the start of the shutdown budget (before the sequence is scheduled and writes are closed), or from the start of finishing, to the report |
 | `mount.unmount` | WARN | `trigger`, `outcome`, `cause`, `files`, `bytes`, `operations`, `elapsed_ms` | a writable mount's shutdown, or a start finishing one (`trigger`, as above), kept its intent, or its release completed but the base could not be read; `outcome` is `incomplete` when work is left in the journal and staging for the next start or the base could not be read, or `fenced` when the authority refused the mount's ownership or its commit; `cause` is `deadline` when the shutdown's bound ran out or a signal after the first stop request cut it. For a start, this means the shutdown bound ran out before the commit stage, the commit stage's own budget ran out, or too little time remained to wait for the authority's publish answer and the start refused to send it. The cause is `failed` when a step failed before its deadline (a fence included) or the base could not be read around a completed release (these also emit `op.failed` with `kind=unmount`, with `class=internal` for an unreadable base), or `internal` when the clock could not represent the shutdown's deadline. The controller's report also uses the `internal` cause when the sequence was lost or its answer did not arrive in time, and does not itself emit this event. `files`, `bytes` and `operations` are what was left unacknowledged at the report: the files still dirty, their dirty bytes, and the journal records since the base that are not bookkeeping, an upper bound on what the next start finds |
 | `mount.unmount` | WARN | `trigger`, `outcome`, `cause`, `elapsed_ms` | as the row above, when the store stays busy, the overlay was never opened, its state is poisoned, or the counts are otherwise unavailable. Missing counts mean the work is unknown |
-| `client.gran.mount.the.fuse.session.did.not.end.after.its.unmount` | WARN | `message`, `listed`, `connection` | the daemon stopped waiting for its FUSE session after the grace without waiting for `destroy` and its cache close. With the mount gone, this gives exit 3 subject to the exit-code precedence in [Stopping a writable mount](operating-a-mount.md#stopping-a-writable-mount). When the daemon's own unmount failed, the unmount-fallback warnings precede this event. `listed` reports whether the mount remains in the daemon's mount table. `connection` reports whether the mount's fusectl connection directory still exists. Reuse of the anonymous device's minor by another FUSE mount can make an ended connection read as alive. An unreadable mount table gives `listed=unknown`. An unknown mount device or unavailable fusectl observation gives `connection=unknown` |
+| `client.mount.session_outlived_unmount` | WARN | `message`, `listed`, `connection` | the daemon stopped waiting for its FUSE session because the grace expired before it received the teardown notice from `destroy`, or because SIGINT or SIGTERM ended the wait. With the mount gone, this gives exit 3 subject to the exit-code precedence in [Stopping a writable mount](operating-a-mount.md#stopping-a-writable-mount). When the daemon's own unmount failed, the unmount-fallback warnings precede this event. `listed` reports whether the mount remains in the daemon's mount table. `connection` reports whether the mount's fusectl connection directory still exists. Reuse of the anonymous device's minor by another FUSE mount can make an ended connection read as alive. An unreadable mount table gives `listed=unknown`. An unknown mount device or unavailable fusectl observation gives `connection=unknown` |
 | `recover.nothing` | WARN |  | an explicit recovery found no row for the selected writer in the authority's readback; nothing is taken over |
 | `recover.signing_key_refused` | WARN |  | Explicit recovery could not use the existing signing seed and refused before submitting any request. |
 | `recover.subsumed` | INFO | `relation`, `seq` | the verified root at `seq` proves the selection published by exact root ancestry or equal manifest, so nothing is published; `relation` is `equal` when that root is the prepared root at the head, `descendant` when the prepared root is on the chain below the head, and `later` when another verified root supplies an equal-manifest witness, including the prepared parent |
@@ -514,6 +519,134 @@ install of a landing as a writable mount's view. They are reserved here so the
 operations that arrive later use one vocabulary.
 The authority's intent operation kinds are defined in
 [the authority operator document](operating-the-authority-lifecycle.md#intent-observability).
+
+### Diagnostic names
+
+Client diagnostics are named `client.<area>.<what>`: the part of the client that
+reports it, then a short identifier for what happened, such as
+`client.mount.lazy_detach`. `cache`, `mount`, `store` and `transport` are
+examples of areas; there are others. The message carries the explanation. A test
+requires exactly three segments, `client` first, each in lowercase snake case.
+It refuses more than seven words, and a word such as `the`, `was` or `not` that
+turns the name into a sentence.
+
+Earlier clients, `v0.0.1-trial.1` among them, wrote longer names that repeated
+the message. The table maps each to the name that replaced it;
+`client.structure.walk` kept its name. The support bundle record check accepts
+an earlier name and holds its record to the fields of the event that replaced
+it. A decoded bundle shows each name as it was written, earlier or current.
+
+A `gran` from before the current names refuses a support bundle that contains
+one of them. Read a bundle with a `gran` at least as new as the one that wrote
+it.
+
+| earlier name | current name |
+|---|---|
+| `client.cache.journal.is.broken.after.a.failed.reopen.mid` | `client.cache.journal_appends_stopped` |
+| `client.cache.journal.flush.failed.records.stay.buffered` | `client.cache.journal_flush_failed` |
+| `client.cache.compaction.failed.journal.left.uncompacted` | `client.cache.compaction_failed` |
+| `client.cache.journal.buffer.exceeded.its.cap.under.sustained.free` | `client.cache.journal_buffer_overflow` |
+| `client.cache.journal.flush.refused.by.the.free.space.watermark` | `client.cache.journal_flush_low_space` |
+| `client.cache.compaction.refused.by.the.free.space.watermark.snapshot` | `client.cache.compaction_low_space` |
+| `client.cache.compaction.refused.by.the.free.space.watermark.before` | `client.cache.journal_truncate_low_space` |
+| `client.cache.eviction.found.nothing.left.to.evict.the.insert` | `client.cache.eviction_exhausted` |
+| `client.cache.insert.the.object.path.has.no.fanout.parent` | `client.cache.insert_parentless` |
+| `client.cache.insert.refused.the.object.fanout.is.not.a` | `client.cache.insert_bad_fanout` |
+| `client.cache.insert.declined.a.directory.occupies.the.object.path` | `client.cache.insert_directory_collision` |
+| `client.cache.insert.a.foreign.entry.sits.at.the.object` | `client.cache.insert_foreign_entry` |
+| `client.cache.insert.failed.to.inspect.the.object.path` | `client.cache.insert_inspect_failed` |
+| `client.cache.insert.refused.object.is.larger.than.the.whole` | `client.cache.insert_over_quota` |
+| `client.cache.insert.failed.to.stage.the.object.nothing.was` | `client.cache.insert_stage_failed` |
+| `client.cache.insert.refused.by.the.free.space.watermark` | `client.cache.insert_low_space` |
+| `client.cache.insert.failed.to.create.its.fanout.directory` | `client.cache.insert_fanout_create_failed` |
+| `client.cache.insert.failed.to.write.the.object` | `client.cache.insert_write_failed` |
+| `client.cache.insert.object.too.large.to.index.the.file` | `client.cache.insert_unindexable_size` |
+| `client.cache.root.write.skipped.the.root.path.has.no` | `client.cache.root_write_parentless` |
+| `client.cache.root.write.skipped.the.volume.directory.is.not` | `client.cache.root_write_bad_volume_dir` |
+| `client.cache.root.write.skipped.a.directory.occupies.the.destination` | `client.cache.root_write_directory_collision` |
+| `client.cache.root.write.a.foreign.entry.sits.at.the` | `client.cache.root_write_foreign_entry` |
+| `client.cache.root.write.skipped.the.destination.could.not.be` | `client.cache.root_write_unclassified` |
+| `client.cache.root.write.refused.by.the.free.space.watermark` | `client.cache.root_write_low_space` |
+| `client.cache.root.write.failed.to.create.its.volume.directory` | `client.cache.root_write_volume_create_failed` |
+| `client.cache.root.write.failed` | `client.cache.root_write_failed` |
+| `client.anchor.floor.candidate.is.an.absent.class.seq.refusing` | `client.cache.anchor_floor_absent_class` |
+| `client.hint.token.is.empty.an.etag.less.backend.retaining` | `client.cache.anchor_hint_token_empty` |
+| `client.hint.is.unpersistable.token.bytes.length.stamp.sign.or` | `client.cache.anchor_hint_unpersistable` |
+| `client.cache.anchor.write.failed.to.create.its.directory` | `client.cache.anchor_dir_create_failed` |
+| `client.cache.anchor.write.failed` | `client.cache.anchor_write_failed` |
+| `client.mount.anchor.floor.candidate.is.an.absent.class.seq` | `client.cache.mount_anchor_floor_absent_class` |
+| `client.cache.root.eviction.skipped.the.root.path.has.no` | `client.cache.root_evict_parentless` |
+| `client.cache.root.eviction.skipped.the.volume.directory.is.not` | `client.cache.root_evict_bad_volume_dir` |
+| `client.cache.root.eviction.failed.to.remove.the.file` | `client.cache.root_evict_failed` |
+| `client.cache.guard.present.at.open.the.previous.writer.did` | `client.cache.unclean_close` |
+| `client.cache.lock.held.by.another.process.opening.read.only` | `client.cache.locked_read_only` |
+| `client.cache.read.refused.the.object.fanout.is.not.a` | `client.cache.read_bad_fanout` |
+| `client.cache.object.failed.hash.verification.unlinking.and.evicting` | `client.cache.object_hash_mismatch` |
+| `client.cache.object.exceeds.the.size.bound.treating.it.as` | `client.cache.object_oversized` |
+| `client.cached.root.exceeds.the.size.bound.treating.it.as` | `client.cache.root_oversized` |
+| `client.cache.maintain.journal.flush.failed.skipping.compaction.this.cycle` | `client.cache.maintain_flush_failed` |
+| `client.cache.maintain.compaction.failed` | `client.cache.maintain_compaction_failed` |
+| `client.set.in.the.environment.and.ignored.the.direct.s3` | `client.transport.proxy_variable_ignored` |
+| `client.wire.snapshot.publish.the.temp.file.could.not.be` | `client.snapshot.temp_file_left` |
+| `client.a.cache.dir.is.present.but.a.transport.down` | `client.transport.degraded_serve_keyless` |
+| `client.the.transport.gave.no.answer.falling.back.to.the` | `client.transport.cached_head_fallback` |
+| `client.store.an.object.path.has.no.fanout.parent.reporting` | `client.store.object_parentless` |
+| `client.store.an.object.fanout.is.not.a.real.directory` | `client.store.object_bad_fanout` |
+| `client.store.an.object.leaf.is.not.a.regular.file` | `client.store.object_irregular_leaf` |
+| `client.store.an.object.leaf.could.not.be.classified.reporting` | `client.store.object_leaf_unclassified` |
+| `client.store.put.the.object.fanout.is.not.a.real` | `client.store.put_bad_fanout` |
+| `client.store.put.an.object.leaf.is.not.a.regular` | `client.store.put_irregular_leaf` |
+| `client.store.get.the.object.fanout.is.not.a.real` | `client.store.get_bad_fanout` |
+| `client.store.established.open.txn.is.not.a.real.directory` | `client.store.open_bad_txn_dir` |
+| `client.store.established.open.an.orphaned.txn.entry.could.not` | `client.store.open_txn_orphan_stuck` |
+| `client.store.established.open.swept.orphaned.txn.staging.files` | `client.store.open_txn_swept` |
+| `client.seam.attempt.failed.retrying.once` | `client.seam.attempt_retry` |
+| `client.writable.shutdown.coordination.failed` | `client.writable.shutdown_coordination_failed` |
+| `client.mount.session.shutdown.closing.the.cache.failed.the.crash` | `client.mount.shutdown_cache_close_failed` |
+| `client.mount.startup.preamble.counters.before.the.read.phase` | `client.mount.startup_counters` |
+| `client.mount.teardown.read.path.counters.for.the.read.phase` | `client.mount.read_counters` |
+| `client.mount.session.drop.closing.the.cache.failed.the.crash` | `client.mount.drop_cache_close_failed` |
+| `client.cache.anchor.file.exceeds.the.size.bound.treating.it` | `client.cache.anchor_oversized` |
+| `client.cache.anchor.file.failed.strict.parse.treating.it.as` | `client.cache.anchor_unparsable` |
+| `client.mount.anchor.file.carries.a.hint.line.which.its` | `client.cache.mount_anchor_hint_line` |
+| `client.refusing.to.unlink.an.object.path.that.has.no` | `client.object.unlink_parentless` |
+| `client.refusing.to.unlink.an.object.through.a.foreign.fanout` | `client.object.unlink_foreign_fanout` |
+| `client.refusing.to.unlink.an.object.under.a.fanout.that` | `client.object.unlink_unclassified_fanout` |
+| `client.an.object.leaf.could.not.be.unlinked.it.stays` | `client.object.unlink_failed` |
+| `client.cold.rebuild.walk.skipping.a.non.digest.file.name` | `client.rebuild.skip_non_digest_name` |
+| `client.cold.rebuild.walk.skipping.a.file.whose.name.does` | `client.rebuild.skip_misplaced_name` |
+| `client.cold.rebuild.walk.skipping.an.entry.whose.metadata.could` | `client.rebuild.skip_unreadable_metadata` |
+| `client.cold.rebuild.walk.skipping.a.non.regular.file.entry` | `client.rebuild.skip_irregular_file` |
+| `client.cold.rebuild.walk.skipping.an.oversized.foreign.file` | `client.rebuild.skip_oversized_file` |
+| `client.cold.rebuild.walk.skipping.a.size.that.cannot.fit` | `client.rebuild.skip_unindexable_size` |
+| `client.cold.rebuild.walk.skipping.a.non.fanout.entry.under` | `client.rebuild.skip_non_fanout_name` |
+| `client.cold.rebuild.walk.skipping.a.fanout.entry.whose.type` | `client.rebuild.skip_unreadable_fanout` |
+| `client.cold.rebuild.walk.skipping.a.non.directory.entry.under` | `client.rebuild.skip_non_directory` |
+| `client.cold.rebuild.walk.the.adoption.cap.was.reached.the` | `client.rebuild.adoption_cap_reached` |
+| `client.cold.rebuild.walk.snapshot.rewrite.and.journal.reset.refused` | `client.rebuild.rewrite_low_space` |
+| `client.cache.index.file.exceeds.the.size.bound.treating.it` | `client.cache.index_oversized` |
+| `client.cache.index.file.grew.past.the.size.bound.between` | `client.cache.index_grew_during_read` |
+| `client.cache.snapshot.present.with.no.journal.a.creation.crash` | `client.cache.journal_missing` |
+| `client.cache.writer.open.an.orphaned.txn.entry.could.not` | `client.cache.open_txn_orphan_stuck` |
+| `client.cache.writer.open.swept.orphaned.txn.staging.files` | `client.cache.open_txn_swept` |
+| `client.gran.mount.unmount.failed.falling.back.to.a.lazy` | `client.mount.unmount_failed` |
+| `client.gran.mount.the.mount.was.lazily.detached.mnt.detach` | `client.mount.lazy_detach` |
+| `client.gran.mount.both.the.plain.unmount.and.the.mnt` | `client.mount.detach_failed` |
+| `client.gran.mount.a.signal.readiness.report.never.arrived.before` | `client.mount.signal_readiness_missing` |
+| `client.gran.mount.a.cached.root.and.the.wire.root` | `client.mount.root_mismatch` |
+| `client.gran.mount.could.not.build.a.runtime.for.sigint` | `client.mount.sigint_runtime_failed` |
+| `client.gran.mount.could.not.register.a.sigint.handler.this` | `client.mount.sigint_handler_failed` |
+| `client.gran.mount.the.sigint.stream.ended.without.delivering.a` | `client.mount.sigint_stream_ended` |
+| `client.gran.mount.could.not.build.a.runtime.for.sigterm` | `client.mount.sigterm_runtime_failed` |
+| `client.gran.mount.could.not.register.a.sigterm.handler.this` | `client.mount.sigterm_handler_failed` |
+| `client.gran.mount.detach.target.unavailable.lazy.detach.cannot.be` | `client.mount.detach_target_unavailable` |
+| `client.gran.mount.received.signal.unmounting` | `client.mount.signal_unmount` |
+| `client.gran.mount.the.fuse.session.ended.with.an.error` | `client.mount.session_error` |
+| `client.gran.mount.the.fuse.session.did.not.end.after.its.unmount` | `client.mount.session_outlived_unmount` |
+| `client.gran.mount.the.fuse.session.thread.panicked` | `client.mount.session_panic` |
+| `client.gran.mount.could.not.capture.the.mount.identity` | `client.mount.identity_unavailable` |
+| `client.gran.mount.the.fuse.session.ended.econnaborted.racing.its.unmount` | `client.mount.session_aborted` |
+| `client.sync.registration.timing.sample.unavailable` | `client.sync.registration_timing_unavailable` |
 
 ## The rule for a new failure
 
@@ -590,7 +723,7 @@ manifest declaration is still counted as a hit, even though delivery is refused.
 Deferred wants and single-flight duplicates do not count again. Changing from
 startup to reads resets the separate read-path instrument, never these counters.
 Just before that reset, each successful mount session open emits
-`client.mount.startup.preamble.counters.before.the.read.phase` at INFO level.
+`client.mount.startup_counters` at INFO level.
 This includes the base session opened for a writable mount.
 `preamble_us` measures the session open to that boundary, before snapshot
 construction and the kernel FUSE mount. The event includes the fetcher's
@@ -602,7 +735,7 @@ in M23's HTTP facade counters during this open. `head_hint_requests` covers
 recorder. Direct object storage bypasses the facade and reports zero in
 all three fields.
 
-The INFO event `client.mount.teardown.read.path.counters.for.the.read.phase`
+The INFO event `client.mount.read_counters`
 reports the read phase once on shutdown or normal fallback drop. Read-only
 mounts report verified RAM deliveries in `ram_hits` and absent grains in
 `ram_misses`. RAM hits bypass the fetcher, so they add no disk cache lookup,

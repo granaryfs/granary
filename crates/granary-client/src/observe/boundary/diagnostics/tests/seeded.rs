@@ -107,7 +107,7 @@ fn every_event_seeded_secret_sweep_checks_projections_outputs_history_and_metric
             // and the emitted events and independent inventory remain paired.
             let mut retry_site_seen = false;
             expected.retain(|(name, _fields)| {
-                if *name != "client.seam.attempt.failed.retrying.once" {
+                if *name != "client.seam.attempt_retry" {
                     return true;
                 }
                 let keep = !retry_site_seen;
@@ -150,8 +150,8 @@ fn every_event_seeded_secret_sweep_checks_projections_outputs_history_and_metric
                     assert!(actual == *expected, "independent event field set mismatch");
                     // Distinct constructor arguments pin each number to its named slot.
                     if let Some(first) = match *identity {
-                        "client.mount.startup.preamble.counters.before.the.read.phase" => Some(101),
-                        "client.mount.teardown.read.path.counters.for.the.read.phase" => Some(201),
+                        "client.mount.startup_counters" => Some(101),
+                        "client.mount.read_counters" => Some(201),
                         _ => None,
                     } {
                         for ((name, value), want) in expected

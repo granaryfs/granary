@@ -28,6 +28,13 @@ local change kept the time of the published version. See
 [File times on a writable mount](operating-a-mount.md#file-times-on-a-writable-mount)
 for the limits, among them: after a remount, build from clean.
 
+Client diagnostics have new, shorter event names, such as
+`client.mount.lazy_detach`. Log searches and alerts that use an earlier name
+need the new one. Support bundles with earlier names can still be read, but an
+older `gran` refuses a bundle with new names. See
+[Diagnostic names](operating-client-observability.md#diagnostic-names) for each
+earlier name and its replacement.
+
 The CLI no longer reads `GRANARY_BENCH_MANIFEST_PREFETCH`. Use the
 explicit opt-out to measure a prefetch-off baseline.
 

@@ -16,6 +16,22 @@ mod fixtures;
 mod scan;
 mod seeded;
 
+/// Every earlier name in the bundle rename table maps to a registered client diagnostic.
+#[test]
+fn earlier_diagnostic_names_map_to_registered_diagnostics() {
+    let mut renames = granary_core::support::bundle_record_renames().peekable();
+    assert!(
+        renames.peek().is_some(),
+        "there are earlier diagnostic names"
+    );
+    for (earlier, current) in renames {
+        assert!(
+            SITES.iter().any(|meta| meta.name() == current),
+            "{earlier} maps to {current}, which is absent from the client diagnostic sites"
+        );
+    }
+}
+
 #[test]
 fn the_detach_target_diagnostic_reports_its_class_and_never_the_path() {
     let output = Capture::default();
@@ -148,7 +164,7 @@ fn only_structure_walk_steps_are_routine_progress() {
     assert_eq!(routine.len(), 109, "every diagnostic reached the writer");
     let teardown = routine
         .iter()
-        .filter(|(line, _)| line.contains("teardown.read.path.counters"))
+        .filter(|(line, _)| line.contains("client.mount.read_counters"))
         .collect::<Vec<_>>();
     assert_eq!(teardown.len(), 1, "the teardown counters premise");
     let mut outcomes = Vec::new();
