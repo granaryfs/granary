@@ -11,6 +11,7 @@ use std::time::Duration;
 use granary_client::{InstantClock, MonotonicClock as _, MonotonicToken};
 
 use super::Appearance;
+use crate::signals::{self, Target, change_mask, set_of};
 
 const ENTER_SCREEN: &[u8] = b"\x1b[?1049h\x1b[?2004h";
 const LEAVE_SCREEN: &[u8] = b"\x1b[?2004l\x1b[?25h\x1b[?1049l";
@@ -1240,7 +1241,7 @@ impl Signals {
         for signal in IGNORED {
             previous.push((signal, replace_signal(signal, libc::SIG_IGN)?));
         }
-        match unblock(&WATCHED) {
+        match change_mask(libc::SIG_UNBLOCK, &set_of(&WATCHED)) {
             Ok(mask) => Ok(Self { previous, mask }),
             Err(error) => {
                 for (signal, disposition) in previous.iter().rev() {
@@ -1281,43 +1282,7 @@ impl Drop for Signals {
         for (signal, previous) in self.previous.iter().rev() {
             restore_signal(*signal, previous);
         }
-        restore_mask(&self.mask);
-    }
-}
-
-/// Unblock `signals` for this thread; the mask before.
-#[expect(
-    unsafe_code,
-    reason = "build a sigset and unblock it, keeping the previous thread signal mask"
-)]
-fn unblock(signals: &[libc::c_int]) -> io::Result<libc::sigset_t> {
-    // SAFETY: sigset_t is plain C data, valid when zeroed; sigemptyset and
-    // sigaddset initialize it, and pthread_sigmask reads one set and fills
-    // the other for the call only.
-    unsafe {
-        let mut set: libc::sigset_t = std::mem::zeroed();
-        libc::sigemptyset(&raw mut set);
-        for &signal in signals {
-            libc::sigaddset(&raw mut set, signal);
-        }
-        let mut previous: libc::sigset_t = std::mem::zeroed();
-        match libc::pthread_sigmask(libc::SIG_UNBLOCK, &raw const set, &raw mut previous) {
-            0 => Ok(previous),
-            error => Err(io::Error::from_raw_os_error(error)),
-        }
-    }
-}
-
-/// Put back the thread signal mask `unblock` returned.
-#[expect(
-    unsafe_code,
-    reason = "restore the thread signal mask saved before the console unblocked its signals"
-)]
-fn restore_mask(mask: &libc::sigset_t) {
-    // SAFETY: mask was filled by pthread_sigmask and is read for the call
-    // only.
-    unsafe {
-        libc::pthread_sigmask(libc::SIG_SETMASK, &raw const *mask, std::ptr::null_mut());
+        let _ = change_mask(libc::SIG_SETMASK, &self.mask);
     }
 }
 
@@ -1504,29 +1469,21 @@ fn capture_handler() -> libc::sighandler_t {
     capture_signal as *const () as libc::sighandler_t
 }
 
-/// Stop the foreground group, then catch SIGTSTP again once resumed.
-#[expect(
-    unsafe_code,
-    reason = "stop this process group only after restoring the terminal"
-)]
+/// Stop the foreground group, then catch SIGTSTP again once resumed. Call it
+/// only after restoring the terminal.
 fn stop_job() -> io::Result<()> {
     replace_signal(libc::SIGTSTP, libc::SIG_IGN)?;
     let stopped = (|| {
         // Ignore the group send in this process. A process-directed signal
         // could reach another thread after the capture handler is rearmed.
-        // SAFETY: kill takes no pointers; pid 0 names this process group.
-        cvt(unsafe { libc::kill(0, libc::SIGTSTP) })?;
+        signals::send(Target::Group, libc::SIGTSTP)?;
         // Linux can queue the group signal if its target thread blocks it.
         // Setting SIG_IGN discards any such pending stop before the raise.
         replace_signal(libc::SIGTSTP, libc::SIG_IGN)?;
         replace_signal(libc::SIGTSTP, libc::SIG_DFL)?;
         // SIGTSTP is unblocked on this thread. Target it so the default
         // action is taken before we rearm the handler.
-        // SAFETY: pthread_self identifies the calling thread.
-        match unsafe { libc::pthread_kill(libc::pthread_self(), libc::SIGTSTP) } {
-            0 => Ok(()),
-            error => Err(io::Error::from_raw_os_error(error)),
-        }
+        signals::send(Target::ThisThread, libc::SIGTSTP)
     })();
     replace_signal(libc::SIGTSTP, capture_handler())?;
     stopped

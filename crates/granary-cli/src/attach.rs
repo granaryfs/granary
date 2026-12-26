@@ -22,8 +22,8 @@
 //! `NoPinsRemedy::MountHasNoSecondRoute`.
 //! In the crate root, `cmd_mount_gran` forwards to `cmd_mount_gran_with_support`.
 //! That dispatch writes the `mount.gran` usage diagnostic on parse failure.
-// @file-disposition-lines: 4892
-// @file-disposition: SPLIT — The kernel's mount table is a second subject and lives in attach/mount_table.rs, whose one production reach back into this file is MountPreflightError. WHAT REMAINS THE SUBJECT HERE is the attachment LIFECYCLE — parsing, preflight, attachment, shutdown and detachment, whose ORDERING decides whether an attachment is stranded, an unrelated filesystem is detached, or shutdown is misreported. The mount_table child holds the OBSERVATION and this file holds the POLICY: TargetRows reports what the kernel's rows say, and umount_preflight_verdict and umount_postcheck_verdict decide what that permits, deliberately disagreeing about AllGran. The control child owns endpoint custody, authenticated wire exchange and bounded result delivery. This file owns control startup, coordinator ordering, outcome classification and command policy. The evidence functions live in the children and their callers, which fix the ordering, stay in this file. check-file-dispositions.sh reads this directive at EVERY size, and the line-count assertion above is the half it can check; the subject sentences here are maintained by hand, because whether they are true is not a machine question.
+// @file-disposition-lines: 4926
+// @file-disposition: SPLIT — The kernel's mount table is a second subject and lives in attach/mount_table.rs, whose one production reach back into this file is MountPreflightError. WHAT REMAINS THE SUBJECT HERE is the attachment LIFECYCLE — parsing, preflight, attachment, shutdown and detachment, whose ORDERING decides whether an attachment is stranded, an unrelated filesystem is detached, or shutdown is misreported. The mount_table child holds the OBSERVATION and this file holds the POLICY: TargetRows reports what the kernel's rows say, and umount_preflight_verdict and umount_postcheck_verdict decide what that permits, deliberately disagreeing about AllGran. The hangup child owns SIGHUP from the start of the command and says which coordinator gets it. The control child owns endpoint custody, authenticated wire exchange and bounded result delivery. This file owns control startup, coordinator ordering, outcome classification and command policy. The evidence functions live in the children and their callers, which fix the ordering, stay in this file. check-file-dispositions.sh reads this directive at EVERY size, and the line-count assertion above is the half it can check; the subject sentences here are maintained by hand, because whether they are true is not a machine question.
 
 use std::ffi::{OsStr, OsString};
 #[cfg(any(test, all(target_os = "linux", feature = "conformance-breakage")))]
@@ -63,6 +63,8 @@ use crate::{
 
 #[cfg(any(test, target_os = "linux"))]
 mod control;
+#[cfg(target_os = "linux")]
+pub(crate) mod hangup;
 mod metrics_export;
 mod mount_table;
 #[cfg(target_os = "linux")]
@@ -158,9 +160,9 @@ pub(crate) const MOUNT_HELP: &str = "gran mount <volume> <mountpoint> --endpoint
      \x20        --view strict: a file or directory open, a lookup of a missing name and a rewound\n\
      \x20        listing fail with ETIMEDOUT rather than being served while the authority's head cannot be confirmed.\n\
      \x20        RW attachment serves writes into the local overlay; a sync registers or publishes them.\n\
-     \x20        --shutdown-bound <seconds> (1 to 3600, default 30): on SIGTERM, SIGINT or the owner's gran\n\
-     \x20        umount, the mount tries to sync, commit and release within this budget, then unmounts. A further signal requests\n\
-     \x20        an early stop. Local I/O can delay exit.\n\
+     \x20        --shutdown-bound <seconds> (1 to 3600, default 30): on SIGTERM, SIGINT, SIGHUP or the owner's gran\n\
+     \x20        umount, the mount tries to sync, commit and release within this budget, then unmounts. A further SIGTERM or SIGINT\n\
+     \x20        requests an early stop. Local I/O can delay exit.\n\
      \x20        Exactly one of --root-key, --manifest-root or --trust-server is \
      REQUIRED:\n\
      \x20        a mount is long-lived and ambient — many programs traverse it, \
@@ -1564,6 +1566,8 @@ pub(crate) fn mount_exit_code(outcome: MountOutcome) -> ExitCode {
 enum Exit {
     SessionEnded,
     Signal(&'static str),
+    /// SIGHUP: a stop request that never cuts a running shutdown.
+    Hangup,
     Teardown,
     Outcome(granary_client::ShutdownReport),
     /// The control service enqueued its first admitted owner request.
@@ -1995,7 +1999,7 @@ struct Coordinated<T> {
     joined: Option<T>,
     /// The report a pre-unmount shutdown thread answered, before the unmount.
     report: Option<granary_client::ShutdownReport>,
-    /// Every signal received, the first included.
+    /// Every signal acted on, the first included.
     #[cfg_attr(
         all(not(test), target_os = "linux"),
         expect(
@@ -2039,9 +2043,9 @@ struct EngineStop<S, X> {
 /// The shutdown coordinator, minus everything that needs a kernel: one
 /// channel of [`Exit`] in, the order of the ending out.
 ///
-/// **Serving.** The first `Signal` or `ControlUmount`, for a writable mount
+/// **Serving.** The first `Signal`, `Hangup` or `ControlUmount`, for a writable mount
 /// with an engine (`stop`), calls `start` with its distinct trigger. Only a
-/// signal emits the received-signal diagnostic:
+/// `Signal` or `Hangup` emits the received-signal diagnostic:
 /// the shutdown runs BEFORE the unmount, while the adapter still serves, so
 /// its outcome is a message on this channel and never depends on the join.
 /// A failed `start`, or a mount with no engine, goes straight to the
@@ -2050,7 +2054,7 @@ struct EngineStop<S, X> {
 /// goes through the same path checks, even after an external unmount.
 ///
 /// **Stopping.** Every later `Signal` calls `expire` to request a cut.
-/// Controls only subscribe, and `Teardown` and `SessionEnded` are noted.
+/// Controls only subscribe, a `Hangup` is ignored, and `Teardown` and `SessionEnded` are noted.
 /// The wait ends at the `Outcome`. The controller reports a lost sequence
 /// if its answer misses the bound and margin. A blocked worker can still
 /// delay runtime teardown.
@@ -2070,8 +2074,8 @@ struct EngineStop<S, X> {
 /// only the kernel's teardown after an unmount with nothing held; when it
 /// runs out the daemon exits without the join, and the process exit closes
 /// `/dev/fuse`. Once `Teardown` has arrived the wait is for `destroy`,
-/// whose cache close is not the daemon's to cut. A signal while draining
-/// ends the wait, except where an engine's sequence may still be running
+/// whose cache close is not the daemon's to cut. A SIGTERM or SIGINT while
+/// draining ends the wait, except where an engine's sequence may still be running
 /// in `destroy` (no report yet): it is expired instead, and the wait goes on
 /// after `Teardown` until session end or a further signal.
 ///
@@ -2136,13 +2140,19 @@ where
             Exit::Teardown => teardown = true,
             Exit::Outcome(_) => (),
             Exit::ControlError { kind, fatal } => report_control_error(kind, fatal),
-            arm @ (Exit::Signal(_) | Exit::ControlUmount | Exit::SessionEnded) => break arm,
+            arm @ (Exit::Signal(_) | Exit::Hangup | Exit::ControlUmount | Exit::SessionEnded) => {
+                break arm;
+            }
         }
     };
     drop(metrics);
     let stopping = match arm {
-        Exit::Signal(name) => {
+        Exit::Signal(_) | Exit::Hangup => {
             signals += 1;
+            let name = match arm {
+                Exit::Signal(name) => name,
+                _ => "SIGHUP",
+            };
             granary_client::OperatorDiagnostic::gran_mount_received_signal_unmounting(
                 granary_client::SignalKind::from_adapter(name),
             )
@@ -2168,7 +2178,7 @@ where
                     }
                 }
                 Ok(Exit::Teardown) => teardown = true,
-                Ok(Exit::ControlUmount) => (),
+                Ok(Exit::ControlUmount | Exit::Hangup) => (),
                 Ok(Exit::ControlError { kind, fatal }) => report_control_error(kind, fatal),
                 Ok(Exit::SessionEnded) => ended = true,
                 Ok(Exit::Outcome(answer)) => {
@@ -2209,7 +2219,8 @@ where
             }
             Ok(Exit::Teardown) => teardown = true,
             // Each shutdown thread sends one outcome, already taken.
-            Ok(Exit::Outcome(_) | Exit::ControlUmount) => (),
+            // A stop is already under way, and a SIGHUP cuts nothing.
+            Ok(Exit::Outcome(_) | Exit::ControlUmount | Exit::Hangup) => (),
             Ok(Exit::ControlError { kind, fatal }) => report_control_error(kind, fatal),
             Ok(Exit::Signal(_)) => {
                 signals += 1;
@@ -2818,7 +2829,7 @@ fn report_then_wait<F: std::future::Future>(
 
 /// Forward every delivery `next` polls to the coordinator as `name`, until
 /// the stream ends or the coordinator is gone, and answer how many were
-/// sent. The first signal starts the shutdown; every later one expires it.
+/// sent. What a later one does is [`run_coordinator`]'s decision.
 ///
 /// tokio coalesces signals that arrive before a poll, so two sent together
 /// may be one delivery; the operator sends again.
@@ -3276,7 +3287,7 @@ fn read_only_mount_attempt(
             export,
             credentials.euid,
             granary_core::mount_control::Mode::ReadOnly,
-            spawn_signal_threads,
+            arm_signals,
             #[cfg(feature = "conformance-breakage")]
             log,
         ))
@@ -3632,7 +3643,7 @@ fn writable_mount_attempt(
                         .unwrap_or_default()
                 },
             },
-            spawn_signal_threads,
+            arm_signals,
             #[cfg(feature = "conformance-breakage")]
             log,
         ))
@@ -4515,9 +4526,24 @@ fn spawn_signal_threads(tx: std::sync::mpsc::Sender<Exit>, ready_tx: std::sync::
 #[cfg(target_os = "linux")]
 type DaemonStopping<'a> = (std::sync::Arc<dyn DaemonStop>, &'a Path);
 
-/// The daemon body proper: build the channel and the adapter, start the two
+/// Point SIGHUP at this mount, then start the SIGINT and SIGTERM threads,
+/// whose readiness the caller awaits.
+/// # Errors
+/// Nothing watches SIGHUP ([`hangup::arm`]): no thread was started, and the
+/// caller must not mount.
+#[cfg(target_os = "linux")]
+fn arm_signals(
+    tx: std::sync::mpsc::Sender<Exit>,
+    ready_tx: std::sync::mpsc::Sender<()>,
+) -> std::io::Result<()> {
+    hangup::arm(tx.clone())?;
+    spawn_signal_threads(tx, ready_tx);
+    Ok(())
+}
+
+/// The daemon body proper: build the channel and the adapter, start the
 /// signal producers FIRST (`signals`; production passes
-/// [`spawn_signal_threads`]) and wait for both to report readiness
+/// [`arm_signals`]), wait for the SIGINT and SIGTERM threads to report readiness
 /// ([`await_signal_readiness`]) before ever mounting, take the unmounter
 /// (fact 3 — after `run(self)` consumes the session it is too late), spawn
 /// the session thread (fact 1's consequence — it needs its own OS thread
@@ -4559,7 +4585,10 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
     metrics: Option<granary_net::metrics_listener::Listener>,
     control_owner: u32,
     control_mode: granary_core::mount_control::Mode,
-    signals: impl FnOnce(std::sync::mpsc::Sender<Exit>, std::sync::mpsc::Sender<()>),
+    signals: impl FnOnce(
+        std::sync::mpsc::Sender<Exit>,
+        std::sync::mpsc::Sender<()>,
+    ) -> std::io::Result<()>,
     #[cfg(feature = "conformance-breakage")] log: &mut dyn Write,
 ) -> MountOutcome {
     // Before the adapter, so `destroy` can say it is running. The daemon
@@ -4575,8 +4604,8 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
     };
     // `GranaryFs::new` verifies the snapshot it was handed admits no
     // looser a `readlink` bound than this adapter can serve. A refusal here
-    // is a pre-flight one — before any signal thread is spawned and before
-    // the kernel mount exists — so the early return below leaves nothing to
+    // is a pre-flight one — before the signal threads below are spawned and
+    // before the kernel mount exists — so the early return below leaves nothing to
     // unwind. Dropping `backend` (and so the `MountSession` it owns) on this
     // path still closes the cache: `MountSession`'s `Drop`
     // (`granary-client/src/mount.rs`) takes `self.cache` and calls
@@ -4620,7 +4649,12 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
     // The readiness handshake ([`spawn_signal_threads`]): both producers
     // report before the kernel mount below exists.
     let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
-    signals(tx.clone(), ready_tx);
+    if let Err(error) = signals(tx.clone(), ready_tx) {
+        crate::terminal::write_line(format_args!(
+            "gran mount: nothing was mounted, because SIGHUP cannot be handled: {error}"
+        ));
+        return MountOutcome::RuntimeFailure;
+    }
 
     // Block until both signal threads have reported, before
     // the kernel mount below is ever created.

@@ -359,14 +359,19 @@ pub enum SignalKind {
     Interrupt,
     /// The `SIGTERM` class.
     Terminate,
+    /// The `SIGHUP` class.
+    Hangup,
     /// The `other` class.
     Other,
 }
 impl SignalKind {
+    /// Every member, for its tests and for the field-value check.
+    const ALL: &'static [Self] = &[Self::Interrupt, Self::Terminate, Self::Hangup, Self::Other];
     pub(super) const fn as_str(self) -> &'static str {
         match self {
             Self::Interrupt => "SIGINT",
             Self::Terminate => "SIGTERM",
+            Self::Hangup => "SIGHUP",
             Self::Other => "other",
         }
     }
@@ -376,6 +381,7 @@ impl SignalKind {
         match value {
             "SIGINT" => Self::Interrupt,
             "SIGTERM" => Self::Terminate,
+            "SIGHUP" => Self::Hangup,
             _ => Self::Other,
         }
     }

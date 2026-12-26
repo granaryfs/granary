@@ -4,9 +4,10 @@
 #![cfg(test)]
 
 //! The daemon's endings on a real kernel mount: `run_fuse_daemon` over a
-//! test backend and a fake engine shutdown, with the signal producer
-//! replaced by the row, which sends `Exit::Signal` into the daemon's own
-//! channel instead of signalling the test process.
+//! test backend and a fake engine shutdown. In most rows the signal producer
+//! is replaced by the row, which sends `Exit::Signal` into the daemon's own
+//! channel instead of signalling the test process; the rows with real signals
+//! run the production producers in a process of their own.
 //!
 //! Linux only, and root only: each row returns early, printing `NOT
 //! EXECUTED`, when it cannot mount.
@@ -638,19 +639,30 @@ impl Drop for MountedChild {
 
 fn owner_child(mode: &str, directory: &Path, uid: u32) -> OwnedChild {
     OwnedChild(
-        test_command()
-            .args([
-                "--exact",
-                "attach::tests::daemon_linux::control_owner_child",
-                "--nocapture",
-            ])
-            .env("GRANARY_CONTROL_OWNER_MODE", mode)
-            .env("GRANARY_CONTROL_OWNER_DIR", directory)
-            .uid(uid)
-            .gid(uid)
+        owner_command(test_command(), mode, directory, uid)
             .spawn()
             .unwrap(),
     )
+}
+
+/// [`owner_child`] from `command`, before it is started.
+fn owner_command(
+    mut command: std::process::Command,
+    mode: &str,
+    directory: &Path,
+    uid: u32,
+) -> std::process::Command {
+    command
+        .args([
+            "--exact",
+            "attach::tests::daemon_linux::control_owner_child",
+            "--nocapture",
+        ])
+        .env("GRANARY_CONTROL_OWNER_MODE", mode)
+        .env("GRANARY_CONTROL_OWNER_DIR", directory)
+        .uid(uid)
+        .gid(uid);
+    command
 }
 
 fn wait_owner_ready(child: &mut OwnedChild, marker: &Path) {
@@ -669,15 +681,20 @@ fn wait_owner_ready(child: &mut OwnedChild, marker: &Path) {
 }
 
 fn control_fixture_path(target: &Path, mount: mount_table::ControlMount, suffix: &str) -> PathBuf {
+    let namespace = (mount.key.namespace_dev, mount.key.namespace_ino);
+    control_file(target, mount.owner, namespace, suffix)
+}
+
+fn control_file(target: &Path, owner: u32, namespace: (u64, u64), suffix: &str) -> PathBuf {
     use std::os::unix::ffi::OsStrExt as _;
-    let directory = if mount.owner == 0 {
+    let directory = if owner == 0 {
         PathBuf::from("/run/granary-umount")
     } else {
-        PathBuf::from(format!("/run/user/{}/granary-umount", mount.owner))
+        PathBuf::from(format!("/run/user/{owner}/granary-umount"))
     };
     let mut bytes = b"granary-umount-path-v1\0".to_vec();
-    bytes.extend(mount.key.namespace_dev.to_be_bytes());
-    bytes.extend(mount.key.namespace_ino.to_be_bytes());
+    bytes.extend(namespace.0.to_be_bytes());
+    bytes.extend(namespace.1.to_be_bytes());
     bytes.extend(target.as_os_str().as_bytes());
     directory.join(format!(
         "{}.{suffix}",
@@ -696,6 +713,10 @@ fn control_owner_child() {
             cmd_umount(&directory.join("mnt"), &mut Vec::new()),
             std::process::ExitCode::SUCCESS
         );
+        return;
+    }
+    if let Some(mode) = mode.to_str().and_then(|mode| mode.strip_prefix("signals-")) {
+        signals_child(mode, &directory);
         return;
     }
     assert!(
@@ -717,6 +738,28 @@ fn control_owner_child() {
         (MountOutcome::RuntimeFailure, 0)
     };
     assert_eq!((daemon.exited(), daemon.stop_begins()), expected);
+}
+
+/// The child of the rows with real signals: the production producers are armed
+/// by the serving body itself, before it mounts.
+fn signals_child(mode: &str, directory: &Path) {
+    if mode != "unwatched" {
+        hangup::watch().unwrap();
+    }
+    let daemon = Daemon::start_with_signals(directory, mode == "read-only");
+    if mode == "unwatched" {
+        assert_eq!(daemon.exited(), MountOutcome::RuntimeFailure);
+        assert_eq!(daemon.stop_begins(), 0);
+        return;
+    }
+    if mode != "early" {
+        daemon.wait_mounted();
+        std::fs::write(directory.join("ready"), b"ready").unwrap();
+    }
+    assert_eq!(
+        (daemon.exited(), daemon.stop_begins()),
+        (MountOutcome::Clean, usize::from(mode != "read-only"))
+    );
 }
 
 /// Kernel ownership and peer credentials are real; the engine report is a fake.
@@ -790,6 +833,222 @@ fn daemon_linux_control_owner_credentials() {
     assert_eq!(cases, 2);
 }
 
+/// SIGTERM or SIGHUP to the process, also with an error output whose reader is
+/// gone, asks the engine to stop once and removes the kernel mount; a read-only
+/// mount has no engine to ask. The signals and the kernel mount are real. The
+/// kernel mount is read-only in every row, the engine is a fake and there is no
+/// terminal. The child itself asserts the one
+/// shutdown request and the clean outcome.
+#[test]
+fn daemon_linux_real_signals_stop_the_engine_and_unmount() {
+    if !require_root("daemon_linux_real_signals_stop_the_engine_and_unmount") {
+        return;
+    }
+    let mut cases = 0;
+    for (mode, signal, closed) in [
+        ("signals-writable", "TERM", false),
+        ("signals-writable", "HUP", false),
+        ("signals-writable", "HUP", true),
+        ("signals-read-only", "HUP", false),
+    ] {
+        let scratch = crate::tests::ScratchDir::new();
+        let directory = scratch.0.join("daemon");
+        std::fs::create_dir(&directory).unwrap();
+        let files = ControlFiles::new(&directory.join("mnt"), 0);
+        let mut command = owner_command(
+            signal_state_command(["default", "blocked", "none"]),
+            mode,
+            &directory,
+            0,
+        );
+        if closed {
+            command
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped());
+        }
+        let mut child = OwnedChild(command.spawn().unwrap());
+        drop(child.0.stderr.take());
+        let mut daemon = MountedChild {
+            child: Some(child),
+            target: directory.join("mnt"),
+        };
+        let child = daemon.child.as_mut().unwrap();
+        wait_owner_ready(child, &directory.join("ready"));
+        assert!(
+            !mount_table::control_mounts(&directory.join("mnt"))
+                .unwrap()
+                .is_empty()
+        );
+        send_signal(signal, child.0.id());
+        let status = child.wait();
+        assert!(
+            status.success(),
+            "{mode} {signal}, closed={closed}: {status}"
+        );
+        assert!(files.0[0].exists(), "the daemon's lock has another name");
+        assert!(
+            mount_table::control_mounts(&daemon.target)
+                .unwrap()
+                .is_empty()
+        );
+        cases += 1;
+    }
+    assert_eq!(cases, 4);
+}
+
+/// The lock and the socket that the daemon behind `target` keeps for `gran
+/// umount`, removed at the end of a row, which must be after the daemon's:
+/// declare a variable before the daemon's, a field after it.
+struct ControlFiles([PathBuf; 2]);
+
+impl ControlFiles {
+    /// `target` is the resolved path, from which the daemon derives the names.
+    /// The directory can hold the files of other mounts.
+    fn new(target: &Path, owner: u32) -> Self {
+        let namespace = mount_table::mount_namespace().unwrap();
+        Self(["lock", "sock"].map(|suffix| control_file(target, owner, namespace, suffix)))
+    }
+}
+
+impl Drop for ControlFiles {
+    fn drop(&mut self) {
+        for file in &self.0 {
+            let _ = std::fs::remove_file(file);
+        }
+    }
+}
+
+/// What a mount helper of the rows below does first: it writes down whether
+/// SIGHUP is blocked in it, and at `$HANGUP_STEP` it hangs up the whole
+/// process group twice, as a closing terminal can. Not a shell script: a shell
+/// can clear the signal mask that it inherits.
+const HELPER: &str = r#"#!/usr/bin/env -S python3 -I
+import os, signal, sys
+
+step = "unmount" if "-u" in sys.argv else "mount"
+blocked = signal.SIGHUP in signal.pthread_sigmask(signal.SIG_BLOCK, [])
+with open(f"{os.environ['HELPER_LOG']}.{step}", "a") as log:
+    print(int(blocked), file=log)
+if step == os.environ["HANGUP_STEP"]:
+    os.killpg(0, signal.SIGHUP)
+    os.killpg(0, signal.SIGHUP)
+os.execvp("fusermount3", ["fusermount3", *sys.argv[1:]])
+"#;
+
+/// An unprivileged daemon in a process group of its own, whose mount helpers
+/// are [`HELPER`].
+struct HelperRow {
+    // First, so that the daemon and its mount end before their files go.
+    child: MountedChild,
+    files: ControlFiles,
+    _runtime: UserRuntime,
+    scratch: crate::tests::ScratchDir,
+}
+
+impl HelperRow {
+    const UID: u32 = 65534;
+
+    fn start(mode: &str, step: &str) -> Self {
+        let scratch = crate::tests::ScratchDir::new();
+        let directory = scratch.0.join("daemon");
+        std::fs::create_dir(&directory).unwrap();
+        for path in [&scratch.0, &directory] {
+            std::os::unix::fs::chown(path, Some(Self::UID), Some(Self::UID)).unwrap();
+        }
+        std::fs::set_permissions(&scratch.0, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let helper = scratch.0.join("helper");
+        std::fs::write(&helper, HELPER).unwrap();
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let runtime = UserRuntime::new(Self::UID);
+        let mut command = owner_command(
+            signal_state_command(["default", "blocked", "none"]),
+            mode,
+            &directory,
+            Self::UID,
+        );
+        command
+            .env("FUSERMOUNT_PATH", &helper)
+            .env("HELPER_LOG", &helper)
+            .env("HANGUP_STEP", step)
+            .process_group(0);
+        let target = directory.join("mnt");
+        Self {
+            files: ControlFiles::new(&target, Self::UID),
+            child: MountedChild {
+                child: Some(OwnedChild(command.spawn().unwrap())),
+                target,
+            },
+            scratch,
+            _runtime: runtime,
+        }
+    }
+
+    /// Whether SIGHUP was blocked in each helper run at `step`.
+    fn blocked(&self, step: &str) -> Vec<bool> {
+        std::fs::read_to_string(self.scratch.0.join(format!("helper.{step}")))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| line == "1")
+            .collect()
+    }
+
+    fn end(&mut self) -> std::process::ExitStatus {
+        self.child.child.as_mut().unwrap().wait()
+    }
+
+    fn mounted(&self) -> bool {
+        !mount_table::control_mounts(&self.child.target)
+            .unwrap()
+            .is_empty()
+    }
+}
+
+/// A SIGHUP to the whole process group, twice, from the helper of an
+/// unprivileged daemon just before it becomes the real `fusermount3`: the
+/// helper still mounts or unmounts, and no mount stays behind.
+#[test]
+fn daemon_linux_group_hangup_spares_the_mount_helpers() {
+    if !require_root("daemon_linux_group_hangup_spares_the_mount_helpers") {
+        return;
+    }
+    for (mode, step) in [("signals-early", "mount"), ("signals-writable", "unmount")] {
+        let mut row = HelperRow::start(mode, step);
+        if step == "unmount" {
+            let ready = row.scratch.0.join("daemon/ready");
+            let child = row.child.child.as_mut().unwrap();
+            wait_owner_ready(child, &ready);
+            send_signal("HUP", child.0.id());
+        }
+        let status = row.end();
+        assert!(status.success(), "{step}: {status}");
+        assert_eq!(
+            (row.blocked("mount"), row.blocked("unmount"), row.mounted()),
+            (vec![true], vec![true], false),
+            "{step}: (SIGHUP blocked in each mount helper, in each unmount helper, mounted)"
+        );
+        assert!(
+            row.files.0[0].exists(),
+            "the daemon's lock has another name"
+        );
+    }
+}
+
+/// If SIGHUP cannot be taken over, the serving body refuses before it creates
+/// a kernel mount: no mount helper ever runs.
+#[test]
+fn daemon_linux_refused_hangup_never_mounts() {
+    if !require_root("daemon_linux_refused_hangup_never_mounts") {
+        return;
+    }
+    let mut row = HelperRow::start("signals-unwatched", "none");
+    let status = row.end();
+    assert!(status.success(), "{status}");
+    assert_eq!(
+        (row.blocked("mount"), row.blocked("unmount"), row.mounted()),
+        (vec![], vec![], false)
+    );
+}
+
 /// The process exit and held descriptor are real; the committed report is a fake.
 #[test]
 fn daemon_linux_control_busy_descriptor_delivery() {
@@ -831,7 +1090,7 @@ struct DaemonSetup<B, K> {
     config: fuser::Config,
     wire: MountWireSnapshot,
     bind: Option<BindView<B>>,
-    stop: std::sync::Arc<dyn DaemonStop>,
+    stop: Option<std::sync::Arc<dyn DaemonStop>>,
     store: PathBuf,
     mode: granary_core::mount_control::Mode,
     keepalive: K,
@@ -848,6 +1107,19 @@ struct Daemon {
     control: Option<granary_client::overlay_test_support::AuthorityControl>,
     mountpoint: PathBuf,
     scratch: Option<crate::tests::ScratchDir>,
+}
+
+fn wait_mounted(mountpoint: &Path) {
+    let poll = std::time::Duration::from_millis(5);
+    let mut polls = 0;
+    while granary_fuse::MountIdentity::capture(mountpoint).is_err() {
+        assert!(
+            polls < HANG.as_millis() / poll.as_millis(),
+            "the daemon never mounted"
+        );
+        pause(poll);
+        polls += 1;
+    }
 }
 
 impl Daemon {
@@ -881,12 +1153,38 @@ impl Daemon {
         Self::start_with_support_root(answer, held, close_delay, scratch, support_root)
     }
 
+    /// The fake engine with the production signal producers; the caller waits
+    /// for the mount itself. Read-only, it has no engine.
+    fn start_with_signals(directory: &Path, read_only: bool) -> Self {
+        Self::start_fake(
+            committed(),
+            false,
+            std::time::Duration::ZERO,
+            crate::tests::ScratchDir(directory.to_path_buf()),
+            None,
+            Some(read_only),
+        )
+    }
+
     fn start_with_support_root(
         answer: granary_client::ShutdownReport,
         held: bool,
         close_delay: std::time::Duration,
         scratch: crate::tests::ScratchDir,
         support_root: Option<PathBuf>,
+    ) -> Self {
+        Self::start_fake(answer, held, close_delay, scratch, support_root, None)
+    }
+
+    /// `real_signals` arms the production producers and says whether the mount
+    /// is read-only.
+    fn start_fake(
+        answer: granary_client::ShutdownReport,
+        held: bool,
+        close_delay: std::time::Duration,
+        scratch: crate::tests::ScratchDir,
+        support_root: Option<PathBuf>,
+        real_signals: Option<bool>,
     ) -> Self {
         let mountpoint = scratch.0.join("mnt");
         std::fs::create_dir_all(&mountpoint).unwrap();
@@ -914,10 +1212,10 @@ impl Daemon {
             Some(stop),
             #[cfg(feature = "overlay-fault-tests")]
             None,
-            #[cfg(feature = "overlay-fault-tests")]
-            false,
             support,
+            real_signals.is_some(),
             move |serving| {
+                let read_only = real_signals == Some(true);
                 let snapshot = empty_mount_snapshot(true, 12345).unwrap();
                 let args = parse_mount(&mount_argv(&["--trust-server"])).unwrap();
                 let store =
@@ -940,11 +1238,15 @@ impl Daemon {
                         let _ = serving.send(());
                         Ok(())
                     })),
-                    stop: engine as std::sync::Arc<dyn DaemonStop>,
+                    stop: (!read_only).then_some(engine as std::sync::Arc<dyn DaemonStop>),
                     store: PathBuf::from("store"),
-                    mode: granary_core::mount_control::Mode::Writable {
-                        bound_seconds: 1,
-                        store: b"store".to_vec(),
+                    mode: if read_only {
+                        granary_core::mount_control::Mode::ReadOnly
+                    } else {
+                        granary_core::mount_control::Mode::Writable {
+                            bound_seconds: 1,
+                            store: b"store".to_vec(),
+                        }
                     },
                     keepalive: (),
                 }
@@ -971,8 +1273,8 @@ impl Daemon {
             None,
             None,
             Some(control),
-            true,
             None,
+            false,
             move |serving| {
                 let granary_client::overlay_test_support::WritableDaemonParts {
                     mut attachment,
@@ -1001,7 +1303,7 @@ impl Daemon {
                         pinned_seq: None,
                     },
                     bind,
-                    stop: std::sync::Arc::new(shutdown) as std::sync::Arc<dyn DaemonStop>,
+                    stop: Some(std::sync::Arc::new(shutdown) as std::sync::Arc<dyn DaemonStop>),
                     store: store.clone(),
                     mode: granary_core::mount_control::Mode::Writable {
                         bound_seconds: u32::try_from(bound.as_secs()).unwrap(),
@@ -1020,8 +1322,8 @@ impl Daemon {
         #[cfg(feature = "overlay-fault-tests")] control: Option<
             granary_client::overlay_test_support::AuthorityControl,
         >,
-        #[cfg(feature = "overlay-fault-tests")] abort_after_run: bool,
         support: Option<SupportOwners>,
+        real_signals: bool,
         setup: impl FnOnce(std::sync::mpsc::Sender<()>) -> DaemonSetup<B, K> + Send + 'static,
     ) -> Self
     where
@@ -1035,6 +1337,8 @@ impl Daemon {
         let (connection_give, connection_take) = std::sync::mpsc::channel();
         #[cfg(feature = "overlay-fault-tests")]
         let (outlived_give, outlived_take) = std::sync::mpsc::channel();
+        #[cfg(feature = "overlay-fault-tests")]
+        let abort_after_run = control.is_some();
         let owner = crate::admission::process_credentials().euid;
         let target = mountpoint.clone();
         let dispatch = tracing::dispatcher::get_default(Clone::clone);
@@ -1064,15 +1368,19 @@ impl Daemon {
                 None,
                 &wire,
                 bind,
-                Some((stop, store.as_path())),
+                stop.map(|stop| (stop, store.as_path())),
                 support,
                 None,
                 owner,
                 mode,
                 move |tx, ready| {
-                    let _ = give.send(tx);
+                    let _ = give.send(tx.clone());
+                    if real_signals {
+                        return arm_signals(tx, ready);
+                    }
                     let _ = ready.send(());
                     let _ = ready.send(());
+                    Ok(())
                 },
                 #[cfg(feature = "conformance-breakage")]
                 &mut Vec::new(),
@@ -1094,16 +1402,9 @@ impl Daemon {
             let _ = exited.send(outcome);
         });
         let signals = take.recv_timeout(HANG).unwrap();
-        ready.recv_timeout(HANG).unwrap();
-        let poll = std::time::Duration::from_millis(5);
-        let mut polls = 0;
-        while granary_fuse::MountIdentity::capture(&mountpoint).is_err() {
-            assert!(
-                polls < HANG.as_millis() / poll.as_millis(),
-                "the daemon never mounted"
-            );
-            pause(poll);
-            polls += 1;
+        if !real_signals {
+            ready.recv_timeout(HANG).unwrap();
+            wait_mounted(&mountpoint);
         }
         #[cfg(feature = "overlay-fault-tests")]
         let connection_outlived_run = abort_after_run.then_some(outlived_take);
@@ -1126,6 +1427,10 @@ impl Daemon {
             mountpoint,
             scratch,
         }
+    }
+
+    fn wait_mounted(&self) {
+        wait_mounted(&self.mountpoint);
     }
 
     fn signal(&self) {

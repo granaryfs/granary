@@ -1022,6 +1022,26 @@ fn control_signal_orders() {
             1,
         ),
         (vec![Exit::SessionEnded, Exit::ControlUmount], None, 0),
+        (
+            vec![Exit::Hangup, Exit::Hangup, Exit::Hangup],
+            Some(granary_client::ShutdownTrigger::Signal),
+            0,
+        ),
+        (
+            vec![Exit::Hangup, Exit::Hangup, Exit::Signal("SIGTERM")],
+            Some(granary_client::ShutdownTrigger::Signal),
+            1,
+        ),
+        (
+            vec![Exit::Signal("SIGTERM"), Exit::Hangup],
+            Some(granary_client::ShutdownTrigger::Signal),
+            0,
+        ),
+        (
+            vec![Exit::ControlUmount, Exit::Hangup],
+            Some(granary_client::ShutdownTrigger::Umount),
+            0,
+        ),
     ] {
         let (send, receive) = std::sync::mpsc::channel();
         for event in events {
@@ -1070,7 +1090,52 @@ fn control_signal_orders() {
         );
         cases += 1;
     }
-    assert_eq!(cases, 4);
+    assert_eq!(cases, 8);
+}
+
+/// While `destroy` runs its own sequence, a SIGHUP neither cuts it nor ends
+/// the wait for it.
+#[test]
+fn a_hangup_while_draining_waits_for_destroy() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    tx.send(Exit::Hangup).unwrap();
+    let calls = Calls::default();
+    let (started, expired, joins) = (calls.clone(), calls.clone(), calls.clone());
+    let coordinated = run_coordinator(
+        &rx,
+        || Ok(UnmountAction::Proceed),
+        None,
+        Some(EngineStop {
+            start: move |_| {
+                started.push("start");
+                Err(std::io::Error::other("no thread"))
+            },
+            expire: move || expired.push("expire"),
+        }),
+        unmounting(
+            &calls,
+            &tx,
+            vec![
+                Exit::Hangup,
+                Exit::Teardown,
+                Exit::Hangup,
+                Exit::SessionEnded,
+            ],
+        ),
+        || unreachable!("the plain unmount succeeded"),
+        move || joins.push("join"),
+        LONG_GRACE,
+        || granary_client::SyncRuntime::now(&granary_client::TokioSyncRuntime),
+    );
+    assert_eq!(
+        (
+            calls.taken(),
+            coordinated.joined.is_some(),
+            coordinated.signals
+        ),
+        (vec!["start", "unmount", "join"], true, 1),
+        "(calls, joined, signals)"
+    );
 }
 
 #[test]
@@ -6594,6 +6659,37 @@ fn contention_rate_help_belongs_to_writable_opt_in() {
 
 #[cfg(target_os = "linux")]
 mod daemon_linux;
+
+/// Builds a command that runs this test binary with the SIGHUP state that the
+/// three words of `signal_state.py` name.
+#[cfg(target_os = "linux")]
+pub(super) fn signal_state_command(state: [&str; 3]) -> std::process::Command {
+    // Its program is the descriptor that it opens as its standard input, so
+    // that a binary that is replaced meanwhile still runs. The script passes
+    // the descriptor on.
+    let binary = crate::tests::test_command();
+    let mut command = std::process::Command::new("python3");
+    command
+        .args([
+            "-I",
+            "-c",
+            include_str!("../../tests/fixtures/signal_state.py"),
+        ])
+        .args(state)
+        .arg(binary.get_program())
+        .stdin(std::fs::File::open("/proc/self/exe").unwrap());
+    command
+}
+
+/// Send `signal` to the process `pid`.
+#[cfg(target_os = "linux")]
+pub(super) fn send_signal(signal: &str, pid: u32) {
+    let status = std::process::Command::new("kill")
+        .args(["-s", signal, &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success(), "kill -s {signal}: {status}");
+}
 
 #[test]
 fn bundle_configuration_projects_presence_counts_and_closed_settings() {
