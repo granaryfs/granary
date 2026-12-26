@@ -429,6 +429,55 @@ fn profile_cat_reads_signed_sample() {
     assert_eq!(fixture.traffic(), before);
 }
 
+/// A card from `gran card new` carries what a signed read needs, and writing
+/// it does not contact the server.
+#[test]
+fn a_new_card_can_be_imported_and_reads_the_signed_sample() {
+    let fixture = Fixture::new();
+    let before = fixture.traffic();
+    let home = Home::new();
+    let written = home
+        .command()
+        .args(["card", "new", "example.com/example"])
+        .args(["--endpoint", &fixture.server.endpoint])
+        .args(["--pin", &render_tls_pin(&fixture.server.pin)])
+        .arg(format!(
+            "--root-key=ed25519:{}",
+            hex(&fixture.publisher_key)
+        ))
+        .output()
+        .unwrap_or_else(|error| panic!("run gran card new: {error}"));
+    assert!(written.status.success(), "{written:?}");
+    assert_eq!(fixture.traffic(), before);
+
+    let card = String::from_utf8(written.stdout).unwrap();
+    install(&home, &mut home.command(), &card, None);
+    let reused = home
+        .command()
+        .args([
+            "card",
+            "new",
+            "example.com/example",
+            "--from",
+            "example",
+            "--name",
+            "reused",
+        ])
+        .output()
+        .unwrap_or_else(|error| panic!("reuse the imported profile: {error}"));
+    assert!(reused.status.success(), "{reused:?}");
+    assert_eq!(fixture.traffic(), before);
+    let card = String::from_utf8(reused.stdout).unwrap();
+    install(&home, &mut home.command(), &card, None);
+    assert_sample(
+        &home
+            .command()
+            .args(["cat", "example@reused", "hello"])
+            .output()
+            .unwrap_or_else(|error| panic!("run subprocess: {error}")),
+    );
+}
+
 #[test]
 fn profile_cat_refuses_before_network() {
     let fixture = Fixture::new();

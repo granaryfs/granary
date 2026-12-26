@@ -135,6 +135,12 @@ pub enum CardError {
     UnsupportedCriticalField(u8),
     /// The TLV body contains no publisher key.
     MissingPublisherKey,
+    /// The card needs at least one pin and at most the supported number.
+    InvalidPinCount,
+    /// A server pin is all zero.
+    ZeroPin,
+    /// The pins are not strictly increasing in wire order.
+    UnorderedPins,
     /// The framing, TLV body or a field value violated a v1 rule.
     Malformed(&'static str),
 }
@@ -155,6 +161,9 @@ impl fmt::Display for CardError {
                 f.write_str("card contains an unsupported critical field")
             }
             Self::MissingPublisherKey => f.write_str("card is missing the publisher key"),
+            Self::InvalidPinCount => f.write_str("invalid server pin count"),
+            Self::ZeroPin => f.write_str("card contains an all-zero server pin"),
+            Self::UnorderedPins => f.write_str("card server pins must increase strictly"),
             Self::Malformed(reason) => f.write_str(reason),
         }
     }
@@ -212,7 +221,15 @@ pub fn decode(raw: &[u8]) -> Result<DecodedCard, CardError> {
 /// publisher key, or if the organization does not fit beside the other
 /// settings.
 pub fn encode(card: &ConnectionCard) -> Result<String, CardError> {
-    check_instance(&card.instance_id)?;
+    encode_with_sorted_pins(card).map(|(text, _)| text)
+}
+
+/// Encode a card and return its pins in the order written to the card.
+///
+/// # Errors
+/// Returns the same errors as [`encode`].
+pub fn encode_with_sorted_pins(card: &ConnectionCard) -> Result<(String, Vec<SpkiPin>), CardError> {
+    check_instance_id(&card.instance_id)?;
     check_endpoint(card.endpoint.as_bytes())?;
     check_pin_count(card.pins.len())?;
     let mut pins = card.pins.clone();
@@ -220,9 +237,7 @@ pub fn encode(card: &ConnectionCard) -> Result<String, CardError> {
     check_pins(&pins)?;
     check_publisher_key(&card.publisher_key)?;
 
-    let mut pin_field = vec![
-        u8::try_from(pins.len()).map_err(|_| CardError::Malformed("invalid server pin count"))?,
-    ];
+    let mut pin_field = vec![u8::try_from(pins.len()).map_err(|_| CardError::InvalidPinCount)?];
     for pin in &pins {
         pin_field.extend_from_slice(pin);
     }
@@ -251,7 +266,7 @@ pub fn encode(card: &ConnectionCard) -> Result<String, CardError> {
             "card has no room for the organization",
         ));
     }
-    frame_body(body)
+    frame_body(body).map(|text| (text, pins))
 }
 
 fn is_card_whitespace(byte: u8) -> bool {
@@ -501,7 +516,7 @@ fn decode_body(body: &[u8]) -> Result<ConnectionCard, CardError> {
     let instance_id = instance
         .try_into()
         .map_err(|_| CardError::Malformed("invalid instance ID length"))?;
-    check_instance(&instance_id)?;
+    check_instance_id(&instance_id)?;
     let endpoint = check_endpoint(endpoint)?.to_owned();
     let pins = decode_pins(pins)?;
     let volume = VolumeName::from_bytes(volume)
@@ -525,14 +540,23 @@ fn decode_body(body: &[u8]) -> Result<ConnectionCard, CardError> {
     })
 }
 
-fn check_instance(instance: &[u8; 16]) -> Result<(), CardError> {
-    if *instance == [0; 16] {
+/// Check that a deployment identifier is not all zero.
+///
+/// # Errors
+/// [`CardError::Malformed`] if it is.
+pub fn check_instance_id(instance_id: &[u8; 16]) -> Result<(), CardError> {
+    if *instance_id == [0; 16] {
         return Err(CardError::Malformed("card instance ID is all zero"));
     }
     Ok(())
 }
 
-fn check_endpoint(raw: &[u8]) -> Result<&str, CardError> {
+/// Check a card's endpoint and return it as text.
+///
+/// # Errors
+/// [`CardError::Malformed`] unless it is an ASCII `https` base of at most 512
+/// bytes that [`endpoint::check_base`] accepts.
+pub fn check_endpoint(raw: &[u8]) -> Result<&str, CardError> {
     if raw.is_empty() || raw.len() > ENDPOINT_MAX {
         return Err(CardError::Malformed("invalid card endpoint length"));
     }
@@ -546,11 +570,12 @@ fn check_endpoint(raw: &[u8]) -> Result<&str, CardError> {
     })
 }
 
+/// Check that the card has a nonempty pin set within the supported limit.
 fn check_pin_count(count: usize) -> Result<(), CardError> {
     if count == 0 {
-        return Err(CardError::Malformed("invalid server pin count"));
+        return Err(CardError::InvalidPinCount);
     }
-    pin::check_pin_count(count).map_err(|_| CardError::Malformed("invalid server pin count"))
+    pin::check_pin_count(count).map_err(|_| CardError::InvalidPinCount)
 }
 
 fn decode_pins(raw: &[u8]) -> Result<Vec<SpkiPin>, CardError> {
@@ -569,18 +594,21 @@ fn decode_pins(raw: &[u8]) -> Result<Vec<SpkiPin>, CardError> {
     Ok(pins.to_vec())
 }
 
+/// Check that pins are nonzero, unique and in wire order.
 fn check_pins(pins: &[SpkiPin]) -> Result<(), CardError> {
-    pin::check_pin_digests(pins)
-        .map_err(|_| CardError::Malformed("card contains an all-zero server pin"))?;
+    pin::check_pin_digests(pins).map_err(|_| CardError::ZeroPin)?;
     if pins.iter().zip(pins.iter().skip(1)).any(|(a, b)| a >= b) {
-        return Err(CardError::Malformed(
-            "card server pins must increase strictly",
-        ));
+        return Err(CardError::UnorderedPins);
     }
     Ok(())
 }
 
-fn check_publisher_key(key: &[u8; SIGNING_KEY_LEN]) -> Result<(), CardError> {
+/// Check that the publisher key bytes are nonzero, encode a canonical
+/// Ed25519 y coordinate and are accepted by the Ed25519 key parser.
+///
+/// # Errors
+/// [`CardError::Malformed`] naming the violated rule.
+pub fn check_publisher_key(key: &[u8; SIGNING_KEY_LEN]) -> Result<(), CardError> {
     if *key == [0; SIGNING_KEY_LEN] {
         return Err(CardError::Malformed("card publisher key is all zero"));
     }

@@ -126,7 +126,7 @@ impl Walk {
             if walk.value.take().is_some()
                 && !(matches!(walk.scope, Scope::Root) && crate::logging::is_global_option(word))
             {
-                if matches!(walk.scope, Scope::Command(command) if command.name == "import")
+                if matches!(walk.scope, Scope::Command(command) if matches!(command.name, "import" | "new"))
                     && !profile::is_name_value(word)
                 {
                     return None;
@@ -294,7 +294,9 @@ impl Scope {
     fn attached_option<'a>(&self, word: &'a OsStr) -> Option<(&'a str, &'a OsStr)> {
         match self {
             Self::Root => split_attached_long_option(word),
-            Self::Command(command) if command.name == "cat" => split_attached_long_option(word),
+            Self::Command(command) if matches!(command.name, "cat" | "new") => {
+                split_attached_long_option(word)
+            }
             Self::Command(command) if command.name == "import" => {
                 split_attached_long_option(word).filter(|(name, _)| *name == "--name")
             }

@@ -96,6 +96,11 @@ impl ProfileDirectory {
         at::names(&self.directory).map_err(|error| pre_rename_io(&self.path, error))
     }
 
+    /// Read at most `limit + 1` names from this checked directory.
+    pub(crate) fn names_bounded(&self, limit: usize) -> Result<Vec<OsString>, ProfileStoreError> {
+        at::names_bounded(&self.directory, limit).map_err(|error| pre_rename_io(&self.path, error))
+    }
+
     pub(crate) fn read(
         &self,
         leaf: &str,

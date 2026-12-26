@@ -79,6 +79,10 @@ even if another occurrence follows. Each parser assigns to one slot
 [`status::parse`](../crates/granary-cli/src/command/explore/status.rs)).
 In Explore, this key applies when you open a published revision from Status.
 
+[`gran card new`](operating-the-server.md#connection-cards-for-readers) writes
+its one `--root-key` into a connection card and refuses a second occurrence,
+because a card holds only one key.
+
 For `gran publish` on the authority route, `gran recover`, and
 `gran overlay reconcile`, repeat `--publisher-key` to add keys to the trusted
 set. Each occurrence goes through

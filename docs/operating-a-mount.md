@@ -176,6 +176,8 @@ optional for both read-only and writable mounts.
 
 Install one card from a trusted source in
 `/etc/granary/volumes/<organization>/<volume>.card`. A card is unsigned.
+[`gran card new`](operating-the-server.md#connection-cards-for-readers) writes
+one for an existing server.
 Use a domain your organization controls and put that organization and
 volume in the card. GranaryFS compares publisher keys across the cards
 on this machine. Whoever hands out keys must keep each key to one
