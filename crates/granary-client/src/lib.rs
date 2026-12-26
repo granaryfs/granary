@@ -146,14 +146,14 @@ pub use volume_cards::{
 mod overlay_store;
 pub use overlay_store::{
     BoundaryCapture, BoundarySelection, CaptureToken, CapturedFile, CapturedPart, CapturedRange,
-    ContentSource, DurableFile, FaultAction, FaultControl, FaultEvent, LandedProof,
-    MIN_OVERLAY_CAP_BYTES, NamespaceEffect, OVERLAY_PAGE_ROWS, OverlayConfig, OverlayCursor,
-    OverlayDirectoryQuery, OverlayDisk, OverlayEntry, OverlayError, OverlayIo, OverlayKind,
-    OverlayObservation, OverlayPage, OverlayQuery, OverlayQueryEntry, OverlayReadiness,
-    OverlayStore, OverlaySummary, OwedCommitBlock, OwnershipPermission, OwnershipStatus,
-    PathChange, PreparedProjection, RecoveryCommit, RegisteredCapture, ReplacementPlan,
-    SelectedWriter, SweepEntry, SyncBoundary, SyncFaultEvent, SyncTarget, UnmergedEntry,
-    UnmergedInventory, ViewChange,
+    ContentSource, DurableFile, FaultAction, FaultControl, FaultEvent, JournalPathLimit,
+    LandedProof, MIN_OVERLAY_CAP_BYTES, NamespaceEffect, OVERLAY_PAGE_ROWS, OverlayConfig,
+    OverlayCursor, OverlayDirectoryQuery, OverlayDisk, OverlayEntry, OverlayError, OverlayIo,
+    OverlayKind, OverlayObservation, OverlayPage, OverlayQuery, OverlayQueryEntry,
+    OverlayReadiness, OverlayStore, OverlaySummary, OwedCommitBlock, OwnershipPermission,
+    OwnershipStatus, PathChange, PreparedProjection, RecoveryCommit, RegisteredCapture,
+    ReplacementPlan, SelectedWriter, SweepEntry, SyncBoundary, SyncFaultEvent, SyncTarget,
+    UnmergedEntry, UnmergedInventory, ViewChange,
 };
 pub(crate) mod publish;
 pub(crate) mod sync;

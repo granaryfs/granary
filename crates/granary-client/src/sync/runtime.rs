@@ -113,6 +113,7 @@ impl SyncRuntime for TokioSyncRuntime {
         async move { join.await.map_err(|_| SyncRuntimeError) }
     }
 
+    /// Runs blocking work with the caller's observation context.
     #[expect(
         clippy::disallowed_methods,
         reason = "production bounded materialisation adapter; the supervisor observes its join"
@@ -122,7 +123,13 @@ impl SyncRuntime for TokioSyncRuntime {
         work: impl FnOnce() -> T + Send + 'static,
     ) -> impl Future<Output = Result<T, SyncRuntimeError>> + Send {
         let context = OperationContext::current();
-        let join = tokio::task::spawn_blocking(move || context.run(work));
+        #[cfg(test)]
+        let reports = crate::local_report::Capture::current();
+        let join = tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            let _reports = reports.as_ref().map(crate::local_report::Capture::enter);
+            context.run(work)
+        });
         #[cfg(test)]
         BLOCKING_SUBMISSIONS.set(BLOCKING_SUBMISSIONS.get() + 1);
         async move { join.await.map_err(|_| SyncRuntimeError) }

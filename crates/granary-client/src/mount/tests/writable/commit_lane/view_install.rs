@@ -1153,6 +1153,75 @@ fn live_driver_slows_after_eight_refusals_and_keeps_driving() {
     );
 }
 
+/// The running loop refuses to merge its change onto a newer version that is
+/// past a path limit of the journal. It retries on the stall schedule, publishes
+/// nothing, and lands once a version that fits is the newest.
+#[test]
+fn live_driver_waits_out_a_version_past_a_journal_limit() {
+    // The tree past the limit on name bytes has few folders to store.
+    let [_, (folders, _)] = past_a_journal_limit();
+    let fixture = HookedMount::new();
+    super::shutdown::create(&mut fixture.mount(), "a", b"a local change");
+    assert_eq!(
+        publish_nested_head(&fixture.tree, &fixture.runtime, &folders),
+        2,
+        "premise: another writer's version is the newest"
+    );
+    let events = Events::default();
+    let mut driver = RunningLoop::start(
+        fixture.engine.clone(),
+        crate::SyncOptions {
+            quiesce_delay: std::time::Duration::ZERO,
+            max_coalesce_delay: std::time::Duration::ZERO,
+            ..crate::SyncOptions::default()
+        },
+        110,
+        events.clone(),
+    );
+    // The first pass also reads and stores every folder of the new version.
+    assert!(
+        eventually(|| !fixture.engine.live_pauses_for_test().is_empty()),
+        "the first refused pass did not end"
+    );
+    let slow = drive_to_eighth_refusal(&fixture, &driver)[7].1;
+    driver.assert_running("the loop stopped instead of waiting for a version that fits");
+    assert_eq!(
+        (
+            remote_seq(&fixture.tree, &fixture.runtime),
+            fixture.changes().len(),
+            fixture.pin().1,
+            backoff_count(&events, "stall", "entered"),
+            backoff_count(&events, "outage", "entered"),
+        ),
+        (2, 0, 1, 1, 0),
+        "(newest version, installed views, installed sequence, stall entered, outage \
+         entered) after eight refused passes"
+    );
+
+    assert_eq!(publish_flat_head(&fixture.tree, &fixture.runtime), 3);
+    driver.advance(slow);
+    assert!(
+        within_five_seconds(|| !fixture.changes().is_empty()),
+        "the change did not land after a version that fits"
+    );
+    fixture.wait_for_live_clean("the landing did not finish before shutdown");
+    assert!(
+        eventually(|| backoff_count(&events, "stall", "recovered") == 1),
+        "the landed pass did not record stall recovery before shutdown"
+    );
+    fixture.latch_live();
+    driver.finish(crate::LiveEnd::Latched);
+    assert_eq!(
+        (
+            remote_seq(&fixture.tree, &fixture.runtime),
+            fixture.pin().1,
+            fixture.read_path(b"a"),
+        ),
+        (4, 4, Ok(b"a local change".to_vec())),
+        "(newest version, installed sequence, the local change)"
+    );
+}
+
 fn outage_draw_is_within_twenty_percent(
     base: std::time::Duration,
     drawn: std::time::Duration,

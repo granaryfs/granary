@@ -453,6 +453,10 @@ impl<P: OverlayIo> OverlayStore<P> {
         let unmerged = super::unmerged::lengths(&unmerged_inventory);
         let mut io = super::accounting::Accounted::new(io, area.join("staging"), unmerged);
         io.inventory()?;
+        let action = crate::local_report::PathLimitAction::Retry(cap_retry);
+        super::validate_tree_paths(&base, |path, passed| {
+            crate::LocalReport::path_limit(&config.volume, path, passed, action).emit();
+        })?;
         let mut result = Self {
             io,
             root,
@@ -493,6 +497,7 @@ impl<P: OverlayIo> OverlayStore<P> {
             capacity_refused: None,
             capacity_exhaustion: None,
             refusals: crate::local_report::RefusalWarningLimit::default(),
+            path_refusals: crate::local_report::RefusalWarningLimit::default(),
             cap_retry,
         };
         // Even a supplied permission cannot excuse foreign custody. Ownership
@@ -513,27 +518,33 @@ impl<P: OverlayIo> OverlayStore<P> {
         }
         result.classify_unmerged(unmerged_inventory)?;
         if result.io.length(&result.journal_path())?.is_none() {
-            if !result.io.entries(&result.area.join("staging"))?.is_empty() {
-                return Err(OverlayError::refused("journal missing beside staging"));
-            }
-            if !result.io.unmerged().is_empty() {
-                return Err(OverlayError::refused("journal missing beside unmerged"));
-            }
-            let bytes = header
-                .encode()
-                .map_err(|_| OverlayError::refused("initial journal header"))?;
-            codec::scan_journal(&bytes)
-                .map_err(|_| OverlayError::refused("initial journal scan"))?
-                .check_writer(&result.writer)
-                .map_err(|_| OverlayError::refused("initial journal writer"))?;
-            result.install_journal(&bytes, "overlay.journal.create", |overlay| {
-                overlay.capacity(bytes.len() as u64, 117, 0)
-            })?;
-            result.readiness = OverlayReadiness::PendingReconciliation;
+            result.create_initial_journal(&header)?;
         }
         result.check(store, ownership)?;
         result.recover_settled(source, |overlay| overlay.carry_forward(carry_forward))?;
         Ok(result)
+    }
+
+    /// Creates a missing journal only if staging and unmerged entries are absent.
+    fn create_initial_journal(&mut self, header: &JournalHeader) -> Result<(), OverlayError> {
+        if !self.io.entries(&self.area.join("staging"))?.is_empty() {
+            return Err(OverlayError::refused("journal missing beside staging"));
+        }
+        if !self.io.unmerged().is_empty() {
+            return Err(OverlayError::refused("journal missing beside unmerged"));
+        }
+        let bytes = header
+            .encode()
+            .map_err(|_| OverlayError::refused("initial journal header"))?;
+        codec::scan_journal(&bytes)
+            .map_err(|_| OverlayError::refused("initial journal scan"))?
+            .check_writer(&self.writer)
+            .map_err(|_| OverlayError::refused("initial journal writer"))?;
+        self.install_journal(&bytes, "overlay.journal.create", |overlay| {
+            overlay.capacity(bytes.len() as u64, 117, 0)
+        })?;
+        self.readiness = OverlayReadiness::PendingReconciliation;
+        Ok(())
     }
 
     pub(super) fn journal_bytes(&mut self) -> Result<Vec<u8>, OverlayError> {

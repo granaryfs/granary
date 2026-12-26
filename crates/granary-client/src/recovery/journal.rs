@@ -57,13 +57,10 @@ impl<P: OverlayIo, T> std::fmt::Debug for RecoveryJournal<'_, P, T> {
     }
 }
 
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "map_err consumes the failed rebase's owned error"
-)]
+/// A journal error unchanged; any other failed merge by its kind and text.
 fn journal_error(error: RecoveryError) -> PublicationStoreError {
-    let kind = match &error {
-        RecoveryError::Journal(error) => error.kind,
+    let kind = match error {
+        RecoveryError::Journal(error) => return error,
         RecoveryError::Remote(_) | RecoveryError::Preparation(_) => {
             PublicationStoreErrorKind::Unavailable
         }
@@ -396,6 +393,7 @@ impl<'a, P: OverlayIo + Send + Sync, T: AuthorityTransport + Sync> RecoveryJourn
         Ok(())
     }
 
+    /// Rebases a retained manifest onto a verified parent without exceeding journal path limits.
     #[expect(
         clippy::too_many_lines,
         reason = "authenticated recovery loading and its one merge stay in protocol order"
@@ -533,6 +531,21 @@ impl<'a, P: OverlayIo + Send + Sync, T: AuthorityTransport + Sync> RecoveryJourn
                 })
             }
             sync::rebase::RebaseError::InvalidManifest => RecoveryError::Invalid("rebase manifest"),
+        })?;
+        // A writable mount must be able to hold the version that lands.
+        let action = crate::local_report::PathLimitAction::Retry(self.store.refusal_command());
+        crate::overlay_store::validate_tree_paths(&merged, |path, passed| {
+            crate::LocalReport::path_limit(&volume, path, passed, action).emit();
+        })
+        .map_err(|error| {
+            RecoveryError::Journal(PublicationStoreError {
+                path: "journal".into(),
+                kind: match error {
+                    crate::OverlayError::PathLimit(_) => PublicationStoreErrorKind::PathLimit,
+                    _ => PublicationStoreErrorKind::Refused,
+                },
+                reason: error.to_string(),
+            })
         })?;
         let payloads = &self.objects.payloads;
         let (root, nodes) = sync::entries_tree(&merged, store, |payload| {

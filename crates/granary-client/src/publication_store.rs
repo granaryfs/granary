@@ -42,6 +42,9 @@ pub enum PublicationStoreErrorKind {
     Corrupt,
     /// The recovery's remote history or immutable content failed verification.
     RemoteIntegrity,
+    /// The merged tree passes a limit of the overlay journal, so a writable
+    /// mount could not hold it. The reason gives the count and the limit.
+    PathLimit,
     Refused,
     Abandoned,
     MissingPublication,

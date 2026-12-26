@@ -464,6 +464,37 @@ file detaches its name but frees no staging bytes before a successful landing,
 so deletion alone cannot release a wedged overlay. Preserve retained recovery
 evidence and retry with both limits sized for the pending tree.
 
+### Folder nesting limits
+
+The local journal of a writable mount limits the parent folders of each file
+and folder:
+
+- at most 128 parent folders below the root of the volume. A file in 128 nested
+  folders fits, a file in 129 does not;
+- at most 4096 bytes for the names of these folders together, without the
+  separators and without the entry's own name.
+
+Published trees and read-only mounts can exceed these journal limits. On Linux
+and macOS, `gran publish` can harvest trees with more than 128 short parent
+folders. The filesystem path length limit prevents that harvest from reaching
+4,096 bytes of parent folder names. A writable mount refuses to start on a
+version that exceeds either journal limit. A new commit that would exceed a
+limit after a merge is refused before it is sent.
+
+For a running mount, the local change is kept, so use another store to publish a
+version that fits the journal limits and the mount will retry on its own. After a
+refused start or recovery, use another store to publish a version that fits the
+limits, then run the retry command printed by the refusal. Any saved local changes
+stay in the refused store until that retry, so keep it.
+
+The error gives the count and the limit, for example
+`path bounds: 129 parent folders, limit 128`. A warning on
+stderr names the volume and the first path that does not fit. If that path is
+longer than 4096 bytes, the line shows only the leading folders that fit in 4096
+bytes, and says so. While a running mount retries, it skips a warning if its
+path, count and limit match the last warning it gave. It waits at least one
+minute after that warning before giving a different one.
+
 ### When the mount commits
 
 A complete commit publishes the frozen live namespace and each named file's

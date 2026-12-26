@@ -148,6 +148,7 @@ impl WritableStartError {
             Self::Coordination(CoordinationError::Overlay(
                 OverlayError::CutOperationAcrossOwedCommit(_),
             )) => "cut operation across owed commit",
+            Self::Coordination(error) if is_past_path_limit(error) => "path bounds",
             // Modes that the later custody check used to refuse keep its name.
             Self::StoreRootMode { mode, .. } if mode & 0o722 == 0o700 => "unmerged custody",
             Self::StoreRootMode { .. } => "WritableStoreInputRefused",
@@ -199,6 +200,21 @@ impl WritableStartError {
             | Self::WritableStoreScopeDiffers { .. } => FailureClass::Refused,
         }
     }
+}
+
+/// Whether a tree passed a path limit of the overlay journal, as the base of
+/// this mount or as the result of a merge.
+fn is_past_path_limit(error: &CoordinationError) -> bool {
+    matches!(
+        error,
+        CoordinationError::Overlay(OverlayError::PathLimit(_))
+            | CoordinationError::Recovery(crate::RecoveryError::Journal(
+                crate::PublicationStoreError {
+                    kind: crate::PublicationStoreErrorKind::PathLimit,
+                    ..
+                }
+            ))
+    )
 }
 
 /// Returns the failure class for a coordination error.
@@ -392,10 +408,15 @@ fn coordination_cause(error: &CoordinationError) -> String {
         crate::RecoveryError::Bootstrap(_) => {
             "the server refused to report the state of the retained publication".to_owned()
         }
-        // The recovery journal renders other layers' errors under this path.
+        // The recovery journal renders other layers' errors under this path. A
+        // conflict and a passed path limit are its own texts.
         crate::RecoveryError::Journal(error)
             if error.path == Path::new("journal")
-                && error.kind != crate::PublicationStoreErrorKind::Conflict =>
+                && !matches!(
+                    error.kind,
+                    crate::PublicationStoreErrorKind::Conflict
+                        | crate::PublicationStoreErrorKind::PathLimit
+                ) =>
         {
             "publication journal: a step of the retained publication failed".to_owned()
         }

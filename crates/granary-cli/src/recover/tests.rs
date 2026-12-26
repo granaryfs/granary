@@ -1321,6 +1321,47 @@ fn arguments() -> Vec<OsString> {
     .collect()
 }
 
+/// Recovery path refusals give a complete retry without carrying over consent.
+#[test]
+fn recovery_path_limit_ends_with_a_consent_free_retry() {
+    use granary_client::{
+        CoordinationError, JournalPathLimit, OverlayError, PublicationStoreError,
+        PublicationStoreErrorKind, RecoveryError,
+    };
+
+    let mut args = parse(&arguments(), &|_| None).unwrap();
+    args.store_dir = PathBuf::from("/srv/writer's store");
+    args.acknowledge_resend = Some([2; 16]);
+    let limit = || OverlayError::PathLimit(JournalPathLimit::ParentNameBytes(4097));
+    let journal = || PublicationStoreError {
+        path: "journal".into(),
+        kind: PublicationStoreErrorKind::PathLimit,
+        reason: limit().to_string(),
+    };
+    for error in [
+        RecoveryCommandError::Coordination(CoordinationError::Recovery(RecoveryError::Journal(
+            journal(),
+        ))),
+        RecoveryCommandError::Publication(RecoveryError::Journal(journal())),
+        RecoveryCommandError::Coordination(CoordinationError::Overlay(limit())),
+    ] {
+        let expected = format!(
+            "gran recover: {error}. The store keeps any saved local changes, so use another store to publish a version that fits the journal limits, then run:\n"
+        );
+        let diagnostic = RecoverRunError::Command(error)
+            .store_diagnostic(&args)
+            .unwrap();
+        assert!(diagnostic.starts_with(&expected));
+        let words = crate::terminal::shell_command_args(&diagnostic, "recover");
+        let retry = parse(&words, &|_| None).unwrap();
+        assert_eq!(retry.store_dir, args.store_dir);
+        assert_eq!(retry.volume, args.volume);
+        assert_eq!(retry.writer, args.writer);
+        assert_eq!(retry.acknowledge_takeover, None);
+        assert_eq!(retry.acknowledge_resend, None);
+    }
+}
+
 #[test]
 fn recovery_flags_keep_consent_explicit_and_share_credential_validation() {
     let args = arguments();

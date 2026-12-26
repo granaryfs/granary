@@ -362,7 +362,7 @@ def remaps_module(source, attribute):
 SYNC_REFUSAL_FORWARDERS = {
     ("writable_store.rs", "refused"),  # Preserves the identifier after recording its session failure class.
     ("writable_store.rs", "ownership_verdict"),  # Preserves the refusal payload while converting the grant verdict.
-    ("overlay_store.rs", "OverlayError::refused"),  # Preserves the identifier after recording an overlay failure.
+    ("overlay_store/error.rs", "OverlayError::refused"),  # Preserves the identifier after recording an overlay failure.
     ("writable_start/sync.rs", "refused"),  # Wraps the caller's identifier in the coordination error.
     ("writable_start/sync.rs", "overlay_error"),  # Carries the coordination refusal identifier into the overlay error.
     ("writable_start/sync.rs", "sync_mount_error"),  # Sends a wrapped identifier back through the coordination mapping.

@@ -121,6 +121,11 @@ async fn bounded<E: SyncRuntime, F: std::future::Future>(
 /// namespace. When `mapped` is given, every directory node, spill node and grain
 /// the walk meets must be an id that binmap resolves; one that is not is a
 /// corrupt base, refused before it can be adopted.
+///
+/// Folders may nest to any depth. The expected namespace bounds the walk: a
+/// folder is entered only after its path was taken out of that finite set, so
+/// shared folder objects cannot multiply the work. The height of each folder's
+/// own tree and of each grain list is limited where those trees are read.
 fn verify_commit_entries(
     root: GrainId,
     expected: &[crate::OverlayEntry],
@@ -142,9 +147,6 @@ fn verify_commit_entries(
         .collect();
     let mut work = vec![(root, Vec::new())];
     while let Some((id, prefix)) = work.pop() {
-        if prefix.len() > manifest::DEPTH_MAX as usize {
-            return Err(refused("SyncCommitNamespace"));
-        }
         for entry in
             crate::writable_store::capture::entries_visiting(source, id, 1, &mut contained)?
         {

@@ -144,6 +144,7 @@ fn selected_store_error(report: &mut InvocationReport, error: &PublicationStoreE
             report.archive = Some(error.path.clone());
         }
         PublicationStoreErrorKind::Refused
+        | PublicationStoreErrorKind::PathLimit
         | PublicationStoreErrorKind::Corrupt
         | PublicationStoreErrorKind::RemoteIntegrity
         | PublicationStoreErrorKind::Conflict

@@ -777,11 +777,40 @@ pub(super) fn subtract(intervals: &[(u64, u64)], start: u64, end: u64) -> Vec<(u
     result
 }
 
+/// Checks that the overlay journal can name the parent folders of `path`.
 fn validate_path(path: &[Name]) -> Result<(), OverlayError> {
+    use super::JournalPathLimit;
+    use granary_core::overlay_journal::{Parent, RecordError};
     let (_, parent) = path
         .split_last()
         .ok_or_else(|| OverlayError::refused("empty path"))?;
-    granary_core::overlay_journal::Parent::new(parent.to_vec())
-        .map_err(|_| OverlayError::refused("path bounds"))?;
-    Ok(())
+    Parent::validate(parent).map_err(|error| match error {
+        RecordError::PathTooDeep { depth } => {
+            OverlayError::path_limit(JournalPathLimit::ParentFolders(depth))
+        }
+        RecordError::PathTooLong { bytes } => {
+            OverlayError::path_limit(JournalPathLimit::ParentNameBytes(bytes))
+        }
+        _ => OverlayError::refused("path bounds"),
+    })
+}
+
+/// Checks that the parent folders of every path of a tree fit the overlay
+/// journal's limits, which a writable mount needs. `warn` gets the first path
+/// past a limit; the error does not hold the path.
+///
+/// # Errors
+/// [`OverlayError::PathLimit`] for that path. [`OverlayError::Refused`] for an
+/// empty path or for parents that the journal refuses for another reason.
+pub(crate) fn validate_tree_paths(
+    entries: &[OverlayEntry],
+    mut warn: impl FnMut(&[Name], super::JournalPathLimit),
+) -> Result<(), OverlayError> {
+    entries.iter().try_for_each(|entry| {
+        validate_path(&entry.path).inspect_err(|error| {
+            if let OverlayError::PathLimit(passed) = *error {
+                warn(&entry.path, passed);
+            }
+        })
+    })
 }

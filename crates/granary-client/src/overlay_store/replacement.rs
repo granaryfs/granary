@@ -792,6 +792,7 @@ impl<P: OverlayIo> OverlayStore<P> {
         )?;
         if !matches!(plan.source, ImageSource::Rejected(..)) {
             self.refusals = crate::local_report::RefusalWarningLimit::default();
+            self.path_refusals = crate::local_report::RefusalWarningLimit::default();
         }
         if let Some((id, report)) = rolled_back
             && let Err(e) = self.report_rollback(id, report)
@@ -1107,7 +1108,14 @@ impl<P: OverlayIo> OverlayStore<P> {
         if !self.adoption_clean() {
             return Err(OverlayError::refused("adoption journal not clean"));
         }
-        self.replace_base(store, ownership, root, seq, entries)
+        self.replace_base(
+            store,
+            ownership,
+            root,
+            seq,
+            entries,
+            crate::local_report::PathLimitAction::Adopt,
+        )
     }
 
     /// Explicit recovery has proved the replayed tree equals this published base.
@@ -1121,10 +1129,18 @@ impl<P: OverlayIo> OverlayStore<P> {
     ) -> Result<(), OverlayError> {
         self.check(store, ownership)?;
         self.check_finish_obligations()?;
-        self.replace_base(store, ownership, root, seq, entries)
-            .map(|_| ())
+        self.replace_base(
+            store,
+            ownership,
+            root,
+            seq,
+            entries,
+            crate::local_report::PathLimitAction::Retry(self.cap_retry),
+        )
+        .map(|_| ())
     }
 
+    /// Installs a replacement base whose paths fit the journal.
     fn replace_base(
         &mut self,
         store: &mut Store,
@@ -1132,7 +1148,11 @@ impl<P: OverlayIo> OverlayStore<P> {
         root: GrainId,
         seq: u64,
         entries: Vec<OverlayEntry>,
+        action: crate::local_report::PathLimitAction,
     ) -> Result<ViewChange, OverlayError> {
+        super::validate_tree_paths(&entries, |path, passed| {
+            self.warn_path_limit(path, passed, action);
+        })?;
         let proof = LandedProof {
             boundary_seq: 0,
             landed_root: root,

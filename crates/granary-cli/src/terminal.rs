@@ -84,6 +84,24 @@ pub(crate) fn command_input_remedy(command: &str, input: &str) -> String {
     )
 }
 
+/// Gives the next step after a journal path-limit refusal, ending with a safe retry.
+pub(crate) fn path_limit_diagnostic(
+    error: &impl fmt::Display,
+    command: &str,
+    retry: Result<String, &str>,
+) -> String {
+    let refusal = one_line(&error.to_string());
+    match retry {
+        Ok(next) => format!(
+            "{refusal}. The store keeps any saved local changes, so use another store to publish a version that fits the journal limits, then run:\n{next}"
+        ),
+        Err(input) => format!(
+            "{refusal}. The store keeps any saved local changes, so use another store to publish a version that fits the journal limits, then run {command} again.\n{}",
+            command_input_remedy(command, input)
+        ),
+    }
+}
+
 /// Renders a writable store refusal with safe recorded values and a retry or remedy.
 pub(crate) fn writable_store_diagnostic<'a>(
     error: &granary_client::WritableStartError,
@@ -96,6 +114,9 @@ pub(crate) fn writable_store_diagnostic<'a>(
     use granary_net::config::render_tls_pin;
     use std::fmt::Write as _;
 
+    if error.name() == "path bounds" {
+        return Some(path_limit_diagnostic(error, command, retry(None)));
+    }
     if error.name() == "WritableStoreReplaced" {
         let mut diagnostic = one_line(&error.to_string());
         diagnostic.push('.');

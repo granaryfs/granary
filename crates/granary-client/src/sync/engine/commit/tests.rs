@@ -3,6 +3,7 @@
 
 use super::{Arc, BTreeSet, CommitWalk, GrainId, follows, verify_commit_entries};
 use crate::verified_grains::VerifiedGrains;
+use crate::verified_grains::fixtures::{CountingSource, build_nested_dir_tree};
 use crate::{OverlayEntry, OverlayKind, SyncRuntime as _};
 use granary_core::manifest::{self, DirEntry, EntryKind, FileGrains, GrainRef, Name};
 use std::collections::BTreeMap;
@@ -212,5 +213,104 @@ fn a_landed_walk_refuses_any_object_its_binmap_does_not_resolve() {
             ),
             "wrong refusal for {gone}: {error}"
         );
+    }
+}
+
+/// The expected namespace of `levels` directories, each named `each` in the last.
+fn chain(each: &str, levels: usize) -> Vec<OverlayEntry> {
+    (1..=levels)
+        .map(|depth| OverlayEntry {
+            path: vec![name(each); depth],
+            inode: 0,
+            kind: OverlayKind::Directory,
+            stage_id: None,
+            size: 0,
+            exec: false,
+        })
+        .collect()
+}
+
+/// The walk is bounded by the expected namespace, not by a nesting limit: it
+/// accepts an expected chain far past the height limit and reads each directory
+/// of it twice.
+#[test]
+fn a_commit_walk_accepts_an_expected_chain_past_the_node_height_limit() {
+    let past = manifest::DEPTH_MAX as usize + 1;
+    let depths = [past - 1, past, 40, 1000];
+    let outcomes = depths.map(|levels| {
+        let (root, objects) = build_nested_dir_tree(levels, &["d"], &[]);
+        let source = CountingSource::new(VerifiedGrains::new(&objects));
+        let walked = verify_commit_entries(root, &chain("d", levels), &source, None)
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+        (levels, walked, source.gets())
+    });
+    assert_eq!(
+        outcomes,
+        depths.map(|levels| (levels, Ok(()), 2 * (levels + 1)))
+    );
+}
+
+/// A tree whose shared directories give 2^64 paths is refused at the first
+/// path outside the expected namespace. The walk takes the last name of a
+/// directory first, so it follows `e` through all 64 levels, far past the node
+/// height limit, before it meets that path.
+#[test]
+fn a_commit_walk_stops_at_the_first_path_outside_the_namespace() {
+    let levels = 64;
+    let (root, objects) = build_nested_dir_tree(levels, &["d", "e"], &[]);
+    let source = CountingSource::new(VerifiedGrains::new(&objects));
+    let mut expected = chain("e", levels);
+    // Beside each directory of the chain, its twin; nothing below the twins.
+    expected.extend(chain("e", levels).into_iter().map(|mut entry| {
+        *entry.path.last_mut().unwrap() = name("d");
+        entry
+    }));
+    let error = verify_commit_entries(root, &expected, &source, None)
+        .err()
+        .unwrap();
+    assert_eq!(error.to_string(), "intent refused: SyncCommitNamespace");
+    // The manifest check and the walk each read the root and the 64 levels
+    // once. The walk then reads the two deepest twins, and the second of them
+    // holds the first path outside the namespace.
+    assert_eq!(source.gets(), 2 * (levels + 1) + 2);
+}
+
+/// The match covers every depth: beyond the node height limit, an entry the
+/// mount does not hold and an entry the candidate lacks are both refused.
+#[test]
+fn a_commit_walk_refuses_a_deep_difference_from_the_namespace() {
+    let levels = 20;
+    let x = DirEntry {
+        name: name("x"),
+        kind: EntryKind::File {
+            exec: false,
+            size: 0,
+            grains: FileGrains::Inline(vec![]),
+        },
+    };
+    let mut with_x = chain("d", levels);
+    let mut path = with_x.last().unwrap().path.clone();
+    path.push(name("x"));
+    with_x.push(OverlayEntry {
+        path,
+        inode: 0,
+        kind: OverlayKind::File { content: None },
+        stage_id: None,
+        size: 0,
+        exec: false,
+    });
+    for (candidate, expected, accepted) in [
+        (&[][..], chain("d", levels), true),
+        (std::slice::from_ref(&x), with_x.clone(), true),
+        (std::slice::from_ref(&x), chain("d", levels), false),
+        (&[], with_x, false),
+    ] {
+        let (root, objects) = build_nested_dir_tree(levels, &["d"], candidate);
+        let walked = verify_commit_entries(root, &expected, &VerifiedGrains::new(&objects), None)
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+        let refusal = Err("intent refused: SyncCommitNamespace".to_owned());
+        assert_eq!(walked, if accepted { Ok(()) } else { refusal });
     }
 }

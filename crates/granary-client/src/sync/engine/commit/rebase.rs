@@ -145,6 +145,7 @@ where
                         } else {
                             MergePurpose::Verification(conflict.clone())
                         },
+                        None,
                         maps,
                     )
                     .await?;
@@ -297,7 +298,8 @@ where
     /// Recomputes the merge and returns verified object lengths for publication.
     /// The worker that reads the inputs shares `maps` and holds the commit
     /// driver, so no other drive starts while it runs past a caller that
-    /// stopped waiting.
+    /// stopped waiting. `drive` identifies the caller of a new merge so the
+    /// refusal can say whether a running mount will retry it.
     #[expect(
         clippy::too_many_arguments,
         reason = "the retained inputs, the expected result, its bound and the drive's maps are independent"
@@ -314,6 +316,7 @@ where
         expected_manifest: Option<GrainId>,
         deadline: tokio::time::Instant,
         purpose: MergePurpose,
+        drive: Option<super::CommitDrive>,
         maps: &Arc<DriveMaps>,
     ) -> Result<(GrainId, BTreeMap<GrainId, usize>), CoordinationError> {
         let initial =
@@ -510,6 +513,35 @@ where
                     && let Some(path) = anchors.mismatch(&local, &merged)
                 {
                     return Err(conflict(&path));
+                }
+                // The mount must be able to hold what lands, so a new candidate
+                // past a journal limit is refused before it is prepared. An
+                // expected manifest names a candidate that may already have landed.
+                if expected_manifest.is_none() {
+                    crate::overlay_store::validate_tree_paths(&merged, |path, passed| {
+                        // A lost store lock fails the commit on its own.
+                        let _ = engine.local(|local| {
+                            use crate::local_report::{CapRetry, PathLimitAction};
+                            let command = local.refusal_command();
+                            let mounted = matches!(
+                                (drive, command),
+                                (
+                                    Some(
+                                        super::CommitDrive::Background(_)
+                                            | super::CommitDrive::Mount(_)
+                                    ),
+                                    CapRetry::Mount
+                                )
+                            ) && !local.mutations_closed();
+                            let action = if mounted {
+                                PathLimitAction::ResumeCommit
+                            } else {
+                                PathLimitAction::Retry(command)
+                            };
+                            local.warn_path_limit(path, passed, action);
+                            Ok(())
+                        });
+                    })?;
                 }
                 let (manifest, nodes) = crate::sync::objects::entries_tree_with_reuse(
                     &merged,

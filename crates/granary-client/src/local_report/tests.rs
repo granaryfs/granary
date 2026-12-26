@@ -27,6 +27,7 @@ fn workspace_reports_escape_paths_and_fall_back_to_the_boundary() {
     }
     assert_eq!(cases, 2);
 }
+
 use granary_core::secure_random::{EntropyUnavailable, SecureRandom};
 
 struct Fixed;
@@ -335,5 +336,67 @@ fn a_refusal_warning_is_admitted_once_and_new_figures_once_a_minute() {
     assert_eq!(
         [100, 100, 101].map(|minimum| clockless.admit(figures(minimum), None)),
         [true, false, true]
+    );
+}
+
+#[test]
+fn a_path_limit_report_escapes_the_path_and_cuts_it_to_whole_folders() {
+    use crate::JournalPathLimit;
+    use granary_core::manifest::Name;
+
+    let name = |bytes: Vec<u8>| Name::new(bytes).unwrap();
+    let volume = volume();
+    let volume_name = volume.as_str();
+    let report = |names: &[Name], limit, action| {
+        text(&LocalReport::path_limit(&volume, names, limit, action))
+    };
+    for (retry, command) in [
+        (CapRetry::Mount, "gran mount"),
+        (CapRetry::Recover, "gran recover"),
+    ] {
+        assert_eq!(
+            report(
+                &crate::overlay_test_support::path_names(b"d/new\nline"),
+                JournalPathLimit::ParentFolders(129),
+                PathLimitAction::Retry(retry),
+            ),
+            format!(
+                "{command}: warning: path bounds: 129 parent folders, limit 128: volume={volume_name} path=\"d/new\\x0aline\". Use another store to publish a version that fits the journal limits, then run {command} again.\n"
+            )
+        );
+    }
+    // 4080 name bytes plus 16 separators fit the display, including the last name.
+    let mut names = vec![name(vec![b'n'; 255]); 15];
+    names.push(name(vec![b'n'; 254]));
+    let kept = format!(
+        "{}/{}",
+        vec!["n".repeat(255); 15].join("/"),
+        "n".repeat(254)
+    );
+    names.push(name(b"x".to_vec()));
+    let limit = JournalPathLimit::ParentFolders(129);
+    let action = PathLimitAction::Adopt;
+    let advice = "Use another store to publish a version that fits the journal limits, so the mount can adopt it on a later view check.";
+    let line = format!(
+        "gran mount: warning: path bounds: 129 parent folders, limit 128: volume={volume_name} path="
+    );
+    assert_eq!(
+        report(&names, limit, action),
+        format!("{line}\"{kept}/x\". {advice}\n")
+    );
+    *names.last_mut().unwrap() = name(b"xx".to_vec());
+    assert_eq!(
+        report(&names, limit, action),
+        format!("{line}\"{kept}\" (the first folders of a longer path). {advice}\n")
+    );
+
+    let mut names = vec![name(vec![b'n'; 255]); 16];
+    names.extend([name(vec![b'n'; 17]), name(b"leaf".to_vec())]);
+    let kept = vec!["n".repeat(255); 16].join("/");
+    assert_eq!(
+        report(&names, JournalPathLimit::ParentNameBytes(4097), action),
+        format!(
+            "gran mount: warning: path bounds: 4097 bytes of parent folder names, limit 4096: volume={volume_name} path=\"{kept}\" (the first folders of a longer path). {advice}\n"
+        )
     );
 }

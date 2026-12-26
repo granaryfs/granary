@@ -326,6 +326,41 @@ fn semantic_clean_stale_publication_keeps_recovery_refusal() {
     );
 }
 
+/// The recovery journal uses the mount's command when it refuses a rebase.
+#[test]
+fn recovery_journal_path_limit_names_the_mount_command() {
+    let stopped = normalization_fixture(true);
+    let runtime = runtime();
+    let [(folders, limit), _] = past_a_journal_limit();
+    let seq = publish_nested_head(&stopped.tree, &runtime, &folders);
+    let parent = root_at(&stopped, &runtime, seq).unwrap();
+    let record = super::residual::retained(&stopped);
+    let mut store = local_store(&stopped);
+    let remote = Authority::new(&stopped.tree, &stopped.state).with_publication();
+    let keys = granary_store::crypto::TrustedKeys::new([*stopped.tree.key.public_key()]).unwrap();
+    let mut journal = crate::RecoveryJournal::new(&mut store, &remote, &keys);
+    let (result, reports) = crate::local_report::reports_of(|| {
+        runtime.block_on(crate::PublicationJournal::rebase_manifest(
+            &mut journal,
+            &record.frozen,
+            Some(parent),
+            seq + 1,
+        ))
+    });
+    assert_eq!(
+        result.unwrap_err().kind,
+        crate::PublicationStoreErrorKind::PathLimit
+    );
+    let expected = format!(
+        "gran mount: warning: {limit}: volume={} path=\"",
+        stopped.tree.volume.as_str()
+    );
+    assert!(
+        matches!(reports.as_slice(), [warning] if warning.starts_with(&expected)),
+        "{reports:?}"
+    );
+}
+
 /// Every crash cut of normalization and release, each re-derived from the
 /// durable journal. The table runs in [`NORMALIZATION_CHUNKS`] slices, one
 /// test each: every case syncs a durable fixture several times, and on Apple

@@ -74,6 +74,11 @@ impl Drop for CaptureGuard {
 
 #[cfg(test)]
 impl Capture {
+    /// Shares the caller's scoped capture with a fixture worker.
+    pub(crate) fn current() -> Option<Arc<Self>> {
+        SCOPED_REPORTS.with_borrow(Clone::clone)
+    }
+
     /// Bind the same local reports on each thread that drives this fixture.
     pub(crate) fn enter(self: &Arc<Self>) -> CaptureGuard {
         local_capture();
@@ -105,8 +110,8 @@ pub(crate) fn local_capture() -> &'static Arc<Capture> {
     })
 }
 
-/// Runs `run` and returns its result with the local reports that it wrote on
-/// this thread.
+/// Runs `run` and returns its result with reports scoped to this thread and
+/// any `TokioSyncRuntime` blocking jobs it waits for.
 #[cfg(test)]
 pub(crate) fn reports_of<T>(run: impl FnOnce() -> T) -> (T, Vec<String>) {
     let capture = Arc::new(Capture::default());
@@ -222,6 +227,14 @@ enum Report {
     TreeAboveCap(VolumeName, u64, Option<u64>, u64),
     OverlayExhausted(VolumeName, RefusalFigures, CapRetry),
     CarrierExhausted(VolumeName, RefusalFigures, CapRetry),
+    /// The volume, shown path, truncation, limit and next step.
+    PathLimit(
+        VolumeName,
+        PathBuf,
+        bool,
+        crate::JournalPathLimit,
+        PathLimitAction,
+    ),
     CommitStopped(VolumeName, crate::CommitStopCause),
     Close(CloseStage, FailureClass, Option<i32>),
     Conflict(LocalConflictStatus),
@@ -245,6 +258,17 @@ pub(crate) enum WorkspaceSite {
 pub(crate) enum CapRetry {
     Mount,
     Recover,
+}
+
+/// What the operator can do when a tree passes a journal path limit.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum PathLimitAction {
+    /// Publish a fitting version for a later mount view check.
+    Adopt,
+    /// Publish a fitting version and run the refused command again.
+    Retry(CapRetry),
+    /// Publish a fitting version while the live commit loop keeps retrying.
+    ResumeCommit,
 }
 
 impl CapRetry {
@@ -293,28 +317,29 @@ pub(crate) struct RefusalFigures {
     pub(crate) cap: u64,
 }
 
-/// Limits one kind of local warning about a refusal for the cap, whichever
-/// step was refused: the same figures, repeated, are admitted once, and new
-/// ones at most once a minute. Replacing the limit admits the next refusal.
-/// It limits no log event.
-#[derive(Debug, Default)]
-pub(crate) struct RefusalWarningLimit {
-    last: Option<(RefusalFigures, Option<tokio::time::Instant>)>,
+/// Limits one kind of local warning about a refusal, whichever step was
+/// refused: the same figures, repeated, are admitted once, and new ones at most
+/// once a minute. Replacing the limit admits the next refusal. It limits no log
+/// event.
+#[derive(Debug)]
+pub(crate) struct RefusalWarningLimit<F = RefusalFigures> {
+    last: Option<(F, Option<tokio::time::Instant>)>,
 }
-impl RefusalWarningLimit {
+impl<F> Default for RefusalWarningLimit<F> {
+    fn default() -> Self {
+        Self { last: None }
+    }
+}
+impl<F: PartialEq> RefusalWarningLimit<F> {
     /// Decide whether to warn the operator about `figures` now, and remember
-    /// them if so. Without a clock, which only a live mount has, every change
-    /// is admitted.
-    pub(crate) fn admit(
-        &mut self,
-        figures: RefusalFigures,
-        now: Option<tokio::time::Instant>,
-    ) -> bool {
-        if let Some((admitted, at)) = self.last {
+    /// them if so. The one-minute pause applies only when both the previous
+    /// warning and this check have a clock reading.
+    pub(crate) fn admit(&mut self, figures: F, now: Option<tokio::time::Instant>) -> bool {
+        if let Some((admitted, at)) = &self.last {
             let paused = at
                 .zip(now)
                 .is_some_and(|(at, now)| now.saturating_duration_since(at) < REPEAT_PAUSE);
-            if admitted == figures || paused {
+            if *admitted == figures || paused {
                 return false;
             }
         }
@@ -425,6 +450,32 @@ impl LocalReport {
         Self(Report::CarrierExhausted(volume, figures, retry))
     }
 
+    /// A tree a writable mount cannot hold, with the first path past a limit.
+    /// A path over 4096 bytes is cut to the leading folders that fit.
+    pub(crate) fn path_limit(
+        volume: &VolumeName,
+        names: &[granary_core::manifest::Name],
+        passed: crate::JournalPathLimit,
+        action: PathLimitAction,
+    ) -> Self {
+        // Every name but the first follows one separator.
+        let mut end = 0;
+        let fitting = names
+            .iter()
+            .take_while(|name| {
+                end += usize::from(end > 0) + name.as_bytes().len();
+                end <= 4096
+            })
+            .count();
+        let path = namespace_path(names.split_at(fitting).0);
+        Self(Report::PathLimit(
+            volume.clone(),
+            path,
+            fitting < names.len(),
+            passed,
+            action,
+        ))
+    }
     /// A writable mount's live commit loop ended before shutdown.
     #[must_use]
     pub fn commit_stopped(volume: &VolumeName, cause: crate::CommitStopCause) -> Self {
@@ -551,6 +602,9 @@ impl LocalReport {
                 retry.write(&mut out, figures.minimum, false);
             }
 
+            Report::PathLimit(volume, path, cut, passed, action) => {
+                write_path_limit(&mut out, volume, path, *cut, *passed, *action);
+            }
             Report::CommitStopped(volume, crate::CommitStopCause::Fenced) => {
                 let _ = write!(out, "gran mount: error: COMMIT STOPPED (fenced): new writes are refused; pending changes are kept in the store, but nothing more is committed while this mount runs; volume={}", volume.as_str());
             }
@@ -588,6 +642,46 @@ impl LocalReport {
         out.push('\n');
         LocalRecord(out.into_bytes())
     }
+}
+
+/// Appends a path-limit warning with the escaped path and what to do next.
+fn write_path_limit(
+    out: &mut String,
+    volume: &VolumeName,
+    path: &Path,
+    cut: bool,
+    passed: crate::JournalPathLimit,
+    action: PathLimitAction,
+) {
+    let (command, advice) = match action {
+        PathLimitAction::Adopt => (
+            CapRetry::Mount.command(),
+            "Use another store to publish a version that fits the journal limits, so the mount can adopt it on a later view check.",
+        ),
+        PathLimitAction::Retry(CapRetry::Mount) => (
+            CapRetry::Mount.command(),
+            "Use another store to publish a version that fits the journal limits, then run gran mount again.",
+        ),
+        PathLimitAction::Retry(CapRetry::Recover) => (
+            CapRetry::Recover.command(),
+            "Use another store to publish a version that fits the journal limits, then run gran recover again.",
+        ),
+        PathLimitAction::ResumeCommit => (
+            CapRetry::Mount.command(),
+            "The local change is kept, so use another store to publish a version that fits the journal limits and the mount will retry on its own.",
+        ),
+    };
+    let _ = write!(
+        out,
+        "{command}: warning: {passed}: volume={} path=\"",
+        volume.as_str()
+    );
+    escaped_path(out, path);
+    out.push('"');
+    if cut {
+        out.push_str(" (the first folders of a longer path)");
+    }
+    let _ = write!(out, ". {advice}");
 }
 
 /// Caller-owned conflict status survives absent local delivery and logging OFF.

@@ -17,7 +17,8 @@ use super::*;
 use crate::{PublicationOutcome, RecoveryDelay, RecoveryIntent};
 use granary_core::{
     grainsource::GrainSourceError,
-    manifest::{self, DirEntry, EntryKind, FileGrains},
+    manifest::{self, DirEntry, EntryKind, FileGrains, GrainRef, Name},
+    overlay_journal::{PATH_BYTES_MAX, PATH_DEPTH_MAX},
 };
 use std::{collections::BTreeSet, future::Future, pin::Pin};
 
@@ -1187,6 +1188,97 @@ pub(super) fn publish_source(
         ))
         .unwrap()
         .seq
+}
+
+/// `levels` nested directories with one-byte names.
+fn levels(levels: usize) -> Vec<Name> {
+    vec![Name::new(b"d".to_vec()).unwrap(); levels]
+}
+
+/// Nested directories whose names have `bytes` bytes together.
+fn name_bytes(bytes: usize) -> Vec<Name> {
+    vec![b'n'; bytes]
+        .chunks(255)
+        .map(|name| Name::new(name.to_vec()).unwrap())
+        .collect()
+}
+
+/// Trees one level or one byte past a journal limit, and what a refusal says.
+pub(super) fn past_a_journal_limit() -> [(Vec<Name>, String); 2] {
+    let text = |count, counted, limit| format!("path bounds: {count} {counted}, limit {limit}");
+    [
+        (
+            levels(PATH_DEPTH_MAX + 1),
+            text(PATH_DEPTH_MAX + 1, "parent folders", PATH_DEPTH_MAX),
+        ),
+        (
+            name_bytes(PATH_BYTES_MAX + 1),
+            text(
+                PATH_BYTES_MAX + 1,
+                "bytes of parent folder names",
+                PATH_BYTES_MAX,
+            ),
+        ),
+    ]
+}
+
+/// The path of the file `leaf` in the last of these nested directories.
+fn leaf_names(folders: &[Name]) -> Vec<Name> {
+    let mut path = folders.to_vec();
+    path.push(Name::new(b"leaf".to_vec()).unwrap());
+    path
+}
+
+/// Publish, as another writer, a version that holds only these nested
+/// directories and the file `leaf`, and return its seq. The tree is built in
+/// memory: a host path cannot be as long as the journal allows.
+pub(super) fn publish_nested_head(
+    tree: &PublishedTree,
+    runtime: &tokio::runtime::Runtime,
+    folders: &[Name],
+) -> u64 {
+    let content = GrainId::of(FOREIGN_CONTENT);
+    let mut kind = EntryKind::File {
+        exec: false,
+        size: FOREIGN_CONTENT.len() as u64,
+        grains: FileGrains::Inline(vec![GrainRef {
+            id: content,
+            unpacked_len: u32::try_from(FOREIGN_CONTENT.len()).unwrap(),
+        }]),
+    };
+    let mut objects = BTreeMap::from([(content, FOREIGN_CONTENT.to_vec())]);
+    for name in leaf_names(folders).into_iter().rev() {
+        let built = manifest::build_dir(&[DirEntry { name, kind }]).unwrap();
+        objects.extend(built.nodes);
+        kind = EntryKind::Dir { child: built.root };
+    }
+    let EntryKind::Dir { child: root } = kind else {
+        unreachable!()
+    };
+    let source = crate::verified_grains::VerifiedGrains::new(&objects);
+    runtime.block_on(async {
+        let prepared = crate::prepare_from_manifest(
+            &tree.remote,
+            &source,
+            root,
+            crate::HarvestStats::default(),
+            &tree.volume,
+            &tree.key,
+            &WriterIdentity::from_bytes(*b"foreign-writer!!"),
+            stamp(),
+            Policy::default(),
+        )
+        .await
+        .unwrap();
+        crate::commit(&tree.remote, prepared).await.unwrap().seq
+    })
+}
+
+/// Publish a version without nested directories and return its seq.
+pub(super) fn publish_flat_head(tree: &PublishedTree, runtime: &tokio::runtime::Runtime) -> u64 {
+    publish_source(tree, runtime, |source| {
+        write_operation_source(source, FILE_CONTENT);
+    })
 }
 
 /// The landed tree's dirty `f.txt`, the unchanged `sub/g.txt` subtree, and one

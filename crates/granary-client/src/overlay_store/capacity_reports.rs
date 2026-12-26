@@ -1,12 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-//! What a refusal for the cap tells the operator.
+//! What a refusal for the cap or for a path limit tells the operator.
 
 use super::{
-    CapacityExhaustion, CapacityMeasurement, Measured, OverlayError, OverlayIo, OverlayStore,
+    CapacityExhaustion, CapacityMeasurement, JournalPathLimit, Measured, OverlayError, OverlayIo,
+    OverlayStore,
 };
-use crate::local_report::RefusalFigures;
+use crate::local_report::{PathLimitAction, RefusalFigures};
+use granary_core::manifest::Name;
 
 impl<P: OverlayIo> OverlayStore<P> {
     /// Reports the last cap refusal and names the error if the refusal was measured.
@@ -46,6 +48,20 @@ impl<P: OverlayIo> OverlayStore<P> {
         )
         .emit();
         true
+    }
+
+    /// Warns that a tree this store must hold has `path`, which passes a path
+    /// limit of the journal. A retry that meets the same path does not repeat it.
+    pub(crate) fn warn_path_limit(
+        &mut self,
+        path: &[Name],
+        passed: JournalPathLimit,
+        action: PathLimitAction,
+    ) {
+        let now = self.coalesce_now();
+        if self.path_refusals.admit((path.to_vec(), passed), now) {
+            crate::LocalReport::path_limit(&self.config.volume, path, passed, action).emit();
+        }
     }
 
     /// Restates the last measured refusal against `measured`, the charges held now.

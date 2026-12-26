@@ -9,6 +9,7 @@ mod bundle;
 mod capacity_reports;
 mod commit;
 mod cut_operation;
+mod error;
 pub(crate) mod export;
 mod fault;
 mod io;
@@ -34,6 +35,7 @@ pub(crate) mod verified_range;
 
 use crate::{observe, store::Store};
 pub use cut_operation::OwedCommitBlock;
+pub use error::{JournalPathLimit, OverlayError};
 #[cfg(any(test, feature = "overlay-fault-tests"))]
 pub use fault::RenameDirectoryFaultContext;
 pub use fault::{FaultAction, FaultControl, FaultEvent, SyncFaultEvent};
@@ -69,6 +71,7 @@ pub(crate) use residual_validation::validate_residual_sources;
 pub(crate) use snapshot::ShutdownWork;
 pub use snapshot::{CapturedFile, CapturedPart, CapturedRange, SyncBoundary, SyncTarget};
 use state::Namespace;
+pub(crate) use state::validate_tree_paths;
 
 #[cfg(test)]
 pub(crate) mod work;
@@ -110,91 +113,6 @@ const MAX_PARENT: u64 = 4226;
 /// A recreate's two optional-field tags make its greatest frame two bytes
 /// longer than a rebind's.
 const MAX_RECREATE: u64 = MAX_REBIND + 2;
-
-#[derive(Debug)]
-pub enum OverlayError {
-    Conflict,
-    PendingReconciliation,
-    ContentUnavailable,
-    ContentCorrupt,
-    CaptureCoverageLost,
-    #[cfg(any(test, feature = "overlay-fault-tests"))]
-    InjectedCrash,
-    PendingShrink,
-    PendingBoundary,
-    /// The mount's shutdown has closed it to user mutations.
-    MutationsClosed,
-    Poisoned,
-    NoSpace,
-    Refused(&'static str),
-    /// An incomplete operation cannot wait for its unfinished commit.
-    CutOperationAcrossOwedCommit(OwedCommitBlock),
-    Io(std::io::Error),
-}
-
-impl std::fmt::Display for OverlayError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Conflict => f.write_str("overlay namespace conflict"),
-            #[cfg(any(test, feature = "overlay-fault-tests"))]
-            Self::InjectedCrash => f.write_str("overlay simulated crash"),
-            Self::PendingReconciliation => f.write_str("overlay pending ownership reconciliation"),
-            Self::CaptureCoverageLost => f.write_str("capture coverage lost (EIO)"),
-            Self::ContentUnavailable => f.write_str("overlay recovery awaits verified content"),
-            Self::ContentCorrupt => f.write_str("overlay content authentication failed"),
-            Self::PendingShrink => f.write_str("overlay shrink awaits captured sync"),
-            Self::PendingBoundary => {
-                f.write_str("overlay boundary awaits detached handles or captures")
-            }
-            Self::MutationsClosed => f.write_str("overlay closed to mutations (EROFS)"),
-            Self::Poisoned => f.write_str("overlay persistence poisoned"),
-            Self::NoSpace => f.write_str("overlay cap exhausted (ENOSPC)"),
-            Self::Refused(reason) => write!(f, "overlay refused: {reason}"),
-            Self::CutOperationAcrossOwedCommit(_) => {
-                f.write_str("overlay refused: cut operation across owed commit")
-            }
-            Self::Io(e) => write!(f, "overlay I/O: {e}"),
-        }
-    }
-}
-impl std::error::Error for OverlayError {}
-impl OverlayError {
-    pub(crate) fn no_space() -> Self {
-        observe::op_failed(
-            observe::OperationKind::OverlayWrite,
-            observe::FailureClass::Refused,
-        );
-        Self::NoSpace
-    }
-    pub(crate) fn poisoned() -> Self {
-        observe::op_failed(
-            observe::OperationKind::OverlayWrite,
-            observe::FailureClass::Io,
-        );
-        Self::Poisoned
-    }
-    pub(crate) fn refused(reason: &'static str) -> Self {
-        Self::report_refusal();
-        Self::Refused(reason)
-    }
-
-    /// Reports a refused overlay operation.
-    fn report_refusal() {
-        observe::op_failed(
-            observe::OperationKind::OverlayWrite,
-            observe::FailureClass::Refused,
-        );
-    }
-}
-impl From<std::io::Error> for OverlayError {
-    fn from(e: std::io::Error) -> Self {
-        observe::op_failed(
-            observe::OperationKind::OverlayWrite,
-            observe::FailureClass::Io,
-        );
-        Self::Io(e)
-    }
-}
 
 /// Permission is produced by the ownership layer, never by this component.
 /// Durable asserts that the canonical carrier and initial prepared start gate
@@ -724,6 +642,7 @@ pub struct OverlayStore<P: OverlayIo = OverlayDisk> {
     capacity_refused: Option<CapacityRefusal>,
     capacity_exhaustion: Option<CapacityExhaustion>,
     refusals: crate::local_report::RefusalWarningLimit,
+    path_refusals: crate::local_report::RefusalWarningLimit<(Vec<Name>, JournalPathLimit)>,
     cap_retry: crate::local_report::CapRetry,
 }
 
