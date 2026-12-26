@@ -60,6 +60,7 @@ struct Model {
     fail: Option<&'static str>,
     fail_path: Option<PathBuf>,
     fail_skip: usize,
+    fail_error: Option<io::Error>,
     grow_after_read: Option<PathBuf>,
     short_read_at: Option<u64>,
     read_error_at: Option<u64>,
@@ -184,7 +185,10 @@ impl SimIo {
             }
             m.fail = None;
             m.fail_path = None;
-            return Err(io::Error::other("model injected I/O"));
+            return Err(m
+                .fail_error
+                .take()
+                .unwrap_or_else(|| io::Error::other("model injected I/O")));
         }
         Ok(())
     }

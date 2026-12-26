@@ -408,6 +408,7 @@ fn publish_refuses_set_id_credentials_before_opening_store_or_creating_seed() {
     };
     let unsafe_seed = dir.0.join("unsafe-seed");
     let args = |key_seed| PublishArgs {
+        logging: crate::logging::Flags::default(),
         store_dir: store_dir.clone(),
         source: source.clone(),
         volume: vol("set-id-order-probe"),

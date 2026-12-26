@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
+// @file-disposition: STAYS — OverlayStore owns journal and staging mutations. Replay and replacement live in child modules.
 
 //! Non-evictable overlay component. Transactions borrow the mediator's Store;
 //! ownership permission and verified remote evidence are supplied by its caller.
@@ -58,8 +59,9 @@ pub use query::{
     OverlayQueryEntry,
 };
 pub(crate) use recovery::{
-    CutLoss, LandedJournal, RecoveryStageRow, find_volume_areas, is_unused_area, journal_condition,
-    landed_commits, read_writer, refusal_report_journal, scan_journal_condition, settle_area,
+    CutLoss, LandedJournal, RecoveryStageRow, check_unmerged, find_volume_areas, is_unused_area,
+    journal_condition, landed_commits, read_journal, read_writer, refusal_report_journal,
+    scan_journal_clean, scan_journal_condition, settle_area, settle_area_at,
 };
 pub use replacement::ReplacementPlan;
 pub(crate) use replacement::scan_clean;

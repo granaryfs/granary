@@ -12,7 +12,8 @@ use super::*;
 use crate::overlay_test_support::ReleaseAnswer;
 use granary_core::overlay_ownership::{self as ownership, Carrier, Operation};
 
-fn carrier(stopped: &Stopped) -> Carrier {
+/// The store's `ownership` file.
+pub(super) fn carrier(stopped: &Stopped) -> Carrier {
     let input = input(&stopped.tree, &stopped.paths);
     ownership::decode(
         &std::fs::read(overlay_area(&stopped.paths, &input).join("ownership")).unwrap(),
@@ -60,7 +61,7 @@ fn start_remount(stopped: &Stopped, entropy: u8) -> Result<Readiness, WritableSt
 }
 
 /// The next start with its own instance entropy, its engine attached.
-fn remount(stopped: Stopped, entropy: u8) -> Result<EngineMount, WritableStartError> {
+pub(super) fn remount(stopped: Stopped, entropy: u8) -> Result<EngineMount, WritableStartError> {
     let ready = start_remount(&stopped, entropy)?;
     let Stopped { tree, paths, state } = stopped;
     let runtime = multi_thread();

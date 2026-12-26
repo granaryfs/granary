@@ -44,8 +44,8 @@ pub use content::{ImmutableContent, MountViewContext};
 mod overlay;
 pub use overlay::WritableOverlay;
 mod recovery;
-pub(crate) use recovery::find_unpublished_commit_id;
 pub use recovery::{AcknowledgedRecovery, RecoveryRule, SelectedRecovery};
+pub(crate) use recovery::{check_no_local_work, find_unpublished_commit_id};
 mod report_custody;
 mod shared;
 #[cfg(test)]
@@ -1468,9 +1468,7 @@ impl<P: OverlayIo> WritableStore<P> {
     }
 
     pub(crate) fn has_unresolved_ordinary_registration(&self) -> bool {
-        self.carrier.pending.iter().any(|pending| {
-            pending.operation == Operation::Register && !pending.terminal && !pending.landing
-        })
+        unresolved_ordinary(&self.carrier)
     }
 
     /// A terminal old-epoch Register is retained when its exact unanswered
@@ -2742,13 +2740,32 @@ fn retain_measurements(
     measured.retain(|id, _| pending_ids.contains(id));
 }
 
+/// Whether an ordinary Register is retained that is not terminal yet.
+fn unresolved_ordinary(carrier: &Carrier) -> bool {
+    carrier.pending.iter().any(|pending| {
+        pending.operation == Operation::Register && !pending.terminal && !pending.landing
+    })
+}
+
 pub(crate) fn read_carrier(
     io: &mut impl OverlayIo,
     canonical: &std::path::Path,
     length: u64,
     config: &OverlayConfig,
     writer: &granary_core::overlay_journal::WriterRecord,
-    mut verify: impl FnMut(&RootDoc, &[u8]) -> bool,
+    verify: impl FnMut(&RootDoc, &[u8]) -> bool,
+) -> Result<Carrier, CoordinationError> {
+    let carrier = read_unbound_carrier(io, canonical, length)?;
+    check_carrier(&carrier, &config.scope, &config.volume, writer, verify)?;
+    Ok(carrier)
+}
+
+/// Read and decode a carrier of `length` bytes. The caller must check it with
+/// [`check_carrier`] before it relies on it.
+fn read_unbound_carrier(
+    io: &mut impl OverlayIo,
+    canonical: &std::path::Path,
+    length: u64,
 ) -> Result<Carrier, CoordinationError> {
     if length > codec::MAX_BYTES as u64 {
         return Err(refused("IntentCarrierCap"));
@@ -2757,11 +2774,22 @@ pub(crate) fn read_carrier(
     if bytes.len() as u64 != length || io.length(canonical)? != Some(length) {
         return Err(refused("IntentCarrierChanged"));
     }
-    let c = codec::decode(&bytes)?;
-    if c.scope != config.scope
-        || c.volume != config.volume
+    Ok(codec::decode(&bytes)?)
+}
+
+/// Check that a carrier belongs to this scope, volume and writer record, and
+/// that its evidence is consistent.
+fn check_carrier(
+    c: &Carrier,
+    scope: &granary_core::retained_submission::Scope,
+    volume: &granary_core::root::VolumeName,
+    writer: &granary_core::overlay_journal::WriterRecord,
+    mut verify: impl FnMut(&RootDoc, &[u8]) -> bool,
+) -> Result<(), CoordinationError> {
+    if c.scope != *scope
+        || c.volume != *volume
         || c.writer != writer.writer
-        || writer.volume != config.volume
+        || writer.volume != *volume
     {
         return Err(refused("IntentCarrierBinding"));
     }
@@ -2781,11 +2809,11 @@ pub(crate) fn read_carrier(
     }
     for p in &c.pending {
         if p.operation == Operation::Register {
-            intent::decode_register(&p.body, &config.volume, &mut verify)
+            intent::decode_register(&p.body, volume, &mut verify)
                 .map_err(|_| refused("IntentPendingSignature"))?;
         }
     }
-    Ok(c)
+    Ok(())
 }
 
 /// Reads the scope recorded in the `ownership` file of `area`, a directory

@@ -1376,13 +1376,13 @@ fn a_directory_open_is_io_only_when_the_device_the_filesystem_or_a_resource_fail
         (kinds, 8),
         (
             vec![
-                ("EIO", io, true),
-                ("ESTALE", io, true),
-                ("ENOMEM", io, true),
+                ("EIO", io.clone(), true),
+                ("ESTALE", io.clone(), true),
+                ("ENOMEM", io.clone(), true),
                 ("EMFILE", io, true),
-                ("ELOOP", refused, true),
-                ("ENOTDIR", refused, true),
-                ("EACCES", refused, true),
+                ("ELOOP", refused.clone(), true),
+                ("ENOTDIR", refused.clone(), true),
+                ("EACCES", refused.clone(), true),
                 ("other", refused, true),
             ],
             8
@@ -1555,7 +1555,10 @@ fn a_symlinked_or_non_directory_scope_is_refused_by_inspection_and_by_load() {
     assert_eq!(
         (outcomes, 2),
         (
-            vec![("symlink", refused, refused), ("file", refused, refused)],
+            vec![
+                ("symlink", refused.clone(), refused.clone()),
+                ("file", refused.clone(), refused)
+            ],
             2
         ),
         "a scope component that is a symlink or not a directory is custody, never a retryable I/O failure"
@@ -1609,10 +1612,10 @@ fn a_writing_handle_reports_a_failed_directory_open_as_io_and_a_replaced_scope_a
         (outcomes, 6),
         (
             vec![
-                ("load", (io, publications.clone())),
-                ("abandon", (io, publications.clone())),
-                ("abandon", (io, scope.clone())),
-                ("list_archives", (io, publications)),
+                ("load", (io.clone(), publications.clone())),
+                ("abandon", (io.clone(), publications.clone())),
+                ("abandon", (io.clone(), scope.clone())),
+                ("list_archives", (io.clone(), publications)),
                 ("list_archives", (io, scope.clone())),
                 ("replaced", (PublicationStoreErrorKind::Refused, scope)),
             ],
@@ -1747,7 +1750,7 @@ fn a_replaced_store_directory_keeps_its_operator_hint_at_every_open_site() {
                 "read-only placement",
                 "writing placement",
             ] {
-                expected.push((replacement, component, entry, kept));
+                expected.push((replacement, component, entry, kept.clone()));
             }
         }
     }

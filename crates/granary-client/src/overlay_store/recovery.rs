@@ -1670,34 +1670,54 @@ pub(crate) fn settle_area(
     faults: &FaultControl,
     area: &Path,
 ) -> Result<(), OverlayError> {
+    settle_area_at(io, faults, area).map_err(|(_, error)| error)
+}
+
+/// Syncs the overlay area, staging directory and journal before reading evidence.
+/// # Errors
+/// Returns the path and error of the failed custody check or persistence barrier.
+pub(crate) fn settle_area_at(
+    io: &mut impl OverlayIo,
+    faults: &FaultControl,
+    area: &Path,
+) -> Result<(), (std::path::PathBuf, OverlayError)> {
     const BARRIER: &str = "overlay.open.barrier";
+    fn at<E: Into<OverlayError>>(
+        path: &Path,
+    ) -> impl FnOnce(E) -> (std::path::PathBuf, OverlayError) {
+        move |error| (path.to_owned(), error.into())
+    }
     match io.directory(area) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.into()),
+        Err(error) => return Err(at(area)(error)),
     }
-    point(faults, BARRIER, "area", 0)?;
-    io.sync_directory(area)?;
+    point(faults, BARRIER, "area", 0).map_err(at(area))?;
+    io.sync_directory(area).map_err(at(area))?;
     let staging = area.join("staging");
     match io.directory(&staging) {
         Ok(()) => {
-            point(faults, BARRIER, "staging", 0)?;
-            io.sync_directory(&staging)?;
+            point(faults, BARRIER, "staging", 0).map_err(at(&staging))?;
+            io.sync_directory(&staging).map_err(at(&staging))?;
         }
         // An interrupted directory establishment can precede every carrier.
         Err(error)
             if error.kind() == std::io::ErrorKind::NotFound
-                && io.entries(area)?.iter().all(|name| name == "writer.tmp") =>
+                && io
+                    .entries(area)
+                    .map_err(at(area))?
+                    .iter()
+                    .all(|name| name == "writer.tmp") =>
         {
             return Ok(());
         }
-        Err(error) => return Err(error.into()),
+        Err(error) => return Err(at(&staging)(error)),
     }
     // No production path renames or unlinks under unmerged/. An export writer needs a sync here.
     let journal = area.join("journal");
-    if io.length(&journal)?.is_some() {
-        point(faults, BARRIER, "journal", 0)?;
-        io.sync(&journal)?;
+    if io.length(&journal).map_err(at(&journal))?.is_some() {
+        point(faults, BARRIER, "journal", 0).map_err(at(&journal))?;
+        io.sync(&journal).map_err(at(&journal))?;
     }
     Ok(())
 }
@@ -1744,8 +1764,10 @@ pub(crate) fn read_writer(
     WriterRecord::decode(&bytes).map_err(|_| OverlayError::refused("writer decode"))
 }
 
-/// The journal at `path`, read whole within its input budget.
-fn read_journal(io: &mut impl OverlayIo, path: &Path) -> Result<Vec<u8>, OverlayError> {
+/// Reads the journal whole within its input budget.
+/// # Errors
+/// Returns an error if custody, I/O, or the journal's length check fails.
+pub(crate) fn read_journal(io: &mut impl OverlayIo, path: &Path) -> Result<Vec<u8>, OverlayError> {
     let length = io
         .length(path)?
         .ok_or_else(|| OverlayError::refused("journal missing"))?;
@@ -1826,11 +1848,59 @@ fn scan_area_journal(
     }
     let writer = read_writer(io, &area.join("writer"))?;
     let bytes = read_journal(io, &path)?;
-    let (scan, clean) =
-        scan(&bytes, &writer).ok_or_else(|| OverlayError::refused("journal fenced"))?;
-    scan.check_writer(&writer)
+    check_scan(scan(&bytes, &writer), &writer).map(Some)
+}
+
+/// Check the exported files in `unmerged` against the area's journal, as a
+/// replay does. Settled exports and a missing or empty folder pass.
+/// # Errors
+/// The refusal of a replay for damaged or unresolved exports, or I/O.
+pub(crate) fn check_unmerged(
+    io: &mut impl OverlayIo,
+    area: &Path,
+    journal: Option<&[u8]>,
+) -> Result<(), OverlayError> {
+    let folder = area.join("unmerged");
+    match io.directory(&folder) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Ok(()) => io.sync_directory(&folder)?,
+        // The inventory names a custody failure of the folder more exactly.
+        Err(error) => {
+            super::unmerged::inventory(io, area, u64::MAX)?;
+            return Err(error.into());
+        }
+    }
+    // Admission has no mount quota. On disk, inventory caps the scan at
+    // 4,096 entries, streams payloads in fixed-size chunks, and checks a
+    // 30-second deadline between reads.
+    let inventory = super::unmerged::inventory(io, area, u64::MAX)?;
+    if inventory.entries.is_empty() {
+        return Ok(());
+    }
+    let journal =
+        journal.ok_or_else(|| OverlayError::refused("journal missing beside unmerged"))?;
+    super::unmerged::classify(inventory, Some(journal)).map(|_| ())
+}
+
+/// Scans the journal and checks its writer binding and whether its records are clean.
+/// # Errors
+/// Refuses if the journal cannot be scanned or its writer identity or ceiling differs.
+pub(crate) fn scan_journal_clean(
+    bytes: &[u8],
+    writer: &WriterRecord,
+) -> Result<(codec::JournalScan, bool), OverlayError> {
+    check_scan(super::replacement::scan_clean(bytes, writer), writer)
+}
+
+/// Checks that a journal could be scanned and belongs to `writer`.
+fn check_scan(
+    scanned: Option<(codec::JournalScan, bool)>,
+    writer: &WriterRecord,
+) -> Result<(codec::JournalScan, bool), OverlayError> {
+    let (scan, clean) = scanned.ok_or_else(|| OverlayError::refused("journal fenced"))?;
+    scan.check_writer(writer)
         .map_err(|_| OverlayError::refused("writer ceiling or identity"))?;
-    Ok(Some((scan, clean)))
+    Ok((scan, clean))
 }
 
 pub(crate) struct OpenBoundary {

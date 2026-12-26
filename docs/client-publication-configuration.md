@@ -221,6 +221,53 @@ The explicit-new
 journal adapter applies this acknowledgement to the coordinator's internal load
 as well as initial selection; it does not relax custody or scope checks.
 
+## Publishing from a store that was mounted
+
+A writable mount and `gran recover` use the same store records as `gran publish`.
+With `--credential-context`, `gran publish` begins a new publication, with or without
+`--new`, only if the store holds no unfinished work of a mount or a recovery for the
+same volume, endpoint and credential context. Otherwise it stops with exit 4.
+It may have read status, and it has made no upload or publication POST. A finished
+publication in the store stays as it is.
+`--recover ID` and a rerun of a saved publication are not affected.
+
+The check does not cover mount state of another endpoint or credential context, and it
+is not made without `--credential-context`. Such a publication does not touch the
+record that the unfinished work needs: a scope has its own record, and a publication
+without a scope saves none. A later `gran recover` treats it like a publication from
+another store once it is finished. While such a scoped publication is unfinished,
+`gran recover` can refuse; finish it first.
+
+| The message says | What to do |
+|---|---|
+| The store has unfinished work of a mount or recovery | Stop the mount. Run the `gran recover` command at the end of the message. It can continue a takeover whose consent was saved in this store. If it fails, first follow its message and the [recovery guide](operating-disk-loss-recovery.md). When it is safe to publish, use `--new`. If publishing is still refused, keep this store. Use a fresh store only if you can go on without the unfinished changes. |
+| A writer recovery was started in this store and not finished | Run the printed `gran recover` command to [inspect the registration before consenting](operating-disk-loss-recovery.md#inspecting-a-registration-before-consent). Then go on as in the row above. If the writer was recovered from another store meanwhile, `gran recover` can exit 0 without a completion line and this store can still refuse publication. Use a fresh store if publishing is still refused and you can go on without the unfinished changes. |
+| `ownership` is missing, with a `gran recover` command | Run the command to inspect the registration. If a recovery was interrupted in this store, follow the instructions from `gran recover` to finish it and then publish as in the first row. If publishing is still refused or no recovery was interrupted here, keep this store and use a fresh one only if you can go on without the unfinished changes. |
+| publication stopped while checking mount state | The message names the file or folder being checked and why the check failed. Keep this store. Use a fresh one only if you can go on without the unfinished changes. |
+| The mount state was written with other TLS pins | If you recognise the recorded pins, stop any mount using the store and run the printed `gran recover` command. It uses those pins. After successful recovery, publish from this store with the recorded pins and `--new`. If the server no longer accepts those pins, publish from a fresh store when it is safe to do so. If the store has no usable recorded pins, the message gives no recovery command because recovery from this store cannot proceed. If recovery cannot proceed or you do not recognise the pins, keep this store. Use a fresh one only if you can go on without the unfinished changes. |
+
+A fresh store does not hold the unfinished changes of this one. If recovery or its
+guide says to keep the volume read-only, that also applies to a fresh store.
+
+After a recovery, publish with `--new`: a recovery can leave its own finished
+publication in the store, and a rerun without `--new` does not publish your source.
+A new publication replaces the newest version, and the recovery itself can have
+published that one. Bring your source up to date first, or its changes are missing from
+the new version. That applies to a fresh store too.
+
+A clean unmount leaves nothing unfinished. Exported files in the overlay's
+`unmerged` folder that a recovery has settled do not stop a publication; damaged or
+unsettled ones do. A first mount killed before retaining its first Register request
+needs no recovery before publishing. A live registration or a retained Register
+request without an answer can require recovery even if the mount wrote no files.
+A mount journal that was cut exactly between two records can look clean, and
+this check then does not notice it. It does not
+notice a missing journal either, if nothing else in the store, such as a staging file,
+shows unfinished work.
+
+An older client did not make this check. See
+[what to check after an older client](operating-disk-loss-recovery.md#after-an-older-client).
+
 ## Recovery and local abandonment
 
 Capacity-exhausted Unresolved and persistently open Pending both retain candidates.
@@ -258,7 +305,7 @@ exit 2; operators relying on exit 1 for parse failures must update their scripts
 | 1 | Local configuration, custody, preparation, persistence or output failure |
 | 2 | Usage error |
 | 3 | Pending: bounded work stopped |
-| 4 | Refused: named refusal or incompatible retained selection |
+| 4 | Refused: named refusal, incompatible retained selection, or unfinished mount or recovery work in the store |
 | 5 | Unresolved: explicit recovery, capacity, missing-content or direct uncertainty |
 | 6 | BackendError: unusable peer response, a failed remote store call (on either route) or remote verification evidence |
 
@@ -283,7 +330,8 @@ Standalone `--json` in option position emits one final newline-terminated object
 on stdout for every route and for local/usage failures. A flag value spelled
 `--json` does not enable JSON. No human prefix is printed on stdout. Output
 failure exits 1, reports any known landing or archival on stderr, and cannot
-promise an object on stdout.
+promise an object on stdout. The `gran recover` command for unfinished mount state is
+printed only in a report without `--json`; the `diagnostic` field explains the refusal.
 
 Schema v1 always includes these fields; unavailable values are explicit nulls:
 

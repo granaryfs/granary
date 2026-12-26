@@ -27,7 +27,7 @@ pub struct PublicationStoreError {
     pub kind: PublicationStoreErrorKind,
 }
 /// Typed publication refusals; validation and persistence errors retain their reason.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PublicationStoreErrorKind {
     /// Concurrent namespace changes prevent this commit.
     Conflict,
@@ -38,6 +38,8 @@ pub enum PublicationStoreErrorKind {
     Unavailable,
     /// A local filesystem operation could not complete.
     Io,
+    /// An I/O failure checking mount state before a new publication can begin.
+    MountStateIo,
     /// Authenticated retained state disagrees with its reconstructed commit.
     Corrupt,
     /// The recovery's remote history or immutable content failed verification.
@@ -50,6 +52,38 @@ pub enum PublicationStoreErrorKind {
     MissingPublication,
     /// Valid state prevents the requested publication selection.
     Selection,
+    /// The volume's mount state in this store prevents a new publication.
+    LocalWork(LocalWorkRefusal),
+}
+/// Why a volume's mount state prevents a new publication.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalWorkRefusal {
+    /// A mount or a recovery of `writer` is unfinished. Its recovery comes first.
+    Unfinished { writer: [u8; 16] },
+    /// A takeover of the lost `writer` ended without a grant, or was displaced
+    /// after it. Only a recovery
+    /// that consents to the takeover again can publish the lost change.
+    GivenUp { writer: [u8; 16] },
+    /// The in-use `writer` file remains without `ownership` or a journal.
+    /// Staging files may remain. A takeover stopped early or `ownership` was lost.
+    OwnershipMissing { writer: [u8; 16] },
+    /// A mount-state file or folder is missing or fails a content, type, owner
+    /// or permissions check.
+    Damaged,
+    /// The mount state was written with other TLS pins. These are recorded
+    /// values, not verified for this connection.
+    OtherPins {
+        recorded: Box<Scope>,
+        writer: [u8; 16],
+    },
+}
+impl LocalWorkRefusal {
+    /// This refusal about the file or folder at `path`.
+    pub(crate) fn at(self, path: &Path, reason: impl std::fmt::Display) -> PublicationStoreError {
+        let mut result = error(path, reason);
+        result.kind = PublicationStoreErrorKind::LocalWork(self);
+        result
+    }
 }
 impl std::fmt::Display for PublicationStoreError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -67,6 +101,14 @@ fn error(path: &Path, reason: impl std::fmt::Display) -> PublicationStoreError {
 
 /// Classifies record read failures under the retained-load or stricter custody policy.
 type ReadFailure = fn(&Path, &io::Error) -> PublicationStoreError;
+
+/// The selection policy for a durable publication load.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum LoadSelection {
+    Resume,
+    Begin,
+    ExplicitNew,
+}
 
 fn retained_read_error(path: &Path, error: &io::Error) -> PublicationStoreError {
     let kind = if error.kind() == io::ErrorKind::InvalidData {
@@ -391,6 +433,32 @@ impl PublicationStore<'_> {
             archives,
         })
     }
+    /// Refuse to begin a publication while the volume's mount state in this
+    /// scope holds unfinished work of a mount or a recovery. Continuing a saved
+    /// publication needs no such check. A publication under another scope has a
+    /// record of its own, so this record stays for the recovery.
+    /// # Errors
+    /// Returns `LocalWork` for a mount-state refusal, `MountStateIo` for I/O
+    /// while checking mount state, or `Selection` for an overlay discard claim.
+    /// Store readiness and invalid scope paths can also fail.
+    pub fn check_no_local_work(
+        &self,
+        scope: &Scope,
+        volume: &VolumeName,
+    ) -> Result<(), PublicationStoreError> {
+        self.ready()?;
+        self.guard_discard(volume)?;
+        let root = self.root();
+        let area =
+            crate::overlay_store::area_path(root, scope, volume).map_err(|e| error(root, e))?;
+        crate::writable_store::check_no_local_work(
+            &mut crate::OverlayDisk::new(root, self.disk.euid),
+            &crate::FaultControl::default(),
+            &area,
+            scope,
+            volume,
+        )
+    }
     fn guard_discard(&self, volume: &VolumeName) -> Result<(), PublicationStoreError> {
         let root = self.root();
         self.disk.walk_root(root)?;
@@ -479,7 +547,7 @@ impl PublicationStore<'_> {
         scope: &Scope,
         volume: &VolumeName,
     ) -> Result<Option<Submission>, PublicationStoreError> {
-        self.load_selected(scope, volume, false)
+        self.load_selected(scope, volume, LoadSelection::Resume)
     }
     /// Read the exact scope's record without writing: unlike [`Self::load`]
     /// no generation barrier is crossed and no archive is re-established, so
@@ -492,19 +560,20 @@ impl PublicationStore<'_> {
         volume: &VolumeName,
     ) -> Result<Option<Submission>, PublicationStoreError> {
         self.ready()?;
-        self.inspect(scope, volume, archive_read_error)
+        self.inspect(scope, volume, archive_read_error, LoadSelection::Resume)
     }
-    fn load_selected(
+    /// Loads a publication across a generation barrier after checking admission.
+    pub(crate) fn load_selected(
         &mut self,
         scope: &Scope,
         volume: &VolumeName,
-        explicit_new: bool,
+        selection: LoadSelection,
     ) -> Result<Option<Submission>, PublicationStoreError> {
         self.ready()?;
         self.guard_discard(volume)?;
         let path = self.path(scope, volume)?;
         let retained = self
-            .inspect(scope, volume, retained_read_error)?
+            .inspect(scope, volume, retained_read_error, selection)?
             .map(|record| {
                 record
                     .generation
@@ -513,9 +582,16 @@ impl PublicationStore<'_> {
                     .ok_or_else(|| error(&path, "generation exhausted"))
             })
             .transpose()?;
+        if !matches!(selection, LoadSelection::Resume)
+            && retained
+                .as_ref()
+                .is_none_or(|(record, _)| record.is_complete())
+        {
+            self.check_no_local_work(scope, volume)?;
+        }
         let archives = self.selection_archives(volume, None, None)?;
         let Some((mut record, generation)) = retained else {
-            if !explicit_new {
+            if !matches!(selection, LoadSelection::ExplicitNew) {
                 require_settled_archives(archives.iter().map(|a| (a.path.as_path(), a.settled)))?;
             }
             return Ok(None);
@@ -543,7 +619,24 @@ impl PublicationStore<'_> {
         scope: &Scope,
         volume: &VolumeName,
     ) -> Result<Option<Submission>, PublicationStoreError> {
-        self.inspect_selected_with(scope, volume, true)
+        self.inspect_selected_with(scope, volume, true, LoadSelection::Resume)
+    }
+
+    /// Inspects a publish selection without advancing its generation.
+    /// Checks mount state if there is no saved publication to resume or if the
+    /// selected record was written with different pins.
+    /// # Errors
+    /// The failures of [`Self::inspect_selected`] and [`Self::check_no_local_work`].
+    pub fn inspect_for_begin(
+        &mut self,
+        scope: &Scope,
+        volume: &VolumeName,
+    ) -> Result<Option<Submission>, PublicationStoreError> {
+        let retained = self.inspect_selected_with(scope, volume, true, LoadSelection::Begin)?;
+        if retained.is_none() {
+            self.check_no_local_work(scope, volume)?;
+        }
+        Ok(retained)
     }
 
     /// Check for incomplete live work without crossing a durability barrier.
@@ -554,17 +647,19 @@ impl PublicationStore<'_> {
         volume: &VolumeName,
     ) -> Result<bool, PublicationStoreError> {
         Ok(self
-            .inspect_selected_with(scope, volume, false)?
+            .inspect_selected_with(scope, volume, false, LoadSelection::Resume)?
             .is_some_and(|record| !record.is_complete()))
     }
 
     /// Validate the selection. With `resync`, sync its records again; see
-    /// [`Self::resync_records`] for what that proves.
+    /// [`Self::resync_records`] for what that proves. A begin selection checks
+    /// mount state before refusing a pin mismatch.
     fn inspect_selected_with(
         &mut self,
         scope: &Scope,
         volume: &VolumeName,
         resync: bool,
+        selection: LoadSelection,
     ) -> Result<Option<Submission>, PublicationStoreError> {
         self.ready()?;
         self.guard_discard(volume)?;
@@ -575,7 +670,7 @@ impl PublicationStore<'_> {
             // Admission preserves load's classification of live record read failures.
             retained_read_error
         };
-        let retained = self.inspect(scope, volume, failure)?;
+        let retained = self.inspect(scope, volume, failure, selection)?;
         if let Some(record) = &retained {
             record
                 .generation
@@ -599,17 +694,26 @@ impl PublicationStore<'_> {
         }
         Ok(retained)
     }
+    /// Finds the exact scope and refuses conflicting records. A begin can
+    /// report the mount-state refusal before a retained-record pin mismatch.
     fn inspect(
         &self,
         scope: &Scope,
         volume: &VolumeName,
         failure: ReadFailure,
+        selection: LoadSelection,
     ) -> Result<Option<Submission>, PublicationStoreError> {
         let path = self.path(scope, volume)?;
         let mut found = None;
         for record in self.enumerate(volume, failure)? {
             if record.path == path {
                 if record.submission.scope != *scope {
+                    // Pins are part of the scope but excluded from its directory digest.
+                    if !matches!(selection, LoadSelection::Resume)
+                        && record.submission.scope.pins != scope.pins
+                    {
+                        self.check_no_local_work(scope, volume)?;
+                    }
                     return Err(selection_error(&record.path, "requested scope mismatch"));
                 }
                 found = Some(record.submission);
@@ -629,6 +733,11 @@ impl PublicationStore<'_> {
     /// accepts it. A publication ID refuses if a live record of the volume, or
     /// an archive of the volume or the scope, has it. The new record replaces
     /// one under the same scope; records under other scopes stay.
+    ///
+    /// The publication coordinator and writable mount or recovery code use
+    /// this to persist the first record. Before calling it for a new source
+    /// publication, select the record with `PublicationJournal::load_for_begin`
+    /// or [`Self::load_for_new`] to check mount state.
     /// # Errors
     /// Format, scope, generation, ownership or persistence failure.
     pub fn begin(&mut self, record: &Submission) -> Result<(), PublicationStoreError> {
@@ -666,7 +775,12 @@ impl PublicationStore<'_> {
         self.guard_discard(&record.volume)?;
         let path = self.path(&record.scope, &record.volume)?;
         let old = self
-            .inspect(&record.scope, &record.volume, retained_read_error)?
+            .inspect(
+                &record.scope,
+                &record.volume,
+                retained_read_error,
+                LoadSelection::Resume,
+            )?
             .ok_or_else(|| error(&path, "no retained publication"))?;
         if old.is_complete() {
             return Err(error(&path, "completion is terminal"));

@@ -66,7 +66,8 @@ pub(super) fn local_store(stopped: &Stopped) -> crate::WritableStore<OverlayDisk
     .unwrap()
 }
 
-fn classify(stopped: &Stopped) -> crate::RecoveryRule {
+/// Reopens the stopped mount's store and returns its recovery rule.
+pub(super) fn classify(stopped: &Stopped) -> crate::RecoveryRule {
     local_store(stopped).recovery_rule().unwrap()
 }
 

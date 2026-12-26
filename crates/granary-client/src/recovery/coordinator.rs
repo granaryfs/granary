@@ -48,8 +48,8 @@ pub async fn bootstrap_publication<T: AuthorityTransport>(
 }
 
 /// Prepare an explicitly new publication, after acquiring publication access and
-/// harvesting into the borrowed journal's store. Existing pending state refuses
-/// before bootstrap or uploads; use its handle with `resume_publication`.
+/// harvesting into the borrowed journal's store. Journal admission precedes
+/// bootstrap and uploads. Resume pending state with `resume_publication`.
 /// # Errors
 /// Journal refusal, bootstrap failure, unavailable entropy or invalid content/trust,
 /// and a version whose metadata check exceeds the budget of a reader.
@@ -67,7 +67,7 @@ pub async fn begin_publication<T: AuthorityTransport, J: PublicationJournal>(
     if policy.min_prefix_bits > 12 {
         return Err(RecoveryError::Invalid("invalid preparation policy"));
     }
-    let retained_epoch = match p.journal.load(&scope, &volume)? {
+    let retained_epoch = match p.journal.load_for_begin(&scope, &volume)? {
         Some(Submission {
             phase: Phase::Complete(done),
             ..
@@ -143,7 +143,8 @@ pub async fn begin_publication<T: AuthorityTransport, J: PublicationJournal>(
 
 /// Retain and submit an already signed prepared root without constructing a
 /// replacement. The caller supplies the adopted store writer; the verified head
-/// must still be this root's own parent. Existing unresolved evidence refuses.
+/// must still be this root's own parent. Journal admission precedes bootstrap
+/// and uploads.
 /// # Errors
 /// Foreign writer/base, invalid signatures or closure, unresolved publication,
 /// entropy, transport or persistence failure.
@@ -156,7 +157,7 @@ pub async fn begin_exact_publication<T: AuthorityTransport, J: PublicationJourna
 ) -> Result<PublicationResult, RecoveryError> {
     scope.digest()?;
     if p.journal
-        .load(&scope, &volume)?
+        .load_for_begin(&scope, &volume)?
         .is_some_and(|r| !r.is_complete())
     {
         return Err(RecoveryError::Invalid("publication is not complete"));

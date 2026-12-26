@@ -562,7 +562,7 @@ async fn unavailable_reads_during_recomputation_remain_unavailable() {
             .await;
         assert_eq!(
             (
-                result.as_ref().err().map(|error| error.kind),
+                result.as_ref().err().map(|error| error.kind.clone()),
                 fixture.remote.publication_sends.lock().unwrap().len()
             ),
             (Some(crate::PublicationStoreErrorKind::Unavailable), 0),

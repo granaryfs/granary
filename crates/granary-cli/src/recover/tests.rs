@@ -11,6 +11,36 @@ use super::*;
 use crate::tests::InventoryWriter;
 use std::os::unix::fs::PermissionsExt as _;
 
+/// Checks that the printed writer recovery uses the expected writer and pins
+/// with publication's other effective options.
+#[track_caller]
+pub(crate) fn assert_recovery_arguments(
+    words: &[OsString],
+    original: &crate::PublishArgs,
+    writer: [u8; 16],
+    pins: &[SpkiPin],
+) {
+    let parsed = parse(words, &|_| None).unwrap();
+    assert_eq!(parsed.store_dir, original.store_dir);
+    assert_eq!(parsed.volume, original.volume);
+    assert_eq!(parsed.endpoint, original.endpoint);
+    assert_eq!(parsed.pins, pins);
+    assert_eq!(parsed.writer, writer);
+    assert_eq!(parsed.key_seed, original.key_seed);
+    assert_eq!(parsed.configuration.context, original.configuration.context);
+    assert_eq!(
+        parsed.configuration.certificate,
+        original.configuration.certificate
+    );
+    assert_eq!(parsed.configuration.key, original.configuration.key);
+    assert_eq!(
+        parsed.configuration.publishers.explicit_keys(),
+        original.configuration.publishers.explicit_keys()
+    );
+    assert_eq!(parsed.acknowledge_takeover, None);
+    assert_eq!(parsed.acknowledge_resend, None);
+}
+
 fn invoke_for_test(result: Result<RecoveryOutcome, String>) -> ExitCode {
     invoke_capturing_stdout(result).0
 }
