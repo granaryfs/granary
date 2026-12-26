@@ -706,8 +706,9 @@ fn script_exhaustion(f: &Fixture, case: &str) -> u64 {
 /// Eight quickly refused attempts exhaust the publication: this call, the
 /// next mutation and a reopen all meet its fence. A stall that reaches the
 /// deadline at the first or the eighth attempt is unresolved, invents no
-/// fence, and a later resume sends no ninth attempt.
-#[tokio::test]
+/// fence, and a later resume sends no ninth attempt. The clock is paused, so
+/// a slow disk cannot use up a bound before the attempt that stalls.
+#[tokio::test(start_paused = true)]
 async fn projected_exhaustion_is_sticky_estale() {
     let stale = Some(granary_fuse::MountSyncError::Backend(
         granary_fuse::MountError::Stale,
@@ -802,8 +803,9 @@ async fn projected_exhaustion_is_sticky_estale() {
 
 /// A stall at the eighth attempt that reaches the deadline, then a later
 /// published caller in the same process: its takeover under its own
-/// deadline sends no ninth attempt and meets the exhaustion's fence.
-#[tokio::test]
+/// deadline sends no ninth attempt and meets the exhaustion's fence. The
+/// clock is paused, so a slow disk cannot use up the first caller's bound.
+#[tokio::test(start_paused = true)]
 async fn projected_exhaustion_takeover_sends_no_ninth() {
     let f = Fixture::new().await;
     let x = f.create("x", b"exhausted");

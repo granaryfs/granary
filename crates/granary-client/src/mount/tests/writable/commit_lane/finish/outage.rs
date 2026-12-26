@@ -68,13 +68,7 @@ fn retained_lane(exemptions: u16) -> Stopped {
 pub(super) fn residual_work() -> Stopped {
     let mut fixture = fixture_with(crate::SyncProfile::DurablePrepared);
     create(fixture.ready.backend_for_test(), "a", DIRTY);
-    fixture.faults.arm(
-        "sync.registration",
-        "before_dispatch",
-        1,
-        crate::FaultAction::Block,
-    );
-    let (cut, stopped) = shut_down(fixture, BOUND, no_shutdown_change);
+    let (cut, stopped) = shut_down_held(fixture, "before_dispatch");
     assert_eq!(
         (cut, retained_evidence(&stopped)),
         (Outcome::Incomplete(Cause::Deadline), None),
@@ -116,9 +110,7 @@ fn residual_start_attempts_during_a_slow_503_outage_do_not_fence_the_store() {
 
 /// The first start after nine unavailable answers lands the retained commit.
 fn slow_outage(stopped: &Stopped, path: &[u8], expected_bytes: &[u8]) {
-    // The start's runtime keeps real time, so its steps before the engine run
-    // against this bound. It is wider than PHASE to leave a loaded machine time
-    // for them, and every answer still comes later than it.
+    // On the starts' paused clocks: every answer comes later than the bound.
     const PHASE_BOUND: Duration = Duration::from_secs(5);
     const ANSWER_DELAY: Duration = Duration::from_secs(6);
     let rt = runtime();
@@ -132,7 +124,10 @@ fn slow_outage(stopped: &Stopped, path: &[u8], expected_bytes: &[u8]) {
     let outcomes: Vec<_> = (0..ATTEMPTS)
         .map(|_| {
             let events = Events::default();
-            (outcome(&restart(stopped, &events)), start_endings(&events))
+            (
+                outcome(&restart_paused(stopped, &events)),
+                start_endings(&events),
+            )
         })
         .collect();
     finish_hooks_for_test(FinishHooks::default());

@@ -632,11 +632,12 @@ where
     }
 
     /// Close the view over a dead store. Only a close that ran under the
-    /// gate is `Closed`. A failed one is "no answer yet": observation goes
-    /// on, and one that finds the store dead tries again. The failed close may
-    /// have happened, or may still happen. The close reports its own
-    /// `op.failed{kind=view}`; no head was adopted or refused, so it carries
-    /// no head seq.
+    /// gate is `Closed`. A failed one is "no answer yet": `closed` is not
+    /// latched, so later boundaries can still start observations, and any
+    /// observation that finds the store dead tries to close the view again.
+    /// The failed close may have happened, or may still happen. The close
+    /// reports its own `op.failed{kind=view}`; no head was adopted or
+    /// refused, so it carries no head seq.
     async fn close(
         adopter: &dyn HeadAdopter,
         error: CoordinationError,

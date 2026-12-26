@@ -1070,9 +1070,9 @@ impl<'r, R: BinStore> Fetcher<'r, R> {
     /// answers).
     ///
     /// **`on_complete(id, outcome, charged)` is invoked once per
-    /// distinct id in `wants`**, unless `wants` yields an error: then the
-    /// ids still queued get no call. `charged` is `false` for a refusal
-    /// the budget never counted: a pre-admission refusal (nothing can
+    /// distinct id in `wants`**, unless `wants` yields an error: then
+    /// queued and remaining ids get no call. `charged` is `false` for a
+    /// refusal the budget never counted: a pre-admission refusal (nothing can
     /// be held yet, so its return value is ignored) or a cache hit
     /// wider than its want's `unpacked_len`, refused by the admission
     /// loop BEFORE it is charged — nothing of ITS own is released,

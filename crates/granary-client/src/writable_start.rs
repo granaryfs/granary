@@ -943,6 +943,34 @@ fn start_faults() -> FaultControl {
 }
 
 #[cfg(test)]
+std::thread_local! {
+    static START_RUNTIME: std::cell::RefCell<Option<tokio::runtime::Runtime>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
+/// Make the next start on this thread run on `runtime`, or on one of its own.
+#[cfg(test)]
+pub(crate) fn start_runtime_for_test(runtime: Option<tokio::runtime::Runtime>) {
+    START_RUNTIME.set(runtime);
+}
+
+/// The current-thread runtime a start runs its requests on.
+///
+/// # Errors
+/// `WritableAuthorityUnavailable` if the runtime cannot be built.
+fn new_start_runtime() -> Result<tokio::runtime::Runtime, WritableStartError> {
+    #[cfg(test)]
+    if let Some(runtime) = START_RUNTIME.take() {
+        return Ok(runtime);
+    }
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| unavailable("WritableAuthorityUnavailable"))
+}
+
+#[cfg(test)]
 pub(crate) fn measure_preparation<T>(action: impl FnOnce() -> T) -> (T, (usize, usize)) {
     let before = PREPARATION_WORK.get();
     let answer = action();
@@ -2032,12 +2060,7 @@ where
     if key.public_key() != &public {
         return Err(refusal("WritableKeyMismatch"));
     }
-    let start_runtime = finish::StartRuntime::new(
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|_| unavailable("WritableAuthorityUnavailable"))?,
-    );
+    let start_runtime = finish::StartRuntime::new(new_start_runtime()?);
     let runtime = start_runtime.get()?;
     match runtime.block_on(remote.writable_status(&input.volume)) {
         Ok(StatusResponse::Observed(_)) => (),
