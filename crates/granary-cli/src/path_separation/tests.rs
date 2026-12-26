@@ -514,3 +514,26 @@ fn a_relative_store_path_with_a_nonexistent_top_component_resolves() {
         "the refusal must name the nesting hazard: {err}"
     );
 }
+
+/// Checks that a relative path returns the resolution error for a deleted working directory.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_relative_path_in_a_deleted_working_directory_returns_error() {
+    let mut dir = None;
+    if !crate::tests::in_test_child(
+        "path_separation::tests::a_relative_path_in_a_deleted_working_directory_returns_error",
+        |child| {
+            let cwd = dir.insert(ScratchDir::new());
+            child.current_dir(&cwd.0);
+        },
+    ) {
+        return;
+    }
+
+    let cwd = std::env::current_dir().unwrap();
+    std::fs::remove_dir(cwd).unwrap();
+    let dot_error = std::fs::canonicalize(".").unwrap_err();
+    assert_eq!(dot_error.kind(), std::io::ErrorKind::NotFound);
+    let error = canonicalize_for_nest_check(Path::new("cache")).unwrap_err();
+    assert_eq!(error.raw_os_error(), dot_error.raw_os_error());
+}

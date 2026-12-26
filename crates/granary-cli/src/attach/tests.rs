@@ -227,6 +227,8 @@ struct MountReadProbe {
 
 thread_local! {
     static MOUNT_READ_PROBE: RefCell<Option<MountReadProbe>> = const { RefCell::new(None) };
+    #[cfg(not(target_os = "linux"))]
+    static PREFLIGHT_MOUNTPOINT: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
 }
 
 fn probe_applies_to(mountpoint: &Path) -> bool {
@@ -252,14 +254,38 @@ pub(super) fn probe_mount_reads(mountpoint: &Path, session: &mut MountSession<Ht
     }
 }
 
+/// Lets one mountpoint pass the mount table check on non-Linux hosts until it is dropped.
+#[cfg(not(target_os = "linux"))]
+struct UnmountedFixture;
+
+#[cfg(not(target_os = "linux"))]
+impl UnmountedFixture {
+    /// Registers `mountpoint` for the current test thread.
+    fn new(mountpoint: &Path) -> Self {
+        PREFLIGHT_MOUNTPOINT.set(Some(mountpoint.to_owned()));
+        Self
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl Drop for UnmountedFixture {
+    fn drop(&mut self) {
+        PREFLIGHT_MOUNTPOINT.set(None);
+    }
+}
+
+/// Treats the current test's scratch mountpoint as unmounted on non-Linux hosts.
 #[cfg(not(target_os = "linux"))]
 pub(super) fn fixture_mount_table(
     mountpoint: &Path,
-    result: Result<(), MountPreflightError>,
-) -> Result<(), MountPreflightError> {
+    result: Result<PathBuf, MountPreflightError>,
+) -> Result<PathBuf, MountPreflightError> {
     match result {
-        Err(MountPreflightError::MountCheckUnsupported { .. }) if probe_applies_to(mountpoint) => {
-            Ok(())
+        Err(MountPreflightError::MountCheckUnsupported { .. })
+            if probe_applies_to(mountpoint)
+                || PREFLIGHT_MOUNTPOINT.with_borrow(|p| p.as_deref() == Some(mountpoint)) =>
+        {
+            Ok(std::fs::canonicalize(mountpoint).unwrap())
         }
         result => result,
     }
@@ -663,6 +689,7 @@ fn support_reply_mount_state_must_match_the_requesters_mountinfo() {
     assert_eq!(observed, 4);
 }
 
+/// Check that live support uses one resolved target and reports mountinfo failure.
 #[test]
 fn support_request_resolution_and_mountinfo_failures_use_the_live_contract() {
     use std::os::unix::fs::symlink;
@@ -685,12 +712,7 @@ fn support_request_resolution_and_mountinfo_failures_use_the_live_contract() {
         mount: granary_core::support_trigger::MountState::Absent,
         roots: Vec::new(),
     };
-    let current = std::env::current_dir().unwrap();
-    let mut relative = PathBuf::new();
-    for _ in current.components().skip(1) {
-        relative.push("..");
-    }
-    relative.push(expected.strip_prefix("/").unwrap());
+    let relative = relative_from_current(&expected);
     let trailing = PathBuf::from(format!("{}/", expected.display()));
     let symlinked = linked_parent.join("mount");
     let mut cases = 0;
@@ -2182,13 +2204,61 @@ fn mount_preflight_error_display_names_every_condition() {
             "expected {rendered:?} to contain {needle:?}"
         );
     }
+    assert_eq!(
+        MountPreflightError::RootNestsWithMountpoint {
+            flag: "--cache-dir",
+            root: p.join("cache\nnext"),
+            mountpoint: p.clone(),
+        }
+        .to_string(),
+        "cache directory (--cache-dir or -o cache_dir=...) '/mnt/x/cache\\nnext' resolves to \
+         a path that overlaps mountpoint '/mnt/x'. Use another mountpoint to keep using this \
+         directory. Or choose a directory that does not overlap the mountpoint (a new cache \
+         starts without saved minimum versions)"
+    );
+    assert_eq!(
+        MountPreflightError::RootNestsWithMountpoint {
+            flag: "--store-dir",
+            root: p.clone(),
+            mountpoint: p.join("mount\nnext"),
+        }
+        .to_string(),
+        "store directory (--store-dir) '/mnt/x' resolves to a path that overlaps mountpoint \
+         '/mnt/x/mount\\nnext'. Use another mountpoint to keep using this directory. Or choose \
+         a directory that does not overlap the mountpoint (a new store leaves unpublished \
+         changes in the old store)"
+    );
+    assert_eq!(
+        MountPreflightError::RootResolutionFailed {
+            flag: "--cache-dir",
+            root: PathBuf::from("cache"),
+            mountpoint: p.clone(),
+            source: std::io::Error::other("boom\nnext"),
+        }
+        .to_string(),
+        "cannot resolve cache directory (--cache-dir or -o cache_dir=...) 'cache' (boom\\nnext). \
+         Correct the path. If you use another directory, a new cache starts without saved \
+         minimum versions"
+    );
+    assert_eq!(
+        MountPreflightError::RootResolutionFailed {
+            flag: "--store-dir",
+            root: PathBuf::from("store"),
+            mountpoint: p.join("mount\nnext"),
+            source: std::io::Error::other("boom"),
+        }
+        .to_string(),
+        "cannot resolve store directory (--store-dir) 'store' (boom). Correct the path. \
+         If you use another directory, a new store leaves unpublished changes in the old store"
+    );
 }
 
 #[test]
 fn mount_preflight_refuses_a_missing_mountpoint() {
     let dir = MountScratchDir::new();
     let missing = dir.0.join("nope");
-    let err = mount_preflight(&missing, false).expect_err("a missing path must be refused");
+    let err =
+        mount_preflight(&missing, false, None, None).expect_err("a missing path must be refused");
     assert!(matches!(err, MountPreflightError::NotFound(p) if p == missing));
 }
 
@@ -2197,7 +2267,8 @@ fn mount_preflight_refuses_a_plain_file() {
     let dir = MountScratchDir::new();
     let file = dir.0.join("plain");
     std::fs::write(&file, b"x").unwrap_or_else(|e| panic!("{e}"));
-    let err = mount_preflight(&file, false).expect_err("a non-directory must be refused");
+    let err =
+        mount_preflight(&file, false, None, None).expect_err("a non-directory must be refused");
     assert!(matches!(err, MountPreflightError::NotADirectory(p) if p == file));
 }
 
@@ -2210,7 +2281,8 @@ fn mount_preflight_refuses_a_symlinked_mountpoint() {
     std::os::unix::fs::symlink(&target, &link).unwrap_or_else(|e| panic!("{e}"));
     for suffix in ["", "/", "/."] {
         let spelled = PathBuf::from(format!("{}{suffix}", link.display()));
-        let err = mount_preflight(&spelled, false).expect_err("a symlink must be refused");
+        let err =
+            mount_preflight(&spelled, false, None, None).expect_err("a symlink must be refused");
         assert!(
             matches!(err, MountPreflightError::Symlink(p) if p == spelled),
             "symlink spelling {spelled:?} must have its own refusal"
@@ -2220,17 +2292,11 @@ fn mount_preflight_refuses_a_symlinked_mountpoint() {
 
 #[test]
 fn mount_preflight_names_the_platform_when_the_mount_check_is_unsupported() {
-    // On every platform that is not Linux, `mount_preflight` runs
-    // the exists/is-dir/no-symlink check (which an empty, real
-    // directory PASSES), then reaches the already-mounted check —
-    // which is a NAMED refusal there, never a silent
-    // skip. This is the one branch of mount_preflight this
-    // box can drive all the way through without a kernel.
+    // An existing directory lets preflight reach the platform-specific mount check.
     let dir = MountScratchDir::new();
-    let err = mount_preflight(&dir.0, false);
+    let err = mount_preflight(&dir.0, false, None, None);
     if cfg!(target_os = "linux") {
-        // Not reachable in CI's Linux lane without a real mount
-        // table fixture; recorded rather than silently skipped.
+        // Linux implements the mount check, so it cannot report this refusal.
         return;
     }
     match err {
@@ -3999,6 +4065,163 @@ fn mount_attempt_calls_preflight_and_reports_which_refusal_fired() {
             }
         }
     }
+}
+
+/// Spell an absolute fixture path relative to the test process without changing its cwd.
+pub(super) fn relative_from_current(path: &Path) -> PathBuf {
+    let depth = std::env::current_dir()
+        .unwrap()
+        .components()
+        .filter(|component| matches!(component, std::path::Component::Normal(_)))
+        .count();
+    let mut relative = PathBuf::new();
+    for _ in 0..depth {
+        relative.push("..");
+    }
+    relative.push(path.strip_prefix("/").unwrap());
+    relative
+}
+
+/// Attempt a mount with an invalid endpoint so accepted layouts stop before network I/O.
+#[track_caller]
+fn mount_root_attempt(
+    mountpoint: &Path,
+    cache: &Path,
+    extra: &[&str],
+) -> (Result<MountOutcome, MountRefusal>, String) {
+    native_mount_attempt(&native_mount_argv(
+        mountpoint,
+        "invalid",
+        &a_pin(),
+        &root_key_str(),
+        cache,
+        extra.iter().copied(),
+        cfg!(feature = "conformance-breakage"),
+    ))
+}
+
+/// Preflight refuses a cache nested with the mountpoint or a cache it cannot resolve.
+#[test]
+fn mount_attempt_refuses_cache_nesting_and_resolution_failures() {
+    use MountPreflightError::{RootNestsWithMountpoint, RootResolutionFailed};
+    use std::io::ErrorKind;
+
+    let dir = MountScratchDir::new();
+    let target = dir.0.join("cache/objects");
+    let alias = dir.0.join("alias");
+    std::fs::create_dir_all(&target).unwrap();
+    std::os::unix::fs::symlink(&dir.0, &alias).unwrap();
+    let containing_cache = alias.join("cache");
+    let mountpoint = containing_cache.join("objects");
+    #[cfg(not(target_os = "linux"))]
+    let _unmounted = UnmountedFixture::new(&mountpoint);
+    let sibling = containing_cache.join("objects-cache");
+    let nested = target.join("cache");
+    let dangling = dir.0.join("dangling");
+    std::os::unix::fs::symlink(&nested, &dangling).unwrap();
+    let (result, message) = mount_root_attempt(&mountpoint, &sibling, &[]);
+    assert!(
+        matches!(result, Err(MountRefusal::Store)),
+        "{result:?}: {message}"
+    );
+
+    let resolved = std::fs::canonicalize(&target).unwrap();
+    let assert_nesting_refused = |cache: &Path, extra: &[&str]| {
+        let (result, message) = mount_root_attempt(&mountpoint, cache, extra);
+        assert!(
+            matches!(&result,
+                Err(MountRefusal::Preflight(RootNestsWithMountpoint {
+                    flag: "--cache-dir", root, mountpoint
+                })) if root == cache && mountpoint == &resolved
+            ),
+            "{result:?}: {message}"
+        );
+    };
+    let detour = relative_from_current(&dir.0.join("missing/../alias/cache/objects/cache"));
+    for (cache, extra) in [
+        (&nested, &["--reset-floor"][..]),
+        (&nested, &[]),
+        (&target, &[]),
+        (&containing_cache, &[]),
+        (&containing_cache, &["--force"]),
+        (&nested, &["--writable"]),
+        (&target, &["--writable", "--force"]),
+        (&detour, &["--force"]),
+        (
+            &nested,
+            &[
+                "--metrics-listen",
+                "127.0.0.1:12345",
+                "--metrics-token-file",
+                "missing",
+                "--metrics-tls-cert",
+                "missing",
+                "--metrics-tls-key",
+                "missing",
+            ],
+        ),
+    ] {
+        assert_nesting_refused(cache, extra);
+    }
+    assert!(!nested.try_exists().unwrap());
+    assert!(!sibling.try_exists().unwrap());
+    let plain = dir.0.join("plain");
+    std::fs::write(&plain, b"x").unwrap();
+    let below_file = plain.join("cache");
+    for (cache, kind) in [
+        (dangling.as_path(), ErrorKind::InvalidInput),
+        (Path::new(""), ErrorKind::InvalidInput),
+        (below_file.as_path(), ErrorKind::NotADirectory),
+    ] {
+        let (result, message) = mount_root_attempt(&mountpoint, cache, &[]);
+        assert!(
+            matches!(&result,
+                Err(MountRefusal::Preflight(RootResolutionFailed {
+                    flag: "--cache-dir", root, mountpoint, source
+                })) if root == cache && mountpoint == &resolved
+                    && source.kind() == kind
+            ),
+            "{result:?}: {message}"
+        );
+    }
+    std::fs::create_dir(&nested).unwrap();
+    for extra in [&[][..], &["--force"]] {
+        assert_nesting_refused(&nested, extra);
+        // The link leads to an existing directory now.
+        assert_nesting_refused(&dangling, extra);
+    }
+}
+
+/// Preflight refuses a writable store nested with the mountpoint, even with `--force`.
+#[test]
+fn mount_attempt_refuses_store_nesting() {
+    let dir = MountScratchDir::new();
+    let target = dir.0.join("mnt");
+    std::fs::create_dir(&target).unwrap();
+    #[cfg(not(target_os = "linux"))]
+    let _unmounted = UnmountedFixture::new(&target);
+    let sibling = dir.0.join("mnt-cache");
+    let nested = target.join("store");
+    let resolved = std::fs::canonicalize(&target).unwrap();
+    for store in [&nested, &target, &dir.0] {
+        let path = store.to_str().unwrap();
+        for extra in [
+            &["--writable", "--store-dir", path][..],
+            &["--writable", "--force", "--store-dir", path],
+        ] {
+            let (result, message) = mount_root_attempt(&target, &sibling, extra);
+            assert!(
+                matches!(&result,
+                    Err(MountRefusal::Preflight(MountPreflightError::RootNestsWithMountpoint {
+                        flag: "--store-dir", root, mountpoint
+                    })) if root == store && mountpoint == &resolved
+                ),
+                "{result:?}: {message}"
+            );
+        }
+    }
+    assert!(!nested.try_exists().unwrap());
+    assert!(!sibling.try_exists().unwrap());
 }
 
 /// Checks `cmd_mount`'s exit code for a preflight refusal.

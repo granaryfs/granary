@@ -3,7 +3,8 @@
 
 //! filesystem separation checks reject layouts that let content harvesting or
 //! managed-directory writes consume store internals, cache files or signing
-//! material.
+//! material. Mount preflight compares the resolved names of the mountpoint
+//! and each configured cache or store root for nesting.
 //!
 //! Source-dependent checks run before harvest and private material creation.
 //! Fresh stores pass source separation before creation. Established stores select
@@ -14,11 +15,13 @@
 //! `refuse_cache_dir_nesting`, `refuse_key_seed_nesting`. `gran publish` calls
 //! these checks plus `refuse_managed_paths` and `refuse_tls_key_directory`;
 //! `gran harvest` calls the first two, and `gran recover` calls
-//! `refuse_managed_paths`. `canonicalize_for_nest_check`
+//! `refuse_managed_paths`. `gran mount` calls `root_nests_with_mountpoint`
+//! for each configured root.
+//! `canonicalize_for_nest_check`
 //! and `refuse_if_dangling` are this module's own: no PRODUCTION caller
 //! outside it reaches either, though `tests.rs` calls
 //! `canonicalize_for_nest_check` directly, which is why it is not private to
-//! the four refusals.
+//! the refusal functions.
 //!
 //! **Reach into the crate ROOT: NONE.** Nothing here names an item
 //! defined in `main.rs`; the one in-crate dependency is the sibling
@@ -41,6 +44,8 @@ mod tests;
 /// Canonicalize a path that may not exist yet (the store dir is created
 /// by `Store::open` only AFTER the nesting check passes): resolve the
 /// nearest existing ancestor, then re-append the missing suffix.
+///
+/// If the walk reaches `.` and cannot resolve it, return that resolution error.
 ///
 /// **A `..` in the missing suffix can re-expose a component that DOES
 /// exist**, and that component can be a symlink:
@@ -89,7 +94,7 @@ fn canonicalize_for_nest_check(path: &Path) -> std::io::Result<std::path::PathBu
     use std::path::Component;
     match std::fs::canonicalize(path) {
         Ok(p) => Ok(p),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && path != Path::new(".") => {
             let mut comps = path.components();
             let last = comps.next_back();
             let parent = comps.as_path();
@@ -206,6 +211,11 @@ pub(crate) fn refuse_store_as_source(source: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Check whether either resolved path is a component prefix of the other, including equality.
+fn paths_nest(left: &Path, right: &Path) -> bool {
+    left.starts_with(right) || right.starts_with(left)
+}
+
 /// Reject nesting BEFORE `Store::open` touches the filesystem: store
 /// scaffolding created inside the source by a rejected run would be
 /// silently baked into the next correct harvest's manifest — the exact
@@ -223,7 +233,7 @@ pub(crate) fn refuse_nesting(source: &Path, store_dir: &Path) -> Result<(), Stri
         std::fs::canonicalize(source).map_err(|e| format!("{}: {e}", source.display()))?;
     let store_canon = canonicalize_for_nest_check(store_dir)
         .map_err(|e| format!("{}: {e}", store_dir.display()))?;
-    if store_canon.starts_with(&source_canon) || source_canon.starts_with(&store_canon) {
+    if paths_nest(&store_canon, &source_canon) {
         return Err(format!(
             "store {} and source {} must not nest (one inside the other)",
             store_canon.display(),
@@ -260,7 +270,7 @@ pub(crate) fn refuse_cache_dir_nesting(
         .map_err(|e| format!("{}: {e}", cache_dir.display()))?;
     let source_canon =
         std::fs::canonicalize(source).map_err(|e| format!("{}: {e}", source.display()))?;
-    if cache_canon.starts_with(&source_canon) || source_canon.starts_with(&cache_canon) {
+    if paths_nest(&cache_canon, &source_canon) {
         return Err(format!(
             "cache dir {} and source {} must not nest — `Cache::open` writes the cache's \
              marker/lock/index before the source is harvested, so a nested cache dir would \
@@ -271,7 +281,7 @@ pub(crate) fn refuse_cache_dir_nesting(
     }
     let store_canon = canonicalize_for_nest_check(store_dir)
         .map_err(|e| format!("{}: {e}", store_dir.display()))?;
-    if cache_canon.starts_with(&store_canon) || store_canon.starts_with(&cache_canon) {
+    if paths_nest(&cache_canon, &store_canon) {
         return Err(format!(
             "cache dir {} and store {} must not nest (one inside the other)",
             cache_canon.display(),
@@ -279,6 +289,24 @@ pub(crate) fn refuse_cache_dir_nesting(
         ));
     }
     Ok(())
+}
+
+/// Compare the resolved names of a cache or store root and the canonical mountpoint for nesting.
+/// Opening cache or store files through the mount could make the sole FUSE worker wait on itself.
+///
+/// # Errors
+/// Returns the resolution error if the root cannot be compared.
+pub(crate) fn root_nests_with_mountpoint(root: &Path, mountpoint: &Path) -> std::io::Result<bool> {
+    // Reject an empty operand before the missing-suffix walk can treat it as ".".
+    if root.as_os_str().is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "path is empty",
+        ));
+    }
+    // Keep a terminal `/.` so canonicalization requires a directory there.
+    let root = canonicalize_for_nest_check(root)?;
+    Ok(paths_nest(&root, mountpoint))
 }
 
 /// A `--key-seed` nested with the source, the STORE or the `--cache-dir`
@@ -342,11 +370,7 @@ pub(crate) fn refuse_key_seed_nesting(
         cache_canon.as_ref().map(|c| (c, "cache dir")),
     ];
     for (root_canon, what) in roots.into_iter().flatten() {
-        if seed_canon.starts_with(root_canon)
-            || root_canon.starts_with(&seed_canon)
-            || public_canon.starts_with(root_canon)
-            || root_canon.starts_with(&public_canon)
-        {
+        if paths_nest(&seed_canon, root_canon) || paths_nest(&public_canon, root_canon) {
             return Err(format!(
                 "key seed {} and its public sidecar {} must not nest with {what} {} — key \
                  material under the source is published as volume content, and key material \
@@ -375,7 +399,7 @@ pub(crate) fn refuse_managed_paths(
         .transpose()
         .map_err(|e| format!("cache {}: {e}", cache.unwrap_or(Path::new("")).display()))?;
     if let Some(cache) = &cache
-        && (cache.starts_with(&store) || store.starts_with(cache))
+        && paths_nest(cache, &store)
     {
         return Err(format!(
             "cache {} and store {} must not nest",
@@ -392,7 +416,7 @@ pub(crate) fn refuse_managed_paths(
         let path =
             canonicalize_for_nest_check(path).map_err(|e| format!("{}: {e}", path.display()))?;
         for root in std::iter::once(&store).chain(cache.iter()) {
-            if path.starts_with(root) || root.starts_with(&path) {
+            if paths_nest(&path, root) {
                 return Err(format!(
                     "{kind} {} must not nest with store or cache root {} — key material is DELETED by that root's txn/ sweep",
                     path.display(),

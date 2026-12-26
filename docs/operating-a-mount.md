@@ -119,8 +119,15 @@ and what it costs.
 
 `--cache-dir` is required and has no default. Choose a missing or empty
 directory, or an existing cache for this origin. A symlink to the directory
-or a mount point is fine. If a new ext4 filesystem contains `lost+found`,
-use an empty folder inside it.
+or a mount point of another filesystem is fine. If a new ext4 filesystem
+contains `lost+found`, use an empty folder inside it.
+
+Even with `--force`, GranaryFS refuses a cache or writable `--store-dir` if
+it resolves to the same directory as the mountpoint or if one directory
+contains the other. The check follows symlinks and accounts for directories yet
+to be created. Different spellings in case-insensitive directories (such as
+ext4 casefold) and bind-mount aliases can pass this check. Opening files through
+the mount could make the FUSE worker wait for itself.
 
 Without a `granary-cache` marker, GranaryFS accepts only what can remain
 before the first writer stages the marker. Any subset of `objects/`, `txn/`,
@@ -1636,8 +1643,13 @@ Install:
 4. Create the mountpoint as an existing, empty directory, and note that
    `GRAN_MOUNTPOINT` must be an ABSOLUTE path.
 
-   `gran mount` checks that the mountpoint itself is an existing directory,
-   is not a symlink or an existing mount, and is empty unless you pass `--force`.
+   `gran mount` checks that the mountpoint is an existing directory and that
+   no filesystem is already mounted there. It refuses a symlink as the final
+   component of the mountpoint path and follows symlinks in parent components.
+   It then refuses a `--cache-dir` or, for writable mounts, a `--store-dir` if
+   it resolves to the same directory as the mountpoint or if one directory
+   contains the other.
+   Finally, it checks that the mountpoint is empty unless you pass `--force`.
    Neither `gran mount` nor `gran umount` checks the ownership or permissions
    of its parent directories. The systemd unit runs as root. If another user
    can replace a path component between the check and use, root may mount
