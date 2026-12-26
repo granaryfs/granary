@@ -12,7 +12,9 @@
 #   command/addon.rs: the add-on dispatch, which execs only an installed sibling;
 #   attach.rs: parsing, admission, preflight, session, daemon and shutdown;
 #   attach/control/support.rs: bounded support-producer lifecycle and framing;
+#   attach/hangup.rs: what SIGHUP does before and during a mount;
 #   attach/mount_table.rs: mount preflight and shutdown verification;
+#   signals.rs: signal mask, taking and sending, shared with the explore console;
 #   admission.rs: process credentials and set-ID refusal;
 #   sink.rs: the protected writer and its destination worker;
 #   logging.rs: output selection, the rotated file and the destination the
@@ -82,6 +84,7 @@ PRODUCTION = {
     "attach/control/service.rs",
     "attach/control/support.rs",
     "attach/control/transport.rs",
+    "attach/hangup.rs",
     "attach/metrics_export.rs",
     "command.rs", "command/addon.rs", "command/completion.rs", "command/explore.rs",
     "command/explore/details.rs", "command/explore/revision.rs",
@@ -89,7 +92,7 @@ PRODUCTION = {
     "command/explore/status.rs", "command/explore/tty.rs",
     "command/explore/picker.rs", "command/explore/picker/presentation.rs",
     "command/explore/verify.rs",
-"main.rs", "attach.rs", "attach/mount_table.rs", "admission.rs", "sink.rs", "terminal.rs", "logging.rs", "keys.rs", "path_separation.rs", "publish_config.rs"}
+"main.rs", "attach.rs", "attach/mount_table.rs", "admission.rs", "sink.rs", "terminal.rs", "logging.rs", "keys.rs", "path_separation.rs", "publish_config.rs", "signals.rs"}
 # Offline overlay and profile commands dispatch before logging setup, outside the mount path.
 OTHER_VERBS = {"overlay_discard.rs", "overlay_discard/reconcile.rs",
                "command/profile.rs",
@@ -115,12 +118,13 @@ TESTS = {
     "attach/control/service/tests.rs",
     "attach/control/support/tests.rs",
     "attach/control/transport/tests.rs",
+    "attach/hangup/tests.rs", "attach/hangup/tests/process.rs",
     "attach/metrics_export/tests.rs",
 
     "tests.rs", "tests/tokio_signal_feature.rs", "attach/tests.rs", "support_bundle/tests.rs",
     "attach/tests/daemon_linux.rs", "attach/tests/bounded_unmount.rs", "attach/mount_table/tests.rs", "admission/tests.rs", "sink/tests.rs",
     "keys/tests.rs", "path_separation/tests.rs", "publish_config/tests.rs",
-    "terminal/tests.rs", "publication/tests.rs", "publication_report/tests.rs", "recover/tests.rs", "recover/cut_files/tests.rs",
+    "terminal/tests.rs", "signals/tests.rs", "publication/tests.rs", "publication_report/tests.rs", "recover/tests.rs", "recover/cut_files/tests.rs",
     "overlay_discard/tests.rs", "overlay_discard/reconcile/tests.rs",
     "logging/tests.rs", "sink/tests/fixtures.rs", "tests/observability_scan.rs",
     "command/tests.rs",
@@ -151,6 +155,7 @@ REQUIRED = {
     "attach/control/service.rs": {"serve", "Control::start", "Control::finish"},
     "attach/control/support.rs": {"answer", "request", "serve", "Support::start"},
     "attach/control/transport.rs": {"allocate_body"},
+    "attach/hangup.rs": {"watch", "arm", "follow", "act", "end", "lock_route", "read_status", "holds_hangup"},
     "attach/metrics_export.rs": {"Options::prepare", "read_configuration", "start_with", "start", "record_event"},
     "command.rs": {"request", "answer", "invalid_top_level", "help_for", "write_information"},
     "command/addon.rs": {"executable", "invoke"},
@@ -167,6 +172,7 @@ REQUIRED = {
     "attach/mount_table.rs": {"read_bounded", "still_mounted_via_findmnt"},
     "admission.rs": {"process_credentials", "set_id_refusal"},
     "sink.rs": {"sink_to", "worker"},
+    "signals.rs": {"set_of", "change_mask", "take", "take_pending", "send"},
     "terminal.rs": {"write_line", "write_line_to", "checked_recovery_stderr",
                     "install_panic_hook", "report_panic"},
     "logging.rs": {"prepare", "install", "resolve", "read_config_file", "open_log"},

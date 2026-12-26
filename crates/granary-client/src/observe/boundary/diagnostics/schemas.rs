@@ -5,7 +5,7 @@
 
 use super::{
     DefaultCallsite, FailureClass, FieldSet, FuseConnection, Identifier, Level, Metadata,
-    MountListing, SESSION_DID_NOT_END_MESSAGE,
+    MountListing, SESSION_DID_NOT_END_MESSAGE, SignalKind,
 };
 use crate::observe::MOUNT_SESSION_DID_NOT_END;
 static CACHE_JOURNAL_IS_BROKEN_AFTER_A_FAILED_REOPEN_MID_SITE: DefaultCallsite =
@@ -2706,7 +2706,7 @@ pub(in crate::observe::boundary) fn domain(
         "client.gran.mount.received.signal.unmounting" => match name {
             "event" => text == meta.name(),
             "message" => text == "gran mount: received signal, unmounting",
-            "signal" => matches!(text, "SIGINT" | "SIGTERM" | "other"),
+            "signal" => SignalKind::ALL.iter().any(|member| member.as_str() == text),
             _ => false,
         },
         "client.gran.mount.the.fuse.session.ended.with.an.error" => match name {

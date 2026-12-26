@@ -910,13 +910,25 @@ The bound is 1 to 3600 seconds,
 default 30; any other value, or the flag without `--writable`, is a usage error
 (exit 2). `mount.gran` has no `-o` form for it. Once shutdown closes the store to
 mutations, new writes and syncs answer `EROFS` and reads continue to be served.
-A signal after the first stop request asks shutdown to stop early. Nothing is
-discarded: the overlay keeps all uncommitted work.
+A `SIGTERM` or `SIGINT` after the first stop request asks shutdown to stop early.
+Nothing is discarded: the overlay keeps all uncommitted work.
 
 The controller reports a lost sequence if it has no answer by the bound plus
 500 ms. A deadline or signal cannot interrupt a thread waiting for the store
 lock. Stalled local I/O can delay closing the store to mutations or keep the
 sync worker blocked during daemon exit.
+
+`SIGHUP`, which a closed terminal or a lost SSH session can send to a foreground
+mount, starts the same shutdown, for a read-only mount too. It never stops a
+shutdown that is already running; send `SIGTERM` or `SIGINT` for that. While the
+mount command still prepares the mount, `SIGHUP` ends it at once. Shortly before
+it creates the mount this changes: a `SIGHUP` that it handles from then on, also
+one that arrived a moment earlier, lets the mount start and then shuts it down
+cleanly. Several that arrive together can count as one. The
+same holds if the mount was started with `SIGHUP` blocked. A mount that was
+started with `SIGHUP` ignored, for example with `nohup`, keeps ignoring it and
+stays mounted. A mount that cannot find out whether `SIGHUP` is ignored, or
+cannot take it over, refuses to start.
 
 When a writable daemon exits it prints one status line to standard error (the
 journal, under systemd). The table shows its data outcome; every line also names

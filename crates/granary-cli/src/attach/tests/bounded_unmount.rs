@@ -172,6 +172,9 @@ fn bounded_unmount_child() {
     let Some(root) = std::env::var_os(CHILD).map(PathBuf::from) else {
         return;
     };
+    // `main` does this for a real mount, which refuses to start without it.
+    #[cfg(target_os = "linux")]
+    hangup::watch().unwrap();
     let values = config(&root);
     let captured = Captured::default();
     let subscriber = granary_client::closed_subscriber_with_paths(

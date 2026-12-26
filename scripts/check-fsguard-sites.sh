@@ -993,7 +993,8 @@ EXPECTED_LICENSED_SITES=243
 # stores: 59 + 2 = 61.
 # One publication test fixture writes mount state into its own scratch store,
 # and one test changes the mode of a file there: 61 + 2 = 63.
-EXPECTED_CLI_LICENSED_SITES=63
+# A SIGHUP test row names its own process as the target of a signal: 63 + 1.
+EXPECTED_CLI_LICENSED_SITES=64
 
 # THE LICENSED-SITE SCAN, AS A TABLE — one row per crate, `|`-separated:
 #

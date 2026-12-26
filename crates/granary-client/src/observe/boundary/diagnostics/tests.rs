@@ -36,6 +36,38 @@ fn the_detach_target_diagnostic_reports_its_class_and_never_the_path() {
     );
 }
 
+/// The operator sees which signal stopped a mount, whichever it was.
+#[test]
+fn the_shutdown_diagnostic_names_each_signal() {
+    let names = ["SIGINT", "SIGTERM", "SIGHUP", "other"];
+    assert_eq!(
+        SignalKind::ALL
+            .iter()
+            .map(|kind| kind.as_str())
+            .collect::<Vec<_>>(),
+        names
+    );
+    for format in [LogFormat::Text, LogFormat::Json] {
+        for name in names {
+            let output = Capture::default();
+            let subscriber =
+                super::super::closed_subscriber(format, EnvFilter::new("info"), output.clone());
+            tracing::subscriber::with_default(subscriber, || {
+                OperatorDiagnostic::gran_mount_received_signal_unmounting(
+                    SignalKind::from_adapter(name),
+                )
+                .emit();
+            });
+            let lines = output.lines();
+            assert!(
+                matches!(&lines[..], [line] if line.contains("received signal, unmounting")
+                    && line.contains(name)),
+                "{name}: {lines:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn every_diagnostic_names_the_callsite_its_values_are_built_for() {
     let diagnostics = fixtures::diagnostics();

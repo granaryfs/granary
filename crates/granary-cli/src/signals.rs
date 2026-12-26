@@ -1,0 +1,140 @@
+// SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
+// SPDX-License-Identifier: Apache-2.0
+
+//! The signal calls that the shell of `gran explore` and a mount share: the
+//! calling thread's signal mask, waiting for a blocked signal, and sending
+//! one.
+
+use std::io;
+
+/// Who gets a signal from [`send`].
+#[derive(Clone, Copy)]
+pub(crate) enum Target {
+    /// Every process in this process's group.
+    Group,
+    /// The calling thread alone.
+    ThisThread,
+}
+
+/// The set that holds `signals`. A number that names no signal is left out.
+#[expect(
+    unsafe_code,
+    reason = "build a signal set, which only the C library can fill"
+)]
+pub(crate) fn set_of(signals: &[libc::c_int]) -> libc::sigset_t {
+    // SAFETY: sigset_t is plain C data, valid when zeroed. It starts zeroed
+    // rather than uninitialized because a C library may write only the part
+    // that the kernel uses. Both calls borrow the set for their duration.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&raw mut set);
+        for &signal in signals {
+            libc::sigaddset(&raw mut set, signal);
+        }
+        set
+    }
+}
+
+/// Change the calling thread's signal mask as `how` says: `SIG_BLOCK`,
+/// `SIG_UNBLOCK` or `SIG_SETMASK`. The mask before.
+/// # Errors
+/// The system refuses the call; the mask is as before.
+#[expect(
+    unsafe_code,
+    reason = "change the calling thread's signal mask and keep the previous one"
+)]
+pub(crate) fn change_mask(how: libc::c_int, set: &libc::sigset_t) -> io::Result<libc::sigset_t> {
+    // SAFETY: sigset_t is plain C data, valid when zeroed; the call may fill
+    // only part of `previous`. It reads one set and fills the other for its
+    // duration only, and refuses a `how` that it does not know.
+    unsafe {
+        let mut previous: libc::sigset_t = std::mem::zeroed();
+        outcome(libc::pthread_sigmask(
+            how,
+            &raw const *set,
+            &raw mut previous,
+        ))?;
+        Ok(previous)
+    }
+}
+
+/// Wait for one signal of `set`, which the caller blocks in every thread first,
+/// and take it.
+/// # Errors
+/// The system refuses the wait.
+#[cfg(target_os = "linux")]
+pub(crate) fn take(set: &libc::sigset_t) -> io::Result<()> {
+    take_within(set, None)
+}
+
+/// Take one signal of `set`, which the caller blocks first, if one is already
+/// waiting. Whether there was one.
+/// # Errors
+/// The system refuses the call.
+#[cfg(target_os = "linux")]
+pub(crate) fn take_pending(set: &libc::sigset_t) -> io::Result<bool> {
+    let at_once = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    match take_within(set, Some(&at_once)) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Takes one signal of `set`. The timeout is zero or none, because an
+/// interrupted wait starts again with the whole of it.
+#[cfg(target_os = "linux")]
+#[expect(
+    unsafe_code,
+    reason = "take a blocked signal, which has no safe call that reports a refusal"
+)]
+fn take_within(set: &libc::sigset_t, timeout: Option<&libc::timespec>) -> io::Result<()> {
+    let timeout = timeout.map_or(std::ptr::null(), std::ptr::from_ref);
+    loop {
+        // SAFETY: sigtimedwait reads the initialized set and the timeout for
+        // the call only. A null timeout means none, and with a null information
+        // pointer it writes nothing.
+        if unsafe { libc::sigtimedwait(&raw const *set, std::ptr::null_mut(), timeout) } != -1 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+/// Send `signal` to `target`.
+/// # Errors
+/// The system refuses the signal.
+#[expect(
+    unsafe_code,
+    reason = "signal this process's own group or its calling thread"
+)]
+pub(crate) fn send(target: Target, signal: libc::c_int) -> io::Result<()> {
+    match target {
+        // SAFETY: kill takes no pointers; pid 0 names this process group.
+        Target::Group => match unsafe { libc::kill(0, signal) } {
+            0 => Ok(()),
+            _ => Err(io::Error::last_os_error()),
+        },
+        // SAFETY: pthread_self identifies the calling thread, which exists for
+        // the call.
+        Target::ThisThread => outcome(unsafe { libc::pthread_kill(libc::pthread_self(), signal) }),
+    }
+}
+
+/// The result of a call that returns its error number instead of setting
+/// `errno`.
+fn outcome(error: libc::c_int) -> io::Result<()> {
+    match error {
+        0 => Ok(()),
+        error => Err(io::Error::from_raw_os_error(error)),
+    }
+}
+
+#[cfg(test)]
+mod tests;
