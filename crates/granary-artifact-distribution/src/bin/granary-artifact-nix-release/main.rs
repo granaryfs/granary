@@ -26,7 +26,7 @@ use granary_artifact_distribution::nix_release::stoppable_nix::{
 use granary_bench::json::Json;
 use granary_bench::nix_closure::plan::ClosurePlan;
 use granary_bench::nix_closure::preflight::{
-    self, CommandOutput, LeakedRoot, NixHost, ProcessHost, PublicationReceipt, Published,
+    self, LeakedRoot, NixHost, ProcessHost, PublicationReceipt, Published,
 };
 use granary_bench::nix_closure::store_path::StoreBasename;
 use granary_core::{encoding::hex, root::VolumeName};
@@ -242,11 +242,6 @@ struct Stoppable<'a, G> {
 /// Check for a recorded stop before handing off to the gran host. A stop
 /// recorded after this check leaves child startup and waiting to the host.
 impl<G: GranHost> GranHost for Stoppable<'_, G> {
-    fn run(&mut self, args: &[OsString]) -> io::Result<CommandOutput> {
-        self.interrupts.check_stop()?;
-        self.host.run(args)
-    }
-
     fn read_stdout<T>(
         &mut self,
         args: &[OsString],

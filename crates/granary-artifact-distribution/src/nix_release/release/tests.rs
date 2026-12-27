@@ -9,22 +9,24 @@ use crate::nix_release::plan::plan;
 use crate::nix_release::store_path::StoreBasename;
 use crate::nix_release::tests::{
     KEY, NAME, NAR_HASH, NAR_PATH, NARINFO, Scratch, closure, closure_with_ca, narinfo,
-    populate_cache, run_bounded, signed_narinfo, trusted_public_key,
+    populate_cache, run_bounded, signed_narinfo, trusted_public_key, write_descriptor,
+    write_release,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 
 const OTHER_HASH: &str = "1pmlbxx2p9904n5fdpr24iy97xss25fzm58m3nf6wqwq0jc472jc";
 const CA: &str = "fixed:r:sha256:0000000000000000000000000000000000000000000000000000";
 
+#[track_caller]
 fn cache() -> (Scratch, ClosurePlan) {
     cache_with_planned_ca(None)
 }
 
+#[track_caller]
 fn cache_with_planned_ca(ca: Option<&str>) -> (Scratch, ClosurePlan) {
     let dir = Scratch::new();
     let plan = closure_with_ca(ca);
-    populate_cache(&dir.0);
-    fs::write(dir.0.join(DESCRIPTOR_FILE), plan.descriptor_bytes()).unwrap();
+    write_release(&dir.0, &plan);
     (dir, plan)
 }
 
@@ -237,7 +239,7 @@ fn refuses_two_nars_swapped_with_matching_file_hashes_and_sizes() {
         ],
     )
     .unwrap();
-    fs::write(dir.0.join(DESCRIPTOR_FILE), plan.descriptor_bytes()).unwrap();
+    write_descriptor(&dir.0, &plan);
     run_check(&dir.0, &plan).unwrap();
 
     // Each URL now points to the other object's bytes. Its FileHash and

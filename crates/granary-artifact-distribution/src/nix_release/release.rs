@@ -18,12 +18,12 @@ use nix::fcntl::{self, OFlag};
 use nix::sys::stat::Mode;
 use nix::unistd::{self, UnlinkatFlags};
 
-use super::MAX_DIAGNOSTICS;
 use super::narinfo::{self, MAX_NARINFO_BYTES, TrustedPublicKey};
 use super::path_info::ObjectInfo;
 use super::plan::ClosurePlan;
 use super::regular_file::open_regular;
 use super::store_path::{HASH_LEN, STORE_DIR};
+use super::{MAX_DIAGNOSTICS, fmt_problems};
 use crate::read_one_past;
 
 /// Name of the plan descriptor at the root of the binary cache.
@@ -68,6 +68,16 @@ pub struct ReleaseProblem {
     pub reason: String,
 }
 
+impl fmt::Display for ReleaseProblem {
+    #[expect(
+        clippy::unnecessary_debug_formatting,
+        reason = "escape arbitrary file names in diagnostics"
+    )]
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}: {}", self.path, self.reason)
+    }
+}
+
 /// The first release problems in order and the full problem count.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseError {
@@ -78,20 +88,9 @@ pub struct ReleaseError {
 }
 
 impl fmt::Display for ReleaseError {
-    #[expect(
-        clippy::unnecessary_debug_formatting,
-        reason = "escape arbitrary file names in diagnostics"
-    )]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "release refused: {} problem(s)", self.total)?;
-        for problem in &self.problems {
-            write!(f, "; {:?}: {}", problem.path, problem.reason)?;
-        }
-        let omitted = self.total.saturating_sub(self.problems.len());
-        if omitted > 0 {
-            write!(f, "; {omitted} more not shown")?;
-        }
-        Ok(())
+        write!(f, "release refused: ")?;
+        fmt_problems(f, self.total, &self.problems)
     }
 }
 
@@ -474,7 +473,7 @@ impl Check {
             .entry(info.file_name.clone())
             .or_insert_with(|| self.read_nar(files, &info.file_name, object.nar_size));
         if let Some((digest, size)) = content {
-            if info.file_size != size {
+            if info.nar_size != size {
                 self.problem(&name, "FileSize differs from NAR file");
             }
             if info.file_hash != digest {

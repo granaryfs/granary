@@ -43,7 +43,11 @@ pub const QUALIFIED_NIX_VERSION: &str = "nix (Nix) 2.34.6";
 /// always reported, so a long list is visibly truncated, never silently.
 pub const MAX_DIAGNOSTICS: usize = 16;
 
-fn fmt_problems(
+/// Write the total count, the listed problems and how many are not listed.
+///
+/// # Errors
+/// The formatter refused the text.
+pub fn fmt_problems(
     f: &mut fmt::Formatter<'_>,
     total: usize,
     problems: &[impl fmt::Display],

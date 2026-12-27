@@ -49,7 +49,7 @@ pub struct NarInfo {
     pub store_path: StoreBasename,
     /// Canonical NAR hash, normalized to the path-info SRI form.
     pub nar_hash: NarHash,
-    /// Uncompressed NAR length in bytes.
+    /// Uncompressed NAR length in bytes. `parse` requires `FileSize` to equal it.
     pub nar_size: u64,
     /// Content address declared in the optional `CA` field.
     pub content_address: Option<ContentAddress>,
@@ -59,8 +59,6 @@ pub struct NarInfo {
     pub file_name: String,
     /// Declared SHA-256 of the uncompressed NAR.
     pub file_hash: [u8; 32],
-    /// Declared uncompressed NAR length in bytes.
-    pub file_size: u64,
     nar_hash_nix32: String,
     signatures: Vec<(String, String)>,
 }
@@ -76,7 +74,7 @@ impl core::str::FromStr for TrustedPublicKey {
     type Err = &'static str;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        let (name, bytes) = decode_named_bytes(value)
+        let (name, bytes) = decode_named_key(value)
             .ok_or("expected a Nix public key NAME:BASE64 with 32 Ed25519 key bytes")?;
         if has_small_order(&bytes) {
             return Err("refusing a small-order Ed25519 public key");
@@ -221,8 +219,7 @@ pub fn parse(bytes: &[u8]) -> Result<NarInfo, NarInfoError> {
     }
     let size = |key| positive_size(required(key)?).ok_or(NarInfoError::Field(key));
     let nar_size = size("NarSize")?;
-    let file_size = size("FileSize")?;
-    if file_size != nar_size {
+    if size("FileSize")? != nar_size {
         return Err(NarInfoError::Field("FileSize"));
     }
     let file_name = format!("{hash_part}.nar");
@@ -253,7 +250,6 @@ pub fn parse(bytes: &[u8]) -> Result<NarInfo, NarInfoError> {
         references: references(required("References")?)?,
         file_name,
         file_hash,
-        file_size,
         nar_hash_nix32: nar_hash_nix32.to_owned(),
         signatures,
     })
@@ -385,10 +381,10 @@ fn has_small_order(key: &[u8; 32]) -> bool {
     SMALL_ORDER.contains(&masked)
 }
 
-fn decode_named_bytes<const N: usize>(value: &str) -> Option<(&str, [u8; N])> {
+fn decode_named_key(value: &str) -> Option<(&str, [u8; 32])> {
     let (name, encoded) = value.split_once(':')?;
-    let mut bytes = [0; N];
-    (valid_key_name(name) && STANDARD.decode_slice(encoded, &mut bytes).ok() == Some(N))
+    let mut bytes = [0; 32];
+    (valid_key_name(name) && STANDARD.decode_slice(encoded, &mut bytes).ok() == Some(bytes.len()))
         .then_some((name, bytes))
 }
 

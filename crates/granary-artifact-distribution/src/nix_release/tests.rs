@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
+use std::path::Path;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -9,9 +10,11 @@ use super::hash::ContentAddress;
 use super::narinfo::TrustedPublicKey;
 use super::path_info::{Entry, NarHash, ObjectInfo};
 use super::plan::{ClosurePlan, plan};
+use super::release::DESCRIPTOR_FILE;
 use super::store_path::StoreBasename;
 
 mod cache_fixture;
+mod descriptor;
 mod publication_report;
 mod signing_seed;
 
@@ -25,10 +28,19 @@ pub(super) use cache_fixture::{
     signed_narinfo, trusted_public_key,
 };
 use cache_fixture::{NAR_BYTES, NAR_SRI};
+pub(super) use descriptor::write_descriptor;
 pub(super) use publication_report::{
     PUBLICATION_ID, authority_report, publication_report, unlanded_report,
 };
 pub(super) use signing_seed::{PUBLISHER, matching_seed};
+
+/// Writes the fixed test cache and the descriptor file of `plan`. The cache does
+/// not have to satisfy the plan.
+#[track_caller]
+pub(super) fn write_release(release: &Path, plan: &ClosurePlan) {
+    populate_cache(release);
+    write_descriptor(release, plan);
+}
 
 #[track_caller]
 pub(super) fn run_bounded<T: Send + 'static>(
