@@ -1388,12 +1388,15 @@ Note which modes carry a **freshness floor**, because it is what produces a
 `--manifest-root` does not, because a caller-supplied digest pins content rather
 than currency.
 
-**What a mount reports it pinned.** A successful mount prints a line on its error
-stream naming the publication it opened for reading, followed by the
+**What a mount reports it pinned.** When a mount opens a publication for reading,
+it prints a line on its error stream naming that publication, followed by the
 `history: not checked` line:
 
     gran mount: pinned volume=<volume> seq=<n> root=<root id> manifest-root=<manifest id>
     gran mount: history: not checked
+
+A read-only mount prints this pair once. A writable mount that recovers at its
+start can open several publications first, and prints a pair for each.
 
 The second line describes the read view. Writable startup can separately
 [check history during recovery](#how-the-history-of-a-volume-is-checked).

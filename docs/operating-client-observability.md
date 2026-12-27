@@ -27,7 +27,7 @@ file:
 The configuration file itself is named by `--log-config` or
 `GRANARY_LOG_CONFIG`. Logging flags go before the command
 (`gran --log-format json mount ...`). When the first command word is
-`addon`, `overlay` or `profile`, explicit `--log-*` options are refused,
+`addon`, `card`, `overlay` or `profile`, explicit `--log-*` options are refused,
 including for `--help`. For example, `gran --log-format=json profile --help`
 exits 2. When the first command word is `help`, `gran` validates the logging
 options before printing help. For example, `gran --log-format=json help profile`
@@ -83,7 +83,7 @@ logging environment or opening any logging file. The command can then report
 its own set-ID refusal. Help, version, completion and `explore` validate
 explicit logging values in both cases. In a set-ID run, those commands check
 that the path is nonempty and skip opening it.
-The `addon`, `overlay` and `profile` refusal of explicit logging flags
+The `addon`, `card`, `overlay` and `profile` refusal of explicit logging flags
 also applies under set-ID. A malformed leading
 option that prevents early dispatch still produces the logging diagnostic
 (exit 2) for those verbs, for help, version, completion and `explore`, and
@@ -182,7 +182,7 @@ environment that the filter refuses is reported as a `log.filter_rejected`
 line at the default filter, so it too can accompany a usage error's line
 (the queued warning may print just after it).
 Help, version and completion requests write no log lines. They run before
-logging setup, as do `addon`, `overlay`, `profile`, `support-bundle` and
+logging setup, as do `addon`, `card`, `overlay`, `profile`, `support-bundle` and
 `explore`. For example, a `support-bundle` usage error can exit 2 even if
 the inherited `GRANARY_LOG_FILE` points to an unusable path.
 

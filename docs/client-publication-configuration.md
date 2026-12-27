@@ -462,10 +462,12 @@ abandonment prints its `abandoned` line to stdout. Direct and server-seam succes
 print two advisories on both streams: `hint NOT updated`, when the hint write
 failed, and `cache NOT updated`, when another process held the cache's lock.
 “submission retained” requires known live record evidence.
-Fresh Pending says “no submission started” and recommends
-rerunning the invocation, without inventing an ID. Persistence failure reports
-the known locator and uncertain durability. Coordinator uncertainty is preserved;
-it is not inferred again from the latest answer.
+Pending before a new publication is saved says “no submission started” and
+recommends rerunning the invocation, without inventing an ID. Pending for a saved
+publication prints its ID and recommends continuing or recovering it.
+Persistence failure reports the known locator and uncertain durability.
+Coordinator uncertainty is preserved; it is not inferred again from the latest
+answer.
 
 Standalone `--json` in option position emits one final newline-terminated object
 on stdout for every route and for local/usage failures. A flag value spelled
