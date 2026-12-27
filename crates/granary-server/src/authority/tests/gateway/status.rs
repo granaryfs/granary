@@ -2,11 +2,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use super::*;
+use crate::held_body::HeldBody;
 use crate::wire::ErrorToken;
 use granary_core::enrollment::PrincipalId;
 use std::fmt::Write as _;
 use std::future::poll_fn;
 use std::pin::pin;
+use std::sync::atomic::AtomicBool;
 
 mod blocked;
 mod publication;
@@ -259,46 +261,25 @@ async fn status_terminal_overrides_snapshot() {
     }
 }
 
-struct DrainHold {
-    reached: Arc<std::sync::atomic::AtomicBool>,
-    release: Arc<std::sync::atomic::AtomicBool>,
-}
-impl Body for DrainHold {
-    type Data = Bytes;
-    type Error = Infallible;
-    fn poll_frame(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
-        self.reached.store(true, Ordering::SeqCst);
-        if self.release.load(Ordering::SeqCst) {
-            Poll::Ready(None)
-        } else {
-            cx.waker().wake_by_ref();
-            Poll::Pending
-        }
-    }
-}
-
 #[tokio::test]
 async fn status_terminal_during_drain_releases_success() {
     for fenced in [false, true] {
         let (fx, _driver) = Fx::new(false, &[a()], &[]).await;
         for v in [a(), b()] {
-            let reached = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let polled = Arc::new(AtomicBool::new(false));
+            let released = Arc::new(AtomicBool::new(false));
             let r = request(
                 "GET",
                 &format!("/volume/{}/status", v.as_str()),
-                DrainHold {
-                    reached: reached.clone(),
-                    release: release.clone(),
+                HeldBody {
+                    polled: polled.clone(),
+                    released: released.clone(),
                 },
             );
             let mut response = pin!(fx.send(r));
             poll_fn(|cx| {
                 assert!(response.as_mut().poll(cx).is_pending());
-                if reached.load(Ordering::SeqCst) {
+                if polled.load(Ordering::SeqCst) {
                     Poll::Ready(())
                 } else {
                     Poll::Pending
@@ -310,7 +291,7 @@ async fn status_terminal_during_drain_releases_success() {
             } else {
                 fx.handle.inner.shared.stop.request();
             }
-            release.store(true, Ordering::SeqCst);
+            released.store(true, Ordering::SeqCst);
             status_bytes(
                 response.await,
                 503,

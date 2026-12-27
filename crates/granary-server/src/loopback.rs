@@ -65,6 +65,7 @@ use crate::adapter::{
 };
 use crate::admission::{DECLARED_MAX_EXTENT, INGEST_UNPACKED_SUM_MAX};
 use crate::fake::FakeSeam;
+use crate::honest_bin::honest_bin;
 use crate::policy::VerifyPolicy;
 use granary_core::binfmt::{BIN_MAX_BYTES, PackedFrame, encode_bin};
 use granary_core::manifest::GRAIN_UNPACKED_MAX;
@@ -451,24 +452,9 @@ pub(crate) fn not_a_decodable_bin() -> Vec<u8> {
     vec![0xa5_u8; 100]
 }
 
-/// A bin a conforming packer emits, built through the SHIPPED codec.
-fn bin_of(grains: &[Vec<u8>]) -> Vec<u8> {
-    let mut codec = GrainCodec::new().unwrap_or_else(|e| panic!("{e}"));
-    let frames: Vec<PackedFrame> = grains
-        .iter()
-        .map(|grain| PackedFrame {
-            id: GrainId::of(grain),
-            frame: codec
-                .compress_grain(grain)
-                .unwrap_or_else(|e| panic!("{e}")),
-        })
-        .collect();
-    encode_bin(&frames).unwrap_or_else(|e| panic!("{e}"))
-}
-
 /// A small valid bin with three grains.
 pub(crate) fn valid_bin() -> Vec<u8> {
-    bin_of(&[
+    honest_bin(&[
         b"the first grain of a real bin".to_vec(),
         b"the second grain of a real bin".to_vec(),
         b"and a third".to_vec(),
@@ -530,7 +516,7 @@ fn heavy_bin() -> Vec<u8> {
             grain
         })
         .collect();
-    bin_of(&grains)
+    honest_bin(&grains)
 }
 
 /// The bin target addressed by the body's own digest.
@@ -3148,7 +3134,7 @@ async fn a_slow_upload_holds_its_bytes_but_not_the_verify_permit() {
     // and neither can be answered out of the other's work.
     let slow = valid_bin();
     let slow_target = target_for(&slow);
-    let quick = bin_of(&[b"the bin the second connection stores".to_vec()]);
+    let quick = honest_bin(&[b"the bin the second connection stores".to_vec()]);
     let quick_target = target_for(&quick);
 
     let (release, mut parked) = watch::channel(false);
@@ -3369,7 +3355,7 @@ async fn park_uploads(
 ) -> Vec<JoinHandle<Option<(u16, Option<String>)>>> {
     let mut handles = Vec::new();
     for which in 0..count {
-        let body = bin_of(&[format!("the parked upload number {which}").into_bytes()]);
+        let body = honest_bin(&[format!("the parked upload number {which}").into_bytes()]);
         let target = target_for(&body);
         let mut uploader = server.h1().await;
         let mut parked = parked.clone();
@@ -3649,6 +3635,70 @@ async fn a_write_queued_behind_an_exhausted_verify_permit_is_shed() {
 
 // =========================================== read-response bounds
 
+/// Larger than h2's initial 65,535-byte window, so each unread body
+/// holds its server-side buffer even after the response head arrives.
+const WIDE_BIN: usize = 256 * 1024;
+
+/// Stores a bin of [`WIDE_BIN`] times `byte` and returns it with its target.
+async fn plant_wide_bin(store: &impl BinStore, byte: u8) -> (Vec<u8>, String) {
+    let bin = vec![byte; WIDE_BIN];
+    let target = target_for(&bin);
+    let digest = *GrainId::of(&bin).digest();
+    assert!(
+        store.put_bin(&digest, bin.clone()).await.is_ok(),
+        "planting the wide bin"
+    );
+    (bin, target)
+}
+
+type OpenRead = (H2, h2::client::ResponseFuture, h2::SendStream<Bytes>);
+
+/// Opens a read of the whole wide bin at `target` on its own connection.
+async fn open_wide_read<R: RootStore + BinStore + 'static>(
+    server: &Loopback<R>,
+    target: &str,
+) -> OpenRead {
+    let mut client = server.h2().await;
+    let range = format!("bytes=0-{}", WIDE_BIN - 1);
+    let (response, send) = client.open("GET", target, &[("range", &range)], true).await;
+    (client, response, send)
+}
+
+/// A served read whose client opens no more of its flow-control window, so the
+/// server keeps the rest of the body.
+struct StalledRead {
+    // Fields drop in this order: the stream before its connection.
+    body: h2::RecvStream,
+    send: h2::SendStream<Bytes>,
+    // Keep the connection alive even after a stream reset so that the
+    // reset and the connection drop can each prove their own release.
+    client: H2,
+}
+
+impl StalledRead {
+    async fn park((client, response, send): OpenRead) -> Self {
+        let response = await_head(response).await;
+        assert_eq!(response.status().as_u16(), 206, "premise: served");
+        assert!(!response.body().is_end_stream());
+        Self {
+            body: response.into_body(),
+            send,
+            client,
+        }
+    }
+
+    async fn finish(&mut self, expected: &[u8]) {
+        let received = timeout(GENEROUS, read_body(&mut self.body))
+            .await
+            .unwrap_or_else(|e| panic!("h2 body did not finish: {e}"));
+        assert_eq!(received, expected);
+    }
+
+    fn reset(&mut self) {
+        self.send.send_reset(h2::Reason::CANCEL);
+    }
+}
+
 /// **The read charge is HELD while a peer refuses to
 /// read, and the connection lifetime is what gives it back.**
 ///
@@ -3676,35 +3726,16 @@ async fn a_write_queued_behind_an_exhausted_verify_permit_is_shed() {
 /// megabyte it could not send at the moment the clock was running.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stalled_reader_gives_the_read_charge_back_at_the_lifetime_bound() {
-    /// Comfortably past the h2 initial window (65 535), so the response
-    /// CANNOT be written to a client that never opens it.
-    const WIDE_BIN: usize = 256 * 1024;
     let lifetime = Duration::from_secs(3);
 
     let server = Loopback::start_with_lifetime(lifetime).await;
-    let bin = vec![0x71_u8; WIDE_BIN];
-    let target = target_for(&bin);
-    let digest = *GrainId::of(&bin).digest();
-    assert!(
-        server.store.put_bin(&digest, bin).await.is_ok(),
-        "planting the wide bin"
-    );
+    let (_bin, target) = plant_wide_bin(&*server.store, 0x71).await;
     assert_eq!(server.service.read_budget().in_flight(), 0);
 
-    let mut client = server.h2().await;
-    let (response, _send) = client
-        .open("GET", &target, &[("range", "bytes=0-262143")], true)
-        .await;
-    let response = match timeout(GENEROUS, response).await {
-        Ok(Ok(response)) => response,
-        Ok(Err(error)) => panic!("h2 response: {error}"),
-        Err(elapsed) => panic!("no h2 response within {GENEROUS:?} ({elapsed})"),
-    };
-    assert_eq!(response.status().as_u16(), 206);
     // HELD, and never read from. Dropping this would make h2 release the
     // stream's capacity and let the server finish writing, which is the
     // opposite of the condition under test.
-    let (_parts, _never_read) = response.into_parts();
+    let _stalled = StalledRead::park(open_wide_read(&server, &target).await).await;
 
     // THE PARK PROOF. The charge is taken before the response head is
     // rendered, so it exists by now; what this asserts is that it is

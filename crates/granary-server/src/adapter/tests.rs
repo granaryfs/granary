@@ -27,6 +27,7 @@ use super::{
 use crate::admission::{Conditionals, DECLARED_MAX_EXTENT, Operation, RequestHead, admit};
 use crate::config::STORE_DISPATCH_DEADLINE;
 use crate::fake::FakeSeam;
+use crate::held_body::HeldBody;
 use crate::loopback::{not_a_decodable_bin, target_for, valid_bin};
 use crate::policy::VerifyPolicy;
 use crate::wire::{
@@ -1385,10 +1386,9 @@ async fn the_budget_the_permit_and_the_drain_are_shared_across_connection_clones
 /// counter charged instead of the shared one — every one of those
 /// compiles, and every existing row would still pass it.
 ///
-/// This row drives one real write through [`answer`] with `Bounds`
-/// built from a live [`GrainService`]'s own fields (`through`'s own
-/// pattern), then reads the total through the PUBLIC door a
-/// composition root actually uses at shutdown: `service.wire_bytes()`.
+/// This row sends one real write to a live [`GrainService`], then reads
+/// the total through the PUBLIC door a composition root actually uses at
+/// shutdown: `service.wire_bytes()`.
 #[tokio::test]
 async fn the_public_wire_bytes_handle_reads_what_the_service_actually_served() {
     let service = GrainService::for_test(
@@ -1406,40 +1406,12 @@ async fn the_public_wire_bytes_handle_reads_what_the_service_actually_served() {
     let sent = u64::try_from(body.len()).unwrap_or(0);
     let target = format!("/volume/t/root/{}", seq_key(41));
 
-    let bounds = Bounds {
-        capture: None,
-        debug_grants: None,
-        authority: None,
-        read_only: false,
-        budget: &service.write_budget,
-        read_budget: &service.read_budget,
-        permits: &service.verify_permits,
-        read_permits: &service.read_permits,
-        permit_wait: service.permit_wait,
-        dispatch_deadline: service.dispatch_deadline,
-        #[cfg(feature = "crash-points")]
-        test_reply_deadline: service.test_reply_deadline,
-        draining: service.draining.subscribe(),
-    };
-    let uri: Uri = target.parse().unwrap_or_else(|e| panic!("{target:?}: {e}"));
-    let response = answer(
-        &*service.store,
-        service.range_reader,
-        &service.base,
-        service.policy,
-        service.max_extent,
-        bounds,
-        &Method::PUT,
-        &uri,
-        &HeaderMap::new(),
-        &hyper::http::Extensions::new(),
-        Some(sent),
-        Full::new(Bytes::from(body)),
-        &mut None,
-        &mut None,
-        &mut None,
-    )
-    .await;
+    let request = Request::builder()
+        .method(Method::PUT)
+        .uri(target)
+        .body(Full::new(Bytes::from(body)))
+        .unwrap();
+    let response = service.request_for_test(request).await;
     assert!(
         response.status().is_success(),
         "the write must actually land for this row to state anything \
@@ -1486,40 +1458,12 @@ async fn an_admission_refused_body_is_still_counted() {
     let sent = u64::try_from(body.len()).unwrap_or(0);
     let target = format!("/volume/t/root/{}", seq_key(41));
 
-    let bounds = Bounds {
-        capture: None,
-        debug_grants: None,
-        authority: None,
-        read_only: false,
-        budget: &service.write_budget,
-        read_budget: &service.read_budget,
-        permits: &service.verify_permits,
-        read_permits: &service.read_permits,
-        permit_wait: service.permit_wait,
-        dispatch_deadline: service.dispatch_deadline,
-        #[cfg(feature = "crash-points")]
-        test_reply_deadline: service.test_reply_deadline,
-        draining: service.draining.subscribe(),
-    };
-    let uri: Uri = target.parse().unwrap_or_else(|e| panic!("{target:?}: {e}"));
-    let response = answer(
-        &*service.store,
-        service.range_reader,
-        &service.base,
-        service.policy,
-        service.max_extent,
-        bounds,
-        &Method::DELETE,
-        &uri,
-        &HeaderMap::new(),
-        &hyper::http::Extensions::new(),
-        Some(sent),
-        Full::new(Bytes::from(body)),
-        &mut None,
-        &mut None,
-        &mut None,
-    )
-    .await;
+    let request = Request::builder()
+        .method(Method::DELETE)
+        .uri(target)
+        .body(Full::new(Bytes::from(body)))
+        .unwrap();
+    let response = service.request_for_test(request).await;
     assert_eq!(
         response.status(),
         StatusCode::METHOD_NOT_ALLOWED,
@@ -2312,27 +2256,10 @@ async fn a_dispatch_in_flight_is_abandoned_when_the_drain_is_raised() {
     }
 }
 
-/// Use the connection clone's service settings, including the read-only
-/// gate and dispatch deadline, even when the store never answers.
-async fn through(
-    service: &GrainService<StalledSeam>,
-    method: &Method,
-    target: &str,
-    range: Option<&str>,
-) -> Response<Full<Bytes>> {
-    let mut request = Request::builder().method(method).uri(target);
-    if let Some(range) = range {
-        request = request.header(RANGE, range);
-    }
-    service
-        .request_for_test(request.body(Full::new(Bytes::new())).unwrap())
-        .await
-}
-
-/// `serve` receives a clone and clones it again per connection. A write
-/// must stop at admission, while a read reaches the stalled store and
-/// expires on the service deadline. The outer timeout bounds the test if
-/// either clone drops that deadline.
+/// `serve` clones the service for each connection. This test makes the clones
+/// itself: a write must stop at admission, while a read reaches the stalled
+/// store and expires on the service deadline. The outer timeout bounds the
+/// test if either clone drops that deadline.
 #[tokio::test]
 async fn read_only_admission_and_dispatch_deadline_survive_the_connection_clone() {
     let store = Arc::new(StalledSeam::default());
@@ -2350,7 +2277,10 @@ async fn read_only_admission_and_dispatch_deadline_survive_the_connection_clone(
     );
     let connection = service.with_read_only().clone().clone();
 
-    let refused = through(&connection, &Method::PUT, "/volume/example/hint", None).await;
+    let write = Request::put("/volume/example/hint")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let refused = connection.request_for_test(write).await;
     assert_eq!(refused.status(), StatusCode::METHOD_NOT_ALLOWED);
     assert_eq!(field(&refused, &ALLOW).as_deref(), Some("GET"));
 
@@ -2358,7 +2288,7 @@ async fn read_only_admission_and_dispatch_deadline_survive_the_connection_clone(
     let target = format!("/bin/{}", hex64(&digest));
     let response = timeout(
         Duration::from_secs(5),
-        through(&connection, &Method::GET, &target, Some("bytes=0-15")),
+        connection.request_for_test(range_request(&target, "bytes=0-15")),
     )
     .await
     .unwrap_or_else(|_expired| {
@@ -4147,10 +4077,7 @@ async fn default_owned_range_bodies_preserve_the_http_range_and_read_budget_cont
         .await;
     assert_eq!(short.status(), StatusCode::PARTIAL_CONTENT);
     assert_eq!(
-        short
-            .headers()
-            .get(CONTENT_RANGE)
-            .and_then(|v| v.to_str().ok()),
+        field(&short, &CONTENT_RANGE).as_deref(),
         Some("bytes 10-1009/*")
     );
     assert_eq!(service.read_budget().in_flight(), ROOMY_CAPACITY as u64);
@@ -4528,29 +4455,6 @@ async fn a_shed_gives_up_its_bytes_before_the_drain() {
     );
 }
 
-/// Records the drain's first poll and stays pending until the gate opens.
-struct BlockedDrain<'a> {
-    open: &'a AtomicBool,
-    polled: &'a AtomicBool,
-}
-
-impl Body for BlockedDrain<'_> {
-    type Data = Bytes;
-    type Error = Infallible;
-
-    fn poll_frame(
-        self: Pin<&mut Self>,
-        _context: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
-        self.polled.store(true, Ordering::SeqCst);
-        if self.open.load(Ordering::SeqCst) {
-            Poll::Ready(None)
-        } else {
-            Poll::Pending
-        }
-    }
-}
-
 /// The read budget has room for the owned body's length but refuses its
 /// capacity. The shed releases the body and permit before the drain can
 /// complete, with zero bytes charged.
@@ -4562,8 +4466,8 @@ async fn shedding_a_roomy_owned_range_releases_the_permit_before_a_blocked_drain
     let read_budget = Arc::new(ReadBudget::new(BUDGET));
     let read_permits = Arc::new(Semaphore::new(READ_PERMITS));
     let target = format!("/bin/{}", hex64(&[0xCC_u8; DIGEST_LEN]));
-    let open = AtomicBool::new(false);
-    let polled = AtomicBool::new(false);
+    let released = Arc::new(AtomicBool::new(false));
+    let polled = Arc::new(AtomicBool::new(false));
     let mut response = pin!(read_under_with_body(
         &RoomySeam,
         &read_budget,
@@ -4571,9 +4475,9 @@ async fn shedding_a_roomy_owned_range_releases_the_permit_before_a_blocked_drain
         VERIFY_PERMIT_MAX_WAIT,
         &target,
         Some("bytes=10-2009"),
-        BlockedDrain {
-            open: &open,
-            polled: &polled
+        HeldBody {
+            polled: Arc::clone(&polled),
+            released: Arc::clone(&released),
         },
     ));
     let cx = &mut Context::from_waker(Waker::noop());
@@ -4584,9 +4488,9 @@ async fn shedding_a_roomy_owned_range_releases_the_permit_before_a_blocked_drain
     );
     assert_eq!(read_budget.in_flight(), 0);
     assert_eq!(read_permits.available_permits(), READ_PERMITS);
-    open.store(true, Ordering::SeqCst);
+    released.store(true, Ordering::SeqCst);
     let Poll::Ready(response) = response.poll(cx) else {
-        panic!("opening the drain gate releases the response");
+        panic!("releasing the request body releases the response");
     };
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert!(body_of(response).is_empty());

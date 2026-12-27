@@ -145,6 +145,7 @@ pub(crate) mod diagnostics;
 pub(crate) mod enrollment;
 pub(crate) mod handlers;
 pub(crate) mod host;
+mod json_string;
 pub(crate) mod lifecycle;
 pub(crate) mod measurement;
 pub(crate) mod policy;
@@ -164,6 +165,11 @@ pub(crate) mod wire_snapshot;
 // be published to a composition root that could then reach it too.
 #[cfg(test)]
 pub(crate) mod fake;
+#[cfg(test)]
+mod held_body;
+#[cfg(test)]
+#[path = "../tests/support/bin.rs"]
+mod honest_bin;
 // `pub(crate)` for two consumers: `conformance_http` and `stream_floor`
 // both reuse this file's certificate factory and its ONE real-socket spawn
 // exemption rather than opening a second and a third exemption site, or a
@@ -219,7 +225,8 @@ pub use enrollment::{
 pub use handlers::dispatch;
 pub use host::boot_id::{BootIdError, Malformed, host_boot_id, parse_boot_id};
 pub use host::{AuthoritySeat, HostExit, run_authority_host};
-pub use measurement::{json_string, quantile};
+pub use json_string::json_string;
+pub use measurement::quantile;
 pub use policy::VerifyPolicy;
 pub use principal::{PrincipalRefusal, WritePrincipal, resolve_write_principal};
 pub use protected_dir::{

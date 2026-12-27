@@ -43,7 +43,7 @@ def main(path):
             groups.setdefault(key, []).append(run)
 
     print(
-        "| condition | proto | window | pool | runs | negotiated | conns used "
+        "| condition | proto | window | pool | runs | negotiated | client ports seen "
         "| TCP opens (netns) | retrans segs (netns) "
         "| verified MiB | errors | goodput MiB/s [min-max] | p50 ms | p99 ms [min-max] "
         "| max ms | CPU ms server / client / verify |"
@@ -78,7 +78,7 @@ def self_test():
     from tempfile import NamedTemporaryFile
 
     run = dict(
-        label="NaN", proto="h2", versions={}, connections=0,
+        label="NaN", proto="h2", versions={}, connections=None,
         tcp_active_opens=0, tcp_retrans_segs=0, goodput_mib_s=0,
         verified_packed_bytes=0, verify_failures=0, errors={"timeout": 1},
         lat_ms=dict(p50=None, p99=None, max=None),
@@ -95,6 +95,7 @@ def self_test():
         assert len(rows) == 3 and all("| NaN |" in r for r in rows), rows
         assert "| 1 | warm | 2 |" in rows[0] and "| 1 | cold | 1 |" in rows[1]
         assert "| 2 | warm | 1 |" in rows[2] and "nan" not in rows[2]
+        assert rows[2].split("|")[7].strip() == "unavailable", rows[2]
         run.update(label="missing", tcp_active_opens=None, tcp_retrans_segs=None,
                    cpu_ms=dict(server=None, client=None, verify=None))
         print(json.dumps(dict(run, window=1, cold=False)), file=fh)

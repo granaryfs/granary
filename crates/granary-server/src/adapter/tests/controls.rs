@@ -655,19 +655,6 @@ fn retry_after_is_429_only() {
     );
 }
 
-struct ParkedBody(Arc<AtomicBool>);
-impl Body for ParkedBody {
-    type Data = Bytes;
-    type Error = Infallible;
-    fn poll_frame(
-        self: Pin<&mut Self>,
-        _: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
-        self.0.store(true, Ordering::SeqCst);
-        Poll::Pending
-    }
-}
-
 #[derive(Default)]
 struct PanickingStore(FakeSeam);
 impl RootStore for PanickingStore {
@@ -760,12 +747,7 @@ async fn write_permit_drops_on_every_exit() {
                 assert_eq!(
                     through(
                         &fx.service,
-                        request(
-                            Method::PUT,
-                            ROOT,
-                            Some(DA),
-                            ParkedBody(Arc::new(AtomicBool::new(false)))
-                        )
+                        request(Method::PUT, ROOT, Some(DA), HeldBody::default())
                     )
                     .await
                     .status(),
@@ -774,9 +756,13 @@ async fn write_permit_drops_on_every_exit() {
             }
             "dropped-future" => {
                 let seen = Arc::new(AtomicBool::new(false));
+                let body = HeldBody {
+                    polled: seen.clone(),
+                    ..HeldBody::default()
+                };
                 let mut future = Box::pin(through(
                     &fx.service,
-                    request(Method::PUT, ROOT, Some(DA), ParkedBody(seen.clone())),
+                    request(Method::PUT, ROOT, Some(DA), body),
                 ));
                 std::future::poll_fn(|cx| {
                     assert!(future.as_mut().poll(cx).is_pending());

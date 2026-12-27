@@ -76,6 +76,8 @@
 
 #![cfg(unix)]
 
+#[path = "support/bin.rs"]
+mod bin;
 #[path = "process/exit.rs"]
 mod exit;
 #[path = "support/http_head.rs"]
@@ -116,14 +118,13 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use granary_core::binfmt::{PackedFrame, encode_bin};
+use bin::honest_bin;
 use granary_core::hash::GrainId;
 use granary_net::alpn::ALPN_HTTP11;
 use granary_server::EXIT_STARTUP_FAILED;
 use granary_server::config::{
     ENV_STORE, ENV_STORE_BUCKET, ENV_STORE_ENDPOINT, STORE_DISPATCH_DEADLINE, STORE_MEMORY,
 };
-use granary_store::codec::GrainCodec;
 use http_head::{HeadEnd, read_http_head};
 use http_request::max_seq_request;
 use output::CommandExt as _;
@@ -632,15 +633,7 @@ fn unauthenticated_storage_writes_require_an_explicit_opt_in() {
         .build()
         .unwrap_or_else(|error| panic!("parent runtime: {error}"));
     let root = write_request("/volume/v1/root/00000000000000000001", b"opaque root");
-    let grain = b"a single grain";
-    let mut codec = GrainCodec::new().unwrap_or_else(|error| panic!("grain codec: {error}"));
-    let bin = encode_bin(&[PackedFrame {
-        id: GrainId::of(grain),
-        frame: codec
-            .compress_grain(grain)
-            .unwrap_or_else(|error| panic!("compressing grain: {error}")),
-    }])
-    .unwrap_or_else(|error| panic!("encoding bin: {error}"));
+    let bin = honest_bin(&[b"a single grain"]);
     let bin = write_request(&format!("/bin/{}", GrainId::of(&bin).digest_hex()), &bin);
     let meta = meta_write_request("v1");
     let read = format!(

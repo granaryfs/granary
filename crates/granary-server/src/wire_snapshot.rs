@@ -170,10 +170,10 @@ fn render(run_id: &str, role: &str, listen_addr: &str, totals: ServerTotals) -> 
     out.push_str("  \"format_version\": 1,\n");
     out.push_str("  \"writer_kind\": \"granary-server\",\n");
     out.push_str("  \"run_id\": ");
-    out.push_str(&crate::measurement::json_string(run_id));
+    out.push_str(&crate::json_string(run_id));
     out.push_str(",\n");
     out.push_str("  \"role\": ");
-    out.push_str(&crate::measurement::json_string(role));
+    out.push_str(&crate::json_string(role));
     out.push_str(",\n");
     let poisoned = totals.request_bytes.is_none();
     out.push_str("  \"poisoned\": ");
@@ -200,7 +200,7 @@ fn render(run_id: &str, role: &str, listen_addr: &str, totals: ServerTotals) -> 
     );
     out.push_str("  \"drain_outcome\": \"drained\",\n");
     out.push_str("  \"listen_addr\": ");
-    out.push_str(&crate::measurement::json_string(listen_addr));
+    out.push_str(&crate::json_string(listen_addr));
     out.push('\n');
     out.push_str("}\n");
     out
