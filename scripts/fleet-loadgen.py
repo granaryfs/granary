@@ -37,6 +37,12 @@ Three subcommands, standard library only:
   HTTP/2 is negotiated. TLS setup and connection limits can change how many
   requests reach the shared read permits. All clients replay the same offset
   plan, so simultaneous reads can share a fill.
+  With --frames FILE each client instead asks for the frames in FILE,
+  in that order. Every line holds an offset, a length and the SHA-256 of
+  those bytes. A body with another hash is a wrong_body: a failed read that
+  ok_206 leaves out. The summary then also holds wrong_bodies, and the CPU
+  and wall time that the sender itself took for the batch. The readiness
+  probe asks for the longest length from offset 0.
 
 Fetcher assumptions and limits
 
@@ -87,8 +93,10 @@ paths the caller names.
 import argparse
 import asyncio
 import csv
+from collections import namedtuple
 from contextlib import suppress
 import errno
+import hashlib
 import ipaddress
 import json
 import math
@@ -128,6 +136,9 @@ SENDER_ERRORS = {errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.ENOMEM,
                  errno.EADDRNOTAVAIL, errno.EADDRINUSE, errno.EAGAIN}
 RECORD_FIELDS = ("step", "client", "want", "attempt", "scheduled_s", "start_s",
                  "end_s", "status", "body_bytes", "outcome", "venue", "label", "sent")
+RANDOM_RANGE_DEFAULTS = {"range_bytes": 118_000, "wants": 197, "seed": 1}
+
+Want = namedtuple("Want", "first length sha256")  # sha256 is None for a random range.
 
 
 # PARALLEL-BY-DESIGN with fleet-model.py so both scripts run standalone.
@@ -216,6 +227,7 @@ class Conn:
         self.closing_writer = None
         self.submitted = False
         self.body_bytes = 0
+        self.body_hash = None
         self.deadline = math.inf
 
     async def ensure(self):
@@ -333,9 +345,14 @@ class Conn:
             if not chunk:
                 raise asyncio.IncompleteReadError(b"", remaining)
             self.body_bytes += len(chunk)
+            self.hash_body(chunk)
         if close:
             self.close()
         return status, size
+
+    def hash_body(self, chunk):
+        if self.body_hash is not None:
+            self.body_hash.update(chunk)
 
     def close(self):
         if self.writer is not None:
@@ -450,7 +467,7 @@ def offsets(rng, bin_bytes, range_bytes):
 
 
 def attempt_outcomes(records):
-    done = [r for r in records if r["outcome"] in ("completed", "short_read")]
+    done = [r for r in records if r["outcome"] in ("completed", "short_read", "wrong_body")]
     ok = [r for r in done if r["status"] == 206 and r["outcome"] == "completed"]
     sender_errors = sum(r["outcome"] == "sender_error" for r in records)
     return done, ok, sender_errors
@@ -576,16 +593,40 @@ async def sweep(args):
 
 def fetcher_plan(args):
     rng = random.Random(args.seed)
-    plan = list(dict.fromkeys(offsets(rng, args.bin_bytes, args.range_bytes)
-                              for _ in range(args.wants)))
+    firsts = dict.fromkeys(offsets(rng, args.bin_bytes, args.range_bytes) for _ in range(args.wants))
+    return with_slots([Want(first, args.range_bytes, None) for first in firsts], args.range_bytes)
+
+
+def with_slots(plan, range_bytes):
     # Equal-sized FIFO charges reduce the independent byte gate to a slot cap.
-    charge = min(args.range_bytes, GRAIN_UNPACKED_MAX)
+    charge = min(range_bytes, GRAIN_UNPACKED_MAX)
     slots = min(len(plan), FETCH_WINDOW, FETCH_INFLIGHT_BYTES // charge)
     return plan, slots
 
 
+def load_frames(path, bin_bytes):
+    """Read the distinct frames in PATH, one `OFFSET LENGTH SHA256` a line."""
+    plan = {}
+    try:
+        with open(path, encoding="ascii", errors="replace") as lines:
+            for number, line in enumerate(lines, 1):
+                match = re.fullmatch(r"([0-9]{1,20}) ([0-9]{1,20}) ([0-9a-f]{64})\n?", line)
+                want = match and Want(int(match[1]), int(match[2]), match[3])
+                if not want or not 0 < want.length <= bin_bytes - want.first or want in plan:
+                    raise argparse.ArgumentTypeError(
+                        f"argument --frames: line {number} is not a new `OFFSET LENGTH SHA256` "
+                        "inside --bin-bytes")
+                plan[want] = None
+    except OSError as exc:
+        raise argparse.ArgumentTypeError(f"argument --frames: {exc}") from exc
+    if not plan:
+        raise argparse.ArgumentTypeError(f"argument --frames: no frames in {path}")
+    return list(plan)
+
+
 async def fetchers(args, batch=None):
     plan, slots = fetcher_plan(args) if batch is None else batch
+    compare = plan[0].sha256 is not None
     host, port, context, path = load_target(args)
     probe = Conn(host, port, context)
     try:
@@ -594,6 +635,7 @@ async def fetchers(args, batch=None):
         probe.close()
     await probe.finish_close()
     clock = time.monotonic
+    cpu_started = time.process_time() if compare else None
     records = []
     origin = clock() + 0.2
     deadline = origin + args.max_run_s
@@ -608,6 +650,7 @@ async def fetchers(args, batch=None):
 
         async def want(index):
             nonlocal window
+            first, length, sha256 = plan[index]
             conn = free.pop()
             try:
                 for attempt, wait in enumerate((*UNAVAILABLE_RETRY_WAITS_S, None)):
@@ -616,11 +659,15 @@ async def fetchers(args, batch=None):
                         return
                     rec = request_record(0, cid, index, attempt, now - origin)
                     records.append(rec)
-                    await record_request(conn, path, plan[index], args.range_bytes, origin, rec,
-                                         deadline)
+                    if compare:
+                        conn.body_hash = hashlib.sha256()
+                    await record_request(conn, path, first, length, origin, rec, deadline)
                     if rec["outcome"] == "timed_out":
                         return
                     if rec["status"] not in UNAVAILABLE or wait is None:
+                        if (compare and (rec["status"], rec["outcome"]) == (206, "completed")
+                                and conn.body_hash.hexdigest() != sha256):
+                            rec["outcome"] = "wrong_body"
                         break
                     if attempt == 0:
                         window = decrease_fetch_window(window)
@@ -631,7 +678,7 @@ async def fetchers(args, batch=None):
                     # A transport/protocol failure (0) also grows the window.
                     if rec["status"] not in UNAVAILABLE:
                         window = grow_fetch_window(window)
-                    if rec["status"] != 206 or rec["outcome"] == "short_read":
+                    if rec["status"] != 206 or rec["outcome"] != "completed":
                         state["failed_reads"] += 1
                     state["completed_wants"] += 1
                 # Account before the parent can be cancelled during collection.
@@ -694,6 +741,12 @@ async def fetchers(args, batch=None):
         "clients_with_failed_reads": sum(1 for s in states if s["failed_reads"]),
         "completion_s": percentile_summary(completion),
     }
+    if compare:
+        summary |= {
+            "wrong_bodies": sum(r["outcome"] == "wrong_body" for r in done),
+            "sender_cpu_s": time.process_time() - cpu_started,
+            "sender_wall_s": clock() - origin,
+        }
     print(json.dumps(summary, sort_keys=True), flush=True)
     return [summary], records
 
@@ -909,8 +962,11 @@ def main(argv=None):
     f = sub.add_parser("fetchers")
     common(f)
     f.add_argument("--clients", type=positive_count, required=True)
-    f.add_argument("--wants", type=positive_count, default=197)
+    f.add_argument("--wants", type=positive_count)
+    f.add_argument("--frames", metavar="FILE")
     f.add_argument("--max-run-s", type=nonnegative_seconds, default=300.0)
+    # Unset, so that --frames can refuse a value that the caller gave.
+    f.set_defaults(**dict.fromkeys(RANDOM_RANGE_DEFAULTS))
 
     d = sub.add_parser("delay-proxy")
     d.add_argument("--upstream", required=True)
@@ -923,6 +979,20 @@ def main(argv=None):
         return 0
     if args.bin_bytes > BIN_MAX_BYTES:
         parser.error(f"argument --bin-bytes: maximum {BIN_MAX_BYTES}")
+    exact = None
+    if args.command == "fetchers":
+        given = [name for name in RANDOM_RANGE_DEFAULTS if getattr(args, name) is not None]
+        for name in RANDOM_RANGE_DEFAULTS.keys() - given:
+            setattr(args, name, RANDOM_RANGE_DEFAULTS[name])
+        if args.frames is not None:
+            if given:
+                option = given[0].replace("_", "-")
+                parser.error(f"argument --frames: not allowed with --{option}")
+            try:
+                exact = load_frames(args.frames, args.bin_bytes)
+            except argparse.ArgumentTypeError as exc:
+                parser.error(str(exc))
+            args.range_bytes, args.wants = max(want.length for want in exact), len(exact)
     if args.range_bytes > DECLARED_MAX_EXTENT:
         parser.error(f"argument --range-bytes: maximum {DECLARED_MAX_EXTENT}")
     if args.range_bytes > args.bin_bytes:
@@ -947,7 +1017,7 @@ def main(argv=None):
             parser.error(f"argument --clients: exceeds {MAX_CONNECTIONS} connections")
         if args.clients * args.wants * (len(UNAVAILABLE_RETRY_WAITS_S) + 1) > MAX_RECORDS:
             parser.error(f"argument --wants: retries could exceed {MAX_RECORDS} records")
-        plan, slots = fetcher_plan(args)
+        plan, slots = with_slots(exact, args.range_bytes) if exact else fetcher_plan(args)
         if args.clients * slots > MAX_CONNECTIONS:
             parser.error(f"argument --clients: exceeds {MAX_CONNECTIONS} connections")
     try:

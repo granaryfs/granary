@@ -7,6 +7,7 @@ import asyncio
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import csv
 import errno
+import hashlib
 import importlib.util
 import io
 import ipaddress
@@ -64,6 +65,15 @@ def streams(reply=None, writes=None):
 
 FULL = b"HTTP/1.1 206 OK\r\nContent-Length: 3\r\nContent-Range: bytes 4-6/*\r\n\r\nabc"
 FULL_AT_ZERO = FULL.replace(b"4-6", b"0-2")
+# What fetchers asked for and reported before --frames existed.
+RECORDED_RANGES = [(140891, 118000), (596853, 118000), (841235, 118000), (800875, 118000)]
+RECORDED_SUMMARY_FIELDS = [
+    "achieved_ok_per_s", "attempts", "backend_delay_s", "clients",
+    "clients_with_failed_reads", "completed_clients", "completed_wants", "completion_s",
+    "connection_setup", "failed_clients", "failed_reads", "label", "ok_206", "other_errors",
+    "pending_wants", "range_bytes", "sender_errors", "sender_limited", "service_s",
+    "shed_503", "short_reads", "successful_clients", "timed_out", "timed_out_attempts",
+    "total_wants", "venue", "wants_per_client"]
 
 
 class FakeClock:
@@ -744,6 +754,38 @@ class LoadTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((row["completed_wants"], row["pending_wants"]), (6, 0))
         self.assertEqual(row["successful_clients"], 2)
 
+    async def test_exact_ranges_compare_every_body(self):
+        body = bytes(range(9))
+        ranges = [loadgen.Want(first, length, hashlib.sha256(body[first:first + length]).hexdigest())
+                  for first, length in ((4, 5), (0, 4))]
+        asked = []
+
+        async def respond(conn, path, first, length):
+            asked.append((first, length))
+            conn.hash_body(served[first:first + length])
+            return 206, length
+
+        # A wrong byte in either frame must fail that frame for both clients.
+        for served, wrong in ((body, 0), (b"x" + body[1:], 2), (body[:8] + b"x", 2)):
+            asked.clear()
+            with self.subTest(served=served), self.fetchers_with_responder(respond):
+                (row,), records = await loadgen.fetchers(
+                    load_args(clients=2, bin_bytes=9, range_bytes=5), (ranges, 2))
+                self.assertCountEqual(asked, [(4, 5), (0, 4)] * 2)
+                self.assertEqual((row["wrong_bodies"], row["failed_reads"]), (wrong, wrong))
+                self.assertEqual(row["ok_206"], 4 - wrong)
+                self.assertEqual(row["other_errors"], 0)
+                self.assertEqual(sum(rec["outcome"] == "wrong_body" for rec in records), wrong)
+                self.assertGreater(row["sender_wall_s"], 0)
+                self.assertGreater(row["sender_cpu_s"], 0)
+
+    async def test_response_body_is_hashed_as_it_arrives(self):
+        conn = loadgen.Conn("127.0.0.1", 1, None)
+        conn.reader, conn.writer = streams(FULL)
+        conn.body_hash = hashlib.sha256()
+        self.assertEqual(await loadgen.one_request(conn, "/bin/test", 4, 3), (206, 3))
+        self.assertEqual(conn.body_hash.hexdigest(), hashlib.sha256(b"abc").hexdigest())
+
     async def test_fetcher_byte_budget_caps_concurrency(self):
         for width, expected in ((4_194_304, 16), (8_388_608, 8), (8_421_385, 8)):
             requests = RequestConcurrency()
@@ -1061,6 +1103,73 @@ class ArgumentTests(unittest.TestCase):
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 summary = json.loads(proc.stdout)
                 self.assertEqual((summary["successful_clients"], summary["ok_206"]), (1, 1))
+
+    def test_random_ranges_and_output_do_not_change(self):
+        asked = []
+
+        async def respond(conn, path, first, length):
+            asked.append((first, length))
+            return 206, length
+
+        with (tempfile.TemporaryDirectory() as scratch, redirect_stdout(io.StringIO()) as output,
+              patch.object(loadgen, "tls_context"), patch.object(loadgen.Conn, "get_range", respond),
+              patch.object(loadgen, "check_readiness")):
+            records = Path(scratch) / "records"
+            self.assertEqual(loadgen.main([
+                "fetchers", *self.LOAD_TARGET_ARGS, "--clients=1", "--wants=4",
+                "--bin-bytes=1000000", "--records", str(records)]), 0)
+            header = records.read_text(encoding="utf-8").splitlines()[0]
+        self.assertEqual(asked, RECORDED_RANGES)
+        self.assertEqual(sorted(json.loads(output.getvalue())), RECORDED_SUMMARY_FIELDS)
+        self.assertEqual(header, "step,client,want,attempt,scheduled_s,start_s,end_s,status,"
+                                 "body_bytes,outcome,venue,label,sent")
+
+    def test_short_forms_of_options_do_not_change(self):
+        # Every one of these was unambiguous before --frames existed.
+        for short in ("--ra", "--range"):
+            with patch.object(loadgen, "fetchers", return_value=([], [])) as fetchers:
+                self.assertEqual(loadgen.main([
+                    "fetchers", "--e=https://127.0.0.1:1", "--ca=unused", "--d=fixture", "--v=test",
+                    "--cl=1", "--w=1", "--s=2", "--m=3", "--bi=100", short, "50"]), 0)
+            args = fetchers.call_args[0][0]
+            self.assertEqual((args.range_bytes, args.seed, args.max_run_s), (50, 2, 3))
+
+    def test_frames_file_sets_the_batch(self):
+        digest = "ab" * 32
+        with tempfile.TemporaryDirectory() as scratch:
+            ranges = Path(scratch) / "ranges"
+            ranges.write_text(f"30 70 {digest}\n10 20 {digest}\n", encoding="ascii")
+            with patch.object(loadgen, "fetchers", return_value=([], [])) as fetchers:
+                self.assertEqual(self.fetch_frames(ranges), 0)
+            (args, (plan, slots)), _ = fetchers.call_args
+            self.assertEqual(plan, [(30, 70, digest), (10, 20, digest)])
+            self.assertEqual((slots, args.range_bytes, args.wants), (2, 70, 2))
+
+    def fetch_frames(self, ranges, *options):
+        return loadgen.main(["fetchers", *self.LOAD_TARGET_ARGS, "--clients=1", "--bin-bytes=100",
+                             "--frames", str(ranges), *options])
+
+    def test_bad_frames_are_refused_before_network_work(self):
+        digest = "ab" * 32
+        good = f"30 70 {digest}\n"
+        cases = [(good, ("--wants=1",), "--wants"), (good, ("--seed=1",), "--seed"),
+                 (good, ("--range-bytes=70",), "--range-bytes"),
+                 ("", (), "no frames"), (None, (), "No such file"),
+                 (good + good, (), "line 2"), (good + f"31 70 {digest}\n", (), "line 2"),
+                 (f"0 0 {digest}\n", (), "line 1"), (f"-1 5 {digest}\n", (), "line 1"),
+                 ("0 5\n", (), "line 1"), ("0 5 abc\n", (), "line 1"), ("\xe9\n", (), "line 1")]
+        for content, options, message in cases:
+            error = io.StringIO()
+            with (self.subTest(content=content, options=options), tempfile.TemporaryDirectory() as scratch,
+                  redirect_stderr(error), self.assertRaises(SystemExit) as refused,
+                  patch.object(loadgen, "fetchers", side_effect=AssertionError("started the run"))):
+                ranges = Path(scratch) / "ranges"
+                if content is not None:
+                    ranges.write_text(content, encoding="utf-8")
+                self.fetch_frames(ranges, *options)
+            self.assertEqual(refused.exception.code, 2)
+            self.assertIn("argument --frames:", error.getvalue())
+            self.assertIn(message, error.getvalue())
 
     def test_fetcher_connection_validation_uses_byte_slots_and_distinct_offsets(self):
         for limits in (("--clients=300", *self.BYTE_SLOT_ARGS),

@@ -438,12 +438,17 @@ def listening(child, log, expression):
 
 
 @contextmanager
-def origin(args, work, private, cert, key, pin):
+def object_store(args, work, private, settings=None):
+    """Run MinIO with an empty bucket, and yield the environment that lets a server use it.
+
+    SETTINGS are more environment variables for MinIO.
+    """
     s3 = f"http://127.0.0.1:{local_port()}"
     bucket = "artifact-pilot"
     username, secret = "artifact-lab", secrets.token_hex(32)
     environment = {"PATH": os.environ["PATH"], "HOME": str(private), "LC_ALL": "C"}
-    storage = environment | {"MINIO_ROOT_USER": username, "MINIO_ROOT_PASSWORD": secret}
+    storage = environment | {"MINIO_ROOT_USER": username, "MINIO_ROOT_PASSWORD": secret,
+                             **(settings or {})}
     log = args.results / "minio.log"
 
     def ready():
@@ -456,22 +461,49 @@ def origin(args, work, private, cert, key, pin):
     with process([args.minio, "server", "--address", s3.removeprefix("http://"),
                   "--console-address", "127.0.0.1:0", work / "objects"], log, storage) as child:
         wait_for(child, ready, log)
-        run("curl", "--fail", "--silent", "--show-error", "--max-time", "15", "--config", "-",
-            "--aws-sigv4", "aws:amz:us-east-1:s3", "--request", "PUT", s3 + "/" + bucket + "/",
-            data=f'user = "{username}:{secret}"\n'.encode())
-        config = environment | {
+        store = environment | {
             "AWS_ACCESS_KEY_ID": username, "AWS_SECRET_ACCESS_KEY": secret,
             "GRANARY_STORE": "s3:", "GRANARY_STORE_BUCKET": bucket, "GRANARY_STORE_ENDPOINT": s3,
-            "GRANARY_STORE_REGION": "us-east-1", "GRANARY_LISTEN": "127.0.0.1:0",
-            "GRANARY_TLS_CERT": str(cert), "GRANARY_TLS_KEY": str(key), "RUST_LOG": "info",
-            # This loopback origin has no authority, so the labs' legacy-server publishes
-            # need the opt-in; without it the server answers storage writes with 405.
-            "GRANARY_ALLOW_UNAUTHENTICATED_WRITES": "true",
+            "GRANARY_STORE_REGION": "us-east-1",
         }
-        log = args.results / "granary.log"
-        with process([args.granary_server], log, config) as server:
-            address = listening(server, log, r'"addr":"(127\.0\.0\.1:[1-9][0-9]*)"')
-            yield ["--endpoint", f"https://{address}", "--pin", pin]
+        bucket_request(store, "", "--request", "PUT")
+        yield store
+
+
+def bucket_request(store, path, *options):
+    """Send a signed request for PATH in the bucket of STORE, and return the response body."""
+    login = f'user = "{store["AWS_ACCESS_KEY_ID"]}:{store["AWS_SECRET_ACCESS_KEY"]}"\n'
+    return run("curl", "--fail", "--silent", "--show-error", "--max-time", "15", "--config", "-",
+               "--aws-sigv4", "aws:amz:us-east-1:s3", *options,
+               f"{store['GRANARY_STORE_ENDPOINT']}/{store['GRANARY_STORE_BUCKET']}/{path}",
+               data=login.encode())
+
+
+@contextmanager
+def granary_server(program, log, environment, cert, key):
+    """Run a granary-server on a free loopback port. Yields its process and address once it listens."""
+    settings = {"GRANARY_LISTEN": "127.0.0.1:0", "GRANARY_TLS_CERT": str(cert),
+                "GRANARY_TLS_KEY": str(key), "RUST_LOG": "info"}
+    with process([program], log, environment | settings) as server:
+        yield server, listening(server, log, r'"addr":"(127\.0\.0\.1:[1-9][0-9]*)"')
+
+
+@contextmanager
+def writable_server(program, log, store, cert, key, pin):
+    """Run a server that `publish` can write to. Yields the connection arguments of gran."""
+    # This loopback origin has no authority, so the labs' legacy-server publishes
+    # need the opt-in; without it the server answers storage writes with 405.
+    config = store | {"GRANARY_ALLOW_UNAUTHENTICATED_WRITES": "true"}
+    with granary_server(program, log, config, cert, key) as (_, address):
+        yield ["--endpoint", f"https://{address}", "--pin", pin]
+
+
+@contextmanager
+def origin(args, work, private, cert, key, pin):
+    with (object_store(args, work, private) as store,
+          writable_server(args.granary_server, args.results / "granary.log", store,
+                          cert, key, pin) as connection):
+        yield connection
 
 
 @contextmanager

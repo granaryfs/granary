@@ -81,6 +81,9 @@ does not drive `cmd_unit`; the unit check runs only through `linux-container.sh 
 - **[`stack.sh`](stack.sh)** (+ [`stack-self-check.sh`](stack-self-check.sh)) — the local object store, pinned-TLS
   server and publication stack.
 - **[`minio-harness.sh`](minio-harness.sh)** — MinIO for the conditional-write lane.
+- **[`shield-benchmark.py`](shield-benchmark.py)** — the [benchmark of the origin shield](../docs/origin-shield-benchmark.md),
+  with [`fleet-loadgen.py`](fleet-loadgen.py) as its clients. CI runs only its [tests](test-shield-benchmark.py),
+  which also check the committed result again.
 - **[`ci-mounts.sh`](ci-mounts.sh)** — lists, checks or reaps the CI FUSE lane's mounts.
 - **[`authority-venue.sh`](authority-venue.sh)** (+ **[`authority-venue-strace.py`](authority-venue-strace.py)**, its
   syscall-trace checker) — the authority log adapter's Linux venue: ext4 on a loop device
