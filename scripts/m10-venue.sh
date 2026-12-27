@@ -43,9 +43,6 @@
 #     the guest". This check exists BECAUSE its absence was a fail-open: the
 #     dnf probe alone reported "the venue has no dnf" when the real cause was
 #     a mangled ssh option.
-#   * wrong-architecture binary -- EXERCISED. A macOS Mach-O `gran` planted at
-#     target/release/gran on an aarch64 guest → rc 1, "did not print gran's
-#     usage banner: ... cannot execute binary file: Exec format error".
 #   * no dnf -- NOT EXERCISED, and said here rather than left to be assumed.
 #     No reachable RHEL-family-less venue was available to point it at; Fedora
 #     CoreOS, the obvious candidate, ships dnf and instead failed at the
