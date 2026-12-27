@@ -11,6 +11,7 @@ use std::time::Duration;
 use crate::observe::{FailureClass, OperationKind, Outcome, RetryReason, op_failed};
 use granary_core::secure_random::SecureRandom;
 use granary_core::support::{BundleHistogram, BundleMetrics};
+use granary_net::prometheus::{OutputLimit, Text};
 
 pub const METRICS_SCHEMA_VERSION: u64 = 2;
 pub const METRICS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
@@ -35,12 +36,13 @@ pub enum MetricsError {
     OutputLimit,
 }
 impl std::fmt::Display for MetricsError {
+    /// Writes the fixed message for this error.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::InvalidLabel => "invalid metrics label",
             Self::Unavailable => "metrics incarnation unavailable",
             Self::SequenceExhausted => "metrics sequence exhausted",
-            Self::OutputLimit => "metrics output limit exceeded",
+            Self::OutputLimit => return std::fmt::Display::fmt(&OutputLimit, f),
         })
     }
 }
@@ -439,6 +441,24 @@ impl HistogramSnapshot {
     fn valid(&self) -> bool {
         self.sum != INVALID && total(&self.buckets).is_some()
     }
+
+    /// Writes valid mount durations with the sum expressed in decimal seconds.
+    fn write_histogram(
+        &self,
+        text: &mut Text,
+        name: &str,
+        result: &str,
+    ) -> Result<(), OutputLimit> {
+        if !self.valid() {
+            return Ok(());
+        }
+        text.write_histogram(
+            name,
+            ("result", result),
+            BUCKET_TEXT.into_iter().zip(self.buckets),
+            format_args!("{}.{:06}", self.sum / 1_000_000, self.sum % 1_000_000),
+        )
+    }
 }
 
 /// Opaque owned report: callers cannot supply codes, labels, duplicates or a
@@ -511,91 +531,53 @@ impl MetricsSnapshot {
     pub fn render_prometheus(&self) -> Result<String, MetricsError> {
         self.render_with_limits(METRICS_MAX_BYTES, METRICS_MAX_LINE, METRICS_MAX_SERIES)
     }
+
+    /// Renders the mount catalogue within the given limits or refuses the response.
+    fn render_with_limits(
+        &self,
+        bytes_cap: usize,
+        line_cap: usize,
+        series_cap: usize,
+    ) -> Result<String, MetricsError> {
+        let mut text = Text::new(bytes_cap, line_cap, series_cap);
+        for spec in METRICS_CATALOGUE {
+            // Optional producers contribute neither metadata nor idle-zero series.
+            if !self.present(spec.metric) {
+                continue;
+            }
+            text.write_metadata(spec.name, spec.help, spec.kind)
+                .and_then(|()| self.render_family(&mut text, spec))
+                .map_err(|_| MetricsError::OutputLimit)?;
+        }
+        Ok(text.into_string())
+    }
 }
 
-struct Text {
-    output: String,
-    series: usize,
-    bytes_cap: usize,
-    line_cap: usize,
-    series_cap: usize,
+/// Writes a mount counter unless its cell is invalid.
+fn counter(
+    text: &mut Text,
+    name: &str,
+    labels: &[(&str, &str)],
+    value: u64,
+) -> Result<(), OutputLimit> {
+    if value != INVALID {
+        text.write_sample(name, labels, value)?;
+    }
+    Ok(())
 }
-impl Text {
-    fn line(&mut self, line: &str, sample: bool) -> Result<(), MetricsError> {
-        if line.len().saturating_add(1) > self.line_cap
-            || self
-                .output
-                .len()
-                .saturating_add(line.len())
-                .saturating_add(1)
-                > self.bytes_cap
-            || (sample && self.series >= self.series_cap)
-        {
-            return Err(MetricsError::OutputLimit);
-        }
-        self.output.push_str(line);
-        self.output.push('\n');
-        self.series += usize::from(sample);
-        Ok(())
+
+/// Writes the valid counters from a closed label domain in domain order.
+fn labelled(
+    text: &mut Text,
+    name: &str,
+    key: &str,
+    labels: impl Iterator<Item = &'static str>,
+    values: &[u64],
+) -> Result<(), OutputLimit> {
+    for (label, value) in labels.zip(values) {
+        counter(text, name, &[(key, label)], *value)?;
     }
-    fn sample(
-        &mut self,
-        name: &str,
-        labels: &str,
-        value: impl std::fmt::Display,
-    ) -> Result<(), MetricsError> {
-        self.line(&format!("{name}{labels} {value}"), true)
-    }
-    fn counter(&mut self, name: &str, labels: &str, value: u64) -> Result<(), MetricsError> {
-        if value != INVALID {
-            self.sample(name, labels, value)?;
-        }
-        Ok(())
-    }
-    fn labelled(
-        &mut self,
-        name: &str,
-        key: &str,
-        labels: impl Iterator<Item = &'static str>,
-        values: &[u64],
-    ) -> Result<(), MetricsError> {
-        for (label, value) in labels.zip(values) {
-            self.counter(name, &format!("{{{key}=\"{label}\"}}"), *value)?;
-        }
-        Ok(())
-    }
-    fn histogram(
-        &mut self,
-        name: &str,
-        result: &str,
-        hist: &HistogramSnapshot,
-    ) -> Result<(), MetricsError> {
-        if !hist.valid() {
-            return Ok(());
-        }
-        let mut cumulative = 0_u64;
-        for (bound, count) in BUCKET_TEXT.iter().zip(hist.buckets) {
-            cumulative = cumulative.saturating_add(count);
-            self.sample(
-                &format!("{name}_bucket"),
-                &format!("{{result=\"{result}\",le=\"{bound}\"}}"),
-                cumulative,
-            )?;
-        }
-        self.sample(
-            &format!("{name}_sum"),
-            &format!("{{result=\"{result}\"}}"),
-            format!("{}.{:06}", hist.sum / 1_000_000, hist.sum % 1_000_000),
-        )?;
-        self.sample(
-            &format!("{name}_count"),
-            &format!("{{result=\"{result}\"}}"),
-            cumulative,
-        )
-    }
-}
-fn escape_help(text: &str) -> String {
-    text.replace('\\', "\\\\").replace('\n', "\\n")
+    Ok(())
 }
 
 impl MetricsSnapshot {
@@ -649,85 +631,50 @@ impl MetricsSnapshot {
             ("M23", self.head.contains(&INVALID)),
         ]
     }
-    fn render_with_limits(
-        &self,
-        bytes_cap: usize,
-        line_cap: usize,
-        series_cap: usize,
-    ) -> Result<String, MetricsError> {
-        let mut text = Text {
-            output: String::new(),
-            series: 0,
-            bytes_cap,
-            line_cap,
-            series_cap,
-        };
-        for spec in METRICS_CATALOGUE {
-            // Optional producers contribute neither metadata nor idle-zero series.
-            if !self.present(spec.metric) {
-                continue;
-            }
-            text.line(
-                &format!("# HELP {} {}", spec.name, escape_help(spec.help)),
-                false,
-            )?;
-            text.line(&format!("# TYPE {} {}", spec.name, spec.kind), false)?;
-            self.render_family(&mut text, spec)?;
-        }
-        Ok(text.output)
-    }
-    fn render_cache(&self, text: &mut Text, spec: &MetricSpec) -> Result<(), MetricsError> {
+    /// Writes cache lookup counts or defined hit ratios for each phase.
+    fn render_cache(&self, text: &mut Text, spec: &MetricSpec) -> Result<(), OutputLimit> {
         let name = spec.name;
         for (phase, values) in CachePhase::ALL.iter().zip(self.cache) {
             if matches!(spec.metric, Metric::CacheLookups) {
                 for (result, count) in CacheResult::ALL.iter().zip(values) {
-                    text.counter(
+                    counter(
+                        text,
                         name,
-                        &format!(
-                            "{{phase=\"{}\",result=\"{}\"}}",
-                            phase.as_str(),
-                            result.as_str()
-                        ),
+                        &[("phase", phase.as_str()), ("result", result.as_str())],
                         count,
                     )?;
                 }
             } else if let Some(denominator) = total(&values).filter(|v| *v != 0) {
                 let [hits, _] = values;
-                text.sample(
-                    name,
-                    &format!("{{phase=\"{}\"}}", phase.as_str()),
-                    ratio(hits, denominator),
-                )?;
+                text.write_sample(name, &[("phase", phase.as_str())], ratio(hits, denominator))?;
             }
         }
         Ok(())
     }
-    fn render_family(&self, text: &mut Text, spec: &MetricSpec) -> Result<(), MetricsError> {
+    /// Writes the mount samples associated with a catalogue entry.
+    fn render_family(&self, text: &mut Text, spec: &MetricSpec) -> Result<(), OutputLimit> {
         let name = spec.name;
         match spec.metric {
-            Metric::SchemaVersion => text.sample(name, "", METRICS_SCHEMA_VERSION)?,
+            Metric::SchemaVersion => text.write_sample(name, &[], METRICS_SCHEMA_VERSION)?,
             Metric::Incarnation => {
                 for (i, word) in self.incarnation.iter().enumerate() {
-                    text.sample(name, &format!("{{word=\"{i}\"}}"), word)?;
+                    text.write_sample(name, &[("word", &i.to_string())], word)?;
                 }
             }
             Metric::Available => {
                 for group in MetricsGroup::ALL {
                     let value = self.available(*group)
                         && (*group != MetricsGroup::Contention || self.contention != 0);
-                    text.sample(
-                        name,
-                        &format!("{{group=\"{}\"}}", group.as_str()),
-                        u8::from(value),
-                    )?;
+                    text.write_sample(name, &[("group", group.as_str())], u8::from(value))?;
                 }
             }
             Metric::Overflow => {
                 for (code, overflow) in self.overflows() {
-                    text.sample(name, &format!("{{metric=\"{code}\"}}"), u8::from(overflow))?;
+                    text.write_sample(name, &[("metric", code)], u8::from(overflow))?;
                 }
             }
-            Metric::Commits => text.labelled(
+            Metric::Commits => labelled(
+                text,
                 name,
                 "result",
                 CommitResult::ALL.iter().map(|v| v.as_str()),
@@ -735,24 +682,27 @@ impl MetricsSnapshot {
             )?,
             Metric::CommitDuration => {
                 for (result, hist) in CommitResult::ALL.iter().zip(&self.commit_duration) {
-                    text.histogram(name, result.as_str(), hist)?;
+                    hist.write_histogram(text, name, result.as_str())?;
                 }
             }
-            Metric::Retries => text.labelled(
+            Metric::Retries => labelled(
+                text,
                 name,
                 "reason",
                 RetryReason::ALL.iter().map(|v| v.as_str()),
                 &self.retries,
             )?,
-            Metric::RebaseConflicts => text.counter(name, "", self.conflicts)?,
-            Metric::Contention => text.sample(name, "", u8::from(self.contention == 2))?,
-            Metric::Syncs => text.labelled(
+            Metric::RebaseConflicts => counter(text, name, &[], self.conflicts)?,
+            Metric::Contention => text.write_sample(name, &[], u8::from(self.contention == 2))?,
+            Metric::Syncs => labelled(
+                text,
                 name,
                 "outcome",
                 Outcome::ALL.iter().map(|v| v.as_str()),
                 &self.syncs,
             )?,
-            Metric::Registrations => text.labelled(
+            Metric::Registrations => labelled(
+                text,
                 name,
                 "result",
                 RegistrationResult::ALL.iter().map(|v| v.as_str()),
@@ -763,34 +713,38 @@ impl MetricsSnapshot {
                     .iter()
                     .zip(&self.registration_duration)
                 {
-                    text.histogram(name, result.as_str(), hist)?;
+                    hist.write_histogram(text, name, result.as_str())?;
                 }
             }
-            Metric::UploadedGrains => text.counter(name, "", self.grains)?,
-            Metric::UploadedBytes => text.labelled(
+            Metric::UploadedGrains => counter(text, name, &[], self.grains)?,
+            Metric::UploadedBytes => labelled(
+                text,
                 name,
                 "object",
                 UploadObject::ALL.iter().map(|v| v.as_str()),
                 &self.uploads,
             )?,
-            Metric::Rechunks => text.counter(name, "", self.rechunks)?,
-            Metric::MountViewStale => text.sample(name, "", u8::from(self.view_stale))?,
+            Metric::Rechunks => counter(text, name, &[], self.rechunks)?,
+            Metric::MountViewStale => text.write_sample(name, &[], u8::from(self.view_stale))?,
             Metric::CacheLookups | Metric::CacheHitRatio => self.render_cache(text, spec)?,
-            Metric::TransportBytes => text.labelled(
+            Metric::TransportBytes => labelled(
+                text,
                 name,
                 "direction",
                 ByteDirection::ALL.iter().map(|v| v.as_str()),
                 &self.transport,
             )?,
-            Metric::HeadRequests => text.labelled(
+            Metric::HeadRequests => labelled(
+                text,
                 name,
                 "route",
                 HeadRoute::ALL.iter().map(|v| v.as_str()),
                 &self.head,
             )?,
             Metric::FuseRequests => self.render_fuse(text, name)?,
-            Metric::ListenerUp => text.sample(name, "", u8::from(self.listener == 2))?,
-            Metric::Scrapes => text.labelled(
+            Metric::ListenerUp => text.write_sample(name, &[], u8::from(self.listener == 2))?,
+            Metric::Scrapes => labelled(
+                text,
                 name,
                 "result",
                 ScrapeResult::ALL.iter().map(|result| result.as_str()),
@@ -799,16 +753,17 @@ impl MetricsSnapshot {
         }
         Ok(())
     }
-    fn render_fuse(&self, text: &mut Text, name: &str) -> Result<(), MetricsError> {
+    /// Writes valid FUSE counters in callback and outcome order.
+    fn render_fuse(&self, text: &mut Text, name: &str) -> Result<(), OutputLimit> {
         for (callback, row) in FuseCallback::ALL.iter().zip(&self.fuse) {
             for (outcome, count) in Outcome::ALL.iter().zip(row) {
-                text.counter(
+                counter(
+                    text,
                     name,
-                    &format!(
-                        "{{callback=\"{}\",outcome=\"{}\"}}",
-                        callback.as_str(),
-                        outcome.as_str()
-                    ),
+                    &[
+                        ("callback", callback.as_str()),
+                        ("outcome", outcome.as_str()),
+                    ],
                     *count,
                 )?;
             }

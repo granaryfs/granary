@@ -33,6 +33,7 @@ pub mod identity;
 pub mod metrics_listener;
 pub mod pin;
 mod preface;
+pub mod prometheus;
 pub mod secure_random;
 mod shutdown_ack;
 pub mod tls;
