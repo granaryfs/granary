@@ -34,9 +34,10 @@ hides the command's details beside the list on a roomy terminal, or in full
 on a compact one. Press `?` for shortcuts and Esc to go back or quit. The
 palette runs no other command and writes no file. On `verify`, Enter opens a
 folder picker instead: it says whether the selected folder is a store or a
-cache, and V runs the read-only integrity check of `gran verify` on it. It must run in the foreground,
-with standard input and standard output on the terminal and `TERM` set to
-a type other than `dumb`; otherwise it exits with status 2. Use
+cache. Enter chooses that folder and opens the confirmation, where V runs the
+read-only integrity check of `gran verify`. The palette must run in the
+foreground, with standard input and standard output on the terminal and `TERM`
+set to a type other than `dumb`; otherwise `gran` exits with status 2. Use
 `gran explore --list` to print the command catalog, or
 `gran explore --list overlay` for the overlay commands.
 

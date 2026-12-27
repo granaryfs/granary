@@ -370,7 +370,10 @@ troubleshooting, recovery and command-line guides.
 | `granary-net` | HTTP transport plumbing and TLS configuration for both sides | Apache-2.0 |
 | `granary-store` | object-store adapters — bins and the root CAS | Apache-2.0 |
 | `granary-server` | TLS server, verified ingest and publication authority | **AGPL-3.0-or-later** |
+| `granary-artifact-distribution` | the optional artifact distribution add-on: release catalog tool, access gateway, Linux view supervisor, Nix release publisher and cache checker | Apache-2.0 |
 | `granary-bench`, `granary-conformance`, `granary-sim` | the dedup benchmark harness, the differential oracle for the FUSE reader, and the deterministic simulator | Apache-2.0 |
+
+The workspace also has `xtask`, which only runs the checks of the repository.
 
 The server is AGPL-3.0-or-later. The client and shared crates are Apache-2.0.
 Each file's SPDX identifier states its licence. See

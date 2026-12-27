@@ -12,16 +12,22 @@ and release lifecycle qualification.
 ```text
 addons/artifact-distribution/
   README.md
-  contract/          Receipt format, capability semantics and shared test fixtures
+  systemd.md         Installation and lab of the systemd deployment
+  contract/          Receipt format and capability semantics
   adapters/
     nix/             Cache publication, verification and consumer setup
     apt/             Signed repository staging and stock APT setup
 crates/granary-artifact-distribution/
   Cargo.toml
   src/
-    lib.rs           Shared read-only receipt and catalog code
+    lib.rs           Shared code of the add-on's programs
+    access_token.rs  Digest of an access token
+    artifact_path.rs  Check of a relative artifact path
     receipt.rs       Receipt parsing and required capability checks
     catalog.rs       Read-only catalog lookup
+    mount.rs         Pinned mount report checks, mount table lookup, stop and detach
+    managed_view.rs  Checks of the published state of a systemd-managed view
+    service_manager.rs  Readiness notification to systemd
     nix_release.rs   Optional Nix binary cache adapter
     nix_release/     Narinfo checks, release validation, publishing and pinned mount verification
     bin/
@@ -35,13 +41,13 @@ crates/granary-artifact-distribution/
         main.rs      Linux view supervisor entry point
         service.rs   Per-receipt mount supervision
         runtime.rs   Mount ownership and readiness records
-        verify.rs    Pinned mount and probe checks
+        verify.rs    Volume name and probe path checks
       granary-artifact-nix-release/
         main.rs      Publish and verify a Nix release
         interrupts.rs  Stop requests, signal escape, and receipt completion
       granary-artifact-nix-check/
         main.rs      Run the publisher's closure planning and cache checks without publishing
-  tests/             Receipt, policy, service and native Nix release integration tests
+  tests/             Receipt, catalog lock, credential digest and native Nix closure integration tests
 scripts/
   artifact-gateway-lab.py
   artifact-native-clients-lab.py
@@ -170,10 +176,11 @@ The packaged 0.4 [systemd deployment](../addons/artifact-distribution/systemd.md
 passed 23 cases each under systemd 255 on Ubuntu 24.04 and systemd 257
 on Debian 13. Both environments used Linux arm64 and the same package.
 Managed routes use the serving path issued by the supervisor for that
-start. The lab verified independent origin and publisher trust, refusal
-of symlinks and unsafe readiness records, rollback of a failed start
-without detaching a foreign mount, and separate recovery from mount,
-supervisor, and gateway loss.
+start. The lab verified refusal of a wrong signed root, a wrong probe
+digest, an untrusted publisher key, symlinks and unsafe readiness records.
+It also verified that a failed verification leaves no mounts in the slot of
+the failed view, that a foreign mount stays in place across a failed start,
+and separate recovery from mount, supervisor, and gateway loss.
 
 
 Build the serving target independently and check its compiled source
