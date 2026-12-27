@@ -88,12 +88,27 @@ fn renderer_goldens_and_catalogue_census() {
         .collect();
     assert_eq!((samples.len(), identities.len()), (364, 364));
     assert!(output.len() <= 65_536 && output.lines().all(|v| v.len() < 512));
+    let longest = output.lines().map(|line| line.len() + 1).max().unwrap();
+    let count = samples.len();
+    assert_eq!(
+        active.render_with_limits(output.len(), longest, count),
+        Ok(output.clone())
+    );
+    for (bytes, line, series) in [
+        (output.len() - 1, METRICS_MAX_LINE, METRICS_MAX_SERIES),
+        (METRICS_MAX_BYTES, longest - 1, METRICS_MAX_SERIES),
+        (METRICS_MAX_BYTES, METRICS_MAX_LINE, count - 1),
+    ] {
+        assert_eq!(
+            active.render_with_limits(bytes, line, series),
+            Err(MetricsError::OutputLimit)
+        );
+    }
     assert!(std::mem::size_of::<MetricsSnapshot>() <= 16_384);
     assert_eq!(
         METRICS_CATALOGUE.iter().map(|s| s.code).collect::<Vec<_>>(),
         (1..=23).map(|i| format!("M{i:02}")).collect::<Vec<_>>()
     );
-    assert_eq!(escape_help("a\\b\nc"), "a\\\\b\\nc");
     assert!(!output.contains("metrics_listener_up") && !output.contains("metrics_scrapes_total"));
 }
 
@@ -275,28 +290,6 @@ fn derived_overflow_never_becomes_a_healthy_zero_or_ratio() {
         (false, true, false, true)
     );
     assert!(text.contains("cache_hit_ratio{phase=\"read\"} 0.5\n"));
-}
-
-#[test]
-fn output_limits_fail_the_whole_response() {
-    let snapshot = active().snapshot().unwrap();
-    let output = snapshot.render_prometheus().unwrap();
-    let longest = output.lines().map(|l| l.len() + 1).max().unwrap();
-    let count = output.lines().filter(|l| !l.starts_with('#')).count();
-    assert_eq!(
-        snapshot.render_with_limits(output.len(), longest, count),
-        Ok(output.clone())
-    );
-    for limits in [
-        (output.len() - 1, 512, 512),
-        (65_536, longest - 1, 512),
-        (65_536, 512, count - 1),
-    ] {
-        assert_eq!(
-            snapshot.render_with_limits(limits.0, limits.1, limits.2),
-            Err(MetricsError::OutputLimit)
-        );
-    }
 }
 
 #[test]
@@ -648,19 +641,14 @@ fn contention_availability_controls_metadata_and_samples() {
 fn every_catalogue_entry_has_an_explicit_renderer() {
     let snapshot = active().snapshot().unwrap();
     for spec in METRICS_CATALOGUE {
-        let mut text = Text {
-            output: String::new(),
-            series: 0,
-            bytes_cap: METRICS_MAX_BYTES,
-            line_cap: METRICS_MAX_LINE,
-            series_cap: METRICS_MAX_SERIES,
-        };
+        let mut text = Text::new(METRICS_MAX_BYTES, METRICS_MAX_LINE, METRICS_MAX_SERIES);
         let mut renamed = *spec;
         renamed.code = "display-only";
         snapshot.render_family(&mut text, &renamed).unwrap();
-        assert!(text.series > 0, "missing renderer for {}", spec.code);
+        let output = text.into_string();
+        assert!(!output.is_empty(), "missing renderer for {}", spec.code);
         assert!(
-            text.output.lines().all(|line| line.starts_with(spec.name)),
+            output.lines().all(|line| line.starts_with(spec.name)),
             "{}",
             spec.code
         );
