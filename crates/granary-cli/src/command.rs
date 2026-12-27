@@ -89,8 +89,19 @@ const PUBLISH_HELP: &str = "gran publish <store-dir> <source-dir> <volume> \
          \x20        [--publisher-key ed25519:<64 lowercase hex>] [--json]\n\
          \x20        [--new | --recover ID | --abandon ID --acknowledge-may-land]\n\
          \x20        [--expect-root blake3:<64 lowercase hex>|none | --replace]\n\
-         \x20        When starting on a volume with a version, use one of these two: --expect-root names\n\
-         \x20        the version your source was made from, --replace replaces the newest one.\n\
+         \x20        --expect-root names the version your source was made from. --replace replaces the newest one.\n\
+         \x20        With no saved publication, a volume that already has a version needs one of those options.\n\
+         \x20        An unfinished authority publication continues without reading the source.\n\
+         \x20        An ordinary repeat compares a finished publication with the source and reports it again if unchanged.\n\
+         \x20        Repeat the command to publish changes when this store's last gran publish is still newest\n\
+         \x20        and the folder evidence, signing key, server, TLS pins and credential context match.\n\
+         \x20        A saved publication with different TLS pins is refused even with --expect-root or --replace.\n\
+         \x20        A starting version or --replace can allow a changed tree when other evidence differs.\n\
+         \x20        --expect-root with the saved starting version retries only the unchanged tree.\n\
+         \x20        With a newer version, --replace or its --expect-root publishes even an unchanged tree.\n\
+         \x20        Use --expect-root after restoring older files and for jobs with fresh checkouts or a shared source folder.\n\
+         \x20        Use --new to publish an unchanged tree again or after unsettled abandonment.\n\
+         \x20        --recover ID and source '-' only continue or report a saved publication.\n\
          \x20        --key-seed is required except for local abandonment.\n\
          \x20        Repeat --publisher-key to trust multiple public keys.\n\
          \x20        This flag requires authority publication, which trusts only the signing\n\

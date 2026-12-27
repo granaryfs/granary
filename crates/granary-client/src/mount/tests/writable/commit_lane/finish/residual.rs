@@ -115,6 +115,7 @@ fn recovery_installs_a_recorded_rebased_landing() {
     for remote in [&[][..], &["remote.txt"][..]] {
         let (_, stopped) = recorded_landing(crate::SyncProfile::DurablePrepared, remote, DIRTY, 0);
         let record = retained(&stopped);
+        assert_eq!(record.frozen.source_directory, None);
         let submission::Phase::Complete(done) = record.phase else {
             panic!("landing missing")
         };

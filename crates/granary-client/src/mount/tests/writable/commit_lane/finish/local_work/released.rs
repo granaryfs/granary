@@ -238,8 +238,8 @@ fn mount_state_of_other_pins_has_its_own_refusal() {
     assert_eq!(answer(publish_new(&stopped, &["b"])), "published");
 }
 
-/// A retained publication with the recorded pins leaves them visible to begin
-/// attempts while resume still requires the exact saved scope.
+/// Begin reports mount ownership rather than a mismatch of the saved
+/// publication's pins. Resume reports the mismatch.
 #[test]
 fn retained_publication_with_other_pins_reports_mount_state_before_begin() {
     let stopped = unmount(mounted(false));
@@ -280,11 +280,11 @@ fn retained_publication_with_other_pins_reports_mount_state_before_begin() {
                 .inspect_selected(&changed, &saved.volume)
                 .unwrap_err()
                 .kind,
-            PublicationStoreErrorKind::Selection
+            PublicationStoreErrorKind::TlsPinsMismatch
         );
         assert_eq!(
             journal.load(&changed, &saved.volume).unwrap_err().kind,
-            PublicationStoreErrorKind::Selection
+            PublicationStoreErrorKind::TlsPinsMismatch
         );
         assert_eq!(
             journal

@@ -10,6 +10,7 @@ use std::os::fd::AsFd as _;
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
 use std::path::{Component, Path, PathBuf};
 
+use granary_core::hash::GrainId;
 use granary_core::retained_submission::{self as codec, Scope, Submission};
 use granary_core::root::VolumeName;
 
@@ -52,6 +53,8 @@ pub enum PublicationStoreErrorKind {
     MissingPublication,
     /// Valid state prevents the requested publication selection.
     Selection,
+    /// The selected publication was saved with a different set of TLS pins.
+    TlsPinsMismatch,
     /// One incomplete live publication prevents a direct write.
     AuthorityRecovery(Box<crate::PublicationHandle>),
     /// The volume's mount state in this store prevents a new publication.
@@ -240,6 +243,36 @@ impl Store {
         euid: u32,
     ) -> Result<PublicationStore<'_>, PublicationStoreError> {
         self.publications_with(euid, true)
+    }
+
+    /// Returns the unique saved scope with a live completion for this root.
+    ///
+    /// This is diagnostic evidence only. It neither verifies the remote root
+    /// nor admits resuming or starting a publication in that scope.
+    ///
+    /// # Errors
+    /// Store readiness, discard custody, or record enumeration failure.
+    pub fn observe_completion_scope(
+        &mut self,
+        euid: u32,
+        volume: &VolumeName,
+        root: GrainId,
+    ) -> Result<Option<Scope>, PublicationStoreError> {
+        let journal = self.publications_read_only(euid)?;
+        journal.ready()?;
+        journal.guard_discard(volume)?;
+        let mut scopes = journal
+            .enumerate(volume, archive_read_error)?
+            .into_iter()
+            .filter_map(|LocatedSubmission { submission, .. }| {
+                if matches!(submission.phase, codec::Phase::Complete(done) if done.id == root) {
+                    Some(submission.scope)
+                } else {
+                    None
+                }
+            });
+        let scope = scopes.next();
+        Ok(if scopes.next().is_none() { scope } else { None })
     }
 
     pub(crate) fn publications_read_only(
@@ -574,7 +607,9 @@ impl PublicationStore<'_> {
         self.ready()?;
         self.inspect(scope, volume, archive_read_error, LoadSelection::Resume)
     }
+
     /// Loads a publication across a generation barrier after checking admission.
+    /// An explicit new selection returns unfinished work for refusal without rewriting it.
     pub(crate) fn load_selected(
         &mut self,
         scope: &Scope,
@@ -608,6 +643,9 @@ impl PublicationStore<'_> {
             }
             return Ok(None);
         };
+        if matches!(selection, LoadSelection::ExplicitNew) && !record.is_complete() {
+            return Ok(Some(record));
+        }
         record.generation = generation;
         #[cfg(feature = "publish-restart-tests")]
         crate::publish_restart::point("load", "before", &record).map_err(|e| error(&path, e))?;
@@ -720,13 +758,16 @@ impl PublicationStore<'_> {
         for record in self.enumerate(volume, failure)? {
             if record.path == path {
                 if record.submission.scope != *scope {
+                    let mut refusal = selection_error(&record.path, "requested scope mismatch");
                     // Pins are part of the scope but excluded from its directory digest.
-                    if !matches!(selection, LoadSelection::Resume)
-                        && record.submission.scope.pins != scope.pins
-                    {
-                        self.check_no_local_work(scope, volume)?;
+                    if record.submission.scope.pins != scope.pins {
+                        if !matches!(selection, LoadSelection::Resume) {
+                            self.check_no_local_work(scope, volume)?;
+                        }
+                        refusal.kind = PublicationStoreErrorKind::TlsPinsMismatch;
+                        refusal.reason = "the TLS pins differ from the saved publication".into();
                     }
-                    return Err(selection_error(&record.path, "requested scope mismatch"));
+                    return Err(refusal);
                 }
                 found = Some(record.submission);
             } else if !record.submission.is_complete()
@@ -774,7 +815,8 @@ impl PublicationStore<'_> {
         self.selection_archives(&record.volume, Some(&digest), Some(record.publication_id))?;
         self.persist(&path, record)
     }
-    /// Replace a generation of the same publication; preserve frozen intent.
+    /// Replace a generation of the same publication and preserve frozen intent,
+    /// except that the replacement may clear `source_directory`.
     /// The caller owns candidate release proofs and continuation transitions.
     /// # Errors
     /// Stale generation, changed identity/intent, terminal completion, or I/O.
@@ -802,7 +844,11 @@ impl PublicationStore<'_> {
         {
             return Err(error(&path, "stale or exhausted generation"));
         }
-        if old.publication_id != record.publication_id || old.frozen != record.frozen {
+        let mut frozen = old.frozen;
+        if record.frozen.source_directory.is_none() {
+            frozen.source_directory = None;
+        }
+        if old.publication_id != record.publication_id || frozen != record.frozen {
             return Err(error(
                 &path,
                 "publication identity or frozen intent changed",

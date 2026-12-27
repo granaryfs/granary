@@ -218,10 +218,6 @@ async fn c2_probe_started_and_delivery_require_explicit_recovery() {
 
 /// Check the probe destination after the resume load and probe-start save.
 #[tokio::test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one parameterized probe matrix compares the persisted destination and complete transcript for each response class"
-)]
 async fn c3_probe_destination_preserves_catalogue_and_owned_completion() {
     let mut observed = Vec::new();
     for scenario in [
@@ -304,33 +300,7 @@ async fn c3_probe_destination_preserves_catalogue_and_owned_completion() {
             };
             assert_eq!(fx.transcript(), expected);
             fx.reset_transcript();
-            if side == "before" || scenario != "empty" && scenario != "owned" {
-                let json = run(&mut fx.command(true), 5).await;
-                assert!(json.contains("explicit recovery required"), "{json}");
-                assert!(
-                    fx.transcript().is_empty(),
-                    "unresolved probe continued automatically"
-                );
-                assert_catalogue(&saved, &fx.record().unwrap());
-            } else if scenario == "owned" {
-                assert!(
-                    saved.is_complete(),
-                    "owned probe did not persist completion"
-                );
-                let json = run(&mut fx.command(true), 0).await;
-                assert_landed_report(&json, &old);
-                assert_eq!(
-                    fx.transcript(),
-                    [hint()],
-                    "Complete performed catalogue/network publication work"
-                );
-                let Phase::Complete(done) = saved.phase else {
-                    panic!("not complete");
-                };
-                assert_eq!(done.root, fx.peer.lock().unwrap().roots[ROOT_PATH]);
-            } else {
-                landed(&fx, &old, true).await;
-            }
+            check_probe_restart(&fx, &old, &saved, side, scenario).await;
             observed.push(format!("probe-result:{side}"));
         }
     }
@@ -340,6 +310,42 @@ async fn c3_probe_destination_preserves_catalogue_and_owned_completion() {
         "c3_probe_destination_preserves_catalogue_and_owned_completion",
         &observed,
     );
+}
+
+/// Checks the resumed command after each saved probe destination.
+async fn check_probe_restart(
+    fx: &Fixture,
+    old: &granary_core::retained_submission::Submission,
+    saved: &granary_core::retained_submission::Submission,
+    side: &str,
+    scenario: &str,
+) {
+    if side == "before" || scenario != "empty" && scenario != "owned" {
+        let json = run(&mut fx.command(true), 5).await;
+        assert!(json.contains("explicit recovery required"), "{json}");
+        assert!(
+            fx.transcript().is_empty(),
+            "unresolved probe continued automatically"
+        );
+        assert_catalogue(saved, &fx.record().unwrap());
+    } else if scenario == "owned" {
+        assert!(
+            saved.is_complete(),
+            "owned probe did not persist completion"
+        );
+        let json = run(&mut fx.command(true), 0).await;
+        assert_landed_report(&json, old);
+        assert!(
+            fx.transcript().is_empty(),
+            "Complete performed catalogue/network publication work"
+        );
+        let Phase::Complete(done) = &saved.phase else {
+            panic!("not complete");
+        };
+        assert_eq!(done.root, fx.peer.lock().unwrap().roots[ROOT_PATH]);
+    } else {
+        landed(fx, old, true).await;
+    }
 }
 
 #[tokio::test]

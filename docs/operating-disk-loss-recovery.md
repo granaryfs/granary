@@ -271,7 +271,8 @@ for the same volume, endpoint and credential context. A saved publication can
 still resume. Stop any mount using the store and run the `gran recover` command
 if the refusal prints one. A first mount killed before retaining its first
 Register request needs no recovery before publishing. If recovery fails,
-follow its message and this guide. When it is safe to publish, publish again with `--new`. That
+follow its message and this guide. When it is safe to publish, publish again with
+`--expect-root` or `--replace`. That
 replaces the newest version, which can then hold changes that are not in your
 source, so bring your source up to date first. If publishing is still refused,
 keep this store and use a fresh one only if you can go on without the unfinished
@@ -311,7 +312,7 @@ An older client did not refuse. If it published in such a store:
 - The next `gran recover` could publish the recovered change again, over the newer
   version. The store does not show this. Compare the newest version before and
   after `gran recover`. If your publication was replaced, bring your source up to
-  date and publish it again with `gran publish --new` and `--expect-root` naming
+  date and publish it again with `gran publish` and `--expect-root` naming
   the version you incorporated. The replaced version stays
   readable with `--seq`.
 - `gran recover` can refuse with `RecoveryLandedEvidenceMissing`, because the record

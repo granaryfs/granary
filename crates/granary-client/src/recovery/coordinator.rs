@@ -65,7 +65,15 @@ pub async fn begin_publication<T: AuthorityTransport, J: PublicationJournal>(
     manifest: GrainId,
     policy: Policy,
 ) -> Result<PublicationResult, RecoveryError> {
-    begin_whole_tree(p, scope, volume, manifest, policy, None).await
+    begin_whole_tree(
+        p,
+        scope,
+        volume,
+        WholeTreeSource::Manifest(manifest),
+        policy,
+        None,
+    )
+    .await
 }
 
 /// Prepare an explicitly new whole-tree publication on `parent`, the root id of
@@ -91,7 +99,59 @@ pub async fn begin_publication_on_parent<T: AuthorityTransport, J: PublicationJo
     parent: Option<GrainId>,
 ) -> Result<PublicationResult, RecoveryError> {
     let required = RequiredParent(parent);
-    begin_whole_tree(p, scope, volume, manifest, policy, Some(required)).await
+    begin_whole_tree(
+        p,
+        scope,
+        volume,
+        WholeTreeSource::Manifest(manifest),
+        policy,
+        Some(required),
+    )
+    .await
+}
+
+/// Selects how a harvested publication starts in the journal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HarvestedPublicationStart {
+    /// Load the selected journal before preparation.
+    New,
+    /// Check the finished record before preparation and load it only after preparation succeeds.
+    ReplaceCompletion,
+}
+
+/// Begins a whole-tree CLI publication and saves its harvested source evidence.
+///
+/// # Errors
+/// As for [`begin_publication_on_parent`]. Replacing a completion also refuses
+/// if the journal cannot admit replacement of the selected finished record.
+///
+/// # Cancellation safety
+/// As for [`begin_publication_on_parent`]. The source evidence crosses the
+/// initial journal barrier with the publication ID.
+pub async fn begin_harvested_publication_on_parent<T: AuthorityTransport, J: PublicationJournal>(
+    p: RecoveryParts<'_, T, J>,
+    scope: Scope,
+    volume: VolumeName,
+    source: crate::HarvestedSource,
+    policy: Policy,
+    parent: Option<GrainId>,
+    start: HarvestedPublicationStart,
+) -> Result<PublicationResult, RecoveryError> {
+    begin_whole_tree(
+        p,
+        scope,
+        volume,
+        WholeTreeSource::Harvested(source, start),
+        policy,
+        Some(RequiredParent(parent)),
+    )
+    .await
+}
+
+/// A whole tree either supplied by ID or captured for the checked CLI route.
+enum WholeTreeSource {
+    Manifest(GrainId),
+    Harvested(crate::HarvestedSource, HarvestedPublicationStart),
 }
 
 /// Verifies the newest version and any required parent, then saves and drives a
@@ -100,7 +160,7 @@ async fn begin_whole_tree<T: AuthorityTransport, J: PublicationJournal>(
     mut p: RecoveryParts<'_, T, J>,
     scope: Scope,
     volume: VolumeName,
-    manifest: GrainId,
+    source: WholeTreeSource,
     policy: Policy,
     required_parent: Option<RequiredParent>,
 ) -> Result<PublicationResult, RecoveryError> {
@@ -108,18 +168,18 @@ async fn begin_whole_tree<T: AuthorityTransport, J: PublicationJournal>(
     if policy.min_prefix_bits > 12 {
         return Err(RecoveryError::Invalid("invalid preparation policy"));
     }
-    let retained_epoch = match p.journal.load_for_begin(&scope, &volume)? {
-        Some(Submission {
-            phase: Phase::Complete(done),
-            ..
-        }) => done.epoch_knowledge(),
-        Some(_) => return Err(RecoveryError::Invalid("publication is not complete")),
-        None => None,
+    let (manifest, source_directory, start) = match source {
+        WholeTreeSource::Manifest(manifest) => (manifest, None, HarvestedPublicationStart::New),
+        WholeTreeSource::Harvested(source, start) => (source.manifest, source.directory, start),
+    };
+    let replacing_completion = start == HarvestedPublicationStart::ReplaceCompletion;
+    let retained_epoch = if replacing_completion {
+        p.journal.check_can_replace_completion(&scope, &volume)?;
+        None
+    } else {
+        load_retained_epoch_for_begin(p.journal, &scope, &volume)?
     };
     let status = bootstrap_publication(p.transport, &volume).await?;
-    let epoch = retained_epoch
-        .unwrap_or(status.observation().epoch)
-        .to_bytes();
     let publication_id = draw(&mut p)?;
     let writer_identity = draw(&mut p)?;
     let operation = draw(&mut p)?;
@@ -149,6 +209,15 @@ async fn begin_whole_tree<T: AuthorityTransport, J: PublicationJournal>(
     .await?;
     let owned = OwnedCandidate::new(volume.as_str(), prepared.root_bytes.clone().into())
         .map_err(|_| RecoveryError::Invalid("prepared candidate"))?;
+    // Keep the finished generation intact if preparation fails.
+    let retained_epoch = if replacing_completion {
+        load_retained_epoch_for_begin(p.journal, &scope, &volume)?
+    } else {
+        retained_epoch
+    };
+    let epoch = retained_epoch
+        .unwrap_or(status.observation().epoch)
+        .to_bytes();
     let identity = RequestIdentity { epoch, operation };
     let mut record = Submission {
         generation: 1,
@@ -156,6 +225,7 @@ async fn begin_whole_tree<T: AuthorityTransport, J: PublicationJournal>(
         scope,
         volume,
         frozen: FrozenIntent {
+            source_directory,
             writer_identity,
             min_prefix_bits: policy.min_prefix_bits,
             initial_root: prepared.root_bytes,
@@ -181,6 +251,22 @@ async fn begin_whole_tree<T: AuthorityTransport, J: PublicationJournal>(
         None,
     )
     .await
+}
+
+/// Loads through the begin barrier and carries forward a completed record's epoch.
+fn load_retained_epoch_for_begin(
+    journal: &mut impl PublicationJournal,
+    scope: &Scope,
+    volume: &VolumeName,
+) -> Result<Option<Epoch>, RecoveryError> {
+    match journal.load_for_begin(scope, volume)? {
+        Some(Submission {
+            phase: Phase::Complete(done),
+            ..
+        }) => Ok(done.epoch_knowledge()),
+        Some(_) => Err(RecoveryError::Invalid("publication is not complete")),
+        None => Ok(None),
+    }
 }
 
 /// Retain and submit an already signed prepared root without constructing a
@@ -226,6 +312,7 @@ pub async fn begin_exact_publication<T: AuthorityTransport, J: PublicationJourna
         return Err(RecoveryError::Invalid("exact prepared parent changed"));
     }
     let frozen = FrozenIntent {
+        source_directory: None,
         writer_identity: writer,
         min_prefix_bits: 0,
         initial_root: bytes.clone(),
@@ -352,6 +439,7 @@ pub async fn begin_selected_publication<T: AuthorityTransport, J: PublicationJou
                 scope,
                 volume,
                 frozen: FrozenIntent {
+                    source_directory: None,
                     writer_identity: writer,
                     min_prefix_bits: 0,
                     initial_root: bytes,
@@ -598,6 +686,10 @@ async fn resume_publication_mode<T: AuthorityTransport, J: PublicationJournal>(
     }
     if record.is_complete() {
         return Ok(result(&record, PublicationOutcome::Pending, None, None));
+    }
+    if writer.is_some() {
+        // A writer-owned continuation can merge other changes into the whole tree.
+        record.frozen.source_directory = None;
     }
     Box::pin(drive(
         &mut p,

@@ -855,6 +855,7 @@ async fn many_record_fixture_replays_and_stops_with_supplied_boot_id() {
     assert_eq!(fx.marker(), RunMarker::Clean);
 }
 
+/// Publishes through the shipping authority and redisplays the saved result with `-`.
 #[tokio::test]
 #[cfg_attr(
     not(target_os = "linux"),
@@ -974,9 +975,9 @@ async fn shipping_gran_publish_uses_authority_and_repeats_completion_with_delete
     assert!(first_json.contains("\"outcome\":\"landed\""));
     assert!(first_json.contains("\"hint\":{\"result\":\"written\""));
     assert!(first_json.contains("\"publication\":null"));
-    // delete this test-owned source to prove durable completion redisplay ignores source.
+    // Remove the source to prove that saved-only selection does not need it.
     std::fs::remove_dir_all(&source).unwrap();
-    let mut second_command = invoke(&source);
+    let mut second_command = invoke(std::path::Path::new("-"));
     let second = tokio::task::spawn_blocking(move || second_command.guarded_output().unwrap())
         .await
         .unwrap();
@@ -987,6 +988,9 @@ async fn shipping_gran_publish_uses_authority_and_repeats_completion_with_delete
         String::from_utf8_lossy(&second.stderr)
     );
     let second_json = String::from_utf8(second.stdout).unwrap();
+    assert!(second_json.contains("\"outcome\":\"landed\""));
+    assert!(second_json.contains("\"source_result\":\"not-read\""));
+    assert!(second_json.contains("\"hint\":{\"result\":\"not-attempted\""));
     for text in [&first_json, &second_json] {
         assert!(text.contains("\"seq\":1"));
         assert!(text.contains("\"publication\":null"));
@@ -1115,6 +1119,7 @@ async fn shipping_local_abandonment_does_not_release_a_wedged_authority() {
         },
         volume: volume.clone(),
         frozen: FrozenIntent {
+            source_directory: None,
             writer_identity: [1; 16],
             min_prefix_bits: 0,
             initial_root: root.clone(),

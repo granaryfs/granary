@@ -9,6 +9,30 @@ fn vector(name: &str) -> Vec<u8> {
     ))
     .unwrap()
 }
+
+/// Source-aware records retain all evidence and legacy records decode without it.
+#[test]
+fn source_directory_codec_round_trips_and_checks_the_version() {
+    let legacy = vector("v2-ready");
+    let mut record = decode(&legacy).unwrap();
+    assert_eq!(record.frozen.source_directory, None);
+    assert_eq!(decode(&vector("ready")).unwrap(), record);
+    assert_eq!(encode(&record).unwrap(), legacy);
+    for created_ns in [i128::MIN, -1, 0, 123_456_789, i128::MAX] {
+        record.frozen.source_directory = Some(SourceDirectoryIdentity {
+            dev: u64::MAX,
+            ino: 42,
+            created_ns,
+        });
+        let bytes = encode(&record).unwrap();
+        assert_eq!(decode(&bytes), Ok(record.clone()));
+        assert_eq!(bytes.len(), legacy.len() + 33);
+        for end in 0..bytes.len() {
+            assert!(decode(&bytes[..end]).is_err(), "truncation at {end}");
+        }
+        assert_eq!(&bytes[8..10], &3_u16.to_be_bytes());
+    }
+}
 #[test]
 fn retained_golden_vectors_and_all_truncations() {
     let dir = format!(
@@ -31,6 +55,17 @@ fn retained_golden_vectors_and_all_truncations() {
                 _ => 0,
             };
             assert_eq!(value.unavailable_exemptions, exemptions, "{name}");
+            assert_eq!(encode(&value).unwrap(), bytes, "{name}");
+        } else if name == "v3-source-directory" {
+            assert_eq!(&bytes[8..10], &3_u16.to_be_bytes());
+            assert_eq!(
+                value.frozen.source_directory,
+                Some(SourceDirectoryIdentity {
+                    dev: 21,
+                    ino: 42,
+                    created_ns: -123_456_789
+                }),
+            );
             assert_eq!(encode(&value).unwrap(), bytes, "{name}");
         } else {
             assert_eq!(value.unavailable_exemptions, 0, "{name}");
@@ -58,7 +93,7 @@ fn retained_golden_vectors_and_all_truncations() {
         assert!(decode(&trailing).is_err());
         count += 1;
     }
-    assert_eq!(count, 34);
+    assert_eq!(count, 35);
 }
 #[test]
 fn retained_reject_vectors_name_the_guard() {
@@ -112,6 +147,75 @@ fn a_later_candidate_after_the_initial_sequence_may_carry_a_merged_manifest() {
         "the vector must be a rebased candidate over a merged manifest"
     );
     assert_eq!(validate(&value), Ok(()));
+}
+/// The full catalogue, largest v1 roots and bounded scope fit with format 3 evidence.
+#[test]
+fn largest_source_record_fits_the_byte_cap() {
+    let mut value = decode(&vector("v2-capacity")).unwrap();
+    value.scope = decode(&vector("v2-scope-bounds")).unwrap().scope;
+    let mut doc = root::decode_root(&value.frozen.initial_root).unwrap();
+    doc.volume = VolumeName::new("v".repeat(63)).unwrap();
+    doc.seq = 2;
+    doc.parent = Some(GrainId::of(b"parent"));
+    doc.chunker_spec = "c".repeat(255);
+    let mut second = doc.sigs[0];
+    second.key_id = [0x99; 32];
+    doc.sigs.push(second);
+    let root = root::encode_root(&doc).unwrap();
+    assert_eq!(root.len(), root::ROOT_V1_MAX_ENCODABLE);
+
+    let id = GrainId::of(&root);
+    value.volume = doc.volume;
+    value.frozen.initial_root.clone_from(&root);
+    value.frozen.source_directory = Some(SourceDirectoryIdentity {
+        dev: u64::MAX,
+        ino: u64::MAX,
+        created_ns: i128::MAX,
+    });
+    let request = value.current.take().unwrap();
+    for candidate in &mut value.candidates {
+        candidate.seq = doc.seq;
+        candidate.id = id;
+        candidate.root.clone_from(&root);
+    }
+    let position = authority_answer::Position {
+        epoch: Epoch::from_bytes(request.epoch),
+        entry_seq: 1,
+    };
+    value.phase = Phase::Complete(Completion {
+        seq: doc.seq,
+        id,
+        root,
+        receipt: Some(Receipt {
+            position,
+            root_seq: doc.seq,
+            stored_id: id,
+        }),
+    });
+    let answer = authority_answer::encode(authority_answer::PublishAnswer::Lost {
+        position,
+        candidate_id: id,
+        occupant: GrainId::of(b"occupant"),
+        head: Some(authority_answer::Head::new(Some((
+            doc.seq + 1,
+            GrainId::of(b"head"),
+        )))),
+    })
+    .unwrap();
+    assert_eq!(answer.len(), authority_answer::MAX_BYTES);
+    value.candidates[0].evidence.last_answered_attempt = 1;
+    value.last_response = Some(LastResponse {
+        candidate: value.candidates[0].number,
+        attempt: 1,
+        status: 200,
+        token: vec![b'a'; 64],
+        answer,
+    });
+    let bytes = encode(&value).unwrap();
+    assert_eq!(value.candidates.len(), MAX_CANDIDATES);
+    assert_eq!(&bytes[8..10], &3_u16.to_be_bytes());
+    assert!(bytes.len() <= MAX_BYTES);
+    assert_eq!(decode(&bytes).unwrap(), value);
 }
 #[test]
 fn retained_size_cap_precedes_allocation() {

@@ -628,6 +628,7 @@ pub(crate) fn submission(
         scope,
         volume: doc.volume,
         frozen: FrozenIntent {
+            source_directory: None,
             writer_identity: writer,
             min_prefix_bits: 0,
             initial_root: bytes.clone(),

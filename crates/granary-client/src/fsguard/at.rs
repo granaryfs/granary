@@ -32,7 +32,7 @@ use granary_dir_stream::DirStream;
 use nix::errno::Errno;
 #[cfg(not(test))]
 use nix::fcntl::renameat;
-use nix::fcntl::{AtFlags, OFlag, openat};
+use nix::fcntl::{AtFlags, OFlag, openat, readlinkat};
 use nix::sys::stat::{FchmodatFlags, FileStat, Mode, fchmod, fchmodat, fstat, fstatat, mkdirat};
 use nix::unistd::UnlinkatFlags;
 #[cfg(not(test))]
@@ -467,6 +467,39 @@ pub(crate) fn entry_names(parent: &File) -> io::Result<impl Iterator<Item = io::
     Ok(stream::entries(DirStream::open_fresh(parent)?).map(|entry| entry.map(|entry| entry.name)))
 }
 
+/// Uses the stream kind or stats the name without following links.
+fn listed_kind(parent: &File, name: &OsStr, reported: Option<EntryKind>) -> io::Result<EntryKind> {
+    match reported {
+        Some(found) => Ok(found),
+        None => kind(parent, name),
+    }
+}
+
+/// Lists entries with the inode reported by the pinned parent directory.
+///
+/// # Errors
+/// Opening the fresh directory stream can fail. Each entry keeps its own
+/// read or stat error.
+pub(crate) fn entries_with_inodes(
+    parent: &File,
+) -> io::Result<impl Iterator<Item = io::Result<(OsString, EntryKind, u64)>>> {
+    Ok(
+        stream::entries(DirStream::open_fresh(parent)?).map(|entry| {
+            let entry = entry?;
+            let found = listed_kind(parent, &entry.name, entry.kind)?;
+            Ok((entry.name, found, entry.ino))
+        }),
+    )
+}
+
+/// Reads a symbolic link directly under the pinned parent.
+///
+/// # Errors
+/// Returns the error from `readlinkat` if the entry cannot be read as a link.
+pub(crate) fn read_link(parent: &File, name: &OsStr) -> io::Result<OsString> {
+    Ok(retrying(|| readlinkat(parent, name))?)
+}
+
 /// Finds the first entry outside an unmarked root's initial layout.
 /// Only empty structural directories and an empty, singly linked regular
 /// `lock` may precede the marker. Report a directory's first occupant by name.
@@ -540,11 +573,10 @@ pub(crate) unsafe fn list(directory: &File) -> io::Result<Vec<io::Result<Listed>
     for entry in through_first_error(entries) {
         match entry {
             Err(error) => listed.push(Err(error)),
-            Ok(stream::Entry { name, kind: found }) => {
-                let found = match found {
-                    Some(found) => Ok(found),
-                    None => kind(directory, &name),
-                };
+            Ok(stream::Entry {
+                name, kind: found, ..
+            }) => {
+                let found = listed_kind(directory, &name, found);
                 listed.push(Ok((name, found)));
             }
         }

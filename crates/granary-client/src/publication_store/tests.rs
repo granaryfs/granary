@@ -70,6 +70,64 @@ fn complete(s: &mut Submission) {
     s.current = None;
 }
 
+/// Replacing the same publication can remove its evidence but cannot change or restore it.
+#[test]
+fn source_evidence_stays_with_its_publication_id() {
+    let scratch = Scratch::new();
+    let mut store = Store::open(&scratch.0).unwrap();
+    let mut publications = store.publications(scratch.uid()).unwrap();
+    let mut original = fixture("ready");
+    original.frozen.source_directory = Some(codec::SourceDirectoryIdentity {
+        dev: 21,
+        ino: 42,
+        created_ns: 123_456_789,
+    });
+    publications.begin(&original).unwrap();
+    let saved = publications
+        .observe(&original.scope, &original.volume)
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved, original);
+
+    let mut changed = saved.clone();
+    changed.generation += 1;
+    changed.frozen.source_directory.as_mut().unwrap().ino += 1;
+    let error = publications
+        .replace(saved.generation, &changed)
+        .unwrap_err();
+    assert_eq!(
+        error.reason,
+        "publication identity or frozen intent changed"
+    );
+    assert_eq!(
+        publications
+            .observe(&original.scope, &original.volume)
+            .unwrap(),
+        Some(saved.clone())
+    );
+
+    let mut taken_over = saved.clone();
+    taken_over.generation += 1;
+    taken_over.frozen.source_directory = None;
+    publications.replace(saved.generation, &taken_over).unwrap();
+    let mut grafted = taken_over.clone();
+    grafted.generation += 1;
+    grafted.frozen.source_directory = saved.frozen.source_directory;
+    let error = publications
+        .replace(taken_over.generation, &grafted)
+        .unwrap_err();
+    assert_eq!(
+        error.reason,
+        "publication identity or frozen intent changed"
+    );
+    assert_eq!(
+        publications
+            .observe(&original.scope, &original.volume)
+            .unwrap(),
+        Some(taken_over)
+    );
+}
+
 #[test]
 fn bounded_read_refuses_growth_past_the_sampled_length_limit() {
     let bytes = vec![0; codec::MAX_BYTES + 1];

@@ -163,8 +163,13 @@ To move a volume to a new key, keep this order:
 A saved whole-tree publication lands only on the version it was started on. If a
 writable mount published meanwhile, step 2 cannot finish it, and you give it up;
 see [When another version arrives first](#when-another-version-arrives-first).
+After removing the old key from the client trust set, a saved publication
+signed by that key cannot be reported again. Use `--expect-root` with the
+verified newest version to publish from that version, or `--replace` if your
+source is the complete replacement.
 
 Step 3 lists both public keys, so that the client can verify the old version.
+`--new` publishes the tree with the new key even if the files are unchanged.
 `$ROOT_ID` is the root ID of that version, which your source was made from:
 
 ```sh
@@ -210,15 +215,28 @@ uploads, stopping at five minutes without upload progress or when the server
 asks it to wait longer than the time left.
 
 Selection happens under the original Store's exclusive lock before routing or
-source work. An ordinary invocation resumes the exact live record; a Complete
-record repeats reporting and advisory repair without another POST. Retained
-state requires the original store, exact endpoint spelling, context and pins.
-When the record is Complete and its root verifies, the report says that the
-source was not read: on stderr, or in `diagnostic` with `--json`. The text report
-also gives the command with `--new --expect-root` that publishes a source made from
-that version. Source absence or changes do not imply a new publication. Use `-`
-for the unused source operand on resume or abandonment. Direct routes also check live state
-across all scopes and refuse every incomplete publication.
+source work. Retained state requires the original store, exact endpoint spelling,
+context and pins.
+
+| Saved publication | What an ordinary authority invocation does |
+| --- | --- |
+| None | Starts a publication under the usual starting-version checks. |
+| Unfinished | Continues the saved publication without reading the source. Repeat after it finishes if files changed. |
+| Finished | Verifies the newest version and harvests the source. It repeats the saved result if the tree is unchanged. For changes from the same folder, the same command can publish again under the conditions below. |
+| Abandoned | Requires `--new` while the archive is unsettled. After settlement it uses the usual starting-version checks. |
+
+The tree comparison includes names, entry kinds, file contents, executable
+status and link targets. A new publication uses the same harvest that was
+compared. Use `--recover ID` or the source operand `-` to continue or report
+only the saved publication, even when the folder is gone. Without a saved
+publication, an ordinary invocation with `-` exits with 2. Direct routes also
+check live state across all scopes and refuse every incomplete publication.
+
+When an unchanged tree repeats a finished publication, the result identifies
+the earlier publication by its original sequence and publication ID. With
+`--json`, a successful publication or repeat reports `source_result` as
+`"published"`, `"unchanged"`, or `"not-read"`. Reports without a source result
+use null.
 
 `--recover ID` must name the exact live publication; it authorizes another read
 cycle after an interrupted/unresolved probe or loaded rebase. An ordinary rerun
@@ -226,10 +244,11 @@ uses Continue and does not grant that authorization. IDs are exactly 32 lowercas
 hexadecimal digits, including the all-zero value. `--new`, `--recover` and
 `--abandon` are mutually exclusive.
 
-Recovery of an archived or missing ID refuses with exit 4 and an explicit-new
-remedy. So does an ordinary invocation when only archives are left and one of them
-is not settled. An ordinary invocation starts a new publication when every archive
-is settled. `--new` acknowledges that an archive that is not settled may still land
+In an existing store, recovery of an archived or missing ID refuses with exit 4.
+When no live publication matches the scope and an unsettled archive blocks selection,
+the refusal explains how to start with `--new`. This also applies to an ordinary
+invocation. An ordinary invocation can start a new publication when every
+archive is settled. `--new` acknowledges that an archive that is not settled may still land
 and that identical content can become another committed version.
 With a publication scope, it refuses an incomplete live record of that scope, and
 one of another scope unless that record can no longer land. It can replace Complete.
@@ -256,20 +275,18 @@ another store once it is finished. While such a scoped publication is unfinished
 
 | The message says | What to do |
 |---|---|
-| The store has unfinished work of a mount or recovery | Stop the mount. Run the `gran recover` command at the end of the message. It can continue a takeover whose consent was saved in this store. If it fails, first follow its message and the [recovery guide](operating-disk-loss-recovery.md). When it is safe to publish, use `--new`. If publishing is still refused, keep this store. Use a fresh store only if you can go on without the unfinished changes. |
+| The store has unfinished work of a mount or recovery | Stop the mount. Run the `gran recover` command at the end of the message. It can continue a takeover whose consent was saved in this store. If it fails, first follow its message and the [recovery guide](operating-disk-loss-recovery.md). When it is safe to publish, use `--expect-root` or `--replace`. If publishing is still refused, keep this store. Use a fresh store only if you can go on without the unfinished changes. |
 | A writer recovery was started in this store and not finished | Run the printed `gran recover` command to [inspect the registration before consenting](operating-disk-loss-recovery.md#inspecting-a-registration-before-consent). Then go on as in the row above. If the writer was recovered from another store meanwhile, `gran recover` can exit 0 without a completion line and this store can still refuse publication. Use a fresh store if publishing is still refused and you can go on without the unfinished changes. |
 | `ownership` is missing, with a `gran recover` command | Run the command to inspect the registration. If a recovery was interrupted in this store, follow the instructions from `gran recover` to finish it and then publish as in the first row. If publishing is still refused or no recovery was interrupted here, keep this store and use a fresh one only if you can go on without the unfinished changes. |
 | publication stopped while checking mount state | The message names the file or folder being checked and why the check failed. Keep this store. Use a fresh one only if you can go on without the unfinished changes. |
-| The mount state was written with other TLS pins | If you recognise the recorded pins, stop any mount using the store and run the printed `gran recover` command. It uses those pins. After successful recovery, publish from this store with the recorded pins and `--new`. If the server no longer accepts those pins, publish from a fresh store when it is safe to do so. If the store has no usable recorded pins, the message gives no recovery command because recovery from this store cannot proceed. If recovery cannot proceed or you do not recognise the pins, keep this store. Use a fresh one only if you can go on without the unfinished changes. |
+| The mount state was written with other TLS pins | If you recognise the recorded pins, stop any mount using the store and run the printed `gran recover` command. It uses those pins. After successful recovery, publish from this store with the recorded pins and `--expect-root` or `--replace`. If the server no longer accepts those pins, publish from a fresh store when it is safe to do so. If the store has no usable recorded pins, the message gives no recovery command because recovery from this store cannot proceed. If recovery cannot proceed or you do not recognise the pins, keep this store. Use a fresh one only if you can go on without the unfinished changes. |
 
 A fresh store does not hold the unfinished changes of this one. If recovery or its
 guide says to keep the volume read-only, that also applies to a fresh store.
 
-After a recovery, publish with `--new`: a recovery can leave its own finished
-publication in the store, and a rerun without `--new` does not publish your source.
 Recovery can publish a version of its own. Bring your source up to date first
-and use `--expect-root` to name the version you incorporated. That applies to a
-fresh store too.
+and use `--expect-root` to name the version you incorporated, or use `--replace`
+when your source is the complete new content. That applies to a fresh store too.
 
 A clean unmount leaves nothing unfinished. Exported files in the overlay's
 `unmerged` folder that a recovery has settled do not stop a publication; damaged or
@@ -293,9 +310,10 @@ has a version, say which version it may replace.
 | `--expect-root blake3:…` | the newest version has this root id |
 | `--replace` | any verified starting version, including an empty volume |
 
-Otherwise it stops with exit 4 before it reads the source. The message gives the
-sequence number and root id of the newest version, or says that the volume has
-no version.
+Otherwise it stops with exit 4. A fresh publication checks this before harvesting.
+With a finished authority record, it harvests to distinguish an unchanged retry
+from a new publication. The message gives the sequence number and root id of the
+newest version, or says that the volume has no version.
 
 Use `--expect-root` when your source was made from an earlier version. Each
 successful publication prints its root id: `id=` on the authority route, the
@@ -306,18 +324,40 @@ that id can belong to a version the build has never seen. Use `--replace` only i
 the source is the complete new content, whatever the volume holds.
 
 ```sh
-gran publish "$STORE" "$SOURCE" "$VOLUME" --new --expect-root "$ROOT_ID" \
+gran publish "$STORE" "$SOURCE" "$VOLUME" --expect-root "$ROOT_ID" \
   --endpoint "$ENDPOINT" --pin "$TLS_PIN" --credential-context "$CONTEXT" \
   --client-cert "$CLIENT_CERT" --client-key "$CLIENT_KEY" --key-seed "$KEY_SEED"
 ```
 
-On the authority route, the store keeps the last publication, and a rerun without
-`--new` reports it again. So the second and later publications from one store need
-`--new`.
+On the authority route, you can edit files in place and repeat the same
+`gran publish` command. The newest version must be the one `gran publish`
+last made from this store. The store must be able to match the folder's
+device, inode and creation time, and the signing key, server address, TLS pins
+and credential context must match. Renaming the folder or changing its
+permissions preserves these values. A file system with coarse creation times
+can report the same three values for a folder recreated within one time step
+if it reuses the inode. If creation time is unavailable, the record has no
+folder evidence. This can happen on Linux kernels without `statx` or on file
+systems that do not report birth time. Linux uses the same birth-time probe
+for the static musl client. A changed tree without matching folder evidence
+needs `--expect-root` or `--replace`. A saved publication with different TLS pins
+is refused even with either option. Writable mounts and `gran recover` do not
+save folder evidence.
 
-A saved publication continues only on the version it was started on, also with
-`--replace`. If `--expect-root` names another version than that one, the command
-stops with exit 4 and names the saved publication and its starting version.
+Jobs with a fresh checkout or a shared source folder must use `--expect-root`
+with the version the source was made from. Putting older files back into the
+same folder preserves all three values. Use `--expect-root` to name the version
+those files were made from.
+Use `--new` with the usual replacement checks to publish an unchanged tree again.
+
+An unfinished publication continues only on its saved starting version. If
+`--expect-root` names another version, the command stops with exit 4.
+For a finished publication and an unchanged tree, naming the starting version
+retries its saved result. Naming the newest version or using `--replace`
+repeats the result when that publication is still newest and publishes a new
+version when a later publication has landed. For a changed tree, an explicit
+`--expect-root` must name the newest version, even when repeating the same
+command would work without it.
 
 The client enforces these options. Use a client that supports them on every publisher.
 
@@ -335,13 +375,14 @@ place. A new log epoch without a new version does not stop a publication.
 | After the publication is saved, and an attempt may have landed | 5 | Check with `--recover ID`. It reports the landing if there was one. |
 | In the answer to the last attempt of a run | 3 | Run the printed recovery command to check what landed. A plain rerun may exit with 5. The run itself exits with 5 instead if it cannot read what holds the place, and with 6 if what it reads does not match the answer. |
 
-Every row gives the next commands with the values from your call. The commands
+Every row gives the next commands with settings from your call. The commands
 leave out consent flags. If an argument cannot be shown safely on one line,
 the message identifies the input to supply.
 
-When the message names the sequence number and root ID of the new version, use
-that ID for `--expect-root`. Some refusals need another step to identify the
-version.
+When a refusal names another publisher's version, the command leaves
+`--expect-root` open. Update your source from that version before supplying
+its root ID. The command can fill in the expected root when the verified newest
+version is this store's saved completion.
 
 - The exit-3 message does not name the new version. In any of the saved
   publication cases, a plain rerun can exit with 5 before checking the newest
@@ -458,11 +499,12 @@ Only Landed Completion supplies authority output, root-cache bytes, anchor and
 hint sequence. A historical winner can differ from the latest candidate. The
 winner is checked under publisher trust, and separately under the cache origin's
 single signing key before root admission and floor advancement. An old-key
-winner excluded by that origin skips both cache operations; its sequence still
-drives the independent hint write through the same configured transport. Higher
-cache floors and persisted hints are preserved. Advisory failure leaves Landed
-at exit 0; a later Complete redisplay repeats repair without POST. Abandoned and
-non-landed outcomes perform no completion repair.
+winner excluded by that origin skips both cache operations. A newly completed
+publication attempts the independent hint write through the same configured
+transport. A saved completion redisplay can repair the cache while preserving
+its higher floor. It skips the hint write because the backend cannot prevent an
+older sequence from replacing a newer hint. Advisory failure leaves Landed at
+exit 0. Abandoned and non-landed outcomes perform no completion repair.
 
 Wire snapshots use winner sequence/manifest. Authority publication counters are
 null because retained submissions do not preserve historical costs. Direct
@@ -470,4 +512,6 @@ counters remain numeric. The snapshot now writes an explicit `publish: null`
 where no publish block is available, including non-publish invocations; this is
 a deliberate schema change from omission. Cache markers and authority
 request/answer formats are unchanged. The pre-release retained-submission
-journal writes v2 records and reads both v1 and v2.
+journal writes format 3 when it has folder evidence and format 2 otherwise.
+It reads formats 1, 2 and 3. A client that predates format 3 refuses operations
+that read such a record before rewriting it.

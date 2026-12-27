@@ -206,8 +206,8 @@ pub use fsguard::{
     open_regular_read, open_sole_regular_read,
 };
 pub use harvest::{
-    FileIdentity, HarvestError, HarvestStats, check_source_directory, harvest,
-    harvest_excluding_file, harvest_excluding_files,
+    FileIdentity, HarvestError, HarvestStats, HarvestedSource, check_source_directory, harvest,
+    harvest_excluding_file, harvest_excluding_files, harvest_source_directory,
 };
 pub use head::HeadContext;
 pub use http_store::{
@@ -290,11 +290,12 @@ pub use wire_snapshot::{
 #[doc(hidden)]
 pub use recovery::resume_commit_publication;
 pub use recovery::{
-    AuthorityTransport, NeverLandedProof, NoWriteProof, Overtaken, ProbeOutcome, PublicationHandle,
-    PublicationJournal, PublicationOutcome, PublicationResult, RecoveredObjects, RecoveryBackoff,
-    RecoveryCommand, RecoveryCommandError, RecoveryConflictInventory, RecoveryConflictStage,
-    RecoveryDelay, RecoveryError, RecoveryIntent, RecoveryJournal, RecoveryOutcome, RecoveryParts,
-    RefusalReportDeliveryLock, RejectionProof, SelectedPublication, begin_exact_publication,
+    AuthorityTransport, HarvestedPublicationStart, NeverLandedProof, NoWriteProof, Overtaken,
+    ProbeOutcome, PublicationHandle, PublicationJournal, PublicationOutcome, PublicationResult,
+    RecoveredObjects, RecoveryBackoff, RecoveryCommand, RecoveryCommandError,
+    RecoveryConflictInventory, RecoveryConflictStage, RecoveryDelay, RecoveryError, RecoveryIntent,
+    RecoveryJournal, RecoveryOutcome, RecoveryParts, RefusalReportDeliveryLock, RejectionProof,
+    SelectedPublication, begin_exact_publication, begin_harvested_publication_on_parent,
     begin_publication, begin_publication_on_parent, begin_selected_publication,
     bootstrap_publication, probe_submission, resume_exact_publication, resume_publication,
     settle_recovery_boundary,

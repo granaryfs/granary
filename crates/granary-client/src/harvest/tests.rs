@@ -58,7 +58,7 @@ impl Drop for ScratchDir {
 /// A bare `fs::File::open` on the source-tree path — no `O_NONBLOCK` —
 /// so a FIFO at that path (a swap between classification and open in
 /// production; planted directly here to exercise the open itself)
-/// BLOCKS the harvest thread forever. `fsguard::open_regular_read`
+/// BLOCKS the harvest thread forever. `at::regular_read`
 /// closes it, the same class the cache's own structural opens are
 /// closed against — and `within_deadline` turns a regression back
 /// into this test failing loudly rather than `nextest` hanging at
@@ -76,13 +76,169 @@ fn harvest_file_on_a_fifo_refuses_promptly_rather_than_hanging() {
 
     let result = crate::fsguard::testutil::within_deadline("harvest_file on a FIFO", move || {
         let mut stats = HarvestStats::default();
-        harvest_file(&fifo_path, ino, &store, &mut stats, &[])
+        let directory = fsguard::open_directory(&source_dir.0).unwrap();
+        harvest_file(
+            &directory,
+            fifo_path.file_name().unwrap(),
+            &fifo_path,
+            ino,
+            &store,
+            &mut stats,
+            &[],
+        )
     });
 
     assert!(
         result.is_err(),
         "a FIFO must be refused, never opened as file content"
     );
+}
+
+/// The descriptor's identity survives writes, chmod and rename of that folder.
+#[test]
+fn source_identity_follows_the_harvested_directory() {
+    let scratch = ScratchDir::new();
+    let store = Store::open(&scratch.0.join("store")).unwrap();
+    let source = scratch.0.join("source");
+    fs::create_dir(&source).unwrap();
+    let file = source.join("file");
+    fs::write(&file, b"before").unwrap();
+    let capture = |source: &Path| harvest_source_directory(source, &store, &[]).unwrap();
+    let before = capture(&source);
+    let identity = before.directory.unwrap();
+    let directory = fsguard::open_directory(&source).unwrap();
+    let metadata = directory.metadata().unwrap();
+    assert_eq!(identity.dev, metadata.dev());
+    assert_eq!(identity.ino, metadata.ino());
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{AtFlags, StatxFlags, statx};
+        let stat = statx(&directory, "", AtFlags::EMPTY_PATH, StatxFlags::BTIME).unwrap();
+        assert_ne!(stat.stx_mask & StatxFlags::BTIME.bits(), 0);
+        let time = stat.stx_btime;
+        assert_eq!(
+            identity.created_ns,
+            i128::from(time.tv_sec) * 1_000_000_000 + i128::from(time.tv_nsec)
+        );
+    }
+    #[cfg(target_os = "macos")]
+    assert_eq!(
+        u128::try_from(identity.created_ns).unwrap(),
+        metadata
+            .created()
+            .unwrap()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    );
+    fs::write(&file, b"after").unwrap();
+    let changed = capture(&source);
+    assert_eq!(changed.directory, before.directory);
+    assert_ne!(changed.manifest, before.manifest);
+    set_mode(&source, 0o700);
+    assert_eq!(capture(&source).directory, before.directory);
+    let moved = scratch.0.join("moved");
+    fs::rename(&source, &moved).unwrap();
+    assert_eq!(capture(&moved).directory, before.directory);
+
+    fs::create_dir(&source).unwrap();
+    fs::write(&file, b"before").unwrap();
+    let replacement = capture(&source);
+    assert_ne!(replacement.directory, before.directory);
+    assert_eq!(replacement.manifest, before.manifest);
+}
+
+/// Recreating a directory removes continuity even if every file is identical.
+#[test]
+fn recreated_directory_has_no_continuity() {
+    let scratch = ScratchDir::new();
+    let store = Store::open(&scratch.0.join("store")).unwrap();
+    let source = scratch.0.join("source");
+    for bytes in [b"same".as_slice(), b"other".as_slice()] {
+        fs::create_dir(&source).unwrap();
+        let file = source.join("file");
+        fs::write(&file, b"same").unwrap();
+        let before = harvest_source_directory(&source, &store, &[]).unwrap();
+        assert!(before.directory.is_some());
+        wait_for_clock_tick(&scratch.0.join("clock"));
+        fs::remove_dir_all(&source).unwrap();
+        fs::create_dir(&source).unwrap();
+        fs::write(&file, bytes).unwrap();
+        let after = harvest_source_directory(&source, &store, &[]).unwrap();
+        assert!(after.directory.unwrap().created_ns > before.directory.unwrap().created_ns);
+        assert_eq!(before.manifest == after.manifest, bytes == b"same");
+        fs::remove_dir_all(&source).unwrap();
+    }
+}
+
+/// An unsupported creation timestamp leaves no device-and-inode fallback.
+#[test]
+fn missing_creation_time_yields_no_source_evidence() {
+    let source = ScratchDir::new();
+    let directory = fsguard::open_directory(&source.0).unwrap();
+    let metadata = directory.metadata().unwrap();
+    assert_eq!(source_directory_identity(&metadata, None), None);
+    assert_eq!(source_directory_identity(&metadata, Some(0)), None);
+    assert_eq!(source_directory_identity(&metadata, Some(-1)), None);
+}
+
+/// A harvest records relative, absolute and broken link targets as written.
+#[test]
+fn links_inside_the_source_are_harvested_as_links() {
+    let scratch = ScratchDir::new();
+    let store = Store::open(&scratch.0.join("store")).unwrap();
+    let source = scratch.0.join("source");
+    fs::create_dir(&source).unwrap();
+    let file = source.join("file");
+    fs::write(&file, b"file contents").unwrap();
+    let links = [
+        ("absolute", file),
+        ("broken", PathBuf::from("missing")),
+        ("relative", PathBuf::from("file")),
+    ];
+    for (name, target) in &links {
+        symlink(target, &source.join(name));
+    }
+    let harvest = harvest_source_directory(&source, &store, &[]).unwrap();
+    let (entries, _) =
+        tree::validate_dir_btree(&harvest.manifest, &|id| store.get(id).ok()).unwrap();
+    assert_eq!(harvest.stats.symlinks, 3);
+    for (name, target) in &links {
+        let entry = entries
+            .iter()
+            .find(|entry| entry.name.as_bytes() == name.as_bytes())
+            .unwrap();
+        assert_eq!(
+            entry.kind,
+            EntryKind::Symlink {
+                target: SymlinkTarget::new(target.as_os_str().as_bytes().to_vec()).unwrap()
+            },
+        );
+    }
+}
+
+/// The source accepts a trailing slash while a final link without one is refused.
+#[test]
+fn source_path_keeps_trailing_slash_and_final_symlink_semantics() {
+    let scratch = ScratchDir::new();
+    let store = Store::open(&scratch.0.join("store")).unwrap();
+    let source = scratch.0.join("source");
+    fs::create_dir(&source).unwrap();
+    let alias = scratch.0.join("alias");
+    symlink(&source, &alias);
+    let read = |path: &Path| harvest_source_directory(path, &store, &[]);
+    let expected = read(&source).unwrap();
+    for path in [source, alias.clone()] {
+        let mut path = path.into_os_string();
+        path.push("/");
+        let captured = read(Path::new(&path)).unwrap();
+        assert_eq!(captured.manifest, expected.manifest);
+        assert_eq!(captured.directory, expected.directory);
+    }
+    assert!(matches!(
+        read(&alias),
+        Err(HarvestError::NotADirectory { .. })
+    ));
 }
 
 /// A file moved from a folder not yet read into one already read is in

@@ -476,6 +476,7 @@ fn assert_namespace_abandonment(
         PublicationStoreErrorKind::Abandoned
     );
 }
+/// A changed pin set refuses loading and allows acknowledged abandonment.
 #[test]
 fn changed_pins_allow_only_acknowledged_abandonment_and_report_both_sets() {
     let scratch = Scratch::new();
@@ -486,11 +487,9 @@ fn changed_pins_allow_only_acknowledged_abandonment_and_report_both_sets() {
     let mut configured = s.scope.clone();
     configured.pins = vec![[0x77; 32]];
     assert_eq!(configured.digest().unwrap(), s.scope.digest().unwrap());
-    assert!(
-        p.load(&configured, &s.volume)
-            .unwrap_err()
-            .reason
-            .contains("scope mismatch")
+    assert_eq!(
+        p.load(&configured, &s.volume).unwrap_err().kind,
+        PublicationStoreErrorKind::TlsPinsMismatch
     );
     let result = p
         .abandon(&configured, &s.volume, s.publication_id, ACK)
@@ -1818,6 +1817,7 @@ fn archive_uncertainty_includes_retired_candidates_with_no_current_uncertainty()
         assert_eq!(result.archive.uncertain, retired_may_land);
     }
 }
+/// Live admission errors return even when archive durability would fail.
 #[test]
 fn live_preflight_refusals_precede_archive_durability_operations() {
     let scratch = Scratch::new();
@@ -1842,11 +1842,9 @@ fn live_preflight_refusals_precede_archive_durability_operations() {
     p.disk.fail_marker_sync = true;
     let mut configured = new.scope.clone();
     configured.pins = vec![[0x77; 32]];
-    assert!(
-        p.load(&configured, &new.volume)
-            .unwrap_err()
-            .reason
-            .contains("scope mismatch")
+    assert_eq!(
+        p.load(&configured, &new.volume).unwrap_err().kind,
+        PublicationStoreErrorKind::TlsPinsMismatch
     );
     assert!(!p.poisoned);
     let mut successor = new.clone();

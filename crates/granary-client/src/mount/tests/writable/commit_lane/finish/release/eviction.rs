@@ -328,6 +328,7 @@ fn plant_incomplete_publication(stopped: &Stopped) {
         scope: input.scope.unwrap(),
         volume: input.volume,
         frozen: retained::FrozenIntent {
+            source_directory: None,
             writer_identity: carrier(stopped).writer,
             min_prefix_bits: 0,
             initial_root: bytes.clone(),

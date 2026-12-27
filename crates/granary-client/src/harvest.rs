@@ -1,23 +1,27 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-//! Harvest: walk a source tree (std `read_dir`, raw-byte sort,
-//! symlinks never followed), chunk+hash files (thresh/hash), build the
+//! Harvest: list opened directories in raw-byte name order, record link
+//! targets without following links inside the tree, chunk and hash files, build the
 //! manifest content tree, write grains + manifest objects
 //! into the local store. Deterministic: same tree bytes → same root.
 
+use std::ffi::OsStr;
 use std::fs;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{DirEntryExt, MetadataExt, PermissionsExt};
+use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
+use std::time::UNIX_EPOCH;
 
 use granary_core::hash::{GrainId, GrainIdHasher, HashAlgorithm};
 use granary_core::manifest::{
     self, DirEntry, EntryKind, FileGrains, GrainRef, Name, SymlinkTarget, tree,
 };
+use granary_core::retained_submission::SourceDirectoryIdentity;
 use granary_core::thresh;
 
-use crate::fsguard;
+use crate::fsguard::{self, at};
 use crate::store::{Store, StoreError};
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -50,11 +54,15 @@ impl FileIdentity {
     /// # Errors
     /// Whatever the descriptor's `fstat` reports.
     pub fn from_file(file: &fs::File) -> std::io::Result<Self> {
-        let metadata = file.metadata()?;
-        Ok(Self {
+        Ok(Self::from_metadata(&file.metadata()?))
+    }
+
+    /// Copies the device and inode from one metadata observation.
+    fn from_metadata(metadata: &fs::Metadata) -> Self {
+        Self {
             dev: metadata.dev(),
             ino: metadata.ino(),
-        })
+        }
     }
 
     fn matches(self, metadata: &fs::Metadata) -> bool {
@@ -239,10 +247,73 @@ pub fn harvest_excluding_files(
     store: &Store,
     refused: &[FileIdentity],
 ) -> Result<(GrainId, HarvestStats), HarvestError> {
+    harvest_source_directory(source, store, refused).map(|tree| (tree.manifest, tree.stats))
+}
+
+/// A captured tree and optional identity of the directory it was read from.
+#[derive(Debug, Clone, Copy)]
+pub struct HarvestedSource {
+    /// Root of the captured manifest.
+    pub manifest: GrainId,
+    /// Work performed while harvesting.
+    pub stats: HarvestStats,
+    /// Evidence from the descriptor that anchored the source listing.
+    pub directory: Option<SourceDirectoryIdentity>,
+}
+
+/// Harvests the source once and captures directory identity when available.
+///
+/// # Errors
+/// The same errors as [`harvest_excluding_files`].
+pub fn harvest_source_directory(
+    source: &Path,
+    store: &Store,
+    refused: &[FileIdentity],
+) -> Result<HarvestedSource, HarvestError> {
     let mut stats = HarvestStats::default();
-    let root = harvest_tree(source, store, &mut stats, refused)?;
+    let (manifest, directory) = harvest_tree(source, store, &mut stats, refused)?;
     stats.dirs += 1;
-    Ok((root, stats))
+    Ok(HarvestedSource {
+        manifest,
+        stats,
+        directory,
+    })
+}
+
+/// Combines the open descriptor's device and inode with its creation time.
+fn source_directory_identity(
+    metadata: &fs::Metadata,
+    created_ns: Option<i128>,
+) -> Option<SourceDirectoryIdentity> {
+    let FileIdentity { dev, ino } = FileIdentity::from_metadata(metadata);
+    let created_ns = created_ns?;
+    // Zero and negative values can stand for an unavailable creation time.
+    (created_ns > 0).then_some(SourceDirectoryIdentity {
+        dev,
+        ino,
+        created_ns,
+    })
+}
+
+/// Reads birth time from the open directory even on Linux musl.
+#[cfg(target_os = "linux")]
+fn source_creation_time_ns(directory: &fs::File, _: &fs::Metadata) -> Option<i128> {
+    use rustix::fs::{AtFlags, StatxFlags, statx};
+    let probe = statx(directory, "", AtFlags::EMPTY_PATH, StatxFlags::BTIME).ok()?;
+    let time = probe.stx_btime;
+    (probe.stx_mask & StatxFlags::BTIME.bits() != 0)
+        .then_some(i128::from(time.tv_sec) * 1_000_000_000 + i128::from(time.tv_nsec))
+}
+
+/// Reads birth time from the open directory's metadata.
+#[cfg(target_os = "macos")]
+fn source_creation_time_ns(_: &fs::File, metadata: &fs::Metadata) -> Option<i128> {
+    match metadata.created().ok()?.duration_since(UNIX_EPOCH) {
+        Ok(since) => i128::try_from(since.as_nanos()).ok(),
+        Err(before) => i128::try_from(before.duration().as_nanos())
+            .ok()?
+            .checked_neg(),
+    }
 }
 
 /// One directory in flight on the nesting worklist: its entry slots in
@@ -322,14 +393,18 @@ fn harvest_tree(
     store: &Store,
     stats: &mut HarvestStats,
     refused: &[FileIdentity],
-) -> Result<GrainId, HarvestError> {
+) -> Result<(GrainId, Option<SourceDirectoryIdentity>), HarvestError> {
     let mut seen = GrainIdHasher::new(HashAlgorithm::Blake3);
-    let mut frame = open_dir(source, None, store, stats, refused, &mut seen)?;
+    let listing = list_dir(source, None, &mut seen)?;
+    let created_ns = source_creation_time_ns(&listing.directory, &listing.metadata);
+    let directory = source_directory_identity(&listing.metadata, created_ns);
+    let mut frame = harvest_listing(listing, store, stats, refused, &mut seen)?;
     let mut stack: Vec<DirFrame> = Vec::new();
     let root = loop {
         if let Some((path, dev, ino)) = frame.next_sub() {
             stack.push(frame);
-            frame = open_dir(&path, Some((dev, ino)), store, stats, refused, &mut seen)?;
+            let listing = list_dir(&path, Some((dev, ino)), &mut seen)?;
+            frame = harvest_listing(listing, store, stats, refused, &mut seen)?;
             continue;
         }
         let id = close_dir(frame, store, stats)?;
@@ -343,7 +418,7 @@ fn harvest_tree(
     };
     let seen = seen.finalize();
     let changed = match fingerprint_tree(source) {
-        Ok(now) if now == seen => return Ok(root),
+        Ok(now) if now == seen => return Ok((root, directory)),
         Ok(_) => source.to_owned(),
         // What the first walk read is gone.
         Err(HarvestError::Io { path, source })
@@ -371,14 +446,11 @@ fn fingerprint_tree(source: &Path) -> Result<GrainId, HarvestError> {
         let listing = list_dir(&dir, expected, &mut seen)?;
         let mut subs = Vec::new();
         for ListedEntry {
-            path,
-            file_type,
-            ino,
-            ..
+            path, kind, ino, ..
         } in listing.entries
         {
-            if file_type.is_dir() {
-                subs.push((path, Some((listing.dev, ino))));
+            if kind == at::EntryKind::Directory {
+                subs.push((path, Some((listing.metadata.dev(), ino))));
                 continue;
             }
             let metadata =
@@ -452,8 +524,8 @@ fn close_dir(
 
 /// One directory as a walk lists it.
 struct Listing {
-    /// The directory's own device.
-    dev: u64,
+    directory: fs::File,
+    metadata: fs::Metadata,
     /// In raw-byte name order.
     entries: Vec<ListedEntry>,
 }
@@ -461,12 +533,12 @@ struct Listing {
 struct ListedEntry {
     name: Vec<u8>,
     path: PathBuf,
-    file_type: fs::FileType,
+    kind: at::EntryKind,
     ino: u64,
 }
 
-/// Refuses a source that is not a directory, before the harvest that would
-/// refuse it too. A symlink to a directory is not one.
+/// Checks the source type before harvest. A final symlink is refused when
+/// the path names the link itself. A trailing slash can resolve its target.
 ///
 /// # Errors
 /// [`HarvestError::NotADirectory`], or [`HarvestError::Io`] when the source
@@ -475,8 +547,7 @@ pub fn check_source_directory(source: &Path) -> Result<(), HarvestError> {
     source_metadata(source).map(|_| ())
 }
 
-/// The metadata of the source itself. A plain file or a symlink there is a
-/// stable condition, not a race.
+/// Reads source metadata without following a final symlink named by the path.
 fn source_metadata(source: &Path) -> Result<fs::Metadata, HarvestError> {
     let path = || source.to_owned();
     let metadata = fs::symlink_metadata(source).map_err(|source| HarvestError::Io {
@@ -497,19 +568,8 @@ fn source_metadata(source: &Path) -> Result<fs::Metadata, HarvestError> {
 /// parent's readdir — identity is re-checked before reading so a dir
 /// swapped for a symlink between classification and descent is caught
 /// (`ChangedDuringHarvest`), not followed. The root call passes None
-/// (the user-given path is trusted as given). Residual: another directory
-/// swapped in only around the `read_dir` call can feed its listing if the
-/// times of `dir` stay equal. Only the comparison of the two walks looks at
-/// the times of its parent. Closing that needs a listing through the open
-/// directory. Harvest
-/// assumes a quiescent tree; there is no privilege boundary here
-/// (reads run as the user, into the user's own store) — the contract
-/// is loud detection where cheap.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "read_dir enumerates the harvested source tree itself (the walk's own subject, not \
-              the cache/store) — this function reads no content through what it names"
-)]
+/// (the user-given path is trusted as given). List via the open directory
+/// and bracket the listing with path checks for the two-pass fingerprint.
 fn list_dir(
     dir: &Path,
     expected: Option<(u64, u64)>,
@@ -543,16 +603,21 @@ fn list_dir(
             });
         }
     }
-    let mut entries: Vec<ListedEntry> = Vec::new();
-    for entry in fs::read_dir(dir).map_err(io)? {
-        let entry = entry.map_err(io)?;
-        // NEVER follows symlinks.
-        let file_type = entry.file_type().map_err(io)?;
+    let directory = fsguard::open_directory(dir).map_err(io)?;
+    let metadata = directory.metadata().map_err(io)?;
+    if entry_state(&metadata) != entry_state(&pre) {
+        return Err(HarvestError::ChangedDuringHarvest {
+            path: dir.to_owned(),
+        });
+    }
+    let mut entries = Vec::new();
+    for entry in at::entries_with_inodes(&directory).map_err(io)? {
+        let (name, kind, ino) = entry.map_err(io)?;
         entries.push(ListedEntry {
-            name: entry.file_name().into_vec(),
-            path: entry.path(),
-            file_type,
-            ino: entry.ino(),
+            path: dir.join(&name),
+            name: name.into_vec(),
+            kind,
+            ino,
         });
     }
     let post = fs::symlink_metadata(dir).map_err(io)?;
@@ -568,46 +633,30 @@ fn list_dir(
     for entry in &entries {
         seen.update(&(entry.name.len() as u64).to_le_bytes());
         seen.update(&entry.name);
-        seen.update(&[u8::from(entry.file_type.is_dir())]);
+        seen.update(&[u8::from(entry.kind == at::EntryKind::Directory)]);
         seen.update(&entry.ino.to_le_bytes());
     }
     Ok(Listing {
-        dev: pre.dev(),
+        directory,
+        metadata,
         entries,
     })
 }
 
-/// Open one directory of the harvest: list it, read its files and symlinks
-/// into the store, and leave its subdirectories to the caller's worklist.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "read_link is \
-              reached ONLY inside the symlink arm below, bracketed by pre/post \
-              fs::symlink_metadata lstats (lpre/lpost) — a BEST-EFFORT ABA tripwire, not a \
-              proof: matching (dev, ino) before and after the read_link catches the entry \
-              having ended up DIFFERENT, but not an attacker who renames the original aside, \
-              plants a replacement at this name, lets read_link consume the replacement's \
-              target, then renames the original BACK before lpost runs — same (dev, ino) both \
-              times, replacement content in between. That residual is accepted by this crate's \
-              quiescent-source contract (the same trust boundary every other TOCTOU narrowing \
-              in this module states, never fully closed). The regular-file arm gets a \
-              DIFFERENT, fresh, UNBANNED (not licensed — fs::symlink_metadata is not on this \
-              ban list) lstat inside harvest_file itself, not here"
-)]
-fn open_dir(
-    dir: &Path,
-    expected: Option<(u64, u64)>,
+/// Reads a pinned directory's files and symlinks into the store, leaving
+/// its subdirectories to the caller's worklist.
+fn harvest_listing(
+    listing: Listing,
     store: &Store,
     stats: &mut HarvestStats,
     refused: &[FileIdentity],
     seen: &mut GrainIdHasher,
 ) -> Result<DirFrame, HarvestError> {
-    let listing = list_dir(dir, expected, seen)?;
     let mut slots: Vec<Slot> = Vec::with_capacity(listing.entries.len());
     for ListedEntry {
         name,
         path,
-        file_type,
+        kind,
         ino,
     } in listing.entries
     {
@@ -615,7 +664,7 @@ fn open_dir(
             path: path.clone(),
             why: e.to_string(),
         })?;
-        if file_type.is_dir() {
+        if kind == at::EntryKind::Directory {
             stats.dirs += 1;
             // The descent is the caller's WORKLIST, not this stack:
             // nesting is the one dimension of a source tree with no
@@ -628,78 +677,67 @@ fn open_dir(
             });
             continue;
         }
-        let kind = if file_type.is_symlink() {
-            stats.symlinks += 1;
-            // A symlink cannot be retargeted in place, so one that stays
-            // replaced shows as another inode or another state.
-            let lpre = fs::symlink_metadata(&path).map_err(|source| HarvestError::Io {
-                path: path.clone(),
-                source,
-            })?;
-            if !lpre.file_type().is_symlink() || lpre.ino() != ino {
-                return Err(HarvestError::ChangedDuringHarvest { path });
+        let leaf = OsStr::from_bytes(name.as_bytes());
+        let (kind, metadata) = match kind {
+            at::EntryKind::Symlink => {
+                stats.symlinks += 1;
+                harvest_symlink(&listing.directory, leaf, &path, ino)?
             }
-            let target = fs::read_link(&path).map_err(|source| HarvestError::Io {
-                path: path.clone(),
-                source,
-            })?;
-            let lpost = fs::symlink_metadata(&path).map_err(|source| HarvestError::Io {
-                path: path.clone(),
-                source,
-            })?;
-            if entry_state(&lpost) != entry_state(&lpre) {
-                return Err(HarvestError::ChangedDuringHarvest { path });
+            at::EntryKind::Regular => {
+                stats.files += 1;
+                harvest_file(&listing.directory, leaf, &path, ino, store, stats, refused)?
             }
-            let target =
-                SymlinkTarget::new(target.as_os_str().as_bytes().to_vec()).map_err(|e| {
-                    HarvestError::BadSymlink {
-                        path: path.clone(),
-                        why: e.to_string(),
-                    }
-                })?;
-            add_entry(seen, &lpost);
-            EntryKind::Symlink { target }
-        } else if file_type.is_file() {
-            stats.files += 1;
-            let (kind, metadata) = harvest_file(&path, ino, store, stats, refused)?;
-            add_entry(seen, &metadata);
-            kind
-        } else {
-            return Err(HarvestError::SpecialFile { path });
+            _ => return Err(HarvestError::SpecialFile { path }),
         };
+        add_entry(seen, &metadata);
         slots.push(Slot {
             name,
             kind: SlotKind::Ready(kind),
         });
     }
     Ok(DirFrame {
-        dev: listing.dev,
+        dev: listing.metadata.dev(),
         slots,
         cursor: 0,
     })
 }
 
-/// Read one file into the store. Returns its manifest entry and the metadata
-/// of the open handle after the read.
-///
-/// `ino`: this entry's inode in the parent's readdir listing — the same
-/// identity tripwire the dir and symlink arms run: an entry
-/// unlink+replaced between readdir and this lstat has a different ino.
-///
-/// The open goes through [`fsguard::open_regular_read`], not a bare
-/// `File::open`: a FIFO
-/// swapped in between the caller's classification and this open would
-/// BLOCK a bare open, and the harvest thread, forever (`O_RDONLY` on a
-/// FIFO with no writer blocks) — the exact wedge class the cache's own
-/// structural opens are closed against. `open_regular_read`'s `O_NOFOLLOW` also fails
-/// a swapped-to-symlink promptly instead of opening it — the
-/// dev/ino identity check below still runs for every OTHER swap this
-/// crate's other guards do not cover (a same-type replacement), and
-/// harvest's own documented invariant is unaffected either way: this
-/// function is only ever reached for an entry the caller already
-/// classified as a regular file, never a symlink, which this crate
-/// harvests through a separate path.
+/// Reads and checks a symlink from the pinned directory.
+fn harvest_symlink(
+    directory: &fs::File,
+    leaf: &OsStr,
+    path: &Path,
+    ino: u64,
+) -> Result<(EntryKind, fs::Metadata), HarvestError> {
+    let io = |source| HarvestError::Io {
+        path: path.to_owned(),
+        source,
+    };
+    let pre = fs::symlink_metadata(path).map_err(io)?;
+    if !pre.file_type().is_symlink() || pre.ino() != ino {
+        return Err(HarvestError::ChangedDuringHarvest {
+            path: path.to_owned(),
+        });
+    }
+    let target = at::read_link(directory, leaf).map_err(io)?;
+    let post = fs::symlink_metadata(path).map_err(io)?;
+    if entry_state(&post) != entry_state(&pre) {
+        return Err(HarvestError::ChangedDuringHarvest {
+            path: path.to_owned(),
+        });
+    }
+    let target = SymlinkTarget::new(target.into_vec()).map_err(|e| HarvestError::BadSymlink {
+        path: path.to_owned(),
+        why: e.to_string(),
+    })?;
+    Ok((EntryKind::Symlink { target }, post))
+}
+
+/// Reads one file from the pinned directory and checks its open handle
+/// against the listing and the metadata used for the tree fingerprint.
 fn harvest_file(
+    directory: &fs::File,
+    leaf: &OsStr,
     path: &Path,
     ino: u64,
     store: &Store,
@@ -717,7 +755,7 @@ fn harvest_file(
         });
     }
     let exec = pre.permissions().mode() & 0o111 != 0; // any exec bit (git's actual rule)
-    let file = fsguard::open_regular_read(path).map_err(io)?;
+    let file = at::regular_read(directory, leaf, path).map_err(io)?;
     // Identity check on the OPEN handle (fstat) vs the pre-read lstat:
     // an entry swapped for a symlink between classification and open
     // has a different (dev, ino) on the handle — immune to the ABA

@@ -253,6 +253,8 @@ pub(crate) struct InvocationReport {
     pub(crate) routing_evidence: Option<Identification>,
     pub(crate) response: Option<Identification>,
     pub(crate) diagnostic: Option<String>,
+    /// How the source contributed to a successful result.
+    pub(crate) source_result: Option<&'static str>,
     pub(crate) next_action: Option<Remedy>,
     /// The next commands for a terminal, or the input to supply when they cannot be shown.
     /// JSON leaves it out.
@@ -282,6 +284,7 @@ impl InvocationReport {
             routing_evidence: None,
             response: None,
             diagnostic: None,
+            source_result: None,
             next_action: None,
             next_step: None,
             completion: None,
@@ -316,6 +319,7 @@ impl InvocationReport {
             publication_id: self.publication_id,
         });
     }
+    /// Renders the invocation as a JSON report.
     pub(crate) fn json(&self) -> String {
         let metrics = self.summary.map_or_else(
             || {
@@ -364,6 +368,7 @@ impl InvocationReport {
                 optional(self.publication_id.map(|id| hex(&id)).as_deref()),
             ),
             ("outcome", quote(self.outcome.name())),
+            ("source_result", optional(self.source_result)),
             ("exit_code", self.outcome.code().to_string()),
             ("uncertain", self.uncertain.to_string()),
             ("retention", quote(self.retention.name())),
