@@ -243,6 +243,7 @@ struct MountReadProbe {
     pair: [GrainSlice; 2],
     bin_reads: Arc<AtomicUsize>,
     expected_touching: bool,
+    expected_cache_bytes: u64,
 }
 
 thread_local! {
@@ -255,10 +256,15 @@ fn probe_applies_to(mountpoint: &Path) -> bool {
     MOUNT_READ_PROBE.with_borrow(|probe| probe.as_ref().is_some_and(|p| p.mountpoint == mountpoint))
 }
 
+/// Checks the live session's cache quota and read behavior before kernel attachment.
 pub(super) fn probe_mount_reads(mountpoint: &Path, session: &mut MountSession<HttpStore>) {
     if probe_applies_to(mountpoint)
         && let Some(probe) = MOUNT_READ_PROBE.take()
     {
+        assert!(matches!(
+            session.bundle_cache(),
+            Ok(BundleCache::Writer { quota_bytes, .. }) if quota_bytes == probe.expected_cache_bytes
+        ));
         let [first, second] = probe.pair;
         let before = probe.bin_reads.load(Ordering::SeqCst);
         let pair = session.grain_pair(first, second);
@@ -311,6 +317,7 @@ pub(super) fn fixture_mount_table(
     }
 }
 
+/// Exercises the read-only startup path with the loopback publication fixture.
 #[track_caller]
 fn assert_read_only_mount(case: &ReadOnlyMountCase) {
     use granary_net::config::render_tls_pin;
@@ -344,6 +351,11 @@ fn assert_read_only_mount(case: &ReadOnlyMountCase) {
         pair,
         bin_reads: requests,
         expected_touching: case.touching,
+        expected_cache_bytes: match case.entry {
+            ReadOnlyMountEntry::Native => CacheSize::default().bytes(),
+            #[cfg(not(feature = "conformance-breakage"))]
+            ReadOnlyMountEntry::MountGran { .. } => 20 * 1024 * 1024 * 1024,
+        },
     }));
     tracing::subscriber::with_default(subscriber, || match case.entry {
         ReadOnlyMountEntry::Native => {
@@ -361,7 +373,7 @@ fn assert_read_only_mount(case: &ReadOnlyMountCase) {
         #[cfg(not(feature = "conformance-breakage"))]
         ReadOnlyMountEntry::MountGran { opt_out } => {
             let cache = format!("cache_dir={}", cache.to_str().unwrap());
-            let mut options = vec![cache.as_str()];
+            let mut options = vec![cache.as_str(), "cache_size=20GiB"];
             if opt_out {
                 options.push("no_manifest_prefetch");
             }
@@ -1387,6 +1399,35 @@ fn fixed_mount_gran_argv(options: &[&str]) -> [OsString; 4] {
         &root_key_str(),
         options,
     )
+}
+
+/// A configured mount can use its card's default cache directory.
+#[test]
+fn configured_mount_accepts_cache_size_without_an_explicit_directory() {
+    let args = parse_mount(&["example.com/tools", "--cache-size", "20GiB"].map(osstr)).unwrap();
+    assert!(matches!(args.target, MountTarget::Configured { .. }));
+    assert!(args.cache_dir.is_none());
+    assert_eq!(args.cache_size.bytes(), 20 * 1024 * 1024 * 1024);
+}
+
+/// The startup receipt reports the effective limit using the writer's counters.
+#[test]
+fn mount_reports_indexed_usage_and_limit() {
+    let mut receipt = Vec::new();
+    report_cache_size(
+        &mut receipt,
+        Ok(BundleCache::Writer {
+            total_bytes: 1234,
+            quota_bytes: 20 * 1024 * 1024 * 1024,
+            live_objects: 1,
+            journal_bytes: 7,
+        }),
+        CacheSize::default(),
+    );
+    assert_eq!(
+        receipt,
+        b"gran mount: Cache uses 1234 bytes, limit 21474836480 bytes.\n"
+    );
 }
 
 /// The same trio, again, on `gran mount`.
@@ -8803,7 +8844,7 @@ fn mount_by_name_names_the_cache_it_cannot_open() {
     let _unmounted = UnmountedFixture::new(&mountpoint);
     let open = |leaf: &str, endpoint: &str| {
         let origin = cache_origin(endpoint, &card.pins, Some(&card.publisher_key));
-        Cache::open(&scratch.0.join(leaf), DEFAULT_CACHE_QUOTA_BYTES, &origin).unwrap()
+        Cache::open(&scratch.0.join(leaf), CacheSize::default().bytes(), &origin).unwrap()
     };
     let held = open("busy", &card.endpoint);
     Cache::close(open("foreign", "https://old.example.com")).unwrap();
@@ -8888,9 +8929,9 @@ fn mount_by_name_asks_to_try_again_while_another_start_creates_the_cache() {
         &connection.tls_pins,
         connection.root_key.as_ref(),
     );
-    let held = Cache::open(&cache, DEFAULT_CACHE_QUOTA_BYTES, &origin).unwrap();
+    let held = Cache::open(&cache, CacheSize::default().bytes(), &origin).unwrap();
     std::fs::remove_file(cache.join("granary-cache")).unwrap();
-    let error = Cache::open(&cache, DEFAULT_CACHE_QUOTA_BYTES, &origin)
+    let error = Cache::open(&cache, CacheSize::default().bytes(), &origin)
         .err()
         .unwrap();
     let report = RefCell::new(Vec::new());

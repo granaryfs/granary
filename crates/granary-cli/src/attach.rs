@@ -18,12 +18,12 @@
 //! Reach into the residue: `ProcessCredentials`, `process_credentials`,
 //! `set_id_refusal`, `NoPinsRemedy`, `pins_from`, `cache_origin`,
 //! `WireSnapshotArgs`, `wire_snapshot_args`, `write_wire_snapshot_if_requested`,
-//! `parse_cat_seq`, `DEFAULT_CACHE_QUOTA_BYTES`, and `WallClock`. Direct
+//! `parse_cat_seq` and `WallClock`. Direct
 //! credential field reads are `euid` and `egid`; the pin parser selects
 //! `NoPinsRemedy::MountHasNoSecondRoute`.
 //! In the crate root, `cmd_mount_gran` forwards to `cmd_mount_gran_with_support`.
 //! That dispatch writes the `mount.gran` usage diagnostic on parse failure.
-// @file-disposition-lines: 5404
+// @file-disposition-lines: 5448
 // @file-disposition: SPLIT — The kernel's mount table is a second subject and lives in attach/mount_table.rs, whose one production reach back into this file is MountPreflightError. WHAT REMAINS THE SUBJECT HERE is the attachment LIFECYCLE — parsing, preflight, attachment, shutdown and detachment, whose ORDERING decides whether an attachment is stranded, an unrelated filesystem is detached, or shutdown is misreported. The mount_table child holds the OBSERVATION and this file holds the POLICY: TargetRows reports what the kernel's rows say, and umount_preflight_verdict and umount_postcheck_verdict decide what that permits, deliberately disagreeing about AllGran. The stop_signals child owns SIGHUP, SIGINT and SIGTERM from the start of the command, says which coordinator gets them, and lets a SIGINT or SIGTERM end a wait for a mount helper that hangs. The control child owns endpoint custody, authenticated wire exchange and bounded result delivery. This file owns control startup, coordinator ordering, outcome classification and command policy. The evidence functions live in the children and their callers, which fix the ordering, stay in this file. check-file-dispositions.sh reads this directive at EVERY size, and the line-count assertion above is the half it can check; the subject sentences here are maintained by hand, because whether they are true is not a machine question.
 
 use std::borrow::Cow;
@@ -42,9 +42,7 @@ use granary_client::{
 use granary_core::clock::Clock;
 use granary_core::hash::GrainId;
 use granary_core::root::VolumeName;
-#[cfg(any(test, target_os = "linux"))]
-use granary_core::support::BundleCache;
-use granary_core::support::{BundleConfiguration, BundleRefusal};
+use granary_core::support::{BundleCache, BundleConfiguration, BundleRefusal};
 #[cfg(any(test, target_os = "linux"))]
 use granary_core::support_trigger::SourceLayout;
 #[cfg(target_os = "linux")]
@@ -55,12 +53,13 @@ use granary_net::pin::SpkiPin;
 use granary_vfs::{Snapshot, SnapshotError};
 
 use crate::admission::{ProcessCredentials, process_credentials, set_id_refusal};
+use crate::cache_size::{CACHE_SIZE_REQUIRES_DIR, CacheSize};
 use crate::terminal::shell_word;
 #[cfg(target_os = "linux")]
 use crate::write_wire_snapshot_if_requested;
 use crate::{
-    DEFAULT_CACHE_QUOTA_BYTES, NoPinsRemedy, WallClock, WireSnapshotArgs, cache_origin,
-    parse_cat_seq, pins_from, wire_snapshot_args,
+    NoPinsRemedy, WallClock, WireSnapshotArgs, cache_origin, parse_cat_seq, pins_from,
+    wire_snapshot_args,
 };
 
 #[cfg(any(test, target_os = "linux"))]
@@ -143,7 +142,7 @@ pub(crate) use tests::{MountScratchDir, mount_argv};
 
 /// Mount admission, operator controls, and exit codes.
 pub(crate) const MOUNT_HELP: &str = "gran mount <organization>/<volume> [mountpoint] \
-     [--cache-dir <path>] [--allow-other] [--seq N]\n\
+     [--cache-dir <path>] [--cache-size <size>] [--allow-other] [--seq N]\n\
      \x20        Read-only mount by name. Install a card from a trusted source at\n\
      \x20        /etc/granary/volumes/<organization>/<volume>.card. Cards are unsigned.\n\
      \x20        Use a domain your organization controls, with at least two lowercase DNS\n\
@@ -171,7 +170,7 @@ pub(crate) const MOUNT_HELP: &str = "gran mount <organization>/<volume> [mountpo
      gran mount <volume> <mountpoint> --endpoint <url> --pin \
      sha256/... \
      (--root-key ed25519:<64 hex> | --manifest-root <algo>:<hex> | --trust-server) \
-     --cache-dir <path> [--foreground] \
+     --cache-dir <path> [--cache-size <size>] [--foreground] \
      [--seq N] [--uid N] [--gid N] [--allow-other] [--support-bundle] \
      [--reset-floor] [--force] [--no-manifest-prefetch]\n\
      \x20        Read-only mounts prefetch manifest nodes at startup. Temporary opt-out (#246):\n\
@@ -200,6 +199,8 @@ pub(crate) const MOUNT_HELP: &str = "gran mount <organization>/<volume> [mountpo
      \x20        --root-key trusts one public key. The last occurrence wins.\n\
      \x20        --cache-dir <path> is REQUIRED with a plain volume. The mount's whole\n\
      \x20        read path serves through it for the life of the session.\n\
+     \x20        --cache-size limits indexed objects (default 10GiB). Give whole bytes,\n\
+     \x20        MiB or GiB, for example 20GiB. In mount.gran use -o cache_size=20GiB.\n\
      \x20        gran mount runs in the foreground by default. --foreground is optional.\n\
      \x20        mount.gran requires -o foreground. mount -t gran blocks until unmount,\n\
      \x20        including when it reads an fstab entry.\n\
@@ -285,6 +286,7 @@ pub(crate) struct MountArgs {
     pub(crate) logging: crate::logging::Flags,
     target: MountTarget,
     cache_dir: Option<PathBuf>,
+    cache_size: CacheSize,
     seq: Option<u64>,
     uid: Option<u32>,
     gid: Option<u32>,
@@ -552,6 +554,7 @@ pub(crate) fn writable_argument_rule(error: &str) -> Option<String> {
             ));
         }
         "--view" => "--view accepts only the value strict",
+        "--cache-size" => error,
         // This refusal is the rule itself, a fixed text.
         "--credential-context" if error.starts_with("--credential-context must contain ") => error,
         "--shutdown-bound" => {
@@ -637,6 +640,7 @@ pub(crate) fn parse_mount(args: &[OsString]) -> Result<MountArgs, String> {
     let mut root_key: Option<[u8; SIGNING_KEY_LEN]> = None;
     let mut manifest_root: Option<GrainId> = None;
     let mut cache_dir: Option<PathBuf> = None;
+    let mut cache_size = None;
     let mut seq: Option<u64> = None;
     let mut uid: Option<u32> = None;
     let mut gid: Option<u32> = None;
@@ -704,6 +708,8 @@ pub(crate) fn parse_mount(args: &[OsString]) -> Result<MountArgs, String> {
             if let Some(flag) = attached_mount_flag(arg) {
                 let error = if flag == "--no-manifest-prefetch" {
                     PREFETCH_OPT_OUT_TAKES_NO_VALUE
+                } else if flag == "--cache-size" {
+                    "--cache-size takes its value as a separate argument"
                 } else {
                     MOUNT_ATTACHED_VALUE_REFUSED
                 };
@@ -780,6 +786,7 @@ pub(crate) fn parse_mount(args: &[OsString]) -> Result<MountArgs, String> {
                     metrics.option(text, value)?;
                 }
                 "--cache-dir" => cache_dir = Some(PathBuf::from(value)),
+                "--cache-size" => cache_size = Some(CacheSize::parse(&value)?),
                 "--seq" => {
                     let value = as_string()?;
                     seq = Some(if switches.writable {
@@ -862,6 +869,9 @@ pub(crate) fn parse_mount(args: &[OsString]) -> Result<MountArgs, String> {
             )
         }
         [volume, mountpoint] => {
+            if cache_size.is_some() && cache_dir.is_none() {
+                return Err(CACHE_SIZE_REQUIRES_DIR.into());
+            }
             let volume = volume
                 .to_str()
                 .ok_or_else(|| "volume name is not valid UTF-8".to_owned())?;
@@ -940,6 +950,7 @@ pub(crate) fn parse_mount(args: &[OsString]) -> Result<MountArgs, String> {
         logging: crate::logging::Flags::default(),
         target,
         cache_dir,
+        cache_size: cache_size.unwrap_or_default(),
         seq,
         uid,
         gid,
@@ -1291,7 +1302,7 @@ pub(crate) fn parse_mount_gran(args: &[OsString]) -> Result<MountArgs, String> {
     // Granary `-o` keys use the native long flag with its leading `--`
     // removed and every `-` replaced by `_`.
     // `--trust-server` is `trust_server`, `--root-key` is `root_key`,
-    // `--cache-dir` is `cache_dir`. `allow_other` additionally matches
+    // `--cache-dir` is `cache_dir`, and `--cache-size` is `cache_size`. `allow_other` matches
     // libfuse's own spelling, which is what an operator coming from any
     // other FUSE filesystem will already type.
     let invocation = parse_mount_gran_argv(args)?;
@@ -1340,6 +1351,10 @@ pub(crate) fn parse_mount_gran(args: &[OsString]) -> Result<MountArgs, String> {
                 native.push(OsString::from("--cache-dir"));
                 native.push(OsString::from(v));
             }
+            ("cache_size", Some(v)) => {
+                native.push(OsString::from("--cache-size"));
+                native.push(OsString::from(v));
+            }
             ("seq", Some(v)) => {
                 native.push(OsString::from("--seq"));
                 native.push(OsString::from(v));
@@ -1371,8 +1386,8 @@ pub(crate) fn parse_mount_gran(args: &[OsString]) -> Result<MountArgs, String> {
                 return Err(format!("mount.gran: -o {key} takes no value"));
             }
             (
-                "endpoint" | "pin" | "root_key" | "manifest_root" | "cache_dir" | "seq" | "uid"
-                | "gid",
+                "endpoint" | "pin" | "root_key" | "manifest_root" | "cache_dir" | "cache_size"
+                | "seq" | "uid" | "gid",
                 None,
             ) => {
                 return Err(format!("mount.gran: -o {key} needs a value ({key}=...)"));
@@ -3403,6 +3418,33 @@ fn mount_preflight_diagnostic(error: &MountPreflightError, args: &MountArgs) -> 
     error.to_string()
 }
 
+/// Reports retained index counters without walking the cache or taking its writer lock.
+fn report_cache_size(
+    log: &mut dyn granary_client::LocalReporter,
+    counters: Result<BundleCache, BundleRefusal>,
+    size: CacheSize,
+) {
+    match counters {
+        Ok(BundleCache::Writer {
+            total_bytes,
+            quota_bytes,
+            ..
+        }) => {
+            let _delivery = writeln!(
+                log,
+                "gran mount: Cache uses {total_bytes} bytes, limit {quota_bytes} bytes."
+            );
+        }
+        Ok(BundleCache::ReadOnlyDegraded) | Err(_) => {
+            let _delivery = writeln!(
+                log,
+                "gran mount: Cache usage is unavailable, requested limit {} bytes.",
+                size.bytes()
+            );
+        }
+    }
+}
+
 /// Open the read-only HTTP session, build its snapshot, and hand it to the
 /// Linux daemon.
 #[expect(
@@ -3457,7 +3499,7 @@ fn read_only_mount_attempt(
             );
             Err(MountRefusal::ResetFloorOpen)
         };
-        match Cache::open(cache_dir, DEFAULT_CACHE_QUOTA_BYTES, &origin) {
+        match Cache::open(cache_dir, margs.cache_size.bytes(), &origin) {
             Ok(cache) if name.is_some() && cache.is_read_only_degraded() => {
                 return refuse(MountError::DegradedCacheRefused);
             }
@@ -3526,7 +3568,7 @@ fn read_only_mount_attempt(
         connection.trust_server,
         margs.seq,
         cache_dir,
-        DEFAULT_CACHE_QUOTA_BYTES,
+        margs.cache_size.bytes(),
         &origin,
         options,
         log,
@@ -3571,6 +3613,7 @@ fn read_only_mount_attempt(
         log,
         report,
     )?;
+    report_cache_size(log, session.bundle_cache(), margs.cache_size);
 
     // The inode table's per-mount generation stamp (`GranaryFs::new`'s
     // own doc: distinct across remounts matters for e.g. NFS export).
@@ -4023,7 +4066,7 @@ fn writable_mount_attempt(
             &connection.tls_pins,
             connection.root_key.as_ref(),
         ),
-        cache_quota: DEFAULT_CACHE_QUOTA_BYTES,
+        cache_quota: args.cache_size.bytes(),
         reset_floor: args.reset_floor,
         policy: granary_vfs::AttrPolicy {
             uid: args.uid.unwrap_or(credentials.euid),
@@ -4051,6 +4094,7 @@ fn writable_mount_attempt(
     #[cfg(target_os = "linux")]
     let wire_handle = proof.wire_bytes();
     let attachment = proof.attach();
+    report_cache_size(log, attachment.backend.bundle_cache(), args.cache_size);
     #[cfg(target_os = "linux")]
     {
         let mut attachment = attachment;

@@ -5,6 +5,10 @@
 
 ## Unreleased
 
+`gran mount`, `gran cat`, and `gran publish` accept `--cache-size` to
+set the indexed object limit. The default is 10 GiB. Use `cache_size=` in
+the `mount.gran` option list. See [Choosing a cache size](operating-a-mount.md#choosing-a-cache-size).
+
 Read-only mounts prefetch manifest nodes during startup by default. This
 applies to `gran mount`, direct foreground invocations of `mount.gran`, the
 systemd mount unit, and `MountSession::open`. The temporary opt-outs are

@@ -8,6 +8,7 @@ mod mount_state;
 mod refusals;
 
 use super::*;
+use crate::cache_size::CacheSize;
 use crate::{
     admission::process_credentials, publication_report::hex, terminal::shell_command_args,
 };
@@ -357,6 +358,7 @@ fn args(dir: &Path) -> PublishArgs {
         tls_pins: Some(vec![[1; 32]]),
         direct_s3: false,
         cache_dir: None,
+        cache_size: CacheSize::default(),
         wire: None,
         json: false,
         mode: PublishMode::Auto,
@@ -1678,7 +1680,7 @@ async fn completion_winner_drives_cache_anchor_and_redisplay_without_writing_hin
     a.source = "-".into();
     let mut initial_cache = Cache::open(
         a.cache_dir.as_ref().unwrap(),
-        DEFAULT_CACHE_QUOTA_BYTES,
+        CacheSize::default().bytes(),
         &cache_origin(&a.endpoint, &[[1; 32]], Some(key.public_key())),
     )
     .unwrap();
@@ -1701,7 +1703,7 @@ async fn completion_winner_drives_cache_anchor_and_redisplay_without_writing_hin
     }
     let cache = Cache::open(
         a.cache_dir.as_ref().unwrap(),
-        DEFAULT_CACHE_QUOTA_BYTES,
+        CacheSize::default().bytes(),
         &cache_origin(&a.endpoint, &[[1; 32]], Some(key.public_key())),
     )
     .unwrap();
@@ -1728,7 +1730,7 @@ async fn excluded_old_winner_skips_cache_and_hint_and_keeps_higher_floor() {
     a.source = "-".into();
     let mut cache = Cache::open(
         a.cache_dir.as_ref().unwrap(),
-        DEFAULT_CACHE_QUOTA_BYTES,
+        CacheSize::default().bytes(),
         &cache_origin(&a.endpoint, &[[1; 32]], Some(key.public_key())),
     )
     .unwrap();
@@ -1742,7 +1744,7 @@ async fn excluded_old_winner_skips_cache_and_hint_and_keeps_higher_floor() {
     assert!(peer.hints.lock().unwrap().is_empty());
     let cache = Cache::open(
         a.cache_dir.as_ref().unwrap(),
-        DEFAULT_CACHE_QUOTA_BYTES,
+        CacheSize::default().bytes(),
         &cache_origin(&a.endpoint, &[[1; 32]], Some(key.public_key())),
     )
     .unwrap();
@@ -2176,7 +2178,14 @@ fn a_retained_publication_refused_by_legacy_mode_gives_the_recovery_command() {
     }
     // The saved publication can belong to another context than the one given,
     // and a cache folder can belong to another endpoint than the saved one.
-    let mut words = call_words(&["--cache-dir", "cache", "--expect-root", "none"]);
+    let mut words = call_words(&[
+        "--cache-dir",
+        "cache",
+        "--cache-size",
+        "20GiB",
+        "--expect-root",
+        "none",
+    ]);
     *words.iter_mut().find(|word| *word == "writer").unwrap() = "other".into();
     let call = parse_words(&words).unwrap();
     assert_ne!(scope(&call).unwrap(), Some(r.scope.clone()));
@@ -2184,6 +2193,7 @@ fn a_retained_publication_refused_by_legacy_mode_gives_the_recovery_command() {
     let retry = parse_words(&shell_command_args(&command, "publish")).unwrap();
     assert_eq!(scope(&retry).unwrap(), Some(r.scope));
     assert_eq!(retry.cache_dir, None);
+    assert_eq!(retry.cache_size, CacheSize::default());
     assert_eq!(retry.replace, Replace::Unstated);
 }
 
@@ -2308,7 +2318,7 @@ fn a_next_command_repeats_the_call_with_other_options() {
     let root_id = GrainId::of(b"root");
     let root = root_id.to_string();
     let named = ["--expect-root", root.as_str()];
-    let cache = ["--cache-dir", "a cache"];
+    let cache = ["--cache-dir", "a cache", "--cache-size", "20GiB"];
     let wire = [
         "--wire-snapshot",
         "a snapshot",
@@ -2374,6 +2384,7 @@ fn a_next_command_repeats_the_call_with_other_options() {
         &["--expect-root", "none"],
         &["--replace"],
         &cache,
+        &["--cache-size", "20GiB"],
         &["--wire-snapshot", "file"],
         &["--wire-run-id", "run"],
         &["--wire-role", "role"],
@@ -2673,7 +2684,7 @@ async fn degraded_cache_skips_winner_writes_but_keeps_landing_and_hint() {
     let origin = cache_origin(&a.endpoint, &[[1; 32]], Some(key.public_key()));
     let held = Cache::open(
         a.cache_dir.as_ref().unwrap(),
-        DEFAULT_CACHE_QUOTA_BYTES,
+        CacheSize::default().bytes(),
         &origin,
     )
     .unwrap();
@@ -2784,7 +2795,7 @@ async fn cache_admission_failure_is_advisory_and_hint_still_repairs() {
     a.cache_dir = Some(dir.0.join("cache"));
     let cache = Cache::open(
         a.cache_dir.as_ref().unwrap(),
-        DEFAULT_CACHE_QUOTA_BYTES,
+        CacheSize::default().bytes(),
         &cache_origin(&a.endpoint, &[[1; 32]], Some(key.public_key())),
     )
     .unwrap();

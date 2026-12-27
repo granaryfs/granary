@@ -85,12 +85,12 @@ head.
 ## The command
 
 ```
-gran mount <organization>/<volume> [mountpoint] [--cache-dir <path>] [--allow-other] [--seq N]
+gran mount <organization>/<volume> [mountpoint] [--cache-dir <path>] [--cache-size <size>] [--allow-other] [--seq N]
 
 gran mount <volume> <mountpoint>
   --endpoint <url> --pin sha256/...
   (--root-key ed25519:<64 hex> | --manifest-root <algo>:<hex> | --trust-server)
-  --cache-dir <path>
+  --cache-dir <path> [--cache-size <size>]
   [--seq N] [--uid N] [--gid N] [--allow-other] [--reset-floor] [--force]
   [--no-manifest-prefetch]
 
@@ -99,7 +99,7 @@ gran mount <volume> <mountpoint> --writable
   --endpoint <url> --pin sha256/... --root-key ed25519:<64 hex>
   --key-seed <existing-private-file> --store-dir <explicit-local-store>
   --client-cert <file> --client-key <private-file> --credential-context <principal-context>
-  --cache-dir <explicit-cache> [--commit-on-sync] [--reset-floor]
+  --cache-dir <explicit-cache> [--cache-size <size>] [--commit-on-sync] [--reset-floor]
   [--shutdown-bound <seconds>] [--uid N] [--gid N] [--force]
 ```
 
@@ -1508,6 +1508,62 @@ results. Two warm-cache sparse-read slowdowns are tracked in [#247].
 [#246]: https://github.com/granaryfs/granary/issues/246
 [#247]: https://github.com/granaryfs/granary/issues/247
 
+## Choosing a cache size
+
+The default is 10 GiB of indexed objects per cache directory. Set the limit
+to cover the content that is regularly reread, with room for manifest and
+lookup objects. For example, `gran mount example.com/tools --cache-size 20GiB`
+uses the volume card and its default cache directory. Plain-volume mounts,
+`gran cat`, and server-backed `gran publish` require `--cache-dir` when you
+set `--cache-size`. All mounts on the same disk draw from its free space.
+Add their limits when budgeting disk capacity.
+
+Use a whole number of bytes or a whole number immediately followed by
+`MiB` or `GiB`, with that capitalization. The inclusive range is
+**16,777,216 bytes (16 MiB)** to **17,524,406,870,024,074,035 bytes**.
+The minimum accommodates one object at the cache's 16 MiB read ceiling.
+The maximum leaves room in a 64-bit byte count for the largest possible
+5% filesystem reserve. Zero, an out-of-range size, an unknown unit, or a size
+without a cache directory on a command that needs one is a usage error
+(exit 2), before any connection.
+
+For `mount.gran`, add `cache_size=20GiB` to the comma-separated `-o` list.
+For the systemd unit, add `--cache-size 20GiB` to `GRAN_MOUNT_EXTRA`; the
+unit already supplies the cache directory. Startup reports the indexed
+bytes in use and the limit, for example
+`gran mount: Cache uses 1234 bytes, limit 21474836480 bytes.`
+
+The limit counts the bytes of file content and metadata objects named by the
+index. The index and its journal, stored roots, freshness records, lock and
+guard files, temporary writes, and objects left unindexed after a crash or
+failed unlink can use additional disk space. Unpublished changes live in the
+separate writable store. In addition to the limit, ordinary cache writes
+apply the filesystem free-space reserve, including for bookkeeping. The
+reserve is the larger of 1 GiB and 5% of capacity. On filesystems of 1 GiB or
+less, it is 5%. Setting a limit larger than the disk leaves this reserve in
+effect.
+
+The next writer opening the cache after a limit reduction evicts
+least-recently-used indexed objects before serving reads or publishing.
+For a full cache, startup can spend one filesystem unlink and index update
+per object evicted, plus journal writes and any index compactions. The
+number of objects and disk speed determine the time. A stop during eviction
+is safe: unlinked objects are cache misses, and the next writer can resume
+evicting. Stored roots, freshness records and unpublished changes stay.
+`gran verify` checks the remaining objects. With the writer lock held by
+another process, an opener that can proceed uses the cache read-only, skips
+the trim, and reports usage as unavailable. Mount modes that need to write a
+freshness floor still refuse a contended cache.
+
+The index also has a 64 MiB snapshot read bound (1,864,134 entries with
+the current format). A rebuild stops indexing objects at that bound and
+leaves excess files on disk. It can still serve them after verifying their
+hashes. Above the entry bound, a writer can also produce an oversized
+snapshot that the next writer has to rebuild. The byte limit does not
+budget space for unindexed files. Verified hits can adopt previously
+unindexed objects and temporarily raise indexed usage above the limit,
+until the next insert that needs space or the next writer open.
+
 ## The cache after a power cut
 
 The client does not wait for the disk after each object that it stores in its
@@ -2170,7 +2226,7 @@ signature and complete structure can be checked before it serves requests.
   supervisor such as systemd must keep it running.
 - **`mount.gran` runs in the foreground and needs `-o foreground`.** To install
   it, create `/sbin/mount.gran` as a symlink to `gran`.
-  It accepts `-o endpoint=`, `pin=`, `root_key=`, `cache_dir=`, `seq=`,
+  It accepts `-o endpoint=`, `pin=`, `root_key=`, `cache_dir=`, `cache_size=`, `seq=`,
   `uid=`, `gid=`, and bare `allow_other`, `foreground`, `reset_floor`,
   `force`, and `no_manifest_prefetch` ([#246]).
   It also accepts bare `ro`, `rw`, `defaults`, `_netdev`, `nofail`,

@@ -441,6 +441,7 @@ fn publish_refuses_set_id_credentials_before_opening_store_or_creating_seed() {
         tls_pins: None,
         direct_s3: false,
         cache_dir: None,
+        cache_size: CacheSize::default(),
         wire: None,
     };
 
@@ -661,8 +662,8 @@ fn pre_epoch_timestamps_floor_rather_than_negate() {
 /// to this row, not a silent drift.
 #[test]
 fn default_cache_quota_bytes_is_pinned_at_ten_gib() {
-    assert_eq!(DEFAULT_CACHE_QUOTA_BYTES, 10 * 1024 * 1024 * 1024);
-    assert_eq!(DEFAULT_CACHE_QUOTA_BYTES, 10_737_418_240);
+    assert_eq!(CacheSize::default().bytes(), 10 * 1024 * 1024 * 1024);
+    assert_eq!(CacheSize::default().bytes(), 10_737_418_240);
 }
 
 /// `--cache-dir` is OPTIONAL and LAST-WINS on `gran cat` — absent
@@ -678,6 +679,7 @@ fn parse_cat_accepts_cache_dir_and_is_absent_by_default() {
         "/tmp/a",
         "--cache-dir",
         "/tmp/b",
+        "--cache-size=20GiB",
     ]))
     .unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(
@@ -685,6 +687,7 @@ fn parse_cat_accepts_cache_dir_and_is_absent_by_default() {
         Some(PathBuf::from("/tmp/b")),
         "the LAST --cache-dir wins — one cache dir, and a repeat is a correction"
     );
+    assert_eq!(parsed.cache_size.bytes(), 20 * 1024 * 1024 * 1024);
 }
 
 /// `gran cat` takes a known value option attached, split on bytes: a native
@@ -728,11 +731,19 @@ fn parse_publish_accepts_cache_dir_and_is_absent_by_default() {
         .unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(none.cache_dir, None);
     let parsed = parse_publish(
-        &publish_argv(&["--pin", &a_pin(), "--cache-dir", "/tmp/store-cache"]),
+        &publish_argv(&[
+            "--pin",
+            &a_pin(),
+            "--cache-dir",
+            "/tmp/store-cache",
+            "--cache-size",
+            "16MiB",
+        ]),
         &|_| None,
     )
     .unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(parsed.cache_dir, Some(PathBuf::from("/tmp/store-cache")));
+    assert_eq!(parsed.cache_size.bytes(), 16 * 1024 * 1024);
 }
 
 /// **`--cache-dir` with `--direct-s3` is REFUSED** — the direct-S3

@@ -28,7 +28,7 @@
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::DirBuilderExt as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -2037,6 +2037,24 @@ fn cached_object_path(scratch: &ScratchDir, id: &GrainId) -> PathBuf {
     scratch.0.join("objects").join(fanout).join(&hex)
 }
 
+/// Every object file on disk, with its bytes.
+fn cached_objects(scratch: &ScratchDir) -> Vec<(PathBuf, Vec<u8>)> {
+    let entries = |dir: &Path| {
+        std::fs::read_dir(dir)
+            .unwrap_or_else(|e| panic!("{e}"))
+            .map(|entry| entry.unwrap_or_else(|e| panic!("{e}")).path())
+            .collect::<Vec<_>>()
+    };
+    entries(&scratch.0.join("objects"))
+        .iter()
+        .flat_map(|fanout| entries(fanout))
+        .map(|path| {
+            let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{e}"));
+            (path, bytes)
+        })
+        .collect()
+}
+
 /// Where `Cache` stores a root's raw bytes on disk (Roots section, same
 /// doc) — the 20-digit zero-padded leaf `cache.rs`'s own suite pins.
 fn cached_root_path(scratch: &ScratchDir, seq: u64) -> PathBuf {
@@ -3350,6 +3368,9 @@ async fn a_degraded_read_keeps_its_own_grains_over_quota() {
             } else {
                 body_a.len() + body_b.len() - 1
             } as u64;
+            // The open trims the index to the quota. The trimmed objects then
+            // return to disk without an index entry, as after a failed unlink.
+            let objects = cached_objects(&scratch);
             let mut cache = Cache::open_with_free_space(
                 &scratch.0,
                 quota,
@@ -3357,6 +3378,9 @@ async fn a_degraded_read_keeps_its_own_grains_over_quota() {
                 Box::new(FixedFreeSpace),
             )
             .unwrap_or_else(|e| panic!("{e}"));
+            for (path, bytes) in objects.iter().filter(|(path, _)| !path.exists()) {
+                std::fs::write(path, bytes).unwrap_or_else(|e| panic!("{e}"));
+            }
             let dead = FakeRemote::default();
             dead.go_down();
             let target = if whole_tree {

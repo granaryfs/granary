@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
-// @file-disposition-lines: 2478
+// @file-disposition-lines: 2489
 // @file-disposition: SPLIT — The crate root keeps argument parsing, ordinary command dispatch and the subjects not cut out as children. src/command.rs owns the command catalog and information requests. src/keys.rs holds private-key custody: the Ed25519 signing seed `gran publish` signs roots with, and its public sidecar. src/attach.rs holds the mount/umount attachment lifecycle, and its child src/attach/mount_table.rs holds the reading of the kernel's mount table. src/path_separation.rs holds the filesystem-separation refusals, which run before the store, cache or seed file they protect is created. src/admission.rs holds execution admission and the process-identity snapshot, and reaches no sibling. src/sink.rs holds the stderr sink with nonblocking admission and bounded confirmation for cat receipts, src/logging.rs the selection of log format, destination and filter and the destination the sink drains, and src/terminal.rs the direct terminal diagnostics. src/signals.rs holds the thread's signal mask, the wait for a blocked signal and the sending of one, for `gran explore` and a mount. src/support_bundle.rs owns live and offline bundle parsing, bounded assembly, live owner collection and private archive publication. The crate root's unit tests are out of line in src/tests.rs. An item several children share belongs to the subject whose invariant it implements, never to the count of its consumers. src/publication.rs owns publication selection, routing and coordinator dispatch; src/publication_report.rs owns typed publication results and their human/JSON rendering. src/recover.rs owns explicit writer recovery flags and its credential and key custody boundary. src/overlay_discard.rs owns discard selection and output; its reconcile child owns reconciliation routing. SIX subjects are still held in this file, each a candidate child at its own measured seam — origin, wire_snapshot, cat, thresh, harvest, verify; re-measure before deriving one, because every landing moves the spans. check-file-dispositions.sh reads this directive at every size, and the `@file-disposition-lines` assertion above is the half it can check; the subject sentences are maintained by hand. check-fsguard-sites.sh points maintainers at this directive for the remaining subjects, which is why it must move with the code.
 
 //! `gran` — the `GranaryFS` CLI. `gran thresh <file>` prints the grain
@@ -114,7 +114,9 @@ mod signals;
 // nothing about the sink itself.
 mod logging;
 
+mod cache_size;
 mod command;
+use cache_size::{CACHE_SIZE_REQUIRES_DIR, CacheSize};
 use command::profile;
 
 /// Build the CLI's log filter from a raw `RUST_LOG` value, WITHOUT writing
@@ -742,6 +744,7 @@ struct PublishArgs {
     /// rather than hidden. REFUSED together with `direct_s3`: the
     /// direct-S3 route has no endpoint/pin origin to bind a cache dir to.
     cache_dir: Option<PathBuf>,
+    cache_size: CacheSize,
     /// The wire-byte snapshot trio, or `None` in ordinary use.
     wire: Option<WireSnapshotArgs>,
 }
@@ -849,12 +852,6 @@ impl NoPinsRemedy {
     }
 }
 
-/// The CLI's quota POLICY default — 10 GiB.
-/// `Cache::open` takes the quota as a parameter, not an invariant of its
-/// own, so this figure belongs here rather than in `cache.rs`; its own
-/// literal-pinning test lives in this module's test suite.
-const DEFAULT_CACHE_QUOTA_BYTES: u64 = 10 * 1024 * 1024 * 1024;
-
 /// Bind the cache to the effective endpoint, the digest of its pin set
 /// and the digest of the publisher key, if any. A saved profile supplies
 /// all three inputs. A bare-volume read without `--root-key` omits the
@@ -912,6 +909,7 @@ fn parse_publish_checked(
     let mut pins: Option<Vec<SpkiPin>> = None;
     let mut direct_s3 = false;
     let mut cache_dir: Option<PathBuf> = None;
+    let mut cache_size = None;
     let mut wire_snapshot: Option<PathBuf> = None;
     let mut wire_run_id: Option<String> = None;
     let mut wire_role: Option<String> = None;
@@ -971,6 +969,7 @@ fn parse_publish_checked(
                 "--key-seed" => key_seed = Some(PathBuf::from(value()?)),
                 // LAST-WINS, like `--endpoint`: one cache dir, so a repeat is a correction.
                 "--cache-dir" => cache_dir = Some(PathBuf::from(value()?)),
+                "--cache-size" => cache_size = Some(CacheSize::parse(value()?)?),
                 // The wire-byte snapshot trio is checked together below.
                 "--wire-snapshot" => wire_snapshot = Some(PathBuf::from(value()?)),
                 "--wire-run-id" => wire_run_id = Some(as_string(value()?)?),
@@ -998,6 +997,9 @@ fn parse_publish_checked(
     }
     if let Some(error) = first_error {
         return Err(error);
+    }
+    if cache_size.is_some() && cache_dir.is_none() {
+        return Err(CACHE_SIZE_REQUIRES_DIR.into());
     }
     if mode.is_some() && direct_s3 {
         return Err("--publish-mode conflicts with --direct-s3".into());
@@ -1115,6 +1117,7 @@ fn parse_publish_checked(
         tls_pins: pins,
         direct_s3,
         cache_dir,
+        cache_size: cache_size.unwrap_or_default(),
         wire,
     };
     if matches!(
@@ -1506,6 +1509,7 @@ struct CatArgs {
     /// today's behaviour unchanged — no lookaside, no degraded fallback
     /// when the transport is down.
     cache_dir: Option<PathBuf>,
+    cache_size: CacheSize,
     /// The wire-byte snapshot trio, or `None` in ordinary use.
     wire: Option<WireSnapshotArgs>,
 }
@@ -1627,6 +1631,7 @@ fn parse_cat(args: &[OsString]) -> Result<CatArgs, String> {
     let mut seq: Option<u64> = None;
     let mut expected_root = None;
     let mut cache_dir: Option<PathBuf> = None;
+    let mut cache_size = None;
     let mut wire_snapshot: Option<PathBuf> = None;
     let mut wire_run_id: Option<String> = None;
     let mut wire_role: Option<String> = None;
@@ -1673,6 +1678,7 @@ fn parse_cat(args: &[OsString]) -> Result<CatArgs, String> {
                     // LAST-WINS, like `--endpoint`/`--root-key`: one cache
                     // dir, so a repeat is a correction.
                     "--cache-dir" => cache_dir = Some(PathBuf::from(value)),
+                    "--cache-size" => cache_size = Some(CacheSize::parse(value)?),
                     // The wire-byte snapshot trio's flags — see
                     // `wire_snapshot_args` for the all-or-nothing check.
                     "--wire-snapshot" => wire_snapshot = Some(PathBuf::from(value)),
@@ -1682,6 +1688,9 @@ fn parse_cat(args: &[OsString]) -> Result<CatArgs, String> {
                 }
             }
         }
+    }
+    if cache_size.is_some() && cache_dir.is_none() {
+        return Err(CACHE_SIZE_REQUIRES_DIR.into());
     }
     let wire = wire_snapshot_args(wire_snapshot, wire_run_id, wire_role)?;
     let [volume, path] = positional.as_slice() else {
@@ -1703,6 +1712,7 @@ fn parse_cat(args: &[OsString]) -> Result<CatArgs, String> {
         seq,
         expected_root,
         cache_dir,
+        cache_size: cache_size.unwrap_or_default(),
         wire,
     })
 }
@@ -2080,6 +2090,7 @@ fn cmd_cat(rest: &[OsString]) -> ExitCode {
     cmd_cat_with_credentials(&args, &credentials, &mut terminal::write_line)
 }
 
+/// Reads a file after credential admission, with an optional local cache.
 fn cmd_cat_with_credentials(
     args: &CatArgs,
     credentials: &ProcessCredentials,
@@ -2138,7 +2149,7 @@ fn cmd_cat_with_credentials(
             &connection.tls_pins,
             connection.root_key.as_ref(),
         );
-        match Cache::open(dir, DEFAULT_CACHE_QUOTA_BYTES, &origin) {
+        match Cache::open(dir, args.cache_size.bytes(), &origin) {
             Ok(c) => cache_guard.0 = Some(c),
             Err(e) => return cat_failure(using_profile, &e, report),
         }

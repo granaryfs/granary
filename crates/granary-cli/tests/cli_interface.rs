@@ -25,6 +25,38 @@ use granary_client::mount_test_fixture::{
     serve_mount_publication,
 };
 
+/// Invalid sizes, and sizes for commands without a default cache folder, are usage errors.
+#[test]
+fn cache_size_refusals_name_the_option_before_startup() {
+    for command in [
+        &["mount", "demo", "mountpoint"][..],
+        &["mount", "demo", "mountpoint", "--writable"],
+        &["cat", "demo", "file"],
+        &["cat", "demo@local", "file"],
+        &["publish", "store", "source", "demo"],
+    ] {
+        for options in [
+            &["--cache-size", "16MiB"][..],
+            &["--cache-size", "0", "--cache-dir", "cache"],
+            &["--cache-size", "16777215", "--cache-dir", "cache"],
+            &[
+                "--cache-size",
+                "17524406870024074036",
+                "--cache-dir",
+                "cache",
+            ],
+            &["--cache-size", "20GB", "--cache-dir", "cache"],
+        ] {
+            let args: Vec<_> = command.iter().chain(options).copied().collect();
+            let output = run(&args);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(2), "{args:?}: {stderr}");
+            assert!(stderr.contains("--cache-size"), "{args:?}: {stderr}");
+            assert!(output.stdout.is_empty(), "{args:?}");
+        }
+    }
+}
+
 #[test]
 fn attached_global_values_match_space_values() {
     for request in ["--help", "--version"] {
@@ -1121,7 +1153,7 @@ fn completion_scripts_and_queries_use_the_command_tree() {
         (
             "--cache",
             &["cat", "volume@local", "file"][..],
-            "--cache-dir\n",
+            "--cache-dir\n--cache-size\n",
         ),
         // A separate file value spelled like an option is not completed as
         // a file name (`./-x` is the spelling every parser accepts).
@@ -1145,7 +1177,7 @@ fn completion_scripts_and_queries_use_the_command_tree() {
         (
             "--cache",
             &["cat", "v", "p", "--wire-role", "r"][..],
-            "--cache-dir\n",
+            "--cache-dir\n--cache-size\n",
         ),
     ] {
         let mut args = vec!["completion", "--candidates", prefix];

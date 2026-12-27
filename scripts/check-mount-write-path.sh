@@ -23,6 +23,7 @@
 #   keys.rs: existing-seed loading, descriptor custody and sidecar validation;
 #   path_separation.rs: managed-path and protected-file separation;
 #   publish_config.rs: authenticated authority credential configuration.
+#   cache_size.rs: the cache size option and its bounds.
 #   client/signing_input.rs and writable_start.rs: shared custody and every
 #     admission/ownership/readiness callee, scanned whole without exclusions;
 #     writable_start/finish.rs: the start's finishing of an interrupted
@@ -91,7 +92,7 @@ PRODUCTION = {
     "command/explore/status.rs", "command/explore/tty.rs",
     "command/explore/picker.rs", "command/explore/picker/presentation.rs",
     "command/explore/verify.rs",
-"main.rs", "attach.rs", "attach/mount_table.rs", "admission.rs", "sink.rs", "terminal.rs", "logging.rs", "keys.rs", "path_separation.rs", "publish_config.rs", "signals.rs"}
+"main.rs", "attach.rs", "attach/mount_table.rs", "admission.rs", "sink.rs", "terminal.rs", "logging.rs", "keys.rs", "path_separation.rs", "publish_config.rs", "cache_size.rs", "signals.rs"}
 # Offline overlay, card and profile commands dispatch before logging setup, outside the mount path.
 OTHER_VERBS = {"overlay_discard.rs", "overlay_discard/reconcile.rs",
                "command/card.rs", "command/profile.rs",
@@ -122,7 +123,7 @@ TESTS = {
 
     "tests.rs", "attach/tests.rs", "support_bundle/tests.rs",
     "attach/tests/daemon_linux.rs", "attach/tests/bounded_unmount.rs", "attach/mount_table/tests.rs", "admission/tests.rs", "sink/tests.rs",
-    "keys/tests.rs", "path_separation/tests.rs", "publish_config/tests.rs",
+    "keys/tests.rs", "path_separation/tests.rs", "publish_config/tests.rs", "cache_size/tests.rs",
     "terminal/tests.rs", "signals/tests.rs", "publication/tests.rs",
     "publication/tests/finished.rs", "publication/tests/mount_state.rs", "publication/tests/refusals.rs",
     "publication_report/tests.rs", "recover/tests.rs", "recover/cut_files/tests.rs",
