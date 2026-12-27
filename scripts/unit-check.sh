@@ -29,7 +29,8 @@
 # --fixed-fixture: require exact walk counts for linux-container.sh's
 # two-node manifest fixture.
 #
-# Twelve cases, each printing its own `UNIT: <case> PASS`. Final line
+# Thirteen cases, each with its own `UNIT: <case> PASS` witness (case 12
+# can report SKIPPED on hosts without enforcing SELinux). Final line
 # `UNIT-CHECK: PASS`. Every negative proves the perturbation LANDED
 # before scoring the red it causes -- a probe that never applied prints
 # exactly like a probe that was survived.
@@ -1570,12 +1571,112 @@ c12_selinux_label() {
 }
 
 # ===========================================================================
-# Run every case in order. Static cases (9, 10) do not touch the unit at
+# Case 13 -- the systemd 219 drop-in and its main-unit directory settings.
+# ===========================================================================
+# Check the main unit's four directory settings and the drop-in's ordered directives.
+check_systemd_219_dropin() {
+  local unit="$1" dropin="$2" actual
+  if ! awk '
+    BEGIN {
+      want["CacheDirectory"] = "CacheDirectory=granary/%i"
+      want["CacheDirectoryMode"] = "CacheDirectoryMode=0700"
+      want["RuntimeDirectory"] = "RuntimeDirectory=granary-umount"
+      want["RuntimeDirectoryMode"] = "RuntimeDirectoryMode=0700"
+    }
+    /^[[:space:]]*\[/ {
+      service = ($0 ~ /^[[:space:]]*\[Service\][[:space:]]*$/)
+      next
+    }
+    service && /^[[:space:]]*(CacheDirectory|CacheDirectoryMode|RuntimeDirectory|RuntimeDirectoryMode)[[:space:]]*=/ {
+      key = $0
+      sub(/^[[:space:]]*/, "", key)
+      sub(/[[:space:]]*=.*/, "", key)
+      if ($0 != want[key]) bad = 1
+      seen[key]++
+    }
+    END {
+      for (key in want) if (seen[key] != 1) bad = 1
+      exit bad ? 1 : 0
+    }
+  ' "$unit"; then
+    echo 'main unit directory settings differ'
+    return 1
+  fi
+  actual="$(awk '!/^[[:space:]]*$/ && !/^[[:space:]]*[#;]/' "$dropin")" || return 1
+  if [ "$actual" != '[Service]
+Environment="CACHE_DIRECTORY=/var/cache/granary/%i"
+ExecStartPre=/usr/bin/install -d -m 0755 /var/cache/granary
+ExecStartPre=/usr/bin/install -d -m 0700 /var/cache/granary/%i
+RuntimeDirectory=
+ExecStartPre=/usr/bin/install -d -m 0700 /run/granary-umount' ]; then
+    echo 'drop-in directives differ'
+    return 1
+  fi
+  return 0
+}
+
+# Check the shipped files and prove the checker rejects each changed copy.
+c13_static_systemd_219_dropin() (
+  local dropin="$REPO_ROOT/packaging/gran-mount-systemd-219.conf"
+  local out setting replacement label
+  tmp="$(mktemp -d)"
+  trap 'rm -rf -- "$tmp"' EXIT
+  out="$tmp/result"
+
+  check_systemd_219_dropin "$UNIT_FILE" "$dropin" >"$out" \
+    || die "case13: shipped files failed the check: $(cat "$out")"
+  for setting in CacheDirectory CacheDirectoryMode RuntimeDirectory RuntimeDirectoryMode; do
+    case "$setting" in
+      CacheDirectory) replacement='granary-other/%i' ;;
+      RuntimeDirectory) replacement='granary-umount-other' ;;
+      *) replacement='0750' ;;
+    esac
+    sed "s|^$setting=.*|$setting=$replacement|" "$UNIT_FILE" >"$tmp/unit"
+    line_in_section "$tmp/unit" "$setting=$replacement" '[Service]' \
+      || die "case13: the $setting change did not land"
+    if check_systemd_219_dropin "$tmp/unit" "$dropin" >"$out"; then
+      die "case13: accepted changed $setting in the main unit"
+    fi
+    grep -qxF 'main unit directory settings differ' "$out" \
+      || die "case13: unexpected refusal for changed $setting: $(cat "$out")"
+  done
+
+  grep -vxF 'RuntimeDirectory=' "$dropin" >"$tmp/no-reset"
+  [ "$(wc -l <"$tmp/no-reset")" -eq "$(($(wc -l <"$dropin") - 1))" ] \
+    || die 'case13: the RuntimeDirectory reset deletion did not land'
+  local parent='ExecStartPre=/usr/bin/install -d -m 0755 /var/cache/granary'
+  local cache='ExecStartPre=/usr/bin/install -d -m 0700 /var/cache/granary/%i'
+  local control='ExecStartPre=/usr/bin/install -d -m 0700 /run/granary-umount'
+  awk -v parent="$parent" -v cache="$cache" '
+    $0 == parent { print cache; next }
+    $0 == cache { print parent; next }
+    { print }
+  ' "$dropin" >"$tmp/reordered"
+  [ "$(grep '^ExecStartPre=' "$tmp/reordered")" = "$(printf '%s\n' "$cache" "$parent" "$control")" ] \
+    || die 'case13: the pre-start reorder did not land'
+  cat "$dropin" >"$tmp/extra-line"
+  printf '%s\n' 'UMask=0077' >>"$tmp/extra-line"
+  line_in_section "$tmp/extra-line" 'UMask=0077' '[Service]' \
+    || die 'case13: the extra line did not land'
+
+  for label in no-reset reordered extra-line; do
+    if check_systemd_219_dropin "$UNIT_FILE" "$tmp/$label" >"$out"; then
+      die "case13: accepted the $label drop-in copy"
+    fi
+    grep -qxF 'drop-in directives differ' "$out" \
+      || die "case13: unexpected refusal for the $label drop-in copy: $(cat "$out")"
+  done
+  echo 'UNIT: systemd-219-dropin PASS'
+)
+
+# ===========================================================================
+# Run every case in order. Static cases (9, 10, 13) do not touch the unit at
 # all and can run any time; they run early since they are cheap and fast to
 # fail on.
 # ===========================================================================
 c9_lint
 c10_static_pins
+c13_static_systemd_219_dropin
 install_manifest_walk_dropin
 c1_visible_outside
 c3_stop

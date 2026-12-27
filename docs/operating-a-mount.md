@@ -1826,6 +1826,10 @@ Install:
    fails with `Unit gran-mount@.service not found` if you do:
    `install -m 0644 packaging/gran-mount@.service /etc/systemd/system/` then
    `systemctl daemon-reload`.
+   On a host with SELinux, run
+   `restorecon /etc/systemd/system/gran-mount@.service` before the reload. On
+   AlmaLinux 8.10, `install` gave the file a label that systemd may not read,
+   and `start` failed with the same `not found` message.
 4. Create the mountpoint as an existing, empty directory, and note that
    `GRAN_MOUNTPOINT` must be an ABSOLUTE path.
 
@@ -1843,8 +1847,10 @@ Install:
    `/srv/gran/<volume>` and keep every component root-owned and `0755`
    or tighter. Avoid `/tmp`, home directories and group- or world-writable
    directories for both commands.
-5. `systemctl enable --now gran-mount@<volume>`, then check it with the readiness
-   probe above — `systemctl is-active` alone is not readiness.
+5. On systemd 219, follow [RHEL 7 (systemd 219)](#rhel-7-systemd-219)
+   to install the drop-in and start the mount. Otherwise run
+   `systemctl enable --now gran-mount@<volume>`, then use the readiness probe
+   above — `systemctl is-active` alone is not readiness.
 
 The cache lives at **`/var/cache/granary/<volume>`**, mode 0700, created by
 systemd's `CacheDirectory=` and **persisting across restarts**. It holds the
@@ -1898,6 +1904,74 @@ To relocate the binary, drop in
 `Restart=` stays `no` on purpose: a daemon killed after the stop timeout leaves a
 disconnected mount at the mountpoint, and the next start refuses while that row
 exists, so restarting would only flap.
+
+### RHEL 7 (systemd 219)
+
+Install the optional drop-in on systemd 219. It creates the cache,
+sets `CACHE_DIRECTORY`, and keeps the shared control folder when a mount
+stops. From the repository root, run these commands as root after step 4.
+The example uses a volume named `tools`.
+
+```sh
+install -D -m 0644 packaging/gran-mount-systemd-219.conf /etc/systemd/system/gran-mount@.service.d/10-systemd-219.conf
+restorecon -R /etc/systemd/system/gran-mount@.service.d
+systemctl daemon-reload
+systemctl enable gran-mount@tools.service
+systemctl start gran-mount@tools.service
+```
+
+Skip `restorecon` on a host without SELinux.
+
+Use the readiness probe above. systemd 219 ignores `Type=exec`, so
+`start` can return 0 even when systemd could not run `gran`.
+
+The cache folders and `/run/granary-umount` must belong to root. The unit's
+capability limit prevents it from fixing a wrong owner. To move the cache,
+edit `CACHE_DIRECTORY` and both cache creation lines in the installed drop-in,
+then reload systemd. A second drop-in cannot replace just one
+`ExecStartPre=` line.
+
+On the tested systemd 219 build, the system call, architecture and address
+family limits have no effect because that build lacks seccomp. The settings
+that systemd reports as unknown also have no effect. Check the journal for
+those messages.
+
+After an upgrade to systemd 235 or later, check the main unit on a test host
+running the upgraded build, with two configured test volumes and no drop-in.
+Distributions can add features to older releases, so check what the build does.
+
+1. Start both mounts with fresh test caches. Use the readiness probe and
+   check that systemd created each cache at the expected path, owned by root
+   with mode 0700.
+   For each daemon, check that its `CACHE_DIRECTORY` is that path. For example,
+   as root for the `tools` volume, the first command must print `root 700`,
+   and the last one must return 0; it prints nothing.
+
+   ```sh
+   stat -c '%U %a' /var/cache/granary/tools
+   pid=$(systemctl show -p MainPID --value gran-mount@tools.service)
+   grep -zqxF 'CACHE_DIRECTORY=/var/cache/granary/tools' "/proc/$pid/environ"
+   ```
+
+2. Stop one test mount. Check that `stat -c '%U %a' /run/granary-umount`
+   still prints `root 700` and that `gran umount` of the other mount returns 0.
+3. Once those checks pass, stop the mounts on the upgraded host and run
+   the following as root. Before starting the mounts again, check that the
+   main unit will use the cache paths you intend, especially if you moved
+   the caches.
+
+   ```sh
+   rm /etc/systemd/system/gran-mount@.service.d/10-systemd-219.conf
+   systemctl daemon-reload
+   ```
+
+The manual mount test used the following versions. Tested does not mean supported.
+
+| Distribution | Kernel | systemd | FUSE |
+| --- | --- | --- | --- |
+| CentOS 7.9 | 3.10 | 219 | 2.9.2 |
+| AlmaLinux 8.10 | 4.18 | 239 | 2.9.7 |
+| Debian 13 | 6.12 | 257 | 3.17.2 |
 
 ### Wait for the disk with the store
 

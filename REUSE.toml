@@ -5,6 +5,8 @@ version = 1
 [[annotations]]
 path = ["**/*.md", ".gitignore", ".claude/**", ".vscode/**", ".github/**",
         "Cargo.lock", "docs/**", "supply-chain/**", "bench/results/**",
+        # Keep the systemd 219 drop-in as shipped, without a separate header.
+        "packaging/gran-mount-systemd-219.conf",
         "bench/datasets/**",
         # JSON cannot carry a comment header; the sibling .sh files do.
         "scripts/review/*.json",

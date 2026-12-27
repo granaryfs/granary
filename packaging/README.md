@@ -49,3 +49,5 @@ The package installs `gran` and `granary-server` under `/usr/bin` and the
 Apache-2.0 and AGPL-3.0 licence texts under `/usr/share/doc/granary`.
 Installation is passive. Starting the server and creating a trusted
 connection profile are separate user actions.
+
+For the optional systemd 219 mount drop-in, see [RHEL 7 (systemd 219)](../docs/operating-a-mount.md#rhel-7-systemd-219).
