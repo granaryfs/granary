@@ -2326,6 +2326,7 @@ REQUIRED_UNIT_SENTINELS=(
   'UNIT: hostile-instance-negative PASS'
   'UNIT: forbidden-directive-lint PASS'
   'UNIT: static-pins PASS'
+  'UNIT: systemd-219-dropin PASS'
   'UNIT: hostname-endpoint PASS'
 )
 check_unit_log_witnesses() {
@@ -4103,7 +4104,7 @@ cmd_self_test() {
   # NAMED -FN and says so here because of WHAT this drives --
   # unit_leak_check() DIRECTLY, never cmd_unit. A full cmd_unit run would
   # build the client binary in a container, boot a whole stack
-  # container on the VM's own network, and drive the twelve-case
+  # container on the VM's own network, and drive the thirteen-case
   # scripts/unit-check.sh remotely under sudo -- the same multi-minute
   # cost `./scripts/linux-container.sh unit` already pays as the systemd unit's own
   # decisive verification path (run separately, not duplicated here).
