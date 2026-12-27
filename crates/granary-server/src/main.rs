@@ -57,6 +57,7 @@
 #![deny(clippy::disallowed_types)]
 
 mod demo;
+mod loopback_identity;
 /// The integration tests' exclusive scratch guard: `scratch` claims a fresh
 /// directory with `mkdtemp`, and the guard removes only that directory when
 /// dropped, including on unwind. `tests/scratch_guard.rs` tests the guard.

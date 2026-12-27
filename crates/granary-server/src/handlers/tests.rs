@@ -162,6 +162,7 @@ use super::{
     put_meta, put_root, read_hint, seam_read_bound, validator, within_cap, write_hint,
 };
 use crate::admission::{Admitted, Conditionals, INGEST_UNPACKED_SUM_MAX, RequestHead, admit};
+use crate::honest_bin::honest_bin;
 use crate::policy::VerifyPolicy;
 use crate::seam_drivable::block_on;
 use crate::wire::{CacheControl, ContentType, ErrorToken, Outcome, Status};
@@ -1943,22 +1944,6 @@ fn no_response_ever_relays_a_store_key() {
 
 // -- §5.1's third duty: ingest verification, and its two profiles ----
 
-/// A bin a conforming packer emits: real grains, each frame
-/// addressed by its own id.
-fn honest_bin(grains: &[&[u8]]) -> Vec<u8> {
-    let mut codec = GrainCodec::new().unwrap_or_else(|e| panic!("{e}"));
-    let frames: Vec<PackedFrame> = grains
-        .iter()
-        .map(|grain| PackedFrame {
-            id: GrainId::of(grain),
-            frame: codec
-                .compress_grain(grain)
-                .unwrap_or_else(|e| panic!("{e}")),
-        })
-        .collect();
-    encode_bin(&frames).unwrap_or_else(|e| panic!("{e}"))
-}
-
 /// A DECODABLE bin whose frame headers declare a decompressed sum
 /// past the ingest limit — §13.4's verifying-profile-only row, and
 /// §9.2's witness.
@@ -2053,7 +2038,7 @@ fn ingest_verification_answers_both_section_13_5_profiles() {
     );
 
     // A DECODABLE bin whose grain is not what its index claims.
-    let mut lying = honest_bin(&[b"the first grain", b"the second grain"]);
+    let mut lying = honest_bin::<&[u8]>(&[b"the first grain", b"the second grain"]);
     let last = lying.len() - 1;
     lying[last] ^= 0xff;
     let lying_digest = digest_of_body(&lying);
@@ -2074,7 +2059,7 @@ fn ingest_verification_answers_both_section_13_5_profiles() {
 
     // The POSITIVE control, and it is what stops the two rows above
     // from passing against a check that refuses everything.
-    let good = honest_bin(&[b"the first grain", b"the second grain"]);
+    let good = honest_bin::<&[u8]>(&[b"the first grain", b"the second grain"]);
     let good_digest = digest_of_body(&good);
     let store = Fake::default();
     assert_eq!(

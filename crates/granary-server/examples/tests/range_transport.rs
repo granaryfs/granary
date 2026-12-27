@@ -213,6 +213,7 @@ assert row["lat_ms"] == dict(p50=None, p90=None, p99=None, max=None)
 assert row["tcp_scope"] == "network namespace"
 assert row["window"] == 2, row
 assert row["ok"] == 0 and sum(row["errors"].values()) == row["requests"] == 2
+assert row["connections"] is None
 if not sys.platform.startswith("linux"):
     assert row["cpu_ms"] == dict(server=None, client=None, verify=None)
 "#,

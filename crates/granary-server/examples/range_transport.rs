@@ -25,8 +25,9 @@
 //! do against a peer that never selects `h2`.
 //!
 //! **What it records per run:** the negotiated protocol of every
-//! response; distinct client connections (the local port from each
-//! response's `HttpInfo`) and network namespace TCP `ActiveOpens` and
+//! response; the distinct client ports that the responses arrived on, as
+//! `connections` (the local port from each response's `HttpInfo`; null if no
+//! response carried one); network namespace TCP `ActiveOpens` and
 //! `RetransSegs` deltas (including unrelated traffic); verified compressed and unpacked bytes;
 //! per-request latency (send to last body byte); wall time; and CPU time
 //! for the server, client and verifier threads, read from
@@ -79,8 +80,8 @@ use granary_core::hash::GrainId;
 use granary_core::rng::{Rng, SeededRng};
 use granary_net::accept::{AcceptConfig, ShutdownOutcome, serve};
 use granary_net::alpn::ALPN_HTTP11;
-use granary_net::pin::{PinnedServerVerifier, spki_digest};
-use granary_net::tls::{ClientAuth, client_tls_config, server_tls_config};
+use granary_net::pin::PinnedServerVerifier;
+use granary_net::tls::client_tls_config;
 use granary_server::{GrainService, json_string, quantile};
 use granary_store::backend::GranaryStore;
 use granary_store::codec::GrainCodec;
@@ -93,10 +94,13 @@ use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::{HttpConnector, HttpInfo};
 use hyper_util::rt::{TokioExecutor, TokioTimer};
 use object_store::memory::InMemory;
-use rustls_pki_types::PrivatePkcs8KeyDer;
 use tokio::net::TcpListener;
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::{mpsc, watch};
+
+#[path = "../src/loopback_identity.rs"]
+mod loopback_identity;
+use loopback_identity::loopback_identity;
 
 /// `HttpStore`'s stream and connection windows (`http_store.rs`
 /// `H2_STREAM_WINDOW` / `H2_CONN_WINDOW`), restated because they are
@@ -658,13 +662,12 @@ fn measure_run(
     }
     let mut versions: BTreeMap<String, usize> = BTreeMap::new();
     let mut errors: BTreeMap<String, usize> = BTreeMap::new();
-    let mut ports = BTreeSet::new();
+    let ports: BTreeSet<_> = outcomes.iter().filter_map(|o| o.local_port).collect();
+    // Without a response the ports are unknown, not absent.
+    let connections = (!ports.is_empty()).then_some(ports.len());
     for o in &outcomes {
         if let Some(v) = o.version {
             *versions.entry(format!("{v:?}")).or_insert(0) += 1;
-        }
-        if let Some(p) = o.local_port {
-            ports.insert(p);
         }
         if let Some(e) = &o.error {
             *errors.entry(e.clone()).or_insert(0) += 1;
@@ -693,7 +696,7 @@ fn measure_run(
         lat.len(),
         counts(&versions),
         counts(&errors),
-        ports.len(),
+        json_number(connections),
         json_number(delta(opens0, opens1)),
         json_number(delta(retrans0, retrans1)),
         json_number(goodput),
@@ -772,11 +775,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         .block_on(store.put_bin(id.digest(), bin))?;
 
     let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, args.port));
-    let identity = rcgen::generate_simple_self_signed(vec![Ipv4Addr::LOCALHOST.to_string()])?;
-    let cert = identity.cert.der().clone();
-    let pin = spki_digest(&cert)?;
-    let key = PrivatePkcs8KeyDer::from(identity.signing_key.serialize_der());
-    let tls = Arc::new(server_tls_config(vec![cert], key.into(), ClientAuth::None)?);
+    let (tls, pin) = loopback_identity()?;
+    let tls = Arc::new(tls);
     let url = format!("https://{addr}/bin/{digest}");
     let served = Served {
         addr,

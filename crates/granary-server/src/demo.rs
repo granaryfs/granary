@@ -21,16 +21,15 @@ use granary_core::sheaf::{SheafDoc, SheafOp, Timestamp, encode_sheaf};
 use granary_core::thresh::CHUNKER_SPEC;
 use granary_net::accept::AcceptConfig;
 use granary_net::connection_card::{ConnectionCard, ProfileName, encode};
-use granary_net::pin::spki_digest;
 use granary_net::secure_random::OsSecureRandom;
-use granary_net::tls::{ClientAuth, server_tls_config};
 use granary_server::{GrainService, serve_and_exit, shutdown_trigger, worker_threads};
 use granary_store::backend::GranaryStore;
 use granary_store::codec::GrainCodec;
 use granary_store::crypto::SigningKey;
 use object_store::memory::InMemory;
-use rustls_pki_types::PrivatePkcs8KeyDer;
 use tokio::net::TcpListener;
+
+use super::loopback_identity::loopback_identity;
 
 const ADDRESS: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 8443);
 const SAMPLE: &[u8] = b"Hello from Granary\n";
@@ -58,12 +57,7 @@ pub(super) fn run() -> Result<Infallible, Box<dyn Error>> {
         Ok::<_, io::Error>((listener, signal))
     })?;
 
-    let tls_identity = rcgen::generate_simple_self_signed(vec![ADDRESS.ip().to_string()])?;
-    let cert = tls_identity.cert.der().clone();
-    let pin = spki_digest(&cert)?;
-    let key = PrivatePkcs8KeyDer::from(tls_identity.signing_key.serialize_der());
-    let tls = Arc::new(server_tls_config(vec![cert], key.into(), ClientAuth::None)?);
-    drop(tls_identity);
+    let (tls, pin) = loopback_identity()?;
     let mut instance_id = [0; 16];
     OsSecureRandom::new().fill(&mut instance_id)?;
     let signer = SigningKey::generate()?.0;
@@ -93,7 +87,7 @@ pub(super) fn run() -> Result<Infallible, Box<dyn Error>> {
     serve_and_exit(
         runtime,
         listener,
-        tls,
+        Arc::new(tls),
         service,
         AcceptConfig::default(),
         async move {

@@ -2,30 +2,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use super::*;
+use crate::held_body::HeldBody;
 use std::future::{Future, poll_fn};
 use std::sync::atomic::AtomicBool;
-
-struct HeldBody {
-    polled: Arc<AtomicBool>,
-    released: Arc<AtomicBool>,
-}
-
-impl Body for HeldBody {
-    type Data = Bytes;
-    type Error = Infallible;
-
-    fn poll_frame(
-        self: Pin<&mut Self>,
-        _: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
-        self.polled.store(true, Ordering::SeqCst);
-        if self.released.load(Ordering::SeqCst) {
-            Poll::Ready(None)
-        } else {
-            Poll::Pending
-        }
-    }
-}
 
 #[tokio::test]
 async fn readback_releases_shared_permit_before_draining_request_body() {

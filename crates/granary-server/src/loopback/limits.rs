@@ -27,11 +27,10 @@ async fn read_statuses(server: &Loopback) -> [u16; 4] {
 /// is refused, and the end of the downloads frees everything.
 #[tokio::test]
 async fn small_answers_are_served_while_slow_downloads_hold_the_read_budget() {
-    const EXTENT: usize = 256 * 1024;
     const DOWNLOADS: usize = 3;
     /// Bin ranges may use exactly the three downloads' bytes of it.
     const BUDGET: u64 = 838_860;
-    assert_eq!(BUDGET - BUDGET / 16, (EXTENT * DOWNLOADS) as u64);
+    assert_eq!(BUDGET - BUDGET / 16, (WIDE_BIN * DOWNLOADS) as u64);
     let server = Loopback::bind(|store| {
         GrainService::for_test(
             store,
@@ -45,27 +44,17 @@ async fn small_answers_are_served_while_slow_downloads_hold_the_read_budget() {
         )
     })
     .await;
-    let bin = fill(7, EXTENT);
-    let target = target_for(&bin);
-    let digest = *GrainId::of(&bin).digest();
-    assert!(server.store.put_bin(&digest, bin).await.is_ok());
+    let (_bin, target) = plant_wide_bin(&*server.store, 0x71).await;
     assert_eq!(read_statuses(&server).await, [200; 4], "before");
 
     // Each response is larger than the client's flow-control window, and
     // the client never releases any of it.
-    let range = format!("bytes=0-{}", EXTENT - 1);
     let mut slow = Vec::new();
     for _ in 0..DOWNLOADS {
-        let mut client = server.h2().await;
-        let (response, _send) = client
-            .open("GET", &target, &[("range", &range)], true)
-            .await;
-        let response = await_head(response).await;
-        assert_eq!(response.status().as_u16(), 206, "premise: served");
-        slow.push((client, response));
+        slow.push(StalledRead::park(open_wide_read(&server, &target).await).await);
     }
     let held = server.service.read_budget().in_flight();
-    assert_eq!(held, (EXTENT * DOWNLOADS) as u64);
+    assert_eq!(held, (WIDE_BIN * DOWNLOADS) as u64);
     assert_eq!(read_statuses(&server).await, [200, 200, 200, 503], "during");
     drop(slow);
     for _ in 0..500 {
@@ -103,7 +92,7 @@ async fn paced_upload(server: &Loopback, bin: &[u8], span: Duration) -> u16 {
 #[tokio::test]
 async fn a_steady_upload_that_outlasts_the_accept_clock_is_stored() {
     let server = Loopback::start().await;
-    let bin = bin_of(&[fill(7, 1024 * 1024), fill(11, 1024 * 1024)]);
+    let bin = honest_bin(&[fill(7, 1024 * 1024), fill(11, 1024 * 1024)]);
     let objects = server.store.objects();
     let status = paced_upload(&server, &bin, WRITE_ACCEPT_MAX_WAIT * 2).await;
     assert_eq!((status, server.store.objects() - objects), (201, 1));

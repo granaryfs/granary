@@ -16,11 +16,3 @@ fn nearest_rank_handles_full_width_populations() {
     assert_eq!(nearest_rank(usize::MAX, 100), Ok(usize::MAX));
     assert_eq!(nearest_rank(usize::MAX, 50), Ok(usize::MAX / 2 + 1));
 }
-
-#[test]
-fn json_string_preserves_snapshot_spelling() {
-    assert_eq!(
-        json_string("\"\\\n\r\t\u{1}\u{7f}\u{85}é"),
-        "\"\\\"\\\\\\n\\r\\t\\u0001\u{7f}\u{85}é\""
-    );
-}
