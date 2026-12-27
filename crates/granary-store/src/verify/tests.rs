@@ -9,7 +9,7 @@
 //! workspace consumers (`granary-client`, `granary-server`,
 //! `granary-sim`), so the module's own tests move out of
 //! the parent file while it keeps its path and declares
-//! `#[cfg(test)] mod tests;` — the sibling-directory form.
+//! `#[cfg(test)] pub(crate) mod tests;` — the sibling-directory form.
 
 use super::{BinVerifyError, charge, declared_sum, verify_bin, verify_grains};
 use granary_core::binfmt::{PackedFrame, decode_bin, encode_bin};
@@ -28,7 +28,7 @@ fn codec() -> GrainCodec {
 
 /// A bin holding `grains`, each frame addressed by its own id — a
 /// bin a conforming packer emits.
-fn honest_bin(grains: &[Vec<u8>]) -> Vec<u8> {
+pub(crate) fn honest_bin(grains: &[Vec<u8>]) -> Vec<u8> {
     let mut codec = codec();
     let frames: Vec<PackedFrame> = grains
         .iter()
