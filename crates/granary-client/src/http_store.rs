@@ -37,16 +37,18 @@
 //! [`HttpStoreError`]: nothing has been asked of a store yet.
 
 use std::future::Future;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use crate::credential::ClientCredential;
-use crate::retry::{self, RetryClass};
+use crate::retry::{self, RetryClass, RetryJitter, retry_delay_ms};
+use crate::sync::{SyncRuntime as _, TokioSyncRuntime};
 use granary_core::binfmt::BIN_MAX_BYTES;
 use granary_core::binstore::BinStore;
 use granary_core::hash::{DIGEST_LEN, GrainId};
 use granary_core::netid::NetworkIdentity;
+use granary_core::rng::ProcessRng;
 use granary_core::rootstore::{
     HintRead, HintToken, RefusalKind, RootStore, RootStoreError, SEQ_KEY_DIGITS, filter_above,
     format_hint_body, parse_hint_body,
@@ -57,9 +59,9 @@ use granary_store::bounds::{META_MAX_BYTES, ROOT_MAX_BYTES};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper::header::{
-    CONTENT_RANGE, CONTENT_TYPE, ETAG, HeaderName, HeaderValue, IF_NONE_MATCH, RANGE,
+    CONTENT_RANGE, CONTENT_TYPE, ETAG, HeaderName, HeaderValue, IF_NONE_MATCH, RANGE, RETRY_AFTER,
 };
-use hyper::{Method, Request, Response, StatusCode};
+use hyper::{HeaderMap, Method, Request, Response, StatusCode};
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
@@ -648,6 +650,7 @@ pub struct HttpStore {
     wire: Arc<ResponseByteCounter>,
     head: crate::metrics::HeadRequests,
     metrics: Option<crate::ClientMetrics>,
+    upload_retry: Option<UploadRetry>,
 }
 
 impl crate::MountMetrics for HttpStore {
@@ -805,6 +808,7 @@ impl HttpStore {
             wire: Arc::new(ResponseByteCounter::new()),
             head: crate::metrics::HeadRequests::default(),
             metrics: None,
+            upload_retry: None,
         })
     }
 
@@ -886,7 +890,29 @@ impl HttpStore {
                 .as_ref()
                 .map_or_else(|| self.head.clone(), crate::ClientMetrics::head_requests),
             metrics,
+            upload_retry: None,
         }
+    }
+
+    /// Enables bounded retries for rate-limited bin and metadata PUTs. Calls
+    /// `on_wait` once, before the first wait.
+    ///
+    /// For the facade of one publication that uploads one object after another.
+    /// Nothing enforces that: uploads at the same time would share one budget.
+    /// A facade made from this one does not retry.
+    #[must_use]
+    pub fn with_upload_retry(mut self, on_wait: fn()) -> Self {
+        self.upload_retry = Some(UploadRetry::new(on_wait));
+        self
+    }
+
+    /// Returns the elapsed time without upload progress when the retry policy
+    /// stopped the publication, if it did.
+    #[must_use]
+    pub fn upload_retry_exhausted_after(&self) -> Option<Duration> {
+        self.upload_retry
+            .as_ref()
+            .and_then(UploadRetry::exhausted_after)
     }
 
     /// One head seam call started on this facade, counted before its deadline
@@ -1200,8 +1226,7 @@ impl HttpStore {
         read_capped(body, cap, &self.wire, self.metrics.as_ref()).await
     }
 
-    /// A `PUT` with the object's content type, answered by its status and
-    /// its `Granary-Error` token.
+    /// Sends a `PUT` and reads its status, error token and retry advice.
     ///
     /// The token is kept so a refusal reaches the caller as the HTTP answer
     /// it was (`PUT bin: 403 no-principal`) rather than as a bare status; it
@@ -1224,9 +1249,9 @@ impl HttpStore {
     /// but a human-facing summary.
     async fn put(
         &self,
-        url: Target,
+        url: &Target,
         content_type: &'static str,
-        bytes: Vec<u8>,
+        bytes: Bytes,
         seam: &'static str,
         policy: RetryPolicy,
     ) -> Result<PutAnswer, RootStoreError> {
@@ -1234,13 +1259,72 @@ impl HttpStore {
             .method(Method::PUT)
             .uri(url.as_str())
             .header(CONTENT_TYPE, content_type)
-            .body(Full::new(Bytes::from(bytes)))
+            .body(Full::new(bytes))
             .map_err(|e| RootStoreError::Backend(format!("request: {e}")))?;
         let resp = self.send(req, seam, policy).await?;
+        let status = resp.status();
+        let retry_after = if self.upload_retry.is_some() && status == StatusCode::TOO_MANY_REQUESTS
+        {
+            retry_after_header(resp.headers())
+        } else {
+            None
+        };
         Ok(PutAnswer {
-            status: resp.status(),
+            status,
             token: error_token(&resp).map(str::to_owned),
+            retry_after,
         })
+    }
+
+    /// Stores a content-addressed object, returning false when the key already exists.
+    ///
+    /// # Cancellation safety
+    /// A canceled wait starts no new PUT. An in-flight attempt may have stored
+    /// the object; its key and bytes are identical on resubmission.
+    async fn put_content(
+        &self,
+        url: Target,
+        content_type: &'static str,
+        bytes: Vec<u8>,
+        operation: &'static str,
+    ) -> Result<bool, RootStoreError> {
+        let size = bytes.len() as u64;
+        let mut bytes = Bytes::from(bytes);
+        let mut attempts = 1u32;
+        let retry = self.upload_retry.as_ref();
+        if let Some(retry) = retry {
+            retry.started();
+        }
+        loop {
+            let body = if retry.is_some() {
+                bytes.clone()
+            } else {
+                std::mem::take(&mut bytes)
+            };
+            let answer = under_seam_deadline(
+                operation,
+                size,
+                self.put(&url, content_type, body, operation, RetryPolicy::Idempotent),
+            )
+            .await?;
+            if matches!(answer.status, StatusCode::CREATED | StatusCode::OK) {
+                if let Some(retry) = retry {
+                    retry.stored();
+                }
+                return Ok(answer.status == StatusCode::CREATED);
+            }
+            // Waiting belongs to the publication. Each individual PUT still
+            // has its own seam deadline and builds a fresh checked request.
+            if let Some(retry) = retry
+                && answer.status == StatusCode::TOO_MANY_REQUESTS
+                && answer.token.as_deref() == Some("rate-limited")
+                && retry.wait(attempts, answer.retry_after).await
+            {
+                attempts = attempts.saturating_add(1);
+                continue;
+            }
+            return Err(answer.unmapped(operation));
+        }
     }
 
     /// `seam` and `policy` are forwarded to [`Self::send`]
@@ -1319,20 +1403,121 @@ fn endpoint_error(error: granary_net::endpoint::EndpointError) -> HttpStoreError
     }
 }
 
-/// A `PUT`'s answer: the status, and the `Granary-Error` token when the
-/// response carries exactly one ([`error_token`]).
+/// A `PUT`'s status, single `Granary-Error` token and retry advice. The advice
+/// is read only for a 429 on a facade that retries uploads.
 #[derive(Debug)]
 struct PutAnswer {
     status: StatusCode,
     token: Option<String>,
+    retry_after: Option<Duration>,
+}
+
+/// How long one publication may go without storing an object while the server
+/// limits its uploads. Long enough for a busy server's allowance to refill, and
+/// short enough that a server which always refuses cannot hold the store lock
+/// for ever. An attempt already in flight ends under its own seam deadline.
+pub const UPLOAD_PROGRESS_BUDGET: Duration = Duration::from_mins(5);
+
+/// Rate-limit retry state for one serial publication.
+#[derive(Debug)]
+struct UploadRetry {
+    on_wait: fn(),
+    state: Mutex<UploadRetryState>,
+}
+
+#[derive(Debug, Default)]
+struct UploadRetryState {
+    progress_at: Option<tokio::time::Instant>,
+    announced: bool,
+    exhausted_after: Option<Duration>,
+    rng: ProcessRng,
+}
+
+impl UploadRetry {
+    /// Starts a publication's upload policy with its one-time wait notice.
+    fn new(on_wait: fn()) -> Self {
+        Self {
+            on_wait,
+            state: Mutex::new(UploadRetryState::default()),
+        }
+    }
+
+    /// Starts measuring on the first PUT, after local preparation.
+    fn started(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .progress_at
+            .get_or_insert_with(|| TokioSyncRuntime.now());
+    }
+
+    /// Renews the budget on either a new or an already stored object.
+    fn stored(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .progress_at = Some(TokioSyncRuntime.now());
+    }
+
+    /// Returns the time without progress recorded when waiting stopped the upload.
+    fn exhausted_after(&self) -> Option<Duration> {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .exhausted_after
+    }
+
+    /// Waits until a retry is eligible. Returns false when none can start
+    /// within the budget, without waiting if that is already known.
+    ///
+    /// # Cancellation safety
+    /// Dropping the wait sends nothing and retains no request or lock.
+    async fn wait(&self, attempts: u32, retry_after: Option<Duration>) -> bool {
+        let (progress_at, retry_at, announce) = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let now = TokioSyncRuntime.now();
+            let progress_at = *state.progress_at.get_or_insert(now);
+            let elapsed = now.saturating_duration_since(progress_at);
+            let remaining = UPLOAD_PROGRESS_BUDGET.saturating_sub(elapsed);
+            let advice_ms =
+                u64::try_from(retry_after.unwrap_or_default().as_millis()).unwrap_or(u64::MAX);
+            let delay = retry_delay_ms(attempts, &mut state.rng, advice_ms, RetryJitter::Always)
+                .map(Duration::from_millis)
+                .filter(|delay| *delay < remaining);
+            let Some(retry_at) = delay.and_then(|delay| now.checked_add(delay)) else {
+                state.exhausted_after = Some(elapsed);
+                return false;
+            };
+            let announce = !std::mem::replace(&mut state.announced, true);
+            (progress_at, retry_at, announce)
+        };
+        if announce {
+            // Only a message: a failure to show it does not stop the upload.
+            let _ = TokioSyncRuntime.blocking(self.on_wait).await;
+        }
+        TokioSyncRuntime
+            .sleep(retry_at.saturating_duration_since(TokioSyncRuntime.now()))
+            .await;
+        // A slow notice or a late wake-up can still use up the budget.
+        let elapsed = TokioSyncRuntime
+            .now()
+            .saturating_duration_since(progress_at);
+        if elapsed < UPLOAD_PROGRESS_BUDGET {
+            return true;
+        }
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .exhausted_after = Some(elapsed);
+        false
+    }
 }
 
 impl PutAnswer {
     /// §8.1's totality rule for a `PUT` status the endpoint does not list:
     /// [`unmapped`], with the token named beside the status when there is
     /// one, so `403` + `no-principal` reads `PUT bin: 403 no-principal`.
-    /// It is the server's answer, never a transport failure, and nothing
-    /// retries it.
+    /// It is the server's answer, never a transport failure.
     fn unmapped(&self, endpoint: &'static str) -> RootStoreError {
         // A status [`unmapped`] types elsewhere keeps its variant; only the
         // unexpected-status answer gains the token.
@@ -1381,6 +1566,17 @@ fn error_token(resp: &Response<ResponseBody>) -> Option<&str> {
         return None;
     }
     first.to_str().ok()
+}
+
+/// Reads a single decimal `Retry-After`; any other form counts as absent,
+/// because the field only advises when to send again.
+pub(crate) fn retry_after_header(headers: &HeaderMap) -> Option<Duration> {
+    let mut values = headers.get_all(RETRY_AFTER).iter();
+    let value = values.next()?.to_str().ok()?;
+    if values.next().is_some() {
+        return None;
+    }
+    parse_u64_strict(value).map(Duration::from_secs)
 }
 
 /// Does this `404` carry the token that completes a SUCCESS mapping
@@ -1653,53 +1849,25 @@ pub(crate) async fn under_deadline<T>(
 }
 
 impl BinStore for HttpStore {
+    /// Puts a bin by digest, returning false if the bin already existed.
     async fn put_bin(
         &self,
         digest: &[u8; DIGEST_LEN],
         bytes: Vec<u8>,
     ) -> Result<bool, RootStoreError> {
-        // Transfer size: the request body length (the bytes this call
-        // actually sends).
-        let size = bytes.len() as u64;
-        under_seam_deadline("PUT bin", size, async {
-            let answer = self
-                .put(
-                    self.bin_url(digest),
-                    CT_BIN,
-                    bytes,
-                    "PUT bin",
-                    RetryPolicy::Idempotent,
-                )
-                .await?;
-            match answer.status {
-                StatusCode::CREATED => Ok(true),
-                StatusCode::OK => Ok(false),
-                _ => Err(answer.unmapped("PUT bin")),
-            }
-        })
-        .await
+        self.put_content(self.bin_url(digest), CT_BIN, bytes, "PUT bin")
+            .await
     }
 
+    /// Puts a volume's metadata by grain ID, returning false if it already existed.
     async fn put_meta(
         &self,
         volume: &str,
         id: &GrainId,
         bytes: Vec<u8>,
     ) -> Result<bool, RootStoreError> {
-        // Transfer size: the request body length.
-        let size = bytes.len() as u64;
-        under_seam_deadline("PUT meta", size, async {
-            let url = self.volume_url(volume, &format!("/meta/{id}"))?;
-            let answer = self
-                .put(url, CT_META, bytes, "PUT meta", RetryPolicy::Idempotent)
-                .await?;
-            match answer.status {
-                StatusCode::CREATED => Ok(true),
-                StatusCode::OK => Ok(false),
-                _ => Err(answer.unmapped("PUT meta")),
-            }
-        })
-        .await
+        let url = self.volume_url(volume, &format!("/meta/{id}"))?;
+        self.put_content(url, CT_META, bytes, "PUT meta").await
     }
 
     async fn get_meta(&self, volume: &str, id: &GrainId) -> Result<Vec<u8>, RootStoreError> {
@@ -1845,7 +2013,13 @@ impl RootStore for HttpStore {
             // above, as exercised by
             // `refused_stream_on_a_lying_server_converges_through_the_probe`.
             let answer = self
-                .put(url, CT_ROOT, bytes, "PUT root", RetryPolicy::CreateRoot)
+                .put(
+                    &url,
+                    CT_ROOT,
+                    bytes.into(),
+                    "PUT root",
+                    RetryPolicy::CreateRoot,
+                )
                 .await?;
             match answer.status {
                 StatusCode::CREATED => Ok(()),
@@ -1953,6 +2127,7 @@ impl RootStore for HttpStore {
         .await
     }
 
+    /// Writes the advisory hint for a volume under its own seam deadline.
     async fn write_hint(&self, volume: &str, seq: u64) -> Result<(), RootStoreError> {
         // Transfer size: the request body length, the same rule every
         // PUT on this seam uses — 20 bytes, always, but derived from the
@@ -1962,7 +2137,13 @@ impl RootStore for HttpStore {
         under_seam_deadline("PUT hint", size, async {
             let url = self.volume_url(volume, "/hint")?;
             let answer = self
-                .put(url, CT_HINT, body, "PUT hint", RetryPolicy::Idempotent)
+                .put(
+                    &url,
+                    CT_HINT,
+                    body.into(),
+                    "PUT hint",
+                    RetryPolicy::Idempotent,
+                )
                 .await?;
             match answer.status {
                 // ONE success status, `204`, whether or not a hint was

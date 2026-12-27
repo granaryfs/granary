@@ -205,6 +205,10 @@ A configured server seam requires the pair; authority publication also requires
 context. Every direct seam refuses explicit publisher trust, even singleton self
 trust. There is no fallback from retained recovery or a publication answer.
 
+`gran publish` waits and retries when the authority limits bin or metadata
+uploads, stopping at five minutes without upload progress or when the server
+asks it to wait longer than the time left.
+
 Selection happens under the original Store's exclusive lock before routing or
 source work. An ordinary invocation resumes the exact live record; a Complete
 record repeats reporting and advisory repair without another POST. Retained

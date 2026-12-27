@@ -13,6 +13,7 @@ use crate::overlay_store::{
     OverlayReadiness, OverlayStore, OwnershipPermission, OwnershipStatus, SelectedWriter,
 };
 use crate::publication_store::{PublicationStore, PublicationStoreError};
+use crate::retry::{RetryJitter, retry_delay_ms};
 use crate::store::{HistoryArea, Store};
 use granary_core::clock::Clock;
 use granary_core::intent::{
@@ -368,25 +369,6 @@ fn refused(reason: &'static str) -> CoordinationError {
     observe::op_failed(OperationKind::Session, refusal_class(reason));
     CoordinationError::Refused(reason)
 }
-/// When an unchanged resend after `attempts` dispatches may go: exponential
-/// backoff from 100 ms, with a 3.2 s maximum term and up to 100 ms of
-/// jitter, or the server's `Retry-After` if longer. `None` when that
-/// overflows the clock.
-fn retry_eligible(
-    time: u64,
-    attempts: u32,
-    rng: &mut impl Rng,
-    retry_after_ms: u64,
-) -> Option<u64> {
-    let attempts = attempts.min(6);
-    let delay = (100u64
-        .checked_shl(attempts.saturating_sub(1))
-        .unwrap_or(5000))
-    .min(5000)
-        + rng.below(101);
-    time.checked_add(delay.max(retry_after_ms))
-}
-
 pub(crate) fn clock_millis(time: Timestamp) -> Option<u64> {
     if !time.is_valid() {
         return None;
@@ -2320,7 +2302,9 @@ impl<P: OverlayIo> WritableStore<P> {
             let attempts = p
                 .ok_or_else(|| refused("IntentRequestNotRetained"))?
                 .attempts;
-            let eligible = retry_eligible(now(clock)?, attempts, rng, retry_after_ms)
+            let now = now(clock)?;
+            let eligible = retry_delay_ms(attempts, rng, retry_after_ms, RetryJitter::Backoff)
+                .and_then(|delay_ms| now.checked_add(delay_ms))
                 .ok_or_else(|| refused("IntentDeadlineOverflow"))?;
             let p = next
                 .pending
@@ -2398,9 +2382,12 @@ impl<P: OverlayIo> WritableStore<P> {
         {
             // Cap the candidate at expiry, including on calculation overflow;
             // a clock stepped back never brings eligibility earlier.
-            kept.eligible = retry_eligible(now(clock)?, kept.attempts, rng, retry_after_ms)
-                .map_or(kept.expires, |eligible| eligible.min(kept.expires))
-                .max(kept.eligible);
+            let now = now(clock)?;
+            kept.eligible =
+                retry_delay_ms(kept.attempts, rng, retry_after_ms, RetryJitter::Backoff)
+                    .and_then(|delay_ms| now.checked_add(delay_ms))
+                    .map_or(kept.expires, |eligible| eligible.min(kept.expires))
+                    .max(kept.eligible);
         }
         // Carry only markers already established by an earlier takeover. A
         // newly terminalized lower Register is not evidence of selection.

@@ -489,6 +489,10 @@ allows startup with unavailable write-principal lookups.
 | `GRANARY_AUTHORITY_CONTROLS` | no | complete tuple: publish submission refill, publish submission burst, byte refill, byte burst, in-flight cap; default `46,5,33554432,268435456,4` |
 | `GRANARY_AUTHORITY_ACCEPT_UNSUPPORTED_FILESYSTEM` | no | `true` lifts the filesystem-type refusals on the authority's directories; `false` or absent leaves them in force |
 
+`gran publish` waits and retries bin and metadata uploads refused by the
+authority's write limits, with a five-minute limit on time without upload
+progress.
+
 **All or nothing.** With the predicate, every required variable must be set and
 non-empty, and a configuration missing any refuses to start, naming each
 required variable as set or unset. Without the predicate, every fixed variable

@@ -43,8 +43,8 @@ use std::time::Duration;
 use granary_client::{
     AmbientNetwork, HttpStore, HttpStoreError, Policy, Prepared, PublishError, PublishRoute,
     ResolveError, ResolveTarget, RootVerifier, RouteError, SEAM_DEADLINE_BASE,
-    SEAM_FLOOR_RATE_BYTES_PER_SEC, Store, WritableAuthority, open_publish_route,
-    resolve_at_verified,
+    SEAM_FLOOR_RATE_BYTES_PER_SEC, Store, UPLOAD_PROGRESS_BUDGET, WritableAuthority,
+    open_publish_route, resolve_at_verified,
 };
 use granary_core::binfmt::BIN_MAX_BYTES;
 use granary_core::binstore::BinStore;
@@ -466,6 +466,206 @@ fn signed_root(key: &SigningKey) -> Vec<u8> {
         ..doc
     };
     root::encode_root(&doc).unwrap_or_else(|e| panic!("encode signed: {e}"))
+}
+
+/// A publication lands after resending a bin and metadata at the server's pace.
+#[tokio::test]
+async fn publication_retries_rate_limited_objects() {
+    use granary_client::{SyncRuntime as _, TokioSyncRuntime};
+    use hyper::header::RETRY_AFTER;
+    static NOTICES: AtomicUsize = AtomicUsize::new(0);
+
+    let received = Arc::new(Mutex::new(Vec::new()));
+    let peer = stub(answering({
+        let received = Arc::clone(&received);
+        move |request| {
+            if request.method == Method::GET {
+                return refusal(StatusCode::NOT_FOUND, Some("not-found"));
+            }
+            if request.path.ends_with("/hint") {
+                return refusal(StatusCode::NO_CONTENT, None);
+            }
+            let mut received = received.lock().unwrap();
+            if received.len() == 4 {
+                return refusal(StatusCode::CREATED, None);
+            }
+            received.push(TokioSyncRuntime.now());
+            if received.len().is_multiple_of(2) {
+                return refusal(StatusCode::OK, None);
+            }
+            let mut answer = refusal(StatusCode::TOO_MANY_REQUESTS, Some("rate-limited"));
+            // Each wait exceeds the per-PUT deadline. Both waits together
+            // exceed the progress budget, so 200 must renew that budget.
+            answer.headers_mut().insert(RETRY_AFTER, 160u64.into());
+            answer
+        }
+    }))
+    .await;
+    let remote = peer.store().with_upload_retry(|| {
+        NOTICES.fetch_add(1, Ordering::SeqCst);
+    });
+    warm_up(&remote).await;
+    tokio::time::pause();
+    let mut task = spawn(async move {
+        let prepared = prepare_trivial_tree(&remote, 22).await.unwrap();
+        let landed = granary_client::commit(&remote, prepared).await.unwrap();
+        assert_eq!(landed.seq, 1);
+        assert!(landed.hint_written);
+        assert_eq!(remote.upload_retry_exhausted_after(), None);
+    });
+    drive_to_completion(&mut task, Duration::from_secs(380)).await;
+    task.await.unwrap();
+    let received = received.lock().unwrap();
+    assert_eq!(received.len(), 4);
+    for attempts in received.chunks_exact(2) {
+        let [first, second] = attempts else {
+            unreachable!()
+        };
+        assert!(*second - *first >= Duration::from_secs(160));
+    }
+    let requests = peer.seen();
+    let uploads: Vec<_> = requests
+        .iter()
+        .filter(|request| request.method == Method::PUT)
+        .collect();
+    let [bin, bin_retry, meta, meta_retry, rest @ ..] = uploads.as_slice() else {
+        panic!("expected two PUTs per rate-limited object");
+    };
+    assert!(bin.path.starts_with("/bin/"));
+    assert!(meta.path.contains("/meta/"));
+    assert_eq!((&bin.path, &bin.body), (&bin_retry.path, &bin_retry.body));
+    assert_eq!(
+        (&meta.path, &meta.body),
+        (&meta_retry.path, &meta_retry.body)
+    );
+    assert!(rest.iter().any(|request| request.path.contains("/root/")));
+    assert_eq!(NOTICES.load(Ordering::SeqCst), 1);
+}
+
+/// Untyped 429s and other errors retain the single-attempt contract.
+#[tokio::test]
+async fn publication_retries_only_an_identified_429() {
+    static NOTICED: AtomicBool = AtomicBool::new(false);
+    for (status, token, duplicate, retry_enabled) in [
+        (429, None, false, true),
+        (429, Some("another-token"), false, true),
+        (429, Some("Rate-Limited"), false, true),
+        (429, Some("rate-limited"), true, true),
+        (503, Some("rate-limited"), false, true),
+        (403, Some("rate-limited"), false, true),
+        (429, Some("rate-limited"), false, false),
+    ] {
+        let peer = stub(answering(move |_| {
+            let mut answer = refusal(StatusCode::from_u16(status).unwrap(), token);
+            if duplicate {
+                answer
+                    .headers_mut()
+                    .append("granary-error", "rate-limited".parse().unwrap());
+            }
+            answer
+        }))
+        .await;
+        let mut store = peer.store();
+        if retry_enabled {
+            store = store.with_upload_retry(|| NOTICED.store(true, Ordering::SeqCst));
+        }
+        let error = guarded(store.put_bin(&DIGEST, b"bin".to_vec()))
+            .await
+            .unwrap_err();
+        if status == 403 {
+            assert!(matches!(
+                error,
+                RootStoreError::UnexpectedStatus { status: 403, .. }
+            ));
+        } else {
+            assert_eq!(
+                error,
+                RootStoreError::Unavailable {
+                    operation: "PUT bin",
+                    status
+                }
+            );
+        }
+        assert_eq!(store.upload_retry_exhausted_after(), None);
+        assert!(!NOTICED.load(Ordering::SeqCst));
+        assert_eq!(peer.seen().len(), 1);
+    }
+}
+
+/// A valid but enormous delay is refused without sleeping.
+#[tokio::test]
+async fn publication_refuses_an_upload_delay_beyond_the_budget() {
+    static NOTICED: AtomicBool = AtomicBool::new(false);
+    let peer = stub(answering(|_| {
+        let mut answer = refusal(StatusCode::TOO_MANY_REQUESTS, Some("rate-limited"));
+        answer
+            .headers_mut()
+            .insert(hyper::header::RETRY_AFTER, u64::MAX.into());
+        answer
+    }))
+    .await;
+    let store = peer
+        .store()
+        .with_upload_retry(|| NOTICED.store(true, Ordering::SeqCst));
+    assert_eq!(
+        guarded(store.put_bin(&DIGEST, b"bin".to_vec())).await,
+        Err(RootStoreError::Unavailable {
+            operation: "PUT bin",
+            status: 429
+        })
+    );
+    assert!(store.upload_retry_exhausted_after().is_some());
+    assert!(!NOTICED.load(Ordering::SeqCst));
+    assert_eq!(peer.seen().len(), 1);
+}
+
+/// Permanent rate limiting exhausts the upload window before a root PUT.
+#[tokio::test]
+async fn a_publication_with_no_upload_progress_never_puts_a_root() {
+    let peer = stub(answering(|request| {
+        if request.method == Method::GET {
+            return refusal(StatusCode::NOT_FOUND, Some("not-found"));
+        }
+        refusal(StatusCode::TOO_MANY_REQUESTS, Some("rate-limited"))
+    }))
+    .await;
+    let remote = peer.store().with_upload_retry(|| {});
+    warm_up(&remote).await;
+    tokio::time::pause();
+    let mut task = spawn(async move {
+        let result = match prepare_trivial_tree(&remote, 22).await {
+            Ok(prepared) => granary_client::commit(&remote, prepared).await,
+            Err(error) => Err(error),
+        };
+        assert!(
+            matches!(
+                result,
+                Err(PublishError::Remote(RootStoreError::Unavailable {
+                    operation: "PUT bin",
+                    status: 429,
+                }))
+            ),
+            "{result:?}"
+        );
+        let elapsed = remote.upload_retry_exhausted_after().unwrap();
+        // The clock also runs while an upload is on its way. That upload may end
+        // after the budget, but only under its own deadline.
+        let latest = UPLOAD_PROGRESS_BUDGET + SEAM_DEADLINE_BASE;
+        assert!((Duration::from_secs(296)..latest).contains(&elapsed));
+    });
+    drive_to_completion(&mut task, Duration::from_secs(370)).await;
+    task.await.unwrap();
+    let requests = peer.seen();
+    let mut puts = requests
+        .iter()
+        .filter(|request| request.method == Method::PUT)
+        .peekable();
+    let first = puts.next().unwrap();
+    assert!(first.path.starts_with("/bin/"));
+    assert!(puts.peek().is_some());
+    for put in puts {
+        assert_eq!((&put.path, &put.body), (&first.path, &first.body));
+    }
 }
 
 fn signing_key(seed: u8) -> SigningKey {
@@ -3882,6 +4082,13 @@ async fn h2_stub_prep() -> H2Stub {
 async fn prepared_for_a_trivial_tree(seed: u8) -> Prepared {
     let prep = h2_stub_prep().await;
     let prep_remote = prep.store();
+    prepare_trivial_tree(&prep_remote, seed)
+        .await
+        .unwrap_or_else(|e| panic!("prepare_from_manifest: {e}"))
+}
+
+/// Harvests the fixture's one-file tree and uploads it to the supplied peer.
+async fn prepare_trivial_tree(remote: &HttpStore, seed: u8) -> Result<Prepared, PublishError> {
     let scratch = Scratch::new();
     let store = scratch.store();
     let (manifest_root, harvest_stats) = granary_client::harvest(&scratch.source(), &store)
@@ -3893,7 +4100,7 @@ async fn prepared_for_a_trivial_tree(seed: u8) -> Prepared {
         nanos: 0,
     };
     granary_client::prepare_from_manifest(
-        &prep_remote,
+        remote,
         &store,
         manifest_root,
         harvest_stats,
@@ -3904,7 +4111,6 @@ async fn prepared_for_a_trivial_tree(seed: u8) -> Prepared {
         Policy::default(),
     )
     .await
-    .unwrap_or_else(|e| panic!("prepare_from_manifest: {e}"))
 }
 
 /// The constants are the behavioural row: the base is 45 seconds and the
