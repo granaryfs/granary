@@ -309,7 +309,6 @@ pub(super) const REFUSAL_GROUPS: &[(Option<BundleRefusal>, &[&str])] = &[
             "SyncDeadline",
             "WritableRecoveryRequired",
             "WritableStoreReplaced",
-            "adoption journal not clean",
             "base read missing",
             "base read type",
             "boundary capture context",

@@ -17,6 +17,8 @@ pub enum OverlayError {
     InjectedCrash,
     PendingShrink,
     PendingBoundary,
+    /// The live journal could not be proved clean for adoption.
+    AdoptionDeferred,
     /// The mount's shutdown has closed it to user mutations.
     MutationsClosed,
     Poisoned,
@@ -43,6 +45,7 @@ impl std::fmt::Display for OverlayError {
             Self::PendingBoundary => {
                 f.write_str("overlay boundary awaits detached handles or captures")
             }
+            Self::AdoptionDeferred => f.write_str("overlay refused: adoption journal not clean"),
             Self::MutationsClosed => f.write_str("overlay closed to mutations (EROFS)"),
             Self::Poisoned => f.write_str("overlay persistence poisoned"),
             Self::NoSpace => f.write_str("overlay cap exhausted (ENOSPC)"),

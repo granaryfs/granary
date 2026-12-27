@@ -781,14 +781,18 @@ listing is rewound. Each such call first asks the authority for its head. It
 waits at most 2 seconds for the answer and for the new view; past that, it is
 served on the view the mount already has, and the pickup completes in the
 background. A descriptor opened before the pickup keeps reading the version it
-opened. While the mount has local changes not yet published, a file open for
-writing, or a sync in progress, it does not pick up other writers' commits: it
-serves its own view until its own changes are committed, which happens within
-the commit delay above, five seconds at most from the first unpublished write,
-plus the commit itself, and that commit includes theirs. A writable descriptor
-held open, such as an editor's or a log's, therefore delays pickup until it
-closes. The first call that defers logs
-`mount.view` with `cause=adopted` and `outcome=deferred`. A head the mount
+opened. The mount serves its current view while it has unpublished changes,
+while any file is open for writing, while an open descriptor is using a local
+copy of an edited file, or while a sync or commit is still using the overlay.
+Even a descriptor open only for reading delays pickup if it uses that copy.
+An unreadable or inconsistent local journal also defers pickup when the mount
+checks whether the journal is clean.
+Unpublished changes go through the mount's own commit. The delays above apply
+to starting a commit, and an outage or refusal can delay publication. Once the
+last blocking descriptor closes and all the work settles, the next pickup can
+proceed. When the journal shows that the remaining copies hold no unpublished
+changes, pickup replaces the journal and removes the copies. The first call
+that defers logs `mount.view` with `cause=adopted` and `outcome=deferred`. A head the mount
 cannot verify or serve is refused with a `mount.view` warning, and the mount
 keeps serving its view. The same happens to a head whose tree is too large for
 the construction workspace. The mount counts the memory that one copy of the
@@ -847,7 +851,7 @@ long.
 `getfattr -n user.granary.view /mnt/vol`, answers `fresh:<seq>` or `stale:<seq>:<since>`. `<seq>` is the
 sequence number of the view the mount serves, and `<since>` is the Unix time, in seconds, when the unreachable
 state began. `fresh` means the last check reached the authority. It does not mean no newer commit exists: a mount
-with local changes or a file open for writing defers pickup as described above, and a head the mount refuses is
+can defer pickup as described above, and a head the mount refuses is
 logged. Reading the attribute does not itself check the authority. A mount that makes no such call reads
 `fresh` until one does. From that call the attribute can read `fresh` for up to 45 seconds more, before the
 state begins. To get a confirmed answer, mount with `--view strict`

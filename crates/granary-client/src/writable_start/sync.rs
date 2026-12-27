@@ -2084,16 +2084,15 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static> Wr
     /// Adopt `root`, a head another writer published, as this mount's view.
     /// `verdict` is the view rebuilt for it, or the refusal to decide on;
     /// `writers` says whether the adapter holds a write-capable descriptor.
-    /// Every check precedes the session's first write, its private floor
-    /// raise: the view open, the verdict, the adapter, the engine and the
-    /// mediator, the head against the pin, then the head against both
-    /// discovery floors, which the session's acceptance checks before it
-    /// writes. The checks hold until the commit: their writers are excluded
-    /// by engine admission and by the adapter gate with its slot present.
+    /// The view, verdict, adapter, engine, mediator and head are checked
+    /// before the session raises its private floor. Engine admission and
+    /// the adapter gate exclude writers until the commit. The replacement
+    /// compares the live journal to the proved bytes before clearing stage marks.
     ///
     /// # Errors
-    /// `Deferred` when the mount holds work of its own; `HeadRefused` for a
-    /// head it can never install; `KeptOpen` when nothing switched; `Closed`
+    /// `Deferred` when the mount holds work of its own or its live journal
+    /// cannot be proved clean; `HeadRefused` for a head it can never install;
+    /// `KeptOpen` when nothing switched; `Closed`
     /// when the view is closed: already, by an engine or store that cannot
     /// run the check, by an equivocating cached root, or by a commit that
     /// failed part way; `ClosedAfterLanding` when it is closed after the
@@ -2136,6 +2135,12 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static> Wr
         let commit = adoption.commit;
         self.switch_view(root, &previous, move || {
             commit(Arc::new(context), walk, entries)
+        })
+        .map_err(|error| match error {
+            ViewInstallError::KeptOpen(CoordinationError::Overlay(
+                OverlayError::AdoptionDeferred,
+            )) => Deferred,
+            error => error,
         })
     }
 

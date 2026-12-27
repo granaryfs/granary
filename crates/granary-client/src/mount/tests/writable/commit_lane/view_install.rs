@@ -359,7 +359,8 @@ struct Hooked {
 }
 
 struct TestHook {
-    mount: Arc<Mutex<Mount>>,
+    /// Weak, because the mount holds the engine that holds this hook.
+    mount: std::sync::Weak<Mutex<Mount>>,
     content: crate::MountSyncContent<Authority>,
     runtime: Arc<FastWaitRuntime>,
     engine: std::sync::Weak<CommitEngine>,
@@ -424,7 +425,7 @@ impl MountViewHook for TestHook {
                 }
                 Ok(change)
             });
-            let (mount, hooked) = (self.mount.clone(), self.hooked.clone());
+            let (mount, hooked) = (self.mount.upgrade().unwrap(), self.hooked.clone());
             let installed = self
                 .runtime
                 .blocking(move || {
@@ -474,7 +475,7 @@ impl MountViewHook for TestHook {
                 Ok(verdict) => verdict,
                 Err(error) => return (Err(error), Revocation::none()),
             };
-            let (mount, hooked) = (self.mount.clone(), self.hooked.clone());
+            let (mount, hooked) = (self.mount.upgrade().unwrap(), self.hooked.clone());
             let adopted = self
                 .runtime
                 .blocking(move || {
@@ -531,12 +532,29 @@ struct HookedMount {
 
 type Base = (GrainId, u64);
 
+/// Prepares an fsync of the open file `object`.
+fn prepare_file_sync(fixture: &HookedMount, object: u64) -> Box<dyn granary_fuse::MountSyncJob> {
+    use granary_fuse::{MountBackend as _, MountSyncRequest};
+
+    fixture
+        .mount()
+        .prepare_sync(MountSyncRequest::File {
+            object,
+            datasync: false,
+        })
+        .unwrap()
+}
+
 impl HookedMount {
     fn new() -> Self {
         Self::with_tree(Paths::new(), mounted_operation_tree())
     }
     /// The hooked mount over `tree`, published under `paths`.
     fn with_tree(paths: Paths, tree: PublishedTree) -> Self {
+        Self::from_engine_mount(EngineMount::with_tree(paths, tree))
+    }
+    /// Attach the view hook to an engine mount, including a restarted mount.
+    fn from_engine_mount(fixture: EngineMount) -> Self {
         let EngineMount {
             ready,
             engine,
@@ -546,7 +564,7 @@ impl HookedMount {
             metrics: _,
             tree,
             paths,
-        } = EngineMount::with_tree(paths, tree);
+        } = fixture;
         let mount = ready.attach().backend;
         let content = mount
             .sync_content(Arc::new(Authority::new(&tree, &state).with_publication()))
@@ -555,7 +573,7 @@ impl HookedMount {
         let hooked = Arc::new(Hooked::default());
         engine
             .set_view_hook(Arc::new(TestHook {
-                mount: mount.clone(),
+                mount: Arc::downgrade(&mount),
                 content,
                 runtime: engine.runtime_for_mount(),
                 engine: Arc::downgrade(&engine),
@@ -3248,21 +3266,8 @@ fn held_object_on_a_replaced_path_keeps_its_opened_content() {
 /// landing: the fsync's own hold outlives the open object.
 #[test]
 fn a_queued_fsync_on_an_object_a_landing_replaces_succeeds() {
-    use granary_fuse::{MountBackend as _, MountSyncRequest};
-    let sync = |fixture: &HookedMount, held| {
-        let (sent, completed) = std::sync::mpsc::channel();
-        fixture
-            .mount()
-            .prepare_sync(MountSyncRequest::File {
-                object: held,
-                datasync: false,
-            })
-            .unwrap()
-            .start(Box::new(move |result| {
-                let _ = sent.send(result);
-            }));
-        completed
-    };
+    use granary_fuse::MountBackend as _;
+
     let mut cases = 0;
     for closed in [false, true] {
         let fixture = HookedMount::new();
@@ -3293,7 +3298,7 @@ fn a_queued_fsync_on_an_object_a_landing_replaces_succeeds() {
                     .is_ok_and(|open| !open)
             };
             assert!(eventually(admission_closed), "premise: the commit captured");
-            let completed = sync(&fixture, held);
+            let completed = shutdown::start(prepare_file_sync(&fixture, held));
             drop(authority);
             (constructing.join().unwrap().unwrap(), completed)
         });
@@ -3318,7 +3323,7 @@ fn a_queued_fsync_on_an_object_a_landing_replaces_succeeds() {
             .ok();
         let registered = fixture.state.lock().unwrap().sends.len() - sends;
         let again = (!closed).then(|| {
-            sync(&fixture, held)
+            shutdown::start(prepare_file_sync(&fixture, held))
                 .recv_timeout(std::time::Duration::from_secs(10))
                 .ok()
         });

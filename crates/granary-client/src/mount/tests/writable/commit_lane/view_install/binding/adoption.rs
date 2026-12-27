@@ -6,6 +6,7 @@
 //! and closes, the install itself, and a restart after a cut at each step.
 
 use super::*;
+use crate::mount::tests::writable::commit_lane::{finish, shutdown};
 use crate::overlay_test_support::{get_bin_table, put_bin_table};
 use crate::sync::Adopted;
 use crate::writable_store::sync_engine::AdoptionHold;
@@ -18,9 +19,9 @@ fn outcome(result: &Result<Adopted, crate::CoordinationError>) -> String {
     format!("{result:?}")
 }
 
-/// What a refused or deferred adoption must leave as it found it: the pin,
-/// the mediator's base, the journal's bytes, the private floor and the
-/// cached root at the head's seq.
+/// What an adoption refused, or deferred before it accepts the root, leaves
+/// as it found it: the pin, the mediator's base, the journal's bytes, the
+/// private floor and the cached root at the head's seq.
 type Untouched = (
     Option<Base>,
     Option<Base>,
@@ -733,6 +734,549 @@ fn journal_scan(fixture: &HookedMount) -> granary_core::overlay_journal::Journal
     )
     .unwrap();
     granary_core::overlay_journal::scan_journal(&bytes).unwrap()
+}
+
+/// Publishing through an open descriptor leaves a copy that pickup retires
+/// after the descriptor closes.
+#[test]
+fn adoption_retires_a_published_stage_after_last_close() {
+    let fixture = HookedMount::new();
+    let object = fixture.dirty();
+    let lane = fixture.construct(70).unwrap();
+    assert!(landed(&fixture.drive(&lane, 80)));
+    let input = input(&fixture.tree, &fixture.paths);
+    assert_eq!(captured_staging(&fixture.paths, &input).len(), 1);
+    fixture.close(object);
+    let landed_file = fixture.read_path(b"f.txt").unwrap();
+    assert_eq!(landed_file, dirty_bytes());
+    let head = remote_head(&fixture, &landed_file);
+    let result = fixture.runtime.block_on(fixture.engine.adopt_head(head));
+    assert_eq!(outcome(&result), outcome(&Ok(Adopted::Installed)));
+    assert_eq!(journal_scan(&fixture).header.base_seq, head);
+    assert!(captured_staging(&fixture.paths, &input).is_empty());
+    assert_eq!(fixture.read_path(b"f.txt").unwrap(), landed_file);
+    assert_eq!(fixture.read_path(b"a/b/c/deep.txt").unwrap(), REMOTE_DEEP);
+}
+
+/// A reader of the stage delays pickup until the last descriptor closes.
+#[test]
+fn adoption_waits_for_the_last_reader_of_a_published_stage() {
+    use granary_fuse::MountBackend as _;
+
+    let fixture = HookedMount::new();
+    let writer = fixture.dirty();
+    let reader = fixture
+        .mount()
+        .overlay_open(&handler_path(b"f.txt"))
+        .unwrap()
+        .unwrap();
+    fixture.mount().prepare_object(reader).unwrap();
+    let lane = fixture.construct(70).unwrap();
+    assert!(landed(&fixture.drive(&lane, 80)));
+    let head = remote_head(&fixture, FOREIGN_CONTENT);
+    let adopt = || fixture.runtime.block_on(fixture.engine.adopt_head(head));
+    assert_eq!(outcome(&adopt()), outcome(&Ok(Adopted::Deferred)));
+    fixture.close(writer);
+    assert_eq!(outcome(&adopt()), outcome(&Ok(Adopted::Deferred)));
+    assert_eq!(
+        fixture.mount().read_object(reader, 0, 65_536),
+        Ok(dirty_bytes())
+    );
+    fixture.close(reader);
+    assert_eq!(outcome(&adopt()), outcome(&Ok(Adopted::Installed)));
+    assert_eq!(fixture.read_path(b"f.txt"), Ok(FOREIGN_CONTENT.to_vec()));
+}
+
+/// A queued fsync owns a lease after its descriptor closes. The landing
+/// keeps its stage, and a later fsync of the published file can finish too.
+#[test]
+fn adoption_waits_for_a_queued_fsync_and_resumes_after_fsync() {
+    use granary_fuse::MountBackend as _;
+
+    let fixture = HookedMount::new();
+    let object = fixture.dirty();
+    let job = prepare_file_sync(&fixture, object);
+    let lane = fixture.construct(70).unwrap();
+    fixture
+        .faults
+        .arm("sync.commit_wait", "before", 1, crate::FaultAction::Block);
+    let _resume = ResumeOnDrop(&fixture.faults);
+    let completed = shutdown::start(job);
+    shutdown::wait_fired(&fixture.faults, "sync.commit_wait", "before");
+    fixture.close(object);
+    assert!(landed(&fixture.drive(&lane, 80)));
+    let head = remote_head(&fixture, &dirty_bytes());
+    let adopt = || fixture.runtime.block_on(fixture.engine.adopt_head(head));
+    assert_eq!(outcome(&adopt()), outcome(&Ok(Adopted::Deferred)));
+    fixture.faults.resume();
+    assert_eq!(completed.recv_timeout(BOUND).unwrap(), Ok(()));
+
+    let reopened = fixture
+        .mount()
+        .overlay_open(&handler_path(b"f.txt"))
+        .unwrap()
+        .unwrap();
+    fixture.mount().prepare_object(reopened).unwrap();
+    let completed = shutdown::start(prepare_file_sync(&fixture, reopened));
+    assert_eq!(completed.recv_timeout(BOUND).unwrap(), Ok(()));
+    fixture.close(reopened);
+    assert!(eventually(|| fixture
+        .engine
+        .adoption_blocked()
+        .is_ok_and(|blocked| !blocked)));
+    assert_eq!(outcome(&adopt()), outcome(&Ok(Adopted::Installed)));
+    assert_eq!(fixture.read_path(b"f.txt"), Ok(dirty_bytes()));
+}
+
+/// A whole-tree publication can keep a renamed or detached stage for an
+/// open descriptor. Pickup waits for the descriptor and keeps the landed tree.
+#[test]
+fn adoption_retires_stages_held_through_a_published_rename_or_deletion() {
+    use granary_fuse::{MountBackend as _, OverlayMutation as M};
+
+    for rename in [false, true] {
+        let fixture = HookedMount::new();
+        let object = fixture.dirty();
+        let from = handler_path(b"f.txt");
+        let to = handler_path(b"renamed");
+        fixture
+            .mount()
+            .overlay_mutate(if rename {
+                M::Rename {
+                    from: &from,
+                    to: &to,
+                    no_replace: true,
+                }
+            } else {
+                M::Remove {
+                    path: &from,
+                    directory: false,
+                }
+            })
+            .unwrap();
+        fixture.runtime.block_on(async {
+            fixture
+                .engine
+                .publish_sync(
+                    crate::SyncTarget::Tree,
+                    crate::SyncOptions::default(),
+                    Entropy(80),
+                )
+                .wait()
+                .await
+                .unwrap();
+        });
+        let input = input(&fixture.tree, &fixture.paths);
+        assert_eq!(captured_staging(&fixture.paths, &input).len(), 1);
+        let head = publish_source(&fixture.tree, &fixture.runtime, |source| {
+            write_operation_source(source, &dirty_bytes());
+            if rename {
+                std::fs::rename(source.join("f.txt"), source.join("renamed")).unwrap();
+            } else {
+                std::fs::remove_file(source.join("f.txt")).unwrap();
+            }
+            std::fs::write(source.join("remote.txt"), FOREIGN_CONTENT).unwrap();
+        });
+        let adopt = || fixture.runtime.block_on(fixture.engine.adopt_head(head));
+        assert_eq!(outcome(&adopt()), outcome(&Ok(Adopted::Deferred)));
+        assert_eq!(
+            fixture.mount().read_object(object, 0, 65_536),
+            Ok(dirty_bytes())
+        );
+        // For the nameless copy, fsync can succeed after a write without
+        // appending a FileSynced record. seal_file returns no mark for it.
+        if !rename {
+            fixture
+                .mount()
+                .overlay_mutate(M::BoundWrite {
+                    object,
+                    offset: 0,
+                    bytes: b"nameless",
+                    append: false,
+                })
+                .unwrap();
+        }
+        let completed = shutdown::start(prepare_file_sync(&fixture, object));
+        assert_eq!(completed.recv_timeout(BOUND).unwrap(), Ok(()));
+        fixture.close(object);
+        assert!(eventually(|| fixture
+            .engine
+            .adoption_blocked()
+            .is_ok_and(|blocked| !blocked)));
+        assert_eq!(outcome(&adopt()), outcome(&Ok(Adopted::Installed)));
+        assert!(captured_staging(&fixture.paths, &input).is_empty());
+        assert_eq!(
+            fixture.read_path(b"f.txt"),
+            Err(granary_fuse::WriteError::Missing)
+        );
+        if rename {
+            assert_eq!(fixture.read_path(b"renamed"), Ok(dirty_bytes()));
+        }
+        assert_eq!(
+            fixture.read_path(b"remote.txt"),
+            Ok(FOREIGN_CONTENT.to_vec())
+        );
+    }
+}
+
+/// Each mutation after the landing defers pickup until it is published.
+#[test]
+#[expect(clippy::too_many_lines, reason = "one table of post-landing mutations")]
+fn adoption_defers_unpublished_work_beside_a_published_stage() {
+    use granary_fuse::{MountBackend as _, OverlayMutation as M};
+    use granary_vfs::NodeKind;
+
+    for case in [
+        "create",
+        "mkdir",
+        "write",
+        "other write",
+        "resize",
+        "regrow",
+        "rename",
+        "replace",
+        "delete",
+        "exec",
+    ] {
+        let fixture = HookedMount::new();
+        let object = fixture.dirty();
+        let lane = fixture.construct(70).unwrap();
+        assert!(landed(&fixture.drive(&lane, 80)), "{case}");
+        fixture.close(object);
+        let file = handler_path(b"f.txt");
+        let other = path_names(b"sub/g.txt");
+        let new = handler_path(b"new");
+        let mutate = |mutation| {
+            fixture.mount().overlay_mutate(mutation).unwrap();
+        };
+        match case {
+            "create" | "mkdir" => mutate(M::Create {
+                path: &new,
+                kind: if case == "create" {
+                    NodeKind::File
+                } else {
+                    NodeKind::Dir
+                },
+                exec: false,
+            }),
+            "write" | "other write" => mutate(M::Write {
+                path: if case == "write" { &file } else { &other },
+                offset: 0,
+                bytes: b"later",
+                append: false,
+            }),
+            "resize" | "regrow" => {
+                mutate(M::Setattr {
+                    path: &file,
+                    size: Some(3),
+                    exec: None,
+                });
+                if case == "regrow" {
+                    mutate(M::Setattr {
+                        path: &file,
+                        size: Some(FILE_CONTENT.len() as u64),
+                        exec: None,
+                    });
+                }
+            }
+            "rename" | "replace" => mutate(M::Rename {
+                from: &file,
+                to: if case == "rename" { &new } else { &other },
+                no_replace: false,
+            }),
+            "delete" => mutate(M::Remove {
+                path: &file,
+                directory: false,
+            }),
+            "exec" => mutate(M::Setattr {
+                path: &file,
+                size: None,
+                exec: Some(true),
+            }),
+            _ => unreachable!(),
+        }
+        let head = publish_source(&fixture.tree, &fixture.runtime, |source| {
+            write_operation_source(source, &dirty_bytes());
+            std::fs::write(source.join("remote.txt"), FOREIGN_CONTENT).unwrap();
+        });
+        let input = input(&fixture.tree, &fixture.paths);
+        let before = captured_records(&fixture.paths, &input);
+        let local = fixture.read_path(b"f.txt");
+        let result = fixture.runtime.block_on(fixture.engine.adopt_head(head));
+        assert_eq!(outcome(&result), outcome(&Ok(Adopted::Deferred)), "{case}");
+        assert_eq!(captured_records(&fixture.paths, &input), before, "{case}");
+        let lane = fixture.construct(90).unwrap();
+        assert!(landed(&fixture.drive(&lane, 91)), "{case}");
+        assert_eq!(fixture.pin().1, head + 1, "{case}");
+        assert_eq!(
+            fixture.read_path(b"remote.txt"),
+            Ok(FOREIGN_CONTENT.to_vec())
+        );
+        assert_eq!(fixture.read_path(b"f.txt"), local, "{case}");
+        match case {
+            "create" | "mkdir" => {
+                let kind = fixture.mount().overlay_path(&new).unwrap().node.kind;
+                assert_eq!(
+                    kind,
+                    if case == "create" {
+                        NodeKind::File
+                    } else {
+                        NodeKind::Dir
+                    }
+                );
+            }
+            "other write" => {
+                let bytes = fixture.read_path(b"sub/g.txt").unwrap();
+                assert!(bytes.starts_with(b"later"));
+            }
+            "regrow" => {
+                let mut expected = dirty_bytes();
+                expected[3..].fill(0);
+                assert_eq!(local, Ok(expected));
+            }
+            "rename" => assert_eq!(fixture.read_path(b"new"), Ok(dirty_bytes())),
+            "replace" => assert_eq!(fixture.read_path(b"sub/g.txt"), Ok(dirty_bytes())),
+            "exec" => assert!(fixture.mount().overlay_path(&file).unwrap().node.exec),
+            _ => {}
+        }
+    }
+}
+
+/// A complete frame lost after a second edit leaves a clean prefix, but
+/// pickup must preserve the staged edit.
+#[test]
+fn adoption_defers_when_the_journal_loses_a_complete_write() {
+    use granary_fuse::{MountBackend as _, OverlayMutation as M};
+
+    let fixture = HookedMount::new();
+    let object = fixture.dirty();
+    let lane = fixture.construct(70).unwrap();
+    assert!(landed(&fixture.drive(&lane, 80)));
+    fixture.close(object);
+    assert!(!fixture.engine.adoption_blocked().unwrap());
+    let head = remote_head(&fixture, &dirty_bytes());
+    let input = input(&fixture.tree, &fixture.paths);
+    let path = overlay_area(&fixture.paths, &input).join("journal");
+    let prefix = std::fs::read(&path).unwrap();
+    let scan = journal_scan(&fixture);
+    let before_edit = captured_staging(&fixture.paths, &input);
+    assert_eq!(before_edit.len(), 1);
+    fixture
+        .mount()
+        .overlay_mutate(M::Write {
+            path: &handler_path(b"f.txt"),
+            offset: 0,
+            bytes: b"later",
+            append: false,
+        })
+        .unwrap();
+    assert_eq!(
+        journal_scan(&fixture).state.next_seq(),
+        scan.state.next_seq() + 1
+    );
+    let edited = captured_staging(&fixture.paths, &input);
+    assert_eq!(edited.len(), 1);
+    assert_ne!(edited, before_edit);
+    std::fs::write(&path, &prefix).unwrap();
+
+    let result = fixture.runtime.block_on(fixture.engine.adopt_head(head));
+    assert_eq!(outcome(&result), outcome(&Ok(Adopted::Deferred)));
+    assert_eq!(std::fs::read(&path).unwrap(), prefix);
+    assert_eq!(captured_staging(&fixture.paths, &input), edited);
+}
+
+/// A change between the proof and the final comparison, also one that keeps
+/// the length, defers adoption without reporting an operation failure or
+/// changing the journal or stage.
+#[test]
+fn adoption_defers_when_the_proved_source_changes() {
+    use crate::overlay_test_support::write;
+    use granary_core::overlay_journal as journal;
+
+    for same_length in [false, true] {
+        let fixture = HookedMount::new();
+        let object = fixture.dirty();
+        let lane = fixture.construct(70).unwrap();
+        assert!(landed(&fixture.drive(&lane, 80)));
+        fixture.close(object);
+        let head = remote_head(&fixture, &dirty_bytes());
+        let input = input(&fixture.tree, &fixture.paths);
+        let path = overlay_area(&fixture.paths, &input).join("journal");
+        let mut changed = std::fs::read(&path).unwrap();
+        let scan = journal_scan(&fixture);
+        let staged = captured_staging(&fixture.paths, &input);
+        assert_eq!(staged.len(), 1);
+        let stage_id = scan.state.next_stage_id() - 1;
+        if same_length {
+            *changed.last_mut().unwrap() ^= 1;
+        } else {
+            changed.extend(
+                journal::encode_record(
+                    &scan.header,
+                    scan.state.next_seq(),
+                    &write(stage_id, 0, b"later"),
+                )
+                .unwrap(),
+            );
+            assert_eq!(
+                journal::scan_journal(&changed).unwrap().end,
+                journal::JournalEnd::Clean
+            );
+        }
+        fixture.faults.arm(
+            "overlay.replace.quiesced",
+            "before",
+            1,
+            crate::FaultAction::Block,
+        );
+        let events = Events::default();
+        let result = std::thread::scope(|threads| {
+            let _resume = ResumeOnDrop(&fixture.faults);
+            let adoption = threads.spawn(|| {
+                tracing::subscriber::with_default(events.subscriber(), || {
+                    fixture.runtime.block_on(fixture.engine.adopt_head(head))
+                })
+            });
+            shutdown::wait_until("the adoption reaches its final comparison", || {
+                !fixture.faults.fired().is_empty()
+            });
+            let written = std::fs::write(&path, &changed);
+            fixture.faults.resume();
+            written.unwrap();
+            adoption.join().unwrap()
+        });
+        assert_eq!(outcome(&result), outcome(&Ok(Adopted::Deferred)));
+        let failures = events.lines_of("op.failed");
+        assert!(failures.is_empty(), "{failures:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), changed);
+        assert_eq!(captured_staging(&fixture.paths, &input), staged);
+    }
+}
+
+/// A whole-tree sync's retained capture delays pickup even with no descriptor.
+#[test]
+fn adoption_waits_for_a_whole_tree_capture_of_the_published_stage() {
+    let fixture = HookedMount::new();
+    let object = fixture.dirty();
+    let mediator = fixture.mount().shared_mediator().clone();
+    let capture = mediator
+        .overlay_transaction(|overlay| overlay.seal_sync(crate::SyncTarget::Tree))
+        .unwrap();
+    fixture.close(object);
+    let lane = fixture.construct(70).unwrap();
+    assert!(landed(&fixture.drive(&lane, 80)));
+    let head = remote_head(&fixture, &dirty_bytes());
+    let adopt = || fixture.runtime.block_on(fixture.engine.adopt_head(head));
+    assert_eq!(outcome(&adopt()), outcome(&Ok(Adopted::Deferred)));
+    mediator
+        .with(|store| store.release_sync_boundary(&capture))
+        .unwrap();
+    assert_eq!(outcome(&adopt()), outcome(&Ok(Adopted::Installed)));
+    assert_eq!(fixture.read_path(b"f.txt"), Ok(dirty_bytes()));
+}
+
+/// A cut in adoption leaves a restartable published base. In particular,
+/// every cut before the directory sync leaves the staging file available.
+#[test]
+fn adoption_cuts_with_a_published_stage_restart_and_follow_later_heads() {
+    use crate::FaultAction::Crash;
+
+    for (seam, phase, renamed, unlinked) in [
+        ("fuse.view.install", "before_switch", false, false),
+        ("overlay.replace.quiesced", "before", false, false),
+        ("overlay.retire.mark_clear", "before", false, false),
+        ("overlay.retire.mark_clear", "after-sync", false, false),
+        ("overlay.replace.build", "before", false, false),
+        ("overlay.replace.build", "partial", false, false),
+        ("overlay.replace.build", "after", false, false),
+        ("overlay.replace.sync", "before", false, false),
+        ("overlay.replace.sync", "after", false, false),
+        ("overlay.replace.rename", "before", false, false),
+        ("overlay.replace.rename", "after", true, false),
+        ("overlay.replace.dir_sync", "before", true, false),
+        ("overlay.replace.dir_sync", "after", true, false),
+        ("overlay.replace.switched", "after", true, false),
+        ("overlay.retire.unlink", "before", true, false),
+        ("overlay.retire.unlink", "after-sync", true, true),
+        ("fuse.view.install", "after_switch", true, true),
+    ] {
+        let fixture = HookedMount::new();
+        let object = fixture.dirty();
+        let lane = fixture.construct(70).unwrap();
+        assert!(landed(&fixture.drive(&lane, 80)));
+        fixture.close(object);
+        let old = fixture.pin().1;
+        let head = remote_head(&fixture, &dirty_bytes());
+        fixture.faults.arm(seam, phase, 1, Crash);
+        let result = fixture.runtime.block_on(fixture.engine.adopt_head(head));
+        assert_ne!(outcome(&result), outcome(&Ok(Adopted::Installed)));
+        assert!(
+            fixture
+                .faults
+                .fired()
+                .iter()
+                .any(|f| f.name == seam && f.phase == phase)
+                || fixture
+                    .faults
+                    .sync_fired()
+                    .iter()
+                    .any(|f| f.name == seam && f.phase == phase),
+            "{seam}/{phase}: {result:?}"
+        );
+        assert_eq!(
+            journal_scan(&fixture).header.base_seq,
+            if renamed { head } else { old }
+        );
+        let HookedMount {
+            mount,
+            engine,
+            runtime,
+            paths,
+            tree,
+            state,
+            faults,
+            ..
+        } = fixture;
+        finish::stop_process(runtime, &faults, (mount, engine), &paths.store);
+        let input = input(&tree, &paths);
+        assert_eq!(
+            captured_staging(&paths, &input).is_empty(),
+            unlinked,
+            "{seam}/{phase}"
+        );
+        let ready = restart_publishing(&input, &tree, &state).unwrap();
+        assert!(
+            captured_staging(&paths, &input).is_empty(),
+            "{seam}/{phase}"
+        );
+        let fixture = HookedMount::from_engine_mount(EngineMount::attached(
+            ready,
+            state,
+            multi_thread(),
+            tree,
+            paths,
+        ));
+        assert_eq!(fixture.pin().1, head, "{seam}/{phase}");
+        assert_eq!(fixture.read_path(b"f.txt"), Ok(dirty_bytes()));
+        assert_eq!(
+            fixture.read_path(b"a/b/c/deep.txt"),
+            Ok(REMOTE_DEEP.to_vec())
+        );
+        let later = publish_source(&fixture.tree, &fixture.runtime, |source| {
+            write_operation_source(source, &dirty_bytes());
+            std::fs::write(source.join("later.txt"), FOREIGN_CONTENT).unwrap();
+        });
+        let result = fixture.runtime.block_on(fixture.engine.adopt_head(later));
+        assert_eq!(
+            outcome(&result),
+            outcome(&Ok(Adopted::Installed)),
+            "{seam}/{phase}"
+        );
+        assert_eq!(
+            fixture.read_path(b"later.txt"),
+            Ok(FOREIGN_CONTENT.to_vec())
+        );
+    }
 }
 
 /// A clean mount adopts the head another writer published over its own

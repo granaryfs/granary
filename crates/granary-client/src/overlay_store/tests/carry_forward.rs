@@ -7,6 +7,7 @@
 
 use super::*;
 use crate::overlay_store::replacement::{adoption_clean, clean_record};
+use crate::overlay_store::state::Stage;
 
 /// A head above the fixture's base, as a start would discover it.
 fn head() -> JournalHeader {
@@ -521,29 +522,97 @@ fn landed() -> Fixture {
     f
 }
 
-/// A replacement onto an adopted head refuses a journal that holds local
-/// work, before anything is written: one case per namespace or stage record
-/// kind appended to a landed journal, each with only the record its kind
-/// needs before it, and an open boundary. Each leaves the journal's bytes
-/// and no temporary. A journal of the landing's bookkeeping alone is
-/// replaced by the head's header. Case count 12.
+/// What a journal may hold about a leftover copy when a new head replaces it.
+/// A named copy must be the published file, unchanged by every record. The
+/// bytes of a copy without a name can change, because no path publishes them.
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one table of the record kinds over the same landed fixture"
-)]
+fn adoption_scan_accepts_only_copies_with_nothing_to_publish() {
+    use crate::overlay_test_support::{recreate, write};
+
+    let landed_content = GrainId::of(b"landed");
+    let bind = |name, size, content| Record::StageBind {
+        at: at(name),
+        cause: codec::BindCause::Rebind,
+        stage_id: 1,
+        staged_size: size,
+        base_content: content,
+    };
+    let named = || bind("f", 6, landed_content);
+    let nameless = || {
+        recreate(
+            None,
+            1,
+            Some(codec::RecreateAnchor {
+                content: landed_content,
+                size: 6,
+            }),
+        )
+    };
+    let truncate = |new_size| Record::Truncate {
+        stage_id: 1,
+        new_size,
+    };
+    let synced = |content, synced_size| Record::FileSynced {
+        stage_id: 1,
+        synced_size,
+        content,
+        generation: 21,
+        prepared_root: grain(2),
+    };
+    let rollback = Stage::new(1, None, 6, Some(landed_content)).rollback_record(1, 0);
+    let later = GrainId::of(b"later");
+    let cases = [
+        ("published copy", vec![named()], true),
+        ("another path", vec![bind("n", 6, landed_content)], false),
+        ("another size", vec![bind("f", 5, landed_content)], false),
+        ("another content", vec![bind("f", 6, later)], false),
+        ("same size", vec![named(), truncate(6)], true),
+        ("shorter", vec![named(), truncate(2)], false),
+        (
+            "shorter and back",
+            vec![named(), truncate(2), truncate(6)],
+            false,
+        ),
+        ("write", vec![named(), write(1, 0, b"x")], false),
+        ("rollback", vec![named(), rollback.clone()], false),
+        ("synced", vec![named(), synced(landed_content, 6)], true),
+        ("synced change", vec![named(), synced(later, 6)], false),
+        (
+            "synced shorter",
+            vec![named(), synced(landed_content, 5)],
+            false,
+        ),
+        ("nameless", vec![nameless()], true),
+        ("nameless write", vec![nameless(), write(1, 0, b"x")], true),
+        ("nameless shorter", vec![nameless(), truncate(2)], true),
+        ("nameless rollback", vec![nameless(), rollback], true),
+        ("nameless synced", vec![nameless(), synced(later, 6)], true),
+    ];
+    let f = landed();
+    let journal = f.io.bytes(&f.overlay.journal_path());
+    let scan = codec::scan_journal(&journal).unwrap();
+    for (case, records, expected) in cases {
+        let mut bytes = journal.clone();
+        for (seq, record) in (scan.state.next_seq()..).zip(&records) {
+            bytes.extend(codec::encode_record(&scan.header, seq, record).unwrap());
+        }
+        let (scan, clean) = crate::overlay_store::replacement::scan_adoption_clean(
+            &bytes,
+            &f.overlay.writer,
+            &f.overlay.history.base,
+        )
+        .unwrap_or_else(|| panic!("{case}: adoption scan failed"));
+        assert_eq!(scan.end, codec::JournalEnd::Clean, "{case}");
+        assert_eq!(clean, expected, "{case}");
+    }
+}
+
+/// Adoption defers without reporting a failure when a landed journal has
+/// unpublished records or an open boundary. The journal stays intact.
+#[test]
 fn replace_adopted_refuses_a_journal_with_unpublished_records() {
     let landed_content = GrainId::of(b"landed");
-    let recreate = Record::RecreateFile {
-        at: None,
-        exec: false,
-        stage_id: 1,
-        anchor: Some(codec::RecreateAnchor {
-            content: landed_content,
-            size: 6,
-        }),
-    };
-    let cases: Vec<(&str, Vec<Record>)> = vec![
+    let cases: [(&str, Vec<Record>); 7] = [
         (
             "create",
             vec![Record::Create {
@@ -560,28 +629,6 @@ fn replace_adopted_refuses_a_journal_with_unpublished_records() {
                 staged_size: 6,
                 base_content: landed_content,
             }],
-        ),
-        (
-            "write extent",
-            vec![
-                recreate.clone(),
-                Record::WriteExtent {
-                    stage_id: 1,
-                    offset: 0,
-                    length: 1,
-                    check: codec::extent_check(1, 0, b"x"),
-                },
-            ],
-        ),
-        (
-            "truncate",
-            vec![
-                recreate.clone(),
-                Record::Truncate {
-                    stage_id: 1,
-                    new_size: 2,
-                },
-            ],
         ),
         (
             "move",
@@ -618,71 +665,55 @@ fn replace_adopted_refuses_a_journal_with_unpublished_records() {
             }],
         ),
         (
-            "file synced",
-            vec![
-                recreate.clone(),
-                Record::FileSynced {
-                    stage_id: 1,
-                    synced_size: 6,
+            "recreate file",
+            // The shared recreate fixture sets exec for a named file.
+            vec![Record::RecreateFile {
+                at: Some(at("n")),
+                exec: false,
+                stage_id: 1,
+                anchor: Some(codec::RecreateAnchor {
                     content: landed_content,
-                    generation: 21,
-                    prepared_root: grain(2),
-                },
-            ],
+                    size: 6,
+                }),
+            }],
         ),
-        ("recreate file", vec![recreate.clone()]),
     ];
-    let mut observed = Vec::new();
-    for (case, records) in &cases {
+    let assert_deferred = |case: &str, mut f: Fixture| {
+        let before = f.io.bytes(&f.overlay.journal_path());
+        let base = f.overlay.base.clone();
+        let log = LogBytes::default();
+        let result = tracing::subscriber::with_default(log.subscriber(), || {
+            f.overlay
+                .replace_adopted(&mut f.store, &f.owner, grain(9), 3, base)
+        });
+        assert!(
+            matches!(result, Err(OverlayError::AdoptionDeferred)),
+            "{case}: {result:?}"
+        );
+        assert!(log.lines_of("op.failed").is_empty(), "{case}");
+        assert_eq!(f.io.bytes(&f.overlay.journal_path()), before, "{case}");
+        assert!(!has_temporary(&f), "{case}");
+    };
+    for (case, records) in cases {
         let mut f = landed();
-        for record in records {
+        for record in &records {
             f.overlay
                 .append(record)
                 .unwrap_or_else(|error| panic!("{case}: premise, {record:?} appends: {error}"));
         }
-        let before = f.io.bytes(&f.overlay.journal_path());
-        let base = f.overlay.base.clone();
-        let result = f
-            .overlay
-            .replace_adopted(&mut f.store, &f.owner, grain(9), 3, base);
-        observed.push((
-            *case,
-            result.err().map(|error| error.to_string()),
-            f.io.bytes(&f.overlay.journal_path()) == before,
-            has_temporary(&f),
-        ));
+        assert_deferred(case, f);
     }
-    {
-        let mut f = landed();
-        f.overlay
-            .capture_boundary(&mut f.store, &f.owner)
-            .and_then(|capture| {
-                f.overlay
-                    .record_boundary(&mut f.store, &f.owner, capture, grain(3), [7; 16])
-            })
-            .unwrap();
-        let before = f.io.bytes(&f.overlay.journal_path());
-        let base = f.overlay.base.clone();
-        let result = f
-            .overlay
-            .replace_adopted(&mut f.store, &f.owner, grain(9), 3, base);
-        observed.push((
-            "open boundary",
-            result.err().map(|error| error.to_string()),
-            f.io.bytes(&f.overlay.journal_path()) == before,
-            has_temporary(&f),
-        ));
-    }
-    let refused = Some(OverlayError::refused("adoption journal not clean").to_string());
-    let mut expected: Vec<_> = cases
-        .iter()
-        .map(|(case, _)| (*case, refused.clone(), true, false))
-        .collect();
-    expected.push(("open boundary", refused, true, false));
-    assert_eq!(
-        observed, expected,
-        "(case, refusal, journal bytes unchanged, temporary left)"
-    );
+    let mut f = landed();
+    let capture = f.overlay.capture_boundary(&mut f.store, &f.owner).unwrap();
+    f.overlay
+        .record_boundary(&mut f.store, &f.owner, capture, grain(3), [7; 16])
+        .unwrap();
+    assert_deferred("open boundary", f);
+}
+
+/// Adoption reduces a journal holding only landing bookkeeping to a new header.
+#[test]
+fn replace_adopted_keeps_counters_from_a_clean_journal() {
     let mut f = landed();
     let records = codec::scan_journal(&f.io.bytes(&f.overlay.journal_path())).unwrap();
     let base = f.overlay.base.clone();
@@ -715,5 +746,39 @@ fn replace_adopted_refuses_a_journal_with_unpublished_records() {
         ),
         "control: bookkeeping alone is replaced by the head's header"
     );
-    assert_eq!(observed.len() + 1, 12);
+}
+
+/// A failed read at the final comparison remains an I/O error and leaves the source intact.
+#[test]
+fn replace_adopted_preserves_a_final_journal_read_error() {
+    let mut f = landed();
+    let path = f.overlay.journal_path();
+    let before = f.io.bytes(&path);
+    {
+        let mut model = f.io.0.lock().unwrap();
+        model.fail = Some("read");
+        model.fail_path = Some(path.clone());
+        model.fail_skip = 1; // The proof reads the journal before the final comparison.
+        model.fail_error = Some(io::Error::from(io::ErrorKind::PermissionDenied));
+    }
+    let base = f.overlay.base.clone();
+    let log = LogBytes::default();
+    let result = tracing::subscriber::with_default(log.subscriber(), || {
+        f.overlay
+            .replace_adopted(&mut f.store, &f.owner, grain(9), 3, base)
+    });
+    assert!(
+        matches!(&result, Err(OverlayError::Io(error)) if error.kind() == io::ErrorKind::PermissionDenied),
+        "{result:?}"
+    );
+    let failures = log.lines_of("op.failed");
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(
+        failures
+            .iter()
+            .all(|line| line.contains("\"class\":\"io\"")),
+        "{failures:?}"
+    );
+    assert_eq!(f.io.bytes(&path), before);
+    assert!(!has_temporary(&f));
 }

@@ -306,9 +306,7 @@ fn root_at(stopped: &Stopped, runtime: &tokio::runtime::Runtime, seq: u64) -> Op
         .map(|bytes| GrainId::of(&bytes))
 }
 
-/// Stop the fixture's process as a crash or an ended shutdown would leave
-/// it: its runtime stops without running another step, a blocked fault is
-/// released into nothing, and every holder of the store lets it go.
+/// Stop the engine mount and retain its inputs for restart.
 fn stop(fixture: EngineMount) -> Stopped {
     let EngineMount {
         ready,
@@ -320,14 +318,24 @@ fn stop(fixture: EngineMount) -> Stopped {
         paths,
         ..
     } = fixture;
+    stop_process(runtime, &faults, (engine, ready), &paths.store);
+    Stopped { tree, paths, state }
+}
+
+/// Shut down the runtime, release blocked faults and fixture owners, and
+/// wait until the existing store lock can be acquired without repairs.
+pub(super) fn stop_process(
+    runtime: tokio::runtime::Runtime,
+    faults: &crate::FaultControl,
+    store_owners: impl Sized,
+    store: &Path,
+) {
     runtime.shutdown_background();
     faults.resume();
-    drop(engine);
-    drop(ready);
+    drop(store_owners);
     wait_until("the stopped process lets the store go", || {
-        Store::open(&paths.store).is_ok()
+        Store::open_existing(store).is_ok()
     });
-    Stopped { tree, paths, state }
 }
 
 /// Run shutdown, permit an observation or persisted test change after its

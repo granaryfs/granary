@@ -82,6 +82,11 @@ impl Stage {
         }
     }
 
+    /// Whether an open handle or a capture still holds this stage.
+    pub(super) fn is_held(&self) -> bool {
+        self.handles > 0 || !self.captures.is_empty()
+    }
+
     /// Fold a write, truncate, rollback or sync of this stage.
     pub(super) fn fold(&mut self, record: &Record) -> Result<(), OverlayError> {
         let replaced = replaced_range(record)?;

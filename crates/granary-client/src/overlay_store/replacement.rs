@@ -13,6 +13,7 @@ use super::{
     local_content::LocalContent,
     point,
     recovery::{RollbackReport, remove_journal_temporary},
+    state::Stage,
     sync_step, write_step,
 };
 use crate::RejectionProof;
@@ -66,8 +67,9 @@ enum ImageSource {
     Landing,
     /// The removal of one rejected boundary, with its non-landing evidence.
     Rejected(u64, [u8; 16], Option<RejectionProof>, bool),
-    /// A header-only journal on the verified base `proof` names.
-    Adopted,
+    /// A header-only journal on the verified base `proof` names, with the
+    /// proved source bytes when replacing a live journal.
+    Adopted(Option<Vec<u8>>),
     RecoveredSuffix(RecoveredSuffix),
 }
 
@@ -261,7 +263,7 @@ impl<P: OverlayIo> OverlayStore<P> {
         let mut held = BTreeSet::new();
         let mut clean = BTreeMap::new();
         for (&id, stage) in &self.namespace.stages {
-            if stage.handles > 0 || !stage.captures.is_empty() {
+            if stage.is_held() {
                 held.insert(id);
             }
             if let Some(mark) = stage.mark
@@ -570,21 +572,89 @@ impl<P: OverlayIo> OverlayStore<P> {
         }
         result
     }
-    #[expect(
-        clippy::too_many_lines,
-        reason = "the quiesced switch keeps ordering and poison transitions together"
-    )]
     /// Installs a validated replacement with any rollback waiting for that settlement.
     fn install_plan(
         &mut self,
-        plan: ReplacementPlan,
+        mut plan: ReplacementPlan,
         content: &mut impl ContentSource,
     ) -> Result<ViewChange, OverlayError> {
         if self.journal.lock().map_err(Self::lock_error)?.header != plan.original {
             return Err(OverlayError::refused("stale replacement plan"));
         }
         self.verify_reconciliation(&plan.reconciliation)?;
-        // Replay left a file whose cut operation waits for the commit that this
+        let proved = match &mut plan.source {
+            ImageSource::Adopted(proved) => proved.take(),
+            _ => None,
+        };
+        let live_adoption = proved.is_some();
+        let (old, cut) = match proved {
+            Some(bytes) => (bytes, None),
+            None => self.prepare_replacement_source()?,
+        };
+        let result = match &plan.source {
+            ImageSource::Rejected(boundary, publication, no_write, fenced) => build_rejected(
+                &old,
+                &self.base,
+                *boundary,
+                *publication,
+                no_write.as_ref(),
+                *fenced,
+                &self.writer,
+            ),
+            ImageSource::Landing => self.landing_image(&old, &plan.proof, &plan.reconciliation),
+            ImageSource::Adopted(_) => build_adopted(&old, &plan.proof, &self.writer),
+            ImageSource::RecoveredSuffix(suffix) => self.recovered_image(&old, &plan.proof, suffix),
+        };
+        let mut image = self.rebuilt_image(result)?;
+        let current = self.namespace.clone();
+        if matches!(plan.source, ImageSource::Adopted(_)) {
+            image.retired.extend(current.stages.keys().copied());
+        }
+        let (mut view_change, stale_marks) =
+            self.prepare_replacement_view(&plan, &current, &mut image)?;
+        let rolled_back = match &cut {
+            Some(cut) => Some((cut.stage_id, image.roll_back(cut)?)),
+            None => None,
+        };
+        let old_scan = codec::scan_journal(&old)
+            .map_err(|_| OverlayError::refused("replacement source scan"))?;
+        if image.scan.state.next_stage_id() != old_scan.state.next_stage_id()
+            || image.scan.state.highest_generation() != old_scan.state.highest_generation()
+        {
+            return Err(OverlayError::refused("replacement final counters"));
+        }
+        let pending = self.switch_replacement_journal(&image, &old, &stale_marks, live_adoption)?;
+        view_change.modified = view_change
+            .retired
+            .keys()
+            .filter_map(|inode| Some((*inode, self.modified(*inode)?)))
+            .collect();
+        self.settle_installed_image(
+            image,
+            plan.proof.entries,
+            pending,
+            &plan.source,
+            content,
+            "overlay.retire.unlink",
+        )?;
+        if !matches!(plan.source, ImageSource::Rejected(..)) {
+            self.refusals = crate::local_report::RefusalWarningLimit::default();
+            self.path_refusals = crate::local_report::RefusalWarningLimit::default();
+        }
+        if let Some((id, report)) = rolled_back
+            && let Err(e) = self.report_rollback(id, report, true)
+        {
+            self.poison();
+            return Err(e);
+        }
+        Ok(view_change)
+    }
+
+    /// Keeps held stage references in the source journal and reads it for replacement.
+    fn prepare_replacement_source(
+        &mut self,
+    ) -> Result<(Vec<u8>, Option<CutOperation>), OverlayError> {
+        // Replay can leave a cut operation waiting for the commit that this
         // plan settles. A store that has served holds none.
         let (read, cut) = if self.served {
             (None, None)
@@ -593,14 +663,13 @@ impl<P: OverlayIo> OverlayStore<P> {
             let cut = cut_operation::find(&bytes, &self.base)?;
             (Some(bytes), cut)
         };
-        // Open handles/captures must retain their backing stage even with no dirty
-        // suffix. An ordinary same-size truncate gives the suffix a stage reference
-        // without changing bytes, names, the captured root or the v1 encoding.
+        // A same-size truncate gives the suffix a reference to a held stage
+        // without changing bytes, names or the captured root.
         let held: Vec<_> = self
             .namespace
             .stages
             .iter()
-            .filter(|(_, s)| s.handles > 0 || !s.captures.is_empty())
+            .filter(|(_, stage)| stage.is_held())
             .map(|(id, s)| (*id, s.size))
             .collect();
         self.completion_credit = (self.namespace.stages.len() as u64).saturating_mul(122);
@@ -619,25 +688,16 @@ impl<P: OverlayIo> OverlayStore<P> {
             Some(bytes) if !appends => bytes,
             _ => self.journal_bytes()?,
         };
-        let result = match &plan.source {
-            ImageSource::Rejected(boundary, publication, no_write, fenced) => build_rejected(
-                &old,
-                &self.base,
-                *boundary,
-                *publication,
-                no_write.as_ref(),
-                *fenced,
-                &self.writer,
-            ),
-            ImageSource::Landing => self.landing_image(&old, &plan.proof, &plan.reconciliation),
-            ImageSource::Adopted => build_adopted(&old, &plan.proof, &self.writer),
-            ImageSource::RecoveredSuffix(suffix) => self.recovered_image(&old, &plan.proof, suffix),
-        };
-        let mut image = self.rebuilt_image(result)?;
-        let current = self.namespace.clone();
-        if matches!(plan.source, ImageSource::Adopted) {
-            image.retired.extend(current.stages.keys().copied());
-        }
+        Ok((old, cut))
+    }
+
+    /// Preserves the replacement's live inode and stage state and collects stale marks.
+    fn prepare_replacement_view(
+        &mut self,
+        plan: &ReplacementPlan,
+        current: &Namespace,
+        image: &mut Image,
+    ) -> Result<(ViewChange, Vec<u64>), OverlayError> {
         // Only a landing has a capture; a rejected proof carries the base,
         // and an adopted one the head's entries.
         let captured: BTreeMap<_, _> = if matches!(plan.source, ImageSource::Landing) {
@@ -650,7 +710,7 @@ impl<P: OverlayIo> OverlayStore<P> {
         } else {
             BTreeMap::new()
         };
-        let mut view_change = match image.namespace.preserve_inodes(&current, &captured) {
+        let view_change = match image.namespace.preserve_inodes(current, &captured) {
             Ok(view_change) => view_change,
             Err(error) => {
                 if matches!(error, OverlayError::Poisoned) {
@@ -691,56 +751,39 @@ impl<P: OverlayIo> OverlayStore<P> {
                 }
             }
         }
-        let rolled_back = match &cut {
-            Some(cut) => Some((cut.stage_id, image.roll_back(cut)?)),
-            None => None,
-        };
-        let old_scan = codec::scan_journal(&old)
-            .map_err(|_| OverlayError::refused("replacement source scan"))?;
-        if image.scan.state.next_stage_id() != old_scan.state.next_stage_id()
-            || image.scan.state.highest_generation() != old_scan.state.highest_generation()
-        {
-            return Err(OverlayError::refused("replacement final counters"));
-        }
+        Ok((view_change, stale_marks))
+    }
+
+    /// Checks the final source, durably switches the journal and updates its live state.
+    /// Returns whether the installed journal holds completion obligations.
+    fn switch_replacement_journal(
+        &mut self,
+        image: &Image,
+        old: &[u8],
+        stale_marks: &[u64],
+        live_adoption: bool,
+    ) -> Result<bool, OverlayError> {
         let next = self.area.join("journal.next");
         let existing = self
             .io
             .length(&next)?
             .ok_or_else(|| OverlayError::refused("replacement temporary missing"))?;
         self.admit_image(existing, image.bytes.len() as u64)?;
-        // Stage access and retirement precede acquisition of the journal mutex.
-        // &mut self/Store is the outer mediator transaction/namespace gate.
-        self.poison();
-        for &id in &image.retired {
-            let previous = current
-                .stages
-                .get(&id)
-                .ok_or_else(|| OverlayError::refused("retirement stage"))?;
-            if previous.handles > 0 || !previous.captures.is_empty() {
-                return Err(OverlayError::refused("retirement still held"));
-            }
-            self.clear_header_mark(id, "overlay.retire.mark_clear")?;
-        }
-        for &id in &stale_marks {
-            self.clear_header_mark(id, "overlay.carry.mark_clear")?;
+        if !live_adoption {
+            self.clear_replacement_marks(&image.retired, stale_marks)?;
         }
         let path = self.journal_path();
         let mut journal = self.journal.lock().map_err(Self::lock_error)?;
-        point(
-            &self.faults,
-            "overlay.replace.quiesced",
-            "before",
-            journal.state.next_seq(),
-        )?;
-        // Final source is stable while the mutex covers copy, sync, rename,
-        // directory sync and state switch. No cached old inode escapes.
-        let length = self
-            .io
-            .length(&path)?
-            .ok_or_else(|| OverlayError::refused("final journal missing"))?;
-        let final_old = self.io.read_at(&path, 0, codec::JOURNAL_MAX + 1)?;
-        if final_old.len() as u64 != length || final_old != old {
-            return Err(OverlayError::refused("final source changed"));
+        let seq = journal.state.next_seq();
+        point(&self.faults, "overlay.replace.quiesced", "before", seq)?;
+        verify_replacement_source(&mut self.io, &path, old, live_adoption)?;
+        if live_adoption {
+            // The outer transaction excludes mutations and the proof excludes
+            // held stages. Release the journal mutex for stage access, with
+            // the final comparison already made before any stage is changed.
+            drop(journal);
+            self.clear_replacement_marks(&image.retired, stale_marks)?;
+            journal = self.journal.lock().map_err(Self::lock_error)?;
         }
         self.io.resize(&next, 0)?;
         write_step(
@@ -750,41 +793,21 @@ impl<P: OverlayIo> OverlayStore<P> {
             &next,
             0,
             &image.bytes,
-            journal.state.next_seq(),
+            seq,
         )?;
         sync_step(
             &mut self.io,
             &self.faults,
             "overlay.replace.sync",
             &next,
-            journal.state.next_seq(),
+            seq,
         )?;
-        point(
-            &self.faults,
-            "overlay.replace.rename",
-            "before",
-            journal.state.next_seq(),
-        )?;
+        point(&self.faults, "overlay.replace.rename", "before", seq)?;
         self.io.rename(&next, &path)?;
-        point(
-            &self.faults,
-            "overlay.replace.rename",
-            "after",
-            journal.state.next_seq(),
-        )?;
-        point(
-            &self.faults,
-            "overlay.replace.dir_sync",
-            "before",
-            journal.state.next_seq(),
-        )?;
+        point(&self.faults, "overlay.replace.rename", "after", seq)?;
+        point(&self.faults, "overlay.replace.dir_sync", "before", seq)?;
         self.io.sync_directory(&self.area)?;
-        point(
-            &self.faults,
-            "overlay.replace.dir_sync",
-            "after",
-            journal.state.next_seq(),
-        )?;
+        point(&self.faults, "overlay.replace.dir_sync", "after", seq)?;
         let mut completion = CompletionReserve::default();
         let mut completion_error = None;
         codec::scan_journal_with(&image.bytes, |index, record| {
@@ -807,32 +830,31 @@ impl<P: OverlayIo> OverlayStore<P> {
             journal.state.next_seq(),
         )?;
         self.summary.records = journal.state.next_seq() - 1;
-        let pending = !journal.completion.commits.is_empty();
-        drop(journal);
-        view_change.modified = view_change
-            .retired
-            .keys()
-            .filter_map(|inode| Some((*inode, self.modified(*inode)?)))
-            .collect();
-        self.settle_installed_image(
-            image,
-            plan.proof.entries,
-            pending,
-            &plan.source,
-            content,
-            "overlay.retire.unlink",
-        )?;
-        if !matches!(plan.source, ImageSource::Rejected(..)) {
-            self.refusals = crate::local_report::RefusalWarningLimit::default();
-            self.path_refusals = crate::local_report::RefusalWarningLimit::default();
+        Ok(!journal.completion.commits.is_empty())
+    }
+
+    /// Clears marks the installed image will drop after entering the poisoned state.
+    fn clear_replacement_marks(
+        &mut self,
+        retired: &[u64],
+        stale_marks: &[u64],
+    ) -> Result<(), OverlayError> {
+        self.poison();
+        for &id in retired {
+            let previous = self
+                .namespace
+                .stages
+                .get(&id)
+                .ok_or_else(|| OverlayError::refused("retirement stage"))?;
+            if previous.is_held() {
+                return Err(OverlayError::refused("retirement still held"));
+            }
+            self.clear_header_mark(id, "overlay.retire.mark_clear")?;
         }
-        if let Some((id, report)) = rolled_back
-            && let Err(e) = self.report_rollback(id, report, true)
-        {
-            self.poison();
-            return Err(e);
+        for &id in stale_marks {
+            self.clear_header_mark(id, "overlay.carry.mark_clear")?;
         }
-        Ok(view_change)
+        Ok(())
     }
 
     /// Install the in-memory image after its journal switch is durable.
@@ -882,7 +904,7 @@ impl<P: OverlayIo> OverlayStore<P> {
                 .dirty_spans
                 .retain(|span| span.first_seq > image.through_seq),
             // An adopted journal holds no work, so it has no dirty span.
-            None if matches!(source, ImageSource::Adopted) => self.dirty_spans.clear(),
+            None if matches!(source, ImageSource::Adopted(_)) => self.dirty_spans.clear(),
             None => {}
             // A residual keeps the spans its retained work came from, on
             // either side of its boundary, with their ages.
@@ -1006,15 +1028,12 @@ impl<P: OverlayIo> OverlayStore<P> {
         Ok(!scan_clean(&bytes, &self.writer).is_some_and(|(_, clean)| clean))
     }
 
+    /// Check that the overlay is replayed, ready, and free of finish obligations.
     pub(crate) fn check_finish_obligations(&self) -> Result<(), OverlayError> {
         let replay = !self.replayed;
         let readiness = self.readiness != OverlayReadiness::Ready;
         let snapshots = !self.snapshots.is_empty();
-        let held = self
-            .namespace
-            .stages
-            .values()
-            .any(|stage| stage.handles > 0 || !stage.captures.is_empty());
+        let held = self.namespace.stages.values().any(Stage::is_held);
         let completion = !self
             .journal
             .lock()
@@ -1122,46 +1141,53 @@ impl<P: OverlayIo> OverlayStore<P> {
             image,
             self.base.clone(),
             false,
-            &ImageSource::Adopted,
+            &ImageSource::Adopted(None),
             &mut LocalContent::new(store),
             "overlay.normalize.retire",
         )
     }
 
-    /// Whether this overlay holds nothing a published head lacks: it is
-    /// replayed and ready with no snapshot and no stage, its journal holds no
-    /// open boundary and no pending completion, and every record is
-    /// bookkeeping ([`clean_record`]). Decided from the journal's records,
-    /// not from the dirty spans, which a replacement rebases. A journal that
-    /// cannot be read is not clean.
+    /// Whether a new head can replace this overlay. All stage users must
+    /// have released their holds, and the journal must prove that the
+    /// published base accounts for every named file and namespace change.
     pub(crate) fn adoption_clean(&mut self) -> bool {
+        self.read_adoption_source().is_some()
+    }
+
+    /// Reads a clean journal matching the live header, length and record cursor.
+    fn read_adoption_source(&mut self) -> Option<Vec<u8>> {
         if !self.replayed
             || self.readiness != OverlayReadiness::Ready
             || !self.snapshots.is_empty()
-            || !self.namespace.stages.is_empty()
+            || self.namespace.stages.values().any(Stage::is_held)
         {
-            return false;
+            return None;
         }
-        let Ok(bytes) = self.journal_bytes() else {
-            return false;
-        };
-        scan_clean(&bytes, &self.writer).is_some_and(|(_, clean)| clean)
+        let bytes = self.journal_bytes().ok()?;
+        let (header, length, next_seq) = self
+            .journal
+            .lock()
+            .ok()
+            .map(|journal| (journal.header, journal.length, journal.state.next_seq()))?;
+        if bytes.len() as u64 != length {
+            return None;
+        }
+        // History keeps a path-ordered copy of the immutable base, even
+        // when the live entries have been edited.
+        let (scan, clean) = scan_adoption_clean(&bytes, &self.writer, &self.history.base)?;
+        (clean && scan.header == header && scan.state.next_seq() == next_seq).then_some(bytes)
     }
 
     /// Replace a clean journal with a header-only one on the published head
     /// `root` at `seq`, whose base entries are `entries`, keeping the old
     /// journal's next stage id and highest receipt generation. Returns the
-    /// view change, which on a clean overlay is the change from the old base
-    /// to `entries`.
+    /// namespace view change, including the entries whose inodes were retired.
     ///
-    /// A journal that is not clean refuses before anything is written. A
-    /// caller that checked the overlay clean under the gates that keep it
-    /// so never meets that refusal: there it is an equivalent mutant, and
-    /// the overlay's own rows kill it.
+    /// Compares the proved source bytes again before clearing any stage marks.
     ///
     /// # Errors
-    /// An unclean journal, custody, capacity or persistence failure.
-    /// Evidence is preserved.
+    /// `AdoptionDeferred` if the journal cannot be proved clean or differs at
+    /// the final comparison. Custody, capacity and persistence can also fail.
     pub(crate) fn replace_adopted(
         &mut self,
         store: &mut Store,
@@ -1171,17 +1197,10 @@ impl<P: OverlayIo> OverlayStore<P> {
         entries: Vec<OverlayEntry>,
     ) -> Result<ViewChange, OverlayError> {
         self.check(store, ownership)?;
-        if !self.adoption_clean() {
-            return Err(OverlayError::refused("adoption journal not clean"));
-        }
-        self.replace_base(
-            store,
-            ownership,
-            root,
-            seq,
-            entries,
-            crate::local_report::PathLimitAction::Adopt,
-        )
+        let proved = self
+            .read_adoption_source()
+            .ok_or(OverlayError::AdoptionDeferred)?;
+        self.replace_base(store, ownership, root, seq, entries, Some(proved))
     }
 
     /// Explicit recovery has proved the replayed tree equals this published base.
@@ -1195,18 +1214,11 @@ impl<P: OverlayIo> OverlayStore<P> {
     ) -> Result<(), OverlayError> {
         self.check(store, ownership)?;
         self.check_finish_obligations()?;
-        self.replace_base(
-            store,
-            ownership,
-            root,
-            seq,
-            entries,
-            crate::local_report::PathLimitAction::Retry(self.cap_retry),
-        )
-        .map(|_| ())
+        self.replace_base(store, ownership, root, seq, entries, None)
+            .map(|_| ())
     }
 
-    /// Installs a replacement base whose paths fit the journal.
+    /// Installs a replacement base using the proved bytes when adopting a live journal.
     fn replace_base(
         &mut self,
         store: &mut Store,
@@ -1214,8 +1226,15 @@ impl<P: OverlayIo> OverlayStore<P> {
         root: GrainId,
         seq: u64,
         entries: Vec<OverlayEntry>,
-        action: crate::local_report::PathLimitAction,
+        proved: Option<Vec<u8>>,
     ) -> Result<ViewChange, OverlayError> {
+        use crate::local_report::PathLimitAction;
+        let live_adoption = proved.is_some();
+        let action = if live_adoption {
+            PathLimitAction::Adopt
+        } else {
+            PathLimitAction::Retry(self.cap_retry)
+        };
         super::validate_tree_paths(&entries, |path, passed| {
             self.warn_path_limit(path, passed, action);
         })?;
@@ -1226,7 +1245,10 @@ impl<P: OverlayIo> OverlayStore<P> {
             captured_entries: Vec::new(),
             entries,
         };
-        let old = self.journal_bytes()?;
+        let old = match proved {
+            Some(bytes) => bytes,
+            None => self.journal_bytes()?,
+        };
         let result = build_adopted(&old, &proof, &self.writer);
         let image = self.rebuilt_image(result)?;
         let original = codec::scan_journal(&old)
@@ -1238,7 +1260,7 @@ impl<P: OverlayIo> OverlayStore<P> {
             ReplacementPlan {
                 proof,
                 original,
-                source: ImageSource::Adopted,
+                source: ImageSource::Adopted(live_adoption.then_some(old)),
                 reconciliation: super::residual_inventory::ReconciliationPlan::default(),
             },
             image.bytes.len(),
@@ -1262,6 +1284,32 @@ impl<P: OverlayIo> OverlayStore<P> {
         self.io.create(&path)?;
         self.install_replacement(store, ownership, plan)
     }
+}
+
+/// Compares the journal with the replacement's source, deferring a live
+/// adoption if the journal is absent or differs from the proved bytes.
+fn verify_replacement_source(
+    io: &mut impl OverlayIo,
+    path: &std::path::Path,
+    old: &[u8],
+    live_adoption: bool,
+) -> Result<(), OverlayError> {
+    let Some(length) = io.length(path)? else {
+        return Err(if live_adoption {
+            OverlayError::AdoptionDeferred
+        } else {
+            OverlayError::refused("final journal missing")
+        });
+    };
+    let final_old = io.read_at(path, 0, codec::JOURNAL_MAX + 1)?;
+    if final_old.len() as u64 == length && final_old.as_slice() == old {
+        return Ok(());
+    }
+    Err(if live_adoption {
+        OverlayError::AdoptionDeferred
+    } else {
+        OverlayError::refused("final source changed")
+    })
 }
 
 /// The whole-tree capture replayed from the same sealed journal bytes.
@@ -2129,9 +2177,9 @@ fn append_image(
     Ok(())
 }
 
-/// Whether a journal record is disposable bookkeeping for adoption. Namespace
-/// and stage records require replay on their own base. A residual disposition
-/// holds a choice that must survive until replacement executes it.
+/// Whether a journal record is bookkeeping alone. Namespace and stage records
+/// are not; [`scan_adoption_clean`] admits certain stage records. A residual
+/// disposition holds a choice that must survive until replacement executes it.
 pub(super) fn clean_record(record: &Record) -> bool {
     match record {
         Record::Create { .. }
@@ -2157,17 +2205,87 @@ pub(super) fn clean_record(record: &Record) -> bool {
 
 /// The journal `bytes` scanned, and whether it is clean: bound to `writer`,
 /// scanned to a clean end, every record bookkeeping ([`clean_record`]), no
-/// boundary open and no completion slot held. Carry and adoption share this
-/// check. Returns `None` for a journal that does not scan.
+/// boundary open and no completion slot held. Returns `None` for a journal
+/// that does not scan.
 pub(crate) fn scan_clean(
     bytes: &[u8],
     writer: &WriterRecord,
+) -> Option<(codec::JournalScan, bool)> {
+    scan_clean_with(bytes, writer, clean_record)
+}
+
+/// Scan for bookkeeping and stage records that leave the published base
+/// intact. `base` must be sorted by `OverlayEntry::path`.
+/// A detached recreation carries bytes for a now unlinked handle,
+/// without creating a name from which those bytes could be published.
+pub(super) fn scan_adoption_clean(
+    bytes: &[u8],
+    writer: &WriterRecord,
+    base: &[OverlayEntry],
+) -> Option<(codec::JournalScan, bool)> {
+    // A named stage is anchored to the base payload and its original size.
+    // An admitted detached stage needs no payload comparison.
+    let mut stages = BTreeMap::new();
+    scan_clean_with(bytes, writer, |record| match record {
+        Record::StageBind {
+            at,
+            cause: codec::BindCause::Rebind,
+            stage_id,
+            staged_size,
+            base_content,
+        } => {
+            let path = super::state::path(at);
+            let matches_base = base
+                .binary_search_by(|entry| entry.path.cmp(&path))
+                .ok()
+                .and_then(|index| base.get(index))
+                .is_some_and(|entry| {
+                    entry.size == *staged_size
+                        && entry.kind
+                            == OverlayKind::File {
+                                content: Some(*base_content),
+                            }
+                });
+            matches_base
+                && stages
+                    .insert(*stage_id, Some((*base_content, *staged_size)))
+                    .is_none()
+        }
+        Record::RecreateFile {
+            at: None, stage_id, ..
+        } => stages.insert(*stage_id, None).is_none(),
+        Record::Truncate { stage_id, .. } => stages.get(stage_id).is_some_and(|anchor| {
+            // A differing size fails the proof at the first truncate, even
+            // if a later truncate restores that size with zero-filled bytes.
+            anchor.is_none_or(|(_, size)| !super::recovery::dirty_record(record, |_| Some(size)))
+        }),
+        Record::FileSynced {
+            stage_id,
+            content,
+            synced_size,
+            ..
+        } => stages
+            .get(stage_id)
+            .is_some_and(|anchor| anchor.is_none_or(|base| base == (*content, *synced_size))),
+        Record::WriteExtent { stage_id, .. } | Record::StageRollback { stage_id, .. } => {
+            stages.get(stage_id) == Some(&None)
+        }
+        _ => clean_record(record),
+    })
+}
+
+/// Check a record predicate together with framing, writer binding and
+/// completion obligations in one scan.
+fn scan_clean_with(
+    bytes: &[u8],
+    writer: &WriterRecord,
+    mut record_is_clean: impl FnMut(&Record) -> bool,
 ) -> Option<(codec::JournalScan, bool)> {
     let mut records_clean = true;
     let mut completion = CompletionReserve::default();
     let mut folded = Ok(());
     let scan = codec::scan_journal_with(bytes, |index, record| {
-        records_clean &= clean_record(record);
+        records_clean = records_clean && record_is_clean(record);
         if folded.is_ok() {
             folded = completion.fold(index, record);
         }
@@ -2181,8 +2299,8 @@ pub(crate) fn scan_clean(
     Some((scan, clean))
 }
 
-/// Whether a scanned journal is clean: every record passed [`clean_record`],
-/// and its completion fold holds no slot. Every boundary inserts a slot and a
+/// Whether a scanned journal is clean: every record passed the caller's
+/// check, and its completion fold holds no slot. Every boundary inserts a slot and a
 /// landing only marks it, so a journal still holding any boundary is not clean.
 pub(super) fn adoption_clean(records_clean: bool, completion: &CompletionReserve) -> bool {
     records_clean && completion.commits.is_empty()
