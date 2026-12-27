@@ -39,7 +39,8 @@ class VenueExecutionProbes(unittest.TestCase):
             self.executable(target / "granary-server", "echo 'startup failed: GRANARY_LISTEN:' >&2; exit 1")
         (self.venue / "scripts").mkdir()
 
-    def executable(self, path, script):
+    @staticmethod
+    def executable(path, script):
         write_executable(path, '#!/bin/sh\n: > "$0.executed"\n' + script + "\n", 0o700)
 
     def run_remote(self, remote_dir, *, section="probes", remote_cwd=None, cdpath="", remote_shell="bash",
