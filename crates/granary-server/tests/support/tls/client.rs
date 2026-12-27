@@ -6,7 +6,6 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use granary_net::alpn::ALPN_HTTP11;
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
 use rustls_pki_types::pem::PemObject as _;
@@ -28,8 +27,10 @@ pub(crate) fn load_roots(trust: &Path, context: &str) -> RootCertStore {
     roots
 }
 
-pub(crate) fn http11_connector(mut config: ClientConfig) -> TlsConnector {
-    config.alpn_protocols = vec![ALPN_HTTP11.to_vec()];
+/// Offers `alpn` as the sole ALPN token, because the accept path requires an
+/// admitted token.
+pub(super) fn alpn_connector(mut config: ClientConfig, alpn: &[u8]) -> TlsConnector {
+    config.alpn_protocols = vec![alpn.to_vec()];
     TlsConnector::from(Arc::new(config))
 }
 

@@ -77,6 +77,7 @@ use std::time::Duration;
 use granary_client::{AmbientNetwork, CacheOrigin, HttpStore, MountOptions, MountSession, Policy};
 use granary_core::identity::WriterIdentity;
 use granary_core::root::{Timestamp, VolumeName};
+use granary_net::alpn::ALPN_HTTP11;
 use granary_server::EXIT_DRAINED;
 use granary_store::crypto::SigningKey;
 use output::CommandExt as _;
@@ -406,7 +407,7 @@ async fn probe_with_full_stderr(
     addr: SocketAddr,
     trust: &Path,
 ) -> io::Result<[u8; NOT_FOUND_STATUS.len()]> {
-    let mut stream = tls_connect(addr, &tls_connector(trust)).await?;
+    let mut stream = tls_connect(addr, &tls_connector(trust, ALPN_HTTP11)).await?;
     // The handler emits its served event before writing the response.
     stream.write_all(&max_seq_request()).await?;
     let mut status = [0; NOT_FOUND_STATUS.len()];
@@ -556,7 +557,7 @@ fn sigterm_drains_during_an_in_flight_upload() {
     // away is a connection the server could legitimately have finished
     // with.
     let mut held = runtime.block_on(async {
-        let mut stream = start_upload(tls_connect(addr, &tls_connector(&chain)))
+        let mut stream = start_upload(tls_connect(addr, &tls_connector(&chain, ALPN_HTTP11)))
             .await
             .unwrap_or_else(|error| panic!("starting upload to {addr}: {error}"));
         hold_upload_open(&mut stream, &log)

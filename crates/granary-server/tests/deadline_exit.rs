@@ -77,6 +77,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use granary_net::accept::AcceptConfig;
+use granary_net::alpn::ALPN_HTTP11;
 use granary_net::tls::{ClientAuth, server_tls_config};
 use granary_server::{EXIT_DEADLINE_EXPIRED, serve_and_exit};
 use http_body_util::Full;
@@ -88,7 +89,7 @@ use rustls::ClientConfig;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use scratch::scratch;
 use stderr::{captured, read_stderr};
-use tls_client::{connect_tls, http11_connector, load_roots};
+use tls_client::{alpn_connector, connect_tls, load_roots};
 use tls_leaf::HOST;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
@@ -371,7 +372,7 @@ async fn tls_connect(addr: SocketAddr, trust: &Path) -> tokio_rustls::client::Tl
         .with_root_certificates(roots)
         .with_no_client_auth();
 
-    let connector = http11_connector(config);
+    let connector = alpn_connector(config, ALPN_HTTP11);
     let tcp = TcpStream::connect(addr)
         .await
         .unwrap_or_else(|error| panic!("tcp: {error}"));
