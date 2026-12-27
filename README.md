@@ -70,8 +70,7 @@ development may change.
   sequence in a terminal without mounting it, with trust and history
   indicators, folder navigation and on-demand file previews.
   [#93](https://github.com/granaryfs/granary/issues/93)
-  · [Milestone #9](https://github.com/granaryfs/granary/milestone/9) stays open
-  for one Escape key bug, [#374](https://github.com/granaryfs/granary/issues/374).
+  · [Milestone #9](https://github.com/granaryfs/granary/milestone/9)
 
 ### Next
 
