@@ -236,14 +236,9 @@ fn median_of_an_even_list_is_the_upper_middle() {
     assert_eq!(median(Vec::new()), 0);
 }
 
-/// Process-unique scratch dir (matches `corpus.rs`'s and
-/// `manifest_bytes.rs`'s test fixtures).
+#[track_caller]
 fn scratch(name: &str) -> PathBuf {
-    let dir =
-        std::env::temp_dir().join(format!("granary-bench-sweep-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("scratch");
-    dir
+    crate::test_support::scratch("sweep", name)
 }
 
 /// The one genuine format limit (`Encode(BadGrainLen)`) is

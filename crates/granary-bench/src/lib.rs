@@ -32,6 +32,8 @@ pub mod nix_closure;
 pub mod report;
 pub mod reproduce;
 pub mod sweep;
+#[cfg(test)]
+mod test_support;
 pub mod tuple;
 pub mod wallclock;
 

@@ -12,14 +12,13 @@ use std::fmt::Write as _;
 use std::fs;
 use std::rc::Rc;
 
-use super::super::fixtures::{LIBIDN2, LIBUNISTRING, n};
+use super::super::fixtures::{
+    GLIBC, HELLO, HELLO_DRV, HELLO_V1, HELLO_V2, LIBGCC, LIBIDN2, LIBUNISTRING, n,
+};
 use super::super::path_info::{self, Entry};
 use super::*;
 use crate::json::Json;
 
-const HELLO_V2: &str = include_str!("../../../tests/fixtures/nix/hello-2.12.3.path-info-v2.json");
-const HELLO: &str = "dcg4mi1h810kl0q5skk995b8nb2idg1g-hello-2.12.3";
-const HELLO_DRV: &str = "cndmmlpr0267zpnciq9m084bw62ynpsx-hello-2.12.3.drv";
 const HELLO_DESCRIPTOR: &str =
     "blake3:f1624063f4225cb1b15334edcfd723dca30e002865e16820d43872e01f178dba";
 const TWO_ROOT_CLEANUP_STEPS: [&str; 7] = [
@@ -32,15 +31,21 @@ const TWO_ROOT_CLEANUP_STEPS: [&str; 7] = [
     "remove-root",
 ];
 
+#[track_caller]
 fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "granary-bench-nix-preflight-{name}-{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(dir.join("roots")).expect("scratch");
-    fs::create_dir_all(dir.join("stage")).expect("scratch");
+    let dir = crate::test_support::scratch("nix-preflight", name);
+    fs::create_dir(dir.join("roots")).expect("scratch");
+    fs::create_dir(dir.join("stage")).expect("scratch");
     dir
+}
+
+/// Writes a shell script that the host can run in place of a Nix client.
+#[track_caller]
+fn write_script(path: &Path, script: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    fs::write(path, script).expect("script");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).expect("chmod");
 }
 
 /// NAR size and hash per object, from the observed fixture.
@@ -721,20 +726,8 @@ fn invalid_path_info_output_publishes_nothing() {
 #[test]
 fn an_incomplete_closure_publishes_nothing() {
     // Observed behaviour: an invalid path is printed as null with exit 0.
-    let mut doc = Json::parse(HELLO_V2).expect("fixture");
-    if let Json::Obj(top) = &mut doc {
-        for (key, value) in top.iter_mut() {
-            if let (true, Json::Obj(records)) = (key == "info", value) {
-                for (name, record) in records.iter_mut() {
-                    if name == LIBUNISTRING {
-                        *record = Json::Null;
-                    }
-                }
-            }
-        }
-    }
     let mut host = Scripted::new();
-    host.path_info = doc.to_pretty().into_bytes();
+    host.path_info = hello_with_invalid_libunistring();
     let err = publish_refused(&mut host, "incomplete");
     let PreflightError::Plan(plan_err) = &err else {
         panic!("expected a plan refusal, got {err}");
@@ -782,18 +775,19 @@ fn hello_with_foreign_store_dir() -> Vec<u8> {
     })
 }
 
-/// Path-info answers for hello, each with the outcome the planner must give:
-/// the descriptor id it accepts or the refusal it reports.
-fn planner_cases() -> Vec<PlannerCase> {
-    let invalid_dependency = edited_hello(|name, record| {
+/// The hello answer with libunistring reported as an invalid path.
+fn hello_with_invalid_libunistring() -> Vec<u8> {
+    edited_hello(|name, record| {
         if name == LIBUNISTRING {
             *record = Json::Null;
         }
         true
-    });
-    let v1 = include_bytes!("../../../tests/fixtures/nix/hello-2.12.3.path-info-v1.json");
-    let libgcc = "5yk9i4x442q0gi3xhjwlkmzq30m8dxmr-xgcc-16.2.0-libgcc";
-    let glibc = "754mnxiiif3q5jm5qvczm0a0d50bp9zf-glibc-2.44-57";
+    })
+}
+
+/// Path-info answers for hello, each with the outcome the planner must give:
+/// the descriptor id it accepts or the refusal it reports.
+fn planner_cases() -> Vec<PlannerCase> {
     let unreachable = |names: &[&str]| -> String {
         names
             .iter()
@@ -812,10 +806,10 @@ fn planner_cases() -> Vec<PlannerCase> {
         ),
         (
             "format 1 answer",
-            v1.to_vec(),
+            HELLO_V1.into(),
             &[HELLO],
             bad_answer(&format!(
-                "path-info schema: unknown key \"/nix/store/{libgcc}\""
+                "path-info schema: unknown key \"/nix/store/{LIBGCC}\""
             )),
         ),
         (
@@ -848,7 +842,7 @@ fn planner_cases() -> Vec<PlannerCase> {
         ),
         (
             "dependency not valid",
-            invalid_dependency,
+            hello_with_invalid_libunistring(),
             &[HELLO],
             refused(format!(
                 "1 problem(s); {LIBUNISTRING}: not valid in the store"
@@ -868,7 +862,7 @@ fn planner_cases() -> Vec<PlannerCase> {
             &[HELLO],
             refused(format!(
                 "5 problem(s); {HELLO}: requested root has no record{}",
-                unreachable(&[libgcc, glibc, LIBIDN2, LIBUNISTRING])
+                unreachable(&[LIBGCC, GLIBC, LIBIDN2, LIBUNISTRING])
             )),
         ),
         (
@@ -877,7 +871,7 @@ fn planner_cases() -> Vec<PlannerCase> {
             &[LIBIDN2],
             refused(format!(
                 "3 problem(s){}",
-                unreachable(&[libgcc, glibc, HELLO])
+                unreachable(&[LIBGCC, GLIBC, HELLO])
             )),
         ),
     ]
@@ -1141,9 +1135,8 @@ fn a_failed_publication_still_releases_roots() {
     let dir = scratch("pubfail");
     let mut host = Scripted::new();
     let mut publisher = Recorder {
-        trace: Rc::clone(&host.trace),
-        calls: 0,
         answer: Some(Err("authority refused".to_owned())),
+        ..Recorder::binding(&host)
     };
     let report = stage_and_publish(
         &mut host,
@@ -1166,14 +1159,13 @@ fn a_receipt_for_another_descriptor_is_refused() {
     let mut host = Scripted::new();
     let other = GrainId::of(b"another descriptor");
     let mut publisher = Recorder {
-        trace: Rc::clone(&host.trace),
-        calls: 0,
         answer: Some(Ok(PublicationReceipt {
             descriptor: other,
             volume: "nix-pilot".to_owned(),
             seq: 7,
             root: GrainId::of(b"signed root"),
         })),
+        ..Recorder::binding(&host)
     };
     let report = stage_and_publish(
         &mut host,
@@ -1326,12 +1318,9 @@ fn test_client_launch_retries_only_a_busy_executable() {
 
 #[test]
 fn process_host_refuses_non_store_clients_before_running_them() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let dir = scratch("non-store");
     let fake = dir.join("nix");
-    fs::write(&fake, "#!/bin/sh\n: > \"$0.ran\"\n").expect("script");
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).expect("chmod");
+    write_script(&fake, "#!/bin/sh\n: > \"$0.ran\"\n");
     let result = ProcessHost::new(fake.clone(), fake);
     assert!(!dir.join("nix.ran").exists(), "ran a mutable client");
     assert!(matches!(
@@ -1371,7 +1360,7 @@ fn process_host_requires_a_valid_store_object_for_each_canonical_client() {
 
 #[test]
 fn process_host_keeps_checked_clients_across_a_profile_switch() {
-    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    use std::os::unix::fs::symlink;
 
     let dir = scratch("profile-switch");
     for version in ["2.34.6", "2.35.0"] {
@@ -1389,8 +1378,7 @@ case "$1" in
 esac
 "#
             );
-            fs::write(&exe, script).expect("script");
-            fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).expect("chmod");
+            write_script(&exe, &script);
         }
     }
     let profile = dir.join("profile");
@@ -1438,11 +1426,9 @@ fn process_host_preserves_multicall_dispatch() {
 
 #[test]
 fn process_host_reaps_both_children_on_a_broken_restore_pipe() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let dir = scratch("restore-pipe");
     let fake = dir.join("nix-store");
-    fs::write(
+    write_script(
         &fake,
         r#"#!/bin/sh
 dir=${0%/*}
@@ -1458,9 +1444,7 @@ case "$1" in
   *) exit 2 ;;
 esac
 "#,
-    )
-    .expect("write");
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).expect("chmod");
+    );
 
     let mut host = ProcessHost::for_test(fake.clone(), fake);
     let error = host
@@ -1502,14 +1486,12 @@ esac
 
 #[test]
 fn process_host_restages_when_the_restore_exits_before_the_dump_closes() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     // `nix-store --restore` exits as soon as it has read the whole NAR,
-    // while `--dump` may still hold its stdout open. On Linux, `io::copy`
-    // between the two pipes used `splice`, which then failed with EPIPE.
+    // while `--dump` may still hold its stdout open. `copy_counted`
+    // must succeed, because it writes only bytes that the dump produced.
     let dir = scratch("restore-first");
     let fake = dir.join("nix-store");
-    fs::write(
+    write_script(
         &fake,
         r#"#!/bin/sh
 case "$1" in
@@ -1523,9 +1505,7 @@ case "$1" in
   *) exit 2 ;;
 esac
 "#,
-    )
-    .expect("write");
-    fs::set_permissions(&fake, fs::Permissions::from_mode(0o700)).expect("chmod");
+    );
 
     let mut host = ProcessHost::for_test(fake.clone(), fake);
     let copied = host

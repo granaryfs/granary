@@ -13,16 +13,9 @@
 use super::*;
 use std::os::unix::fs::symlink;
 
+#[track_caller]
 fn scratch(name: &str) -> PathBuf {
-    // Process-unique: two `cargo nextest` runs in two worktrees would
-    // otherwise delete each other's fixtures.
-    let dir = std::env::temp_dir().join(format!(
-        "granary-bench-corpus-{name}-{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("scratch");
-    dir
+    crate::test_support::scratch("corpus", name)
 }
 
 #[test]
@@ -411,4 +404,42 @@ fn hardlinks_are_each_counted_as_separate_files() {
     );
     assert_eq!(c.file_bytes, 12, "6 bytes, twice");
     fs::remove_dir_all(&root).expect("cleanup");
+}
+
+#[test]
+fn every_error_names_its_path_and_cause() {
+    let at = || PathBuf::from("tree/x");
+    let cases = [
+        (
+            CorpusError::Io {
+                path: at(),
+                source: io::Error::other("denied"),
+            },
+            "tree/x: denied",
+        ),
+        (
+            CorpusError::BadName {
+                path: at(),
+                source: Name::new(Vec::new()).expect_err("empty name"),
+            },
+            "tree/x: bad name: empty name",
+        ),
+        (
+            CorpusError::BadTarget {
+                path: at(),
+                source: SymlinkTarget::new(Vec::new()).expect_err("empty target"),
+            },
+            "tree/x: bad symlink target: empty symlink target",
+        ),
+        (
+            CorpusError::Unsupported {
+                path: at(),
+                what: "fifo",
+            },
+            "tree/x: unsupported file type (fifo)",
+        ),
+    ];
+    for (error, text) in cases {
+        assert_eq!(error.to_string(), text);
+    }
 }

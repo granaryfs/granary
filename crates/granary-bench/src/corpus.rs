@@ -123,15 +123,19 @@ pub enum CorpusError {
 
 impl fmt::Display for CorpusError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (path, why) = self.parts();
+        write!(f, "{}: {why}", path.display())
+    }
+}
+
+impl CorpusError {
+    /// Where the walk failed, and why without the path.
+    pub(crate) fn parts(&self) -> (&Path, String) {
         match self {
-            Self::Io { path, source } => write!(f, "{}: {source}", path.display()),
-            Self::BadName { path, source } => write!(f, "{}: bad name: {source}", path.display()),
-            Self::BadTarget { path, source } => {
-                write!(f, "{}: bad symlink target: {source}", path.display())
-            }
-            Self::Unsupported { path, what } => {
-                write!(f, "{}: unsupported file type ({what})", path.display())
-            }
+            Self::Io { path, source } => (path, source.to_string()),
+            Self::BadName { path, source } => (path, format!("bad name: {source}")),
+            Self::BadTarget { path, source } => (path, format!("bad symlink target: {source}")),
+            Self::Unsupported { path, what } => (path, format!("unsupported file type ({what})")),
         }
     }
 }
@@ -248,9 +252,5 @@ fn walk(dir: &Path, prefix: &mut Vec<Name>, out: &mut Corpus) -> Result<bool, Co
     Ok(had_entries)
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "test scratch-dir naming; disallowed_methods has no allow-in-tests knob"
-)]
 #[cfg(test)]
 mod tests;

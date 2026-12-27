@@ -1,18 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
+use super::super::fixtures::{GLIBC, HELLO, HELLO_DRV, LIBGCC};
 use super::*;
-
-const HELLO: &str = "dcg4mi1h810kl0q5skk995b8nb2idg1g-hello-2.12.3";
 
 #[test]
 fn observed_basenames_parse_unchanged() {
-    for b in [
-        HELLO,
-        "754mnxiiif3q5jm5qvczm0a0d50bp9zf-glibc-2.44-57",
-        "5yk9i4x442q0gi3xhjwlkmzq30m8dxmr-xgcc-16.2.0-libgcc",
-        "cndmmlpr0267zpnciq9m084bw62ynpsx-hello-2.12.3.drv",
-    ] {
+    for b in [HELLO, GLIBC, LIBGCC, HELLO_DRV] {
         let n = StoreBasename::parse(b).expect(b);
         assert_eq!(n.as_str(), b);
         assert_eq!(n.store_path(), format!("/nix/store/{b}"));

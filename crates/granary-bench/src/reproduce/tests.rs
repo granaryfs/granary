@@ -8,14 +8,9 @@ use crate::sweep::{CdcRelevant, ManifestStatus};
 use granary_core::thresh::MIN_GRAIN;
 use std::path::PathBuf;
 
+#[track_caller]
 fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "granary-bench-reproduce-{name}-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("scratch");
-    dir
+    crate::test_support::scratch("reproduce", name)
 }
 
 /// A fresh arm whose rendering is fully populated.

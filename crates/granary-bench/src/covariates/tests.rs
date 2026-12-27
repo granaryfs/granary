@@ -13,15 +13,9 @@
 use super::*;
 use std::path::PathBuf;
 
-/// Process-unique scratch dir (the corpus/sweep test convention).
+#[track_caller]
 fn scratch(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "granary-bench-covariates-{name}-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("scratch");
-    dir
+    crate::test_support::scratch("covariates", name)
 }
 
 fn tree(root: &std::path::Path, files: &[(&str, Vec<u8>)]) -> Corpus {

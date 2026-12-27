@@ -1,15 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-use super::super::fixtures::CA;
+use super::super::fixtures::{CA, GLIBC, HELLO, HELLO_V1, HELLO_V2};
 use super::*;
-
-/// Observed: `nix path-info --json --json-format 2 --recursive` of hello,
-/// nix 2.34.6 (provenance in tests/fixtures/nix/README.md).
-pub(crate) const HELLO_V2: &str =
-    include_str!("../../../tests/fixtures/nix/hello-2.12.3.path-info-v2.json");
-/// Observed: the same closure with `--json-format 1`.
-const HELLO_V1: &str = include_str!("../../../tests/fixtures/nix/hello-2.12.3.path-info-v1.json");
 
 const H: &str = "sha256-gG8SbMRQKS9S2XR3XTd6HmbAfKUCBwawoGWXH0mR5XA=";
 
@@ -44,13 +37,7 @@ fn observed_hello_closure_parses() {
     assert_eq!(hello.nar_hash.as_str(), H);
     assert_eq!(hello.nar_size, 279_592);
     let refs: Vec<&str> = hello.references.iter().map(StoreBasename::as_str).collect();
-    assert_eq!(
-        refs,
-        [
-            "754mnxiiif3q5jm5qvczm0a0d50bp9zf-glibc-2.44-57",
-            "dcg4mi1h810kl0q5skk995b8nb2idg1g-hello-2.12.3"
-        ]
-    );
+    assert_eq!(refs, [GLIBC, HELLO]);
 }
 
 #[test]

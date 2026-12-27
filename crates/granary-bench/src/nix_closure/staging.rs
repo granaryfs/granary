@@ -223,14 +223,7 @@ fn inspect(name: &StoreBasename, path: &Path) -> Result<ObjectKind, StagingProbl
 
 /// Map a walker refusal to the object and the path relative to it.
 fn inside(name: &StoreBasename, object_root: &Path, e: &CorpusError) -> StagingProblem {
-    let (at, why) = match e {
-        CorpusError::Io { path, source } => (path, source.to_string()),
-        CorpusError::BadName { path, source } => (path, format!("bad name: {source}")),
-        CorpusError::BadTarget { path, source } => (path, format!("bad symlink target: {source}")),
-        CorpusError::Unsupported { path, what } => {
-            (path, format!("unsupported file type ({what})"))
-        }
-    };
+    let (at, why) = e.parts();
     StagingProblem::Unrepresentable {
         object: name.clone(),
         relative: at.strip_prefix(object_root).unwrap_or(at).to_path_buf(),

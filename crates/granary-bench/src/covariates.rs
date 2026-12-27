@@ -462,9 +462,5 @@ fn read(corpus: &Corpus, node: &Node) -> Result<Vec<u8>, SweepError> {
     })
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "test scratch-dir naming; disallowed_methods has no allow-in-tests knob"
-)]
 #[cfg(test)]
 mod tests;
