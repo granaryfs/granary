@@ -72,7 +72,8 @@ mod types;
 #[doc(hidden)]
 pub use coordinator::resume_commit_publication;
 pub use coordinator::{
-    SelectedPublication, begin_exact_publication, begin_publication, begin_publication_on_parent,
+    HarvestedPublicationStart, SelectedPublication, begin_exact_publication,
+    begin_harvested_publication_on_parent, begin_publication, begin_publication_on_parent,
     begin_selected_publication, bootstrap_publication, resume_exact_publication,
     resume_publication,
 };

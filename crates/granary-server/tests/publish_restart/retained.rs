@@ -451,11 +451,7 @@ async fn reboot_without_unfence(
     unchanged(fx, old, bytes);
 }
 
-/// Check settlement and the single load generation added by replaying a completed record.
-#[expect(
-    clippy::too_many_lines,
-    reason = "settlement jointly checks the retained catalogue, classified log, exact requests and root occupancy"
-)]
+/// Finishes the interrupted publication and checks the saved-only request trace.
 async fn complete(fx: &mut Composition, old: &Submission, landing: bool) {
     let before = fx.responses();
     let output = if landing {
@@ -551,6 +547,16 @@ async fn complete(fx: &mut Composition, old: &Submission, landing: bool) {
         diagnostics(&output)
     );
 
+    assert_settled_completion(fx, old, done, landing).await;
+}
+
+/// Checks saved-only redisplay, then verifies the settled authority log.
+async fn assert_settled_completion(
+    fx: &mut Composition,
+    old: &Submission,
+    done: Submission,
+    landing: bool,
+) {
     let before = fx.responses();
     let output = Process::spawn(&mut fx.client.command(true)).output().await;
     report(&output, EXIT_VERB_DONE, old, "landed");
@@ -558,36 +564,27 @@ async fn complete(fx: &mut Composition, old: &Submission, landing: bool) {
     let generation = reloaded.generation;
     let previous_generation = done.generation;
     reloaded.generation = previous_generation;
+    let trace = oracle::request_trace(fx.responses().strip_prefix(&before).unwrap());
     assert_eq!(
+        (trace, reloaded, generation),
         (
-            oracle::request_trace(fx.responses().strip_prefix(&before).unwrap()),
-            reloaded,
-            generation
-        ),
-        (
-            Ok(((0, 0, 0, 1), vec![(Hint, "PUT /volume/alpha/hint".into())])),
+            Ok(((0, 0, 0, 0), Vec::new())),
             done,
             previous_generation + 1
         ),
-        "completed invocation repairs the hint and advances one load generation without a POST: {previous_generation} -> {generation}\n{}",
+        "saved completion redisplay advances one load generation without requests: {previous_generation} -> {generation}\n{}",
         diagnostics(&output)
     );
     assert_eq!(
         fx.roots().await,
         [(old.candidates[0].seq, old.candidates[0].root.clone())]
     );
+    let finished = fx.proxy.finished();
+    let created = finished.iter().filter(|(_, status)| *status == 200).count();
     assert_eq!(
-        (
-            fx.proxy
-                .finished()
-                .iter()
-                .filter(|(_, status)| *status == 200)
-                .count(),
-            fx.proxy.pending()
-        ),
+        (created, fx.proxy.pending()),
         (1, 0),
-        "exactly one creation and no outstanding PUTs: {:?}",
-        fx.proxy.finished()
+        "exactly one creation and no outstanding PUTs: {finished:?}"
     );
     fx.stop().await;
     let records = fx.records();

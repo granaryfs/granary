@@ -270,10 +270,7 @@ fn gateway_response_controls() {
     observe("tails::shipping::gateway_response_controls", &[]);
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "one control composes the shipping binary, enrolled TLS tap and real backend"
-)]
+/// Checks the shipping gateway's landing and saved-only CLI redisplay.
 pub(super) async fn run() {
     let mut fx = Composition::new(false).await;
     // Initialise through the real host API, then cleanly transfer that empty
@@ -359,6 +356,20 @@ pub(super) async fn run() {
         stopping,
         granary_net::accept::AcceptConfig::default(),
     ));
+    assert_shipping_landing(&fx, server).await;
+    stop.send(true).unwrap();
+    assert_eq!(
+        timeout(super::super::support::HOST_DRAIN, tap)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        granary_net::accept::ShutdownOutcome::Drained
+    );
+}
+
+/// Checks the shipping client's single landing and request-free redisplay.
+async fn assert_shipping_landing(fx: &Composition, server: Process) {
     let mut command = fx.client.command(false);
     let rendezvous = Rendezvous::arm(&mut command, &fx.client.scratch.0, "dispatch", "after", 1);
     let mut process = Process::spawn(&mut command);
@@ -433,8 +444,8 @@ pub(super) async fn run() {
     );
     assert_eq!(
         oracle::request_trace(fx.responses().strip_prefix(&before).unwrap()),
-        Ok(((0, 0, 0, 1), vec![(Hint, "PUT /volume/alpha/hint".into())])),
-        "completed human invocation only repairs its hint\n{}",
+        Ok(((0, 0, 0, 0), Vec::new())),
+        "saved completion redisplay sends no requests\n{}",
         diagnostics(&human)
     );
     assert!(send_signal(server.id(), "TERM").unwrap().success());
@@ -447,14 +458,5 @@ pub(super) async fn run() {
         ),
         (3, 1, 0),
         "shipping server's one decision/attestation/landing and one creation\n{diagnostic}"
-    );
-    stop.send(true).unwrap();
-    assert_eq!(
-        timeout(super::super::support::HOST_DRAIN, tap)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap(),
-        granary_net::accept::ShutdownOutcome::Drained
     );
 }

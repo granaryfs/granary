@@ -226,6 +226,18 @@ pub trait PublicationJournal: GrainSource {
     ) -> Result<Option<Submission>, PublicationStoreError> {
         self.load(scope, volume)
     }
+    /// Checks whether a finished publication may be replaced without advancing its generation.
+    /// # Errors
+    /// Selection, mount-state or journal failure, or a journal that cannot check this operation.
+    fn check_can_replace_completion(
+        &mut self,
+        _scope: &Scope,
+        _volume: &VolumeName,
+    ) -> Result<(), RecoveryError> {
+        Err(RecoveryError::Invalid(
+            "journal cannot check replacement of a completion",
+        ))
+    }
     /// Begin without overwriting an unresolved publication in any scope.
     /// # Errors
     /// Ownership, identity, format or persistence failure.
@@ -252,7 +264,8 @@ pub trait PublicationJournal: GrainSource {
                 })
         }
     }
-    /// Replace atomically, preserving publication identity and frozen intent.
+    /// Replace a generation of the same publication and preserve frozen intent,
+    /// except that the replacement may clear `source_directory`.
     /// # Errors
     /// Stale generation, terminal completion, format or persistence failure.
     fn replace(
@@ -344,6 +357,18 @@ impl PublicationJournal for PublicationStore<'_> {
             volume,
             crate::publication_store::LoadSelection::Begin,
         )
+    }
+    /// Checks selection and mount ownership before preparing a replacement.
+    fn check_can_replace_completion(
+        &mut self,
+        scope: &Scope,
+        volume: &VolumeName,
+    ) -> Result<(), RecoveryError> {
+        match self.inspect_for_begin(scope, volume)? {
+            Some(record) if record.is_complete() => Ok(self.check_no_local_work(scope, volume)?),
+            Some(_) => Err(RecoveryError::Invalid("publication is not complete")),
+            None => Err(RecoveryError::Invalid("no finished publication to replace")),
+        }
     }
     fn begin(&mut self, r: &Submission) -> Result<(), PublicationStoreError> {
         self.begin(r)

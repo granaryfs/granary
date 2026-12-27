@@ -41,8 +41,8 @@ AUTHORITY_TESTS = {"shipping_local_abandonment_does_not_release_a_wedged_authori
 CLI_TESTS = {
     "publication::tests::local_abandon_survives_pin_change_without_loading_credentials_or_source",
     "publication::tests::archive_refusal_and_explicit_new_adapter_reaches_begin",
-    "publication::tests::completion_winner_drives_cache_anchor_hint_and_redisplay_without_post",
-    "publication::tests::excluded_old_winner_skips_cache_and_keeps_higher_floor_but_repairs_hint",
+    "publication::tests::completion_winner_drives_cache_anchor_and_redisplay_without_writing_hint",
+    "publication::tests::excluded_old_winner_skips_cache_and_hint_and_keeps_higher_floor",
     "publication_report::tests::output_failure_exits_one_and_reports_known_landing_or_archival_on_stderr",
 }
 CLIENT_TESTS = {
@@ -72,7 +72,12 @@ CLIENT_TESTS = {
     "publish_restart::tests::fail_is_rejected_at_network_cuts",
     "publish_restart::tests::fail_remains_an_io_error_only_at_persistence_cuts",
 }
+SOURCE_CHANGE_CUTS = {
+    "continuation::source_changes_after_acceptance": "complete-save:before",
+    "continuation::source_changes_after_completion": "output-write:before",
+}
 TESTS = {
+    *SOURCE_CHANGE_CUTS,
     "c0_fresh_load_and_physical_cuts",
     "c1_begin_retains_before_send_and_ignores_changed_or_deleted_source",
     "c2_probe_started_and_delivery_require_explicit_recovery",
@@ -224,6 +229,7 @@ def selection(data, client=False, cli=False, authority=False, system="Linux"):
 
 
 def coverage(reports, required, run, system="Linux"):
+    """Check the identities of the tests and the cuts in their reports."""
     if not reports or not required:
         raise ValueError("empty coverage set")
     expected_tests = required_tests(system)
@@ -235,6 +241,8 @@ def coverage(reports, required, run, system="Linux"):
         test = lines[0][5:]
         if test not in expected_tests or test in tests:
             raise ValueError(f"unexpected or duplicate test identity: {test}")
+        if test in SOURCE_CHANGE_CUTS and lines[3:] != [f"CUT {SOURCE_CHANGE_CUTS[test]}"]:
+            raise ValueError(f"incorrect source-change cut report: {test}")
         tests.add(test)
         for line in lines[3:]:
             if not line.startswith("CUT ") or line[4:] not in required:
@@ -266,6 +274,7 @@ def venue_evidence(environment=None, inspect=subprocess.run):
 
 
 def self_test():
+    """Check restart test selection, reports, and fixture prerequisites."""
     def refuses(label, fn):
         try:
             fn()
@@ -353,12 +362,30 @@ def self_test():
         "retained::first_append_fence_reposts_retained_state": {"operator-initialise", "lock-refusal", "unanswered-cut", "first-append-fence", "supervisor-controls", "unfence-refusals", "time-boundary", "reboot-without-unfence", "unfence-clean", "retained-repost", "single-decision", "completion-no-post"},
     }
     assert {name: SCENARIOS.get(name) for name in retained} == retained, "retained operator scenarios and stages must be required on Linux"
+    self_test_reports(refuses)
+    for bad in ({}, {"os": "Linux", "filesystem": "overlay", "kernel": "6.8.0", "options": "rw"}):
+        refuses("unsupported or unreadable venue", lambda: venue(bad))
+    venue({"os": "Linux", "filesystem": "ext4", "kernel": "6.8.0", "options": "rw,relatime,data=ordered"})
+    for filesystem, kernel, options in (("ext4", "6.7.0", "rw"), ("ext4", "6.8.0-rc1", "rw"), ("ext4", "unreadable", "rw"), ("ext4", "6.8.0", "rw,nobarrier"), ("ext4", "6.8.0", "ro")):
+        refuses(f"unsupported kernel/mount {filesystem} {kernel} {options}", lambda: venue({"os": "Linux", "filesystem": filesystem, "kernel": kernel, "options": options}))
+    for filesystem in ("xfs", "btrfs"):
+        venue({"os": "Linux", "filesystem": filesystem, "kernel": "6.8.0", "options": "rw"})
+    print("PUBLISH-RESTART: all exclusion/coverage negative controls refused")
+
+
+def self_test_reports(refuses):
+    """Check exact selection and report evidence with negative controls."""
     required = registry()
     source = Path("crates/granary-client/src/publish_restart.rs").read_text()
     refuses("archive cut absent from registry", lambda: registry(source.replace('    "archive-open",\n', '', 1)))
     refuses("duplicate archive registry", lambda: registry(source.replace('pub const ARCHIVE_CUTS: &[&str] = &[', 'pub const ARCHIVE_CUTS: &[&str] = &["archive-open",')))
     physical = required - {f"{row}:{stage}" for row, stages in SCENARIOS.items() for stage in stages}
-    reports = ["TEST " + test + "\nRUN current\nBINARY publish_restart\n" + "".join(f"CUT {cut}\n" for cut in sorted(physical if test == sorted(TESTS)[0] else {f"{test}:{stage}" for stage in SCENARIOS.get(test, set())})) for test in sorted(TESTS)]
+    reports = []
+    for index, test in enumerate(sorted(TESTS)):
+        cuts = physical if index == 0 else {f"{test}:{stage}" for stage in SCENARIOS.get(test, set())}
+        if (cut := SOURCE_CHANGE_CUTS.get(test)) is not None:
+            cuts = cuts | {cut}
+        reports.append(f"TEST {test}\nRUN current\nBINARY publish_restart\n" + "".join(f"CUT {cut}\n" for cut in sorted(cuts)))
     native_reports = [report for report in reports if report.splitlines()[0][5:] in required_tests("Darwin")]
     coverage(native_reports, registry(system="Darwin"), "current", system="Darwin")
     refuses("macOS reports cannot satisfy Linux coverage", lambda: coverage(native_reports, required, "current", system="Linux"))
@@ -398,6 +425,9 @@ def self_test():
         refuses(f"missing CLI test {name}", lambda: selection(missing, cli=True))
     for name in sorted(t for t in TESTS if t.startswith(("continuation::", "abandonment::"))):
         refuses(f"missing report {name}", lambda: coverage([r for r in reports if not r.startswith("TEST " + name + "\n")], required, "current"))
+    for name, cut in SOURCE_CHANGE_CUTS.items():
+        missing = [r.removesuffix(f"CUT {cut}\n") if r.startswith(f"TEST {name}\n") else r for r in reports]
+        refuses(f"missing source-change cut {name}", lambda: coverage(missing, required, "current"))
     added = {"answer-save", "epoch-save", "operation-save", "replacement-save", "complete-save", "cache-repair", "hint-repair", "output-write", "abandon-save", "archive-rename", "archive-sync", *cut_names(source, "ARCHIVE_CUTS")}
     for cut in sorted(c for c in required if c.split(":", 1)[0] in added):
         missing = [r.replace(f"CUT {cut}\n", "") for r in reports]
@@ -429,14 +459,6 @@ def self_test():
     wrong = json.loads(json.dumps(server))
     wrong["rust-suites"]["rows"]["kind"] = "bin"
     refuses("wrong scenario binary", lambda: selection(wrong))
-    for bad in ({}, {"os": "Linux", "filesystem": "overlay", "kernel": "6.8.0", "options": "rw"}):
-        refuses("unsupported or unreadable venue", lambda: venue(bad))
-    venue({"os": "Linux", "filesystem": "ext4", "kernel": "6.8.0", "options": "rw,relatime,data=ordered"})
-    for filesystem, kernel, options in (("ext4", "6.7.0", "rw"), ("ext4", "6.8.0-rc1", "rw"), ("ext4", "unreadable", "rw"), ("ext4", "6.8.0", "rw,nobarrier"), ("ext4", "6.8.0", "ro")):
-        refuses(f"unsupported kernel/mount {filesystem} {kernel} {options}", lambda: venue({"os": "Linux", "filesystem": filesystem, "kernel": kernel, "options": options}))
-    for filesystem in ("xfs", "btrfs"):
-        venue({"os": "Linux", "filesystem": filesystem, "kernel": "6.8.0", "options": "rw"})
-    print("PUBLISH-RESTART: all exclusion/coverage negative controls refused")
 
 
 def venue(data):

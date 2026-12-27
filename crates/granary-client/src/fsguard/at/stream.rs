@@ -19,6 +19,7 @@ use super::EntryKind;
 pub(super) struct Entry {
     pub(super) name: OsString,
     pub(super) kind: Option<EntryKind>,
+    pub(super) ino: u64,
 }
 
 /// List the pinned directory from the beginning, skipping `.` and `..`
@@ -51,10 +52,11 @@ pub(super) unsafe fn open_rewound(
     Ok(entries(stream))
 }
 
+/// Converts raw records to leaf entries, skipping the two dot entries.
 pub(super) fn entries(stream: DirStream) -> impl Iterator<Item = io::Result<Entry>> {
     stream.filter_map(|record| match record {
         Err(error) => Some(Err(error)),
-        Ok(DirRecord { name, d_type }) => {
+        Ok(DirRecord { name, d_type, ino }) => {
             // The leaf already copied the name once, out of the record
             // into owned NUL-terminated bytes; `into_bytes` hands those
             // over to the `OsString` with no second allocation or copy.
@@ -65,6 +67,7 @@ pub(super) fn entries(stream: DirStream) -> impl Iterator<Item = io::Result<Entr
                 Some(Ok(Entry {
                     name: OsString::from_vec(bytes),
                     kind: kind_of(d_type),
+                    ino,
                 }))
             }
         }

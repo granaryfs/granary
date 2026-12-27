@@ -310,7 +310,8 @@ original bytes and seq. A SIGKILL of the gateway/host instead requires an
 unchanged-state same-boot refusal, then recovery with a changed boot ID through
 the seam, labeled a modeled reboot. Both surviving PUTs are released and their
 conditional results counted separately from the single root creation. A fresh
-client completes with only its root probe and hint repair, sending zero POSTs.
+client finishes the retained attempt with a root probe and a hint write, sending
+zero POSTs.
 
 The archive schedule releases an authorised old PUT after actual local CLI
 abandonment. The abandoned/may-land report sends no requests, and ordinary
@@ -319,8 +320,9 @@ sending a POST. The binary control transfers a normally initialised empty log
 to the shipping server, forwards the enrolled fixture identity through a TLS
 request tap, and checks one publication and landing through its real gateway.
 The tap records the complete preparation, publication, probe and hint order;
-it never constructs an authority answer. A shipping CLI invocation also checks
-the human winner report without another POST. These real-host rows require supported Linux storage; macOS-only
+it never constructs an authority answer. A shipping CLI invocation with `-` as
+the source checks the human winner report with zero requests. These real-host
+rows require supported Linux storage. macOS-only
 controlled-peer evidence is not a supported authority venue pass.
 
 Ordinary rendezvous/child-exit waits are bounded at ten seconds; the dispatch-loss

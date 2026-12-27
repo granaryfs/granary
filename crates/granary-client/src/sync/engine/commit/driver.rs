@@ -897,6 +897,7 @@ where
             scope,
             volume: doc.volume,
             frozen: FrozenIntent {
+                source_directory: None,
                 writer_identity: doc.writer_uuid,
                 min_prefix_bits: 0,
                 initial_root: root.clone(),

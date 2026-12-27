@@ -1,5 +1,9 @@
 magic	magic
-version	version 3
+version	version 4
+source-directory-absent	source directory tag
+source-directory-unknown	source directory tag
+v3-trailing	trailing bytes
+v2-trailing-evidence	trailing bytes
 exemptions-bound	unavailable exemptions
 exemptions-truncated	truncated
 v1-trailing-exemptions	trailing

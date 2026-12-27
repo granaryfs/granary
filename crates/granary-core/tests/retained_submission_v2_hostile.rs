@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
-//! Retained-submission
-//! v2 hostile bytes and v1 read-back, built from the golden vectors.
+//! Retained-submission compatibility and malformed records built from the golden vectors.
 
 #![expect(
     clippy::unwrap_used,
@@ -11,6 +10,7 @@
 
 use granary_core::retained_submission::{self as r, CHECK_CONTEXT, Error};
 
+/// Reads the committed binary vectors in name order.
 fn vectors() -> Vec<(String, Vec<u8>)> {
     let dir = format!(
         "{}/tests/vectors/retained-submission",
@@ -48,13 +48,18 @@ fn edit(bytes: &[u8], f: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
     body
 }
 
+/// Format 1 supplies neither exemptions nor source evidence and writes as format 2.
 #[test]
 fn retained_v2_v1_reads_back_with_zero_exemptions_and_upgrades() {
     let mut seen = 0;
-    for (name, bytes) in vectors().into_iter().filter(|(n, _)| !n.starts_with("v2-")) {
+    for (name, bytes) in vectors()
+        .into_iter()
+        .filter(|(name, _)| !name.starts_with("v2-") && !name.starts_with("v3-"))
+    {
         assert_eq!(&bytes[8..10], &[0, 1], "{name}: not a v1 vector");
         let value = r::decode(&bytes).unwrap_or_else(|e| panic!("{name}: {e:?}"));
         assert_eq!(value.unavailable_exemptions, 0, "{name}");
+        assert_eq!(value.frozen.source_directory, None, "{name}");
         let upgraded = r::encode(&value).unwrap();
         assert_eq!(&upgraded[8..10], &[0, 2], "{name}");
         assert_eq!(upgraded.len(), bytes.len() + 2, "{name}");
@@ -64,22 +69,30 @@ fn retained_v2_v1_reads_back_with_zero_exemptions_and_upgrades() {
     assert!(seen >= 16, "v1 vectors seen: {seen}");
 }
 
+/// All three wire layouts enforce their own fields, limits and exact length.
 #[test]
 fn retained_v2_v2_hostile_bytes_refuse() {
-    let mut seen = 0;
+    let mut seen = [0; 3];
     for (name, bytes) in vectors() {
-        let v2 = name.starts_with("v2-");
+        let version = if name.starts_with("v3-") {
+            3_u16
+        } else if name.starts_with("v2-") {
+            2
+        } else {
+            1
+        };
+        assert_eq!(&bytes[8..10], &version.to_be_bytes(), "{name}");
         let field = bytes.len() - 34..bytes.len() - 32;
         // Unsupported versions, with a valid check.
-        for version in [0_u16, 3, 4, 0x0102, 0x0200, 0xffff] {
-            let hostile = edit(&bytes, |b| b[8..10].copy_from_slice(&version.to_be_bytes()));
+        for unknown in [0_u16, 4, 0x0102, 0x0200, 0xffff] {
+            let hostile = edit(&bytes, |b| b[8..10].copy_from_slice(&unknown.to_be_bytes()));
             assert_eq!(
                 r::decode(&hostile),
-                Err(Error::Version(version)),
-                "{name} v{version}"
+                Err(Error::Version(unknown)),
+                "{name} v{unknown}"
             );
         }
-        // Trailing bytes, either version.
+        // Trailing bytes, in every version.
         for extra in [1_usize, 2, 3, 34] {
             let hostile = edit(&bytes, |b| b.extend(std::iter::repeat_n(0, extra)));
             assert!(
@@ -101,8 +114,14 @@ fn retained_v2_v2_hostile_bytes_refuse() {
                 "{name}: tail cut {cut} accepted"
             );
         }
-        if v2 {
+        if version >= 2 {
             let honest = r::decode(&bytes).unwrap();
+            assert_eq!(
+                honest.frozen.source_directory.is_some(),
+                version == 3,
+                "{name}"
+            );
+            assert_eq!(r::encode(&honest).unwrap(), bytes, "{name}");
             for count in [1025_u16, 1026, 2048, 0x8000, 0xffff] {
                 let hostile = edit(&bytes, |b| {
                     let at = b.len() - 2;
@@ -119,18 +138,25 @@ fn retained_v2_v2_hostile_bytes_refuse() {
             if honest.unavailable_exemptions != 7 {
                 assert_eq!(r::decode(&unchecked), Err(Error::BadCheck), "{name}");
             }
-            // A v2 payload relabelled v1 must not drop its count silently.
+            // A payload with a count cannot be read as format 1.
             let relabelled = edit(&bytes, |b| b[8..10].copy_from_slice(&[0, 1]));
             assert!(
                 r::decode(&relabelled).is_err(),
-                "{name}: v2 body accepted as v1"
+                "{name}: body with count accepted as format 1"
             );
-            // v2 without its field.
+            // The count is mandatory even when it is zero.
             let stripped = edit(&bytes, |b| b.truncate(b.len() - 2));
             assert!(
                 r::decode(&stripped).is_err(),
-                "{name}: v2 without the field accepted"
+                "{name}: body without its count accepted"
             );
+            if version == 3 {
+                let relabelled = edit(&bytes, |b| b[8..10].copy_from_slice(&[0, 2]));
+                assert!(
+                    r::decode(&relabelled).is_err(),
+                    "{name}: format 2 accepted source evidence"
+                );
+            }
         } else {
             // A v1 payload relabelled v2 has no field to read.
             let relabelled = edit(&bytes, |b| b[8..10].copy_from_slice(&[0, 2]));
@@ -147,7 +173,11 @@ fn retained_v2_v2_hostile_bytes_refuse() {
                 );
             }
         }
-        seen += 1;
+        seen[usize::from(version - 1)] += 1;
     }
-    assert!(seen >= 34, "vectors seen: {seen}");
+    let [v1, v2, v3] = seen;
+    assert!(
+        v1 >= 16 && v2 >= 18 && v3 >= 1,
+        "vectors by format: {seen:?}"
+    );
 }

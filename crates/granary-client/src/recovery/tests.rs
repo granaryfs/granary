@@ -65,6 +65,7 @@ pub(crate) fn record() -> Submission {
         },
         volume: VolumeName::new("recovery-vol".into()).unwrap(),
         frozen: FrozenIntent {
+            source_directory: None,
             writer_identity: [3; 16],
             min_prefix_bits: 0,
             initial_root: a.root.clone(),
@@ -158,6 +159,47 @@ use crate::{Policy, PublishResponse, ServiceReason, StatusResponse};
 use granary_core::authlog::Epoch;
 use granary_core::authority_answer::{Bound, Position, PublishAnswer};
 use support::*;
+
+/// Writer recovery discards the folder evidence before it completes the record.
+#[tokio::test]
+async fn writer_resume_drops_cli_source_evidence() {
+    let (transport, mut journal, key, keys, mut entropy, mut delay) = setup();
+    let mut saved = record();
+    saved.frozen.source_directory =
+        Some(granary_core::retained_submission::SourceDirectoryIdentity {
+            dev: 12,
+            ino: 34,
+            created_ns: 56,
+        });
+    let publication = handle(&saved);
+    let original = saved.candidates[0].clone();
+    *transport.durable.lock().unwrap() = Some(saved);
+    transport
+        .remote
+        .lock()
+        .unwrap()
+        .roots
+        .insert(original.seq, original.root);
+    let done = resume_as_commit(
+        parts(
+            &transport,
+            &mut journal,
+            &key,
+            &keys,
+            &mut entropy,
+            &FixedClock(1),
+            &mut delay,
+        ),
+        &publication,
+        RecoveryIntent::ExplicitRecovery,
+    )
+    .await;
+    assert!(matches!(done.outcome, PublicationOutcome::Landed(_)));
+    let record = transport.durable.lock().unwrap().clone().unwrap();
+    assert_eq!(record.publication_id, publication.publication_id);
+    assert!(record.is_complete());
+    assert_eq!(record.frozen.source_directory, None);
+}
 
 #[test]
 fn recovery_entry_futures_stay_small_on_worker_stack() {

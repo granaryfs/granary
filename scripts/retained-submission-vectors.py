@@ -103,8 +103,17 @@ vectors = ROOT / 'crates/granary-core/tests/vectors/retained-submission'
 corpus = ROOT / 'crates/granary-core/fuzz/corpus/retained_submission_decode'
 vectors.mkdir(parents=True, exist_ok=True); corpus.mkdir(parents=True, exist_ok=True)
 
+def with_version(body, version, exemptions):
+    """Set the format version and append the unavailable-exemption count."""
+    return body[:8] + u16(version) + body[10:] + u16(exemptions)
+
 def v2(body, exemptions=0):
-    return body[:8] + u16(2) + body[10:] + u16(exemptions)
+    """Assemble a format 2 body."""
+    return with_version(body, 2, exemptions)
+
+def v3(body, offset, evidence):
+    """Insert the tagged directory evidence after the frozen root."""
+    return with_version(body[:offset] + evidence + body[offset:], 3, 0)
 
 def golden(name, body):
     b = fix(body)
@@ -156,6 +165,10 @@ for name in ['scope-bounds', 'response-answer', 'empty-catalogue', 'initial-last
         body[off['base']:off['pins']] = lp(bytes([0x62])*8192, 2)
     golden(name, body)
     golden(f'v2-{name}', v2(body))
+ready, ready_offsets = record()
+evidence = b'D' + u64(21) + u64(42) + (-123_456_789).to_bytes(16, 'big', signed=True)
+source_ready = v3(ready, ready_offsets['current'], evidence)
+golden('v3-source-directory', source_ready)
 body, _ = record(response=True, started=38, answered=38, proved=1)
 golden('v2-exemptions', v2(body, 37))
 bound_body, _ = record(response=True, started=1025, answered=1025, proved=1)
@@ -172,7 +185,12 @@ def reject(name, rule, field=None, replacement=None, kwargs=None, raw=None):
     (corpus / ('reject-'+name)).write_bytes(b)
     rejects.append((name,rule))
 reject('magic','magic','magic',b'X')
-reject('version','version 3','version',u16(3))
+reject('version', 'version 4', raw=fix(source_ready[:8] + u16(4) + source_ready[10:]))
+for name, tag in [('source-directory-absent', b'\0'), ('source-directory-unknown', b'\x02')]:
+    reject(name, 'source directory tag',
+           raw=fix(v3(ready, ready_offsets['current'], tag + evidence[1:])))
+reject('v3-trailing', 'trailing bytes', raw=fix(source_ready + b'\0'))
+reject('v2-trailing-evidence', 'trailing bytes', raw=fix(v2(ready) + evidence))
 reject('exemptions-bound', 'unavailable exemptions', raw=fix(v2(body, 1025)))
 reject('exemptions-truncated', 'truncated', raw=fix(v2(body)[:-1]))
 reject('v1-trailing-exemptions', 'trailing', raw=fix(body + u16(0)))
@@ -269,4 +287,4 @@ reject('status-low','response status','status',u16(99),{'response':True,'answere
 reject('pins-reversed','pin order','pins',u8(2)+bytes([2])*32+bytes([1])*32)
 # Deduplicate repeated names while retaining exact rule expectations.
 (vectors/'rejects.tsv').write_text(''.join(n+'\t'+r+'\n' for n,r in dict(rejects).items()))
-print(f'{2 * (len(samples) + 5) + 2} golden vectors; {len(dict(rejects))} reject seeds')
+print(f'{2 * (len(samples) + 5) + 3} golden vectors; {len(dict(rejects))} reject seeds')

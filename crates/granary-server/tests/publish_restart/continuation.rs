@@ -367,6 +367,113 @@ fn recover(fx: &Fixture, record: &Submission) -> Command {
     cmd.args(["--recover", &hex(&record.publication_id)]);
     cmd
 }
+
+/// A kill after the authority accepts preserves the original source binding.
+#[tokio::test]
+async fn source_changes_after_acceptance() {
+    let fx = Fixture::new().await;
+    cut(&fx, "complete-save", "before", false).await;
+    let before = fx.record().unwrap();
+    assert!(!before.is_complete());
+    assert!(before.frozen.source_directory.is_some());
+    assert_eq!(
+        fx.peer.lock().unwrap().roots[ROOT_PATH],
+        before.frozen.initial_root
+    );
+    assert_eq!(fx.peer.lock().unwrap().landings, 1);
+    std::fs::write(fx.source.join("file"), b"edited after acceptance").unwrap();
+
+    run(
+        recover(&fx, &before).args(["--expect-root", &before.candidates[0].id.to_string()]),
+        4,
+    )
+    .await;
+    assert_eq!(fx.record().unwrap(), before);
+    let output = Process::spawn(&mut fx.shipping_command(false, false))
+        .output()
+        .await;
+    let completed = assert_exit(&output, 0);
+    assert!(completed.contains(&format!(
+        "seq=1 id={} publication={}",
+        before.candidates[0].id,
+        hex(&before.publication_id),
+    )));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("the source was not read."), "{stderr}");
+    assert!(
+        stderr.contains("If files changed since the saved publication, repeat the command"),
+        "{stderr}"
+    );
+    assert_eq!(fx.peer.lock().unwrap().landings, 1);
+    assert!(fx.record().unwrap().is_complete());
+
+    let repeated = run(
+        fx.command(false)
+            .args(["--recover", &hex(&before.publication_id)]),
+        0,
+    )
+    .await;
+    assert_landed_report(&repeated, &before);
+    assert!(
+        repeated.contains("\"source_result\":\"not-read\""),
+        "{repeated}"
+    );
+    assert_eq!(fx.peer.lock().unwrap().landings, 1);
+    assert_source_change_lands(&fx, &before).await;
+    observe(
+        "continuation::source_changes_after_acceptance",
+        &["complete-save:before".into()],
+    );
+}
+
+/// A kill before output leaves the same repeat and replacement decisions as a normal finish.
+#[tokio::test]
+async fn source_changes_after_completion() {
+    for changed in [false, true] {
+        let fx = Fixture::new().await;
+        cut(&fx, "output-write", "before", false).await;
+        let before = fx.record().unwrap();
+        assert!(before.is_complete());
+        if changed {
+            std::fs::write(fx.source.join("file"), b"edited after completion").unwrap();
+            run(fx.command(false).args(["--expect-root", "none"]), 4).await;
+            assert_eq!(fx.record().unwrap(), before);
+            assert_eq!(fx.peer.lock().unwrap().landings, 1);
+            assert_source_change_lands(&fx, &before).await;
+        } else {
+            let unchanged = run(&mut fx.command(false), 0).await;
+            assert_landed_report(&unchanged, &before);
+            assert!(
+                unchanged.contains("\"source_result\":\"unchanged\""),
+                "{unchanged}"
+            );
+            assert_eq!(fx.peer.lock().unwrap().landings, 1);
+        }
+    }
+    observe(
+        "continuation::source_changes_after_completion",
+        &["output-write:before".into()],
+    );
+}
+
+/// Checks that the changed source lands once on the interrupted publication.
+async fn assert_source_change_lands(fx: &Fixture, before: &Submission) {
+    let json = run(&mut fx.command(false), 0).await;
+    let after = fx.record().unwrap();
+    assert!(after.is_complete());
+    assert_ne!(after.publication_id, before.publication_id);
+    assert_landed_report(&json, &after);
+    assert!(json.contains("\"source_result\":\"published\""), "{json}");
+    let old = root::decode_root(&before.frozen.initial_root).unwrap();
+    let new = root::decode_root(&after.frozen.initial_root).unwrap();
+    assert_eq!(new.seq, old.seq + 1);
+    assert_eq!(new.parent, Some(GrainId::of(&before.frozen.initial_root)));
+    assert_ne!(new.manifest_root, old.manifest_root);
+    let store = granary_client::Store::open(&fx.store).unwrap();
+    let (manifest, _) = granary_client::harvest(&fx.source, &store).unwrap();
+    assert_eq!(new.manifest_root, manifest);
+    assert_eq!(fx.peer.lock().unwrap().landings, 2);
+}
 async fn refuses_loaded_rebase(fx: &Fixture, record: &Submission) {
     fx.reset_transcript();
     let json = run(&mut fx.command(true), 5).await;
@@ -1239,6 +1346,7 @@ fn cached(fx: &Fixture) -> Command {
     cmd
 }
 
+/// Checks historical winner reporting across completion, advisory and output cuts.
 #[tokio::test]
 async fn c8_historical_winner_complete_repair_and_output() {
     let mut observed = Vec::new();
@@ -1291,7 +1399,7 @@ async fn c8_historical_winner_complete_repair_and_output() {
                 expected.push(hint());
                 expected
             } else {
-                vec![hint()]
+                Vec::new()
             };
             assert_eq!(
                 fx.transcript(),
@@ -1312,10 +1420,19 @@ async fn c8_historical_winner_complete_repair_and_output() {
                 !text.contains(&before.candidates[1].id.to_string()),
                 "{text}"
             );
-            assert_eq!(fx.transcript(), [hint()]);
+            assert!(fx.transcript().is_empty());
             observed.push(format!("{name}:{side}"));
         }
     }
+    check_historical_winner_after_output_failure().await;
+    observe(
+        "continuation::c8_historical_winner_complete_repair_and_output",
+        &observed,
+    );
+}
+
+/// Checks that a historical winner survives an output write failure.
+async fn check_historical_winner_after_output_failure() {
     // Close the actual pipe's read end after rendezvous, immediately before the
     // real write. Complete and its repairs survive the resulting EPIPE.
     let fx = Fixture::new().await;
@@ -1338,13 +1455,10 @@ async fn c8_historical_winner_complete_repair_and_output() {
     fx.reset_transcript();
     let json = run(&mut cached(&fx), 0).await;
     assert_landed_report(&json, &before);
-    assert_eq!(fx.transcript(), [hint()]);
-    observe(
-        "continuation::c8_historical_winner_complete_repair_and_output",
-        &observed,
-    );
+    assert!(fx.transcript().is_empty());
 }
 
+/// Checks authority output and saved redisplay through the shipping binary.
 #[tokio::test]
 async fn shipping_authority_routing_and_output_smoke() {
     let fx = Fixture::new().await;
@@ -1379,11 +1493,11 @@ async fn shipping_authority_routing_and_output_smoke() {
             && text.contains("route=authority"),
         "{text}"
     );
-    assert_eq!(fx.transcript(), [hint()]);
+    assert!(fx.transcript().is_empty());
     fx.reset_transcript();
     let json = run(&mut fx.shipping_command(true, true), 0).await;
     assert_landed_report(&json, &record);
-    assert_eq!(fx.transcript(), [hint()]);
+    assert!(fx.transcript().is_empty());
     observe(
         "continuation::shipping_authority_routing_and_output_smoke",
         &[],
@@ -1500,194 +1614,12 @@ const CONTINUATION_SAVES: [(&str, u64); 5] = [
 
 /// Check the exact predecessor or successor at each physical step of a continuation save.
 #[tokio::test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one physical-save matrix compares each whole successor and its restart transcript"
-)]
 async fn c5_c8_physical_saves_keep_whole_successors() {
     let mut observed = Vec::new();
     for (stage, occurrence) in CONTINUATION_SAVES {
         for name in physical_registry() {
             for side in ["before", "after"] {
-                let fx = Fixture::new().await;
-                let old = if stage == "replacement-save" {
-                    loaded_rebase(&fx).await
-                } else if stage == "complete-save" {
-                    history_ready(&fx).await
-                } else {
-                    uncertain(&fx).await
-                };
-                let previous = fx.peer.lock().unwrap().objects.keys().cloned().collect();
-                let occupant = (stage == "answer-save").then(|| foreign(&fx, &old));
-                let reply = match stage {
-                    "answer-save" => Some(answer_reply("open", &old, occupant.as_ref().unwrap())),
-                    "epoch-save" | "operation-save" => Some(Reply::answer(
-                        409,
-                        PublishAnswer::EpochMismatch {
-                            epoch: Epoch::from_bytes(NEXT_EPOCH),
-                            head: Some(Head::new(None)),
-                        },
-                    )),
-                    "complete-save" => Some(Reply::Historical(old.candidates[0].clone())),
-                    _ => None,
-                };
-                if let Some(reply) = &reply {
-                    let mut state = fx.peer.lock().unwrap();
-                    if matches!(stage, "epoch-save" | "operation-save") {
-                        state.epoch = Some(NEXT_EPOCH);
-                    } else {
-                        state.replies.push_back(reply.clone());
-                    }
-                }
-                let mut cmd = if stage == "replacement-save" {
-                    recover(&fx, &old)
-                } else {
-                    fx.command(true)
-                };
-                let event = cut_command(&fx, &mut cmd, &name, side, occurrence).await;
-                assert_eq!(event.id, hex(&old.publication_id));
-                assert_eq!(event.generation, old.generation + occurrence);
-                let saved = fx.record().unwrap();
-                let new = installed(&name, side);
-                let mut expected = match stage {
-                    "answer-save" => answer_successor(&old, "open", reply.as_ref().unwrap(), new),
-                    "epoch-save" if new => epoch_successor(&old, reply.as_ref().unwrap()),
-                    "epoch-save" => answer_successor(&old, "epoch", reply.as_ref().unwrap(), false),
-                    "operation-save" => {
-                        let mut r = epoch_successor(&old, reply.as_ref().unwrap());
-                        if new {
-                            assert_epoch(&old, &saved, true, 1);
-                            r.current = saved.current;
-                            r.phase = Phase::Rebase;
-                            r.generation += 1;
-                        }
-                        r
-                    }
-                    "replacement-save" if new => empty_replacement(&fx, &old, &previous),
-                    "replacement-save" => {
-                        let mut r = old.clone();
-                        r.generation += 3;
-                        r
-                    }
-                    "complete-save" if new => historical_successor(&old),
-                    "complete-save" => {
-                        let mut r = old.clone();
-                        r.generation += 4;
-                        r.phase = Phase::AwaitingAnswer {
-                            candidate: 2,
-                            attempt: 1,
-                        };
-                        r.candidates[1].evidence.started = 1;
-                        r
-                    }
-                    _ => unreachable!(),
-                };
-                assert_eq!(
-                    saved, expected,
-                    "whole canonical successor {stage}:{name}:{side}"
-                );
-                let transcript = if stage == "replacement-save" {
-                    let replacement = empty_replacement(&fx, &old, &previous);
-                    let mut e = live_barrier([probe(None)], None);
-                    e.extend(preparation(&fx, &replacement, &previous, None));
-                    e
-                } else {
-                    let head = occupant.as_ref().map(|_| active(&old).seq);
-                    let mut e = live_barrier([probe(occupant.clone())], head);
-                    e.push(reply_post(&old, reply.as_ref().unwrap()));
-                    e
-                };
-                assert_eq!(fx.transcript(), transcript);
-                fx.reset_transcript();
-                match stage {
-                    "answer-save" => {
-                        let open = reply.as_ref().unwrap();
-                        fx.peer.lock().unwrap().replies.push_back(open.clone());
-                        let json = run(&mut fx.command(true), 3).await;
-                        assert!(json.contains("possible wedge"), "{json}");
-                        let mut expected = live_barrier([probe(occupant)], Some(active(&old).seq));
-                        expected.push(reply_post(&old, open));
-                        assert_eq!(fx.transcript(), expected);
-                        let after = fx.record().unwrap();
-                        assert_eq!(active(&after).evidence.started, 3);
-                        assert_eq!(active(&after).root, active(&old).root);
-                        assert_eq!(fx.peer.lock().unwrap().landings, 0);
-                    }
-                    "epoch-save" | "operation-save" => {
-                        if !matches!(saved.phase, Phase::Rebase) {
-                            cut(&fx, "operation-save", "after", true).await;
-                            assert_eq!(
-                                fx.transcript(),
-                                if matches!(saved.phase, Phase::AwaitingAnswer { .. }) {
-                                    transcript
-                                } else {
-                                    Vec::new()
-                                }
-                            );
-                        }
-                        let r = fx.record().unwrap();
-                        refuses_loaded_rebase(&fx, &r).await;
-                        fx.reset_transcript();
-                        cut_command(&fx, &mut recover(&fx, &r), "replacement-save", "after", 1)
-                            .await;
-                        let replacement = fx.record().unwrap();
-                        assert_eq!(replacement.current, r.current);
-                        assert_eq!(replacement.candidates[0], r.candidates[0]);
-                        let mut e = live_barrier([probe(None)], None);
-                        e.extend(preparation(&fx, &replacement, &previous, None));
-                        assert_eq!(fx.transcript(), e);
-                        fx.reset_transcript();
-                        let json = run(&mut fx.command(true), 0).await;
-                        expected.candidates = vec![active(&replacement).clone()];
-                        assert_landed_report(&json, &expected);
-                        let mut transcript = live_barrier([probe(None)], None);
-                        transcript.extend([post(&replacement), hint()]);
-                        assert_eq!(fx.transcript(), transcript);
-                        assert_eq!(fx.peer.lock().unwrap().landings, 1);
-                    }
-                    "replacement-save" => {
-                        if !new {
-                            refuses_loaded_rebase(&fx, &saved).await;
-                            fx.reset_transcript();
-                            cut_command(
-                                &fx,
-                                &mut recover(&fx, &saved),
-                                "replacement-save",
-                                "after",
-                                1,
-                            )
-                            .await;
-                        }
-                        let replacement = fx.record().unwrap();
-                        fx.reset_transcript();
-                        let json = run(&mut fx.command(true), 0).await;
-                        expected.candidates = vec![active(&replacement).clone()];
-                        assert_landed_report(&json, &expected);
-                        let mut transcript = live_barrier([probe(None)], None);
-                        transcript.extend([post(&replacement), hint()]);
-                        assert_eq!(fx.transcript(), transcript);
-                        assert_eq!(fx.peer.lock().unwrap().landings, 1);
-                    }
-                    "complete-save" => {
-                        let json = run(&mut cached(&fx), 0).await;
-                        assert_landed_report(&json, &old);
-                        assert_eq!(
-                            fx.transcript(),
-                            if new {
-                                vec![hint()]
-                            } else {
-                                let mut expected = live_barrier(
-                                    [probe(Some(old.candidates[0].root.clone()))],
-                                    Some(old.candidates[0].seq),
-                                );
-                                expected.push(hint());
-                                expected
-                            }
-                        );
-                        assert_winner(&fx, &old, true);
-                    }
-                    _ => unreachable!(),
-                }
+                check_physical_save(stage, occurrence, &name, side).await;
                 observed.push(format!("{stage}:{name}:{side}:{occurrence}"));
             }
         }
@@ -1696,6 +1628,227 @@ async fn c5_c8_physical_saves_keep_whole_successors() {
         "continuation::c5_c8_physical_saves_keep_whole_successors",
         &observed,
     );
+}
+
+/// Interrupts a continuation save and checks its canonical record and transcript.
+async fn check_physical_save(stage: &str, occurrence: u64, name: &str, side: &str) {
+    let fx = Fixture::new().await;
+    let old = if stage == "replacement-save" {
+        loaded_rebase(&fx).await
+    } else if stage == "complete-save" {
+        history_ready(&fx).await
+    } else {
+        uncertain(&fx).await
+    };
+    let previous = fx.peer.lock().unwrap().objects.keys().cloned().collect();
+    let occupant = (stage == "answer-save").then(|| foreign(&fx, &old));
+    let reply = match stage {
+        "answer-save" => Some(answer_reply("open", &old, occupant.as_ref().unwrap())),
+        "epoch-save" | "operation-save" => Some(Reply::answer(
+            409,
+            PublishAnswer::EpochMismatch {
+                epoch: Epoch::from_bytes(NEXT_EPOCH),
+                head: Some(Head::new(None)),
+            },
+        )),
+        "complete-save" => Some(Reply::Historical(old.candidates[0].clone())),
+        _ => None,
+    };
+    if let Some(reply) = &reply {
+        let mut peer = fx.peer.lock().unwrap();
+        if matches!(stage, "epoch-save" | "operation-save") {
+            peer.epoch = Some(NEXT_EPOCH);
+        } else {
+            peer.replies.push_back(reply.clone());
+        }
+    }
+    let mut cmd = if stage == "replacement-save" {
+        recover(&fx, &old)
+    } else {
+        fx.command(true)
+    };
+    let event = cut_command(&fx, &mut cmd, name, side, occurrence).await;
+    assert_eq!(event.id, hex(&old.publication_id));
+    assert_eq!(event.generation, old.generation + occurrence);
+    let saved = fx.record().unwrap();
+    let new = installed(name, side);
+    let expected =
+        physical_save_successor(&fx, &old, &saved, stage, new, &previous, reply.as_ref());
+    assert_eq!(
+        saved, expected,
+        "whole canonical successor {stage}:{name}:{side}"
+    );
+    let transcript = if stage == "replacement-save" {
+        let replacement = empty_replacement(&fx, &old, &previous);
+        let mut e = live_barrier([probe(None)], None);
+        e.extend(preparation(&fx, &replacement, &previous, None));
+        e
+    } else {
+        let head = occupant.as_ref().map(|_| active(&old).seq);
+        let mut e = live_barrier([probe(occupant.clone())], head);
+        e.push(reply_post(&old, reply.as_ref().unwrap()));
+        e
+    };
+    assert_eq!(fx.transcript(), transcript);
+    fx.reset_transcript();
+    check_physical_save_restart(
+        &fx,
+        &old,
+        &saved,
+        expected,
+        stage,
+        new,
+        &previous,
+        occupant,
+        reply.as_ref(),
+        transcript,
+    )
+    .await;
+}
+
+/// Builds the expected canonical state at the physical-save cut.
+fn physical_save_successor(
+    fx: &Fixture,
+    old: &Submission,
+    saved: &Submission,
+    stage: &str,
+    new: bool,
+    previous: &BTreeSet<String>,
+    reply: Option<&Reply>,
+) -> Submission {
+    match stage {
+        "answer-save" => answer_successor(old, "open", reply.unwrap(), new),
+        "epoch-save" if new => epoch_successor(old, reply.unwrap()),
+        "epoch-save" => answer_successor(old, "epoch", reply.unwrap(), false),
+        "operation-save" => {
+            let mut r = epoch_successor(old, reply.unwrap());
+            if new {
+                assert_epoch(old, saved, true, 1);
+                r.current = saved.current;
+                r.phase = Phase::Rebase;
+                r.generation += 1;
+            }
+            r
+        }
+        "replacement-save" if new => empty_replacement(fx, old, previous),
+        "replacement-save" => {
+            let mut r = old.clone();
+            r.generation += 3;
+            r
+        }
+        "complete-save" if new => historical_successor(old),
+        "complete-save" => {
+            let mut r = old.clone();
+            r.generation += 4;
+            r.phase = Phase::AwaitingAnswer {
+                candidate: 2,
+                attempt: 1,
+            };
+            r.candidates[1].evidence.started = 1;
+            r
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// Checks the resumed command from either state at a physical-save cut.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the restart compares the selected cut, saved records and fixture transcript"
+)]
+async fn check_physical_save_restart(
+    fx: &Fixture,
+    old: &Submission,
+    saved: &Submission,
+    mut expected: Submission,
+    stage: &str,
+    new: bool,
+    previous: &BTreeSet<String>,
+    occupant: Option<Vec<u8>>,
+    reply: Option<&Reply>,
+    transcript: Vec<Exchange>,
+) {
+    match stage {
+        "answer-save" => {
+            let open = reply.unwrap();
+            fx.peer.lock().unwrap().replies.push_back(open.clone());
+            let json = run(&mut fx.command(true), 3).await;
+            assert!(json.contains("possible wedge"), "{json}");
+            let mut expected = live_barrier([probe(occupant)], Some(active(old).seq));
+            expected.push(reply_post(old, open));
+            assert_eq!(fx.transcript(), expected);
+            let after = fx.record().unwrap();
+            assert_eq!(active(&after).evidence.started, 3);
+            assert_eq!(active(&after).root, active(old).root);
+            assert_eq!(fx.peer.lock().unwrap().landings, 0);
+        }
+        "epoch-save" | "operation-save" => {
+            if !matches!(saved.phase, Phase::Rebase) {
+                cut(fx, "operation-save", "after", true).await;
+                assert_eq!(
+                    fx.transcript(),
+                    if matches!(saved.phase, Phase::AwaitingAnswer { .. }) {
+                        transcript
+                    } else {
+                        Vec::new()
+                    }
+                );
+            }
+            let r = fx.record().unwrap();
+            refuses_loaded_rebase(fx, &r).await;
+            fx.reset_transcript();
+            cut_command(fx, &mut recover(fx, &r), "replacement-save", "after", 1).await;
+            let replacement = fx.record().unwrap();
+            assert_eq!(replacement.current, r.current);
+            assert_eq!(replacement.candidates[0], r.candidates[0]);
+            let mut e = live_barrier([probe(None)], None);
+            e.extend(preparation(fx, &replacement, previous, None));
+            assert_eq!(fx.transcript(), e);
+            fx.reset_transcript();
+            let json = run(&mut fx.command(true), 0).await;
+            expected.candidates = vec![active(&replacement).clone()];
+            assert_landed_report(&json, &expected);
+            let mut transcript = live_barrier([probe(None)], None);
+            transcript.extend([post(&replacement), hint()]);
+            assert_eq!(fx.transcript(), transcript);
+            assert_eq!(fx.peer.lock().unwrap().landings, 1);
+        }
+        "replacement-save" => {
+            if !new {
+                refuses_loaded_rebase(fx, saved).await;
+                fx.reset_transcript();
+                cut_command(fx, &mut recover(fx, saved), "replacement-save", "after", 1).await;
+            }
+            let replacement = fx.record().unwrap();
+            fx.reset_transcript();
+            let json = run(&mut fx.command(true), 0).await;
+            expected.candidates = vec![active(&replacement).clone()];
+            assert_landed_report(&json, &expected);
+            let mut transcript = live_barrier([probe(None)], None);
+            transcript.extend([post(&replacement), hint()]);
+            assert_eq!(fx.transcript(), transcript);
+            assert_eq!(fx.peer.lock().unwrap().landings, 1);
+        }
+        "complete-save" => {
+            let json = run(&mut cached(fx), 0).await;
+            assert_landed_report(&json, old);
+            assert_eq!(
+                fx.transcript(),
+                if new {
+                    Vec::new()
+                } else {
+                    let mut expected = live_barrier(
+                        [probe(Some(old.candidates[0].root.clone()))],
+                        Some(old.candidates[0].seq),
+                    );
+                    expected.push(hint());
+                    expected
+                }
+            );
+            assert_winner(fx, old, true);
+        }
+        _ => unreachable!(),
+    }
 }
 
 /// Inject save failures and check the protocol for observation-only cuts.

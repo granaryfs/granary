@@ -4391,6 +4391,7 @@ where
                 scope,
                 volume: doc.volume.clone(),
                 frozen: FrozenIntent {
+                    source_directory: None,
                     writer_identity: writer,
                     min_prefix_bits: 0,
                     initial_root: bytes.clone(),

@@ -218,7 +218,8 @@ async fn a_version_that_lands_before_the_send_is_not_replaced() {
         fx.additional_publisher = Some(*second().public_key());
         let server = fx.start(1, roomy(), true, None).await;
         let theirs = if second_key { second() } else { signer().0 };
-        let (mut ours, result, answers) = overtaken(&fx, &server, &(theirs, trusted())).await;
+        let (mut ours, result, answers) =
+            Box::pin(overtaken(&fx, &server, &(theirs, trusted()))).await;
         assert!(
             matches!(
                 answers[..],

@@ -3,12 +3,17 @@
 
 #![cfg(test)]
 
+mod finished;
+mod mount_state;
+mod refusals;
+
 use super::*;
 use crate::{
     admission::process_credentials, publication_report::hex, terminal::shell_command_args,
 };
 use granary_client::{
-    PublishRequest, PublishResponse, validate_publish_answer, validate_status_observation,
+    Prepared, PublishRequest, PublishResponse, harvest_excluding_files, validate_publish_answer,
+    validate_status_observation,
 };
 use granary_core::{
     authlog::Epoch,
@@ -26,7 +31,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
@@ -115,15 +120,19 @@ struct Peer {
     operations: Mutex<Vec<Vec<u8>>>,
     puts: AtomicUsize,
     uploads: AtomicUsize,
+    fail_bin_upload: AtomicBool,
     probes: AtomicUsize,
     root_reads: AtomicUsize,
     hints: Mutex<Vec<u64>>,
     fail_hint: bool,
+    status_unreachable: bool,
     lock_path: Option<PathBuf>,
     /// Root bytes that another publisher writes just before our direct write.
     rival_root: Option<Vec<u8>>,
     /// Time spent on each of the listing and root reads.
     head_read_delay: Option<std::time::Duration>,
+    /// A competing publication to commit when the next candidate is submitted.
+    rival_on_publish: Mutex<Option<Prepared>>,
 }
 impl Peer {
     /// Waits as long as a slow store would. A test that sets a delay starts with
@@ -142,13 +151,16 @@ impl Peer {
             operations: Mutex::new(Vec::new()),
             puts: AtomicUsize::new(0),
             uploads: AtomicUsize::new(0),
+            fail_bin_upload: AtomicBool::new(false),
             probes: AtomicUsize::new(0),
             root_reads: AtomicUsize::new(0),
             hints: Mutex::new(Vec::new()),
             fail_hint: false,
+            status_unreachable: false,
             lock_path: None,
             rival_root: None,
             head_read_delay: None,
+            rival_on_publish: Mutex::new(None),
         }
     }
 }
@@ -182,13 +194,13 @@ impl RootStore for Peer {
     ) -> Result<HintRead, RootStoreError> {
         self.remote.read_hint(volume, cached).await
     }
+    /// Records each hint attempt, then injects a failure or forwards the write.
     async fn write_hint(&self, volume: &str, seq: u64) -> Result<(), RootStoreError> {
         self.hints.lock().unwrap().push(seq);
         if self.fail_hint {
-            Err(RootStoreError::Backend("TEST_SENTINEL".into()))
-        } else {
-            self.remote.write_hint(volume, seq).await
+            return Err(RootStoreError::Backend("TEST_SENTINEL".into()));
         }
+        self.remote.write_hint(volume, seq).await
     }
     async fn max_seq(&self, volume: &str) -> Result<Option<u64>, RootStoreError> {
         self.delay_head_read().await;
@@ -200,9 +212,12 @@ impl RootStore for Peer {
     }
 }
 impl BinStore for Peer {
-    /// Counts bin uploads before forwarding them to the fixture store.
+    /// Counts bin upload attempts and fails them when the fixture requests it.
     async fn put_bin(&self, digest: &[u8; 32], bytes: Vec<u8>) -> Result<bool, RootStoreError> {
         self.uploads.fetch_add(1, Ordering::SeqCst);
+        if self.fail_bin_upload.load(Ordering::SeqCst) {
+            return Err(RootStoreError::Backend("fixture bin upload failed".into()));
+        }
         self.remote.put_bin(digest, bytes).await
     }
     /// Counts metadata uploads before forwarding them to the fixture store.
@@ -228,7 +243,11 @@ impl BinStore for Peer {
     }
 }
 impl AuthorityTransport for Peer {
+    /// Answers the next status read or reports an unreachable fixture peer.
     async fn status_once(&self, _: &str) -> Result<StatusResponse, AuthorityError> {
+        if self.status_unreachable {
+            return Err(AuthorityError::Elapsed);
+        }
         Ok(self
             .status
             .lock()
@@ -244,6 +263,7 @@ impl AuthorityTransport for Peer {
         self.probes.fetch_add(1, Ordering::SeqCst);
         self.get_root(volume, seq).await
     }
+    /// Lands any scheduled rival before applying the candidate's sequence check.
     async fn publish_once(
         &self,
         request: &PublishRequest,
@@ -260,6 +280,19 @@ impl AuthorityTransport for Peer {
             );
         }
         let candidate = request.candidate();
+        let rival = self.rival_on_publish.lock().unwrap().take();
+        if let Some(rival) = rival {
+            assert_eq!(candidate.seq(), rival.seq());
+            let id = GrainId::of(&rival.root_bytes);
+            let seq = commit(&self.remote, rival).await.unwrap().seq;
+            let head = authority_answer::Head::new(Some((seq, id)));
+            return validate_publish_answer(
+                request,
+                409,
+                Some("stale-base"),
+                &authority_answer::encode(PublishAnswer::StaleBase(head)).unwrap(),
+            );
+        }
         self.remote
             .put_root(
                 request.volume(),
@@ -389,6 +422,7 @@ async fn run_from(
     start: impl HeadRead,
 ) -> InvocationReport {
     let mut report = InvocationReport::new(Some(args.volume.clone()));
+    note_selected_publication(args, retained.as_ref(), &mut report);
     let mut cache = CacheOnDrop(None);
     let served = server(
         args,
@@ -473,6 +507,7 @@ fn record_at(args: &PublishArgs, key: &SigningKey, phase: Option<Phase>, seq: u6
         scope: scope(args).unwrap().unwrap(),
         volume: args.volume.clone(),
         frozen: FrozenIntent {
+            source_directory: None,
             writer_identity: [3; 16],
             min_prefix_bits: 0,
             initial_root: root.clone(),
@@ -501,6 +536,94 @@ fn persist(store: &mut Store, r: &Submission) {
         .unwrap()
         .begin(r)
         .unwrap();
+}
+
+thread_local! {
+    static AFTER_FINISHED_COMPARISON: std::cell::RefCell<Option<PathBuf>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
+/// Applies the fixture edit between comparison and preparing the replacement.
+pub(super) fn after_finished_comparison() {
+    if let Some(file) = AFTER_FINISHED_COMPARISON.take() {
+        write(&file, b"edited after harvest");
+    }
+}
+
+/// Reads the selected scope's canonical record without advancing its generation.
+fn saved_record(store: &mut Store, scope: &Scope, volume: &VolumeName) -> Option<Submission> {
+    store
+        .publications(process_credentials().euid)
+        .unwrap()
+        .observe(scope, volume)
+        .unwrap()
+}
+
+/// The source sentinel requires a live record and never initializes a fresh store.
+#[test]
+fn dash_without_a_saved_publication_is_a_usage_error() {
+    let dir = Scratch::new();
+    let mut args = args(&dir.0);
+    args.source = "-".into();
+    let report = invoke(&args, &process_credentials());
+    assert_eq!(report.outcome, Outcome::UsageError);
+    assert!(std::fs::symlink_metadata(&args.store_dir).is_err());
+
+    let mut store = Store::open(&args.store_dir).unwrap();
+    let scope = scope(&args).unwrap();
+    let mut report = InvocationReport::new(None);
+    assert!(
+        select(
+            &args,
+            &mut store,
+            process_credentials().euid,
+            scope.as_ref(),
+            &mut report
+        )
+        .is_err()
+    );
+    assert_eq!(report.outcome, Outcome::UsageError);
+}
+
+/// The source sentinel reports a marker read failure as a local store error.
+#[test]
+fn dash_with_an_unreadable_marker_reports_a_store_error() {
+    let dir = Scratch::new();
+    let mut args = args(&dir.0);
+    args.source = "-".into();
+    mkdir(&args.store_dir);
+    mkdir(&args.store_dir.join(granary_client::MARKER_NAME));
+    let report = invoke(&args, &process_credentials());
+    assert_eq!(report.outcome, Outcome::LocalError);
+    assert_ne!(report.diagnostic.as_deref(), Some(SAVED_SOURCE_REQUIRED));
+}
+
+/// Explicit new needs a source folder even when an archive blocks ordinary selection.
+#[test]
+fn dash_with_new_requires_a_folder_before_store_selection() {
+    let (_dir, mut args, mut store, key, _) = setup();
+    let saved = record(&args, &key, Some(Phase::Ready));
+    persist(&mut store, &saved);
+    store
+        .publications(process_credentials().euid)
+        .unwrap()
+        .abandon(
+            &saved.scope,
+            &saved.volume,
+            saved.publication_id,
+            MayLandAcknowledgement::Acknowledged,
+        )
+        .unwrap();
+    drop(store);
+    args.source = "-".into();
+    args.selection = Selection::New;
+    let report = invoke(&args, &process_credentials());
+    assert_eq!(report.outcome, Outcome::UsageError);
+    assert_eq!(
+        report.diagnostic.as_deref(),
+        Some("--new requires a source folder")
+    );
 }
 
 #[test]
@@ -862,7 +985,7 @@ async fn a_direct_write_that_loses_the_race_gives_the_next_command() {
             continue;
         }
         let command = text.lines().next_back().unwrap().trim();
-        let words = shell_command_args(command, "publish");
+        let mut words = shell_command_args(command, "publish");
         assert!(
             text.contains(&format!("vol has moved on to seq=1 id={newest}.")),
             "{text}"
@@ -870,14 +993,14 @@ async fn a_direct_write_that_loses_the_race_gives_the_next_command() {
         assert!(text.contains("After the update, run:"), "{text}");
         // Nothing was saved, so the retry keeps the selection of this call.
         assert_eq!(original.pop().unwrap(), "--replace");
-        original.extend(["--expect-root".into(), newest.to_string().into()]);
+        assert_eq!(words.pop().unwrap(), "--expect-root");
         assert_eq!(words, original);
         let retry = parse_words(&words).unwrap();
         assert_eq!(retry.mode, a.mode);
         assert_eq!(retry.direct_s3, direct_s3);
         assert_eq!(retry.bucket, a.bucket);
         assert_eq!(retry.selection, Selection::New);
-        assert_eq!(retry.replace, Replace::Expected(Some(newest)));
+        assert_eq!(retry.replace, Replace::Unstated);
     }
 }
 
@@ -1037,9 +1160,10 @@ fn tls_key_in_store_or_cache_refuses_before_sweep_even_on_resume() {
     }
 }
 
+/// Reads a generated fixture to check whether an invocation preserved its bytes.
 #[expect(
     clippy::disallowed_methods,
-    reason = "read only a generated sentinel to check the refused invocation did not sweep it"
+    reason = "inspect only test-owned fixture files after a refusal"
 )]
 fn read_fixture(path: &Path) -> Vec<u8> {
     std::fs::read(path).unwrap()
@@ -1306,6 +1430,7 @@ fn new_refuses_incomplete_and_all_direct_routes_guard_foreign_state() {
         r.candidates
     );
 }
+/// An unsettled archive blocks ordinary selection and explicit new can begin.
 #[tokio::test]
 async fn archive_refusal_and_explicit_new_adapter_reaches_begin() {
     let (_dir, mut a, mut store, key, protected) = setup();
@@ -1335,14 +1460,28 @@ async fn archive_refusal_and_explicit_new_adapter_reaches_begin() {
     assert_eq!(report.outcome, Outcome::Refused);
     assert_eq!(report.outcome.code(), 4);
     assert_eq!(report.retention, Retention::Archive);
-    assert!(
-        report
-            .next_action
-            .as_ref()
-            .unwrap()
-            .action
-            .contains("--new")
+    assert_eq!(
+        report.next_action.as_ref().unwrap().action,
+        "to publish again, use --new only if you accept that the archived publication may still land"
     );
+    let source = std::mem::replace(&mut a.source, PathBuf::from("-"));
+    let mut saved_only = InvocationReport::new(Some(a.volume.clone()));
+    assert!(
+        select(
+            &a,
+            &mut store,
+            process_credentials().euid,
+            Some(&r.scope),
+            &mut saved_only
+        )
+        .is_err()
+    );
+    assert_eq!(saved_only.outcome, Outcome::Refused);
+    assert_eq!(
+        saved_only.next_action.unwrap().action,
+        "to publish again, use --new only if you accept that the archived publication may still land"
+    );
+    a.source = source;
     // The no-context CLI checks the same archive before loading a signer or
     // opening a transport, even though the auto fallback checks again.
     let context = a.configuration.context.take();
@@ -1379,22 +1518,35 @@ async fn archive_refusal_and_explicit_new_adapter_reaches_begin() {
         1
     );
 }
+/// Explicit trust permits a saved signer to be redisplayed and still disallows direct fallback.
 #[tokio::test]
 async fn explicit_trust_reaches_coordinator_and_refuses_every_seam() {
     let (_dir, mut a, mut store, key, protected) = setup();
     let old = SigningKey::from_seed(&[8; 32]).unwrap();
+    let r = record(&a, &old, None);
+    persist(&mut store, &r);
+    a.source = "-".into();
+    let peer = Peer::new(vec![]);
+    let refused = run(&a, &peer, &mut store, &key, &protected, Some(r.clone())).await;
+    assert_eq!(refused.outcome, Outcome::Refused);
+    assert_eq!(
+        refused.diagnostic.as_deref(),
+        Some("the saved publication was signed by a key that is not trusted now")
+    );
+    assert!(refused.completion.is_none());
+    assert!(refused.next_action.is_none() && refused.next_step.is_none());
     for key in [&key, &old] {
         a.configuration
             .publishers
             .push(&format!("ed25519:{}", hex(key.public_key())))
             .unwrap();
     }
-    let r = record(&a, &old, None);
-    persist(&mut store, &r);
-    let peer = Peer::new(vec![]);
-    let report = run(&a, &peer, &mut store, &key, &protected, Some(r.clone())).await;
+    let winner = r.candidates[0].id;
+    let report = run(&a, &peer, &mut store, &key, &protected, Some(r)).await;
     assert_eq!(report.outcome, Outcome::Landed);
-    assert_eq!(*peer.hints.lock().unwrap(), vec![1]);
+    assert_eq!(report.completion.unwrap().id, winner);
+    assert_eq!(report.hint.result, "not-attempted");
+    assert!(peer.hints.lock().unwrap().is_empty());
     assert_eq!(peer.posts.load(Ordering::SeqCst), 0);
     let (_dir, mut a, mut store, key, protected) = setup();
     a.configuration
@@ -1488,7 +1640,7 @@ fn configured_tls_directory_and_symlink_alias_refuse_rename_replacement() {
     assert!(fresh_source_checks(&a).is_ok());
 }
 #[tokio::test]
-async fn completion_winner_drives_cache_anchor_hint_and_redisplay_without_post() {
+async fn completion_winner_drives_cache_anchor_and_redisplay_without_writing_hint() {
     let (_dir, mut a, mut store, key, protected) = setup();
     a.cache_dir = Some(a.store_dir.parent().unwrap().join("cache"));
     let mut r = record(&a, &key, None);
@@ -1523,6 +1675,7 @@ async fn completion_winner_drives_cache_anchor_hint_and_redisplay_without_post()
         receipt: None,
     });
     persist(&mut store, &r);
+    a.source = "-".into();
     let mut initial_cache = Cache::open(
         a.cache_dir.as_ref().unwrap(),
         DEFAULT_CACHE_QUOTA_BYTES,
@@ -1555,12 +1708,12 @@ async fn completion_winner_drives_cache_anchor_hint_and_redisplay_without_post()
     assert_eq!(cache.get_root_bytes(&a.volume, 4).unwrap(), winner);
     assert_eq!(cache.read_anchor(&a.volume).unwrap().unwrap().seq, 4);
     cache.close().unwrap();
-    assert_eq!(*peer.hints.lock().unwrap(), vec![4, 4]);
+    assert!(peer.hints.lock().unwrap().is_empty());
     assert_eq!(peer.posts.load(Ordering::SeqCst), 0);
     assert_eq!(peer.probes.load(Ordering::SeqCst), 0);
 }
 #[tokio::test]
-async fn excluded_old_winner_skips_cache_and_keeps_higher_floor_but_repairs_hint() {
+async fn excluded_old_winner_skips_cache_and_hint_and_keeps_higher_floor() {
     let (dir, mut a, mut store, key, protected) = setup();
     a.cache_dir = Some(dir.0.join("cache"));
     let old = SigningKey::from_seed(&[8; 32]).unwrap();
@@ -1572,6 +1725,7 @@ async fn excluded_old_winner_skips_cache_and_keeps_higher_floor_but_repairs_hint
     }
     let r = record(&a, &old, None);
     persist(&mut store, &r);
+    a.source = "-".into();
     let mut cache = Cache::open(
         a.cache_dir.as_ref().unwrap(),
         DEFAULT_CACHE_QUOTA_BYTES,
@@ -1580,14 +1734,12 @@ async fn excluded_old_winner_skips_cache_and_keeps_higher_floor_but_repairs_hint
     .unwrap();
     cache.raise_anchor(&a.volume, Some(99), HintUpdate::Unchanged);
     cache.close().unwrap();
-    let mut peer = Peer::new(vec![]);
-    peer.fail_hint = true;
+    let peer = Peer::new(vec![]);
     let report = run(&a, &peer, &mut store, &key, &protected, Some(r)).await;
     assert_eq!(report.outcome, Outcome::Landed);
     assert_eq!(report.cache.result, "skipped");
-    assert_eq!(report.hint.result, "failed");
-    assert_eq!(*peer.hints.lock().unwrap(), vec![1]);
-    assert!(!report.json().contains("TEST_SENTINEL"));
+    assert_eq!(report.hint.result, "not-attempted");
+    assert!(peer.hints.lock().unwrap().is_empty());
     let cache = Cache::open(
         a.cache_dir.as_ref().unwrap(),
         DEFAULT_CACHE_QUOTA_BYTES,
@@ -1681,7 +1833,7 @@ fn explicit_selection_requires_an_existing_store() {
     assert_eq!(report.outcome, Outcome::Refused);
     assert_eq!(
         report.diagnostic.as_deref(),
-        Some("abandoned or missing publication; explicit new acknowledgement required")
+        Some("publishing again after abandonment requires explicit acknowledgement")
     );
 
     let mut failures = Vec::new();
@@ -2333,17 +2485,15 @@ fn a_previous_completion_is_noted_before_the_next_command() {
     );
     assert!(!report.json().contains("gran publish"));
     let step = report.next_step.unwrap();
-    let words = shell_command_args(step.lines().next_back().unwrap().trim(), "publish");
-    assert_eq!(
-        words,
-        call_words(&["--new", "--expect-root", &newest.id.to_string()])
-    );
+    let mut words = shell_command_args(step.lines().next_back().unwrap().trim(), "publish");
+    assert_eq!(words, call_words(&["--new", "--expect-root"]));
+    words.push(newest.id.to_string().into());
     let retry = parse_words(&words).unwrap();
     assert_eq!(retry.selection, Selection::New);
     assert_eq!(retry.replace, Replace::Expected(Some(newest.id)));
 }
 
-/// Pasting a refused fresh call's retry publishes the updated tree even when
+/// Supplying the verified root to a refused fresh call's retry publishes the updated tree even when
 /// the store still holds a completed publication.
 #[tokio::test]
 async fn a_retry_before_saving_publishes_the_updated_source() {
@@ -2402,7 +2552,16 @@ async fn a_retry_before_saving_publishes_the_updated_source() {
         refused.diagnostic
     );
     let step = refused.next_step.unwrap();
-    let words = shell_command_args(step.lines().next_back().unwrap().trim(), "publish");
+    let mut words = shell_command_args(step.lines().next_back().unwrap().trim(), "publish");
+    assert_eq!(words.last().unwrap(), "--expect-root");
+    words.push(
+        stored_head(&call, &peer)
+            .await
+            .unwrap()
+            .id
+            .to_string()
+            .into(),
+    );
     let retry = parse_words(&words).unwrap();
     let retained = select(
         &retry,
@@ -2491,826 +2650,6 @@ fn a_retry_shows_only_the_endpoint_in_use() {
         assert!(!text.lines().any(|line| line.starts_with("  gran publish ")));
     }
 }
-#[test]
-fn capacity_and_open_pending_preserve_diagnostics_uncertainty_and_abandon_remedy() {
-    for (outcome, code, diagnostic) in [
-        (
-            PublicationOutcome::Exhausted,
-            5,
-            "candidate capacity exhausted",
-        ),
-        (
-            PublicationOutcome::Unresolved,
-            5,
-            "candidate capacity exhausted",
-        ),
-        (
-            PublicationOutcome::Pending,
-            3,
-            "open entry under foreign occupancy: possible wedge, repaired out of band",
-        ),
-    ] {
-        let handle = handle(&args(Path::new("")));
-        let mut report = InvocationReport::new(Some(handle.volume.clone()));
-        apply_result(
-            &args(Path::new("")),
-            &mut report,
-            PublicationResult::new(
-                handle.clone(),
-                outcome.clone(),
-                None,
-                true,
-                Some(diagnostic.into()),
-            ),
-        );
-        assert_eq!(report.outcome.code(), code);
-        assert!(report.uncertain);
-        assert_eq!(report.diagnostic.as_deref(), Some(diagnostic));
-        let mut err = Vec::new();
-        assert_eq!(
-            report.render(false, &mut Vec::new(), &mut err),
-            std::process::ExitCode::from(report.outcome.code())
-        );
-        let text = String::from_utf8(err).unwrap();
-        assert!(text.contains(diagnostic));
-        let id = "07070707070707070707070707070707";
-        let commands = format!(
-            "To check it, and finish it if that is possible, run:\n  gran publish --recover {id}\n\
-             Only if you want to give it up, run:\n  gran publish --abandon {id}\n\
-             {ABANDON_CONSENT_NOTE}\n"
-        );
-        assert!(text.contains(&commands), "{text}");
-        let mut untrusted = InvocationReport::new(Some(handle.volume.clone()));
-        apply_result(
-            &args(Path::new("")),
-            &mut untrusted,
-            PublicationResult::new(
-                handle,
-                outcome,
-                None,
-                true,
-                Some(format!("{diagnostic}; TEST_SENTINEL")),
-            ),
-        );
-        assert_eq!(untrusted.outcome.code(), code);
-        assert_eq!(
-            untrusted.diagnostic.as_deref(),
-            Some(
-                "publication work stopped; inspect checked response and explicitly recover retained content"
-            )
-        );
-        assert!(!untrusted.json().contains("TEST_SENTINEL"));
-    }
-}
-/// A rival publishes right after the read of the newest version, before the
-/// source is read. Its version stays the newest one: through the authority, on
-/// the server seam that the automatic mode falls back to, on the selected seam
-/// and with direct S3 (`None`). Nothing is saved, so there is nothing to give up.
-#[tokio::test]
-async fn a_version_that_arrives_after_the_first_read_is_never_replaced() {
-    for mode in [
-        Some(PublishMode::Authority),
-        Some(PublishMode::Auto),
-        Some(PublishMode::LegacyServer),
-        None,
-    ] {
-        let (dir, mut a, mut store, key, protected) = setup();
-        a.mode = mode.unwrap_or(PublishMode::LegacyServer);
-        let fifo = a.source.join("unreadable");
-        crate::keys::mkfifo(&fifo);
-        let (_rival_dir, mut rival, mut rival_store, ..) = setup();
-        rival.mode = PublishMode::LegacyServer;
-        let unserved = StatusResponse::Refused(StatusRefusal::UnknownVolume);
-        // The rival asks for the status between our two requests.
-        let status = if mode == Some(PublishMode::Authority) {
-            observed()
-        } else {
-            unserved
-        };
-        let peer = Peer::new(match mode {
-            Some(_) => vec![status, unserved, status],
-            None => vec![unserved],
-        });
-        let start = async {
-            let newest = stored_head(&a, &peer).await;
-            let theirs = run(&rival, &peer, &mut rival_store, &key, &protected, None);
-            let landed = Box::pin(theirs).await;
-            assert_eq!(landed.outcome, Outcome::Landed, "{:?}", landed.diagnostic);
-            // Reading the source before the rival lands would refuse this FIFO.
-            rename(&fifo, &dir.0.join("unreadable"));
-            Ok(newest)
-        };
-        let report = if mode.is_some() {
-            run_from(&a, &peer, &mut store, &key, &protected, None, start).await
-        } else {
-            run_direct(&a, &peer, &mut store, &key, &protected, start).await
-        };
-        assert_eq!(
-            (report.outcome, report.retention, report.publication_id),
-            (Outcome::Refused, Retention::None, None),
-            "{mode:?}: {:?}",
-            report.diagnostic
-        );
-        let theirs = stored_head(&a, &peer).await.unwrap();
-        assert_eq!(theirs.seq, 1);
-        assert_eq!(
-            report.diagnostic,
-            Some(format!(
-                "vol has moved on to seq=1 id={}. Nothing was published.",
-                theirs.id
-            ))
-        );
-        assert_eq!(
-            report.next_step,
-            Some(format!(
-                "Update your source from that version. Then run:\n  gran publish --expect-root {}",
-                theirs.id
-            ))
-        );
-        assert!(!report.json().contains("gran publish"));
-        assert_eq!(
-            store
-                .publications(process_credentials().euid)
-                .unwrap()
-                .load(&scope(&a).unwrap().unwrap(), &a.volume)
-                .unwrap(),
-            None
-        );
-
-        *peer.status.lock().unwrap() = vec![status; 2].into();
-        a.replace = Replace::Expected(Some(theirs.id));
-        let again = if mode.is_some() {
-            run(&a, &peer, &mut store, &key, &protected, None).await
-        } else {
-            run_direct(&a, &peer, &mut store, &key, &protected, async {
-                Ok(stored_head(&a, &peer).await)
-            })
-            .await
-        };
-        assert_eq!(again.outcome, Outcome::Landed, "{:?}", again.diagnostic);
-        assert_eq!(again.completion.unwrap().seq, 2);
-    }
-}
-
-/// A source operand, and what a printed command that reads the source says of it.
-const SOURCES: [(&str, &str); 2] = [("source", ""), ("-", " with its folder instead of '-'")];
-
-#[test]
-fn an_overtaken_publication_names_the_newer_version_and_the_next_commands() {
-    let id = "07070707070707070707070707070707";
-    let newest = VolumeVersion {
-        seq: 2,
-        id: GrainId::of(b"theirs"),
-    };
-    for (source, folder) in SOURCES {
-        let mut base = call_words(&[]);
-        base[1] = source.into();
-        let command = parse_words(&base).unwrap().next_command(&[], "");
-        let abandon = format!("{command} --abandon {id}");
-        for (outcome, code, rest) in [
-            (
-                PublicationOutcome::Refused,
-                4,
-                format!(
-                    "To give it up, run:\n  {abandon}\n\
-                     Add --acknowledge-may-land to confirm that an earlier attempt may still land.\n\
-                     Then update your source from that version and run{folder}:\n  {command} --expect-root {}\n\
-                     Add --new if --abandon says that the publication may still land: it reads only the saved answers.\n",
-                    newest.id
-                ),
-            ),
-            (
-                PublicationOutcome::Unresolved,
-                5,
-                format!(
-                    "To check it, and finish it if that is possible, run:\n  {command} --recover {id}\n\
-                     Only if you want to give it up, run:\n  {abandon}\n\
-                     Add --acknowledge-may-land to confirm that an earlier attempt may still land.\n"
-                ),
-            ),
-        ] {
-            let mut call = base.clone();
-            call.extend(["--recover".into(), id.into(), "--replace".into()]);
-            let call = parse_words(&call).unwrap();
-            let handle = handle(&call);
-            let mut report = InvocationReport::new(Some(handle.volume.clone()));
-            apply_result(
-                &call,
-                &mut report,
-                PublicationResult {
-                    overtaken_by: Some(Overtaken {
-                        newest: Some(newest),
-                    }),
-                    ..PublicationResult::new(handle, outcome, None, code == 5, None)
-                },
-            );
-            assert_eq!(report.outcome.code(), code);
-            assert!(report.next_action.is_none());
-            let mut err = Vec::new();
-            report.render(false, &mut Vec::new(), &mut err);
-            let text = String::from_utf8(err).unwrap();
-            let (kind, diagnostic) = if code == 4 {
-                ("refused", "This publication was not published.")
-            } else {
-                (
-                    "unresolved",
-                    "An earlier attempt may have landed or may still land.",
-                )
-            };
-            let expected = format!(
-                "gran publish: {kind}: vol has moved on to seq=2 id={}. {diagnostic}\n",
-                newest.id
-            );
-            assert!(text.starts_with(&expected), "{text}");
-            assert!(text.ends_with(&rest), "{text}");
-            let abandon = (Selection::Abandon([7; 16]), Replace::Unstated);
-            if code == 4 {
-                assert_publish_steps(
-                    &rest,
-                    &[
-                        abandon,
-                        (Selection::Ordinary, Replace::Expected(Some(newest.id))),
-                    ],
-                );
-            } else {
-                assert_publish_steps(
-                    &rest,
-                    &[(Selection::Recover([7; 16]), Replace::Unstated), abandon],
-                );
-            }
-            if code == 5 {
-                assert!(
-                    text[..text.len() - rest.len()].contains("the publication may have landed"),
-                    "{text}"
-                );
-            }
-            assert!(!report.json().contains("--abandon"));
-            assert!(!report.json().contains("--recover"));
-        }
-    }
-}
-
-/// A volume that lost its versions cannot take the saved publication, so the
-/// message does not offer to continue it.
-#[test]
-fn a_volume_without_a_version_gives_the_commands_to_publish_again() {
-    let args = parse_words(&call_words(&["--replace"])).unwrap();
-    let command = args.next_command(&[START], "");
-    let mut report = InvocationReport::new(None);
-    apply_result(
-        &args,
-        &mut report,
-        PublicationResult {
-            overtaken_by: Some(Overtaken { newest: None }),
-            ..PublicationResult::new(
-                handle(&args),
-                PublicationOutcome::Refused,
-                None,
-                false,
-                None,
-            )
-        },
-    );
-    let mut err = Vec::new();
-    report.render(false, &mut Vec::new(), &mut err);
-    let text = String::from_utf8(err).unwrap();
-    assert!(
-        text.contains("the volume has no version any more"),
-        "{text}"
-    );
-    let commands = format!(
-        "next action: give up the saved publication, then publish again\n\
-         To give it up, run:\n  {command} --abandon 07070707070707070707070707070707\n\
-         {ABANDON_CONSENT_NOTE}\n\
-         Then publish your source:\n  {command}\n\
-         {NEW_AFTER_ABANDON_NOTE}\n"
-    );
-    assert!(text.contains(&commands), "{text}");
-    assert!(!text.contains("--recover"), "{text}");
-    assert_publish_steps(
-        report.next_step.as_deref().unwrap(),
-        &[
-            (Selection::Abandon([7; 16]), Replace::Unstated),
-            (Selection::Ordinary, Replace::Unstated),
-        ],
-    );
-}
-
-/// Only an empty volume, the named version or an explicit replacement may be
-/// published to. Each refusal names the newest version and the next command.
-#[test]
-fn a_version_is_replaced_only_when_the_caller_allows_it() {
-    let newest = VolumeVersion {
-        seq: 2,
-        id: GrainId::of(b"newest"),
-    };
-    let id = newest.id;
-    let command = parse_words(&call_words(&[])).unwrap().next_command(&[], "");
-    let not_empty = format!(
-        "vol is not empty. Its newest version is seq=2 id={id}. Nothing was published.\n\
-         Use --replace only if your source is the complete new content, whatever the volume holds.\n\
-         If your source was made from that version, run:\n  {command} --expect-root {id}"
-    );
-    let moved = format!(
-        "vol has moved on to seq=2 id={id}. Nothing was published.\n\
-         Update your source from that version. Then run:\n  {command} --expect-root {id}"
-    );
-    let no_version = format!(
-        "vol has no version. Nothing was published.\n\
-         To publish its first version, run:\n  {command}"
-    );
-    let id = id.to_string();
-    let other_id = GrainId::of(b"other").to_string();
-    for (options, start, expected) in [
-        (&[][..], None, Ok(())),
-        (&["--expect-root", "none"], None, Ok(())),
-        (&["--replace"], None, Ok(())),
-        (
-            &["--expect-root", id.as_str()],
-            None,
-            Err(no_version.as_str()),
-        ),
-        (&[], Some(newest), Err(not_empty.as_str())),
-        (
-            &["--expect-root", "none"],
-            Some(newest),
-            Err(not_empty.as_str()),
-        ),
-        (&["--replace"], Some(newest), Ok(())),
-        (&["--expect-root", id.as_str()], Some(newest), Ok(())),
-        (
-            &["--expect-root", other_id.as_str()],
-            Some(newest),
-            Err(moved.as_str()),
-        ),
-    ] {
-        let call = parse_words(&call_words(options)).unwrap();
-        let mut report = InvocationReport::new(None);
-        assert_eq!(
-            check_parent(&call, &mut report, start),
-            expected.map_err(|_| ()),
-            "{options:?} {start:?}"
-        );
-        if let Err(expected) = expected {
-            assert_eq!(report.outcome, Outcome::Refused);
-            let step = report.next_step.unwrap();
-            assert_eq!(format!("{}\n{step}", report.diagnostic.unwrap()), expected);
-            let words = shell_command_args(step.lines().next_back().unwrap().trim(), "publish");
-            assert_eq!(
-                parse_words(&words).unwrap().replace,
-                start.map_or(Replace::Unstated, |version| Replace::Expected(Some(
-                    version.id
-                )))
-            );
-        }
-    }
-}
-
-/// A saved publication keeps the version it was started on. Another expected
-/// version refuses it without a change to the record.
-#[test]
-fn a_saved_publication_continues_only_on_the_version_it_was_started_on() {
-    let other = GrainId::of(b"other");
-    let parent = GrainId::of(b"fixture parent");
-    for (seq, text) in [(1, "an empty volume".to_owned()), (2, parent.to_string())] {
-        for (source, folder) in SOURCES {
-            let mut base = call_words(&[]);
-            base[1] = source.into();
-            let command = parse_words(&base).unwrap().next_command(&[], "");
-            let id = "07070707070707070707070707070707";
-            for (phase, next) in [
-                (
-                    None,
-                    format!(
-                        "It is finished. To publish your source, run{folder}:\n  {command} --expect-root '{{expected}}' --new"
-                    ),
-                ),
-                (
-                    Some(Phase::Ready),
-                    format!(
-                        "It is not finished. To check it, and finish it if that is possible, run:\n  \
-             {command} --recover {id}\n\
-             Only if you want to give it up, run:\n  \
-             {command} --abandon {id}\n\
-             Add --acknowledge-may-land to confirm that an earlier attempt may still land.\n\
-             Then publish your source{folder}:\n  {command} --expect-root '{{expected}}'\n\
-             Add --new if --recover finishes the saved publication.\n\
-             Add --new if --abandon says that the publication may still land: it reads only the saved answers."
-                    ),
-                ),
-            ] {
-                for selection in [Selection::Ordinary, Selection::Recover([7; 16])] {
-                    let (_dir, mut a, mut store, key, _) = setup();
-                    let saved = record_at(&a, &key, phase.clone(), seq);
-                    persist(&mut store, &saved);
-                    a.selection = selection;
-                    a.source = source.into();
-                    let scope = scope(&a).unwrap().unwrap();
-                    let euid = process_credentials().euid;
-                    for (replace, accepted) in [
-                        (Replace::Unstated, true),
-                        (Replace::Newest, true),
-                        (Replace::Expected(None), seq == 1),
-                        (Replace::Expected(Some(parent)), seq == 2),
-                        (Replace::Expected(Some(other)), false),
-                    ] {
-                        a.replace = replace;
-                        let expected_value = if let Replace::Expected(expected_root) = replace {
-                            let expected =
-                                expected_root.map_or_else(|| "none".into(), |id| id.to_string());
-                            let mut words = base.clone();
-                            if matches!(selection, Selection::Recover(_)) {
-                                words.extend(["--recover".into(), id.into()]);
-                            }
-                            words.extend(["--expect-root".into(), expected.as_str().into()]);
-                            a.words = parse_words(&words).unwrap().words;
-                            expected
-                        } else {
-                            String::new()
-                        };
-                        let mut report = InvocationReport::new(None);
-                        let selected = select(&a, &mut store, euid, Some(&scope), &mut report);
-                        let expected = accepted.then(|| Some(saved.clone())).ok_or(());
-                        assert_eq!(selected, expected, "{replace:?}");
-                        if !accepted {
-                            assert_eq!(
-                                (report.outcome, report.retention, report.publication_id),
-                                (Outcome::Refused, Retention::Live, Some([7; 16]))
-                            );
-                            assert_eq!(
-                                report.diagnostic,
-                                Some(format!(
-                                    "this store holds publication 07070707070707070707070707070707, which \
-                             was started on {text}, not on the version in --expect-root. \
-                             The source was not read."
-                                ))
-                            );
-                            let step = report.next_step.unwrap();
-                            assert_eq!(step, next.replace("{expected}", &expected_value));
-                            if phase.is_some() {
-                                assert_publish_steps(
-                                    &step,
-                                    &[
-                                        (Selection::Recover([7; 16]), Replace::Unstated),
-                                        (Selection::Abandon([7; 16]), Replace::Unstated),
-                                        (Selection::Ordinary, replace),
-                                    ],
-                                );
-                            } else {
-                                assert_publish_steps(&step, &[(Selection::New, replace)]);
-                            }
-                        }
-                    }
-                    let journal = store.publications(euid).unwrap();
-                    let after = journal.observe(&scope, &a.volume).unwrap();
-                    assert_eq!(after, Some(saved));
-                }
-            }
-        }
-    }
-}
-
-/// The id is checked before the version: the record is not the one asked for.
-#[test]
-fn another_publication_id_is_refused_before_the_expected_version_is_checked() {
-    let (_dir, mut a, mut store, key, _) = setup();
-    persist(&mut store, &record(&a, &key, None));
-    a.selection = Selection::Recover([8; 16]);
-    a.replace = Replace::Expected(Some(GrainId::of(b"other")));
-    let scope = scope(&a).unwrap().unwrap();
-    let mut report = InvocationReport::new(None);
-    let euid = process_credentials().euid;
-    assert_eq!(
-        select(&a, &mut store, euid, Some(&scope), &mut report),
-        Err(())
-    );
-    assert_eq!(report.publication_id, Some([8; 16]));
-    assert_eq!(
-        report.diagnostic.as_deref(),
-        Some("no matching live publication; archived IDs cannot be resumed")
-    );
-}
-
-#[test]
-fn direct_error_categories_use_typed_variants() {
-    for (error, expected, uncertain) in [
-        (
-            PublishError::LostRace {
-                volume: "vol".into(),
-                attempted: 1,
-                head: 1,
-            },
-            Outcome::Refused,
-            false,
-        ),
-        (
-            PublishError::Unresolved {
-                put_error: RootStoreError::Backend("test lost reply".into()),
-            },
-            Outcome::Unresolved,
-            true,
-        ),
-        (
-            PublishError::Remote(RootStoreError::Backend("TEST_SENTINEL".into())),
-            Outcome::BackendError,
-            false,
-        ),
-    ] {
-        let mut report = InvocationReport::new(None);
-        direct_error(&mut report, &error, true);
-        assert_eq!(report.outcome, expected);
-        assert_eq!(report.uncertain, uncertain);
-        assert!(!report.json().contains("TEST_SENTINEL"));
-    }
-}
-
-/// A failed remote store call is a backend error (exit 6), the same class as
-/// a failed remote call during recovery, and names the call and its status.
-#[test]
-fn a_failed_remote_call_is_a_backend_error_naming_the_call() {
-    let mut report = InvocationReport::new(None);
-    direct_error(
-        &mut report,
-        &PublishError::Remote(RootStoreError::UnexpectedStatus {
-            operation: "PUT bin",
-            status: 500,
-            token: Some("no-principal".into()),
-        }),
-        false,
-    );
-    assert_eq!(report.outcome, Outcome::BackendError);
-    assert_eq!(report.outcome.code(), 6);
-    let text = report.diagnostic.clone().unwrap();
-    assert!(
-        text.contains("publication failed at a remote store call (PUT bin: status 500)"),
-        "{text}"
-    );
-    assert!(!text.contains("no-principal"), "{text}");
-    assert!(report.json().contains(r#""outcome":"backend-error""#));
-    assert!(report.json().contains(r#""exit_code":6"#));
-}
-
-/// Every `PublishError` variant the router once folded into one generic
-/// sentence names its own cause and carries the outcome of its class.
-#[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one table naming every variant is the point of the row"
-)]
-fn every_publish_error_variant_has_its_own_classified_text() {
-    use granary_core::encoding::DecodeError;
-    let id = GrainId::of(b"x");
-    for (error, outcome, wanted) in [
-        (
-            PublishError::Decode {
-                what: "head root",
-                source: DecodeError::Truncated,
-            },
-            Outcome::BackendError,
-            "head root failed to decode",
-        ),
-        (
-            PublishError::MissingRoot { seq: 3 },
-            Outcome::BackendError,
-            "a listed root is missing",
-        ),
-        (
-            PublishError::MissingMeta {
-                what: "sheaf",
-                id,
-                volume: "vol".into(),
-                seq: 3,
-            },
-            Outcome::BackendError,
-            "a metadata object is missing",
-        ),
-        (
-            PublishError::VolumeMismatch {
-                want: "vol".into(),
-                got: "other".into(),
-            },
-            Outcome::BackendError,
-            "the head root names another volume",
-        ),
-        (
-            PublishError::SeqMismatch {
-                key_seq: 1,
-                doc_seq: 2,
-            },
-            Outcome::BackendError,
-            "a root's seq differs from its key",
-        ),
-        (
-            PublishError::UnknownSigner { seq: 1 },
-            Outcome::BackendError,
-            "carries no signature by this key",
-        ),
-        (
-            PublishError::BadSignature { seq: 1 },
-            Outcome::BackendError,
-            "a root signature failed verification",
-        ),
-        (
-            PublishError::CorruptMeta { id },
-            Outcome::BackendError,
-            "does not hash to its id",
-        ),
-        (
-            PublishError::NotAManifestNode { id },
-            Outcome::BackendError,
-            "is not a manifest node",
-        ),
-        (
-            PublishError::LostRace {
-                volume: "vol".into(),
-                attempted: 2,
-                head: 1,
-            },
-            Outcome::Refused,
-            "publication lost the race",
-        ),
-        (
-            PublishError::Unresolved {
-                put_error: RootStoreError::Precondition,
-            },
-            Outcome::Unresolved,
-            "the put failed (precondition) and the settling probe found nothing",
-        ),
-        (
-            PublishError::ProbeUnresolved {
-                put_error: RootStoreError::Precondition,
-                probe_error: RootStoreError::NotFound,
-            },
-            Outcome::Unresolved,
-            "the put failed (precondition) and the settling probe failed (not-found)",
-        ),
-    ] {
-        let mut report = InvocationReport::new(None);
-        direct_error(&mut report, &error, false);
-        let text = report.diagnostic.clone().unwrap();
-        assert_eq!(report.outcome, outcome, "{error:?}: {text}");
-        assert!(
-            text.contains(wanted),
-            "{error:?}: wanted {wanted:?}: {text}"
-        );
-        assert!(
-            !text.contains("direct publication") && !text.contains("failed; inspect verified"),
-            "{text}"
-        );
-        assert!(!text.contains("vol\""), "no volume name echoed: {text}");
-    }
-}
-
-/// A diagnostic names its step and kind, never the raw backend text (an
-/// endpoint, a key, server bytes), and stays bounded.
-#[test]
-fn publication_failures_name_their_cause_without_peer_text() {
-    const LEAK: &str = "http://user:LEAK_SENTINEL@minio.invalid:9000/bucket/key";
-    let diagnostic = |error: &RecoveryError| {
-        let mut report = InvocationReport::new(None);
-        recovery_error(&mut report, &args(Path::new("/unit")), error);
-        let text = report.diagnostic.clone().unwrap();
-        assert!(!report.json().contains("LEAK_SENTINEL"), "{text}");
-        assert!(text.len() < 220, "{text}");
-        (report.outcome, text)
-    };
-    let direct = |error: PublishError| diagnostic(&RecoveryError::Preparation(error));
-    for (error, outcome, wanted) in [
-        (
-            PublishError::Remote(RootStoreError::Backend(LEAK.into())),
-            Outcome::BackendError,
-            "remote store call (backend error)",
-        ),
-        (
-            PublishError::Remote(RootStoreError::Unavailable {
-                operation: "PUT bin",
-                status: 503,
-            }),
-            Outcome::BackendError,
-            "remote store call (PUT bin: status 503)",
-        ),
-        (
-            PublishError::Remote(RootStoreError::UnexpectedStatus {
-                operation: "GET root",
-                status: 500,
-                token: None,
-            }),
-            Outcome::BackendError,
-            "remote store call (GET root: status 500)",
-        ),
-        (
-            PublishError::Remote(RootStoreError::Elapsed {
-                operation: "PUT meta",
-                after: std::time::Duration::from_mins(1),
-            }),
-            Outcome::BackendError,
-            "remote store call (PUT meta: no answer within 60s)",
-        ),
-        (
-            PublishError::Remote(RootStoreError::NotFound),
-            Outcome::BackendError,
-            "remote store call (not-found)",
-        ),
-        (
-            PublishError::Source(GrainSourceError::Backend(LEAK.into())),
-            Outcome::LocalError,
-            "reading the local store (backend error)",
-        ),
-        (
-            PublishError::MetadataBudgetExceeded {
-                attempted: 268_435_457,
-            },
-            Outcome::LocalError,
-            "reached 268435457 bytes of metadata, over every reader's budget of 268435456; it was not published",
-        ),
-        (
-            PublishError::BadPlan,
-            Outcome::LocalError,
-            "bin plan does not cover its frames",
-        ),
-        (
-            PublishError::ReservedVolumeName {
-                volume: LEAK.into(),
-            },
-            Outcome::LocalError,
-            "name is reserved; nothing was uploaded, but the source tree was already harvested into the local store",
-        ),
-    ] {
-        let (got, text) = direct(error);
-        assert_eq!(got, outcome, "{text}");
-        assert!(text.contains(wanted), "wanted {wanted:?}, got {text:?}");
-        assert!(!text.contains("direct publication"), "{text}");
-    }
-    for (error, wanted) in [
-        (
-            RecoveryError::Record(granary_core::retained_submission::Error::Exhausted),
-            "retained submission capacity exhausted",
-        ),
-        (
-            RecoveryError::Record(granary_core::retained_submission::Error::Decode(
-                granary_core::encoding::DecodeError::Truncated,
-            )),
-            "retained submission could not be decoded",
-        ),
-        (
-            RecoveryError::Entropy(granary_core::secure_random::EntropyUnavailable),
-            "no cryptographic randomness was available",
-        ),
-        (
-            RecoveryError::Invalid("candidate set is empty"),
-            "invalid state: candidate set is empty",
-        ),
-    ] {
-        let (outcome, text) = diagnostic(&error);
-        assert_eq!(outcome, Outcome::LocalError, "{text}");
-        assert!(text.contains(wanted), "wanted {wanted:?}, got {text:?}");
-    }
-}
-
-/// A rule raised while verifying the remote history is the peer's evidence
-/// failing (backend error, rule named); a local-state rule stays local.
-#[test]
-fn remote_integrity_rules_are_backend_errors_and_local_rules_stay_local() {
-    let mut report = InvocationReport::new(None);
-    recovery_error(
-        &mut report,
-        &args(Path::new("/unit")),
-        &RecoveryError::Refused("SyncWorkspaceExhausted"),
-    );
-    let text = report.diagnostic.clone().unwrap();
-    assert_eq!(
-        (report.outcome, text.contains("SyncWorkspaceExhausted")),
-        (Outcome::Refused, true),
-        "{text}"
-    );
-    for rule in [
-        "untrusted head",
-        "root ancestry mismatch",
-        "listed head missing",
-        "sheaf hash mismatch",
-    ] {
-        let mut report = InvocationReport::new(None);
-        recovery_error(
-            &mut report,
-            &args(Path::new("/unit")),
-            &RecoveryError::RemoteIntegrity(rule),
-        );
-        assert_eq!(report.outcome, Outcome::BackendError, "{rule}");
-        assert_eq!(report.outcome.code(), 6);
-        let text = report.diagnostic.clone().unwrap();
-        assert!(text.contains(rule), "{text}");
-        assert!(!text.contains("persisted"), "{text}");
-    }
-    let mut report = InvocationReport::new(None);
-    recovery_error(
-        &mut report,
-        &args(Path::new("/unit")),
-        &RecoveryError::Invalid("frozen root"),
-    );
-    assert_eq!(report.outcome, Outcome::LocalError);
-    assert_eq!(report.outcome.code(), 1);
-}
-
 #[tokio::test]
 async fn source_nesting_refuses_before_seed_creation_with_valid_control() {
     let (_dir, mut a, mut store, key, protected) = setup();
@@ -3326,6 +2665,7 @@ async fn source_nesting_refuses_before_seed_creation_with_valid_control() {
     assert_eq!(peer.posts.load(Ordering::SeqCst), 1);
 }
 
+/// A held cache lock leaves cache state alone on landing and on redisplay.
 #[tokio::test]
 async fn degraded_cache_skips_winner_writes_but_keeps_landing_and_hint() {
     let (dir, mut a, mut store, key, protected) = setup();
@@ -3337,16 +2677,26 @@ async fn degraded_cache_skips_winner_writes_but_keeps_landing_and_hint() {
         &origin,
     )
     .unwrap();
-    let r = record(&a, &key, None);
+    let r = record(&a, &key, Some(Phase::Ready));
     persist(&mut store, &r);
+    a.source = "-".into();
     let peer = Peer::new(vec![]);
-    let report = run(&a, &peer, &mut store, &key, &protected, Some(r)).await;
-    assert_eq!(report.outcome, Outcome::Landed);
-    assert_eq!(report.cache.result, "skipped");
-    assert_eq!(report.hint.result, "written");
-    assert!(held.get_root_bytes(&a.volume, 1).is_none());
-    assert!(held.read_anchor(&a.volume).unwrap().is_none());
-    assert_eq!(*peer.hints.lock().unwrap(), vec![1]);
+    let scope = r.scope.clone();
+    let winner = r.candidates[0].id;
+    let mut selected = Some(r);
+    for hint in ["written", "not-attempted"] {
+        let report = run(&a, &peer, &mut store, &key, &protected, selected).await;
+        assert_eq!(report.outcome, Outcome::Landed);
+        assert_eq!(report.completion.unwrap().id, winner);
+        assert_eq!(report.cache.result, "skipped");
+        assert_eq!(report.hint.result, hint);
+        assert!(held.get_root_bytes(&a.volume, 1).is_none());
+        assert!(held.read_anchor(&a.volume).unwrap().is_none());
+        assert_eq!(*peer.hints.lock().unwrap(), vec![1]);
+        assert_eq!(peer.posts.load(Ordering::SeqCst), 1);
+        selected = saved_record(&mut store, &scope, &a.volume);
+        assert!(selected.as_ref().unwrap().is_complete());
+    }
     held.close().unwrap();
 }
 
@@ -3427,6 +2777,7 @@ fn invoke_reports_retained_id_without_advancing_generation_on_admission_failure(
     assert_eq!(loaded.candidates, r.candidates);
 }
 
+/// Cache admission failure is advisory both when landing and when redisplaying.
 #[tokio::test]
 async fn cache_admission_failure_is_advisory_and_hint_still_repairs() {
     let (dir, mut a, mut store, key, protected) = setup();
@@ -3446,26 +2797,36 @@ async fn cache_admission_failure_is_advisory_and_hint_still_repairs() {
     mkdir(&volume_dir);
     mkdir(&volume_dir.join("00000000000000000001"));
     cache.close().unwrap();
-    let r = record(&a, &key, None);
+    let r = record(&a, &key, Some(Phase::Ready));
     persist(&mut store, &r);
+    a.source = "-".into();
     let peer = Peer::new(vec![]);
-    let report = run(&a, &peer, &mut store, &key, &protected, Some(r)).await;
-    assert_eq!(report.outcome, Outcome::Landed);
-    assert_eq!(report.cache.result, "failed");
-    assert_eq!(report.hint.result, "written");
-    let root = report.completion.as_ref().unwrap().id;
-    assert!(
-        report
-            .next_step
-            .as_deref()
-            .unwrap()
-            .ends_with(&format!("\n  gran publish --new --expect-root {root}"))
-    );
-    assert_eq!(*peer.hints.lock().unwrap(), vec![1]);
-    assert_eq!(
-        report.render(true, &mut Vec::new(), &mut Vec::new()),
-        std::process::ExitCode::SUCCESS
-    );
+    let scope = r.scope.clone();
+    let winner = r.candidates[0].id;
+    let mut selected = Some(r);
+    for hint in ["written", "not-attempted"] {
+        let report = run(&a, &peer, &mut store, &key, &protected, selected).await;
+        assert_eq!(report.outcome, Outcome::Landed);
+        assert_eq!(report.completion.as_ref().unwrap().id, winner);
+        assert_eq!(report.cache.result, "failed");
+        assert_eq!(report.cache.reason, Some("root or anchor admission failed"));
+        assert_eq!(report.hint.result, hint);
+        assert!(
+            report
+                .next_step
+                .as_deref()
+                .unwrap()
+                .ends_with("\n  gran publish")
+        );
+        assert_eq!(*peer.hints.lock().unwrap(), vec![1]);
+        assert_eq!(peer.posts.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            report.render(true, &mut Vec::new(), &mut Vec::new()),
+            std::process::ExitCode::SUCCESS
+        );
+        selected = saved_record(&mut store, &scope, &a.volume);
+        assert!(selected.as_ref().unwrap().is_complete());
+    }
 }
 
 #[tokio::test]
@@ -3539,8 +2900,20 @@ fn check_missing_resume_seed(selection: Selection, phase: Option<Phase>) {
     a.key_seed = dir.0.join("missing");
     let report = invoke(&a, &credentials);
     assert_eq!(report.outcome, Outcome::LocalError);
-    assert_eq!(report.publication_id, Some(retained.publication_id));
-    assert_eq!(report.retention, Retention::Live);
+    let saved_only = matches!(selection, Selection::Recover(_));
+    let can_resume = saved_only || !retained.is_complete();
+    assert_eq!(
+        report.publication_id,
+        can_resume.then_some(retained.publication_id)
+    );
+    assert_eq!(
+        report.retention,
+        if can_resume {
+            Retention::Live
+        } else {
+            Retention::None
+        }
+    );
     assert_eq!(
         directory_entries(&dir.0),
         names,
@@ -3567,6 +2940,7 @@ fn recover_missing_seed_preserves_record() {
 #[test]
 fn completed_missing_seed_preserves_record() {
     check_missing_resume_seed(Selection::Ordinary, None);
+    check_missing_resume_seed(Selection::Recover([7; 16]), None);
 }
 
 /// Explicit new may create after abandonment but must reuse a key after completion.
@@ -3611,475 +2985,6 @@ fn new_requires_an_existing_seed_after_completion() {
         } else {
             let loaded = result.unwrap();
             assert_eq!(loaded.seed_identity, identity(&a.key_seed));
-        }
-    }
-}
-
-/// A file of the volume's mount state in the store of `args`, beside an empty
-/// staging folder.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "write generated mount state below the private fixture root"
-)]
-fn plant_mount_state(args: &PublishArgs, name: &str, bytes: &[u8]) -> PathBuf {
-    use std::io::Write as _;
-    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
-    let area = args
-        .store_dir
-        .join("overlay")
-        .join(scope(args).unwrap().unwrap().digest().unwrap())
-        .join(args.volume.as_str());
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(area.join("staging"))
-        .unwrap();
-    let path = area.join(name);
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)
-        .unwrap()
-        .write_all(bytes)
-        .unwrap();
-    path
-}
-
-/// The writer record of a mount that may have sent a change.
-fn mounted_writer() -> Vec<u8> {
-    granary_core::overlay_journal::WriterRecord {
-        writer: [4; 16],
-        ceiling: 1,
-        volume: VolumeName::new("vol".into()).unwrap(),
-    }
-    .encode()
-    .unwrap()
-}
-
-/// The early check refuses before trying the missing source or signing seed.
-#[test]
-fn unfinished_mount_state_refuses_before_the_source_is_read() {
-    for selection in [Selection::Ordinary, Selection::New] {
-        for (name, bytes) in [
-            ("writer", mounted_writer()),
-            ("ownership", b"no carrier".to_vec()),
-        ] {
-            let (dir, mut a, store, _, _) = setup();
-            drop(store);
-            let planted = plant_mount_state(&a, name, &bytes);
-            // Without an ownership file the text names that file; a carrier
-            // without its writer record names the record.
-            let named = planted.with_file_name(if name == "writer" {
-                "ownership"
-            } else {
-                "writer"
-            });
-            a.selection = selection;
-            a.source = dir.0.join("no-source");
-            a.key_seed = dir.0.join("no-seed");
-            let report = invoke(&a, &process_credentials());
-            assert_eq!(report.outcome, Outcome::Refused, "{selection:?} {name}");
-            assert_eq!(report.outcome.code(), 4);
-            let diagnostic = report.diagnostic.as_deref().unwrap();
-            if name == "writer" {
-                assert!(diagnostic.starts_with(&format!("{} is missing", named.display())));
-                assert!(report.next_step.is_some());
-            } else {
-                assert!(diagnostic.starts_with(&format!(
-                    "publication stopped while checking mount state at {}: overlay refused: writer missing.",
-                    named.display()
-                )));
-                assert!(report.next_step.is_none());
-            }
-            assert_eq!(report.retention, Retention::None);
-            assert_eq!(report.archive, None);
-            assert_eq!(report.publication_id, None);
-            assert!(!report.uncertain);
-            assert!(report.json().contains("\"outcome\":\"refused\""));
-        }
-    }
-}
-
-/// The check before the first save can follow a status read. It refuses
-/// without uploading, sending a publication POST, or changing the saved record.
-#[tokio::test]
-async fn unfinished_mount_state_refuses_without_upload_post_or_save() {
-    for (direct_route, completed) in [(false, false), (false, true), (true, true)] {
-        let (_dir, mut a, mut store, key, protected) = setup();
-        let complete = completed.then(|| record(&a, &key, None));
-        if let Some(complete) = &complete {
-            persist(&mut store, complete);
-            a.selection = Selection::New;
-        }
-        let ownership =
-            plant_mount_state(&a, "writer", &mounted_writer()).with_file_name("ownership");
-        let peer = Peer::new(vec![observed(), observed()]);
-        let report = if direct_route {
-            run_direct(&a, &peer, &mut store, &key, &protected, ready(Ok(None))).await
-        } else {
-            run(&a, &peer, &mut store, &key, &protected, None).await
-        };
-        assert_eq!(report.outcome, Outcome::Refused);
-        assert!(report.diagnostic.as_deref().unwrap().starts_with(&format!(
-            "{} is missing; run recovery to inspect the writer registration before any takeover.",
-            ownership.display()
-        )));
-        let step = report.next_step.as_deref().unwrap();
-        assert!(step.starts_with("gran recover "));
-        let mut err = Vec::new();
-        assert_eq!(
-            report.render(false, &mut Vec::new(), &mut err),
-            std::process::ExitCode::from(4)
-        );
-        assert_eq!(
-            std::str::from_utf8(&err).unwrap().lines().last(),
-            Some(step)
-        );
-        assert_eq!(report.retention, Retention::None);
-        assert!(!report.uncertain);
-        assert_eq!(
-            peer.status.lock().unwrap().len(),
-            if direct_route { 2 } else { 1 }
-        );
-        assert_eq!(peer.posts.load(Ordering::SeqCst), 0);
-        assert_eq!(peer.puts.load(Ordering::SeqCst), 0);
-        assert_eq!(peer.uploads.load(Ordering::SeqCst), 0);
-        let kept = store
-            .publications(process_credentials().euid)
-            .unwrap()
-            .observe(&scope(&a).unwrap().unwrap(), &a.volume)
-            .unwrap();
-        assert_eq!(kept, complete);
-    }
-}
-
-/// A refusal identifies the custody check that rejects a publicly readable writer file.
-#[test]
-#[expect(
-    clippy::disallowed_methods,
-    reason = "change only the generated writer file's mode to exercise disk custody admission"
-)]
-fn mount_state_with_invalid_mode_exits_with_refusal() {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    let (_dir, args, store, _, _) = setup();
-    drop(store);
-    let path = plant_mount_state(&args, "writer", &mounted_writer());
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-    let report = invoke(&args, &process_credentials());
-    assert_eq!(report.outcome, Outcome::Refused);
-    assert_eq!(
-        report.render(false, &mut Vec::new(), &mut Vec::new()),
-        std::process::ExitCode::from(4)
-    );
-    let diagnostic = report.diagnostic.as_deref().unwrap();
-    assert!(diagnostic.starts_with(&format!(
-        "publication stopped while checking mount state at {}: overlay I/O: overlay custody owner/mode refused.",
-        path.display()
-    )));
-    assert!(diagnostic.contains("keep this store"));
-    assert!(!diagnostic.contains("chmod"));
-    assert!(report.next_step.is_none());
-}
-
-/// Mount state can block a new publication while ordinary and explicit resume finish the saved one.
-#[tokio::test]
-async fn saved_publication_resumes_beside_unfinished_mount_state() {
-    for explicit in [false, true] {
-        let (_dir, mut a, mut store, key, protected) = setup();
-        let saved = record(&a, &key, Some(Phase::Ready));
-        persist(&mut store, &saved);
-        let header = granary_core::overlay_journal::JournalHeader {
-            version: granary_core::overlay_journal::JournalVersion::CURRENT,
-            writer: [4; 16],
-            base_root: GrainId::of(b"mount base"),
-            base_seq: 1,
-            next_stage_id: 1,
-            receipt_generation: 0,
-        };
-        let journal = plant_mount_state(&a, "journal", &header.encode().unwrap());
-        let euid = process_credentials().euid;
-        let error = store
-            .publications(euid)
-            .unwrap()
-            .check_no_local_work(&saved.scope, &a.volume)
-            .unwrap_err();
-        assert_eq!(
-            error.kind,
-            PublicationStoreErrorKind::LocalWork(LocalWorkRefusal::Damaged)
-        );
-        assert_eq!(error.path, journal.with_file_name("ownership"));
-        remove(&a.source);
-        if explicit {
-            a.selection = Selection::Recover(saved.publication_id);
-        }
-        let mut selection = InvocationReport::new(Some(a.volume.clone()));
-        let retained = select(&a, &mut store, euid, Some(&saved.scope), &mut selection).unwrap();
-        assert_eq!(retained.as_ref(), Some(&saved));
-        let peer = Peer::new(vec![]);
-        let report = run(&a, &peer, &mut store, &key, &protected, retained).await;
-        assert_eq!(report.outcome, Outcome::Landed, "{:?}", report.diagnostic);
-        assert_eq!(report.publication_id, Some(saved.publication_id));
-        assert_eq!(
-            peer.remote.get_root("vol", 1).await.unwrap(),
-            Some(saved.frozen.initial_root)
-        );
-    }
-}
-
-/// Both refusal paths report a mount-state I/O failure as local and name the failed path and reason.
-#[test]
-fn mount_state_io_reports_the_failed_path_without_landing_uncertainty() {
-    let a = args(Path::new("/fixture"));
-    for second_check in [false, true] {
-        let mut report = InvocationReport::new(Some(a.volume.clone()));
-        let error = PublicationStoreError {
-            path: PathBuf::from("/fixture/store/overlay/scope\n/vol/journal"),
-            kind: PublicationStoreErrorKind::MountStateIo,
-            reason: "Permission denied\r".into(),
-        };
-        if second_check {
-            recovery_error(&mut report, &a, &RecoveryError::Journal(error));
-        } else {
-            selected_store_error(&mut report, &a, &error);
-        }
-        let mut err = Vec::new();
-        assert_eq!(
-            report.render(false, &mut Vec::new(), &mut err),
-            std::process::ExitCode::from(1)
-        );
-        let text = std::str::from_utf8(&err).unwrap();
-        assert!(text.contains(
-            r"mount state I/O failed at /fixture/store/overlay/scope\n/vol/journal: Permission denied\r"
-        ));
-        assert!(!text.contains("archive=") && !text.contains("may have landed"));
-    }
-}
-
-/// Mount-state refusals tell terminal and JSON callers how to publish again safely.
-#[test]
-fn each_mount_state_refusal_names_its_own_next_step() {
-    let writer = [0xab; 16];
-    let keep = "keep this store. Publish from a fresh one only if you can go on without the unfinished changes in this one.";
-    let args = args(Path::new("/a user's"));
-    let pin = granary_net::config::render_tls_pin(&[1; 32]);
-    let command = format!(
-        "gran recover '/a user'\\''s/store' 'vol' --writer '{}' --endpoint 'https://test.invalid' --pin '{pin}' --key-seed '/a user'\\''s/seed' --credential-context 'writer' --client-cert '/a user'\\''s/test-cert' --client-key '/a user'\\''s/test-key'",
-        "ab".repeat(16)
-    );
-    let id = "abababababababababababababababab";
-    for (refusal, opening, fallback) in [
-        (
-            LocalWorkRefusal::Unfinished { writer },
-            "this store has unfinished work of a mount or recovery; stop any mount using it before running recovery.",
-            "If publishing is still refused",
-        ),
-        (
-            LocalWorkRefusal::GivenUp { writer },
-            "a writer recovery was started in this store and not finished; run recovery to inspect the registration before any takeover.",
-            "If publishing is still refused or the writer was recovered elsewhere",
-        ),
-        (
-            LocalWorkRefusal::OwnershipMissing { writer },
-            r"/store/overlay/file\\n is missing; run recovery to inspect the writer registration before any takeover. If a recovery was interrupted in this store, finish it.",
-            "If publishing is still refused or no recovery was interrupted in this store",
-        ),
-    ] {
-        let error = PublicationStoreError {
-            path: PathBuf::from("/store/overlay/file\n"),
-            kind: PublicationStoreErrorKind::LocalWork(refusal),
-            reason: String::new(),
-        };
-        let mut report = InvocationReport::new(Some(args.volume.clone()));
-        selected_store_error(&mut report, &args, &error);
-        assert_eq!(report.next_step.as_deref(), Some(command.as_str()));
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        assert_eq!(
-            report.render(true, &mut out, &mut err),
-            std::process::ExitCode::from(4)
-        );
-        assert!(err.is_empty());
-        let json = std::str::from_utf8(&out).unwrap();
-        assert!(json.contains(&format!(
-            r#""diagnostic":"{opening} Nothing was published. Writer {id}.\n"#
-        )));
-        assert!(json.contains("When it is safe to publish, publish again with --new."));
-        assert!(json.contains(
-            "That replaces the newest version, which can then hold changes that are not in your source"
-        ));
-        assert!(json.contains(&format!("{fallback}, {keep}")));
-        assert!(!json.contains("--key-seed"));
-        assert!(!json.contains("--acknowledge-takeover"));
-        assert!(!json.contains("gran recover"));
-    }
-    let error = PublicationStoreError {
-        path: PathBuf::from("/store/overlay/file"),
-        kind: PublicationStoreErrorKind::LocalWork(LocalWorkRefusal::Damaged),
-        reason: "missing".into(),
-    };
-    let mut report = InvocationReport::new(Some(args.volume.clone()));
-    selected_store_error(&mut report, &args, &error);
-    assert_eq!(
-        report.diagnostic.as_deref(),
-        Some(format!("publication stopped while checking mount state at /store/overlay/file: missing.\nTo go on, {keep}").as_str())
-    );
-    assert!(report.next_step.is_none());
-}
-
-/// The last terminal line round-trips writer recovery with effective or recorded pins.
-#[test]
-fn printed_writer_recovery_round_trips_through_its_parser() {
-    let mut args = args(Path::new("/a user's $store"));
-    (args.logging, _) =
-        crate::logging::Flags::split(["--log-paths", "redacted"].map(std::ffi::OsString::from))
-            .unwrap();
-    args.endpoint = "https://test.invalid:8443/prefix".into();
-    args.tls_pins = Some(vec![[1; 32], [2; 32]]);
-    for byte in [0x11, 0x22] {
-        args.configuration
-            .publishers
-            .push(&format!("ed25519:{}", hex(&[byte; 32])))
-            .unwrap();
-    }
-    let writer = [0xab; 16];
-    let mut recorded = scope(&args).unwrap().unwrap();
-    recorded.pins = vec![[3; 32], [4; 32]];
-    for refusal in [
-        LocalWorkRefusal::GivenUp { writer },
-        LocalWorkRefusal::OtherPins {
-            recorded: Box::new(recorded.clone()),
-            writer,
-        },
-    ] {
-        let other_pins = matches!(refusal, LocalWorkRefusal::OtherPins { .. });
-        let error = PublicationStoreError {
-            path: PathBuf::from("/store/overlay/ownership"),
-            kind: PublicationStoreErrorKind::LocalWork(refusal),
-            reason: String::new(),
-        };
-        let mut report = InvocationReport::new(Some(args.volume.clone()));
-        selected_store_error(&mut report, &args, &error);
-        let mut err = Vec::new();
-        assert_eq!(
-            report.render(false, &mut Vec::new(), &mut err),
-            std::process::ExitCode::from(4)
-        );
-        let text = String::from_utf8(err).unwrap();
-        let (flags, words) = crate::terminal::shell_command(&text, "recover");
-        assert_eq!(flags.command("recover"), args.logging.command("recover"));
-        let expected_pins = if other_pins {
-            recorded.pins.as_slice()
-        } else {
-            args.tls_pins.as_deref().unwrap()
-        };
-        if other_pins {
-            let mut out = Vec::new();
-            let mut err = Vec::new();
-            assert_eq!(
-                report.render(true, &mut out, &mut err),
-                std::process::ExitCode::from(4)
-            );
-            assert!(err.is_empty());
-            let json = std::str::from_utf8(&out).unwrap();
-            assert!(json.contains("recorded in this store by an earlier use"));
-            assert!(json.contains("If you recognise these values"));
-            assert!(json.contains("Otherwise, keep this store"));
-            assert!(json.contains(&format!("Writer {}.", hex(&writer))));
-            assert!(json.contains(
-                "After successful recovery, publish from this store with the recorded TLS pins and --new."
-            ));
-            assert!(json.contains(
-                "That replaces the newest version, which can then hold changes that are not in your source"
-            ));
-            assert!(json.contains(
-                "If the server no longer accepts the recorded pins, publish from a fresh store"
-            ));
-            for pin in &recorded.pins {
-                assert!(json.contains(&granary_net::config::render_tls_pin(pin)));
-            }
-            for pin in args.tls_pins.as_deref().unwrap() {
-                assert!(!json.contains(&granary_net::config::render_tls_pin(pin)));
-            }
-            assert!(!json.contains("gran recover"));
-            assert!(!json.contains("gran overlay discard"));
-        }
-        crate::recover::assert_recovery_arguments(&words, &args, writer, expected_pins);
-        assert!(!text.contains("--acknowledge-"));
-    }
-}
-
-/// Values unsafe to quote are named without emitting an incomplete command.
-#[test]
-fn writer_recovery_withholds_unsafe_values() {
-    let writer = [0xab; 16];
-    let withheld = |change: &dyn Fn(&mut PublishArgs)| {
-        let mut args = args(Path::new("/fixture"));
-        change(&mut args);
-        writer_recovery_command(&args, writer, args.tls_pins.as_deref().unwrap())
-    };
-    for endpoint in [
-        "https://operator:secret@test.invalid",
-        "https://test.invalid?token=secret",
-    ] {
-        assert_eq!(
-            withheld(&|args| args.endpoint = endpoint.into()),
-            "Supply --endpoint when running gran recover; its value cannot be included in a terminal command."
-        );
-    }
-    assert_eq!(
-        withheld(&|args| args.store_dir = PathBuf::from("/store\nwith-linebreak")),
-        "Supply the store path when running gran recover; its value cannot be included in a terminal command."
-    );
-    assert_eq!(
-        withheld(&|args| args.configuration.key = Some(PathBuf::from("/file\nwith-linebreak"))),
-        "Supply --client-key when running gran recover; its value cannot be included in a terminal command."
-    );
-}
-
-/// Unusable recorded pins have no recovery command. Unsafe shell values get
-/// the input remedy when the recorded pins are usable.
-#[test]
-fn other_pins_withhold_incomplete_recovery_commands() {
-    let mut args = args(Path::new("/fixture"));
-    let mut recorded = scope(&args).unwrap().unwrap();
-    for (pins, path, input) in [
-        (vec![], "/store", None),
-        (vec![[0; 32]], "/store", None),
-        (
-            vec![[2; 32]],
-            "/store\nwith-linebreak",
-            Some("the store path"),
-        ),
-    ] {
-        args.store_dir = path.into();
-        recorded.pins = pins;
-        let error = PublicationStoreError {
-            path: args.store_dir.join("ownership"),
-            kind: PublicationStoreErrorKind::LocalWork(LocalWorkRefusal::OtherPins {
-                recorded: Box::new(recorded.clone()),
-                writer: [0xab; 16],
-            }),
-            reason: "written with other TLS pins".into(),
-        };
-        let mut report = InvocationReport::new(Some(args.volume.clone()));
-        selected_store_error(&mut report, &args, &error);
-        let diagnostic = report.diagnostic.as_deref().unwrap();
-        assert!(diagnostic.contains("keep this store"));
-        assert!(diagnostic.contains("Writer abababababababababababababababab."));
-        assert!(diagnostic.contains("That replaces the newest version"));
-        assert!(!diagnostic.contains("with-linebreak"));
-        if let Some(input) = input {
-            assert_eq!(
-                report.next_step.as_deref(),
-                Some(format!("Supply {input} when running gran recover; its value cannot be included in a terminal command.").as_str())
-            );
-        } else {
-            assert!(report.next_step.is_none());
-            assert!(diagnostic.contains(
-                "No usable TLS pins were recorded in this store, so recovery from this store cannot proceed."
-            ));
         }
     }
 }

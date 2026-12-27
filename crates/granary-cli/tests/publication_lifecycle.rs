@@ -125,15 +125,15 @@ impl Fixture {
     }
     /// Rerun with a missing signing seed and request a JSON report.
     fn run(&self, extra: &[&str]) -> Output {
-        self.command(Path::new("/missing-test-seed"))
+        self.command(Path::new("-"), Path::new("/missing-test-seed"))
             .arg("--json")
             .args(extra)
             .output()
             .unwrap()
     }
 
-    /// Build a rerun against the retained scope, with `-` for the unused source.
-    fn command(&self, seed: &Path) -> Command {
+    /// Build a rerun against the retained scope with the supplied source and seed.
+    fn command(&self, source: &Path, seed: &Path) -> Command {
         let endpoint = std::str::from_utf8(&self.record.scope.authority_base).unwrap();
         let pin = granary_net::config::render_tls_pin(self.record.scope.pins.first().unwrap());
         let mut command = Command::new(env!("CARGO_BIN_EXE_gran"));
@@ -142,8 +142,8 @@ impl Fixture {
             .env("HOME", &self.home)
             .arg("publish")
             .arg(&self.store)
+            .arg(source)
             .args([
-                "-",
                 self.record.volume.as_str(),
                 "--endpoint",
                 endpoint,
@@ -311,12 +311,23 @@ fn binary_abandon_is_local_pin_change_preserves_candidates_and_archive_refuses_r
         );
     }
 }
+/// Refuses new and direct publication over unfinished saved work.
 #[test]
 fn binary_new_and_direct_selections_cannot_bypass_incomplete_state_or_read_source() {
     let fixture = Fixture::new("unresolved");
-    assert!(json(fixture.run(&["--new"]), 4).contains("incomplete live"));
+    assert!(json(fixture.run(&["--new"]), 2).contains("--new requires a source folder"));
     assert!(
         json(fixture.run(&["--publish-mode", "legacy-server"]), 4).contains("authority recovery")
+    );
+    let output = fixture
+        .command(&fixture.tree(), Path::new("/missing-test-seed"))
+        .args(["--json", "--new"])
+        .output()
+        .unwrap();
+    let text = json(output, 4);
+    assert!(
+        text.contains("\"diagnostic\":\"--new refuses an incomplete live publication\""),
+        "{text}"
     );
     let volume = VolumeName::new(fixture.record.volume.as_str().into()).unwrap();
     let mut store = Store::open(&fixture.store).unwrap();
@@ -324,11 +335,10 @@ fn binary_new_and_direct_selections_cannot_bypass_incomplete_state_or_read_sourc
         store
             .publications(fixture.uid)
             .unwrap()
-            .load(&fixture.record.scope, &volume)
+            .observe(&fixture.record.scope, &volume)
             .unwrap()
-            .unwrap()
-            .candidates,
-        fixture.record.candidates
+            .unwrap(),
+        fixture.record
     );
 }
 
@@ -641,7 +651,7 @@ fn publish_to_a_volume_with_a_version_needs_its_root_or_replace() {
                 .unwrap();
             assert_eq!(human.status.code(), Some(4));
             let stderr = String::from_utf8_lossy(&human.stderr);
-            assert!(stderr.contains(&format!("--expect-root {id}")), "{stderr}");
+            assert!(stderr.trim_end().ends_with(" --expect-root"), "{stderr}");
             assert_eq!(*requests.lock().unwrap(), start, "{extra:?}");
         } else {
             // The next request follows the harvest.
@@ -758,10 +768,9 @@ fn finished_publication(peer: &LoopbackTls, parent: GrainId, key: &SigningKey) -
     })
 }
 
-/// A successful rerun reports the saved completion and offers to publish
-/// the source on top of its verified root.
+/// A rerun with a source of '-' reports the saved completion without a harvest.
 #[test]
-fn a_finished_publication_says_how_to_publish_the_source() {
+fn dash_reports_a_finished_publication_without_harvesting() {
     let runtime = loopback_runtime();
     let peer = LoopbackTls::start(&runtime, || {
         |_| async {
@@ -784,7 +793,7 @@ fn a_finished_publication_says_how_to_publish_the_source() {
     let parent = parent.to_string();
     let note = "this is an earlier publication; the source was not read.";
     let command = || {
-        let mut command = fixture.command(&seed);
+        let mut command = fixture.command(Path::new("-"), &seed);
         command
             .arg("--client-cert")
             .arg(&certificate)
@@ -794,7 +803,7 @@ fn a_finished_publication_says_how_to_publish_the_source() {
     };
     let base = command();
     let mut expected: Vec<_> = base.get_args().map(|word| word.to_str().unwrap()).collect();
-    expected.extend(["--new", "--expect-root", root.as_str()]);
+    expected[2] = "SOURCE_FOLDER";
     for extra in [&[][..], &["--replace"], &["--expect-root", parent.as_str()]] {
         let output = command().args(extra).output().unwrap();
         assert!(output.status.success(), "{output:?}");
@@ -806,7 +815,7 @@ fn a_finished_publication_says_how_to_publish_the_source() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(stderr.matches(note).count(), 1, "{stderr}");
         assert!(
-            stderr.contains("with its folder instead of '-':\n  gran publish "),
+            stderr.contains("with the folder in place of SOURCE_FOLDER:\n  gran publish "),
             "{stderr}"
         );
         let pasted = stderr.lines().last().unwrap().trim();
@@ -834,6 +843,10 @@ fn a_finished_publication_says_how_to_publish_the_source() {
         );
         let stdout = json(output, 0);
         assert!(stdout.contains("\"outcome\":\"landed\""), "{stdout}");
+        assert!(
+            stdout.contains("\"source_result\":\"not-read\""),
+            "{stdout}"
+        );
         assert!(stdout.contains(&format!("\"id\":\"{root}\"")), "{stdout}");
         assert!(
             stdout.contains(&format!("\"diagnostic\":\"{note}\"")),
@@ -843,7 +856,7 @@ fn a_finished_publication_says_how_to_publish_the_source() {
     }
 }
 
-/// A saved completion whose root another key signed gives no pinned retry.
+/// A saved-only call refuses a completion signed solely by an untrusted key.
 #[test]
 fn a_finished_publication_that_does_not_verify_gives_no_retry_command() {
     let runtime = loopback_runtime();
@@ -861,24 +874,39 @@ fn a_finished_publication_that_does_not_verify_gives_no_retry_command() {
     let certificate = fixture.private("client.pem", certificate.as_bytes());
     let key = fixture.private("client.key", key.as_bytes());
     let run = |extra: &[&str]| {
-        let mut command = fixture.command(&seed);
+        let mut command = fixture.command(Path::new("-"), &seed);
         command.arg("--client-cert").arg(&certificate);
         command.arg("--client-key").arg(&key).args(extra);
         command.output().unwrap()
     };
     let text = run(&[]);
-    assert!(text.status.success(), "{text:?}");
+    assert_eq!(text.status.code(), Some(4), "{text:?}");
+    assert!(text.stdout.is_empty(), "{text:?}");
+    let stderr = String::from_utf8_lossy(&text.stderr);
+    let reason = "the saved publication was signed by a key that is not trusted now";
+    assert!(
+        stderr.contains(&format!("gran publish: refused: {reason}")),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("\n  gran publish"), "{stderr}");
     let report = run(&["--json"]);
     for shown in [&text.stdout, &text.stderr, &report.stdout, &report.stderr] {
         let shown = String::from_utf8_lossy(shown);
         assert!(!shown.contains("earlier publication"), "{shown}");
-        assert!(!shown.contains("--new"), "{shown}");
+        for option in ["--new", "--expect-root", "--replace"] {
+            assert!(!shown.contains(option), "{shown}");
+        }
     }
-    let stdout = json(report, 0);
-    assert!(
-        stdout.contains("winner binding could not be verified"),
-        "{stdout}"
-    );
+    let stdout = json(report, 4);
+    for field in [
+        "\"outcome\":\"refused\"",
+        "\"completion\":null",
+        "\"next_action\":null",
+        "\"uncertain\":false",
+        &format!("\"diagnostic\":\"{reason}\""),
+    ] {
+        assert!(stdout.contains(field), "{stdout}");
+    }
 }
 
 /// A local failure while rerunning a finished publication offers no pinned retry.
@@ -896,11 +924,12 @@ fn a_failed_rerun_of_a_finished_publication_gives_no_retry_command() {
     );
     assert!(!stdout.contains("earlier publication"), "{stdout}");
 
-    // A caller asking for a new publication gets the new-publication warning.
-    let output = fixture.run(&["--new"]);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("explicit new publication"), "{stderr}");
-    assert!(!stderr.contains("earlier publication"), "{stderr}");
+    let stdout = json(fixture.run(&["--new"]), 2);
+    assert!(stdout.contains("\"outcome\":\"usage-error\""), "{stdout}");
+    assert!(
+        stdout.contains("--new requires a source folder"),
+        "{stdout}"
+    );
 }
 
 /// A resumed publication asks for no status and reads no newest version first.

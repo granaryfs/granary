@@ -169,6 +169,7 @@ fn local_namespace(
             .sign(&granary_core::root::signing_prefix_of(&doc).unwrap()),
     });
     let frozen = FrozenIntent {
+        source_directory: None,
         writer_identity: [1; 16],
         min_prefix_bits: 0,
         initial_root: granary_core::root::encode_root(&doc).unwrap(),

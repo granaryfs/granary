@@ -42,6 +42,7 @@ fn fixture() -> Submission {
         },
         volume: root.volume,
         frozen: FrozenIntent {
+            source_directory: None,
             writer_identity: [4; 16],
             min_prefix_bits: 0,
             initial_root: bytes.clone(),

@@ -17,7 +17,9 @@ pub const MAX_CANDIDATES: usize = 128;
 /// Self-check domain, distinct from root and path hashes.
 pub const CHECK_CONTEXT: &str = "granary retained-submission v1";
 const MAGIC: &[u8; 8] = b"GRNSUBMS";
-const VERSION: u16 = 2;
+const VERSION_WITHOUT_SOURCE: u16 = 2;
+const VERSION_WITH_SOURCE: u16 = 3;
+const SOURCE_DIRECTORY_TAG: u8 = b'D';
 const MAX_UNAVAILABLE_EXEMPTIONS: u16 = 1024;
 const ROOT_CAP: usize = 65536;
 const _: () = assert!(ROOT_CAP as u64 == root::ROOT_MAX_BYTES);
@@ -104,12 +106,30 @@ impl Scope {
     }
 }
 
+/// Device, inode and creation time captured from the opened source directory.
+///
+/// A recreated directory can have all three values in common when the file
+/// system reuses its inode within one creation-time step. Restoring older files
+/// into the directory preserves these values. Publishers must name the starting
+/// version when putting older files back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourceDirectoryIdentity {
+    /// Unix device number.
+    pub dev: u64,
+    /// Unix inode number.
+    pub ino: u64,
+    /// Nanoseconds since the Unix epoch, signed for earlier times.
+    pub created_ns: i128,
+}
+
 /// Preparation inputs retained independently of source files.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FrozenIntent {
     pub writer_identity: [u8; 16],
     pub min_prefix_bits: u8,
     pub initial_root: Vec<u8>,
+    /// Directory evidence for a whole-tree CLI publication, if available.
+    pub source_directory: Option<SourceDirectoryIdentity>,
 }
 /// One epoch's operation identity; equality is bytewise, never ordered by epoch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -602,7 +622,7 @@ pub fn decode(input: &[u8]) -> Result<Submission, Error> {
         "total length",
     )?;
     require_check(body, check)?;
-    if !matches!(version, 1 | VERSION) {
+    if !matches!(version, 1 | VERSION_WITHOUT_SOURCE | VERSION_WITH_SOURCE) {
         return Err(Error::Version(version));
     }
     let generation = c.u64()?;
@@ -621,6 +641,16 @@ pub fn decode(input: &[u8]) -> Result<Submission, Error> {
         writer_identity: array(&mut c)?,
         min_prefix_bits: c.u8()?,
         initial_root: root_bytes(&mut c)?,
+        source_directory: if version == VERSION_WITH_SOURCE {
+            require(c.u8()? == SOURCE_DIRECTORY_TAG, "source directory tag")?;
+            Some(SourceDirectoryIdentity {
+                dev: c.u64()?,
+                ino: c.u64()?,
+                created_ns: i128::from_be_bytes(array(&mut c)?),
+            })
+        } else {
+            None
+        },
     };
     let current = if boolean(&mut c)? {
         Some(request(&mut c)?)
@@ -761,7 +791,12 @@ pub fn encode(s: &Submission) -> Result<Vec<u8>, Error> {
     }
     let mut out = Vec::with_capacity(size);
     out.extend_from_slice(MAGIC);
-    out.extend_from_slice(&VERSION.to_be_bytes());
+    let version = if s.frozen.source_directory.is_some() {
+        VERSION_WITH_SOURCE
+    } else {
+        VERSION_WITHOUT_SOURCE
+    };
+    out.extend_from_slice(&version.to_be_bytes());
     out.extend_from_slice(&[0; 4]);
     out.extend_from_slice(&s.generation.to_be_bytes());
     out.extend_from_slice(&s.publication_id);
@@ -775,6 +810,12 @@ pub fn encode(s: &Submission) -> Result<Vec<u8>, Error> {
     out.extend_from_slice(&s.frozen.writer_identity);
     out.push(s.frozen.min_prefix_bits);
     put_root(&mut out, &s.frozen.initial_root)?;
+    if let Some(source) = s.frozen.source_directory {
+        out.push(SOURCE_DIRECTORY_TAG);
+        out.extend_from_slice(&source.dev.to_be_bytes());
+        out.extend_from_slice(&source.ino.to_be_bytes());
+        out.extend_from_slice(&source.created_ns.to_be_bytes());
+    }
     out.push(u8::from(s.current.is_some()));
     if let Some(r) = s.current {
         put_request(&mut out, r);

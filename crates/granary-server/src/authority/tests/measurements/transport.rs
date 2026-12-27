@@ -739,6 +739,7 @@ async fn authority_measurement_defaults_cadence() {
             scope: scope.clone(),
             volume: v.clone(),
             frozen: retained::FrozenIntent {
+                source_directory: None,
                 writer_identity: doc.writer_uuid,
                 min_prefix_bits: 0,
                 initial_root: bytes.clone(),

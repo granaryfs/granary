@@ -363,8 +363,9 @@ impl PublicationStore<'_> {
     }
     /// Select live state for an explicitly new publication after acknowledging
     /// that older archived work may still land. All ordinary live guards apply.
-    /// As with [`Self::load`], a selected record is written back with the next
-    /// generation.
+    /// The caller may replace only a completed record, which is written back
+    /// with the next generation as with [`Self::load`]. An incomplete record
+    /// is returned unchanged for refusal.
     /// # Errors
     /// Missing acknowledgement, archive/custody conflicts, mount-state refusal
     /// or live-load failure.

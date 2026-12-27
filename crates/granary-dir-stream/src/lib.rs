@@ -13,7 +13,7 @@
 //! a build gets is decided by rustix's features and cfgs, which a
 //! downstream build can change by feature unification; this crate cannot
 //! test for it. So every unix target uses the one reader below, over
-//! `fdopendir`/`readdir`, reading `d_name` and `d_type` through raw field
+//! `fdopendir`/`readdir`, reading the name, inode and type through raw field
 //! pointers as Rust std's Linux `ReadDir::next` does
 //! (library/std/src/sys/fs/unix.rs, rustc 1.97.1: `readdir64` on
 //! glibc Linux, `readdir` on musl and elsewhere). std's macOS branch uses
@@ -95,6 +95,8 @@ mod libc_stream {
         /// `DT_UNKNOWN`, `DT_WHT` and anything else statted or refused,
         /// per caller).
         pub d_type: u8,
+        /// Inode reported by the parent directory, before following any mount.
+        pub ino: u64,
     }
 
     /// A directory stream that owns the descriptor it reads.
@@ -209,18 +211,34 @@ mod libc_stream {
             // shorter than `size_of::<dirent>()`, so no `&dirent` is
             // formed. `&raw const (*record).d_name` is only a byte
             // offset to the field, `d_name` is NUL-terminated within
-            // the record, and `(*record).d_type` reads that one byte.
+            // the record, and the inode and type loads access only their fields.
             // The name is copied before the next `readdir` reuses the
             // record.
-            let (name, d_type) = unsafe {
+            let (name, d_type, ino) = unsafe {
+                #[cfg(any(
+                    target_os = "dragonfly",
+                    target_os = "freebsd",
+                    target_os = "netbsd",
+                    target_os = "openbsd"
+                ))]
+                let ino = (*record).d_fileno as u64;
+                #[cfg(not(any(
+                    target_os = "dragonfly",
+                    target_os = "freebsd",
+                    target_os = "netbsd",
+                    target_os = "openbsd"
+                )))]
+                let ino = (*record).d_ino;
                 (
                     CStr::from_ptr((&raw const (*record).d_name).cast()),
                     (*record).d_type,
+                    ino,
                 )
             };
             Some(Ok(DirRecord {
                 name: CString::from(name),
                 d_type,
+                ino,
             }))
         }
     }

@@ -958,7 +958,9 @@ CARGO_CONFIG_ARG="${CARGO_CONFIG_ARGS[0]}"
 # to the store, in their own scratch tree: 240 + 2 = 242.
 # The harvest lists a source directory in one function for its two walks and
 # reads a symlink in another: 242 + 1 = 243.
-EXPECTED_LICENSED_SITES=243
+# Harvest listings and link reads now use guarded directory descriptors.
+# The two path-based licences are no longer needed: 243 - 2 = 241.
+EXPECTED_LICENSED_SITES=241
 # The CLI licences cover protected input/path comparisons, owned test fixtures,
 # logging setup, control runtime namespace observation, and the endpoint's
 # checked directory creation, lock open and inode-owned cleanup. The recovery
