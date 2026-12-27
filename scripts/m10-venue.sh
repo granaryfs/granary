@@ -34,8 +34,12 @@
 #     reader count it as an exercised gate;
 #   * a binary that does not EXECUTE on the guest. `+x` is a mode bit; a
 #     wrong-architecture file keeps it and fails at exec(2). Both probes
-#     demand a diagnostic only that binary emits, the same way
-#     `start_stack` in stack.sh does.
+#     demand output only that binary emits. `gran --version` must exit 0
+#     and print exactly one `gran <SemVer>` line, the rule of
+#     `gran_version_accepted` in gran-version.sh, or exit 2 with the usage
+#     banner of older binaries. `granary-server` without GRANARY_LISTEN
+#     must refuse to start and name that variable, as `start_stack` in
+#     stack.sh checks too.
 #
 # Refusal checks recorded on 2026-09-09:
 #   * unreachable venue -- EXERCISED. `provision ... nobody@10.255.255.1` →
