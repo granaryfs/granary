@@ -44,17 +44,17 @@ pub(super) async fn run() -> io::Result<()> {
             concat!("granary-artifact-view ", env!("CARGO_PKG_VERSION")),
         ),
         [flag, id] if flag == "--cleanup" => {
-            let runtime = Runtime::open(instance(id)?)?;
+            let runtime = Runtime::open(text(id)?)?;
             let view = runtime.unpublish();
             let source = runtime.detach_source();
             view.and(source)?;
             runtime.retire()
         }
         [flag, id, probe, digest] if flag == "--verify-tree" => {
-            let runtime = Runtime::open(instance(id)?)?;
+            let runtime = Runtime::open(text(id)?)?;
             scan_tree(&runtime.source)?;
-            let path = probe_path(&runtime.source, instance(probe)?)?;
-            if digest_file(&path)? != instance(digest)? {
+            let path = probe_path(&runtime.source, text(probe)?)?;
+            if digest_file(&path)? != text(digest)? {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "verified mount readiness probe differs",
@@ -66,7 +66,7 @@ pub(super) async fn run() -> io::Result<()> {
             writeln!(io::stdout().lock(), "{}", digest_file(Path::new(path))?)
         }
         [id, config, gran, catalog] => {
-            let id = instance(id)?;
+            let id = text(id)?;
             let runtime = Runtime::open(id)?;
             let receipt = Catalog::new(PathBuf::from(catalog)).receipt(id, unix_time()?)?;
             let config: Config = serde_json::from_slice(&read_bounded(Path::new(config))?)?;
@@ -108,10 +108,10 @@ pub(super) async fn run() -> io::Result<()> {
     }
 }
 
-fn instance(value: &std::ffi::OsStr) -> io::Result<&str> {
+fn text(value: &std::ffi::OsStr) -> io::Result<&str> {
     value
         .to_str()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid release ID"))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "expected a text argument"))
 }
 
 async fn supervise(

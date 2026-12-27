@@ -19,7 +19,7 @@ mod cache_fixture;
 #[path = "../../nix_release/cache_url.rs"]
 #[expect(dead_code, reason = "only the shared cache fixture names it")]
 mod cache_url;
-#[path = "../../nix_release/tests/scratch.rs"]
+#[path = "../../scratch.rs"]
 mod scratch;
 #[path = "../../nix_release/tests/scripted_nix.rs"]
 mod scripted_nix;

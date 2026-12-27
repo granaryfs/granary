@@ -287,3 +287,12 @@ async fn last_lines_of_an_exited_child_are_forwarded() {
         );
     }
 }
+
+#[test]
+fn an_argument_that_is_not_text_is_not_called_a_release_id() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let error = text(std::ffi::OsStr::from_bytes(b"dists/\xff")).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(error.to_string(), "expected a text argument");
+}

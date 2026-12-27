@@ -13,8 +13,8 @@ bytes. Each adapter retains responsibility for its package or artifact signature
 
 Install the regular GranaryFS package for filesystem workloads. It includes
 the generic `gran addon` help entry. `gran addon --help` identifies artifact
-distribution as an optional install. The gateway and admin binaries ship in
-the separate add-on bundle.
+distribution as an optional install. The gateway and admin binaries, and on
+Linux the view supervisor, ship in the separate add-on bundle.
 
 ## Build and operate the pilot
 
@@ -22,7 +22,9 @@ Build an independent bundle with
 `packaging/artifact-distribution/package.sh /existing/directory/addon.tar.gz`.
 Extract it on the same OS and architecture used for the build. The bundle
 contains `granary-artifact-admin`, `granary-artifact-gateway` and the Caddy
-release snippet. Install Caddy separately. To use the integrated operator
+release snippet. A Linux bundle also contains `granary-artifact-view`, the
+Caddy snippet for managed views and the [systemd files](systemd.md). Install
+Caddy separately. To use the integrated operator
 command, install the admin binary in the same trusted directory as the
 physical `gran` executable.
 

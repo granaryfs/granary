@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use granary_artifact_distribution::{
     MANAGED_VIEWS, ManagedView, Mount, detach_mount, identifier, invocation_id, mounted,
-    read_bounded,
+    read_optional_json,
 };
 use nix::mount::{MsFlags, mount};
 use serde::{Deserialize, Serialize};
@@ -163,11 +163,7 @@ impl Runtime {
     }
 
     fn published(&self) -> io::Result<Option<ManagedView>> {
-        match read_bounded(&self.root.join("ready.json")) {
-            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error),
-        }
+        read_optional_json(&self.root.join("ready.json"))
     }
 
     pub(super) fn unpublish(&self) -> io::Result<()> {
@@ -234,11 +230,7 @@ impl Runtime {
                 Err(error) => return Err(error),
             }
         }
-        match read_bounded(&self.private.join("ownership.json")) {
-            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error),
-        }
+        read_optional_json(&self.private.join("ownership.json"))
     }
 
     fn record(&self, ownership: &Ownership) -> io::Result<()> {

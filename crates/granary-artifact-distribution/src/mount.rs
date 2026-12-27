@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::io;
+#[cfg(any(target_os = "linux", test))]
 use std::path::Path;
 
 /// Identity of a `GranaryFS` FUSE mount in Linux mountinfo.
@@ -59,12 +60,32 @@ pub fn check_report(
     Ok(true)
 }
 
+/// The rows of a Linux mountinfo table.
+///
+/// The kernel lists at least the root mount and ends every row with a newline.
+/// Any other table is incomplete, so it cannot show that a mount is absent.
+///
+/// This crate does not use `granary_fuse::mountinfo_rows_at`: its rows hold
+/// neither the filesystem root nor the exact filesystem type, and it cannot
+/// look for a mount ID.
+#[cfg(any(target_os = "linux", test))]
+fn mount_rows(table: &[u8]) -> io::Result<impl Iterator<Item = &[u8]>> {
+    match table.strip_suffix(b"\n") {
+        Some(rows) if !rows.is_empty() => Ok(rows.split(|byte| *byte == b'\n')),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "empty or incomplete mount table",
+        )),
+    }
+}
+
 /// Find one `GranaryFS` FUSE mount at the exact path in a Linux mountinfo table.
 ///
 /// # Errors
-/// The path is mounted by another filesystem, has stacked mounts, or has a
-/// malformed mount identity.
-pub fn mount_at(table: &[u8], path: &Path) -> io::Result<Option<Mount>> {
+/// The table is empty or its last row is cut off. The path is mounted by
+/// another filesystem, has stacked mounts, or has a malformed mount identity.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn mount_at(table: &[u8], path: &Path) -> io::Result<Option<Mount>> {
     let mut escaped = Vec::new();
     for &byte in path.as_os_str().as_encoded_bytes() {
         match byte {
@@ -76,7 +97,7 @@ pub fn mount_at(table: &[u8], path: &Path) -> io::Result<Option<Mount>> {
         }
     }
     let mut mounted = None;
-    for line in table.split(|byte| *byte == b'\n') {
+    for line in mount_rows(table)? {
         let mut fields = line
             .split(|byte| *byte == b' ')
             .filter(|field| !field.is_empty());
@@ -119,7 +140,8 @@ pub fn mount_at(table: &[u8], path: &Path) -> io::Result<Option<Mount>> {
 /// Inspect this process's Linux mountinfo for a `GranaryFS` FUSE mount.
 ///
 /// # Errors
-/// The mount table cannot be read or the mount at the path is invalid.
+/// The mount table cannot be read or is incomplete, or the mount at the path is
+/// invalid.
 #[cfg(target_os = "linux")]
 pub fn mounted(path: &Path) -> io::Result<Option<Mount>> {
     mount_at(&std::fs::read("/proc/self/mountinfo")?, path)
@@ -148,12 +170,20 @@ pub fn detach_mount(path: &Path, owns: impl FnOnce(&Mount) -> bool) -> io::Resul
 /// Check whether a mount ID is still visible in Linux mountinfo.
 ///
 /// # Errors
-/// The mount table cannot be read.
+/// The mount table cannot be read or is incomplete.
 #[cfg(all(target_os = "linux", feature = "nix-release"))]
 pub(crate) fn mount_id_present(id: u64) -> io::Result<bool> {
+    lists_mount_id(&std::fs::read("/proc/self/mountinfo")?, id)
+}
+
+/// Whether a row of a Linux mountinfo table has this mount ID.
+///
+/// # Errors
+/// The table is empty or its last row is cut off.
+#[cfg(any(all(target_os = "linux", feature = "nix-release"), test))]
+fn lists_mount_id(table: &[u8], id: u64) -> io::Result<bool> {
     let id = id.to_string();
-    Ok(std::fs::read("/proc/self/mountinfo")?
-        .split(|byte| *byte == b'\n')
+    Ok(mount_rows(table)?
         .any(|line| line.split(|byte| *byte == b' ').next() == Some(id.as_bytes())))
 }
 
@@ -180,3 +210,6 @@ pub async fn stop_mount(child: &mut tokio::process::Child) -> io::Result<std::pr
     }
     child.wait().await
 }
+
+#[cfg(test)]
+mod tests;

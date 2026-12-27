@@ -11,6 +11,7 @@ pub(super) fn create_private_dir(path: &Path) -> io::Result<()> {
     fs::DirBuilder::new().mode(0o700).create(path)
 }
 
+/// A private test directory. Drop tries to remove it and ignores a failure.
 pub(crate) struct Scratch(pub(crate) PathBuf);
 
 impl Scratch {
@@ -21,13 +22,13 @@ impl Scratch {
 
     #[expect(
         clippy::disallowed_methods,
-        reason = "process-scoped Nix release fixture"
+        reason = "the PID keeps test processes apart"
     )]
     pub(crate) fn in_parent(parent: &Path, next: &AtomicU64) -> Self {
         loop {
             let ordinal = next.fetch_add(1, Ordering::Relaxed);
             let dir = parent.join(format!(
-                "granary-nix-release-{}-{ordinal}",
+                "granary-artifact-test-{}-{ordinal}",
                 std::process::id(),
             ));
             match create_private_dir(&dir) {

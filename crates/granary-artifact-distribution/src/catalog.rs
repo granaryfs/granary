@@ -5,11 +5,12 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::{Receipt, identifier};
 
-/// Upper bound on the size of a receipt, selector or authorization policy.
+/// Upper bound on the size of a catalog, policy, configuration or view record file.
 pub const DATA_LIMIT: u64 = 64 * 1024;
 
 /// An atomic operator selection snapshot. Revision zero denotes absence.
@@ -89,20 +90,18 @@ impl Catalog {
     /// # Errors
     /// Returns an error for malformed selectors or failed file access.
     pub fn selector(&self, scope: &str, adapter: &str, name: &str) -> io::Result<Option<Selector>> {
-        match read_bounded(&self.selector_path(scope, adapter, name)?) {
-            Ok(bytes) => {
-                let selector: Selector = serde_json::from_slice(&bytes)?;
-                if selector.revision == 0 || !identifier(&selector.id) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "invalid selector",
-                    ));
-                }
-                Ok(Some(selector))
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error),
+        let selector: Option<Selector> =
+            read_optional_json(&self.selector_path(scope, adapter, name)?)?;
+        if selector
+            .as_ref()
+            .is_some_and(|selector| selector.revision == 0 || !identifier(&selector.id))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid selector",
+            ));
         }
+        Ok(selector)
     }
 }
 
@@ -127,6 +126,19 @@ pub fn read_one_past(source: impl Read, limit: u64) -> io::Result<Vec<u8>> {
 /// Returns an error on an I/O failure or if the file exceeds the limit.
 pub fn read_bounded(path: &Path) -> io::Result<Vec<u8>> {
     read_bounded_file(File::open(path)?)
+}
+
+/// Reads one bounded JSON file, or returns `None` if it does not exist.
+///
+/// # Errors
+/// Returns an error on any other I/O failure, if the file exceeds the limit
+/// or if its contents do not match `T`.
+pub fn read_optional_json<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
+    match read_bounded(path) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 pub(crate) fn read_bounded_file(file: File) -> io::Result<Vec<u8>> {

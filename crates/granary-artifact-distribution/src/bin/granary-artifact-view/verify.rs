@@ -28,3 +28,6 @@ pub(super) fn probe_path(root: &Path, relative: &str) -> io::Result<PathBuf> {
     }
     Ok(root.join(relative))
 }
+
+#[cfg(test)]
+mod tests;

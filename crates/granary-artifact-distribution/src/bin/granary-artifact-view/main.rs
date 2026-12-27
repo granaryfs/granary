@@ -8,9 +8,6 @@ mod service;
 #[cfg(any(target_os = "linux", test))]
 mod verify;
 
-#[cfg(test)]
-mod tests;
-
 #[cfg(target_os = "linux")]
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> std::io::Result<()> {
