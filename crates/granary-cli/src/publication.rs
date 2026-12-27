@@ -891,7 +891,8 @@ pub(crate) fn invoke(args: &PublishArgs, credentials: &ProcessCredentials) -> In
             // keep a second server slot. The newest version is the last thing
             // that the old connection reads. A resumed publication sends no
             // preflight and reads no version, so `remote` never connects.
-            let publishing = WritableAuthority::read_facade(remote.as_ref());
+            let publishing = WritableAuthority::read_facade(remote.as_ref())
+                .with_upload_retry(announce_upload_wait);
             let start = async move {
                 let newest = read_head_verified(remote.as_ref(), &args.volume, trust).await;
                 drop(remote);
@@ -911,6 +912,9 @@ pub(crate) fn invoke(args: &PublishArgs, credentials: &ProcessCredentials) -> In
                 &mut cache,
                 &mut report,
             ));
+            if let Some(elapsed) = publishing.upload_retry_exhausted_after() {
+                report_upload_retry_exhausted(args, &mut report, elapsed);
+            }
             report.response_bytes = publishing.wire_bytes().total();
             snapshot(args, &report, publishing.wire_bytes().total());
         }
@@ -1237,6 +1241,40 @@ fn saved_commands(args: &PublishArgs, id: &str) -> String {
         args.abandon_command(id)
     )
 }
+
+/// Prints the publishing facade's one notice before it waits.
+fn announce_upload_wait() {
+    crate::terminal::write_line(format_args!(
+        "gran publish: waiting for the server to accept more uploads"
+    ));
+}
+
+/// Reports an upload stop and gives the command that can continue.
+fn report_upload_retry_exhausted(
+    args: &PublishArgs,
+    report: &mut InvocationReport,
+    elapsed: std::time::Duration,
+) {
+    report.fail(
+        Outcome::BackendError,
+        format!(
+            "the server limits uploads, and the next attempt would come after at least {} minutes without progress (now {:.1}s); no version was published by this attempt",
+            granary_client::UPLOAD_PROGRESS_BUDGET.as_secs() / 60,
+            elapsed.as_secs_f64()
+        ),
+    );
+    let command = if report.retention == Retention::Live
+        && let Some(id) = report.publication_id
+    {
+        report.remedy("recover the saved publication");
+        args.recover_command(&hex(&id))
+    } else {
+        report.remedy("run the same publication command again");
+        args.next_command(&[], "")
+    };
+    report.next_step = Some(format!("To continue, run:\n  {command}"));
+}
+
 /// Reports the saved publication's outcome and available next steps.
 fn apply_result(args: &PublishArgs, report: &mut InvocationReport, result: PublicationResult) {
     #[cfg(feature = "publish-restart-tests")]

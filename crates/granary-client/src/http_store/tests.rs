@@ -18,6 +18,78 @@ use std::task::Poll;
 
 use hyper::body::Frame;
 
+/// Missing, unreadable and zero advice all use increasing, capped local delays.
+#[tokio::test(start_paused = true)]
+async fn upload_wait_uses_backoff_without_usable_advice() {
+    for value in [None, Some("tomorrow"), Some("0")] {
+        let mut headers = hyper::HeaderMap::new();
+        if let Some(value) = value {
+            headers.insert(hyper::header::RETRY_AFTER, HeaderValue::from_static(value));
+        }
+        let advice = retry_after_header(&headers);
+        let retry = UploadRetry::new(|| {});
+        retry.started();
+        for (attempt, base) in (1..).zip([100, 200, 400, 800, 1600, 3200, 3200, 3200]) {
+            let start = TokioSyncRuntime.now();
+            assert!(retry.wait(attempt, advice).await);
+            let elapsed = TokioSyncRuntime.now() - start;
+            assert!(elapsed >= Duration::from_millis(base));
+            assert!(elapsed <= Duration::from_millis(base + 101), "{elapsed:?}");
+        }
+    }
+}
+
+/// The response time and sleeps share the same budget, which a stored object renews.
+#[tokio::test(start_paused = true)]
+async fn upload_wait_budget_ends_and_resets_on_progress() {
+    let retry = UploadRetry::new(|| {});
+    let budget = UPLOAD_PROGRESS_BUDGET;
+    assert_eq!(budget, Duration::from_mins(5));
+    let start = TokioSyncRuntime.now();
+    retry.started();
+    tokio::time::advance(Duration::from_secs(299)).await;
+    assert!(retry.wait(1, None).await);
+    retry.stored();
+    let renewed = TokioSyncRuntime.now();
+    retry.started();
+    // The operation already in flight may finish under its own deadline.
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert!(TokioSyncRuntime.now() - start > budget);
+    let first_refusal = TokioSyncRuntime.now();
+    assert!(retry.wait(1, Some(Duration::from_secs(1))).await);
+    let waited = TokioSyncRuntime.now() - first_refusal;
+    assert!((Duration::from_millis(1001)..=Duration::from_millis(1101)).contains(&waited));
+
+    for attempt in 2..=3000 {
+        if !retry.wait(attempt, None).await {
+            break;
+        }
+        // The next upload would start here. It must start before the cutoff.
+        assert!(TokioSyncRuntime.now() - renewed < budget);
+    }
+    // It stops at the refusal after which no attempt fits any more. The timer
+    // may wake 1 ms late.
+    let exhausted = retry.exhausted_after().unwrap();
+    let expected = Duration::from_millis(296_700)..=Duration::from_millis(300_001);
+    assert!(expected.contains(&exhausted));
+    assert_eq!(TokioSyncRuntime.now() - renewed, exhausted);
+}
+
+/// Advice that would cross the budget is refused even while time remains.
+#[tokio::test(start_paused = true)]
+async fn upload_wait_checks_the_time_left_after_an_attempt() {
+    static NOTICED: AtomicBool = AtomicBool::new(false);
+    let retry = UploadRetry::new(|| NOTICED.store(true, Ordering::SeqCst));
+    retry.started();
+    let attempted = Duration::from_secs(299);
+    tokio::time::advance(attempted).await;
+    let answer_time = TokioSyncRuntime.now();
+    assert!(!retry.wait(1, Some(Duration::from_secs(2))).await);
+    assert_eq!(TokioSyncRuntime.now(), answer_time);
+    assert_eq!(retry.exhausted_after(), Some(attempted));
+    assert!(!NOTICED.load(Ordering::SeqCst));
+}
+
 #[test]
 fn hint_etag_requires_one_strong_quoted_validator() {
     let mut headers = hyper::HeaderMap::new();

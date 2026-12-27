@@ -478,12 +478,13 @@ impl Fixture {
             accept_unsupported_filesystem: true,
             controls,
         };
+        let principal_controls = Arc::new(PrincipalControls::new(
+            controls,
+            Arc::new(self.clock.clone()),
+        ));
         let service = GrainService::new(self.objects.clone(), "", 1).with_authority_writes(
             reader.clone(),
-            Arc::new(PrincipalControls::new(
-                controls,
-                Arc::new(self.clock.clone()),
-            )),
+            Arc::clone(&principal_controls),
             Arc::new(crate::refusals::RefusalCounters::default()),
             &config,
             handle.clone(),
@@ -499,6 +500,7 @@ impl Fixture {
         Server {
             addr,
             handle,
+            controls: principal_controls,
             shutdown,
             served,
             driver,
@@ -515,6 +517,7 @@ impl Drop for Fixture {
 struct Server {
     addr: SocketAddr,
     handle: crate::AuthorityHandle,
+    controls: Arc<PrincipalControls>,
     shutdown: watch::Sender<bool>,
     served: JoinHandle<std::io::Result<ShutdownOutcome>>,
     driver: JoinHandle<RunEnd>,

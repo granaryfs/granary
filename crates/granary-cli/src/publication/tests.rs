@@ -2230,6 +2230,40 @@ fn a_next_command_repeats_the_call_with_other_options() {
         assert!(parse_words(&call_words(&extra)).is_err(), "{extra:?}");
     }
 }
+
+/// An exhausted upload reports exit 6 with a pasteable command for either retention state.
+#[test]
+fn upload_retry_exhaustion_gives_the_command_to_continue() {
+    let words = call_words(&["--replace"]);
+    let args = parse_words(&words).unwrap();
+    for id in [None, Some([7; 16])] {
+        let mut report = InvocationReport::new(Some(args.volume.clone()));
+        report.publication_id = id;
+        if id.is_some() {
+            report.retention = Retention::Live;
+        }
+        report_upload_retry_exhausted(&args, &mut report, std::time::Duration::from_secs(298));
+        assert_eq!(report.outcome.code(), 6);
+        let diagnostic = report.diagnostic.unwrap();
+        assert!(diagnostic.contains("at least 5 minutes"));
+        assert!(diagnostic.contains("298.0s"));
+        assert!(diagnostic.contains("no version was published"));
+        let command = report
+            .next_step
+            .as_deref()
+            .unwrap()
+            .lines()
+            .last()
+            .unwrap()
+            .trim();
+        let expected = if let Some(id) = id {
+            call_words(&["--recover", &hex(&id)])
+        } else {
+            words.clone()
+        };
+        assert_eq!(shell_command_args(command, "publish"), expected);
+    }
+}
 /// A variable set only for this call is gone when its next command runs, so the
 /// command carries the pins that came from the variable.
 #[test]

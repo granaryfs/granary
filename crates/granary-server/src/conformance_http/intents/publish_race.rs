@@ -24,12 +24,61 @@ const BASE: &[&str] = &["a"];
 const MINE: &[&str] = &["a", "mine"];
 const THEIRS: &[&str] = &["a", "theirs"];
 
-/// Write `names` as one source directory and harvest it into its own store.
+/// A publication can land after the real authority exhausts its byte allowance.
+#[tokio::test]
+async fn publication_lands_after_the_authority_limits_bin_bytes() {
+    use granary_core::{binfmt::BIN_MAX_BYTES, rng::Rng as _};
+    use std::sync::atomic::AtomicBool;
+    static WAITING: AtomicBool = AtomicBool::new(false);
+
+    let fx = Fixture::new(None);
+    // The minimum accepted burst is a full bin. Debit it without sending
+    // 256 MiB on the wire, so an 8 MiB tree encounters the same refusal.
+    let config = ControlsConfig::parse("1000,1000,268435456,268435456,4").unwrap();
+    let server = fx.start(1, config, true, None).await;
+    server
+        .controls
+        .admit(fx.principals[0], false)
+        .unwrap()
+        .charge_bytes(BIN_MAX_BYTES)
+        .unwrap();
+
+    let mut rng = SeededRng::new(52);
+    let bytes: Vec<_> = (0..(1024 * 1024))
+        .flat_map(|_| rng.next_u64().to_le_bytes())
+        .collect();
+    let mut tree = harvested_files(&fx, "rate-limited", &[("a", &bytes)]);
+    let remote = fx.client(server.addr, 0).with_upload_retry(|| {
+        WAITING.store(true, Ordering::Release);
+    });
+    let clock = fx.clock.clone();
+    let refill = tokio::spawn(async move {
+        while !WAITING.load(Ordering::Acquire) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        clock.0.fetch_add(1, Ordering::Relaxed);
+    });
+    let result = publish(&fx, server.addr, &remote, 0, &mut tree, &signer()).await;
+    refill.abort();
+    let _ = refill.await;
+    assert!(WAITING.load(Ordering::Acquire));
+    assert_eq!(plain_success(result), 1);
+    assert_eq!(head(&remote, &fx.volume()).await.seq, 1);
+    server.stop().await;
+}
+
+/// Write `names`, each with its name as content, and harvest them.
 fn harvested(fx: &Fixture, label: &str, names: &[&str]) -> (Store, GrainId) {
+    let files: Vec<_> = names.iter().map(|name| (*name, name.as_bytes())).collect();
+    harvested_files(fx, label, &files)
+}
+
+/// Write `files` as one source directory and harvest it into its own store.
+fn harvested_files(fx: &Fixture, label: &str, files: &[(&str, &[u8])]) -> (Store, GrainId) {
     let source = fx.dir.join(format!("{label}-source"));
     std::fs::create_dir(&source).unwrap();
-    for name in names {
-        std::fs::write(source.join(name), name).unwrap();
+    for (name, bytes) in files {
+        std::fs::write(source.join(name), bytes).unwrap();
     }
     let store = Store::open(&fx.dir.join(format!("{label}-store"))).unwrap();
     let (manifest, _) = granary_client::harvest(&source, &store).unwrap();

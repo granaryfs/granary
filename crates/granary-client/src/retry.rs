@@ -14,7 +14,11 @@
 //! that from the `source()` chain, never from a rendered string — three
 //! distinct causes shared the string `"SendRequest"` in the measurement
 //! that motivated this classifier.
+//!
+//! [`retry_delay_ms`] answers the other question, how long to wait before the
+//! same request is sent again. Its callers decide whether to send it at all.
 
+use granary_core::rng::Rng;
 use std::error::Error as StdError;
 
 /// What one failed wire attempt tells us about retrying it.
@@ -137,6 +141,34 @@ pub(crate) fn classify_lib_error(err: &hyper_util::client::legacy::Error) -> Ret
         return RetryClass::Unsent;
     }
     classify(err)
+}
+
+/// Which delay [`retry_delay_ms`] adds its random part to.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum RetryJitter {
+    /// 0 to 100 ms on the backoff only; longer server advice is taken as it is.
+    Backoff,
+    /// 1 to 100 ms on whichever delay is used, so that several clients with the
+    /// same advice do not return together.
+    Always,
+}
+
+/// Computes the wait before the resend that follows `attempts` dispatches, in
+/// milliseconds: a backoff that grows from 100 ms to 3.2 s at the sixth
+/// attempt, or the server's advice if that is longer. `jitter` says whether
+/// only the backoff or whichever of the two is used gets a random part. `None`
+/// when the sum overflows.
+pub(crate) fn retry_delay_ms(
+    attempts: u32,
+    rng: &mut impl Rng,
+    retry_after_ms: u64,
+    jitter: RetryJitter,
+) -> Option<u64> {
+    let backoff = 100u64 << (attempts.clamp(1, 6) - 1);
+    match jitter {
+        RetryJitter::Backoff => Some((backoff + rng.below(101)).max(retry_after_ms)),
+        RetryJitter::Always => backoff.max(retry_after_ms).checked_add(1 + rng.below(100)),
+    }
 }
 
 #[cfg(test)]

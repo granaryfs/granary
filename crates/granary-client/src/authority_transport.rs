@@ -10,7 +10,8 @@
 //! continuity is explicit caller configuration, never inferred from certificates.
 
 use crate::http_store::{
-    CT_ROOT, GRANARY_ERROR, HttpStore, RetryPolicy, is_token_shaped, seam_deadline, under_deadline,
+    CT_ROOT, GRANARY_ERROR, HttpStore, RetryPolicy, is_token_shaped, retry_after_header,
+    seam_deadline, under_deadline,
 };
 use granary_core::authority_answer::{self as codec, Bound, Position, PublishAnswer};
 use granary_core::encoding::hex;
@@ -19,7 +20,7 @@ use granary_core::rootstore::{RootStoreError, format_hint_body};
 use hyper::{
     HeaderMap, Method, Response,
     body::{Body, Bytes},
-    header::{CONTENT_TYPE, RETRY_AFTER},
+    header::CONTENT_TYPE,
 };
 use std::future::Future;
 use std::time::Duration;
@@ -340,16 +341,6 @@ where
         *retry_after = retry_after_header(headers);
     }
     Ok(answer)
-}
-/// Reads a single decimal `Retry-After`; any other form counts as absent,
-/// because the field only advises when to send again.
-fn retry_after_header(headers: &HeaderMap) -> Option<Duration> {
-    let mut values = headers.get_all(RETRY_AFTER).iter();
-    let value = values.next()?.to_str().ok()?;
-    if values.next().is_some() || !value.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    value.parse().ok().map(Duration::from_secs)
 }
 fn identified_publish_response(status: u16, token: Option<&str>) -> Option<PublishResponse> {
     match (status, token) {

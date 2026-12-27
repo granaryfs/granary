@@ -211,7 +211,7 @@ pub use harvest::{
 pub use head::HeadContext;
 pub use http_store::{
     CONNECT_TIMEOUT, HttpStore, HttpStoreError, SEAM_DEADLINE_BASE, SEAM_FLOOR_RATE_BYTES_PER_SEC,
-    WireByteHandle,
+    UPLOAD_PROGRESS_BUDGET, WireByteHandle,
 };
 pub use metrics::{
     ByteDirection, CachePhase, CacheResult, ClientMetrics, CommitResult, FuseCallback, HeadRoute,
