@@ -42,6 +42,7 @@ use std::convert::Infallible;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -55,6 +56,7 @@ use granary_net::pin::{PinnedServerVerifier, SpkiPin, spki_digest};
 use granary_net::tls::{ClientAuth, server_tls_config};
 use http_body_util::{BodyExt, Empty, Full};
 use hyper::body::{Bytes, Incoming};
+use hyper::rt::Executor as _;
 use hyper::service::Service;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -65,7 +67,7 @@ use tokio::io::{
 };
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, LocalSet};
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 
@@ -81,6 +83,12 @@ const GENEROUS: Duration = Duration::from_secs(15);
 /// produces, so a short bound cannot flake and a long one only slows the
 /// suite.
 const BRIEF: Duration = Duration::from_millis(400);
+
+/// The delay before a server stop supplies an ACK to h2.
+const SHUTDOWN_ACK_DELAY: Duration = Duration::from_secs(1);
+
+/// The paused-clock budget for a prompt drain of an established HTTP/2 connection.
+const PROMPT_DRAIN: Duration = Duration::from_secs(2);
 
 /// The ALPN token this suite appends to the production offer for the
 /// non-member test. It is a real registered token that `GranaryFS` does not
@@ -580,6 +588,47 @@ fn scripted_error() -> std::io::Error {
         std::io::ErrorKind::ConnectionAborted,
         "scripted accept failure",
     )
+}
+
+/// The client end of a duplex pipe served by the production accept loop.
+struct DuplexServer {
+    io: DuplexStream,
+    pin: SpkiPin,
+    shutdown: watch::Sender<bool>,
+    done: JoinHandle<std::io::Result<ShutdownOutcome>>,
+}
+
+/// Starts a single-connection TLS server without depending on socket readiness.
+fn start_duplex<S>(config: AcceptConfig, service: S) -> DuplexServer
+where
+    S: Service<Request<Incoming>, Response = Response<Full<Bytes>>, Error = Infallible>
+        + Clone
+        + Send
+        + 'static,
+    S::Future: Send + 'static,
+{
+    let (io, server_io) = tokio::io::duplex(DUPLEX_BUF);
+    let (probe, _accepts) = mpsc::unbounded_channel();
+    let listener = ScriptedListener {
+        steps: VecDeque::from([Step::Give(server_io)]),
+        probe,
+        fail_forever: false,
+    };
+    let party = mint();
+    let (shutdown, rx) = watch::channel(false);
+    let done = spawn(serve(
+        listener,
+        production_tls(&party, None),
+        service,
+        rx,
+        config,
+    ));
+    DuplexServer {
+        io,
+        pin: party.pin(),
+        shutdown,
+        done,
+    }
 }
 
 impl Listener for ScriptedListener {
@@ -1316,6 +1365,495 @@ async fn a_sent_shutdown_drains_in_flight_work() {
     }
     let _ = client.await;
     drop(shutdown);
+}
+
+/// Runs hyper's client tasks only while the test drives its `LocalSet`.
+#[derive(Clone, Debug)]
+struct LocalExecutor(Weak<LocalSet>);
+
+impl<F: Future<Output = ()> + 'static> hyper::rt::Executor<F> for LocalExecutor {
+    /// Schedule the future while the test still owns the client task set.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the transport test parks every HTTP/2 client task while the server drains"
+    )]
+    fn execute(&self, future: F) {
+        if let Some(client) = self.0.upgrade() {
+            let _client_task = client.spawn_local(future);
+        }
+    }
+}
+
+/// An HTTP/2 peer that completed a response can stay connected without polling.
+#[tokio::test(start_paused = true)]
+async fn shutdown_drains_an_idle_http2_client_without_polling_it() {
+    let handlers = handlers(UNGATED);
+    let DuplexServer {
+        io,
+        pin,
+        shutdown,
+        mut done,
+    } = start_duplex(AcceptConfig::default(), handlers.service.clone());
+
+    // Run the request dispatcher and hyper's separate h2 task on one
+    // LocalSet. After the body is read, both park with the socket open.
+    let client = Rc::new(LocalSet::new());
+    let executor = LocalExecutor(Rc::downgrade(&client));
+    let sender = timeout(
+        GENEROUS,
+        client.run_until(async {
+            let tls = tls_handshake(io, client_config(pin, &[ALPN_H2]))
+                .await
+                .unwrap_or_else(|e| panic!("TLS handshake: {e}"));
+            let (mut sender, conn) = hyper::client::conn::http2::handshake::<_, _, Empty<Bytes>>(
+                executor.clone(),
+                TokioIo::new(tls),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("HTTP/2 handshake: {e}"));
+            executor.execute(async move {
+                conn.await.unwrap_or_else(|e| panic!("HTTP/2 driver: {e}"));
+            });
+            let request = Request::builder()
+                .uri(format!("https://{TEST_HOST}/"))
+                .body(Empty::new())
+                .unwrap_or_else(|e| panic!("request: {e}"));
+            let response = sender
+                .send_request(request)
+                .await
+                .unwrap_or_else(|e| panic!("response: {e}"));
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = response
+                .into_body()
+                .collect()
+                .await
+                .unwrap_or_else(|e| panic!("complete body: {e}"));
+            assert_eq!(body.to_bytes(), Bytes::from_static(b"granary"));
+            sender
+        }),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("client exchange: {e}"));
+    assert_eq!(handlers.count(), 1);
+
+    trigger(&shutdown, true);
+    let Ok(result) = timeout(PROMPT_DRAIN, &mut done).await else {
+        let late = timeout(GENEROUS, done).await;
+        panic!("the server waited for an idle HTTP/2 client past the stop target: {late:?}");
+    };
+    drop(sender);
+    drop(client);
+    let outcome = result
+        .unwrap_or_else(|e| panic!("accept task: {e}"))
+        .unwrap_or_else(|e| panic!("serve: {e}"));
+    assert_eq!(outcome, ShutdownOutcome::Drained);
+}
+
+// The raw peer can leave the shutdown PING unanswered while driving streams.
+const H2_GET: &[u8] = b"\x82\x87\x84\x01\x0cgranary.test";
+const H2_POST: &[u8] = b"\x83\x87\x84\x01\x0cgranary.test";
+
+struct H2Frame {
+    kind: u8,
+    flags: u8,
+    stream_id: u32,
+    payload: Vec<u8>,
+}
+
+impl H2Frame {
+    /// Reads the last-stream ID from a successful server GOAWAY.
+    #[track_caller]
+    fn last_stream_id(&self) -> u32 {
+        assert_eq!((self.kind, self.stream_id), (7, 0));
+        let [a, b, c, d, 0, 0, 0, 0, ..] = self.payload.as_slice() else {
+            panic!("expected NO_ERROR GOAWAY, got {:?}", self.payload);
+        };
+        u32::from_be_bytes([*a, *b, *c, *d])
+    }
+}
+
+struct RawH2(tokio_rustls::client::TlsStream<DuplexStream>);
+
+impl RawH2 {
+    /// Writes just the client preface and waits for the server's initial SETTINGS.
+    async fn open(io: DuplexStream, pin: SpkiPin) -> Self {
+        let tls = timeout(GENEROUS, tls_handshake(io, client_config(pin, &[ALPN_H2])))
+            .await
+            .unwrap_or_else(|e| panic!("raw peer TLS deadline: {e}"))
+            .unwrap_or_else(|e| panic!("raw peer TLS: {e}"));
+        let mut peer = Self(tls);
+        peer.write(H2_PREFACE).await;
+        let settings = peer.read_frame().await;
+        assert_eq!(
+            (settings.kind, settings.flags, settings.stream_id),
+            (4, 0, 0)
+        );
+        peer
+    }
+
+    /// Completes the client preface and acknowledges the server's SETTINGS.
+    async fn settings(&mut self, payload: &[u8]) {
+        self.write_frame(4, 0, 0, payload).await;
+        self.write_frame(4, 1, 0, &[]).await;
+        let ack = self.read_frame().await;
+        assert_eq!((ack.kind, ack.flags, ack.stream_id), (4, 1, 0));
+    }
+
+    /// Flushes a raw wire fragment, including a deliberately incomplete frame.
+    async fn write(&mut self, bytes: &[u8]) {
+        timeout(GENEROUS, async {
+            self.0.write_all(bytes).await?;
+            self.0.flush().await
+        })
+        .await
+        .unwrap_or_else(|e| panic!("raw peer write deadline: {e}"))
+        .unwrap_or_else(|e| panic!("raw peer write: {e}"));
+    }
+
+    /// Writes one complete HTTP/2 frame.
+    async fn write_frame(&mut self, kind: u8, flags: u8, stream_id: u32, payload: &[u8]) {
+        let [high, a, b, c] = u32::try_from(payload.len())
+            .unwrap_or_else(|e| panic!("raw peer payload length: {e}"))
+            .to_be_bytes();
+        assert_eq!(high, 0);
+        let bytes = [
+            &[a, b, c, kind, flags][..],
+            &stream_id.to_be_bytes(),
+            payload,
+        ]
+        .concat();
+        self.write(&bytes).await;
+    }
+
+    /// Reads one frame, with the payload length taken from its wire header.
+    async fn read_frame(&mut self) -> H2Frame {
+        timeout(GENEROUS, async {
+            let mut header = [0; 9];
+            self.0.read_exact(&mut header).await?;
+            let [a, b, c, kind, flags, s0, s1, s2, s3] = header;
+            let len = (usize::from(a) << 16) | (usize::from(b) << 8) | usize::from(c);
+            let mut payload = vec![0; len];
+            self.0.read_exact(&mut payload).await?;
+            Ok::<_, std::io::Error>(H2Frame {
+                kind,
+                flags,
+                stream_id: u32::from_be_bytes([s0, s1, s2, s3]),
+                payload,
+            })
+        })
+        .await
+        .unwrap_or_else(|e| panic!("raw peer read deadline: {e}"))
+        .unwrap_or_else(|e| panic!("raw peer read: {e}"))
+    }
+
+    /// Reads the shutdown announcement and returns the PING payload unanswered.
+    async fn first_goaway(&mut self) -> Vec<u8> {
+        assert_eq!(
+            self.read_non_ping_frame().await.last_stream_id(),
+            0x7fff_ffff
+        );
+        let ping = self.read_frame().await;
+        assert_eq!(
+            (ping.kind, ping.flags, ping.stream_id, ping.payload.len()),
+            (6, 0, 0, 8)
+        );
+        ping.payload
+    }
+
+    /// Skips adaptive-window PINGs while waiting for a non-PING frame.
+    async fn read_non_ping_frame(&mut self) -> H2Frame {
+        loop {
+            let frame = self.read_frame().await;
+            if frame.kind != 6 {
+                return frame;
+            }
+            assert_eq!(
+                (frame.flags, frame.stream_id, frame.payload.len()),
+                (0, 0, 8)
+            );
+        }
+    }
+
+    /// Checks that no bytes or EOF arrive through the given interval.
+    async fn assert_silent(&mut self, duration: Duration) {
+        let mut byte = [0];
+        let result = timeout(duration, self.0.read(&mut byte)).await;
+        assert!(
+            result.is_err(),
+            "unexpected server read {result:?}, byte {byte:?}"
+        );
+    }
+}
+
+/// Drains two flow-controlled responses across a delayed CONTINUATION and
+/// checks the final GOAWAY cutoff while the connection still has work.
+#[tokio::test(start_paused = true)]
+async fn shutdown_drains_flow_controlled_responses_after_continuation() {
+    const WINDOW: u32 = 1024;
+    const BODY_LEN: usize = 3 * 1024 + 17;
+    let charge = Arc::new(());
+    let handlers = handlers_with_charged_body(BODY_LEN, Arc::downgrade(&charge));
+    let DuplexServer {
+        io,
+        pin,
+        shutdown,
+        done,
+    } = start_duplex(AcceptConfig::default(), handlers.service.clone());
+    let mut peer = RawH2::open(io, pin).await;
+    peer.settings(&[&[0, 4][..], &WINDOW.to_be_bytes()].concat())
+        .await;
+    peer.write_frame(1, 5, 1, H2_GET).await;
+    let headers = peer.read_frame().await;
+    assert_eq!((headers.kind, headers.stream_id), (1, 1));
+    let first = peer.read_frame().await;
+    assert_eq!(
+        (
+            first.kind,
+            first.flags,
+            first.stream_id,
+            first.payload.len()
+        ),
+        (0, 0, 1, 1024)
+    );
+
+    trigger(&shutdown, true);
+    let _unanswered = peer.first_goaway().await;
+    // The request arrives after the announcement. Split HPACK inside :authority.
+    let (head, continuation) = H2_GET.split_at(8);
+    peer.write_frame(1, 1, 3, head).await;
+    peer.assert_silent(SHUTDOWN_ACK_DELAY + BRIEF).await;
+    peer.write_frame(9, 4, 3, continuation).await;
+
+    let mut bodies = [first.payload, Vec::new()];
+    let mut ended = [false; 2];
+    let mut saw_cutoff = false;
+    while !ended.iter().all(|end| *end) {
+        let frame = peer.read_frame().await;
+        match frame.kind {
+            7 => {
+                assert!(!saw_cutoff);
+                assert_eq!(frame.last_stream_id(), 3);
+                saw_cutoff = true;
+                // Test the cutoff with a racing request while streams 1 and 3
+                // still keep the connection alive.
+                peer.write_frame(1, 5, 5, H2_GET).await;
+                peer.write_frame(8, 0, 1, &WINDOW.to_be_bytes()).await;
+            }
+            0 => {
+                let index = match frame.stream_id {
+                    1 => 0,
+                    3 => 1,
+                    id => panic!("unexpected DATA on stream {id}"),
+                };
+                bodies[index].extend_from_slice(&frame.payload);
+                ended[index] = frame.flags & 1 != 0;
+                if !ended[index] {
+                    gap(Duration::from_millis(100)).await;
+                    let credit = u32::try_from(frame.payload.len())
+                        .unwrap_or_else(|e| panic!("DATA length: {e}"));
+                    peer.write_frame(8, 0, frame.stream_id, &credit.to_be_bytes())
+                        .await;
+                }
+            }
+            1 => assert_eq!(frame.stream_id, 3),
+            kind => panic!("unexpected server frame type {kind}"),
+        }
+    }
+    assert!(saw_cutoff);
+    assert_eq!(bodies, [vec![b'x'; BODY_LEN], vec![b'x'; BODY_LEN]]);
+    assert_eq!(handlers.count(), 2);
+    assert!(matches!(
+        timeout(PROMPT_DRAIN, done).await,
+        Ok(Ok(Ok(ShutdownOutcome::Drained)))
+    ));
+}
+
+/// A missing SETTINGS, a partial header and a partial payload each block the
+/// inserted ACK. Late SETTINGS releases the drain; stalled frames reach its bound.
+#[tokio::test(start_paused = true)]
+async fn shutdown_waits_at_incomplete_client_boundaries() {
+    for fragment in [&[][..], &[0, 0, 8][..], &[0, 0, 8, 6, 0, 0, 0, 0, 0, 1]] {
+        let handlers = handlers(UNGATED);
+        let DuplexServer {
+            io,
+            pin,
+            shutdown,
+            done,
+        } = start_duplex(AcceptConfig::default(), handlers.service);
+        let mut peer = RawH2::open(io, pin).await;
+        if !fragment.is_empty() {
+            peer.settings(&[]).await;
+            peer.write(fragment).await;
+        }
+        trigger(&shutdown, true);
+        let _unanswered = peer.first_goaway().await;
+
+        if fragment.is_empty() {
+            peer.assert_silent(SHUTDOWN_ACK_DELAY + BRIEF).await;
+            // Send SETTINGS without its ACK: the final GOAWAY may follow the
+            // first frame immediately, before the peer could acknowledge it.
+            peer.write_frame(4, 0, 0, &[]).await;
+            let ack = peer.read_frame().await;
+            assert_eq!((ack.kind, ack.flags), (4, 1));
+            assert_eq!(peer.read_frame().await.last_stream_id(), 0);
+            assert!(matches!(
+                timeout(PROMPT_DRAIN, done).await,
+                Ok(Ok(Ok(ShutdownOutcome::Drained)))
+            ));
+        } else {
+            peer.assert_silent(Duration::from_secs(9)).await;
+            assert!(!done.is_finished());
+            assert!(matches!(
+                timeout(PROMPT_DRAIN, done).await,
+                Ok(Ok(Ok(ShutdownOutcome::DeadlineExpired)))
+            ));
+            peer.assert_silent(BRIEF).await;
+            // DeadlineExpired asks the caller to exit. The test owns the peer
+            // socket and drops it here so the detached connection can finish.
+        }
+    }
+}
+
+/// A real shutdown ACK before, at, or after the timer leaves an upload intact.
+#[tokio::test(start_paused = true)]
+async fn shutdown_drains_an_upload_with_a_real_ping_ack() {
+    for real_after in [
+        Duration::ZERO,
+        SHUTDOWN_ACK_DELAY,
+        SHUTDOWN_ACK_DELAY + BRIEF,
+    ] {
+        let (entered, mut entry) = mpsc::channel(1);
+        let service = hyper::service::service_fn(move |request: Request<Incoming>| {
+            let entered = entered.clone();
+            async move {
+                entered
+                    .send(())
+                    .await
+                    .unwrap_or_else(|e| panic!("test receiver: {e}"));
+                let body = request
+                    .into_body()
+                    .collect()
+                    .await
+                    .unwrap_or_else(|e| panic!("complete upload: {e}"));
+                Ok::<_, Infallible>(Response::new(Full::new(body.to_bytes())))
+            }
+        });
+        let DuplexServer {
+            io,
+            pin,
+            shutdown,
+            done,
+        } = start_duplex(AcceptConfig::default(), service);
+        let mut peer = RawH2::open(io, pin).await;
+        peer.settings(&[]).await;
+        peer.write_frame(1, 4, 1, H2_POST).await;
+        peer.write_frame(0, 0, 1, b"before ").await;
+        assert_eq!(
+            timeout(GENEROUS, entry.recv())
+                .await
+                .unwrap_or_else(|e| panic!("handler entry: {e}")),
+            Some(())
+        );
+
+        trigger(&shutdown, true);
+        let ping = peer.first_goaway().await;
+        if real_after > SHUTDOWN_ACK_DELAY {
+            assert_eq!(peer.read_non_ping_frame().await.last_stream_id(), 1);
+        }
+        tokio::time::advance(real_after).await;
+        peer.write_frame(6, 1, 0, &ping).await;
+        if real_after <= SHUTDOWN_ACK_DELAY {
+            assert_eq!(peer.read_non_ping_frame().await.last_stream_id(), 1);
+            tokio::time::advance((SHUTDOWN_ACK_DELAY + BRIEF).saturating_sub(real_after)).await;
+        }
+        peer.write_frame(0, 1, 1, b"and after").await;
+        assert_eq!(peer.read_non_ping_frame().await.kind, 1);
+        let echo = peer.read_non_ping_frame().await;
+        assert_eq!(
+            (
+                echo.kind,
+                echo.flags,
+                echo.stream_id,
+                echo.payload.as_slice()
+            ),
+            (0, 1, 1, &b"before and after"[..])
+        );
+        assert!(matches!(
+            timeout(PROMPT_DRAIN, done).await,
+            Ok(Ok(Ok(ShutdownOutcome::Drained)))
+        ));
+    }
+}
+
+/// A connection rotating by age still waits for a peer ACK.
+#[tokio::test(start_paused = true)]
+async fn rotation_does_not_supply_a_shutdown_ack() {
+    let DuplexServer {
+        io,
+        pin,
+        shutdown,
+        done,
+    } = start_duplex(
+        AcceptConfig {
+            connection_max_lifetime: Duration::from_secs(6),
+            connection_drain_grace: Duration::from_secs(4),
+            ..AcceptConfig::default()
+        },
+        handlers(UNGATED).service,
+    );
+    let mut peer = RawH2::open(io, pin).await;
+    peer.settings(&[]).await;
+    let ping = peer.first_goaway().await;
+    peer.assert_silent(SHUTDOWN_ACK_DELAY + BRIEF).await;
+    peer.write_frame(6, 1, 0, &ping).await;
+    assert_eq!(peer.read_frame().await.last_stream_id(), 0);
+    assert_eq!(
+        timeout(PROMPT_DRAIN, peer.0.read(&mut [0]))
+            .await
+            .unwrap_or_else(|e| panic!("rotation close: {e}"))
+            .unwrap_or_else(|e| panic!("TLS EOF: {e}")),
+        0
+    );
+    trigger(&shutdown, true);
+    assert!(matches!(
+        timeout(PROMPT_DRAIN, done).await,
+        Ok(Ok(Ok(ShutdownOutcome::Drained)))
+    ));
+}
+
+/// Server stop drains an age-rotating HTTP/2 connection with its PING unanswered.
+#[tokio::test(start_paused = true)]
+async fn shutdown_drains_a_rotating_http2_connection_without_a_ping_ack() {
+    let DuplexServer {
+        io,
+        pin,
+        shutdown,
+        done,
+    } = start_duplex(
+        AcceptConfig {
+            connection_max_lifetime: Duration::from_secs(12),
+            connection_drain_grace: Duration::from_secs(10),
+            ..AcceptConfig::default()
+        },
+        handlers(UNGATED).service,
+    );
+    let mut peer = RawH2::open(io, pin).await;
+    peer.settings(&[]).await;
+    let _unanswered = peer.first_goaway().await;
+    peer.assert_silent(SHUTDOWN_ACK_DELAY + BRIEF).await;
+
+    trigger(&shutdown, true);
+    let outcome = timeout(SHUTDOWN_ACK_DELAY + BRIEF, async {
+        peer.assert_silent(SHUTDOWN_ACK_DELAY.saturating_sub(BRIEF))
+            .await;
+        assert_eq!(peer.read_frame().await.last_stream_id(), 0);
+        done.await
+    })
+    .await
+    .unwrap_or_else(|e| panic!("rotating connection did not drain after server stop: {e}"))
+    .unwrap_or_else(|e| panic!("accept task: {e}"))
+    .unwrap_or_else(|e| panic!("serve: {e}"));
+    assert_eq!(outcome, ShutdownOutcome::Drained);
 }
 
 /// 10, arm two. DROPPING the sender drains the same way.

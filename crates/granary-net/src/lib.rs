@@ -34,6 +34,7 @@ pub mod metrics_listener;
 pub mod pin;
 mod preface;
 pub mod secure_random;
+mod shutdown_ack;
 pub mod tls;
 
 /// The process-wide TLS provider: aws-lc-rs, always.

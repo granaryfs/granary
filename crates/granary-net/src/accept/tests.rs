@@ -87,9 +87,9 @@ async fn the_rotation_timer_reports_when_graceful_shutdown_starts() {
             Ok::<_, std::convert::Infallible>(Response::new(Empty::<Bytes>::new()))
         }),
     );
-    let (_drain, receiver) = tokio::sync::watch::channel(());
+    let (_drain, receiver) = tokio::sync::watch::channel(None);
 
-    drain_watched(receiver, Some(Duration::from_millis(1)), connection).await;
+    drain_watched(receiver, Some(Duration::from_millis(1)), None, connection).await;
 
     assert_eq!(
         (

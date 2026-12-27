@@ -74,8 +74,13 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Waker};
 use std::time::Duration;
 
+use granary_client::{AmbientNetwork, CacheOrigin, HttpStore, MountOptions, MountSession, Policy};
+use granary_core::identity::WriterIdentity;
+use granary_core::root::{Timestamp, VolumeName};
 use granary_server::EXIT_DRAINED;
+use granary_store::crypto::SigningKey;
 use output::CommandExt as _;
+use rustls::pki_types::{CertificateDer, pem::PemObject as _};
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
 use http_request::max_seq_request;
@@ -100,6 +105,81 @@ const TLS_BURST: usize = 2048;
 #[test]
 fn sigterm_drains_the_shipped_binary() {
     drains_on("TERM");
+}
+
+/// Stop the shipped server while a read-only mount session's runtime is parked.
+#[test]
+fn sigterm_drains_with_an_idle_read_only_mount_session() {
+    let dir = scratch("binary-signals-idle-mount");
+    let source = scratch("binary-signals-idle-mount-source");
+    let cache = scratch("binary-signals-idle-mount-cache");
+    std::fs::write(source.path().join("file"), b"mount data").expect("source file");
+    let (chain, key) = mint_into(dir.path());
+    let cert = CertificateDer::from_pem_file(&chain).expect("server certificate");
+    let pin = granary_net::pin::spki_digest(&cert).expect("server pin");
+    let mut command = memory_server_command(&chain, &key);
+    command.env(
+        granary_server::config::ENV_ALLOW_UNAUTHENTICATED_WRITES,
+        "true",
+    );
+    let mut child = spawn_with_stderr(&mut command, Stdio::piped());
+    let log = Arc::new(Mutex::new(String::new()));
+    let (addr, finished) = read_readiness(&mut child, &log);
+
+    let endpoint = format!("https://{addr}");
+    let volume = VolumeName::from_bytes(b"idle-mount").expect("volume");
+    let signer = SigningKey::from_seed(&[3; 32]).expect("test signer");
+    let store = granary_client::Store::open(&dir.path().join("store")).expect("publisher store");
+    {
+        let publisher = HttpStore::new(&endpoint, vec![pin], &AmbientNetwork).expect("publisher");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("publisher runtime");
+        let summary = runtime
+            .block_on(granary_client::publish(
+                &publisher,
+                &store,
+                source.path(),
+                &volume,
+                &signer,
+                &WriterIdentity::from_bytes([1; 16]),
+                Timestamp { secs: 1, nanos: 0 },
+                Policy::default(),
+            ))
+            .expect("seed the volume");
+        assert_eq!(summary.seq, 1);
+    }
+
+    let root_key = *signer.public_key();
+    let remote = HttpStore::new(&endpoint, vec![pin], &AmbientNetwork).expect("mount store");
+    let origin = CacheOrigin {
+        endpoint_url: endpoint,
+        pin_set_digest: CacheOrigin::pin_set_digest(&[pin]),
+        root_key_id: Some(CacheOrigin::root_key_digest(&root_key)),
+    };
+    let session = MountSession::open(
+        remote,
+        volume,
+        Some(Box::new(root_key)),
+        None,
+        false,
+        None,
+        cache.path(),
+        1_073_741_824,
+        &origin,
+        MountOptions::default(),
+        &mut Vec::new(),
+    )
+    .expect("read-only mount session");
+
+    signal::require_delivery(&child.0, "TERM");
+    // Allow for real-time scheduling delays on busy CI workers while still
+    // requiring exit before the server's ten-second drain deadline.
+    let status = signal::require_exit(&mut child, Duration::from_secs(5), || captured(&log));
+    drop(session);
+    assert_eq!(status.code(), Some(EXIT_DRAINED), "{}", captured(&log));
+    finished.require_eof(WALL_BOUND, &log, "");
 }
 
 #[test]

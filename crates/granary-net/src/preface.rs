@@ -19,6 +19,8 @@
 //! that byte belongs to the keep-alive pair, and a decorator still armed then
 //! would be killing established connections on a clock meant for setup.
 //!
+//! The shutdown ACK layer wraps this decorator and tracks frame boundaries.
+//!
 //! **HTTP/2 only.** `GET / HTTP/1.1\r\n\r\n` is 18 bytes — a COMPLETE HTTP/1.1
 //! head, under 24 — so the same rule on the HTTP/1.1 leg would fire on a
 //! healthy, already-served keep-alive connection. That leg's opening window is
