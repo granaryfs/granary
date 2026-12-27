@@ -8266,6 +8266,144 @@ fn mount_by_name_checks_credentials_name_and_cards_before_local_files_or_server(
     assert!(!mountpoint.exists());
 }
 
+/// Mounts and checks a configured volume. The messages come without the
+/// command's prefix, those of the mount first.
+fn mount_and_check(
+    cards: &granary_client::VolumeCards,
+    name: &str,
+    mountpoint: &Path,
+) -> (Vec<String>, Vec<String>) {
+    let credentials = process_credentials();
+    let messages = RefCell::new(Vec::new());
+    let mounted = configured_mount(
+        OsStr::new(name),
+        Some(mountpoint),
+        credentials.euid,
+        cards,
+        &|message| messages.borrow_mut().push(message.to_string()),
+    );
+    let mount_messages = messages.take();
+    let checked =
+        crate::command::card::check_cards(&[osstr(name)], cards, &credentials, &|message| {
+            messages.borrow_mut().push(message.to_string());
+        });
+    let expected = match mounted {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(MountRefusal::ConfiguredVolume) => ExitCode::FAILURE,
+        Err(other) => panic!("unexpected refusal: {other:?}"),
+    };
+    assert_eq!(checked, expected);
+    let without = |messages: Vec<String>, prefix: &str| {
+        messages
+            .iter()
+            .map(|message| message.strip_prefix(prefix).unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    (
+        without(mount_messages, "gran mount: "),
+        without(messages.into_inner(), "gran check cards: "),
+    )
+}
+
+/// Both commands refuse a card for the same reason, and neither prints it.
+#[test]
+fn check_cards_and_mount_agree_on_card_refusals() {
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    let scratch = MountScratchDir::new();
+    let name = "example.com/tools";
+    let (cards, encoded) = install_mount_card(&scratch.0, name, |_| {});
+    let path = scratch.0.join("granary/volumes/example.com/tools.card");
+    let mountpoint = scratch.0.join("unused-mountpoint");
+    let compare = |reason: &str| {
+        let (mounted, checked) = mount_and_check(&cards, name, &mountpoint);
+        let [mounted] = mounted.as_slice() else {
+            panic!("{mounted:?}");
+        };
+        let [checked] = checked.as_slice() else {
+            panic!("{checked:?}");
+        };
+        let common = mounted
+            .strip_suffix(". Run gran check cards example.com/tools")
+            .unwrap();
+        assert!(common.contains(reason), "{mounted}");
+        assert!(checked.starts_with(&format!("{common}. ")), "{checked}");
+        assert!(!mounted.contains(&encoded) && !checked.contains(&encoded));
+    };
+
+    fs::remove_file(&path).unwrap();
+    compare("not found");
+    symlink("missing.card", &path).unwrap();
+    compare("symbolic link");
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    compare("not a regular file");
+    fs::remove_dir(&path).unwrap();
+
+    fs::write(&path, b"").unwrap();
+    compare("bech32m separator");
+    fs::write(&path, &encoded).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o664)).unwrap();
+    compare("unsafe access");
+    if process_credentials().euid != 0 {
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        compare("Permission denied");
+    }
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+    install_mount_card(&scratch.0, name, |card| card.volume = vol("other"));
+    compare("another volume");
+    install_mount_card(&scratch.0, name, |card| card.organization = None);
+    compare("names no organization");
+    install_mount_card(&scratch.0, name, |card| {
+        card.organization = Some(granary_net::connection_card::fixtures::organization(
+            "other.org",
+        ));
+    });
+    compare("another organization than its directory");
+
+    install_mount_card(&scratch.0, name, |_| {});
+    install_mount_card(&scratch.0, "other.org/tools", |_| {});
+    compare("same publisher key");
+    assert!(!mountpoint.exists());
+}
+
+/// Both commands accept a card with the same warnings about damaged cards of
+/// other organizations. The check of all cards refuses those.
+#[test]
+fn check_cards_and_mount_agree_on_warnings() {
+    use std::fs;
+
+    let scratch = MountScratchDir::new();
+    let name = "example.com/tools";
+    let (cards, _) = install_mount_card(&scratch.0, name, |_| {});
+    let broken = scratch.0.join("granary/volumes/broken.org");
+    fs::create_dir(&broken).unwrap();
+    fs::write(broken.join("bad.card"), b"private card content").unwrap();
+    fs::write(broken.join("wrong\x1b\n.card"), b"").unwrap();
+
+    let (mounted, checked) = mount_and_check(&cards, name, &scratch.0.join("unused-mountpoint"));
+    assert_eq!(checked.get(..2), mounted.get(..2));
+    let [damaged, misnamed, ..] = checked.as_slice() else {
+        panic!("{checked:?}");
+    };
+    assert!(damaged.starts_with("warning: ") && damaged.contains("broken.org/bad.card"));
+    assert!(!damaged.contains("private card content"));
+    assert!(misnamed.contains(r"wrong\x1b\x0a.card"));
+
+    let messages = RefCell::new(Vec::new());
+    assert_eq!(
+        crate::command::card::check_cards(&[], &cards, &process_credentials(), &|message| {
+            messages.borrow_mut().push(message.to_string());
+        }),
+        ExitCode::FAILURE
+    );
+    let messages = messages.into_inner().join("\n");
+    assert!(messages.contains("broken.org/bad.card") && messages.contains("Replace"));
+    assert!(!messages.contains("private card content"));
+}
+
 /// Configured mountpoint guidance and retries use the paths known to the command.
 #[test]
 fn mount_by_name_selects_mountpoint_and_keeps_connection_details_out_of_retry() {

@@ -996,7 +996,9 @@ EXPECTED_LICENSED_SITES=243
 # A SIGHUP test row names its own process as the target of a signal: 63 + 1.
 # One card test installs a malformed card and a symlink in its own scratch
 # folder: 64 + 1 = 65.
-EXPECTED_CLI_LICENSED_SITES=65
+# Two tests of the all-card check create, rename and link entries in their own
+# scratch folders: 65 + 2 = 67.
+EXPECTED_CLI_LICENSED_SITES=67
 
 # THE LICENSED-SITE SCAN, AS A TABLE — one row per crate, `|`-separated:
 #

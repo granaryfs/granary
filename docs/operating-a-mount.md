@@ -197,6 +197,16 @@ root and give group and others no write access. Use real directories
 and a regular card file. The card holds one unbroken card line, with
 optional surrounding whitespace.
 
+After installing new cards and before mounting the volumes again, run
+`gran check cards`. To check just one volume, run
+`gran check cards example.com/tools`. Both commands check the files without
+contacting the server or opening a mountpoint or cache. The all-card check
+reports every refusal it encounters and exits with status 1 if any card was
+refused or there were no cards to check. A named check warns about unreadable
+or damaged cards in other organizations and succeeds if the requested card
+passes the mount's card checks. Run the check after card installation is
+complete so that it reads the intended set of files.
+
 As root, create the mountpoint and start the read-only mount.
 
 ```sh

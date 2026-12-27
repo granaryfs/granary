@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
-// @file-disposition-lines: 2475
+// @file-disposition-lines: 2478
 // @file-disposition: SPLIT — The crate root keeps argument parsing, ordinary command dispatch and the subjects not cut out as children. src/command.rs owns the command catalog and information requests. src/keys.rs holds private-key custody: the Ed25519 signing seed `gran publish` signs roots with, and its public sidecar. src/attach.rs holds the mount/umount attachment lifecycle, and its child src/attach/mount_table.rs holds the reading of the kernel's mount table. src/path_separation.rs holds the filesystem-separation refusals, which run before the store, cache or seed file they protect is created. src/admission.rs holds execution admission and the process-identity snapshot, and reaches no sibling. src/sink.rs holds the stderr sink with nonblocking admission and bounded confirmation for cat receipts, src/logging.rs the selection of log format, destination and filter and the destination the sink drains, and src/terminal.rs the direct terminal diagnostics. src/signals.rs holds the thread's signal mask, the wait for a blocked signal and the sending of one, for `gran explore` and a mount. src/support_bundle.rs owns live and offline bundle parsing, bounded assembly, live owner collection and private archive publication. The crate root's unit tests are out of line in src/tests.rs. An item several children share belongs to the subject whose invariant it implements, never to the count of its consumers. src/publication.rs owns publication selection, routing and coordinator dispatch; src/publication_report.rs owns typed publication results and their human/JSON rendering. src/recover.rs owns explicit writer recovery flags and its credential and key custody boundary. src/overlay_discard.rs owns discard selection and output; its reconcile child owns reconciliation routing. SIX subjects are still held in this file, each a candidate child at its own measured seam — origin, wire_snapshot, cat, thresh, harvest, verify; re-measure before deriving one, because every landing moves the spans. check-file-dispositions.sh reads this directive at every size, and the `@file-disposition-lines` assertion above is the half it can check; the subject sentences are maintained by hand. check-fsguard-sites.sh points maintainers at this directive for the remaining subjects, which is why it must move with the code.
 
 //! `gran` — the `GranaryFS` CLI. `gran thresh <file>` prints the grain
@@ -415,17 +415,16 @@ fn main() -> ExitCode {
 /// The answer for arguments early dispatch could not take because their
 /// logging options did not split, after a set-ID run stripped those options
 /// unread: an information request is refused with the logging problem, and
-/// so are `addon`, `card`, `overlay`, `profile`, `support-bundle` and `explore`, which are answered before
-/// logging starts and otherwise would be routed as unknown commands. Anything
-/// else runs on. Without a refusal there is nothing to answer here: options
-/// that split leave every such request, `addon`, `card`, `overlay`, `profile`, `support-bundle`
-/// and `explore` to [`early_command`].
+/// so are the offline verbs that [`early_command`] handles. Anything else
+/// runs on. Without a logging refusal there is nothing to answer here.
 fn after_stripped_logging(args: &[OsString], logging_refusal: Option<&str>) -> Option<ExitCode> {
     let refusal = logging_refusal?;
-    let early_verb = matches!(
-        args.first().and_then(|first| first.to_str()),
-        Some("addon" | "card" | "overlay" | "profile" | "support-bundle" | "explore")
-    );
+    let early_verb = args
+        .first()
+        .and_then(|first| first.to_str())
+        .is_some_and(|verb| {
+            command::REFUSES_LOGGING.contains(&verb) || matches!(verb, "support-bundle" | "explore")
+        });
     (early_verb || command::request(args).is_some()).then(|| logging::refuse_value(&refusal))
 }
 
@@ -444,6 +443,7 @@ fn after_stripped_logging_either(
         .or_else(|| after_stripped_logging(stripped, logging_refusal))
 }
 
+/// Handle information requests and offline commands before logging setup.
 fn early_command(args: &[OsString]) -> Option<ExitCode> {
     let (flags, args) = logging::Flags::split(args.iter().cloned()).ok()?;
     // Bare `gran` (or with only `--quiet`/`--color`) is a first contact, not
@@ -497,6 +497,9 @@ fn early_command(args: &[OsString]) -> Option<ExitCode> {
     }
     if command == "card" {
         return Some(command::card::invoke(operands));
+    }
+    if command == "check" {
+        return Some(command::card::invoke_check(operands));
     }
     if command == "overlay" {
         return Some(overlay_discard::invoke(operands));

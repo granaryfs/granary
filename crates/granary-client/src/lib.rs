@@ -142,7 +142,8 @@ pub use overlay_discard::{
     ReconcileRow, discard_overlay, export_overlay,
 };
 pub use volume_cards::{
-    ConfiguredVolume, ConfiguredVolumeError, LoadedVolumeCard, VolumeCardError, VolumeCards,
+    ConfiguredVolume, ConfiguredVolumeError, LoadedVolumeCard, SharedVolumeCardKey,
+    VolumeCardError, VolumeCards, VolumeCardsCheck,
 };
 mod overlay_store;
 pub use overlay_store::{
@@ -300,6 +301,8 @@ pub use recovery::{
 };
 
 mod local_report;
+#[doc(hidden)]
+pub use local_report::escaped_path;
 pub use local_report::{
     CloseStage, ConflictPathTooLarge, EquivocationNotice, LocalConflictStatus, LocalRecord,
     LocalRecordWriter, LocalReport, LocalReporter, LocalReportsInstalled, install_local_reports,

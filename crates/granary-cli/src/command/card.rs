@@ -1,16 +1,17 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-//! Writing connection cards from explicit values or a selected local card.
+//! Writing connection cards and checking configured volume cards.
 
 use std::ffi::{OsStr, OsString};
+use std::fmt;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use granary_client::{
-    ConfiguredVolume, ConfiguredVolumeError, ProfileLocation, ProfileStore, VolumeCardError,
-    VolumeCards,
+    ConfiguredVolume, ConfiguredVolumeError, LoadedVolumeCard, ProfileLocation, ProfileStore,
+    VolumeCardError, VolumeCards, escaped_path,
 };
 use granary_core::{encoding::parse_hex, secure_random::SecureRandom};
 use granary_net::{
@@ -22,6 +23,7 @@ use granary_net::{
     pin::{PinSetError, SpkiPin},
     secure_random::OsSecureRandom,
 };
+use granary_store::crypto::key_id;
 
 use super::{profile, split_attached_long_option};
 use crate::{
@@ -33,6 +35,13 @@ use crate::{
 mod tests;
 
 const NEW_HELP_COMMAND: &str = "gran card new --help";
+
+/// Help for checking the machine's configured volume cards.
+pub(super) const CHECK_HELP: &str = "gran check cards [NAME]\n\
+         \x20        Check one configured volume (such as example.com/tools), or all cards\n\
+         \x20        in /etc/granary/volumes when NAME is omitted. The check only reads.\n\
+         \x20        Run gran check cards after installing new cards and before mounting again.\n\
+         \x20        Exit status is 1 for a refusal or an empty scan and 2 for wrong use.";
 pub(super) const HELP: &str = "\
 gran card new <organization>/<volume> --endpoint <url> --pin sha256/... \
 --root-key ed25519:<64 hex> [--instance-id <32 hex>] [--name <profile>]\n\
@@ -333,6 +342,179 @@ pub(crate) fn invoke(args: &[OsString]) -> ExitCode {
         _ => "unknown subcommand",
     };
     usage(format_args!("gran card: {reason}"), "gran card --help")
+}
+
+/// Dispatch the offline check before logging can open a file.
+pub(crate) fn invoke_check(args: &[OsString]) -> ExitCode {
+    match args {
+        [command, operands @ ..] if command == "cards" => check_cards(
+            operands,
+            &VolumeCards::system(),
+            &process_credentials(),
+            &|message| profile::report(&message.to_string()),
+        ),
+        _ => usage(
+            format_args!("gran check: expected cards"),
+            "gran check --help",
+        ),
+    }
+}
+
+/// Load the requested card and report comparison warnings before the outcome.
+pub(crate) fn load_configured(
+    cards: &VolumeCards,
+    name: &ConfiguredVolume,
+    command: &str,
+    report: &dyn Fn(fmt::Arguments<'_>),
+) -> Result<LoadedVolumeCard, VolumeCardError> {
+    let loaded = cards.load(name);
+    let skipped = match &loaded {
+        Ok(loaded) => loaded.skipped.as_slice(),
+        Err(VolumeCardError::SharedKey { skipped, .. }) => skipped.as_slice(),
+        Err(_) => &[],
+    };
+    for warning in skipped {
+        report(format_args!("{command}: warning: {warning}"));
+    }
+    loaded
+}
+
+/// Check cards without opening mountpoints, caches or network connections.
+pub(crate) fn check_cards(
+    args: &[OsString],
+    cards: &VolumeCards,
+    credentials: &ProcessCredentials,
+    report: &dyn Fn(fmt::Arguments<'_>),
+) -> ExitCode {
+    const HELP: &str = "gran check cards --help";
+    if args
+        .iter()
+        .any(|arg| arg.as_encoded_bytes().starts_with(b"-"))
+    {
+        return usage(format_args!("gran check cards: unknown option"), HELP);
+    }
+    let name = match args {
+        [] => None,
+        [raw] => match ConfiguredVolume::parse(raw.as_encoded_bytes()) {
+            Ok(name) => Some(name),
+            Err(error) => return usage(format_args!("gran check cards: {error}"), HELP),
+        },
+        _ => {
+            return usage(
+                format_args!("gran check cards: expected at most one volume name"),
+                HELP,
+            );
+        }
+    };
+    if let Some(reason) = set_id_refusal(credentials) {
+        let operand = name
+            .as_ref()
+            .map_or_else(String::new, |name| format!(" {name}"));
+        report(format_args!(
+            "gran check cards: {reason}. Use an ordinary installation to run gran check cards{operand}"
+        ));
+        return ExitCode::FAILURE;
+    }
+    let Some(name) = name else {
+        return check_all_cards(cards, report);
+    };
+    match load_configured(cards, &name, "gran check cards", report) {
+        Ok(loaded) => {
+            let path = escaped_card_path(&loaded.path);
+            report(format_args!("gran check cards: {path}: card checked"));
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            report_check_refusal(&error, report);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Render a card path with the same escaping as a card refusal.
+fn escaped_card_path(path: &Path) -> String {
+    let mut out = String::new();
+    escaped_path(&mut out, path);
+    out
+}
+
+/// Give the next step for the affected path named in the refusal.
+fn report_check_refusal(error: &VolumeCardError, report: &dyn Fn(fmt::Arguments<'_>)) {
+    let action = match error {
+        VolumeCardError::Missing { .. } => "Restore the missing file or directory",
+        VolumeCardError::Unsafe { .. } => {
+            "Correct the type, owner or permissions of the named entry"
+        }
+        VolumeCardError::Unreadable { .. } => "Repair access to the named file or directory",
+        VolumeCardError::InvalidName { .. } => "Correct the name of the file or directory",
+        VolumeCardError::InvalidSuffix { .. } => {
+            report(format_args!(
+                "gran check cards: {error}, so rename the file and run gran check cards"
+            ));
+            return;
+        }
+        VolumeCardError::InvalidCard { .. }
+        | VolumeCardError::WrongVolume { .. }
+        | VolumeCardError::MissingOrganization { .. }
+        | VolumeCardError::WrongOrganization { .. } => {
+            "Replace the named card with a valid card for its organization and volume"
+        }
+        VolumeCardError::SharedKey { .. } => {
+            "Replace the conflicting cards so each publisher key belongs to one organization"
+        }
+    };
+    report(format_args!("gran check cards: {error}. {action}"));
+}
+
+/// Report the full scan and fail if it found any refusal or no usable card.
+fn check_all_cards(cards: &VolumeCards, report: &dyn Fn(fmt::Arguments<'_>)) -> ExitCode {
+    let checked = match cards.check() {
+        Ok(checked) => checked,
+        Err(error) => {
+            if matches!(error, VolumeCardError::Missing { .. }) {
+                report(format_args!("gran check cards: nothing to check"));
+            }
+            report_check_refusal(&error, report);
+            return ExitCode::FAILURE;
+        }
+    };
+    for path in &checked.ignored {
+        let path = escaped_card_path(path);
+        report(format_args!(
+            "gran check cards: warning: {path}: ignored entry"
+        ));
+    }
+    for error in &checked.refused {
+        report_check_refusal(error, report);
+    }
+    for shared in &checked.shared_keys {
+        let fingerprint = profile::grouped_hex(&key_id(&shared.publisher_key));
+        let paths = shared
+            .paths
+            .iter()
+            .map(|path| escaped_card_path(path))
+            .collect::<Vec<_>>()
+            .join(", ");
+        report(format_args!(
+            "gran check cards: {paths}: publisher key fingerprint {fingerprint} is shared by \
+             multiple organizations. Replace the named cards so each publisher key belongs to one organization"
+        ));
+    }
+    if !checked.refused.is_empty() || !checked.shared_keys.is_empty() {
+        return ExitCode::FAILURE;
+    }
+    if checked.card_count == 0 {
+        let path = escaped_card_path(&checked.path);
+        report(format_args!(
+            "gran check cards: nothing to check in {path}, so install a card for a configured volume and run gran check cards"
+        ));
+        return ExitCode::FAILURE;
+    }
+    report(format_args!(
+        "gran check cards: checked {} card(s)",
+        checked.card_count
+    ));
+    ExitCode::SUCCESS
 }
 
 /// Fill omitted settings, keeping the source instance ID when the endpoint matches.

@@ -333,7 +333,8 @@ pub(super) fn review_settings(card: &ConnectionCard, report: &mut dyn FnMut(&str
     ));
 }
 
-fn grouped_hex(bytes: &[u8]) -> String {
+/// Render lowercase hexadecimal in groups of two bytes.
+pub(super) fn grouped_hex(bytes: &[u8]) -> String {
     bytes.chunks(2).map(hex).collect::<Vec<_>>().join(" ")
 }
 
