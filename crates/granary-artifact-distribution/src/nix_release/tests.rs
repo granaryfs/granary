@@ -25,7 +25,9 @@ pub(super) use cache_fixture::{
     signed_narinfo, trusted_public_key,
 };
 use cache_fixture::{NAR_BYTES, NAR_SRI};
-pub(super) use publication_report::publication_report;
+pub(super) use publication_report::{
+    PUBLICATION_ID, authority_report, publication_report, unlanded_report,
+};
 pub(super) use signing_seed::{PUBLISHER, matching_seed};
 
 #[track_caller]

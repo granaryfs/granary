@@ -9,6 +9,7 @@ use std::sync::{Mutex, mpsc};
 use std::time::Instant;
 
 use super::*;
+use crate::nix_release::gran_publish::Publication;
 use crate::nix_release::gran_publish::tests::{MANIFEST, PUBLISHER, ROOT, checked_release, config};
 use crate::nix_release::release::DESCRIPTOR_FILE;
 use crate::nix_release::tests::{NAR_PATH, Scratch, closure};
@@ -262,7 +263,10 @@ fn with_script<T>(
     let tree = dir.0.join("tree");
     fs::create_dir(&tree).unwrap();
     let landed = LandedRelease {
-        manifest_root: MANIFEST.parse().unwrap(),
+        publication: Publication {
+            manifest_root: MANIFEST.parse().unwrap(),
+            id: None,
+        },
         checked: checked_release(&tree, &plan),
     };
     let receipt = PublicationReceipt {

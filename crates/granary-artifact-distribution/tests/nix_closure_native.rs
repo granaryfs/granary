@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-//! To publish and verify a real release, use a Linux legacy-server venue with
-//! FUSE, a publisher seed file accepted by gran and its Ed25519 public key.
+//! To publish and verify a real release, use a Linux host with FUSE, a server,
+//! a publisher seed file accepted by gran and its Ed25519 public key.
 //! Each object in the realized closure must carry a signature that verifies
 //! with the trusted Nix public key.
 //!
@@ -11,12 +11,20 @@
 //! GRANARY_NIX_BIN=/nix/var/nix/profiles/default/bin \
 //! GRANARY_NIX_RELEASE_OUT=/tmp/granary-artifact-nix-release-out \
 //! GRANARY_NIX_TRUSTED_PUBLIC_KEY=cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY= \
-//! GRANARY_GRAN=/tools/gran GRANARY_WRITER_DIR=/scratch/writer \
+//! GRANARY_GRAN=/tools/gran \
 //! GRANARY_VOLUME=nix-releases GRANARY_KEY_SEED=/keys/publisher \
 //! GRANARY_PUBLISHER_KEY=ed25519:PUBLIC_KEY_HEX \
 //! GRANARY_ENDPOINT=https://localhost:8443 GRANARY_PIN=sha256/SPKI_PIN \
 //!   cargo test --offline --locked -p granary-artifact-distribution --features nix-release --test nix_closure_native \
 //!     native_release_publishes_and_reads_back -- --ignored --nocapture
+//! ```
+//!
+//! This uses a server without an authority that allows unauthenticated writes.
+//! To publish through a publication authority, add the enrolled writer:
+//!
+//! ```sh
+//! GRANARY_CLIENT_CERT=/keys/client.crt GRANARY_CLIENT_KEY=/keys/client.key \
+//! GRANARY_CREDENTIAL_CONTEXT=team \
 //! ```
 //!
 //! The output directory must be fresh and the volume empty. The test leaves the stage, checked
@@ -34,7 +42,7 @@ fn var(name: &str) -> String {
 }
 
 #[test]
-#[ignore = "needs qualified Nix, a signed realized closure, an empty volume and a Linux legacy GranaryFS venue with FUSE"]
+#[ignore = "needs qualified Nix, a signed realized closure, an empty volume and a Linux GranaryFS venue with FUSE"]
 fn native_release_publishes_and_reads_back() {
     use granary_artifact_distribution::nix_release::release::DESCRIPTOR_FILE;
     use granary_bench::json::Json;
@@ -43,14 +51,23 @@ fn native_release_publishes_and_reads_back() {
     let out = var("GRANARY_NIX_RELEASE_OUT");
     let volume = var("GRANARY_VOLUME");
     let key = var("GRANARY_PUBLISHER_KEY");
+    let mut route = Vec::new();
+    if let Ok(certificate) = std::env::var("GRANARY_CLIENT_CERT") {
+        route.extend(["--publish-mode".into(), "authority".into()]);
+        route.extend(["--client-cert".into(), certificate]);
+        for (option, name) in [
+            ("--client-key", "GRANARY_CLIENT_KEY"),
+            ("--credential-context", "GRANARY_CREDENTIAL_CONTEXT"),
+        ] {
+            route.extend([option.into(), var(name)]);
+        }
+    }
     let result = Command::new(env!("CARGO_BIN_EXE_granary-artifact-nix-release"))
         .args([
             "--nix-bin",
             &var("GRANARY_NIX_BIN"),
             "--gran",
             &var("GRANARY_GRAN"),
-            "--writer-dir",
-            &var("GRANARY_WRITER_DIR"),
             "--volume",
             &volume,
             "--key-seed",
@@ -68,6 +85,7 @@ fn native_release_publishes_and_reads_back() {
             "--output-dir",
             &out,
         ])
+        .args(&route)
         .output()
         .expect("run granary-artifact-nix-release");
     assert!(

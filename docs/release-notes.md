@@ -41,6 +41,12 @@ can remove or damage recently cached objects. The client downloads them again
 when it needs them, so a server must be reachable then. See
 [The cache after a power cut](operating-a-mount.md#the-cache-after-a-power-cut).
 
+`granary-artifact-nix-release` can publish through a publication authority with
+`--publish-mode authority` and an enrolled client certificate. The option
+`--writer-dir` is removed, because each run now has its own store in its output
+directory. Remove the option from your scripts. See
+[Publish through a publication authority](../addons/artifact-distribution/adapters/nix/README.md#publish-through-a-publication-authority).
+
 The CLI no longer reads `GRANARY_BENCH_MANIFEST_PREFETCH`. Use the
 explicit opt-out to measure a prefetch-off baseline.
 

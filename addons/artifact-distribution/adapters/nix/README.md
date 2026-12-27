@@ -24,21 +24,104 @@ store, for example `/nix/store/HASH-nix-2.34.6/bin`. The tool resolves
 `nix` and `nix-store` once and refuses executables outside the store, so a
 profile switch or an in-place upgrade cannot change the client during a run.
 
+### Publish through a publication authority
+
+A publication authority checks who writes. You need a client certificate that is
+[enrolled](../../../../docs/operating-enrollment.md) at the authority, and a signing
+seed whose public key the authority trusts for the volume.
+
+```sh
+granary-artifact-nix-release --publish-mode authority \
+    --nix-bin /nix/store/HASH-nix-2.34.6/bin --gran /usr/bin/gran \
+    --volume tools --endpoint https://granary.example.org:8443 --pin sha256/PIN \
+    --client-cert /keys/client.crt --client-key /keys/client.key --credential-context team \
+    --key-seed /keys/publisher --publisher-key ed25519:PUBLIC_KEY_HEX \
+    --root /nix/store/OUTPUT --trusted-public-key NAME:BASE64 \
+    --output-dir /releases/tools-42 --expect-root blake3:ROOT_HEX
+```
+
+The credential context is your own name for this writer, such as the name of the
+build job. Keep it the same when you renew the certificate.
+
+Give `--publisher-key` twice while you replace a signing key: the old key verifies
+the version that the release replaces, and the new key belongs to `--key-seed`. The
+receipt and the mount check use the key of `--key-seed`. Follow the order in
+[Using publisher keys during rotation](../../../../docs/client-publication-configuration.md#using-publisher-keys-during-rotation).
+
+**This route is not the default yet, because an interrupted run cannot be repeated.**
+If the tool stops after `gran publish` started, there may be a release without a
+receipt. Keep the output directory in that case: its `store` directory has the only
+record that can finish this publication.
+
+When a message says `The release may have landed`, do not start again yet:
+
+- **If it prints a whole command with `--recover`:** run that command. It reports or
+  continues this one publication and never begins another one.
+- **If it prints `gran publish OUT/store OUT/release VOLUME --recover ID`:** a path or
+  value of this run has a character that cannot be shown on one line. Run the `gran` of
+  this run in this form. `OUT` is the full path of the output directory, without links
+  and without `..`. Add `--publish-mode`, `--client-cert`, `--client-key`,
+  `--credential-context`, `--key-seed`, every `--publisher-key`, `--endpoint` and every
+  `--pin` with the values of this run. Leave out all other options of the release tool.
+- **If it names no publication:** the tool does not know the ID. Look at the `store`
+  directory and at `publish.stdout` in the output directory first. Do not run
+  `gran publish` without `--recover`, because that can begin another publication.
+
+If you gave the release tool relative paths, run either command in the same folder as
+the tool.
+
+When a message says `nothing was published`, it also gives the reason and what to do.
+The reason can be an answer of the server, or an error on this machine that stopped
+the publication before the server decided, such as a wrong option or a key file that
+others can read. These are the usual ones:
+
+| The message has | What to do |
+|---|---|
+| `server_answer="publish-work-limit"` | The release needs more work than the authority accepts for one publication. Publish a smaller closure. |
+| `server_answer="invalid-candidate"` | Check that the authority trusts the publisher key for this volume. |
+| `server_answer="not-enrolled"`, or `status 403` for an upload | Enroll the client certificate, or use one that was not revoked. |
+| `Its newest version is` or `has moved on to` | Build the release on the newest version and name that version with `--expect-root`. |
+
+Each of these can also come with `The release may have landed`. Then follow the list
+above instead.
+
+The authority reads at most 1 GiB from its store, and unpacks at most 4 GiB, to decide
+about one publication. This is not a limit on the size of the closure: the store holds
+compressed data, and the checks of folders count too. Issues
+[#413](https://github.com/granaryfs/granary/issues/413) and
+[#414](https://github.com/granaryfs/granary/issues/414) are about this limit.
+
+### Publish without an authority
+
+Without `--publish-mode`, or with `--publish-mode legacy-server`, nothing checks who
+writes. The server must run without an authority and allow unauthenticated writes, so
+every client that can reach it can write every volume. Use this only on a loopback or
+otherwise trusted network. This route takes one `--publisher-key` and no client
+certificate.
+
+### Say which version the release replaces
+
 Each release replaces the whole tree of the volume. For the first release of a
 volume, no option is needed. For a later one, give
 `--expect-root ID` with the `root` in `report.json` of the release it was built
-on, or give `--replace` to replace the newest version whatever it holds. The tool
-always tells `gran publish` what to expect, and gran stops if the volume is not as
-stated. It needs a gran that has these options; an older one stops with a usage error.
+on. The tool always tells `gran publish` what to expect, and gran stops if the volume
+is not as stated. It needs a gran that has this option; an older one stops with a
+usage error.
+
+Without an authority, you can give `--replace` instead, to replace the newest version
+whatever it holds. With `--publish-mode authority` the tool refuses `--replace`.
+
+### What the tool checks
 
 `granary-artifact-nix-release` checks the cache against the closure plan.
 When opening a release file, it uses `O_NOFOLLOW` on the final path component
 and `O_NONBLOCK` to avoid blocking on a FIFO. It requires the opened descriptor
 to name a regular file before reading it.
-The seed path must name an existing regular file. Immediately before running
-`gran publish`, the adapter opens the seed's `.pub` sidecar and compares its
-32 raw public-key bytes with the expected `--publisher-key`. If the seed and
-sidecar are replaced after that check, publication can bind a fresh volume
+The seed path must name an existing regular file. The adapter opens the seed's
+`.pub` sidecar and looks for its 32 raw public-key bytes among the
+`--publisher-key` values, before it creates the output directory. It compares them
+again immediately before running `gran publish`. Without an authority, if the seed
+and sidecar are replaced after that check, publication can bind a fresh volume
 to another key. The pinned mount uses the expected `--root-key`, so the
 adapter issues no receipt for that publication. Use one public key per Nix
 signer name.
@@ -56,7 +139,17 @@ fails verification. The verifier stops and reaps the mount child before
 writing `report.json`. The publisher retains at most 1 MiB plus one byte of
 raw `gran publish` stdout in `publish.stdout` and drains any remaining stdout.
 A landed report only qualifies for verification and a receipt when
-`gran publish` exits successfully.
+`gran publish` exits successfully. With an authority, the report must also name
+the authority route, one publication ID and the version that this release
+replaced, and leave no doubt. `report.json` has the ID as `publication_id`. It is
+`null` without an authority.
+
+Each run has its own `gran` store, the `store` directory in the output directory.
+The tool makes it, and `gran` keeps a copy of the release there. With an authority,
+`gran` also keeps the record of the publication there. The tool removes the store after
+the verification, the written receipt and the removal of the GC roots. Some errors come
+before the store is made. After a later error it can still be there, also when
+`report.json` is written but a GC root could not be removed.
 
 The first SIGINT or SIGTERM handler to record a stop requests a graceful exit.
 The publisher waits for its current child to exit. A stop recorded before the

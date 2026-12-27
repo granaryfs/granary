@@ -15,8 +15,9 @@ use std::process::ExitCode;
 
 use granary_artifact_distribution::nix_release::cli::{AcceptedOptions, ReleaseOptions, into_text};
 use granary_artifact_distribution::nix_release::gran_publish::{
-    Connection, GranHost, GranProcess, GranPublisher, LandedRelease, PublishConfig, Replace,
-    StreamOutput, validate_key_seed, validate_publisher_key,
+    AuthorityWriter, Connection, GranHost, GranProcess, GranPublisher, LandedRelease, Publication,
+    PublishConfig, PublishMode, PublisherKeys, Replace, StreamError, StreamOutput,
+    check_client_credential, validate_key_seed, validate_publisher_key,
 };
 use granary_artifact_distribution::nix_release::narinfo::TrustedPublicKey;
 use granary_artifact_distribution::nix_release::stoppable_nix::{
@@ -28,24 +29,35 @@ use granary_bench::nix_closure::preflight::{
     self, CommandOutput, LeakedRoot, NixHost, ProcessHost, PublicationReceipt, Published,
 };
 use granary_bench::nix_closure::store_path::StoreBasename;
-use granary_core::{hash::GrainId, root::VolumeName};
+use granary_core::{encoding::hex, root::VolumeName};
 
 mod interrupts;
 
 use interrupts::Interrupts;
 
 const USAGE: &str = "\
-Usage: granary-artifact-nix-release --nix-bin DIR --gran PATH --writer-dir DIR --volume NAME
+Usage: granary-artifact-nix-release --nix-bin DIR --gran PATH --volume NAME
        --key-seed FILE --publisher-key ed25519:HEX --endpoint URL --pin sha256/PIN
        --root /nix/store/PATH --trusted-public-key NAME:BASE64 --output-dir NEW_DIR
+       [--publish-mode authority --client-cert FILE --client-key FILE
+        --credential-context NAME | --publish-mode legacy-server]
        [--expect-root blake3:HEX|none | --replace]
+
+With --publish-mode authority, a publication authority checks who writes. The
+certificate must be enrolled there. The context is your own name for this
+writer. Repeat --publisher-key to trust an old and a new key while a signing
+key is replaced; one of them must be the key of --key-seed, and that key signs
+the release. --replace is not available on this route.
+The default is still legacy-server: the server must allow unauthenticated
+writes, so use it only on a loopback or otherwise trusted network.
 
 The volume must be empty, or say which version this release may replace:
 --expect-root names the version it was built on, --replace replaces the newest
 version whatever it holds. gran makes the check just before it publishes.
-Repeat --root, --pin and --trusted-public-key as needed. --nix-bin is a
-directory whose nix and nix-store resolve, after following symlinks, into
-the qualified Nix in the Nix store (for example
+Repeat --root, --pin and --trusted-public-key as needed, and --publisher-key
+with --publish-mode authority. --nix-bin is a directory whose nix and
+nix-store resolve, after following symlinks, into the qualified Nix in the
+Nix store (for example
 /nix/store/HASH-nix-2.34.6/bin, or a profile bin directory that links
 there); other locations are refused. Supply an
 existing regular signing seed file for gran. The output directory must not
@@ -57,22 +69,30 @@ the current step, with an attempt to remove every GC root and report any
 that remain. A SIGINT or SIGTERM handler that observes a recorded stop
 terminates the publisher immediately and can skip cleanup. Repeated sends
 of the same signal can coalesce.
-If removing the verification directory fails, the command exits nonzero
-and reports that the release was verified.";
+The command makes the store directory in the output directory, and gran keeps a
+copy of the release there. With an authority gran also keeps its record of the
+publication there. The command removes the store after the verification, the
+written receipt and the removal of the GC roots. An error can come before the
+store is made. After a later error it can still be there: keep it if the
+release may have landed.
+If removing the verification or the store directory fails, the command exits
+nonzero and reports that the release was verified.";
 
 const OPTIONS: AcceptedOptions = AcceptedOptions {
     single: &[
         "--nix-bin",
         "--gran",
-        "--writer-dir",
         "--volume",
         "--key-seed",
-        "--publisher-key",
         "--endpoint",
         "--output-dir",
+        "--publish-mode",
+        "--client-cert",
+        "--client-key",
+        "--credential-context",
         "--expect-root",
     ],
-    repeated: &["--pin"],
+    repeated: &["--pin", "--publisher-key"],
     switches: &["--replace"],
     unknown: "unknown release option. See --help",
 };
@@ -81,11 +101,11 @@ const OPTIONS: AcceptedOptions = AcceptedOptions {
 struct Args {
     nix_bin: PathBuf,
     gran: PathBuf,
-    writer_dir: PathBuf,
     volume: VolumeName,
+    mode: PublishMode,
     replace: Replace,
     key_seed: PathBuf,
-    publisher: String,
+    publisher_keys: Vec<String>,
     connection: Connection,
     roots: Vec<StoreBasename>,
     trusted_public_keys: Vec<TrustedPublicKey>,
@@ -96,12 +116,18 @@ impl Args {
     fn parse(raw: Vec<OsString>) -> Result<Self, String> {
         let mut options = ReleaseOptions::parse(raw, &OPTIONS)?;
         let pins = options.take_repeated("--pin");
+        let publisher_keys = options.take_repeated("--publisher-key");
+        if publisher_keys.is_empty() {
+            return Err("--publisher-key is required".into());
+        }
+        for key in &publisher_keys {
+            validate_publisher_key(key)?;
+        }
         let replace = parse_replace(&mut options)?;
+        let mode = parse_mode(&mut options, publisher_keys.len(), replace)?;
         let mut need = |name| options.take_required(name);
         let endpoint = into_text("--endpoint", need("--endpoint")?)?;
         let connection = Connection::new(endpoint, pins)?;
-        let publisher = into_text("--publisher-key", need("--publisher-key")?)?;
-        validate_publisher_key(&publisher)?;
         let volume = VolumeName::new(into_text("--volume", need("--volume")?)?)
             .map_err(|e| format!("--volume: {e}"))?;
         Ok(Self {
@@ -115,11 +141,11 @@ impl Args {
                 }
                 gran
             },
-            writer_dir: need("--writer-dir")?.into(),
             volume,
+            mode,
             replace,
             key_seed: need("--key-seed")?.into(),
-            publisher,
+            publisher_keys,
             connection,
             output_dir: need("--output-dir")?.into(),
             roots: options.roots,
@@ -142,6 +168,55 @@ fn parse_replace(options: &mut ReleaseOptions) -> Result<Replace, String> {
         }
         (None, true) => Ok(Replace::Newest),
         (None, false) => Ok(Replace::Expected(None)),
+    }
+}
+
+/// The options that identify the writer to a publication authority.
+const WRITER_OPTIONS: [&str; 3] = ["--client-cert", "--client-key", "--credential-context"];
+
+/// Parses the route of the release and refuses options that do not belong to
+/// it. Like the starting version, gran would see them only after the whole
+/// closure was copied.
+fn parse_mode(
+    options: &mut ReleaseOptions,
+    publisher_keys: usize,
+    replace: Replace,
+) -> Result<PublishMode, String> {
+    let mode = options
+        .take("--publish-mode")
+        .map(|mode| into_text("--publish-mode", mode))
+        .transpose()?;
+    let [client_cert, client_key, context] = WRITER_OPTIONS.map(|name| (name, options.take(name)));
+    match mode.as_deref() {
+        Some("authority") => {
+            let need = |(name, value): (&str, Option<OsString>)| {
+                value.ok_or_else(|| {
+                    format!(
+                        "{name} is required with --publish-mode authority. Nothing was published"
+                    )
+                })
+            };
+            let writer = AuthorityWriter {
+                client_cert: need(client_cert)?.into(),
+                client_key: need(client_key)?.into(),
+                credential_context: into_text("--credential-context", need(context)?)?,
+            };
+            let mode = PublishMode::Authority(writer);
+            mode.check_replace(replace)?;
+            Ok(mode)
+        }
+        None | Some("legacy-server") => {
+            for (name, value) in [client_cert, client_key, context] {
+                if value.is_some() {
+                    return Err(format!("{name} needs --publish-mode authority"));
+                }
+            }
+            if publisher_keys > 1 {
+                return Err("more than one --publisher-key needs --publish-mode authority".into());
+            }
+            Ok(PublishMode::LegacyServer)
+        }
+        Some(_) => Err("--publish-mode needs authority or legacy-server".into()),
     }
 }
 
@@ -176,9 +251,15 @@ impl<G: GranHost> GranHost for Stoppable<'_, G> {
         &mut self,
         args: &[OsString],
         read: impl FnOnce(&mut dyn io::Read) -> io::Result<T>,
-    ) -> io::Result<StreamOutput<T>> {
-        self.interrupts.check_stop()?;
+    ) -> Result<StreamOutput<T>, StreamError> {
+        self.interrupts
+            .check_stop()
+            .map_err(StreamError::NotStarted)?;
         self.host.read_stdout(args, read)
+    }
+
+    fn executable(&self) -> &Path {
+        self.host.executable()
     }
 }
 
@@ -199,6 +280,9 @@ type HostVerifier = fn(
 
 fn native_hosts(args: &mut Args) -> Result<Hosts<ProcessHost, HostVerifier>, String> {
     validate_key_seed(&args.key_seed)?;
+    if let PublishMode::Authority(writer) = &args.mode {
+        check_client_credential(writer)?;
+    }
     Ok(Hosts {
         nix: process_host(&args.nix_bin)?,
         gran: GranProcess::new(args.gran.clone()),
@@ -235,13 +319,16 @@ where
         &PublishConfig,
     ) -> Result<Option<String>, String>,
 {
+    let publisher_keys = PublisherKeys::for_seed(&args.key_seed, args.publisher_keys)?;
     let mut nix = stoppable_nix(hosts.nix, interrupts);
 
     let out = &create_protected_output(&args.output_dir)?;
     let roots_dir = out.join("roots");
     let stage = out.join("stage");
+    let store = out.join("store");
     fs::create_dir(&roots_dir)
         .and_then(|()| fs::create_dir(&stage))
+        .and_then(|()| fs::DirBuilder::new().mode(0o700).create(&store))
         .map_err(|e| format!("create preflight directories: {e}"))?;
 
     let dry = preflight::dry_run(&mut nix, &roots_dir, &args.roots);
@@ -262,12 +349,13 @@ where
         interrupts,
     };
     let config = PublishConfig {
-        writer_dir: args.writer_dir,
+        store_dir: store,
         release_dir: out.join("release"),
         volume: args.volume,
+        mode: args.mode,
         replace: args.replace,
         key_seed: args.key_seed,
-        publisher_key: args.publisher,
+        publisher_keys,
         connection: args.connection,
         trusted_public_keys: args.trusted_public_keys,
     };
@@ -297,8 +385,8 @@ where
     verify_and_write_receipt(
         out,
         &landed,
-        release.manifest_root(),
-        &config.publisher_key,
+        release.publication(),
+        config.publisher_keys.signing(),
         &report.leaked_roots,
         interrupts,
         || {
@@ -312,6 +400,16 @@ where
             )
         },
     )?;
+    // The receipt and its directory entry are synced. Until then, on the
+    // authority route, the store holds the only record of the publication.
+    fs::remove_dir_all(&config.store_dir).map_err(|e| {
+        format!(
+            "{} and was verified on a pinned mount, and report.json was written, but removing \
+             {} failed: {e}. Remove it by hand",
+            landed_summary(&landed.receipt),
+            config.store_dir.display()
+        )
+    })?;
     Ok(landed.receipt)
 }
 
@@ -332,7 +430,7 @@ fn require_landed_release(
 fn verify_and_write_receipt(
     out: &Path,
     landed: &Published,
-    manifest_root: GrainId,
+    publication: Publication,
     publisher: &str,
     leaked_roots: &[LeakedRoot],
     interrupts: &Interrupts,
@@ -363,13 +461,7 @@ fn verify_and_write_receipt(
     }
 
     interrupts.check_stop().map_err(stopped)?;
-    let json = report_json(
-        &landed.plan,
-        receipt,
-        manifest_root,
-        publisher,
-        leaked_roots,
-    );
+    let json = report_json(&landed.plan, receipt, publication, publisher, leaked_roots);
     let written = write_receipt(out, &json, interrupts).map_err(|e| {
         format!(
             "{} but report write failed: {e}{}",
@@ -533,7 +625,7 @@ fn leaks(leaked: &[LeakedRoot]) -> String {
 fn report_json(
     plan: &ClosurePlan,
     receipt: &PublicationReceipt,
-    manifest_root: GrainId,
+    publication: Publication,
     publisher: &str,
     leaked: &[LeakedRoot],
 ) -> Json {
@@ -555,7 +647,14 @@ fn report_json(
         ("volume", Json::s(&receipt.volume)),
         ("seq", Json::UInt(receipt.seq)),
         ("root", Json::s(&root)),
-        ("manifest_root", Json::s(manifest_root.to_string())),
+        (
+            "manifest_root",
+            Json::s(publication.manifest_root.to_string()),
+        ),
+        (
+            "publication_id",
+            publication.id.map_or(Json::Null, |id| Json::s(hex(&id))),
+        ),
         ("publisher", Json::s(publisher)),
         (
             "verification",

@@ -452,7 +452,7 @@ fn check_late_stop_with_live_verifier(interrupts: &Interrupts) -> ! {
                 receipt.volume,
                 receipt.seq,
                 receipt.root,
-                release.manifest_root()
+                release.publication().manifest_root
             ));
             verify_mounted_release(&mut mount, out, receipt, plan, release, config)
         },

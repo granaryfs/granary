@@ -5,6 +5,7 @@ use super::*;
 use granary_bench::nix_closure::path_info::{Entry, NarHash, ObjectInfo};
 use granary_bench::nix_closure::plan::plan;
 use granary_bench::nix_closure::preflight::Program;
+use granary_core::hash::GrainId;
 use nix::sys::signal::{Signal, raise};
 
 #[path = "../../nix_release/tests/publication_report.rs"]
@@ -26,7 +27,6 @@ pub(super) use run::{
 
 const NIX_PUBLIC_KEY: &str = "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=";
 const WITHHOLD_RECEIPT: &str = "publication must withhold its receipt";
-const WRITER_DIR: &str = "/release/writer";
 const ENDPOINT: &str = "https://localhost:8443";
 const PINS: [&str; 2] = ["sha256/abc", "sha256/def"];
 
@@ -36,8 +36,6 @@ pub(super) fn flags() -> Vec<OsString> {
         "/tools/nix",
         "--gran",
         "/tools/gran",
-        "--writer-dir",
-        WRITER_DIR,
         "--volume",
         "release",
         "--key-seed",
@@ -79,7 +77,11 @@ fn cli_requires_explicit_values_and_accepts_repeated_flags() {
     for (extra, reason) in [
         (vec!["--volume", "second"], "duplicate --volume"),
         (vec!["--root"], "--root needs a value"),
-        (vec!["--publish-mode", "auto"], "unknown release option"),
+        (
+            vec!["--publish-mode", "auto"],
+            "--publish-mode needs authority or legacy-server",
+        ),
+        (vec!["--writer-dir", "/writer"], "unknown release option"),
         (
             vec!["--trusted-public-key", "cache.nixos.org-1"],
             "32 Ed25519 key bytes",
@@ -125,8 +127,125 @@ fn cli_requires_explicit_values_and_accepts_repeated_flags() {
         }
     }
     let mut missing_pin = flags();
-    missing_pin.drain(14..18);
+    missing_pin.drain(12..16);
     assert!(Args::parse(missing_pin).unwrap_err().contains("TLS pin"));
+}
+
+const NEXT_PUBLISHER: &str =
+    "ed25519:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+const WRITER: [&str; 8] = [
+    "--publish-mode",
+    "authority",
+    "--client-cert",
+    "/keys/client.crt",
+    "--client-key",
+    "/keys/client.key",
+    "--credential-context",
+    "team",
+];
+
+/// The common arguments followed by `extra`.
+fn flags_with(extra: &[&str]) -> Vec<OsString> {
+    let mut args = flags();
+    args.extend(extra.iter().map(OsString::from));
+    args
+}
+
+#[test]
+fn cli_selects_the_route_and_keeps_todays_default() {
+    let writer = || {
+        PublishMode::Authority(AuthorityWriter {
+            client_cert: "/keys/client.crt".into(),
+            client_key: "/keys/client.key".into(),
+            credential_context: "team".into(),
+        })
+    };
+    let two_keys = [&WRITER[..], &["--publisher-key", NEXT_PUBLISHER]].concat();
+    for (extra, mode, keys) in [
+        (&[][..], PublishMode::LegacyServer, &[PUBLISHER][..]),
+        (
+            &["--publish-mode", "legacy-server"],
+            PublishMode::LegacyServer,
+            &[PUBLISHER],
+        ),
+        (&WRITER, writer(), &[PUBLISHER]),
+        (&two_keys, writer(), &[PUBLISHER, NEXT_PUBLISHER]),
+    ] {
+        let args = Args::parse(flags_with(extra)).unwrap();
+        assert_eq!(
+            (args.mode, &*args.publisher_keys),
+            (
+                mode,
+                &keys.iter().map(|&key| key.to_owned()).collect::<Vec<_>>()[..]
+            )
+        );
+    }
+}
+
+#[test]
+fn cli_refuses_an_incomplete_writer_and_options_of_the_other_route() {
+    for missing in [2, 4, 6] {
+        let mut writer = WRITER.to_vec();
+        let name = writer[missing];
+        writer.drain(missing..missing + 2);
+        assert_eq!(
+            Args::parse(flags_with(&writer)).unwrap_err(),
+            format!("{name} is required with --publish-mode authority. Nothing was published")
+        );
+        assert_eq!(
+            Args::parse(flags_with(&WRITER[missing..missing + 2])).unwrap_err(),
+            format!("{name} needs --publish-mode authority")
+        );
+    }
+    for (extra, reason) in [
+        (
+            [&WRITER[..], &["--replace"]].concat(),
+            "--replace is not available with --publish-mode authority. Give --expect-root",
+        ),
+        (
+            vec!["--publisher-key", NEXT_PUBLISHER],
+            "more than one --publisher-key needs --publish-mode authority",
+        ),
+        (
+            vec!["--publisher-key", "ed25519:00"],
+            "expected ed25519: followed by 64 lowercase hex digits",
+        ),
+    ] {
+        let error = Args::parse(flags_with(&extra)).unwrap_err();
+        assert!(error.starts_with(reason), "{error}");
+    }
+    let mut keyless = flags_with(&WRITER);
+    keyless.drain(8..10);
+    assert_eq!(
+        Args::parse(keyless).unwrap_err(),
+        "--publisher-key is required"
+    );
+}
+
+#[test]
+fn cli_requires_the_client_credential_files_before_creating_output() {
+    let dir = Scratch::new();
+    let scratch = dir.0.canonicalize().unwrap();
+    let output = scratch.join("output");
+    let mut raw = flags_with(&WRITER);
+    *raw.get_mut(7).unwrap() = signing_seed::matching_seed(&scratch).into();
+    let mut args = Args::parse(raw).unwrap();
+    args.output_dir.clone_from(&output);
+    let PublishMode::Authority(writer) = &mut args.mode else {
+        panic!("{:?}", args.mode)
+    };
+    writer.client_cert = scratch.join("missing.crt");
+
+    let error = run(args, &Interrupts::default(), native_hosts).unwrap_err();
+
+    assert!(
+        error.starts_with(&format!(
+            "--client-cert: {}/missing.crt: ",
+            scratch.display()
+        )),
+        "{error}"
+    );
+    assert_absent(&output);
 }
 
 #[test]
@@ -144,7 +263,7 @@ fn cli_requires_an_existing_regular_seed_before_preflight() {
         let mut raw = flags();
         *raw.get_mut(1).unwrap() = missing.as_os_str().into();
         *raw.get_mut(3).unwrap() = missing.as_os_str().into();
-        *raw.get_mut(9).unwrap() = seed.as_os_str().into();
+        *raw.get_mut(7).unwrap() = seed.as_os_str().into();
         *raw.last_mut().unwrap() = output.as_os_str().into();
         let error = Args::parse(raw)
             .and_then(|args| run(args, &Interrupts::default(), native_hosts))
@@ -182,7 +301,7 @@ fn cli_refuses_an_unpinned_nix_client_before_creating_output() {
 
     let mut raw = flags();
     *raw.get_mut(1).unwrap() = scratch.as_os_str().into();
-    *raw.get_mut(9).unwrap() = seed.as_os_str().into();
+    *raw.get_mut(7).unwrap() = seed.as_os_str().into();
     *raw.last_mut().unwrap() = output.as_os_str().into();
     let error = Args::parse(raw)
         .and_then(|args| run(args, &Interrupts::default(), native_hosts))
@@ -231,12 +350,16 @@ fn report_has_receipt_fields_and_cleanup_details() {
         link: PathBuf::from("/scratch/link"),
         why: "permission denied".into(),
     }];
-    let manifest_root = GrainId::of(b"manifest root");
-    let json = report_json(&plan, &receipt, manifest_root, PUBLISHER, &leaks);
+    let publication = Publication {
+        manifest_root: GrainId::of(b"manifest root"),
+        id: Some([0xab; 16]),
+    };
+    let json = report_json(&plan, &receipt, publication, PUBLISHER, &leaks);
     assert_eq!(
         json.get("manifest_root"),
-        Some(&Json::s(manifest_root.to_string()))
+        Some(&Json::s(publication.manifest_root.to_string()))
     );
+    assert_eq!(json.get("publication_id"), Some(&Json::s("ab".repeat(16))));
     assert_eq!(json.get("object_count"), Some(&Json::UInt(1)));
     assert_eq!(json.get("total_nar_bytes"), Some(&Json::UInt(42)));
     assert_eq!(
@@ -608,7 +731,7 @@ pub(super) fn assert_receipt(path: &Path, landed: &Published, leaked: &[LeakedRo
     assert_eq!(report["object_count"], 1);
     assert_eq!(report["total_nar_bytes"], 42);
     assert_eq!(report["seq"], landed.receipt.seq);
-    assert_receipt_fields(&report, &landed.receipt);
+    assert_receipt_fields(&report, &landed.receipt, PUBLISHER, &scripted_manifest());
     let entries = report["leaked_roots"].as_array().unwrap();
     assert_eq!(entries.len(), leaked.len());
     for (entry, leak) in entries.iter().zip(leaked) {
@@ -620,11 +743,13 @@ pub(super) fn assert_receipt(path: &Path, landed: &Published, leaked: &[LeakedRo
 }
 
 #[track_caller]
-fn assert_receipt_fields(report: &serde_json::Value, expected: &PublicationReceipt) {
-    assert_eq!(
-        report["manifest_root"],
-        GrainId::of(b"manifest root").to_string()
-    );
+fn assert_receipt_fields(
+    report: &serde_json::Value,
+    expected: &PublicationReceipt,
+    publisher: &str,
+    manifest_root: &str,
+) {
+    assert_eq!(report["manifest_root"], manifest_root);
     assert_eq!(
         report["receipt_fields"],
         serde_json::json!({
@@ -632,9 +757,14 @@ fn assert_receipt_fields(report: &serde_json::Value, expected: &PublicationRecei
             "sequence": expected.seq,
             "root": expected.root.to_string(),
             "evidence": expected.descriptor.to_string(),
-            "publisher": PUBLISHER,
+            "publisher": publisher,
         })
     );
+}
+
+/// The manifest root in every scripted report.
+fn scripted_manifest() -> String {
+    GrainId::of(b"manifest root").to_string()
 }
 
 #[track_caller]
@@ -688,7 +818,10 @@ pub(super) fn write_test_receipt(
     verify_and_write_receipt(
         out,
         landed,
-        GrainId::of(b"manifest root"),
+        Publication {
+            manifest_root: GrainId::of(b"manifest root"),
+            id: None,
+        },
         PUBLISHER,
         leaked_roots,
         interrupts,
@@ -804,7 +937,10 @@ fn stop_before_gran_publish_prevents_child_from_starting() {
     assert!(!marker.exists(), "gran publish started after stop");
     let error =
         result.expect_err("a stop before admission must prevent gran publish from starting");
-    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+    assert!(
+        matches!(&error, StreamError::NotStarted(e) if e.kind() == io::ErrorKind::Interrupted),
+        "{error:?}"
+    );
 }
 
 #[test]
@@ -839,9 +975,13 @@ impl GranHost for StopBeforeSpawn<'_> {
         &mut self,
         args: &[OsString],
         read: impl FnOnce(&mut dyn io::Read) -> io::Result<T>,
-    ) -> io::Result<StreamOutput<T>> {
+    ) -> Result<StreamOutput<T>, StreamError> {
         self.0.record_stop(nix::libc::SIGTERM);
         GranProcess::new("/bin/sh".into()).read_stdout(args, read)
+    }
+
+    fn executable(&self) -> &Path {
+        Path::new("/bin/sh")
     }
 }
 
