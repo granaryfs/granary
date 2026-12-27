@@ -8,7 +8,7 @@ import argparse
 import base64
 import binascii
 import io
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
 import json
@@ -18,17 +18,15 @@ import runpy
 import secrets
 import shutil
 import signal
-import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
-import time
 
 lab = runpy.run_path(str(Path(__file__).with_name("artifact-gateway-lab.py")))
-run, require, identity, own, process, wait_for, json_file, file_hash, sha, clear_stale_socket = (
+run, require, identity, own, process, wait_for, json_file, file_hash, sha = (
     lab[name] for name in ("run", "require", "identity", "own", "process", "wait_for",
-                          "json_file", "file_hash", "sha", "clear_stale_socket")
+                          "json_file", "file_hash", "sha")
 )
 EDGE, OPERATOR = lab["EDGE"], lab["OPERATOR"]
 PACKAGE = "granary-adapter-fixture"
@@ -357,51 +355,28 @@ def apt_download(options, work, version, expected):
 
 
 def publish_view(args, work, private, stack, conn, stage, sequence, name, scope, evidence):
-    seed = private / "publisher"
-    output = run(args.gran, "publish", private / "writer", stage, "artifact-releases",
-                 "--publish-mode", "legacy-server", "--key-seed", seed, "--json",
-                 "--expect-root", lab["previous_root"](args.results, sequence), *conn)
-    report, = [json.loads(line) for line in output.splitlines() if line.startswith(b'{"schema_version"')]
-    require(report["outcome"] == "landed" and report["completion"]["seq"] == sequence,
-            "native fixture did not land")
-    (args.results / f"publish-{sequence}.json").write_text(json.dumps(report, indent=2) + "\n")
-    publisher = "ed25519:" + seed.with_suffix(".pub").read_bytes().hex()
+    published = lab["publish"](args, private, stage, sequence, conn)
+    publisher = lab["publisher_key"](private)
     view = work / f"view-{name}"
     view.mkdir(mode=0o000)
     root = stack.enter_context(lab["mount"](args, view, sequence, publisher, private / name, conn))
-    require(root == report["completion"]["id"], "verified read and publish roots differ")
-    for directory, directories, files in os.walk(view, onerror=lab["raise_walk_error"]):
-        require(all(stat.S_ISDIR((Path(directory) / item).lstat().st_mode) for item in directories)
-                and all(stat.S_ISREG((Path(directory) / item).lstat().st_mode) for item in files),
-                "native pinned snapshot contains a link or special file")
-    receipt = {
-        "version": 1, "required": [], "id": name, "scope": scope, "adapter": scope,
-        "adapter_version": "1", "origin": "loopback", "volume": "artifact-releases",
-        "sequence": sequence, "publisher": publisher, "root": root, "evidence": evidence,
-        "expires_at": int(time.time()) + 3600,
-    }
+    require(root == published, "verified read and publish roots differ")
+    lab["require_plain_tree"](view)
+    receipt = lab["release_receipt"](name, scope, scope, sequence, publisher, root)
+    receipt["evidence"] = evidence
     if name.endswith("-b"):
-        receipt.update(required=["audience"], audience="workers")
+        receipt.update(lab["workers_only"]())
     return view, receipt
 
 
 def exercise(args, work, private, bundles, cert, key, views, receipts, native):
     older, newer = bundles
-    catalog, read_only = work / "catalog", work / "catalog-ro"
-    catalog.mkdir()
-    own(catalog, OPERATOR, 0o750)
-    for name in ("receipts", "selectors"):
-        path = catalog / name
-        path.mkdir()
-        own(path, OPERATOR, 0o2750)
+    catalog = lab["create_catalog"](work)
+    read_only = work / "catalog-ro"
     read_only.mkdir()
-    run("mount", "--bind", catalog, read_only)
-    try:
-        run("mount", "-o", "remount,bind,ro", read_only)
+    with lab["read_only_bind"](catalog, read_only):
         return serve(args, work, private, older, newer, cert, key, views, receipts,
                      native, catalog, read_only)
-    finally:
-        run("umount", read_only)
 
 
 def serve(args, work, private, older, newer, cert, key, views, receipts, native, catalog, read_only):
@@ -413,9 +388,7 @@ def serve(args, work, private, older, newer, cert, key, views, receipts, native,
     root = f"https://localhost:{port}/releases"
     own(key, EDGE, 0o400)
     cert.chmod(0o444)
-    caddy = work / "caddy"
-    caddy.write_bytes(args.caddy.read_bytes())
-    caddy.chmod(0o755)
+    caddy = lab["install_caddy"](args, work)
     config = work / "Caddyfile"
     routes = "\n".join(f"import artifact_release {name} {receipt['root']} {views[name]} {sock}"
                        for name, receipt in receipts.items())
@@ -471,14 +444,9 @@ http://localhost:{plaintext_port} {{
         require(json.loads(persisted) == {"revision": revision + 1, "id": release},
                 "persisted selector mismatch")
 
-    @contextmanager
-    def gateway(bundle, stage):
-        clear_stale_socket(sock)
-        log = args.results / f"gateway-{stage}.log"
-        with process([*identity(EDGE), bundle / "bin/granary-artifact-gateway",
-                      read_only, policy, sock], log, edge_env) as child:
-            wait_for(child, lambda: sock.is_socket() and stat.S_IMODE(sock.stat().st_mode) == 0o600, log)
-            yield child
+    def serving(bundle, stage):
+        return lab["gateway"](bundle, read_only, policy, sock,
+                              args.results / f"gateway-{stage}.log", edge_env)
 
     def file_operations():
         lines = trace.read_text(errors="replace").splitlines()
@@ -544,11 +512,11 @@ http://localhost:{plaintext_port} {{
         for scope in tokens:
             register(older, f"{scope}-a")
             select(older, scope, 0, f"{scope}-a")
-        with gateway(older, "pre-upgrade"):
+        with serving(older, "pre-upgrade"):
             for scope, token in tokens.items():
                 native_request(f"{scope}-a", f"{scope}-on-bearer-only-build", token=token, ok=False)
 
-        with gateway(newer, "first") as live:
+        with serving(newer, "first") as live:
             edge_control("bearer-remains-available", f"{root}/nix-a/nix-cache-info",
                          f"Bearer {tokens['nix']}", 200, native["nix-a"]["cache_info"])
             login = base64.b64encode(f"granary:{tokens['nix']}".encode()).decode()
@@ -577,11 +545,11 @@ http://localhost:{plaintext_port} {{
             json_file(policy, list(grants.values()), EDGE, 0o600)
             live.send_signal(signal.SIGKILL)
             live.wait(timeout=5)
-        with gateway(older, "downgraded"):
+        with serving(older, "downgraded"):
             for scope, token in tokens.items():
                 native_request(f"{scope}-b", f"{scope}-downgrade-after-warm-download",
                                token=token, ok=False)
-        with gateway(newer, "restart"):
+        with serving(newer, "restart"):
             for scope, token in tokens.items():
                 native_request(f"{scope}-b", f"{scope}-b-after-restart", token=token)
                 select(newer, scope, 2, f"{scope}-a")
@@ -612,16 +580,8 @@ def main():
         private = work / "private"
         private.mkdir(mode=0o700)
         env = {"PATH": os.environ["PATH"], "HOME": str(private), "LC_ALL": "C"}
-        bundles = []
-        for version, archive in (("0.2.0", args.old_bundle), ("0.3.0", args.new_bundle)):
-            bundle = work / version
-            bundle.mkdir()
-            run("tar", "-xzf", archive, "-C", bundle)
-            for tool in ("admin", "gateway"):
-                name = f"granary-artifact-{tool}"
-                require(run(bundle / "bin" / name, "--version").decode().strip()
-                        == f"{name} {version}", "bundle version mismatch")
-            bundles.append(bundle)
+        bundles = list(lab["unpack_bundles"](
+            work, {"0.2.0": args.old_bundle, "0.3.0": args.new_bundle}).values())
         keyhome = private / "gpg"
         keyhome.mkdir(mode=0o700)
         run("gpg", "--homedir", keyhome, "--batch", "--pinentry-mode", "loopback",

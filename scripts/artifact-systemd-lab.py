@@ -14,7 +14,6 @@ from pathlib import Path
 import pwd
 import runpy
 import secrets
-import shutil
 import signal
 import subprocess
 import tempfile
@@ -73,7 +72,7 @@ def install(args, bundle):
     return pwd.getpwnam("granary-artifact").pw_uid, grp.getgrnam("granary-artifact").gr_gid
 
 
-def setup(args, work, bundle, cert, key, conn, pin, receipts, payloads, serving):
+def setup(work, bundle, cert, key, conn, pin, receipts, payloads, serving):
     uid, gid = serving
     (ETC / "views").mkdir(parents=True, mode=0o755)
     CATALOG.mkdir(parents=True)
@@ -153,16 +152,7 @@ ExecStart={BIN / 'caddy'} run --config {config} --adapter caddyfile
 
 
 def mapped(release, node):
-    result = subprocess.run(
-        ["findmnt", "--noheadings", "--nocanonicalize", "--output", "ID",
-         "--mountpoint", SLOTS / release / node],
-        capture_output=True, text=True, timeout=5,
-    )
-    if not result.stdout and not result.stderr and result.returncode == 1:
-        return None
-    require(result.returncode == 0, f"mount inspection failed: {result.stderr}")
-    mount, = result.stdout.split()
-    return mount
+    return lab["mount_id"](SLOTS / release / node)
 
 
 def gone(release):
@@ -170,7 +160,7 @@ def gone(release):
     return not any(row.split()[4].startswith(prefix) for row in Path("/proc/self/mountinfo").read_text().splitlines())
 
 
-def exercise(args, port, token, cert, payloads):
+def exercise(port, token, cert, payloads):
     cases = []
 
     def http(stage, name, statuses, expected=b"", root_hint=None):
@@ -312,9 +302,7 @@ def main():
         private.mkdir(0o700)
         bundle = work / "bundle"
         serving = install(args, bundle)
-        seed, verifier = private / "asset-key.pem", private / "asset.pub"
-        run("openssl", "genpkey", "-algorithm", "Ed25519", "-out", seed)
-        run("openssl", "pkey", "-in", seed, "-pubout", "-out", verifier)
+        seed, verifier = lab["asset_keys"](private)
         cert, key, pin = lab["tls_keys"](work)
         with lab["origin"](args, work, private, cert, key, pin) as conn:
             receipts, payloads = {}, {}
@@ -330,18 +318,13 @@ def main():
             (linked / ASSET).write_bytes(payloads["a"])
             (target / ASSET).write_bytes(payloads["a"])
             (linked / "linked").symlink_to("target")
-            raw = run(args.gran, "publish", private / "writer", linked, "artifact-releases",
-                      "--publish-mode", "legacy-server", "--key-seed", private / "publisher",
-                      "--json", "--expect-root", lab["previous_root"](args.results, 3), *conn)
-            report, = [json.loads(line) for line in raw.splitlines() if line.startswith(b'{"schema_version"')]
-            require(report["outcome"] == "landed" and report["completion"]["seq"] == 3,
-                    "fixture with symlink did not land")
+            linked_root = lab["publish"](args, private, linked, 3, conn)
             receipts["linked-tree"] = receipts["a"] | {
-                "id": "linked-tree", "sequence": 3, "root": report["completion"]["id"],
+                "id": "linked-tree", "sequence": 3, "root": linked_root,
             }
             try:
-                port, token = setup(args, work, bundle, cert, key, conn, pin, receipts, payloads, serving)
-                cases = exercise(args, port, token, cert, payloads)
+                port, token = setup(work, bundle, cert, key, conn, pin, receipts, payloads, serving)
+                cases = exercise(port, token, cert, payloads)
             finally:
                 run("systemctl", "stop", EDGE, AUTH, *(unit(n) for n in receipts))
                 journal = run("journalctl", "--no-pager", "-u", EDGE, "-u", AUTH,

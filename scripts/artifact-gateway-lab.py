@@ -98,12 +98,10 @@ def json_file(path, data, uid, mode):
     scratch.replace(path)
 
 
-def exercise(work, out, archives, caddy, cert, key, views, receipts, payloads,
-             signatures, detached):
-    """A/B are independently verified, immutable mounts with the package bytes."""
+def unpack_bundles(work, archives):
+    """Unpack each version's bundle under WORK and check that its programs report that version."""
     bundles = {}
-    versions = ("0.1.0", "0.2.0")
-    for version, archive in zip(versions, archives, strict=True):
+    for version, archive in archives.items():
         bundle = work / version
         bundle.mkdir(mode=0o755)
         run("tar", "-xzf", archive, "-C", bundle)
@@ -112,7 +110,11 @@ def exercise(work, out, archives, caddy, cert, key, views, receipts, payloads,
             require(run(bundle / "bin" / name, "--version").decode().strip()
                     == f"{name} {version}", "bundle version mismatch")
         bundles[version] = bundle
+    return bundles
 
+
+def create_catalog(work):
+    """Create an empty catalog that only the operator can write."""
     catalog = work / "catalog"
     catalog.mkdir()
     own(catalog, OPERATOR, 0o750)
@@ -120,15 +122,59 @@ def exercise(work, out, archives, caddy, cert, key, views, receipts, payloads,
         directory = catalog / name
         directory.mkdir()
         own(directory, OPERATOR, 0o2750)
+    return catalog
+
+
+@contextmanager
+def read_only_bind(source, target):
+    """Show SOURCE at the existing directory TARGET through a read-only bind mount."""
+    run("mount", "--bind", source, target)
+    try:
+        run("mount", "-o", "remount,bind,ro", target)
+        yield
+    finally:
+        run("umount", target)
+
+
+def mount_id(path):
+    """The kernel's ID of the one mount at PATH, or None when nothing is mounted there.
+
+    A failed lookup and more than one mount are errors.
+    """
+    query = subprocess.run(
+        ["findmnt", "--noheadings", "--nocanonicalize", "--output", "ID",
+         "--mountpoint", path], capture_output=True, text=True, timeout=5,
+    )
+    if query.returncode == 1 and not query.stdout and not query.stderr:
+        return None
+    require(query.returncode == 0, f"mount lookup failed for {path}: {query.stderr}")
+    mount, = query.stdout.split()
+    return mount
+
+
+@contextmanager
+def gateway(bundle, catalog, policy, sock, log, environment):
+    """Run BUNDLE's gateway as the serving user until the block ends. Its socket is ready on entry."""
+    # Equivalent to a supervisor clearing its private runtime directory
+    # after confirming the previous process has stopped.
+    clear_stale_socket(sock)
+    with process([*identity(EDGE), bundle / "bin/granary-artifact-gateway",
+                  catalog, policy, sock], log, environment) as child:
+        wait_for(child, lambda: sock.is_socket() and stat.S_IMODE(sock.stat().st_mode) == 0o600,
+                 log)
+        yield child
+
+
+def exercise(work, out, archives, caddy, cert, key, views, receipts, payloads,
+             signatures, detached):
+    """A/B are independently verified, immutable mounts with the package bytes."""
+    bundles = unpack_bundles(work, dict(zip(("0.1.0", "0.2.0"), archives, strict=True)))
+    catalog = create_catalog(work)
     readonly = work / "readonly"
     readonly.mkdir()
-    run("mount", "--bind", catalog, readonly)
-    try:
-        run("mount", "-o", "remount,bind,ro", readonly)
+    with read_only_bind(catalog, readonly):
         return _exercise(work, out, bundles, caddy, cert, key, views, receipts,
                          payloads, signatures, catalog, readonly, detached)
-    finally:
-        run("umount", readonly)
 
 
 def _exercise(work, out, bundles, caddy, cert, key, views, receipts, payloads,
@@ -272,24 +318,15 @@ https://localhost:{port} {{
                       "response_sha256": sha(body) if payload else None})
         return body
 
-    @contextmanager
-    def gateway(bundle, version):
-        # Equivalent to a supervisor clearing its private runtime directory
-        # after confirming the previous process has stopped.
-        clear_stale_socket(sock)
-        log = out / f"gateway-{version}.log"
-        with process([*identity(EDGE), bundle / "bin/granary-artifact-gateway",
-                      readonly, creds, sock], log, environment) as child:
-            wait_for(child, lambda: sock.is_socket() and stat.S_IMODE(sock.stat().st_mode) == 0o600,
-                     log)
-            yield child
+    def serving(bundle, stage):
+        return gateway(bundle, readonly, creds, sock, out / f"gateway-{stage}.log", environment)
 
     caddy_log = out / "caddy.log"
     with process([*identity(EDGE), "strace", "-f", "-s", "256", "-e",
                   "trace=%file", "-o", trace, caddy, "run", "--config", config, "--adapter",
                   "caddyfile"], caddy_log, environment) as edge:
         wait_for(edge, lambda: "serving initial configuration" in caddy_log.read_text(), caddy_log)
-        with gateway(older, "original") as old:
+        with serving(older, "original") as old:
             request("a", "old reader", 200, payload=payloads["a"], http="1.1")
             # Hard-stop with a stale socket pathname still present.
             old.kill()
@@ -297,7 +334,7 @@ https://localhost:{port} {{
             require(sock.is_socket(), "expected a stale socket after SIGKILL")
             request("a", "authorization unavailable during restart", 502, no_open=True)
 
-        with gateway(newer, "upgraded"):
+        with serving(newer, "upgraded"):
             selected(newer, 1, "a")
             request("a", "new reader accepts retained old receipt", 200, payload=payloads["a"])
             request("b", "unregistered receipt", 403, no_open=True)
@@ -314,10 +351,10 @@ https://localhost:{port} {{
             require(sorted(statuses) == [0, 1], "expected one winner of competing promotions")
             selected(newer, 2, "b")
 
-        with gateway(older, "pre-first-read"):
+        with serving(older, "pre-first-read"):
             request("b", "old reader before first HTTP file read", 403, no_open=True)
 
-        with gateway(newer, "warm-up"):
+        with serving(newer, "warm-up"):
             request("b", "audience and scope grant", 200, payload=payloads["b"])
             request("b", "detached signature served intact", 200, path="payload.sig",
                     payload=signatures["b"])
@@ -341,7 +378,7 @@ https://localhost:{port} {{
             request("b", "directory index unavailable", 404, path="nested")
             request("a", "pinned A survives B promotion", 200, payload=payloads["a"])
 
-        with gateway(older, "downgraded"):
+        with serving(older, "downgraded"):
             selected(older, 2, "b")
             request("b", "old reader after B warmed", 403, no_open=True)
             request("b", "old reader refuses HEAD for new rule", 403, head=True, no_open=True)
@@ -353,7 +390,7 @@ https://localhost:{port} {{
             request("a", "old reader and selector rolled back", 200, payload=payloads["a"])
             request("b", "rollback preserves unsupported pinned B", 403, no_open=True)
 
-        with gateway(newer, "after-rollback"):
+        with serving(newer, "after-rollback"):
             selected(newer, 3, "a")
             request("a", "new reader after rollback restart", 200, payload=payloads["a"])
             request("b", "retained B still serves its own bytes", 200, payload=payloads["b"])
@@ -451,16 +488,74 @@ def mount(args, view, sequence, key, cache, connection):
             run(args.gran, "umount", view)
 
 
-def raise_walk_error(error):
-    raise error
-
-
 def previous_root(results, sequence):
     """The root id of the version before `sequence`, as `--expect-root` takes it."""
     if sequence == 1:
         return "none"
     report = json.loads((results / f"publish-{sequence - 1}.json").read_text())
     return report["completion"]["id"]
+
+
+def publish(args, private, stage, sequence, connection):
+    """Publish STAGE as version SEQUENCE and return its root id.
+
+    Writes the report to publish-SEQUENCE.json in the results directory.
+    """
+    stdout = run(args.gran, "publish", private / "writer", stage, "artifact-releases",
+                 "--publish-mode", "legacy-server", "--key-seed", private / "publisher", "--json",
+                 "--expect-root", previous_root(args.results, sequence), *connection)
+    report, = [json.loads(line) for line in stdout.splitlines() if line.startswith(b'{"schema_version"')]
+    require(report["outcome"] == "landed" and report["completion"]["seq"] == sequence,
+            "fixture publication did not land")
+    (args.results / f"publish-{sequence}.json").write_text(json.dumps(report, indent=2) + "\n")
+    return report["completion"]["id"]
+
+
+def publisher_key(private):
+    """The public key of the publisher that `publish` uses, as `--root-key` takes it."""
+    return "ed25519:" + (private / "publisher.pub").read_bytes().hex()
+
+
+def require_plain_tree(view):
+    """Require that VIEW holds only directories and regular files."""
+    def raise_walk_error(error):
+        raise error
+
+    for directory, directories, files in os.walk(view, onerror=raise_walk_error):
+        require(all(stat.S_ISDIR((Path(directory) / name).lstat().st_mode) for name in directories)
+                and all(stat.S_ISREG((Path(directory) / name).lstat().st_mode) for name in files),
+                "pinned view has a link or special file")
+
+
+def release_receipt(name, scope, adapter, sequence, publisher, root):
+    """A receipt for one published version, valid for an hour. The caller adds the evidence."""
+    return {
+        "version": 1, "required": [], "id": name, "scope": scope, "adapter": adapter,
+        "adapter_version": "1", "origin": "loopback", "volume": "artifact-releases",
+        "sequence": sequence, "publisher": publisher, "root": root,
+        "expires_at": int(time.time()) + 3600,
+    }
+
+
+def workers_only():
+    """The receipt fields that let only the workers audience read a release."""
+    return {"required": ["audience"], "audience": "workers"}
+
+
+def asset_keys(private):
+    """Create the Ed25519 key pair that signs the release payloads."""
+    key, verifier = private / "asset-key.pem", private / "asset.pub"
+    run("openssl", "genpkey", "-algorithm", "Ed25519", "-out", key)
+    run("openssl", "pkey", "-in", key, "-pubout", "-out", verifier)
+    return key, verifier
+
+
+def install_caddy(args, work):
+    """Copy the Caddy program to where the serving user can run it."""
+    caddy = work / "caddy"
+    caddy.write_bytes(args.caddy.read_bytes())
+    caddy.chmod(0o755)
+    return caddy
 
 
 def prepare_release(args, private, work, label, sequence, connection, lifetime, asset_key,
@@ -474,43 +569,27 @@ def prepare_release(args, private, work, label, sequence, connection, lifetime, 
     run("openssl", "pkeyutl", "-sign", "-rawin", "-inkey", asset_key, "-in", asset, "-out", signature)
     (stage / "nested").mkdir()
     (stage / "nested" / "index.html").write_text("directory sentinel")
-    seed = private / "publisher"
-    stdout = run(args.gran, "publish", private / "writer", stage, "artifact-releases",
-                 "--publish-mode", "legacy-server", "--key-seed", seed, "--json",
-                 "--expect-root", previous_root(args.results, sequence), *connection)
-    report, = [json.loads(line) for line in stdout.splitlines() if line.startswith(b'{"schema_version"')]
-    require(report["outcome"] == "landed" and report["completion"]["seq"] == sequence,
-            "fixture publication did not land")
-    (args.results / f"publish-{sequence}.json").write_text(json.dumps(report, indent=2) + "\n")
-
-    publisher = "ed25519:" + seed.with_suffix(".pub").read_bytes().hex()
+    published = publish(args, private, stage, sequence, connection)
+    publisher = publisher_key(private)
     view = work / f"view-{label}"
     view.mkdir()
     (view / "underlay.txt").write_text("mount underlay secret")
     view.chmod(0o000)
     root = lifetime.enter_context(mount(args, view, sequence, publisher,
                                         private / f"cache-{label}", connection))
-    require(root == report["completion"]["id"], "publication and verified mount roots differ")
-    for directory, directories, files in os.walk(view, onerror=raise_walk_error):
-        require(all(stat.S_ISDIR((Path(directory) / name).lstat().st_mode) for name in directories)
-                and all(stat.S_ISREG((Path(directory) / name).lstat().st_mode) for name in files),
-                "pinned view has a link or special file")
+    require(root == published, "publication and verified mount roots differ")
+    require_plain_tree(view)
     run("openssl", "pkeyutl", "-verify", "-rawin", "-pubin", "-inkey", verifier,
         "-sigfile", view / signature.name, "-in", view / ASSET)
     require((view / ASSET).read_bytes() == payload, "pinned view has wrong output bytes")
-    receipt = {
-        "version": 1, "required": [], "id": label, "scope": "fleet", "adapter": ADAPTER,
-        "adapter_version": "1", "origin": "loopback", "volume": "artifact-releases",
-        "sequence": sequence, "publisher": publisher, "root": root,
-        "expires_at": int(time.time()) + 3600,
-    }
+    receipt = release_receipt(label, "fleet", ADAPTER, sequence, publisher, root)
     # Hash the hexadecimal SHA-256 of the verification record and the signed bytes.
     sig_bytes = signature.read_bytes()
     evidence = sha(json.dumps(receipt, sort_keys=True).encode() + payload + sig_bytes)
     receipt["evidence"] = "blake3:" + run(digest_tool, "credential-digest",
                                           data=evidence.encode()).decode().strip()
     if label == "b":
-        receipt.update(required=["audience"], audience="workers")
+        receipt.update(workers_only())
     return view, receipt, payload, sig_bytes
 
 
@@ -530,14 +609,10 @@ def main():
         work.chmod(0o755)
         private = work / "private"
         private.mkdir(0o700)
-        app_key, verifier = private / "asset-key.pem", private / "asset.pub"
-        run("openssl", "genpkey", "-algorithm", "Ed25519", "-out", app_key)
-        run("openssl", "pkey", "-in", app_key, "-pubout", "-out", verifier)
+        app_key, verifier = asset_keys(private)
         run("tar", "-xzf", args.old_bundle, "-C", private, "bin/granary-artifact-admin")
         digest_tool = private / "bin/granary-artifact-admin"
-        caddy = work / "caddy"
-        caddy.write_bytes(args.caddy.read_bytes())
-        caddy.chmod(0o755)
+        caddy = install_caddy(args, work)
         cert, key, pin = tls_keys(work)
         with origin(args, work, private, cert, key, pin) as connection:
             with ExitStack() as mount_a, ExitStack() as mount_b:
