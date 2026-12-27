@@ -1,18 +1,11 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-use super::super::fixtures::{CA, LIBIDN2, LIBUNISTRING, info, n};
+use super::super::fixtures::{
+    CA, GLIBC, HELLO, HELLO_V2, LIBGCC, LIBIDN2, LIBUNISTRING, info, n, syn,
+};
 use super::super::path_info;
 use super::*;
-
-const HELLO_V2: &str = include_str!("../../../tests/fixtures/nix/hello-2.12.3.path-info-v2.json");
-const HELLO: &str = "dcg4mi1h810kl0q5skk995b8nb2idg1g-hello-2.12.3";
-const LIBGCC: &str = "5yk9i4x442q0gi3xhjwlkmzq30m8dxmr-xgcc-16.2.0-libgcc";
-
-/// A synthetic basename: `i` in the hash part, `name` after it.
-fn syn(i: usize, name: &str) -> StoreBasename {
-    n(&format!("{i:032}-{name}"))
-}
 
 fn observed() -> Vec<Entry> {
     path_info::parse(HELLO_V2.as_bytes()).expect("observed fixture")
@@ -39,16 +32,7 @@ fn observed_hello_closure_plans() {
     let p = plan(&[n(HELLO)], observed()).expect("plan");
     assert_eq!(p.roots(), [n(HELLO)]);
     let names: Vec<&str> = p.objects().iter().map(|o| o.name.as_str()).collect();
-    assert_eq!(
-        names,
-        [
-            LIBGCC,
-            "754mnxiiif3q5jm5qvczm0a0d50bp9zf-glibc-2.44-57",
-            LIBIDN2,
-            HELLO,
-            LIBUNISTRING,
-        ]
-    );
+    assert_eq!(names, [LIBGCC, GLIBC, LIBIDN2, HELLO, LIBUNISTRING,]);
     assert_eq!(
         p.total_nar_bytes(),
         202_272 + 35_578_240 + 372_320 + 279_592 + 2_083_096

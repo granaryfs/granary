@@ -3,24 +3,13 @@
 
 use std::os::unix::fs::symlink;
 
-use super::super::fixtures::info;
+use super::super::fixtures::{info, syn};
 use super::super::plan::plan;
 use super::*;
 
+#[track_caller]
 fn scratch(name: &str) -> PathBuf {
-    // Process-unique: two `cargo nextest` runs in two worktrees would
-    // otherwise delete each other's fixtures.
-    let dir = std::env::temp_dir().join(format!(
-        "granary-bench-nix-staging-{name}-{}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("scratch");
-    dir
-}
-
-fn obj(i: usize, name: &str) -> StoreBasename {
-    StoreBasename::parse(&format!("{i:032}-{name}")).expect("basename")
+    crate::test_support::scratch("nix-staging", name)
 }
 
 /// A synthetic plan of `names` with no references, every one a root.
@@ -38,10 +27,10 @@ fn refused(root: &Path, p: &ClosurePlan) -> Vec<StagingProblem> {
 #[test]
 fn directory_file_and_symlink_objects_are_distinguished() {
     let root = scratch("kinds");
-    let dir = obj(1, "pkg");
-    let file = obj(2, "script.sh");
-    let link = obj(3, "alias");
-    let empty = obj(4, "empty");
+    let dir = syn(1, "pkg");
+    let file = syn(2, "script.sh");
+    let link = syn(3, "alias");
+    let empty = syn(4, "empty");
     fs::create_dir_all(root.join(dir.as_str()).join("bin")).expect("mkdir");
     fs::write(root.join(dir.as_str()).join("bin/tool"), b"#!/bin/sh\n").expect("write");
     symlink("tool", root.join(dir.as_str()).join("bin/t")).expect("symlink");
@@ -80,7 +69,7 @@ fn directory_file_and_symlink_objects_are_distinguished() {
 #[test]
 fn reserved_gran_prefix_names_the_object_and_relative_path_and_keeps_bytes() {
     let root = scratch("gran");
-    let pkg = obj(1, "pkg");
+    let pkg = syn(1, "pkg");
     let nested = root.join(pkg.as_str()).join("share/doc");
     fs::create_dir_all(&nested).expect("mkdir");
     fs::write(nested.join(".granite.txt"), b"kept").expect("write");
@@ -106,7 +95,7 @@ fn reserved_gran_prefix_names_the_object_and_relative_path_and_keeps_bytes() {
 fn nested_reserved_names_keep_distinct_non_utf8_bytes_in_diagnostics() {
     use granary_core::manifest::Name;
 
-    let pkg = obj(1, "pkg");
+    let pkg = syn(1, "pkg");
     let root = Path::new(pkg.as_str());
     // Feed the walker refusals directly on filesystems that reject these bytes.
     for (raw, escaped) in [(b".gran\xfe", r".gran\xFE"), (b".gran\xff", r".gran\xFF")] {
@@ -133,8 +122,8 @@ fn special_files_inside_and_at_the_top_are_refused() {
         .mode(0o700)
         .create(&root)
         .expect("short socket scratch directory");
-    let pkg = obj(1, "pkg");
-    let top = obj(2, "sock");
+    let pkg = syn(1, "pkg");
+    let top = syn(2, "sock");
     fs::create_dir_all(root.join(pkg.as_str()).join("run")).expect("mkdir");
     let _inner = std::os::unix::net::UnixListener::bind(root.join(pkg.as_str()).join("run/s"))
         .expect("bind");
@@ -162,8 +151,8 @@ fn special_files_inside_and_at_the_top_are_refused() {
 #[test]
 fn missing_and_extra_entries_are_refused() {
     let root = scratch("set");
-    let a = obj(1, "a");
-    let b = obj(2, "b");
+    let a = syn(1, "a");
+    let b = syn(2, "b");
     fs::write(root.join(a.as_str()), b"x").expect("write");
     fs::write(root.join("stray"), b"x").expect("write");
 
@@ -181,7 +170,7 @@ fn missing_and_extra_entries_are_refused() {
 #[test]
 fn distinct_non_utf8_extras_are_counted_and_escaped_in_byte_order() {
     let root = scratch("invalid-names");
-    let a = obj(1, "a");
+    let a = syn(1, "a");
     fs::write(root.join(a.as_str()), b"x").expect("write");
     // Some filesystems reject these names before read_dir can return them.
     let entries = [
@@ -206,7 +195,7 @@ fn distinct_non_utf8_extras_are_counted_and_escaped_in_byte_order() {
 #[test]
 fn diagnostics_are_bounded_and_counted() {
     let root = scratch("bounded");
-    let a = obj(1, "a");
+    let a = syn(1, "a");
     fs::write(root.join(a.as_str()), b"x").expect("write");
     for i in 0..30 {
         fs::write(root.join(format!("stray-{i:02}")), b"x").expect("write");
@@ -220,7 +209,7 @@ fn diagnostics_are_bounded_and_counted() {
 #[test]
 fn an_absent_staging_root_is_refused() {
     let root = scratch("absent").join("nope");
-    let a = obj(1, "a");
+    let a = syn(1, "a");
     let problems = refused(&root, &plan_of(&[&a]));
     assert_eq!(problems.len(), 2);
     assert!(matches!(

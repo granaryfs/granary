@@ -196,8 +196,8 @@ pub fn parse(stdout: &[u8]) -> Result<Vec<Entry>, PathInfoError> {
         return Err(schema(None, "top level is not an object"));
     };
     check_keys(None, fields, &["info", "storeDir", "version"], &[])?;
-    check_version_and_store(None, &doc)?;
-    let Some(Json::Obj(records)) = doc.get("info") else {
+    check_version_and_store(None, fields)?;
+    let Some(Json::Obj(records)) = unique_field(None, fields, "info")? else {
         return Err(schema(None, "\"info\" is not an object"));
     };
     if records.len() > MAX_ENTRIES {
@@ -209,36 +209,34 @@ pub fn parse(stdout: &[u8]) -> Result<Vec<Entry>, PathInfoError> {
             let name = basename(key)?;
             match value {
                 Json::Null => Ok(Entry::Invalid(name)),
-                Json::Obj(_) => record(name, value).map(Entry::Valid),
+                Json::Obj(fields) => record(name, fields).map(Entry::Valid),
                 _ => Err(schema(Some(key), "record is neither an object nor null")),
             }
         })
         .collect()
 }
 
-fn record(name: StoreBasename, value: &Json) -> Result<ObjectInfo, PathInfoError> {
+fn record(name: StoreBasename, fields: &[(String, Json)]) -> Result<ObjectInfo, PathInfoError> {
     let at = name.as_str().to_owned();
-    let Json::Obj(fields) = value else {
-        return Err(schema(Some(&at), "record is not an object"));
-    };
     check_keys(Some(&at), fields, &REQUIRED, &OPTIONAL)?;
-    check_version_and_store(Some(&at), value)?;
-    let nar_hash = match value.get("narHash") {
+    check_version_and_store(Some(&at), fields)?;
+    let field = |key| unique_field(Some(&at), fields, key);
+    let nar_hash = match field("narHash")? {
         Some(Json::Str(s)) => NarHash::parse(s),
         _ => None,
     }
     .ok_or_else(|| schema(Some(&at), "narHash is not a sha256 SRI string"))?;
-    let Some(Json::UInt(nar_size)) = value.get("narSize") else {
+    let Some(Json::UInt(nar_size)) = field("narSize")? else {
         return Err(schema(Some(&at), "narSize is not an unsigned integer"));
     };
     let invalid_ca = || schema(Some(&at), "ca is not a Nix content address");
-    let content_address = match unique_field(Some(&at), fields, "ca")? {
+    let content_address = match field("ca")? {
         None | Some(Json::Null) => None,
         Some(Json::Str(text)) => Some(ContentAddress::parse(text).ok_or_else(invalid_ca)?),
         Some(Json::Obj(ca)) => Some(content_address_object(&at, ca)?),
         Some(_) => return Err(invalid_ca()),
     };
-    let Some(refs) = value.get("references").and_then(Json::items) else {
+    let Some(refs) = field("references")?.and_then(Json::items) else {
         return Err(schema(Some(&at), "references is not an array"));
     };
     let mut references = Vec::with_capacity(refs.len());
@@ -313,13 +311,16 @@ fn unique_field<'a>(
     Ok(found)
 }
 
-fn check_version_and_store(at: Option<&str>, value: &Json) -> Result<(), PathInfoError> {
-    if value.get("version") != Some(&Json::UInt(PATH_INFO_FORMAT)) {
+fn check_version_and_store(
+    at: Option<&str>,
+    fields: &[(String, Json)],
+) -> Result<(), PathInfoError> {
+    if unique_field(at, fields, "version")? != Some(&Json::UInt(PATH_INFO_FORMAT)) {
         return Err(PathInfoError::UnsupportedVersion {
             at: at.map(str::to_owned),
         });
     }
-    if value.get("storeDir") != Some(&Json::s(STORE_DIR)) {
+    if unique_field(at, fields, "storeDir")? != Some(&Json::s(STORE_DIR)) {
         return Err(PathInfoError::StoreDir {
             at: at.map(str::to_owned),
         });

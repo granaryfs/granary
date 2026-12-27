@@ -39,7 +39,7 @@ use std::io;
 use std::os::unix::fs::DirBuilderExt as _;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use granary_core::hash::GrainId;
@@ -90,6 +90,16 @@ pub struct CommandOutput {
     pub stderr: Vec<u8>,
 }
 
+impl From<Output> for CommandOutput {
+    fn from(out: Output) -> Self {
+        Self {
+            status: out.status.code(),
+            stdout: out.stdout,
+            stderr: out.stderr,
+        }
+    }
+}
+
 /// The boundary between the planner and Nix.
 pub trait NixHost {
     /// Check whether the caller has asked this preflight to stop.
@@ -136,10 +146,12 @@ pub struct PublicationReceipt {
     pub root: GrainId,
 }
 
-/// Publishes a checked staging root. The preflight calls it at most once,
-/// and only after every check passed.
+/// Publishes a planned closure. The preflight calls it at most once, after the
+/// checks of the staged copy passed, and then checks its receipt.
 pub trait ClosurePublisher {
-    /// Publish `stage_root`, the staged copy of `plan`.
+    /// Publish the objects of `plan`. `stage_root` holds their checked
+    /// staged copy. A publisher may publish that copy, or the same objects
+    /// in another form such as a binary cache.
     ///
     /// # Errors
     /// A description of why publication failed. The release may already
@@ -363,7 +375,9 @@ pub fn stage_and_publish(
     })
 }
 
-/// The pinned argv of each step, for the handoff and for scripted hosts.
+/// The pinned argv of the commands that the preflight runs through
+/// [`NixHost::run`], for real runs and for scripted hosts. [`ProcessHost`] builds
+/// the arguments of a restage itself.
 pub mod argv {
     use std::ffi::OsString;
     use std::path::Path;
@@ -868,11 +882,7 @@ fn start_client<T>(start: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
 /// Returns the I/O error if the process cannot be started or waited for.
 pub fn run_to_completion(exe: &Path, args: &[OsString]) -> io::Result<CommandOutput> {
     let out = Command::new(exe).args(args).stdin(Stdio::null()).output()?;
-    Ok(CommandOutput {
-        status: out.status.code(),
-        stdout: out.stdout,
-        stderr: out.stderr,
-    })
+    Ok(out.into())
 }
 
 impl NixHost for ProcessHost {
@@ -884,11 +894,7 @@ impl NixHost for ProcessHost {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let out = start_client(|| command.spawn()?.wait_with_output())?;
-        Ok(CommandOutput {
-            status: out.status.code(),
-            stdout: out.stdout,
-            stderr: out.stderr,
-        })
+        Ok(out.into())
     }
 
     /// `nix-store --dump <path> | nix-store --restore <dest>`, counting the

@@ -4,10 +4,11 @@
 //! A dry-run closure planner and staging preflight for Nix store objects
 //! that are already realized on the host.
 //!
-//! This is a prototype the Linux acceptance runner can use to turn a set of
-//! already-built Nix outputs into a staged tree for publication. It never
-//! publishes: the caller supplies a [`preflight::ClosurePublisher`] and the
-//! preflight only calls it after every check passed.
+//! It turns a set of already-built Nix outputs into a checked, staged tree.
+//! The Nix release publisher and the native acceptance tests use it. It never
+//! publishes: the caller supplies a [`preflight::ClosurePublisher`]. The
+//! preflight calls it after the checks of the staged copy passed, and then checks
+//! its receipt.
 //!
 //! The planner is pinned to ONE client and ONE output schema, named by
 //! [`QUALIFIED_NIX_VERSION`] and [`path_info::PATH_INFO_FORMAT`].

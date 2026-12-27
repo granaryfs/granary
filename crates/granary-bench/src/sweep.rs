@@ -865,9 +865,5 @@ pub fn retention(older: &Corpus, newer: &Corpus) -> Result<Retention, SweepError
     Ok(r)
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "test scratch-dir naming; disallowed_methods has no allow-in-tests knob"
-)]
 #[cfg(test)]
 mod tests;

@@ -466,9 +466,5 @@ fn cdc_population_rule(
     Ok(Some((committed_floor, fresh_floor)))
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "test scratch-dir naming; disallowed_methods has no allow-in-tests knob"
-)]
 #[cfg(test)]
 mod tests;
