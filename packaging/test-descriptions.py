@@ -75,9 +75,17 @@ NEEDS_GNU_TOOLS = "build-deb.sh needs GNU find and touch, which this host does n
 def copy_source_tree(destination):
     """Copy the package scripts and the files they read to another source tree."""
     for name in ("LICENSE-APACHE", "LICENSE-AGPL", "LICENSING.md",
-                 "packaging/build-deb.sh", "packaging/check-reproducible-deb.sh", "packaging/debian-copyright"):
+                 "packaging/build-deb.sh", "packaging/check-reproducible-deb.sh", "packaging/reproducible.sh",
+                 "packaging/debian-copyright"):
         (destination / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(PACKAGING.parent / name, destination / name)
+
+
+def commit_all(directory):
+    """Commit every file of a directory to a new repository in it."""
+    identity = ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"]
+    for command in (["init", "-q"], ["add", "."], [*identity, "commit", "-q", "-m", "Package inputs"]):
+        subprocess.run(["git", "-C", str(directory), *command], check=True, timeout=30)
 
 
 def rustc_stand_in(sysroot, commit_line="commit-hash: 0123abcd"):
@@ -486,13 +494,20 @@ class DebianPackageReproducibilityTests(unittest.TestCase):
                 self.assertEqual(len(flags), 3, flags)
                 self.assertFalse([flag for flag in flags if "=/rustc/" in flag], flags)
 
+    def test_toolchain_is_read_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            scratch = Path(directory)
+            stand_in = f'echo "$*" >> "$TMPDIR/rustc-calls"\n{rustc_stand_in(scratch / "toolchain")}'
+            result, _ = build_with_fake_toolchain(scratch, commands={"rustc": stand_in})
+            self.assertEqual(result.returncode, 0, result.stderr)
+            calls = (scratch / "rustc-calls").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(sorted(calls), ["--print sysroot", "-vV"])
+
     def check_reproducible(self, scratch, environment, leak):
         """Run the checker on a committed source tree whose binaries hold the given shell word."""
         source = scratch / "granary"
         copy_source_tree(source)
-        identity = ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"]
-        for command in (["init", "-q"], ["add", "."], [*identity, "commit", "-q", "-m", "Package inputs"]):
-            subprocess.run(["git", "-C", str(source), *command], check=True, timeout=30)
+        commit_all(source)
         # The real cargo writes the binaries under the target directory it is given.
         cargo = f"""while [ "$1" != --target-dir ]; do shift; done
         target=$2
@@ -529,6 +544,20 @@ class DebianPackageReproducibilityTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 1, result.stderr)
                     self.assertIn("names 1 build-machine paths", result.stderr)
                     self.assertIn(f"/real-{variable}/", result.stderr)
+
+    @unittest.skipIf(shutil.which("strings", path=os.defpath) is None, "the checker needs strings")
+    def test_checker_names_the_installed_files_that_differ(self):
+        with tempfile.TemporaryDirectory() as directory:
+            scratch = Path(directory).resolve()
+            result = self.check_reproducible(
+                scratch, {"RUSTUP_HOME": str(scratch / "rustup-home")}, '"$(date +%N)"')
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertRegex(result.stderr, r"the two builds of [0-9a-f]{40} differ")
+            for name in ("gran", "granary-server"):
+                self.assertRegex(result.stderr, rf"(?m)^-[0-9a-f]{{64}}  \./usr/bin/{name}$")
+                self.assertRegex(result.stderr, rf"(?m)^\+[0-9a-f]{{64}}  \./usr/bin/{name}$")
+            # The control file is listed by its fields, not among the installed files.
+            self.assertNotIn("./DEBIAN", result.stderr)
 
     @unittest.skipIf(shutil.which("strings", path=os.defpath) is None, "the checker needs strings")
     def test_checker_accepts_a_relative_temporary_directory(self):

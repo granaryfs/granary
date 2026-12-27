@@ -45,10 +45,11 @@ RuntimeDirectoryPreserve=yes
 # NEVER installed by moving a file that started out somewhere
 # else: on an SELinux-enforcing host systemd (init_t) refuses to
 # execute a binary labelled user_tmp_t or a virtiofs/NFS mount's nfs_t --
-# status=203/EXEC -- and /usr/local/bin is bin_t by policy. `install`/`cp`
-# land bin_t; `mv` from /tmp PRESERVES user_tmp_t and reproduces the
-# failure. Relocating the binary is a drop-in (ExecStart= then
-# ExecStart=...), which docs/operating-a-mount.md documents.
+# status=203/EXEC -- and /usr/local/bin is bin_t by policy. `install` lands
+# bin_t; `mv` from /tmp PRESERVES user_tmp_t and reproduces the failure, and
+# `cp` over an existing file keeps a wrong label. Relocating the binary is
+# a drop-in (ExecStart= then ExecStart=...), which docs/operating-a-mount.md
+# documents.
 ExecStart=/usr/local/bin/gran mount %i ${GRAN_MOUNTPOINT} --endpoint ${GRAN_ENDPOINT} --pin ${GRAN_PIN} --root-key ${GRAN_ROOT_KEY} --cache-dir ${CACHE_DIRECTORY} --foreground $GRAN_MOUNT_EXTRA
 Restart=no
 
