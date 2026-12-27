@@ -33,6 +33,7 @@ mod authority;
 mod publisher_key;
 #[path = "../fixtures/shield_release.rs"]
 mod release;
+mod response_lifetime;
 #[path = "../fixtures/s3.rs"]
 mod s3;
 
@@ -934,16 +935,31 @@ async fn await_stats_line(
     log: &Arc<Mutex<String>>,
     matches: impl Fn(&str) -> bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    await_stats_line_after(log, 0, matches).await?;
+    Ok(())
+}
+
+/// Waits for a matching stats event that was logged after the first `seen`
+/// bytes of `log`, and returns how many bytes the log has up to its end.
+async fn await_stats_line_after(
+    log: &Arc<Mutex<String>>,
+    seen: usize,
+    matches: impl Fn(&str) -> bool,
+) -> Result<usize, Box<dyn std::error::Error>> {
     tokio::time::timeout(READY_BOUND, async {
         let mut poll = tokio::time::interval(Duration::from_millis(100));
         loop {
             poll.tick().await;
-            if captured(log).lines().any(|line| {
-                line.contains("\"level\":\"INFO\"")
+            let logged = captured(log);
+            let mut end = seen;
+            for line in logged.get(seen..).unwrap_or_default().split_inclusive('\n') {
+                end += line.len();
+                if line.contains("\"level\":\"INFO\"")
                     && line.contains("\"message\":\"origin shield stats\"")
                     && matches(line)
-            }) {
-                break;
+                {
+                    return end;
+                }
             }
         }
     })

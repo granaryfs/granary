@@ -118,6 +118,7 @@ use std::time::Duration;
 
 use granary_core::binfmt::{PackedFrame, encode_bin};
 use granary_core::hash::GrainId;
+use granary_net::alpn::ALPN_HTTP11;
 use granary_server::EXIT_STARTUP_FAILED;
 use granary_server::config::{
     ENV_STORE, ENV_STORE_BUCKET, ENV_STORE_ENDPOINT, STORE_DISPATCH_DEADLINE, STORE_MEMORY,
@@ -485,7 +486,7 @@ fn assert_snapshot_after_sigterm(
 async fn rejects_malformed_rust_log_before_readiness() {
     let dir = scratch_dir("binary-rust-log");
     let (chain, key) = mint_into(dir.path());
-    let connector = tls_connector(&chain);
+    let connector = tls_connector(&chain, ALPN_HTTP11);
     let reserved = TcpListener::bind("127.0.0.1:0")
         .unwrap_or_else(|error| panic!("reserve a loopback address: {error}"));
     let addr = reserved
@@ -1358,7 +1359,7 @@ async fn response_head_refuses_eof_before_the_header_terminator() {
 }
 
 async fn tls_connect(addr: SocketAddr, trust: &Path) -> tokio_rustls::client::TlsStream<TcpStream> {
-    tls::connect(addr, &tls_connector(trust))
+    tls::connect(addr, &tls_connector(trust, ALPN_HTTP11))
         .await
         .unwrap_or_else(|error| panic!("tls connect to {addr}: {error}"))
 }

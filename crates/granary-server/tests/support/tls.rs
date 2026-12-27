@@ -15,7 +15,7 @@ mod client;
 #[path = "tls/leaf.rs"]
 mod leaf;
 
-use client::{connect_tls, http11_connector, load_roots};
+use client::{alpn_connector, connect_tls, load_roots};
 pub(super) use leaf::HOST;
 
 /// Mint a self-signed leaf into `dir` as the PEM pair the binary reads,
@@ -37,14 +37,14 @@ pub(super) fn mint_into(dir: &Path) -> (PathBuf, PathBuf) {
 }
 
 /// A client using Rustls's default TLS versions, trusting the anchor
-/// `mint_into` wrote. It offers `http/1.1` as the sole ALPN token because
-/// the accept path requires an admitted token.
-pub(super) fn connector(trust: &Path) -> TlsConnector {
+/// `mint_into` wrote. It offers only the ALPN token `alpn`.
+pub(super) fn connector(trust: &Path, alpn: &[u8]) -> TlsConnector {
     let roots = load_roots(trust, "trusting the anchor");
-    http11_connector(
+    alpn_connector(
         ClientConfig::builder()
             .with_root_certificates(roots)
             .with_no_client_auth(),
+        alpn,
     )
 }
 

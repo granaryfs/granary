@@ -15,6 +15,7 @@ use granary_core::rootstore::RootStore as _;
 use granary_core::sheaf::Timestamp;
 use granary_store::backend::GranaryStore;
 use granary_store::crypto::SigningKey;
+use hyper::body::Bytes;
 use object_store::memory::InMemory;
 use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, ObjectStoreExt};
@@ -67,16 +68,25 @@ pub(crate) struct Frame {
     pub(crate) location: ObjectPath,
 }
 
-pub(crate) async fn frame(
+/// The one bin that `origin` holds, with its location. The bytes are shared
+/// with the store.
+pub(super) async fn only_bin(
     origin: &InMemory,
-    id: GrainId,
-) -> Result<Frame, Box<dyn std::error::Error>> {
+) -> Result<(ObjectPath, Bytes), Box<dyn std::error::Error>> {
     let mut bins = origin.list(Some(&ObjectPath::from("bins")));
     let bin = poll_fn(|cx| bins.as_mut().poll_next(cx))
         .await
         .ok_or("published bin missing")??;
     assert!(poll_fn(|cx| bins.as_mut().poll_next(cx)).await.is_none());
     let bytes = origin.get(&bin.location).await?.bytes().await?;
+    Ok((bin.location, bytes))
+}
+
+pub(crate) async fn frame(
+    origin: &InMemory,
+    id: GrainId,
+) -> Result<Frame, Box<dyn std::error::Error>> {
+    let (location, bytes) = only_bin(origin).await?;
     let index = decode_bin(&bytes)?;
     let extent = index
         .iter()
@@ -87,6 +97,6 @@ pub(crate) async fn frame(
         offset: extent.offset,
         len: extent.comp_len,
         bytes: frame_bytes(&bytes, extent)?.to_vec(),
-        location: bin.location,
+        location,
     })
 }
