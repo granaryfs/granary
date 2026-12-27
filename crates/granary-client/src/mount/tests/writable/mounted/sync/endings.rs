@@ -18,7 +18,11 @@ fn begin_on_thread(fixture: &SyncMount, trigger: Trigger) -> mpsc::Receiver<Shut
     let (send, receive) = mpsc::channel();
     let shutdown = fixture.shutdown.clone();
     std::thread::spawn(move || {
-        let _ = send.send(shutdown.begin(trigger));
+        let report = shutdown.begin(trigger);
+        // The handle keeps the store open. A test that restarts on the same
+        // store after the report must not find it still in use.
+        drop(shutdown);
+        let _ = send.send(report);
     });
     receive
 }
