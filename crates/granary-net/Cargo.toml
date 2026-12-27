@@ -28,10 +28,11 @@ rcgen = { workspace = true, optional = true }
 
 [dev-dependencies]
 rcgen = { workspace = true, features = ["pem"] }      # certificates for the in-memory handshake harness
-proptest = { workspace = true }   # the pin-set membership property over 0..=PIN_SET_MAX
+proptest = { workspace = true }   # pin-set membership over 0..=PIN_SET_MAX, and HTTP/2 framing over arbitrary read sizes
 hyper = { workspace = true, features = ["client"] }  # the accept-loop suite's clients drive hyper's own h1/h2 handshakes
 http-body-util = { workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+# The HTTP/2 shutdown ACK unit and accept-loop tests drive timers on a paused clock.
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }
 
 [features]
 connection-card-fixtures = []

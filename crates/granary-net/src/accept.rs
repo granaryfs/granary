@@ -31,7 +31,7 @@
 //! [`poll_fn`]: std::future::poll_fn
 
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use hyper::body::Body;
@@ -48,6 +48,7 @@ use tokio::time::timeout;
 use crate::alpn::Protocol;
 use crate::identity::{ConnectionIdentity, Identified};
 use crate::preface::PrefaceDeadline;
+use crate::shutdown_ack::ShutdownAck;
 
 /// The most connections that may be resident at once.
 pub const MAX_CONNECTIONS: usize = 8192;
@@ -608,7 +609,7 @@ async fn connection<IO, S, B>(
     io: IO,
     tls: Arc<rustls::ServerConfig>,
     service: S,
-    drain: watch::Receiver<()>,
+    drain: watch::Receiver<Option<tokio::time::Instant>>,
     mut shutdown: watch::Receiver<bool>,
     config: AcceptConfig,
     permit: OwnedSemaphorePermit,
@@ -710,19 +711,23 @@ async fn connection<IO, S, B>(
                 drain_watched(
                     drain,
                     rotate_after,
+                    None,
                     builder.serve_connection(TokioIo::new(stream), service),
                 ),
             )
             .await;
         }
         Protocol::Http2 => {
+            let stop = Arc::new(OnceLock::new());
             let bounded = PrefaceDeadline::new(stream, config.header_read_timeout);
+            let io = ShutdownAck::new(bounded, Arc::clone(&stop));
             expire(
                 config.connection_max_lifetime,
                 drain_watched(
                     drain,
                     rotate_after,
-                    builder.serve_connection(TokioIo::new(bounded), service),
+                    Some(&stop),
+                    builder.serve_connection(TokioIo::new(io), service),
                 ),
             )
             .await;
@@ -764,27 +769,23 @@ async fn expire<F: Future<Output = ()>>(lifetime: Duration, served: F) {
 
 /// Watch one connection for the drain, and report how it ended.
 ///
-/// One function for both legs: the arms above differ only in what the stream
-/// is wrapped in, and duplicating the error path is how the two quietly stop
-/// agreeing.
+/// Both protocol arms share the drain and error handling. The HTTP/2 arm also
+/// passes a slot for the stop instant, which reaches the read layer after the
+/// graceful shutdown request. A rotating connection still watches for server stop.
 async fn drain_watched<C>(
-    mut drain: watch::Receiver<()>,
+    mut drain: watch::Receiver<Option<tokio::time::Instant>>,
     rotate_after: Option<Duration>,
+    stop: Option<&OnceLock<tokio::time::Instant>>,
     connection: C,
 ) where
     C: GracefulConnection,
     C::Error: std::fmt::Display,
 {
     let mut connection = std::pin::pin!(connection);
-    let until_rotation = async {
-        match race(&mut drain, connection.as_mut()).await {
-            Raced::Ready(result) => Some(result),
-            Raced::Shutdown(_observed) => None,
-        }
-    };
-    let result = match rotate_after {
+    let until_rotation = race(&mut drain, connection.as_mut());
+    let first = match rotate_after {
         Some(after) => match timeout(after, until_rotation).await {
-            Ok(result) => result,
+            Ok(result) => Some(result),
             Err(_elapsed) => {
                 tracing::debug!(
                     rotate_after = ?after,
@@ -793,17 +794,27 @@ async fn drain_watched<C>(
                 None
             }
         },
-        None => until_rotation.await,
+        None => Some(until_rotation.await),
     };
-    if let Some(result) = result {
-        if let Err(error) = result {
-            tracing::warn!(%error, "connection ended in error");
+    let result = if let Some(Raced::Ready(result)) = first {
+        result
+    } else {
+        connection.as_mut().graceful_shutdown();
+        let observed = match first {
+            Some(observed) => observed,
+            None => race(&mut drain, connection.as_mut()).await,
+        };
+        match observed {
+            Raced::Ready(result) => result,
+            Raced::Shutdown(_) => {
+                if let (Some(stop), Some(started)) = (stop, *drain.borrow()) {
+                    let _ = stop.set(started);
+                }
+                connection.await
+            }
         }
-        return;
-    }
-
-    connection.as_mut().graceful_shutdown();
-    if let Err(error) = connection.await {
+    };
+    if let Err(error) = result {
         tracing::warn!(%error, "connection ended in error");
     }
 }
@@ -885,7 +896,7 @@ where
     B::Data: Send,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
-    let (drain, _) = watch::channel(());
+    let (drain, _) = watch::channel(None);
     let slots = Arc::new(Semaphore::new(config.max_connections));
 
     loop {
@@ -966,7 +977,12 @@ where
     // The drain's observability is the caller's EXIT CODE.
     drop(listener);
     let drained = async {
-        let _ = drain.send(());
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the accept layer runs on the runtime clock outside granary-sim; every connection uses the same transport stop instant"
+        )]
+        let started = tokio::time::Instant::now();
+        let _ = drain.send(Some(started));
         drain.closed().await;
     };
     match timeout(config.shutdown_deadline, drained).await {

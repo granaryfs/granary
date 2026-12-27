@@ -449,6 +449,15 @@ same deadline; later causes do not restart the host budget. Every cause cancels
 writes before forwarding transport shutdown. The process exits with the host's
 code without joining the engine or destroying the runtime.
 
+For HTTP/2, the server announces the stop with GOAWAY. A peer that answers
+the shutdown PING can finish draining immediately. After one second, the
+server can advance the drain without that answer once it has received the
+initial SETTINGS and reached a frame boundary outside a header block. It
+then finishes accepted streams, including their response bodies. An idle
+read-only mount can therefore stay mounted while the server stops cleanly.
+Code 3 still applies if a connection or the authority has work left when the
+ten-second budget expires.
+
 A stop also ends a publication that is still being checked, including one that
 waits for a validation slot. Without a stop, these steps can take more than a
 minute: the read of the current root, the wait and the check each have a limit
