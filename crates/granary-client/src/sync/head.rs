@@ -530,7 +530,7 @@ where
                     let result = if held {
                         observer.held(&*adopter).await
                     } else {
-                        observer.observation(&*adopter, writers).await
+                        observer.observation(adopter, writers).await
                     };
                     if flight.complete(&result) {
                         Ok(Observed::Discarded)
@@ -560,10 +560,10 @@ where
     }
 
     /// Probe the head, compare it with the pin, check the advisory
-    /// precondition before any network read, then adopt.
+    /// precondition before reading the candidate root, then adopt.
     async fn observation(
         &self,
-        adopter: &dyn HeadAdopter,
+        adopter: Arc<dyn HeadAdopter>,
         writers: bool,
     ) -> Result<Observed, CoordinationError> {
         let head = match self.remote.max_seq(self.volume.as_str()).await {
@@ -571,7 +571,7 @@ where
             Err(error) if crate::resolve::is_transport_down(&error) => {
                 return match adopter.pin() {
                     Ok((_, pin)) => Ok(Observed::Unreachable(pin)),
-                    Err(error) => Self::close(adopter, error).await,
+                    Err(error) => Self::close(adopter.as_ref(), error).await,
                 };
             }
             Err(_) => return Err(refused("ViewRootUnavailable")),
@@ -581,7 +581,7 @@ where
         // landing, the view is closed.
         let pin = match adopter.pin() {
             Ok((_, pin)) => pin,
-            Err(error) => return Self::close(adopter, error).await,
+            Err(error) => return Self::close(adopter.as_ref(), error).await,
         };
         let (refused_through, refused_above) = {
             let state = self.state();
@@ -593,13 +593,20 @@ where
         if Some(seq) == refused_above {
             return Ok(Observed::StillRefused);
         }
-        let blocked = writers
-            || match adopter.adoption_blocked() {
-                Ok(blocked) => blocked,
-                Err(error) => return Self::close(adopter, error).await,
-            };
-        if blocked {
+        if writers {
             return Ok(Observed::Deferred(seq));
+        }
+        let check = Arc::clone(&adopter);
+        // The advisory check can read and scan the local journal.
+        match self
+            .runtime
+            .blocking(move || check.adoption_blocked())
+            .await
+            .map_err(|_| refused("SyncLocalTransactionLost"))?
+        {
+            Ok(true) => return Ok(Observed::Deferred(seq)),
+            Err(error) => return Self::close(adopter.as_ref(), error).await,
+            Ok(false) => {}
         }
         Ok(match adopter.adopt(seq).await? {
             Adopted::Installed => Observed::Installed(seq),
@@ -609,7 +616,7 @@ where
                 // read: nothing was refused, and nothing is latched.
                 Ok((_, pin)) if pin >= seq => Observed::Unchanged,
                 Ok(_) => Observed::HeadRefused(seq),
-                Err(error) => return Self::close(adopter, error).await,
+                Err(error) => return Self::close(adopter.as_ref(), error).await,
             },
             Adopted::Closed => Observed::Closed(Some(seq)),
         })
