@@ -200,4 +200,4 @@ fn verify_grains(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -5,8 +5,8 @@
 //! scoped threads together.
 
 use super::{
-    Budget, Delivery, Key, Lease, ShieldBuilder, ShieldConfig, ShieldMode, ShieldStats,
-    ShieldedStore, Verification, lock,
+    Budget, Delivery, DeliveryPin, Key, Lease, ShieldBuilder, ShieldConfig, ShieldMode,
+    ShieldStats, ShieldedStore, Verification, lock,
 };
 use granary_core::binstore::BinStore;
 use granary_core::hash::{DIGEST_LEN, GrainId};
@@ -628,26 +628,38 @@ fn cancelled_and_replaced_wakers_are_released_before_completion() {
     assert_eq!(new.0.load(Ordering::SeqCst), 1);
 }
 
-#[test]
-fn recency_rollover_preserves_both_retention_limits() {
+/// Checks that a 64-byte read at `offset` returns the planted bytes.
+#[track_caller]
+fn assert_reads_64(s: &ShieldedStore<Origin>, d: &[u8; DIGEST_LEN], offset: u64) {
+    assert_eq!(
+        block_on(s.get_bin_range(d, offset, 64)),
+        Ok(extent_bytes(&lock(&s.inner.bins)[d], offset, 64).to_vec())
+    );
+}
+
+/// A store that retains two 64-byte extents of one bin. It has read the extents
+/// at byte offsets 64 and 0, in this order, and its next read rolls the recency
+/// tick over.
+#[track_caller]
+fn two_entries_before_rollover() -> (ShieldedStore<Origin>, [u8; DIGEST_LEN]) {
     let mut c = cfg(ShieldMode::Retain);
     c.retain_max_entries = 2;
     c.retain_max_bytes = 128;
     let s = ShieldedStore::new(Origin::new(true), c);
     let d = s.inner.plant(b"a", 1000);
-    let get = |offset| {
-        assert_eq!(
-            block_on(s.get_bin_range(&d, offset, 64)),
-            Ok(extent_bytes(&lock(&s.inner.bins)[&d], offset, 64).to_vec())
-        );
-    };
-    get(64);
-    get(0);
+    assert_reads_64(&s, &d, 64);
+    assert_reads_64(&s, &d, 0);
     lock(&s.table).tick = u64::MAX;
-    get(128);
-    get(0);
+    (s, d)
+}
+
+#[test]
+fn recency_rollover_preserves_both_retention_limits() {
+    let (s, d) = two_entries_before_rollover();
+    assert_reads_64(&s, &d, 128);
+    assert_reads_64(&s, &d, 0);
     assert_eq!(s.stats().hits, 1);
-    get(64);
+    assert_reads_64(&s, &d, 64);
     assert_eq!(s.stats().origin_reads, 4);
     assert_eq!(
         (s.stats().resident_entries, s.stats().resident_bytes),
@@ -657,24 +669,11 @@ fn recency_rollover_preserves_both_retention_limits() {
 
 #[test]
 fn recency_rollover_keeps_the_order_for_the_next_eviction() {
-    let mut c = cfg(ShieldMode::Retain);
-    c.retain_max_entries = 2;
-    c.retain_max_bytes = 128;
-    let s = ShieldedStore::new(Origin::new(true), c);
-    let d = s.inner.plant(b"a", 1000);
-    let get = |offset| {
-        assert_eq!(
-            block_on(s.get_bin_range(&d, offset, 64)),
-            Ok(extent_bytes(&lock(&s.inner.bins)[&d], offset, 64).to_vec())
-        );
-    };
-    get(64);
-    get(0);
-    lock(&s.table).tick = u64::MAX;
+    let (s, d) = two_entries_before_rollover();
     // 128 arrives after the rollover, so 0 is now the least recent.
-    get(128);
-    get(192);
-    get(128);
+    assert_reads_64(&s, &d, 128);
+    assert_reads_64(&s, &d, 192);
+    assert_reads_64(&s, &d, 128);
     assert_eq!((s.stats().hits, s.stats().origin_reads), (1, 4));
 }
 
@@ -998,13 +997,7 @@ fn ceiling_is_never_exceeded_by_concurrent_hits_waiters_and_fills() {
             .collect();
     }
     let st = s.stats();
-    assert_eq!(
-        s.budget
-            .as_ref()
-            .unwrap_or_else(|| panic!("missing budget"))
-            .ceiling,
-        ceiling
-    );
+    assert_eq!(clone_budget(s).ceiling, ceiling);
     assert!(st.bypass_budget_full > 0, "{st:?}");
     assert!(
         st.hits > 0 && st.collapsed > 0 && st.verified_fills > 0,
@@ -1024,7 +1017,7 @@ fn ceiling_is_never_exceeded_by_concurrent_hits_waiters_and_fills() {
 fn hits_and_waiters_share_one_charged_buffer() {
     let (o, d) = planted();
     let want = lock(&o.bins)[&d][100..300].to_vec();
-    let s = ceilinged(o, &[(d, 100, 200)], 0, cfg(ShieldMode::Retain), 10_000);
+    let s = verified(o, &[(d, 100, 200)], 0);
     let mut leases: Vec<Lease> = drive(&s, (0..4).map(|_| lease(&s, &d, 100, 200)).collect())
         .into_iter()
         .map(|r| r.unwrap_or_else(|e| panic!("{e}")))
@@ -1437,10 +1430,7 @@ fn retained_leases_pin_a_full_ceiling_until_they_drop() {
         (
             full.charged_bytes,
             full.resident_bytes,
-            s.budget
-                .as_ref()
-                .unwrap_or_else(|| panic!("missing budget"))
-                .ceiling
+            clone_budget(&s).ceiling
         ),
         (400, 400, 400)
     );
@@ -1793,6 +1783,15 @@ fn delivery_body(
         .unwrap_or_else(|e| panic!("{e}"))
 }
 
+/// Returns the delivery's pin, or panics if the delivery owns its bytes.
+#[track_caller]
+pub(super) fn expect_pin(delivery: Delivery) -> DeliveryPin {
+    let Ok(pin) = delivery.try_into_pin() else {
+        panic!("expected a delivery pin");
+    };
+    pin
+}
+
 /// The frames are already retained. Start one thread per borrower so
 /// first-owner admission can race without depending on a fill or a wakeup.
 fn race_delivery_bodies(
@@ -1836,13 +1835,7 @@ fn concurrent_borrowers_of_one_allocation_share_its_last_pin_slot() {
         DELIVERY_BYTES,
         "four concurrent borrowers charge one delivery pin"
     );
-    let mut pins: Vec<_> = bodies
-        .into_iter()
-        .map(|body| {
-            body.try_into_pin()
-                .unwrap_or_else(|_| panic!("expected a delivery pin"))
-        })
-        .collect();
+    let mut pins: Vec<_> = bodies.into_iter().map(|body| expect_pin(body)).collect();
     for pin in &pins {
         assert_eq!(pin.as_ref().as_ptr(), retained.bytes().as_ptr());
     }
@@ -1873,9 +1866,7 @@ fn concurrent_borrowers_of_one_allocation_share_its_last_pin_slot() {
     );
     assert_eq!(retained.bytes(), expected);
 
-    let reacquired = delivery_body(&store, &digest, 0)
-        .try_into_pin()
-        .unwrap_or_else(|_| panic!("expected a delivery pin"));
+    let reacquired = expect_pin(delivery_body(&store, &digest, 0));
     assert_eq!(reacquired.as_ref().as_ptr(), retained.bytes().as_ptr());
     assert_eq!(store.stats().delivery_pinned_bytes(), DELIVERY_BYTES);
     drop(reacquired);
@@ -2046,9 +2037,7 @@ fn eviction_and_refill_of_a_pinned_key_charge_distinct_allocations() {
         .memory_ceiling(3 * DELIVERY_BYTES)
         .delivery_pin_cap(DELIVERY_BYTES)
         .build();
-    let old = delivery_body(&store, &digest, 0)
-        .try_into_pin()
-        .unwrap_or_else(|_| panic!("expected a delivery pin"));
+    let old = expect_pin(delivery_body(&store, &digest, 0));
     let expected = lock(&store.inner.bins)[&digest][..delivery_len()].to_vec();
     assert_eq!(old.as_ref(), expected);
     // A different retained extent displaces the first. Only delivery
@@ -2080,9 +2069,7 @@ fn eviction_and_refill_of_a_pinned_key_charge_distinct_allocations() {
     drop(old);
     assert_eq!(store.stats().charged_bytes(), DELIVERY_BYTES);
     assert_eq!(store.stats().delivery_pinned_bytes(), 0);
-    let replacement = delivery_body(&store, &digest, 0)
-        .try_into_pin()
-        .unwrap_or_else(|_| panic!("expected a delivery pin"));
+    let replacement = expect_pin(delivery_body(&store, &digest, 0));
     assert_eq!(replacement.as_ref(), expected);
     assert_ne!(replacement.as_ref().as_ptr(), copied.as_ptr());
     assert_eq!(store.stats().delivery_pinned_bytes(), DELIVERY_BYTES);
@@ -2195,14 +2182,8 @@ fn collapsed_delivery_and_leader_share_a_pin_without_retention() {
         .build();
     let (leader, waiter) = parked_deliveries(&store, &digest);
     store.inner.gate.open();
-    let first = block_on(leader)
-        .unwrap_or_else(|e| panic!("{e}"))
-        .try_into_pin()
-        .unwrap_or_else(|_| panic!("expected a delivery pin"));
-    let second = block_on(waiter)
-        .unwrap_or_else(|e| panic!("{e}"))
-        .try_into_pin()
-        .unwrap_or_else(|_| panic!("expected a delivery pin"));
+    let first = expect_pin(block_on(leader).unwrap_or_else(|e| panic!("{e}")));
+    let second = expect_pin(block_on(waiter).unwrap_or_else(|e| panic!("{e}")));
     assert_eq!(first.as_ref().as_ptr(), second.as_ref().as_ptr());
     assert_eq!(store.stats().collapsed(), 1);
     assert_eq!(store.stats().origin_reads(), 1);

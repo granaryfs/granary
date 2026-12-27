@@ -6,11 +6,10 @@ use crate::codec::{CodecError, GrainCodec};
 use crate::crypto::{HeadError, SigningKey, TrustedKeys, draft, signed_root};
 use crate::shield::{
     ShieldMode, lock,
-    tests::{Origin, ReadFault, block_on, cfg, clone_budget},
+    tests::{Origin, ReadFault, block_on, cfg, clone_budget, expect_pin},
 };
-use granary_core::binfmt::{
-    FRAME_HEADER_LEN, PackedFrame, decode_bin, encode_bin, encode_frame_header,
-};
+use crate::verify::tests::honest_bin;
+use granary_core::binfmt::{FRAME_HEADER_LEN, decode_bin, encode_frame_header};
 use granary_core::binmap::{ShardEntry, encode_bin_table, encode_binmap_index, encode_shard};
 use granary_core::binstore::BinStore;
 use granary_core::encoding::DecodeError;
@@ -131,14 +130,7 @@ fn release_with_nodes(
 ) -> Release {
     let mut origin = Origin::new(true);
     let manifest_root = GrainId::of(if seq == 1 { first } else { second });
-    let mut codec = GrainCodec::new().unwrap_or_else(|e| panic!("{e}"));
-    let frames = [SHARED, OLD, NEW, first, second].map(|grain| PackedFrame {
-        id: GrainId::of(grain),
-        frame: codec
-            .compress_grain(grain)
-            .unwrap_or_else(|e| panic!("{e}")),
-    });
-    let bin = encode_bin(&frames).unwrap_or_else(|e| panic!("{e}"));
+    let bin = honest_bin(&[SHARED, OLD, NEW, first, second].map(<[u8]>::to_vec));
     let digest = *GrainId::of(&bin).digest();
     let index = decode_bin(&bin).unwrap_or_else(|e| panic!("{e}"));
     lock(&origin.bins).insert(digest, bin);
@@ -382,9 +374,7 @@ fn an_old_release_delivery_owner_outlives_its_store_and_releases_both_charges() 
             .unwrap_or_else(|e| panic!("{e}"))
     };
     let old_bytes = read(&one, old_only);
-    let old = body(&one, common)
-        .try_into_pin()
-        .unwrap_or_else(|_| panic!("expected a delivery pin"));
+    let old = expect_pin(body(&one, common));
     let budget = clone_budget(&one);
     assert_eq!(one.stats().charged_bytes(), bytes + u64::from(old_only.len));
 
@@ -397,9 +387,7 @@ fn an_old_release_delivery_owner_outlives_its_store_and_releases_both_charges() 
     assert_eq!(two.stats().native_bytes(), u64::from(old_only.len));
     assert_eq!(two.stats().charged_bytes(), 0);
     assert_eq!(two.stats().delivery_pinned_bytes(), 0);
-    let fresh = body(&two, common)
-        .try_into_pin()
-        .unwrap_or_else(|_| panic!("expected a delivery pin"));
+    let fresh = expect_pin(body(&two, common));
     assert_ne!(old.as_ref().as_ptr(), fresh.as_ref().as_ptr());
     let filled = two.stats();
     assert_eq!(
