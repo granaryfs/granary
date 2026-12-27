@@ -23,7 +23,7 @@
 //! `NoPinsRemedy::MountHasNoSecondRoute`.
 //! In the crate root, `cmd_mount_gran` forwards to `cmd_mount_gran_with_support`.
 //! That dispatch writes the `mount.gran` usage diagnostic on parse failure.
-// @file-disposition-lines: 5410
+// @file-disposition-lines: 5404
 // @file-disposition: SPLIT — The kernel's mount table is a second subject and lives in attach/mount_table.rs, whose one production reach back into this file is MountPreflightError. WHAT REMAINS THE SUBJECT HERE is the attachment LIFECYCLE — parsing, preflight, attachment, shutdown and detachment, whose ORDERING decides whether an attachment is stranded, an unrelated filesystem is detached, or shutdown is misreported. The mount_table child holds the OBSERVATION and this file holds the POLICY: TargetRows reports what the kernel's rows say, and umount_preflight_verdict and umount_postcheck_verdict decide what that permits, deliberately disagreeing about AllGran. The stop_signals child owns SIGHUP, SIGINT and SIGTERM from the start of the command, says which coordinator gets them, and lets a SIGINT or SIGTERM end a wait for a mount helper that hangs. The control child owns endpoint custody, authenticated wire exchange and bounded result delivery. This file owns control startup, coordinator ordering, outcome classification and command policy. The evidence functions live in the children and their callers, which fix the ordering, stay in this file. check-file-dispositions.sh reads this directive at EVERY size, and the line-count assertion above is the half it can check; the subject sentences here are maintained by hand, because whether they are true is not a machine question.
 
 use std::borrow::Cow;
@@ -3132,19 +3132,13 @@ fn configured_mount(
             report(format_args!("gran mount: {error}"));
             MountRefusal::ConfiguredName
         })?;
-    let loaded = cards.load(&name);
-    let skipped = match &loaded {
-        Ok(loaded) => loaded.skipped.as_slice(),
-        Err(granary_client::VolumeCardError::SharedKey { skipped, .. }) => skipped.as_slice(),
-        Err(_) => &[],
-    };
-    for warning in skipped {
-        report(format_args!("gran mount: warning: {warning}"));
-    }
-    let loaded = loaded.map_err(|error| {
-        report(format_args!("gran mount: {error}"));
-        MountRefusal::ConfiguredVolume
-    })?;
+    let loaded = crate::command::card::load_configured(cards, &name, "gran mount", report)
+        .map_err(|error| {
+            report(format_args!(
+                "gran mount: {error}. Run gran check cards {name}"
+            ));
+            MountRefusal::ConfiguredVolume
+        })?;
     let mountpoint = match mountpoint {
         Some(path) => path.to_owned(),
         None if euid == 0 => Path::new("/gran").join(name.to_string()),

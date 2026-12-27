@@ -138,7 +138,7 @@ pub(super) fn mount_has_option(name: &str) -> bool {
         .is_some_and(|mount| mount.options.iter().any(|&(option, _)| option == name))
 }
 
-pub(super) const REFUSES_LOGGING: &[&str] = &["addon", "card", "overlay", "profile"];
+pub(super) const REFUSES_LOGGING: &[&str] = &["addon", "card", "check", "overlay", "profile"];
 
 const COMMANDS: &[Command] = &[
     Command::new(
@@ -252,6 +252,20 @@ const COMMANDS: &[Command] = &[
              \n\
              Run 'gran card new --help'.",
             "Write connection cards",
+            &[],
+            &[],
+        )
+    },
+    Command {
+        children: Some(CHECK_COMMANDS),
+        ..Command::new(
+            "check",
+            "gran check <command>\n\
+             \n\
+             \x20  cards  Check one configured volume card or all system cards\n\
+             \n\
+             Run 'gran check cards --help'.",
+            "Check newly installed volume cards before mounting again",
             &[],
             &[],
         )
@@ -391,6 +405,14 @@ const CARD_COMMANDS: &[Command] = &[Command::new(
         ("--instance-id", Word),
         ("--name", Word),
     ],
+    &[Word],
+)];
+
+const CHECK_COMMANDS: &[Command] = &[Command::new(
+    "cards",
+    card::CHECK_HELP,
+    "Check one configured volume card or all system cards",
+    &[],
     &[Word],
 )];
 

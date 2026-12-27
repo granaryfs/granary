@@ -762,22 +762,87 @@ fn an_unlisted_directory_is_reported_and_volumes_is_required() {
         ),
         "{error:?}"
     );
+
+    let checked = while_mode(&other_card, 0o000, || machine.cards().check()).unwrap();
+    assert_eq!(checked.card_count, 1);
+    assert!(matches!(
+        checked.refused.as_slice(),
+        [VolumeCardError::Unreadable { path, source }]
+            if *path == other_card && source.kind() == io::ErrorKind::PermissionDenied
+    ));
+    let checked = while_mode(&other_dir, 0o311, || machine.cards().check()).unwrap();
+    assert_eq!(checked.card_count, 1);
+    assert!(matches!(
+        checked.refused.as_slice(),
+        [VolumeCardError::Unreadable { path, source }]
+            if *path == other_dir && source.kind() == io::ErrorKind::PermissionDenied
+    ));
+    assert!(matches!(
+        while_mode(&volumes, 0o311, || machine.cards().check()),
+        Err(VolumeCardError::Unreadable { path, source })
+            if path == volumes && source.kind() == io::ErrorKind::PermissionDenied
+    ));
+}
+
+/// An all-card check reports each bad entry and leaves nested entries alone.
+#[test]
+fn checks_one_level_and_continues_after_refusals() {
+    let machine = Machine::new();
+    let bad = machine.install_bytes("a.example", "damaged", b"grancard-v1");
+    let bad_name = machine.install_bytes("a.example", "T\x1b\n", b"");
+    let bad_org = machine.install_bytes("Bad.example", "tools", b"");
+    let org_link = machine.path("c.example");
+    symlink(&machine.path("example.com"), &org_link);
+    let card_link = machine.path("a.example/link.card");
+    symlink(&bad, &card_link);
+    let note = machine.path("README");
+    write(&note, b"");
+    let nested = machine.path("a.example/nested");
+    public_dir(&nested);
+    write(&nested.join("hidden.card"), b"");
+
+    let checked = machine.cards().check().unwrap();
+    assert_eq!(checked.card_count, 1);
+    assert!(checked.shared_keys.is_empty());
+    assert_eq!(checked.ignored, [note, nested]);
+    assert!(
+        matches!(
+            checked.refused.as_slice(),
+            [
+                VolumeCardError::InvalidName { path: org, .. },
+                VolumeCardError::InvalidName { path: name, .. },
+                VolumeCardError::InvalidCard { path: card, .. },
+                VolumeCardError::Unsafe { path: link, .. },
+                VolumeCardError::Unsafe { path: directory, .. },
+            ] if org == bad_org.parent().unwrap() && *name == bad_name && *card == bad
+                && *link == card_link && *directory == org_link
+        ),
+        "{checked:?}"
+    );
+    assert!(checked.refused[1].to_string().contains(r"T\x1b\x0a.card"));
 }
 
 #[test]
 fn compares_three_hundred_cards_in_several_organizations() {
     let machine = Machine::new();
     let organizations = ["eng.example.com", "example.org", "xn--bcher-kva.example"];
+    let mut paths = Vec::new();
     for organization in organizations {
         for index in 0..100 {
             let volume = format!("volume-{index}");
-            machine.install(
+            paths.push(machine.install(
                 organization,
                 &volume,
                 &other_key(card(organization, &volume)),
-            );
+            ));
         }
     }
+    paths.sort_unstable();
+    let checked = machine.cards().check().unwrap();
+    assert_eq!(checked.card_count, 301);
+    assert!(checked.refused.is_empty() && checked.ignored.is_empty());
+    assert_eq!(checked.shared_keys.len(), 1);
+    assert_eq!(checked.shared_keys[0].paths, paths);
     assert!(machine.skipped().is_empty());
 
     // The last card in the order of the search still counts.

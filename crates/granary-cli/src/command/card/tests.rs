@@ -3,12 +3,158 @@
 
 #![cfg(test)]
 
+use std::cell::RefCell;
 use std::os::unix::ffi::OsStringExt as _;
 
 use super::*;
 use crate::tests::{FailsAfter, ScratchDir, install_mount_card, tainted_only};
 use granary_core::secure_random::EntropyUnavailable;
 use granary_net::{config::render_tls_pin, connection_card::fixtures::fixture};
+
+/// Capture the check's exit status and diagnostic lines.
+fn run_check(
+    args: &[OsString],
+    cards: &VolumeCards,
+    credentials: &ProcessCredentials,
+) -> (ExitCode, Vec<String>) {
+    let messages = RefCell::new(Vec::new());
+    let exit = check_cards(args, cards, credentials, &|message| {
+        messages.borrow_mut().push(message.to_string());
+    });
+    (exit, messages.into_inner())
+}
+
+/// The command distinguishes a missing or empty store from clean and conflicting cards.
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the fixture creates directories and non-card entries in its own scratch tree"
+)]
+fn check_all_cards_reports_empty_clean_and_shared_key_outcomes() {
+    use std::fs;
+
+    let scratch = ScratchDir::new();
+    let credentials = process_credentials();
+    let cards = VolumeCards::new(scratch.0.clone(), credentials.euid);
+    let check = || {
+        let (exit, messages) = run_check(&[], &cards, &credentials);
+        (exit, messages.join("\n"))
+    };
+    let (exit, messages) = check();
+    assert_eq!(exit, ExitCode::FAILURE);
+    assert!(
+        messages.contains("nothing to check") && messages.contains("not found"),
+        "{messages}"
+    );
+
+    let volumes = scratch.0.join("granary/volumes");
+    fs::create_dir_all(&volumes).unwrap();
+    fs::write(volumes.join("notes\n\x1b"), "").unwrap();
+    let (exit, messages) = check();
+    assert_eq!(exit, ExitCode::FAILURE);
+    assert!(
+        messages.contains(&format!(
+            "nothing to check in {},",
+            escaped_card_path(&volumes)
+        )),
+        "{messages}"
+    );
+    assert!(
+        messages.contains(r"notes\x0a\x1b: ignored entry"),
+        "{messages}"
+    );
+    assert!(!messages.contains('\x1b'), "{messages}");
+
+    let (_, encoded) = install_mount_card(&scratch.0, "example.com/tools", |_| {});
+    let (exit, messages) = check();
+    assert_eq!(exit, ExitCode::SUCCESS);
+    assert!(messages.contains("checked 1 card"), "{messages}");
+    assert!(messages.contains("warning:"), "{messages}");
+
+    install_mount_card(&scratch.0, "example.org/tools", |_| {});
+    let (exit, messages) = check();
+    assert_eq!(exit, ExitCode::FAILURE);
+    for expected in [
+        "example.com/tools.card",
+        "example.org/tools.card",
+        "publisher key fingerprint 21fe 31df a154 a261 626b f854 046f d227 1b7b ed4b 6abe 45aa 5887 7ef4 7f97 21b9",
+        "Replace the named cards",
+    ] {
+        assert!(messages.contains(expected), "{messages}");
+    }
+    assert!(!messages.contains(&encoded), "{messages}");
+
+    fs::write(volumes.join("example.com/wrong\n\x1b.card"), "").unwrap();
+    let (exit, messages) = check();
+    assert_eq!(exit, ExitCode::FAILURE);
+    assert!(messages.contains(r"wrong\x0a\x1b.card:"), "{messages}");
+    assert!(!messages.contains('\x1b'), "{messages}");
+}
+
+/// The all-card check refuses an uppercase suffix even beside a valid lowercase card.
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the fixture renames and links a card in its own scratch tree"
+)]
+fn check_all_cards_refuses_an_uppercase_suffix() {
+    use std::fs;
+
+    let scratch = ScratchDir::new();
+    let (cards, _) = install_mount_card(&scratch.0, "example.com/tools", |_| {});
+    let lower = scratch.0.join("granary/volumes/example.com/tools.card");
+    let upper = lower.with_extension("CARD");
+    let staged = lower.with_extension("new");
+    // The intermediate name also works on a case-insensitive filesystem.
+    fs::rename(&lower, &staged).unwrap();
+    fs::rename(&staged, &upper).unwrap();
+
+    let credentials = process_credentials();
+    let check = |card_count| {
+        let (exit, messages) = run_check(&[], &cards, &credentials);
+        let messages = messages.join("\n");
+        assert_eq!(exit, ExitCode::FAILURE, "{messages}");
+        assert!(
+            messages.contains("tools.CARD: the file name must end in .card"),
+            "{messages}"
+        );
+        assert!(
+            messages.ends_with("rename the file and run gran check cards"),
+            "{messages}"
+        );
+        assert_eq!(cards.check().unwrap().card_count, card_count);
+    };
+    check(0);
+    match fs::hard_link(&upper, &lower) {
+        Ok(()) => check(1),
+        // A case-insensitive filesystem cannot hold both names.
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => panic!("link the lowercase card: {error}"),
+    }
+}
+
+/// Set-ID admission refuses both forms even with an otherwise usable card.
+#[test]
+fn check_cards_refuses_set_id() {
+    let scratch = ScratchDir::new();
+    let (cards, _) = install_mount_card(&scratch.0, "example.com/tools", |_| {});
+    for (args, retry) in [
+        (&[][..], "gran check cards"),
+        (
+            &["example.com/tools".into()][..],
+            "gran check cards example.com/tools",
+        ),
+    ] {
+        let (status, messages) = run_check(args, &cards, &tainted_only());
+        assert_eq!(status, ExitCode::FAILURE);
+        assert_eq!(
+            messages,
+            [format!(
+                "gran check cards: set-ID execution is unsupported; refusing: platform set-ID taint probe returned set_id_tainted=true. Use an ordinary installation to run {retry}"
+            )]
+        );
+    }
+}
 
 /// The rows of `tests/card_new.rs` cannot hold such values.
 #[test]

@@ -64,6 +64,11 @@ impl CardDirectory {
         open_child(&self.directory, &self.path, name, self.owner, at::directory)
     }
 
+    /// The path of this open directory, for messages.
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// The path of the entry `name`, for messages.
     pub(crate) fn path_of(&self, name: &OsStr) -> PathBuf {
         self.path.join(name)
@@ -71,10 +76,21 @@ impl CardDirectory {
 
     /// The names of all entries, sorted. The directory must be open for listing.
     pub(crate) fn names(&self) -> Result<Vec<OsString>, VolumeCardError> {
-        let mut names =
-            at::names(&self.directory).map_err(|error| unreadable(&self.path, error))?;
+        let (names, error) = self.names_with_error();
+        error.map_or(Ok(names), Err)
+    }
+
+    /// Return the sorted names seen before the end of the directory or a listing failure.
+    pub(crate) fn names_with_error(&self) -> (Vec<OsString>, Option<VolumeCardError>) {
+        let mut names = Vec::new();
+        let result = at::entry_names(&self.directory).and_then(|mut entries| {
+            entries.try_for_each(|entry| entry.map(|name| names.push(name)))
+        });
         names.sort_unstable();
-        Ok(names)
+        (
+            names,
+            result.err().map(|error| unreadable(&self.path, error)),
+        )
     }
 
     /// Read at most `limit + 1` names from this checked directory.
