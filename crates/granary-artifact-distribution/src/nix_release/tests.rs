@@ -13,22 +13,19 @@ use super::store_path::StoreBasename;
 
 mod cache_fixture;
 mod publication_report;
-mod scratch;
 mod signing_seed;
 
-// Register these once here because the binary tests also include their subjects.
+// Register this once here because a binary test also includes its subject.
 #[path = "cache_url/tests.rs"]
 mod cache_url_tests;
-#[path = "tests/scratch/tests.rs"]
-mod scratch_tests;
 
+pub(super) use crate::scratch::Scratch;
 pub(super) use cache_fixture::{
     KEY, NAME, NAR_HASH, NAR_PATH, NARINFO, fake_nix_copy, narinfo, narinfo_text, populate_cache,
     signed_narinfo, trusted_public_key,
 };
 use cache_fixture::{NAR_BYTES, NAR_SRI};
 pub(super) use publication_report::publication_report;
-pub(super) use scratch::Scratch;
 pub(super) use signing_seed::{PUBLISHER, matching_seed};
 
 #[track_caller]

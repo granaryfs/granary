@@ -4,7 +4,7 @@
 use std::fs;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::Scratch;
+use crate::scratch::Scratch;
 
 #[test]
 fn scratch_retries_an_existing_directory() {

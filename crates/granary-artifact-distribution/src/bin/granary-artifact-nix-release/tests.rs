@@ -9,7 +9,7 @@ use nix::sys::signal::{Signal, raise};
 
 #[path = "../../nix_release/tests/publication_report.rs"]
 mod publication_report;
-#[path = "../../nix_release/tests/scratch.rs"]
+#[path = "../../scratch.rs"]
 mod scratch;
 #[path = "../../nix_release/tests/signing_seed.rs"]
 mod signing_seed;

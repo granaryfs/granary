@@ -32,6 +32,6 @@ unsupported envelope versions and rules before admission.
 Receipts are local JSON files registered once per ID. The admin executable
 rejects conflicting roots at the same origin, volume, publisher and sequence.
 A selector is a separate, atomically replaced file keyed by scope, adapter and
-name. Its generation increments on each successful compare-and-swap. Use
+name. Its `revision` increments on each successful compare-and-swap. Use
 unique scopes for separate access policies and distinct receipt IDs for
 every pinned release. This format is provisional.
