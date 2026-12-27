@@ -13,15 +13,14 @@ from pathlib import Path
 import re
 import runpy
 import secrets
-import stat
 import subprocess
 import sys
 import tempfile
 
 lab = runpy.run_path(str(Path(__file__).with_name("artifact-gateway-lab.py")))
-require, run, process, wait_for, identity, own, json_file, sha, file_hash = (
+require, run, process, wait_for, identity, own, json_file, sha, file_hash, mount_id = (
     lab[name] for name in ("require", "run", "process", "wait_for", "identity", "own",
-                          "json_file", "sha", "file_hash")
+                          "json_file", "sha", "file_hash", "mount_id")
 )
 EDGE, OPERATOR, ASSET = (lab[name] for name in ("EDGE", "OPERATOR", "ASSET"))
 
@@ -36,18 +35,6 @@ class Mounted:
 
 class PinMismatch(RuntimeError):
     pass
-
-
-def mount_id(path):
-    query = subprocess.run(
-        ["findmnt", "--noheadings", "--nocanonicalize", "--output", "ID",
-         "--mountpoint", path], capture_output=True, text=True, timeout=5,
-    )
-    if query.returncode == 1 and not query.stdout and not query.stderr:
-        return None
-    require(query.returncode == 0, f"mount lookup failed for {path}: {query.stderr}")
-    mount, = query.stdout.split()
-    return mount
 
 
 @contextmanager
@@ -83,22 +70,16 @@ def bind_verified(source, target, expected, content_sha256):
     probe, _ = run("sha256sum", source.path / ASSET).decode().split(maxsplit=1)
     require(probe == content_sha256, "verified source probe hash mismatch")
     require(mount_id(source.path) == source.mount_id, "source mount changed during readiness probe")
-    run("mount", "--bind", source.path, target)
-    try:
-        run("mount", "-o", "remount,bind,ro", target)
+    with lab["read_only_bind"](source.path, target):
         bound = target.stat()
         require(mount_id(source.path) == source.mount_id
                 and (backing.st_dev, backing.st_ino) == (bound.st_dev, bound.st_ino),
                 "serving bind does not refer to the verified mount")
         yield
-    finally:
-        run("umount", target)
 
 
 def setup_routes(args, work, bundle, cert, key, targets, receipts, port, sock):
-    caddy = work / "caddy"
-    caddy.write_bytes(args.caddy.read_bytes())
-    caddy.chmod(0o755)
+    caddy = lab["install_caddy"](args, work)
     own(key, EDGE, 0o400)
     cert.chmod(0o444)
     config = work / "Caddyfile"
@@ -126,12 +107,7 @@ https://localhost:{port} {{
 
 
 def lifecycle(args, work, private, bundle, cert, key, conn, receipts, payloads):
-    catalog = work / "catalog"
-    catalog.mkdir()
-    own(catalog, OPERATOR, 0o750)
-    subdir = catalog / "receipts"
-    subdir.mkdir()
-    own(subdir, OPERATOR, 0o2750)
+    catalog = lab["create_catalog"](work)
     admin = [*identity(OPERATOR), bundle / "bin/granary-artifact-admin"]
     for label, receipt in receipts.items():
         source = work / f"{label}.json"
@@ -175,14 +151,9 @@ def lifecycle(args, work, private, bundle, cert, key, conn, receipts, payloads):
         cases.append({"case": case, "release": release, "http": int(status),
                       "body_sha256": sha(body) if body else None})
 
-    @contextmanager
-    def gateway(read_only, label):
-        lab["clear_stale_socket"](sock)
-        log = args.results / f"gateway-{label}.log"
-        with process([*identity(EDGE), bundle / "bin/granary-artifact-gateway",
-                      read_only, policy, sock], log, environment) as child:
-            wait_for(child, lambda: sock.is_socket() and stat.S_IMODE(sock.stat().st_mode) == 0o600, log)
-            yield child
+    def serving(read_only, stage):
+        return lab["gateway"](bundle, read_only, policy, sock,
+                              args.results / f"gateway-{stage}.log", environment)
 
     a, b = receipts["a"], receipts["b"]
     view_a, view_b = targets["a"], targets["b"]
@@ -190,9 +161,7 @@ def lifecycle(args, work, private, bundle, cert, key, conn, receipts, payloads):
     edge_log = args.results / "caddy-deployment.log"
     read_only = work / "catalog-ro"
     read_only.mkdir()
-    run("mount", "--bind", catalog, read_only)
-    try:
-        run("mount", "-o", "remount,bind,ro", read_only)
+    with lab["read_only_bind"](catalog, read_only):
         with ExitStack() as states:
             edge = states.enter_context(process(caddy, edge_log, environment))
             wait_for(edge, lambda: "serving initial configuration" in edge_log.read_text(), edge_log)
@@ -201,7 +170,7 @@ def lifecycle(args, work, private, bundle, cert, key, conn, receipts, payloads):
             )
             binds_a = states.enter_context(ExitStack())
             binds_a.enter_context(bind_verified(source_a, view_a, a["root"], hash_a))
-            auth = states.enter_context(gateway(read_only, "first"))
+            auth = states.enter_context(serving(read_only, "first"))
             get("verified A is ready", "a", (200,), expected=payloads["a"])
 
             run("umount", input_path)
@@ -247,11 +216,9 @@ def lifecycle(args, work, private, bundle, cert, key, conn, receipts, payloads):
             auth.wait(timeout=5)
             get("gateway crash denies A", "a", (502,))
             get("gateway crash denies B", "b", (502,))
-            states.enter_context(gateway(read_only, "restarted"))
+            states.enter_context(serving(read_only, "restarted"))
             get("verified A after auth restart", "a", (200,), expected=payloads["a"])
             get("verified B after auth restart", "b", (200,), expected=payloads["b"])
-    finally:
-        run("umount", read_only)
     return cases
 
 
@@ -273,9 +240,7 @@ def main():
         bundle.mkdir()
         run("tar", "-xzf", args.bundle, "-C", bundle)
         admin = bundle / "bin/granary-artifact-admin"
-        app_key, verifier = private / "asset-key.pem", private / "asset.pub"
-        run("openssl", "genpkey", "-algorithm", "Ed25519", "-out", app_key)
-        run("openssl", "pkey", "-in", app_key, "-pubout", "-out", verifier)
+        app_key, verifier = lab["asset_keys"](private)
         cert, key, fingerprint = lab["tls_keys"](work)
         with lab["origin"](args, work, private, cert, key, fingerprint) as conn:
             receipts, payloads = {}, {}

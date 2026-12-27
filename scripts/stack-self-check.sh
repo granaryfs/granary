@@ -11,6 +11,8 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 STACK_SCRIPT="$REPO_ROOT/scripts/stack.sh"
 CHECKS=0
+# Only the case that sets it searches another directory; ignore the caller's value.
+EXTRA_PATH=
 
 pass() {
   CHECKS=$((CHECKS + 1))
@@ -327,11 +329,12 @@ printf 'partial tree\n' > "$SCRATCH/source-fail/payload"
 chmod 0644 "$SCRATCH/source-a/payload"
 chmod 0755 "$SCRATCH/source-b/payload"
 
+# EXTRA_PATH, if set, names a directory to search ahead of fake-bin.
 fixture_stack() {
   local run_trace="${RUN_TRACE:-$TRACE}"
   mkdir -p "$run_trace"
   env \
-    PATH="$FIXTURE_REPO/fake-bin:$PATH" \
+    PATH="${EXTRA_PATH:+$EXTRA_PATH:}$FIXTURE_REPO/fake-bin:$PATH" \
     GRANARY_SELFTEST_TRACE_DIR="$run_trace" \
     GRANARY_SELFTEST_PUBLISH_FAIL="${GRANARY_SELFTEST_PUBLISH_FAIL:-0}" \
     GRANARY_SELFTEST_MINIO_STOP_LIES="${GRANARY_SELFTEST_MINIO_STOP_LIES:-0}" \
@@ -364,54 +367,6 @@ run_stop() {
   local state_dir="$1" out_file="$2" err_file="$3"
   set +e
   fixture_stack \
-    "$FIXTURE_REPO/scripts/stack.sh" stop \
-    --state-dir "$state_dir" > "$out_file" 2> "$err_file"
-  RUN_RC=$?
-  set -e
-}
-
-# Same as fixture_stack, but with an EXTRA directory prepended ahead of
-# fake-bin -- used only by the A1 race case below, whose fake ps must
-# shadow the ordinary fixture ps.
-fixture_stack_extra_path() {
-  local extra_path="$1"
-  shift
-  local run_trace="${RUN_TRACE:-$TRACE}"
-  mkdir -p "$run_trace"
-  env \
-    PATH="$extra_path:$FIXTURE_REPO/fake-bin:$PATH" \
-    GRANARY_SELFTEST_TRACE_DIR="$run_trace" \
-    GRANARY_SELFTEST_PUBLISH_FAIL="${GRANARY_SELFTEST_PUBLISH_FAIL:-0}" \
-    GRANARY_SELFTEST_MINIO_STOP_LIES="${GRANARY_SELFTEST_MINIO_STOP_LIES:-0}" \
-    GRANARY_SELFTEST_PS_FAIL="${GRANARY_SELFTEST_PS_FAIL:-0}" \
-    GRANARY_STORE= \
-    GRANARY_STORE_BUCKET= \
-    GRANARY_STORE_ENDPOINT= \
-    GRANARY_STORE_REGION= \
-    AWS_ACCESS_KEY_ID= \
-    AWS_SECRET_ACCESS_KEY= \
-    GRANARY_LISTEN= \
-    GRANARY_TLS_CERT= \
-    GRANARY_TLS_KEY= \
-    GRANARY_ALLOW_UNAUTHENTICATED_WRITES= \
-    "$@"
-}
-
-run_start_extra_path() {
-  local extra_path="$1" source_dir="$2" volume="$3" state_dir="$4" env_file="$5" err_file="$6"
-  set +e
-  fixture_stack_extra_path "$extra_path" \
-    "$FIXTURE_REPO/scripts/stack.sh" start \
-    --source-dir "$source_dir" --volume "$volume" --state-dir "$state_dir" \
-    > "$env_file" 2> "$err_file"
-  RUN_RC=$?
-  set -e
-}
-
-run_stop_extra_path() {
-  local extra_path="$1" state_dir="$2" out_file="$3" err_file="$4"
-  set +e
-  fixture_stack_extra_path "$extra_path" \
     "$FIXTURE_REPO/scripts/stack.sh" stop \
     --state-dir "$state_dir" > "$out_file" 2> "$err_file"
   RUN_RC=$?
@@ -957,7 +912,7 @@ A1RACE_MARKER="$SCRATCH/a1-race-fired"
 rm -f "$A1RACE_MARKER"
 GRANARY_SELFTEST_PS_RACE_KILL_PID="$A1RACE_MINIO" GRANARY_SELFTEST_PS_RACE_DELEGATE="$FIXTURE_REPO/fake-bin/ps" \
   GRANARY_SELFTEST_PS_RACE_MARKER="$A1RACE_MARKER" \
-  run_stop_extra_path "$FIXTURE_REPO/fake-bin-a1race" "$STATE_A1RACE" \
+  EXTRA_PATH="$FIXTURE_REPO/fake-bin-a1race" run_stop "$STATE_A1RACE" \
   "$SCRATCH/a1-race-stop.out" "$SCRATCH/a1-race-stop.err"
 if [ "$RUN_RC" -ne 0 ]; then
   echo "A1 race stop stderr:" >&2
