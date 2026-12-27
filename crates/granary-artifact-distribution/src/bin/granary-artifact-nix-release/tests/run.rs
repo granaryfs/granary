@@ -10,8 +10,10 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::time::Duration;
 
 use super::{
-    publication_report::publication_report, scratch::create_private_dir,
-    signing_seed::matching_seed, *,
+    publication_report::{PUBLICATION_ID, authority_report, publication_report, unlanded_report},
+    scratch::create_private_dir,
+    signing_seed::matching_seed,
+    *,
 };
 use crate::interrupts::tests::with_marker_observer;
 use granary_artifact_distribution::nix_release::release::DESCRIPTOR_FILE;
@@ -24,6 +26,9 @@ mod cache_url;
 
 #[path = "../../../nix_release/tests/scripted_nix.rs"]
 mod scripted_nix;
+
+#[cfg(target_os = "linux")]
+mod authority;
 
 use cache_fixture::{NAME, NAR_BYTES, fake_nix_copy, trusted_public_key};
 use cache_url::file_cache_url;
@@ -298,6 +303,7 @@ fn run_verifies_and_returns_the_published_receipt() {
     let mut fixture = ReleaseFixture::new(&dir.0, "exit 0");
     fixture.out = fixture.out.with_file_name("out #?%+");
     let release_dir = fixture.out.join("release");
+    let store_dir = fixture.out.join("store");
     let verified = std::cell::Cell::new(false);
     let mut replacing = flags();
     replacing.push("--replace".into());
@@ -311,12 +317,18 @@ fn run_verifies_and_returns_the_published_receipt() {
                 assert_eq!(out, fixture.out);
                 assert_eq!(*receipt, fixture.expected_receipt());
                 assert_eq!(plan.roots(), [StoreBasename::parse(NAME).unwrap()]);
-                assert_eq!(release.manifest_root(), GrainId::of(b"manifest root"));
-                assert_eq!(config.writer_dir, Path::new(WRITER_DIR));
+                assert_eq!(
+                    release.publication(),
+                    Publication {
+                        manifest_root: GrainId::of(b"manifest root"),
+                        id: None,
+                    }
+                );
+                assert_eq!(config.store_dir, fixture.out.join("store"));
                 assert_eq!(config.release_dir, release_dir);
                 assert_eq!(config.volume.as_str(), "release");
                 assert_eq!(config.key_seed, fixture.seed);
-                assert_eq!(config.publisher_key, PUBLISHER);
+                assert_eq!(config.publisher_keys.signing(), PUBLISHER);
                 assert_eq!(config.trusted_public_keys, [trusted_public_key()]);
                 Ok(None)
             },
@@ -329,20 +341,20 @@ fn run_verifies_and_returns_the_published_receipt() {
     let actual_args = fs::read(fixture.gran.with_extension("args")).unwrap();
     let expected_args: [&OsStr; 16] = [
         "publish".as_ref(),
-        Path::new(WRITER_DIR).as_os_str(),
+        store_dir.as_os_str(),
         release_dir.as_os_str(),
         "release".as_ref(),
         "--publish-mode".as_ref(),
         "legacy-server".as_ref(),
         "--key-seed".as_ref(),
         fixture.seed.as_os_str(),
-        "--json".as_ref(),
         "--endpoint".as_ref(),
         ENDPOINT.as_ref(),
         "--pin".as_ref(),
         PINS[0].as_ref(),
         "--pin".as_ref(),
         PINS[1].as_ref(),
+        "--json".as_ref(),
         "--replace".as_ref(),
     ];
     assert_eq!(
@@ -354,7 +366,166 @@ fn run_verifies_and_returns_the_published_receipt() {
             .collect::<Vec<_>>(),
         expected_args
     );
-    assert_receipt_fields(&fixture.read_report(), &fixture.expected_receipt());
+    fixture.assert_receipt();
+}
+
+/// Fills the store as gran does, and refuses a store another user could read.
+const FILL_STORE: &str = "test \"$(ls -ld \"$2\" | cut -c1-10)\" = drwx------ || exit 9
+mkdir \"$2/objects\" && : > \"$2/objects/grain\" || exit 9";
+
+/// The arguments of an authority release that trusts another key first.
+fn authority_args() -> Args {
+    let mut args = Args::parse(flags_with(&WRITER)).unwrap();
+    args.publisher_keys.insert(0, NEXT_PUBLISHER.into());
+    args
+}
+
+#[test]
+fn authority_release_writes_a_receipt_for_the_signing_key_and_removes_its_store() {
+    let dir = Scratch::new();
+    let root = GrainId::of(b"signed root").to_string();
+    let manifest = GrainId::of(b"manifest root").to_string();
+    let report = authority_report("release", 3, &root, &manifest, "none");
+    let fixture = ReleaseFixture::with_report(&dir.0, &report, FILL_STORE);
+    let store = fixture.out.join("store");
+
+    let receipt = fixture
+        .run_with_verifier(
+            authority_args(),
+            &Interrupts::default(),
+            |_, _, _, _, _, config| {
+                assert_eq!(config.publisher_keys.signing(), PUBLISHER);
+                assert!(store.join("objects/grain").is_file());
+                Ok(None)
+            },
+        )
+        .unwrap();
+
+    assert_eq!(receipt, fixture.expected_receipt());
+    let report = fixture.read_report();
+    fixture.assert_receipt();
+    assert_eq!(report["publication_id"], PUBLICATION_ID);
+    assert_eq!(report["publisher"], PUBLISHER);
+    assert_absent(&store);
+}
+
+#[test]
+fn authority_refusals_write_no_receipt_and_keep_the_store() {
+    let refused = |status, token| {
+        let answer = Some((status, token));
+        unlanded_report("release", "refused", answer, None, false)
+    };
+    let doubt = "The release may have landed";
+    for (report, finish, status, expected) in [
+        (
+            refused(413, "publish-work-limit"),
+            "exit 4",
+            "(exit 4: )",
+            "server_answer=\"publish-work-limit\"",
+        ),
+        (
+            refused(400, "invalid-candidate"),
+            "exit 4",
+            "(exit 4: )",
+            "server_answer=\"invalid-candidate\"",
+        ),
+        (
+            unlanded_report("release", "unresolved", None, None, true),
+            "exit 5",
+            "(exit 5: )",
+            doubt,
+        ),
+        (
+            refused(400, "invalid-candidate"),
+            PUBLISH_EXIT_BY_SIGNAL,
+            "(ended by a signal: )",
+            doubt,
+        ),
+        (
+            String::new(),
+            PUBLISH_EXIT_BY_SIGNAL,
+            "(ended by a signal: )",
+            doubt,
+        ),
+    ] {
+        let dir = Scratch::new();
+        let finish = format!("{FILL_STORE}\n{finish}");
+        let fixture = ReleaseFixture::with_report(&dir.0, &report, &finish);
+
+        let error = fixture
+            .run_with_verifier(
+                authority_args(),
+                &Interrupts::default(),
+                |_, _, _, _, _, _| panic!("mount started after a refusal"),
+            )
+            .unwrap_err();
+
+        assert!(error.contains(expected), "{error}");
+        assert!(error.contains(status), "{error}");
+        assert_eq!(
+            error.contains("nothing was published"),
+            expected != doubt,
+            "{error}"
+        );
+        assert_no_receipt(&fixture.out);
+        assert!(fixture.out.join("store/objects/grain").is_file());
+        assert!(fixture.out.join("publish.stdout").is_file());
+    }
+}
+
+#[test]
+fn a_receipt_that_could_not_be_synced_keeps_the_store() {
+    let dir = Scratch::new();
+    let fixture = ReleaseFixture::new(&dir.0, FILL_STORE);
+
+    let result = fixture.run(&Interrupts::default(), || {
+        FAIL_SYNC_AT.set(Some(fixture.out.clone()));
+        Ok(None)
+    });
+
+    assert!(
+        result
+            .unwrap_err()
+            .contains("report write failed: injected sync failure")
+    );
+    assert!(fixture.out.join("store/objects/grain").is_file());
+}
+
+#[test]
+fn a_store_that_cannot_be_removed_is_named_after_the_receipt() {
+    let dir = Scratch::new();
+    let fixture = ReleaseFixture::new(&dir.0, FILL_STORE);
+    let store = fixture.out.join("store");
+
+    let result = fixture.run(&Interrupts::default(), || {
+        fs::remove_dir_all(&store).unwrap();
+        Ok(None)
+    });
+
+    let error = result.unwrap_err();
+    assert!(error.starts_with(&expected_landing()), "{error}");
+    assert!(
+        error.contains(&format!("removing {} failed", store.display())),
+        "{error}"
+    );
+    fixture.assert_receipt();
+}
+
+#[test]
+fn a_seed_with_another_key_is_refused_before_creating_output() {
+    let dir = Scratch::new();
+    let fixture = ReleaseFixture::new(&dir.0, "exit 0");
+    fs::write(fixture.seed.with_extension("pub"), [0xbb; 32]).unwrap();
+
+    let error = fixture
+        .run(&Interrupts::default(), || panic!("mount started"))
+        .unwrap_err();
+
+    assert!(
+        error.contains("is not an expected --publisher-key"),
+        "{error}"
+    );
+    assert_absent(&fixture.out);
 }
 
 #[test]
@@ -484,18 +655,16 @@ pub(crate) struct ReleaseFixture {
 
 impl ReleaseFixture {
     pub(crate) fn new(base: &Path, finish: &str) -> Self {
+        let root = GrainId::of(b"signed root").to_string();
+        let manifest = GrainId::of(b"manifest root").to_string();
+        let report = publication_report("release", "landed", 3, &root, &manifest);
+        Self::with_report(base, &report, finish)
+    }
+
+    /// A gran that prints `report`, then runs the shell commands in `finish`.
+    fn with_report(base: &Path, report: &str, finish: &str) -> Self {
         let base = base.canonicalize().unwrap();
         let seed = matching_seed(&base);
-
-        let root = GrainId::of(b"signed root");
-        let manifest = GrainId::of(b"manifest root");
-        let report = publication_report(
-            "release",
-            "landed",
-            3,
-            &root.to_string(),
-            &manifest.to_string(),
-        );
         let stdout = format!("preparing\n{report}");
         let gran = base.join("gran");
         fs::write(
@@ -581,6 +750,17 @@ impl ReleaseFixture {
 
     fn read_report(&self) -> serde_json::Value {
         serde_json::from_slice(&fs::read(self.out.join("report.json")).unwrap()).unwrap()
+    }
+
+    #[track_caller]
+    fn assert_receipt(&self) {
+        let expected = self.expected_receipt();
+        assert_receipt_fields(
+            &self.read_report(),
+            &expected,
+            PUBLISHER,
+            &scripted_manifest(),
+        );
     }
 
     fn expected_receipt(&self) -> PublicationReceipt {

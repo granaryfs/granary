@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use crate::check_report;
 
-use super::{LandedRelease, PublishConfig, validate_publisher_key};
+use super::{LandedRelease, PublishConfig};
 use crate::nix_release::plan::ClosurePlan;
 use crate::nix_release::preflight::PublicationReceipt;
 
@@ -174,7 +174,6 @@ fn verify_with_deadlines(
     config: &PublishConfig,
     deadlines: Deadlines,
 ) -> Result<Option<String>, String> {
-    validate_publisher_key(&config.publisher_key)?;
     if receipt.descriptor != plan.descriptor_id() {
         return Err("receipt names a different descriptor".into());
     }
@@ -204,7 +203,7 @@ fn verify_with_deadlines(
             "--seq".into(),
             receipt.seq.to_string().into(),
             "--root-key".into(),
-            config.publisher_key.as_str().into(),
+            config.publisher_keys.signing().into(),
         ];
         // --root-key and --manifest-root are exclusive trust modes.
         // Authenticate the signed root and require the reported manifest too.
@@ -222,7 +221,7 @@ fn verify_with_deadlines(
 
     let result = (|| {
         let root = receipt.root.to_string();
-        let manifest = release.manifest_root.to_string();
+        let manifest = release.publication.manifest_root.to_string();
         loop {
             let line = session
                 .next_report()

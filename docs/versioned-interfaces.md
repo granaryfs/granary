@@ -126,8 +126,9 @@ rules. Today no product tool authors a receipt, only the lab scripts
 [`artifact-native-clients-lab.py`][clients-lab]).
 
 **Prerequisite.** The Nix publisher must first move to authority mode with
-an enrolled client certificate (`--client-cert`, `--client-key`;
-`PUBLISH_HELP` in [`command.rs`][command-rs]). It publishes today through
+an enrolled client certificate (`--client-cert`, `--client-key`,
+`--credential-context`; `PUBLISH_HELP` in [`command.rs`][command-rs]). It accepts
+`--publish-mode authority` with these options, but its default is still
 `--publish-mode legacy-server`, which authenticates no writer and is for
 trusted networks only ([The boot variables][boot-variables]). The publisher
 still requires and passes TLS server pins, checked against the server's SPKI
