@@ -50,9 +50,16 @@ most three definitions in that language in the resulting tree. A remaining
 definition can mask a removal. Other callers and references to edited names
 alone do not change the exit status.
 
-Exit status is 0 for no findings, 1 for findings (likely copies, uncalled
-definitions, lost callers, stale references or manual review) and 2 if the
-report could not finish. No gate runs this advisory report.
+The gates job compares the tested PR merge with its first parent, using the
+checker and its sibling from that parent. Use --summary for the GitHub job
+summary form with a 128 KiB limit. Omit it for the full local report.
+Unchanged parser gaps do not affect the outcome. The full report lists their
+paths at the end, and the summary gives their count.
+
+Once the checker has started, its exit status is 0 for a complete report
+without findings, 1 for findings or changed paths without parser coverage, and
+2 if the report could not finish.
+The report is advisory. The gates job runs its tests as a separate check.
 """
 import argparse
 import ast
@@ -67,6 +74,7 @@ import runpy
 import shutil
 import sys
 import tempfile
+import time
 import tokenize
 
 
@@ -654,7 +662,7 @@ def report(base, target, cwd):
     old, new = Tree(base, cwd), Tree(target, cwd)
     entries = diff_entries(base, target, cwd)
     report = {"base": base, "target": target, "paths": [], "copies": [], "callers": [], "uncalled": [],
-              "lost_callers": [], "stale_references": [], "references": [], "manual": []}
+              "lost_callers": [], "stale_references": [], "references": [], "manual": [], "gaps": []}
     paths = []
     for old_mode, new_mode, status, raw in entries:
         path = raw.decode("utf-8", "surrogateescape")
@@ -680,7 +688,7 @@ def report(base, target, cwd):
                     reasons.append(sides[-1].error)
         before, after = sides
         if reasons:
-            report["manual"].append({"path": path, "reason": "; ".join(reasons)})
+            report["gaps"].append({"path": path, "reason": "; ".join(reasons)})
             continue
         if before and after and old_mode != new_mode:
             report["manual"].append({"path": path, "reason": f"mode {old_mode.decode()} -> {new_mode.decode()}"})
@@ -791,10 +799,7 @@ def finish(report, new, added, edited, removed, removed_words, touched):
     new.load(new.readable())
     trees = [(path, new.parsed(path)) for path in new.readable()]
     changed = {record["path"] for record in report["paths"]}
-    skipped = [path for path, parsed in trees if parsed.error and path not in changed]
-    if skipped:
-        reason = f"unchanged files the parser could not read ({len(skipped)}): " + ", ".join(skipped[:MAX_LISTED])
-        report["manual"].append({"path": "resulting tree", "reason": reason})
+    report["unchanged_gaps"] = [path for path, parsed in trees if parsed.error and path not in changed]
     definitions = {}
     for path, parsed in trees:
         for item in parsed.items:
@@ -957,41 +962,142 @@ def short(name):
 FINDINGS = ("copies", "uncalled", "lost_callers", "stale_references", "manual")
 
 
+SUMMARY_LIMIT = 128 * 1024
+CHECKLIST = """## Reviewer checklist
+
+- [ ] Did we inspect what the report missed or could not resolve?
+- [ ] Does each item belong with the rule or invariant it maintains?
+- [ ] Did we record searches for helpers, tests, types and implementations, and any gaps?
+- [ ] Can an existing helper keep the checks without widening access unnecessarily?
+- [ ] Are copies and departures explained, with licence history and permission checked?
+- [ ] Do new names match existing ones and describe what callers get?
+- [ ] Do the chosen functions fit their callers, including errors, overflow, cancellation and durability?
+- [ ] Does the change preserve local fault handling, locking, transaction order and test layout?
+- [ ] Are comments, examples and guarantees still true, including outside the diff?
+- [ ] Do changed commands have safe defaults, clear refusals, consent and before-and-after examples?
+- [ ] Did behaviour tests fail before and pass after, and are missing checks reported?
+- [ ] Could a changed check claim success without examining the right evidence?
+"""
+
+
 def outcome(report):
-    return 1 if any(report[key] for key in FINDINGS) else 0
+    """Return the advisory exit status for a completed comparison."""
+    return int(bool(report["gaps"]) or any(report[key] for key in FINDINGS))
 
 
-def render(report, out):
-    """Write the item list, evidence and advisory result to a text stream."""
-    write = out.write
-    write(f"consistency report {report['base'][:12]}..{report['target'][:12]}: {len(report['paths'])} changed paths\n")
+def inventory_rows(report):
+    """Yield changed paths and items, followed by possible callers and references."""
     for record in report["paths"]:
-        write(f"  {record['status']} {record['path']}\n")
+        yield f"  {record['status']} {record['path']}"
         for item in record["items"]:
             note = f" ({item['note']})" if item["note"] else ""
-            write(f"      {item['change']} {item['kind']} {item['name']} [{item['lines']}]{note}\n")
-    sections = (
-        ("likely copies (score >= 50, strong >= 85)", "copies",
-         lambda r: f"[{r['strength']} {r['score']}] {r['item']}  ~  {r['match']} ({r['shape']})"),
-        ("possible callers of edited helpers", "callers",
-         lambda r: f"{r['item']}: {r['count']} name match{'es' if r['count'] != 1 else ''}"
-                   f"{' (name shared)' if r['ambiguous'] else ''}: " + ", ".join(r["sites"])),
-        ("new definitions with no callers", "uncalled", lambda r: r["item"]),
-        ("helpers that lost their last caller", "lost_callers",
-         lambda r: f"{r['item']} (last call removed in {', '.join(r['last_seen'])})"),
-        ("comments and documents naming a removed or renamed item", "stale_references",
-         lambda r: f"{r['item']} ({r['change']}, `{r['name']}`): {r['count']} sites: " + ", ".join(r["sites"])),
-        ("comments and documents naming a changed item", "references",
-         lambda r: f"{r['item']} ({r['change']}): {r['count']} sites: " + ", ".join(r["sites"])),
-        ("manual review", "manual", lambda r: f"{r['path']}: {r['reason']}"),
-    )
-    for title, key, line in sections:
-        if report[key]:
-            write(f"{title}:\n")
-            for row in report[key]:
-                write(f"  {line(row)}\n")
-    counts = ", ".join(f"{key} {len(report[key])}" for key in FINDINGS)
-    write(f"result: {'findings' if outcome(report) else 'clean'} ({counts})\n")
+            yield f"      {item['change']} {item['kind']} {item['name']} [{item['lines']}]{note}"
+    if report["callers"]:
+        yield "Possible callers of edited helpers"
+        for row in report["callers"]:
+            qualifier = " (name shared)" if row["ambiguous"] else ""
+            sites = ", ".join(row["sites"])
+            yield f"  {row['item']}: {row['count']} name match{'es' if row['count'] != 1 else ''}{qualifier}: {sites}"
+    if report["references"]:
+        yield "Comments and documents naming a changed item"
+        for row in report["references"]:
+            yield f"  {row['item']} ({row['change']}): {row['count']} sites: " + ", ".join(row["sites"])
+
+
+def render(report, out, seconds, *, summary=False):
+    """Write the comparison, keeping review evidence ahead of the item inventory."""
+    base, target = report["base"], report["target"]
+    count = sum(len(report[key]) for key in FINDINGS)
+    findings = f"{count} finding{'s' if count != 1 else ''}"
+    if report["gaps"]:
+        status = f"Incomplete ({findings})."
+    elif count:
+        status = f"Complete with {findings}."
+    else:
+        status = "Complete without findings."
+    prefix = f"{status}\n\nCompared {base} with {target} in {seconds:.2f} seconds.\n\n"
+    unchanged = report["unchanged_gaps"]
+    coverage = f"Unchanged files the parser could not read: {len(unchanged)}\n"
+    title = f"Inventory: {len(report['paths'])} changed paths"
+    opening = f"<details>\n<summary>{title}</summary>\n\n" if summary else f"{title}\n"
+    closing = "\n</details>\n" if summary else ""
+    advice = ("From a clean checkout of the pull request branch, run `python3 -I scripts/check-consistency.py` "
+              "at the repository root. It uses the checker in your checkout and compares your branch with its "
+              "merge base with `origin/main`.\n\n")
+    shortened = "Review evidence shortened. "
+    inventory_shortened = "Inventory shortened. "
+    remaining = None
+
+    def section(title, rows):
+        """Keep complete rows in priority order and report whether any were omitted."""
+        nonlocal remaining
+        chunks = []
+        for row in rows:
+            # Repository data stays inside one physical line of an indented
+            # code block in the summary, even if a field contains line breaks.
+            line = ("    " if summary else "") + printable(row) + "\n"
+            size = len(line.encode("utf-8"))
+            if not chunks:
+                size += len(title.encode("utf-8")) + bool(title)
+            if remaining is not None:
+                if size > remaining:
+                    return "".join(chunks), True
+                remaining -= size
+            if not chunks:
+                chunks.append(title)
+            chunks.append(line)
+        return "".join(chunks), False
+
+    def copy_line(row):
+        """Show both ends of the match and the score supporting it."""
+        return f"  [{row['strength']} {row['score']}] {row['item']}  ~  {row['match']} ({row['shape']})"
+
+    def review_sections():
+        """Supply fresh rows in the order reviewers need them."""
+        return (
+            ("Strong copy matches", (copy_line(row) for row in report["copies"] if row["strength"] == "strong")),
+            ("Helpers that lost their last caller", (
+                f"  {row['item']} (last call removed in {', '.join(row['last_seen'])})" for row in report["lost_callers"])),
+            ("Comments and documents naming a removed or renamed item", (
+                f"  {row['item']} ({row['change']}, {row['name']}): {row['count']} sites: " + ", ".join(row["sites"])
+                for row in report["stale_references"])),
+            ("Possible copy matches", (copy_line(row) for row in report["copies"] if row["strength"] != "strong")),
+            ("New definitions with no apparent callers", (f"  {row['item']}" for row in report["uncalled"])),
+            ("Other changes needing manual review", (f"  {row['path']}: {row['reason']}" for row in report["manual"])),
+            ("Changed paths without parser coverage", (f"  {row['path']}: {row['reason']}" for row in report["gaps"])),
+        )
+
+    before_inventory = (coverage + "\n" if summary and unchanged else "") + CHECKLIST + "\n"
+    fixed_size = len((prefix + before_inventory + opening + closing).encode("utf-8"))
+    notice_size = len((shortened + inventory_shortened + advice).encode("utf-8"))
+    # Budget for notices only after the first pass has omitted a row.
+    for reserved in (0, notice_size):
+        remaining = SUMMARY_LIMIT - fixed_size - reserved if summary else None
+        evidence = []
+        clipped = False
+        for heading, rows in review_sections():
+            # Reserve the blank line that ends each block, including the last one.
+            heading = f"### {heading}\n\n" if summary else f"{heading}\n"
+            block, clipped = section(heading, rows)
+            if block:
+                evidence.append(block + "\n")
+            if clipped:
+                break
+        inventory, clipped_inventory = ("", True) if clipped else section("", inventory_rows(report))
+        if not clipped_inventory:
+            break
+
+    out.write(prefix)
+    out.writelines(evidence)
+    out.write(before_inventory)
+    if clipped or clipped_inventory:
+        out.write((shortened if clipped else "") + (inventory_shortened if clipped_inventory else "") + advice)
+    out.write(opening)
+    out.write(inventory)
+    out.write(closing)
+    if not summary and unchanged:
+        out.write("\n" + coverage)
+        out.writelines(f"  {printable(path)}\n" for path in unchanged)
 
 
 def top_level(cwd):
@@ -1010,8 +1116,11 @@ def main(argv=None):
                                      epilog=__doc__.split("\n\n", 1)[1])
     parser.add_argument("--base", help="base revision (default: merge base of --head or HEAD with origin/main)")
     parser.add_argument("--head", help="compare with this commit instead of the working copy")
+    parser.add_argument("--summary", action="store_true", help="write the bounded GitHub job summary")
     parser.add_argument("-C", dest="cwd", default=".", help="repository directory")
     args = parser.parse_args(argv)
+    start = time.monotonic()
+    base = target = None
     # The shared runner starts from this process's environment.
     saved = {key: os.environ[key] for key in set(os.environ).difference(git_environment())}
     try:
@@ -1026,19 +1135,32 @@ def main(argv=None):
         target = head if args.head is not None else worktree_tree(cwd)
         result = report(base, target, cwd)
         out = io.StringIO()
-        render(result, out)
-        sys.stdout.write(printable(out.getvalue()))
+        render(result, out, time.monotonic() - start, summary=args.summary)
+        sys.stdout.write(out.getvalue())
         return outcome(result)
     except Exception as error:
-        sys.stderr.write(printable(f"check-consistency: could not obtain evidence: {type(error).__name__}: {error}\n"))
+        reason = printable(f"could not obtain evidence: {type(error).__name__}: {error}")
+        pair = f"Selected {base} and {target}." if base and target else "No comparison was verified."
+        sys.stderr.write(f"DID NOT FINISH: {reason}\n\n{pair} Elapsed {time.monotonic() - start:.2f} seconds.\n")
         return 2
     finally:
         os.environ.update(saved)
 
 
 def printable(text):
-    """Text whose non-UTF-8 path bytes (kept by surrogateescape) print as \\xNN escapes."""
-    return text.encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace")
+    """Escape backslashes, control characters and non-UTF-8 bytes in a report field."""
+    escaped = []
+    for char in text:
+        if char == "\\":
+            escaped.append(r"\\")
+        elif char.isprintable() or "\udc80" <= char <= "\udcff":
+            escaped.append(char)
+        elif "\x80" <= char <= "\xff":
+            # Keep Unicode characters distinct from invalid path bytes.
+            escaped.append(f"\\u{ord(char):04x}")
+        else:
+            escaped.append(ascii(char)[1:-1])
+    return "".join(escaped).encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace")
 
 
 if __name__ == "__main__":

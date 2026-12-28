@@ -35,4 +35,13 @@ if ! command -v cargo >/dev/null 2>&1; then
     exit 127
 fi
 "$BASH" scripts/check-fsguard-sites.sh --check-fuzz-lints
-exec cargo run --quiet --locked --package xtask -- check
+check_status=0
+cargo run --quiet --locked --package xtask -- check || check_status=$?
+report_status=0
+python3 -I scripts/check-consistency.py || report_status=$?
+if (( report_status < 2 )); then
+    printf '%s\n' 'If a consistency report was printed, use it to guide your review of the change.'
+elif (( report_status > 2 )); then
+    printf '%s\n' 'The consistency report could not finish.'
+fi
+exit "$check_status"
