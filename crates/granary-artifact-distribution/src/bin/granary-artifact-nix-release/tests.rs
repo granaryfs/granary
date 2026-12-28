@@ -4,7 +4,7 @@
 use super::*;
 use granary_bench::nix_closure::path_info::{Entry, NarHash, ObjectInfo};
 use granary_bench::nix_closure::plan::plan;
-use granary_bench::nix_closure::preflight::Program;
+use granary_bench::nix_closure::preflight::{CommandOutput, Program};
 use granary_core::hash::GrainId;
 use nix::sys::signal::{Signal, raise};
 
@@ -967,10 +967,6 @@ fn mark_child_start(marker: &Path) -> [OsString; 4] {
 struct StopBeforeSpawn<'a>(&'a Interrupts);
 
 impl GranHost for StopBeforeSpawn<'_> {
-    fn run(&mut self, _: &[OsString]) -> io::Result<CommandOutput> {
-        panic!("publication reads stdout")
-    }
-
     fn read_stdout<T>(
         &mut self,
         args: &[OsString],

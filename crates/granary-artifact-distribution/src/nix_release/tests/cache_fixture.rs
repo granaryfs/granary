@@ -60,6 +60,7 @@ pub(crate) fn narinfo() -> String {
         + "Deriver: cndmmlpr0267zpnciq9m084bw62ynpsx-hello-2.12.3.drv\n"
 }
 
+#[track_caller]
 pub(crate) fn populate_cache(release: &Path) {
     fs::create_dir(release.join("nar")).unwrap();
     fs::write(release.join("nix-cache-info"), CACHE_INFO).unwrap();

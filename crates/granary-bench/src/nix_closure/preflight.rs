@@ -731,12 +731,9 @@ pub fn succeed(
         check_stop(host, step)?;
         Ok(out)
     } else {
-        let status = out
-            .status
-            .map_or_else(|| "ended by a signal".to_owned(), |c| format!("exit {c}"));
         Err(PreflightError::Command {
             step,
-            detail: format!("{status}: {}", cut(&out.stderr)),
+            detail: command_failure(out.status, &out.stderr),
         })
     }
 }
@@ -746,6 +743,14 @@ fn check_stop(host: &impl NixHost, step: &'static str) -> Result<(), PreflightEr
         step,
         detail: error.to_string(),
     })
+}
+
+/// Describes how a command ended: its exit status and the first [`STDERR_KEEP`]
+/// bytes of its error output, decoded with replacement characters.
+#[must_use]
+pub fn command_failure(status: Option<i32>, stderr: &[u8]) -> String {
+    let status = status.map_or_else(|| "ended by a signal".to_owned(), |c| format!("exit {c}"));
+    format!("{status}: {}", cut(stderr))
 }
 
 /// The first [`STDERR_KEEP`] bytes, lossily decoded.
@@ -874,15 +879,6 @@ use tests::start_client;
 #[cfg(not(test))]
 fn start_client<T>(start: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
     start()
-}
-
-/// Run `exe` with `args` and stdin closed, collecting its whole output.
-///
-/// # Errors
-/// Returns the I/O error if the process cannot be started or waited for.
-pub fn run_to_completion(exe: &Path, args: &[OsString]) -> io::Result<CommandOutput> {
-    let out = Command::new(exe).args(args).stdin(Stdio::null()).output()?;
-    Ok(out.into())
 }
 
 impl NixHost for ProcessHost {

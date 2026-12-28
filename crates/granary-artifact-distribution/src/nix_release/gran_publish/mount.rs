@@ -9,6 +9,8 @@ use std::os::unix::fs::DirBuilderExt as _;
 use std::path::Path;
 use std::time::Duration;
 
+use granary_core::rootstore::is_reserved_seq;
+
 use crate::check_report;
 
 use super::{LandedRelease, PublishConfig};
@@ -177,7 +179,7 @@ fn verify_with_deadlines(
     if receipt.descriptor != plan.descriptor_id() {
         return Err("receipt names a different descriptor".into());
     }
-    if !(1..u64::MAX).contains(&receipt.seq) || receipt.volume != config.volume.as_str() {
+    if is_reserved_seq(receipt.seq) || receipt.volume != config.volume.as_str() {
         return Err("invalid receipt coordinates".into());
     }
 

@@ -19,6 +19,8 @@ mod cache_fixture;
 #[path = "../../nix_release/cache_url.rs"]
 #[expect(dead_code, reason = "only the shared cache fixture names it")]
 mod cache_url;
+#[path = "../../nix_release/tests/descriptor.rs"]
+mod descriptor;
 #[path = "../../scratch.rs"]
 mod scratch;
 #[path = "../../nix_release/tests/scripted_nix.rs"]
@@ -29,6 +31,7 @@ use cache_fixture::{
     trusted_public_key,
 };
 use cache_url::file_cache_url;
+use descriptor::write_descriptor;
 use scratch::Scratch;
 use scripted_nix::{NixCase, ScriptedNix, path_info_answer};
 
@@ -80,7 +83,7 @@ impl Fixture {
         .unwrap();
         let roots = vec![root(NAME)];
         let plan = preflight::plan_path_info(&roots, &answer(&[NAME, DEP])).unwrap();
-        fs::write(cache.join(DESCRIPTOR_FILE), plan.descriptor_bytes()).unwrap();
+        write_descriptor(&cache, &plan);
         let path_info = dir.0.join("path-info.json");
         fs::write(&path_info, answer(&[NAME, DEP])).unwrap();
         Self {
@@ -271,11 +274,7 @@ fn an_answer_for_another_root_is_refused() {
 fn a_cache_bound_to_another_closure_is_refused() {
     let fixture = Fixture::new();
     let other = preflight::plan_path_info(&[root(DEP)], &answer(&[DEP])).unwrap();
-    fs::write(
-        fixture.args.cache.join(DESCRIPTOR_FILE),
-        other.descriptor_bytes(),
-    )
-    .unwrap();
+    write_descriptor(&fixture.args.cache, &other);
     assert_eq!(
         fixture.refused(),
         format!("release refused: 1 problem(s); \"{DESCRIPTOR_FILE}\": descriptor bytes differ")
@@ -448,13 +447,8 @@ fn a_symlinked_cache_spelled_as_a_directory_is_refused_before_anything_is_writte
             "{spelling}"
         );
         fs::remove_dir(target.join("log")).unwrap();
-        fs::write(
-            target.join(DESCRIPTOR_FILE),
-            preflight::plan_path_info(&fixture.args.roots, &answer(&[NAME, DEP]))
-                .unwrap()
-                .descriptor_bytes(),
-        )
-        .unwrap();
+        let plan = preflight::plan_path_info(&fixture.args.roots, &answer(&[NAME, DEP])).unwrap();
+        write_descriptor(&target, &plan);
         fixture.args.write_descriptor = false;
         let refused = fixture.refused();
         assert!(

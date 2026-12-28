@@ -6,12 +6,13 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use super::*;
+use crate::nix_release::preflight::CommandOutput;
 use crate::nix_release::release::DESCRIPTOR_FILE;
 use crate::nix_release::store_path::StoreBasename;
 pub(super) use crate::nix_release::tests::PUBLISHER;
 use crate::nix_release::tests::{
     NARINFO, PUBLICATION_ID, Scratch, authority_report, closure, fake_nix_copy, matching_seed,
-    populate_cache, publication_report, run_bounded, trusted_public_key, unlanded_report,
+    publication_report, run_bounded, trusted_public_key, unlanded_report, write_release,
 };
 
 pub(super) const ROOT: &str =
@@ -53,11 +54,6 @@ struct Gran {
 }
 
 impl GranHost for Gran {
-    fn run(&mut self, args: &[OsString]) -> io::Result<CommandOutput> {
-        self.calls.push(args.to_vec());
-        Ok(self.replies.pop_front().unwrap())
-    }
-
     fn read_stdout<T>(
         &mut self,
         args: &[OsString],
@@ -69,7 +65,8 @@ impl GranHost for Gran {
         {
             return Err(error);
         }
-        let output = self.run(args).unwrap();
+        self.calls.push(args.to_vec());
+        let output = self.replies.pop_front().unwrap();
         let mut stdout = output.stdout.as_slice();
         let value = read(&mut stdout);
         if let Some(error) = failure {
@@ -1096,9 +1093,9 @@ exit 7"#;
     );
 }
 
+#[track_caller]
 pub(super) fn checked_release(dir: &Path, plan: &ClosurePlan) -> ReleaseReport {
-    populate_cache(dir);
-    fs::write(dir.join(DESCRIPTOR_FILE), plan.descriptor_bytes()).unwrap();
+    write_release(dir, plan);
     check_release(dir, plan, &[trusted_public_key()]).unwrap()
 }
 

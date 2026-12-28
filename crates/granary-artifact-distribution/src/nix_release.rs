@@ -11,7 +11,9 @@
 //! - [`cli`], [`regular_file`] and [`stoppable_nix`]: argument, input and stop
 //!   handling shared by the publisher and checker executables.
 
-use granary_bench::nix_closure::{MAX_DIAGNOSTICS, hash, path_info, plan, preflight, store_path};
+use granary_bench::nix_closure::{
+    MAX_DIAGNOSTICS, fmt_problems, hash, path_info, plan, preflight, store_path,
+};
 
 mod cache_url;
 pub mod cli;

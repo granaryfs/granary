@@ -22,16 +22,17 @@ use std::process::{Command, Stdio};
 use granary_core::encoding::{hex, parse_hex};
 use granary_core::hash::GrainId;
 use granary_core::root::VolumeName;
+use granary_core::rootstore::is_reserved_seq;
 
 use super::cache_url::file_cache_url;
 use super::narinfo::TrustedPublicKey;
 use super::plan::ClosurePlan;
 use super::preflight::{
-    ClosurePublisher, CommandOutput, NixHost, Program, PublicationReceipt, STDERR_KEEP, cut,
-    run_to_completion, succeed,
+    ClosurePublisher, NixHost, Program, PublicationReceipt, STDERR_KEEP, command_failure, succeed,
 };
 use super::regular_file::open_regular;
 use super::release::{ReleaseReport, check_release, finish_nix_copy};
+use crate::{digest_hex, read_one_past};
 use granary_bench::json::Json;
 
 mod mount;
@@ -42,13 +43,6 @@ const PUBLISH_REPORT_LIMIT: usize = 1 << 20;
 
 /// The command boundary for `GranaryFS` publication.
 pub trait GranHost {
-    /// Run gran with these arguments.
-    ///
-    /// # Errors
-    /// The host refused startup after a stop request, or the command
-    /// could not start or be waited for.
-    fn run(&mut self, args: &[OsString]) -> io::Result<CommandOutput>;
-
     /// Run gran and read its stdout as it arrives.
     ///
     /// # Errors
@@ -110,10 +104,6 @@ impl GranProcess {
 }
 
 impl GranHost for GranProcess {
-    fn run(&mut self, args: &[OsString]) -> io::Result<CommandOutput> {
-        run_to_completion(&self.executable, args)
-    }
-
     fn read_stdout<T>(
         &mut self,
         args: &[OsString],
@@ -355,7 +345,7 @@ pub struct PublishConfig {
     pub key_seed: PathBuf,
     /// The trusted publisher keys, with the key of the seed among them.
     pub publisher_keys: PublisherKeys,
-    /// Explicit connection used by the publisher.
+    /// Explicit connection used for publication and mount verification.
     pub connection: Connection,
     /// Nix public keys trusted by the release check.
     pub trusted_public_keys: Vec<TrustedPublicKey>,
@@ -437,14 +427,17 @@ impl<'a, N: NixHost, G: GranHost> GranPublisher<'a, N, G> {
         }
     }
 
-    /// Captured stdout from the most recent `gran publish`, including on
-    /// refusal. At most 1 MiB plus one byte is retained.
+    /// Captured stdout of `gran publish` in the latest attempt, including on
+    /// refusal. `None` if the capture did not start; it can be empty after
+    /// that. At most 1 MiB plus one byte is retained.
     #[must_use]
     pub fn publish_stdout(&self) -> Option<&[u8]> {
         self.publish_stdout.as_deref()
     }
 
-    /// Return the checked cache and manifest root from the most recent landing.
+    /// Return the checked cache and manifest root of the latest attempt, if gran
+    /// gave a valid landed report and exit status 0. A publication can land
+    /// without a report that this tool can use.
     #[must_use]
     pub fn into_landed_release(self) -> Option<LandedRelease> {
         self.landed_release
@@ -581,10 +574,7 @@ fn seed_public_key(seed: &Path) -> Result<String, String> {
     let file = open_regular(Path::new(&name))
         .map_err(|e| format!("{SIDECAR_ERROR}: {e}"))?
         .ok_or(SIDECAR_ERROR)?;
-    let mut bytes = Vec::with_capacity(33);
-    file.take(33)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("{SIDECAR_ERROR}: {e}"))?;
+    let bytes = read_one_past(file, 32).map_err(|e| format!("{SIDECAR_ERROR}: {e}"))?;
     if bytes.len() != 32 {
         return Err(SIDECAR_ERROR.into());
     }
@@ -612,12 +602,6 @@ pub fn check_seed_public_key(seed: &Path, publisher_key: &str) -> Result<(), Str
     } else {
         Err(unexpected_seed_key(&key))
     }
-}
-
-/// Format the exit status and the first [`STDERR_KEEP`] bytes of stderr.
-fn command_failure(code: Option<i32>, stderr: &[u8]) -> String {
-    let status = code.map_or_else(|| "ended by a signal".to_owned(), |c| format!("exit {c}"));
-    format!("{status}: {}", cut(stderr))
 }
 
 /// What the landed report says about the new version.
@@ -890,7 +874,7 @@ fn landed_coordinates(
         PublishMode::LegacyServer => None,
     };
     let seq = match field(completion, "seq") {
-        Some(Json::UInt(seq)) if (1..u64::MAX).contains(seq) => *seq,
+        Some(Json::UInt(seq)) if !is_reserved_seq(*seq) => *seq,
         _ => return Err("invalid completion sequence".into()),
     };
     let root: GrainId = match field(completion, "id") {
@@ -949,13 +933,7 @@ fn field<'a>(json: &'a Json, key: &str) -> Option<&'a Json> {
 /// # Errors
 /// The key spelling is invalid.
 pub fn validate_publisher_key(key: &str) -> Result<(), &'static str> {
-    let valid = key.strip_prefix("ed25519:").is_some_and(|hex| {
-        hex.len() == 64
-            && hex
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    });
-    if valid {
+    if key.strip_prefix("ed25519:").is_some_and(digest_hex) {
         Ok(())
     } else {
         Err("expected ed25519: followed by 64 lowercase hex digits")

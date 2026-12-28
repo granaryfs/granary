@@ -221,6 +221,7 @@ impl MountSession for &mut Script {
     }
 }
 
+#[track_caller]
 fn verify_case(
     alter_tree: impl FnOnce(&Path),
     root: &str,
@@ -242,6 +243,7 @@ fn verify_case(
     )
 }
 
+#[track_caller]
 fn with_script<T>(
     alter_tree: impl FnOnce(&Path),
     root: &str,

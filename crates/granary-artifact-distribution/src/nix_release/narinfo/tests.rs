@@ -8,7 +8,8 @@ use crate::nix_release::{
 };
 use granary_bench::json::Json;
 
-const FIXTURE: &str = include_str!("../../../tests/fixtures/nix/hello-2.12.3.path-info-v2.json");
+const FIXTURE: &str =
+    include_str!("../../../../granary-bench/tests/fixtures/nix/hello-2.12.3.path-info-v2.json");
 const HELLO_HASH: &str = "0w75j54iz5v5l2q0c1q2lmyc0rhyg8vmsxvlv592yaahqin14vw0";
 const CACHE_KEY: &str = "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=";
 
@@ -243,9 +244,6 @@ fn accepts_a_valid_trusted_signature_after_a_malformed_one() {
 
 #[test]
 fn small_order_trusted_keys_are_refused() {
-    use base64::Engine as _;
-    use base64::engine::general_purpose::STANDARD;
-
     let mut identity = [0_u8; 32];
     identity[0] = 1;
     for key in [identity, [0_u8; 32], {
@@ -256,7 +254,7 @@ fn small_order_trusted_keys_are_refused() {
         let text = format!("weak:{}", STANDARD.encode(key));
         assert!(text.parse::<TrustedPublicKey>().is_err(), "{text}");
     }
-    "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY="
+    CACHE_KEY
         .parse::<TrustedPublicKey>()
         .expect("the real cache key is not small-order");
 }

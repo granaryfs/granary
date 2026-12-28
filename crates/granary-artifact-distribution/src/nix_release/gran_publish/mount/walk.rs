@@ -14,6 +14,7 @@ use crate::nix_release::plan::ClosurePlan;
 use crate::nix_release::release::{
     CheckedFile, DESCRIPTOR_FILE, ReleaseReport, hash_bytes, hash_reader,
 };
+use crate::read_one_past;
 
 const REPORT_POLL: Duration = Duration::from_millis(50);
 
@@ -237,10 +238,7 @@ fn verify_file(
         return Err(contents_error());
     }
     let content = if file.path == DESCRIPTOR_FILE {
-        let mut bytes = Vec::new();
-        reader
-            .take(file.len.saturating_add(1))
-            .read_to_end(&mut bytes)?;
+        let bytes = read_one_past(reader, file.len)?;
         if bytes != descriptor {
             return Err(io::Error::other("descriptor bytes differ from the plan"));
         }
