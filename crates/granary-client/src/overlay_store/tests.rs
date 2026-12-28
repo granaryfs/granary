@@ -1364,8 +1364,191 @@ fn reopen_with_local_content(f: &mut Fixture) -> Result<(), OverlayError> {
         FaultControl::default(),
         false,
         f.overlay.cap_retry,
+        None,
     )?;
     Ok(())
+}
+
+#[test]
+fn missing_checkpoint_grain_blocks_proof_even_with_verified_stage_extents() {
+    for spill in [false, true] {
+        check_missing_checkpoint_grain(spill);
+    }
+}
+
+/// The same rollback is settled when the captured prefix already includes it.
+#[test]
+fn saved_evidence_accepts_a_checkpoint_with_a_settled_rollback() {
+    use granary_core::{
+        manifest::{self, FileGrains, GrainRef},
+        overlay_ownership::JournalPrefix,
+    };
+
+    let mut f = Fixture::new();
+    let bytes = b"confirmed";
+    let grain = GrainId::of(bytes);
+    let payload = manifest::node::file_payload(
+        bytes.len() as u64,
+        &FileGrains::Inline(vec![GrainRef {
+            id: grain,
+            unpacked_len: u32::try_from(bytes.len()).unwrap(),
+        }]),
+    )
+    .unwrap();
+    let content = GrainId::of(&payload);
+    f.store.put(&grain, bytes).unwrap();
+    f.store.put(&content, &payload).unwrap();
+    let stage = f.create();
+    f.write(stage, bytes);
+    f.sync_with_content(stage, 1, |_, _| content);
+    f.write(stage, b"temporary");
+    let rollback = f
+        .overlay
+        .namespace
+        .stages
+        .get(&stage)
+        .unwrap()
+        .rollback_record(stage, bytes.len() as u64);
+    let path = f.overlay.stage_path(stage);
+    f.io.write_at(&path, codec::STAGING_HEADER_LEN as u64, bytes)
+        .unwrap();
+    f.io.sync(&path).unwrap();
+    let before = codec::scan_journal(&f.io.bytes(&f.overlay.journal_path())).unwrap();
+    f.overlay.append(&rollback).unwrap();
+    let after = codec::scan_journal(&f.io.bytes(&f.overlay.journal_path())).unwrap();
+    let mut source = local_content::LocalContent::new(&f.store);
+    source.track_verified_objects();
+    let mut reopen = |scan: codec::JournalScan| {
+        let prefix = JournalPrefix {
+            through_seq: scan.state.next_seq() - 1,
+            prefix_digest: scan.state.prefix_digest(),
+        };
+        OverlayStore::open_shared(
+            &f.store,
+            f.overlay.config.clone(),
+            scan.header,
+            vec![],
+            &f.owner,
+            &mut source,
+            f.io.clone(),
+            FaultControl::default(),
+            false,
+            f.overlay.cap_retry,
+            Some(ReplaySelection::Local(prefix)),
+        )
+        .map(|overlay| overlay.verify_selected_prefix(prefix))
+    };
+    assert!(matches!(
+        reopen(before),
+        Err(OverlayError::SelectedProof(
+            crate::SelectedProofError::ContentMissing,
+        ))
+    ));
+    assert_eq!(reopen(after).unwrap(), Ok(()));
+}
+
+/// Both checkpoint representations need every object before they can prove the cut.
+fn check_missing_checkpoint_grain(spill: bool) {
+    use crate::SyncRuntime as _;
+    use crate::writable_store::SelectedProofError;
+    use granary_core::{
+        manifest::{self, FileGrains, GrainRef},
+        overlay_ownership::JournalPrefix,
+    };
+
+    let mut f = Fixture::new();
+    let first = GrainId::of(b"first");
+    let last = GrainId::of(b"other");
+    let count = if spill { 129 } else { 2 };
+    let mut refs = vec![
+        GrainRef {
+            id: first,
+            unpacked_len: 5
+        };
+        count
+    ];
+    refs.last_mut().unwrap().id = last;
+    let grains = if spill {
+        let leaf = manifest::encode_grain_list_leaf(&refs).unwrap();
+        let root = GrainId::of(&leaf);
+        f.store.put(&root, &leaf).unwrap();
+        FileGrains::Spill {
+            grain_count: 129,
+            root,
+        }
+    } else {
+        FileGrains::Inline(refs)
+    };
+    let mut bytes = b"first".repeat(count - 1);
+    bytes.extend_from_slice(b"other");
+    let payload = manifest::node::file_payload(bytes.len() as u64, &grains).unwrap();
+    let content = GrainId::of(&payload);
+    f.store.put(&first, b"first").unwrap();
+    f.store.put(&content, &payload).unwrap();
+    let id = f.create();
+    f.write(id, &bytes);
+    f.sync_with_content(id, 1, |_, _| content);
+    let scan = codec::scan_journal(&f.io.bytes(&f.overlay.journal_path())).unwrap();
+    let prefix = JournalPrefix {
+        through_seq: scan.state.next_seq() - 1,
+        prefix_digest: scan.state.prefix_digest(),
+    };
+    let path = f.overlay.journal_path();
+    let end = f.io.bytes(&path).len() as u64;
+    f.io.write_at(&path, end, &[0, 0]).unwrap();
+    let torn = f.io.bytes(&path);
+    let mut reader = local_content::LocalContent::new(&f.store);
+    reader.track_verified_objects();
+    let reopen = |source: &mut local_content::LocalContent<'_>, prefix: Option<JournalPrefix>| {
+        OverlayStore::open_shared(
+            &f.store,
+            f.overlay.config.clone(),
+            scan.header,
+            vec![],
+            &f.owner,
+            source,
+            f.io.clone(),
+            FaultControl::default(),
+            false,
+            f.overlay.cap_retry,
+            prefix.map(ReplaySelection::Local),
+        )
+    };
+    let result = reopen(&mut reader, Some(prefix));
+    assert!(matches!(
+        result,
+        Err(OverlayError::SelectedProof(
+            SelectedProofError::ContentMissing
+        ))
+    ));
+    assert_eq!(f.io.bytes(&path), torn, "refusal must keep the torn tail");
+    assert_eq!(reader.missing_id(), Some(last));
+    f.store.put(&last, b"other").unwrap();
+
+    let mut expired = local_content::LocalContent::new(&f.store);
+    expired.track_verified_objects();
+    let start = crate::TokioSyncRuntime.now();
+    let deadline = start + std::time::Duration::from_secs(1);
+    let checks = std::cell::Cell::new(0u32);
+    let now = || {
+        checks.set(checks.get() + 1);
+        if checks.get() < 3 { start } else { deadline }
+    };
+    expired.set_replay_deadline(deadline, &now);
+    assert!(matches!(
+        reopen(&mut expired, Some(prefix)),
+        Err(OverlayError::ReplayDeadline)
+    ));
+    assert_eq!(checks.get(), 3);
+    assert_eq!(f.io.bytes(&path), torn);
+    assert!(matches!(
+        reopen(&mut expired, None),
+        Err(OverlayError::ReplayDeadline)
+    ));
+    assert_eq!(f.io.bytes(&path), torn);
+    let repaired = reopen(&mut reader, Some(prefix)).unwrap();
+    assert_eq!(repaired.verify_selected_prefix(prefix), Ok(()));
+    assert_eq!(f.io.bytes(&path).len() as u64, end);
 }
 
 #[test]

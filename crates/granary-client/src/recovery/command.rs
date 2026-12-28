@@ -306,6 +306,11 @@ pub enum RecoveryCommandError {
     Conflict {
         inventory: Option<RecoveryConflictInventory>,
     },
+    /// Recovery stopped at the reason recorded in the journal-blocked event.
+    JournalBlocked {
+        /// The event reason identifying the blocked step or failed proof.
+        reason: &'static str,
+    },
     /// The saved commit of this writer was not published, and the store has no
     /// mount journal with its changes. Its record stays saved.
     UnpublishedCommit {
@@ -338,6 +343,7 @@ impl std::fmt::Display for RecoveryCommandError {
                 "IntentSelectionBinding: --acknowledge-takeover must name --writer; selected E={epoch} G={generation} root={root} parent_seq={parent_seq}"
             ),
             Self::Conflict { .. } => f.write_str("intent refused: RecoveryConflict"),
+            Self::JournalBlocked { .. } => f.write_str("intent refused: RecoveryJournalBlocked"),
             Self::WriterMismatch {
                 path,
                 volume,
@@ -394,6 +400,12 @@ impl From<RecoveryError> for RecoveryCommandError {
     fn from(error: RecoveryError) -> Self {
         Self::Publication(error)
     }
+}
+
+/// Records a journal refusal and returns the same blocking reason to the caller.
+fn journal_blocked(reason: &'static str) -> RecoveryCommandError {
+    recover(RecoverEvent::JournalBlocked(reason));
+    RecoveryCommandError::JournalBlocked { reason }
 }
 
 pub(super) fn recovery_at_limit(error: &RecoveryCommandError) -> bool {
@@ -476,7 +488,47 @@ impl<
         self.run_inner(clock, landing_key, secure, rng, None)
     }
 
-    /// Runs recovery and prepares the report pass only after store admission.
+    /// Settles the local journal before comparing it with saved progress.
+    fn admit_local_area(
+        &self,
+        store: &mut Store,
+        io: &mut P,
+        area: &std::path::Path,
+        reports: Option<&mut Option<ReportPass<'a, P>>>,
+    ) -> Result<(), RecoveryCommandError> {
+        // Store scope admission already checked discard claims under this lock.
+        let settled = settle_area(io, &self.faults, area).map_err(CoordinationError::from);
+        if settled.is_ok() {
+            crate::writable_start::admit_saved_progress(
+                store,
+                io,
+                &self.config.scope,
+                &self.config.volume,
+                self.config.euid,
+            )
+            .map_err(|error| match error {
+                WritableStartError::Coordination(error) => {
+                    RecoveryCommandError::Coordination(error)
+                }
+                error => RecoveryCommandError::Start(error),
+            })?;
+        }
+        if let Some(reports) = reports {
+            *reports = Some(ReportPass {
+                binding: store.refusal_report_binding(),
+                io: io.clone(),
+                config: self.config.clone(),
+                writer: self.writer,
+                faults: self.faults.clone(),
+                keys: self.publisher_keys,
+            });
+        }
+        // A failed barrier stops primary recovery. The report pass takes a
+        // new lock and must settle and admit the evidence independently.
+        Ok(settled?)
+    }
+
+    /// Runs recovery and prepares the report pass after checking the store scope.
     #[expect(
         clippy::too_many_lines,
         reason = "one ordered flow keeps journal scan, consent, grant, classification, publication and release visible"
@@ -504,20 +556,9 @@ impl<
         // The steps below follow the path, which must still name this store.
         crate::writable_start::check_store_at_root(&store)?;
         crate::writable_start::check_store_scope(&store, &mut io, &scope, &volume)?;
-        if let Some(reports) = reports {
-            *reports = Some(ReportPass {
-                binding: store.refusal_report_binding(),
-                io: io.clone(),
-                config: self.config.clone(),
-                writer: self.writer,
-                faults: self.faults.clone(),
-                keys: self.publisher_keys,
-            });
-        }
         let area = area_path(store.publication_root(), &scope, &volume)
             .map_err(CoordinationError::from)?;
-        // Store scope admission already checked discard claims under this lock.
-        settle_area(&mut io, &self.faults, &area).map_err(CoordinationError::from)?;
+        self.admit_local_area(&mut store, &mut io, &area, reports)?;
         let journal = scan_journal_condition(&mut io, &area).map_err(CoordinationError::from)?;
         let no_journal_changes = journal.as_ref().is_none_or(|(_, unchanged)| *unchanged);
         let deadline = crate::TokioSyncRuntime
@@ -575,7 +616,12 @@ impl<
                 }
                 _ => (),
             }
-            result.map_err(RecoveryCommandError::from)
+            result.map_err(|error| match error {
+                WritableStartError::Coordination(CoordinationError::Overlay(
+                    crate::OverlayError::SelectedProof(detail),
+                )) => journal_blocked(detail.reason()),
+                error => error.into(),
+            })
         };
         let fenced = crate::overlay_store::landed_commits(&mut io, &area)
             .map_err(CoordinationError::from)?
@@ -804,7 +850,9 @@ impl<
                     .sleep(super::FINISH_DELAYS.get().0)
                     .await;
             });
-            if store.has_unresolved_ordinary_registration() {
+            if store.has_unresolved_ordinary_registration()
+                || (store.landed_replay()?.is_some() && store.selection_may_need_proof()?)
+            {
                 let reply = self.readback(&scope, &volume, Some(deadline))?;
                 let (_, selection) = SelectedRecovery::readback_selection(
                     scope.clone(),
@@ -861,7 +909,12 @@ impl<
                 admission_refusal: None,
             });
         }
-        if rule == RecoveryRule::ResumeRecovery && store.reconcile_terminal_publication()? {
+        let deferred_terminal =
+            rule == RecoveryRule::ResumeRecovery && store.has_unanswered_selected_prefix();
+        if rule == RecoveryRule::ResumeRecovery
+            && !deferred_terminal
+            && store.reconcile_terminal_publication()?
+        {
             rule = store.recovery_rule()?;
             rule.admitted()?;
             if rule == RecoveryRule::Nothing {
@@ -869,27 +922,20 @@ impl<
             }
         }
         let reason = std::cell::Cell::new("replay");
+        // The landing below uses this classifier only without an unanswered cut.
         let prove_selection = |store: &mut WritableStore<P>, covered: bool| {
             self.runtime.block_on(async {
                 tokio::time::timeout_at(deadline, async {
-                    let selected = store.snapshot().root.clone();
-                    let writer = store.writer_uuid();
-                    let selection = super::coordinator::selected_relation(
-                        self.transport,
-                        &mut RecoveryJournal::new(store, self.transport, self.publisher_keys),
-                        self.publisher_keys,
-                        &scope,
-                        &volume,
-                        writer,
-                        &selected,
-                    )
-                    .await
-                    .map_err(|error| match error {
-                        RecoveryError::Invalid(_) => {
-                            CoordinationError::Refused("WritableRecoveryRequired").into()
-                        }
-                        error => RecoveryCommandError::from(error),
-                    })?;
+                    let selection =
+                        RecoveryJournal::new(store, self.transport, self.publisher_keys)
+                            .selected_relation(super::SelectionProof::Manifest)
+                            .await
+                            .map_err(|error| match error {
+                                RecoveryError::Invalid(_) => {
+                                    CoordinationError::Refused("WritableRecoveryRequired").into()
+                                }
+                                error => RecoveryCommandError::from(error),
+                            })?;
                     match selection.relation {
                         crate::HeadRelation::Subsumed { .. } => (),
                         crate::HeadRelation::NeedsRebase { .. } if covered => (),
@@ -910,16 +956,12 @@ impl<
                 .await
                 .map_err(|_| CoordinationError::Refused("SyncDeadline"))?
             })?;
-            // The remote relation or an authenticated whole-tree boundary
-            // now covers this selection. Persist retirement before the next
-            // lane so a crash cannot restore an already discharged proof gate.
-            store.retire_proved_ordinary_recovery_evidence()?;
             Ok::<(), RecoveryCommandError>(())
         };
-        let action = |store: &mut WritableStore<P>,
+        let action = |mut action_rule,
+                      store: &mut WritableStore<P>,
                       secure: &mut (dyn SecureRandom + Send),
                       delay: &mut (dyn super::RecoveryDelay + Send)| {
-            let mut action_rule = rule;
             let mut landed_seq = None;
             loop {
                 if !boundary && !landing && !retained && action_rule != RecoveryRule::DirtyJournal {
@@ -1067,7 +1109,11 @@ impl<
             let conflict = std::cell::Cell::new(false);
             let conflict_inventory = std::cell::RefCell::new(None);
             let conflict_reported = std::cell::Cell::new(false);
-            let finished = (|| {
+            let finished = (|mut store: WritableStore<P>| {
+                store.check_clean_selected_history().map_err(|error| {
+                    reason.set(error.reason());
+                    CoordinationError::Refused("WritableRecoveryRequired")
+                })?;
                 if !already_released {
                     store.check_recovery_owner()?;
                 }
@@ -1075,20 +1121,80 @@ impl<
                 let (scan, _) = journal
                     .as_ref()
                     .ok_or(CoordinationError::Refused("SyncCommitRecoveryRequired"))?;
-                self.runtime.block_on(async {
+                let (view, entries) = self.runtime.block_on(async {
                     tokio::time::timeout_at(
                         deadline,
                         RecoveryJournal::new(&mut store, self.transport, self.publisher_keys)
-                            .open_boundary(scan.header, overlay_io),
+                            .load_boundary_view(scan.header),
                     )
                     .await
                     .map_err(|_| CoordinationError::Refused("SyncDeadline"))?
                 })?;
                 crate::writable_start::check_deadline(Some(deadline))?;
+                crate::writable_start::shared_finish::replay_boundary(
+                    &mut store,
+                    scan.header,
+                    (view, entries),
+                    overlay_io,
+                    (self.transport, self.runtime, self.publisher_keys, deadline),
+                    |detail| reason.set(detail),
+                )
+                .map_err(|error| -> RecoveryCommandError {
+                    let WritableStartError::Coordination(error) = error else {
+                        return error.into();
+                    };
+                    if matches!(
+                        error,
+                        CoordinationError::Recovery(RecoveryError::RemoteIntegrity(_))
+                    ) {
+                        reason.set("selected-root-damaged");
+                    }
+                    error.into()
+                })?;
                 reason.set("publication");
-                action(&mut store, secure, &mut delay)?;
+                let selected_evidence = store.has_unanswered_selected_prefix();
+                let local_proof = store.verify_local_selected();
+                let action_rule = if deferred_terminal
+                    && (!selected_evidence || local_proof.is_ok())
+                    && store.reconcile_terminal_publication()?
+                {
+                    store.recovery_rule()?.admitted()?
+                } else {
+                    rule
+                };
+                if !selected_evidence && action_rule != RecoveryRule::Nothing {
+                    action(action_rule, &mut store, secure, &mut delay)?;
+                }
                 crate::writable_start::check_deadline(Some(deadline))?;
-                if boundary || retained {
+                if (boundary || retained)
+                    && (!selected_evidence || fenced || self.acknowledge_resend.is_some())
+                {
+                    if selected_evidence && local_proof.is_err() {
+                        let published =
+                            crate::writable_start::shared_finish::selected_is_published(
+                                &mut store,
+                                self.transport,
+                                self.runtime,
+                                self.publisher_keys,
+                                deadline,
+                            )
+                            .inspect_err(|error| {
+                                if matches!(
+                                    error,
+                                    WritableStartError::Coordination(CoordinationError::Recovery(
+                                        RecoveryError::RemoteIntegrity(_)
+                                    ))
+                                ) {
+                                    reason.set("selected-root-damaged");
+                                }
+                            })?;
+                        if !published {
+                            reason.set("selected-root-not-proved-published");
+                            return Err(
+                                CoordinationError::Refused("WritableRecoveryRequired").into()
+                            );
+                        }
+                    }
                     reason.set("publication");
                     let reported = self.runtime.block_on(async {
                         tokio::time::timeout_at(
@@ -1133,7 +1239,9 @@ impl<
                     let covered = store.selection_registration()?.is_some_and(|registered| {
                         covered.is_some_and(|through| registered < through)
                     });
-                    prove_selection(&mut store, covered)?;
+                    if !selected_evidence {
+                        prove_selection(&mut store, covered)?;
+                    }
                     Some(self.runtime.block_on(async {
                         tokio::time::timeout_at(
                             deadline,
@@ -1188,7 +1296,7 @@ impl<
                             after_landing: || recover(RecoverEvent::FenceSettled("landed")),
                             may_publish: !already_released,
                             selection_transport: Some(self.transport),
-                            automatic_selected_proof: false,
+                            local_proof,
                             keys: self.publisher_keys.clone(),
                             refuse: |error, _| WritableStartError::Coordination(error),
                         },
@@ -1281,7 +1389,7 @@ impl<
                     crate::writable_start::check_deadline(Some(deadline))?;
                 }
                 if !store.recovery_released() {
-                    return Err(CoordinationError::Refused("RecoveryJournalBlocked").into());
+                    return Err(journal_blocked("release"));
                 }
                 let base_seq =
                     store
@@ -1292,8 +1400,12 @@ impl<
                         })?;
                 recover(RecoverEvent::JournalFinished(base_seq));
                 Ok(RecoveryOutcome::JournalFinished { base_seq })
-            })();
+            })(store);
             return finished.map_err(|error: RecoveryCommandError| {
+                if matches!(error, RecoveryCommandError::JournalBlocked { .. }) {
+                    // The check that identified this reason has already reported it.
+                    return error;
+                }
                 let at_limit = recovery_at_limit(&error);
                 if at_limit || reason.get() == "limit" {
                     reason.set("limit");
@@ -1316,13 +1428,18 @@ impl<
                         )) | WritableStartError::Refused("WritableRecoveryRequired", _)
                     )
                 ) {
-                    CoordinationError::Refused("RecoveryJournalBlocked").into()
+                    RecoveryCommandError::JournalBlocked {
+                        reason: reason.get(),
+                    }
                 } else {
                     error
                 }
             });
         }
-        let landed_seq = action(&mut store, secure, &mut delay)?;
+        store
+            .check_clean_selected_history()
+            .map_err(|error| journal_blocked(error.reason()))?;
+        let landed_seq = action(rule, &mut store, secure, &mut delay)?;
         // The publication above runs without a deadline and may outlast the
         // entry deadline. The Release it owes is prepared with a full
         // resolution bound and driven under its own bound, not the spent
@@ -1330,7 +1447,7 @@ impl<
         store.prepare_recovery_release(clock.as_ref(), crate::DEFAULT_RESOLUTION_BOUND)?;
         prologue(&mut store, &mut delay.rng, None, None)?;
         if !store.recovery_released() {
-            return Err(CoordinationError::Refused("RecoveryJournalBlocked").into());
+            return Err(journal_blocked("release"));
         }
         Ok(RecoveryOutcome::Released { landed_seq })
     }

@@ -82,7 +82,8 @@ pub(crate) fn failure_class(error: &CoordinationError) -> crate::observe::Failur
             OverlayError::Conflict | OverlayError::CaptureCoverageLost => Class::Conflict,
             OverlayError::Refused(
                 "capture extent mismatch" | "short capture extent" | "clean file content",
-            ) => Class::Corrupt,
+            )
+            | OverlayError::SelectedProof(crate::SelectedProofError::Damaged) => Class::Corrupt,
             _ => Class::Refused,
         },
         CoordinationError::Refused(reason) => match *reason {

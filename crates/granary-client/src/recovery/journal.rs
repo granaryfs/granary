@@ -122,14 +122,17 @@ impl<'a, P: OverlayIo + Send + Sync, T: AuthorityTransport + Sync> RecoveryJourn
         self
     }
 
-    /// Open the authenticated journal base under this instance's grant or
-    /// its durably released receipt. One copy of the base's entries is
-    /// charged against the store's construction workspace.
-    pub(super) async fn open_boundary(
+    /// Loads the authenticated journal base and its workspace-bounded entries.
+    pub(super) async fn load_boundary_view(
         &mut self,
         header: granary_core::overlay_journal::JournalHeader,
-        io: P,
-    ) -> Result<(), super::RecoveryCommandError> {
+    ) -> Result<
+        (
+            std::sync::Arc<crate::writable_store::ViewContext>,
+            Vec<crate::OverlayEntry>,
+        ),
+        super::RecoveryCommandError,
+    > {
         let released = self.store.recovery_released();
         if !released {
             self.store.check_recovery_owner()?;
@@ -140,9 +143,29 @@ impl<'a, P: OverlayIo + Send + Sync, T: AuthorityTransport + Sync> RecoveryJourn
             .await?;
         let doc = root::decode_root(&bytes)
             .map_err(|_| RecoveryError::RemoteIntegrity("recovery root"))?;
-        preparation::load_structure(self.transport, self, &state, doc.manifest_root).await?;
+        let mut pin_nodes = std::collections::BTreeMap::new();
+        let verified;
+        let source: &dyn GrainSource = if self.store.has_unanswered_selected_prefix()
+            || self.store.has_recovery_handoff_prefix(header.base_seq)
+        {
+            preparation::read_structure(
+                self.transport,
+                self,
+                &state,
+                doc.manifest_root,
+                &mut pin_nodes,
+                None,
+                || Ok(()),
+            )
+            .await?;
+            verified = crate::verified_grains::VerifiedGrains::new(&pin_nodes);
+            &verified
+        } else {
+            preparation::load_structure(self.transport, self, &state, doc.manifest_root).await?;
+            self
+        };
         let entries = crate::writable_store::capture::overlay_base_entries_within(
-            self,
+            source,
             doc.manifest_root,
             self.store.construction_workspace_bytes,
             &mut |_, _| Ok(()),
@@ -155,16 +178,9 @@ impl<'a, P: OverlayIo + Send + Sync, T: AuthorityTransport + Sync> RecoveryJourn
             bins: state.bins.into(),
             entries: state.known,
             pin_files: std::collections::BTreeMap::new(),
-            pin_nodes: std::collections::BTreeMap::new(),
+            pin_nodes,
         });
-        if released {
-            self.store
-                .open_released_overlay_local(header, entries, io)?;
-        } else {
-            self.store.open_overlay_local(header, entries, io, false)?;
-        }
-        self.store.bind_mount(view);
-        Ok(())
+        Ok((view, entries))
     }
 
     /// Loads the root at `seq` and its signed binmap if the root matches `id`.
@@ -187,7 +203,75 @@ impl<'a, P: OverlayIo + Send + Sync, T: AuthorityTransport + Sync> RecoveryJourn
         Ok((bytes, state))
     }
 
-    /// Restores a landed capture's missing or hash-corrupt file grain.
+    /// Classifies the carrier's current selection against authenticated history.
+    /// # Cancellation safety
+    /// Dropping can leave verified immutable objects available on retry.
+    pub(crate) async fn selected_relation(
+        &mut self,
+        proof: super::SelectionProof,
+    ) -> Result<super::coordinator::SelectedRelation, RecoveryError> {
+        let scope = self.store.snapshot().scope.clone();
+        let volume = self.store.snapshot().volume.clone();
+        let selected = self.store.snapshot().root.clone();
+        let writer = self.store.writer_uuid();
+        super::coordinator::selected_relation(
+            self.transport,
+            self,
+            self.keys,
+            &scope,
+            &volume,
+            (writer, &selected),
+            proof,
+        )
+        .await
+    }
+
+    /// Restores replay objects of a selection already proved to be in the published chain.
+    /// # Cancellation safety
+    /// Dropping leaves any completed repairs in the local object store.
+    pub(crate) async fn repair_published_selection(
+        &mut self,
+        base: &crate::writable_store::ViewContext,
+    ) -> Result<(), RecoveryError> {
+        let volume = self.store.snapshot().volume.clone();
+        let selected = &self.store.snapshot().root;
+        let id = GrainId::of(selected);
+        let doc = root::decode_root(selected)
+            .map_err(|_| RecoveryError::Invalid("exact prepared root"))?;
+        let (_, state) = self.load_verified_root_state(&volume, doc.seq, id).await?;
+        for (id, bytes) in &base.pin_nodes {
+            self.repair_grain(id, bytes)?;
+        }
+        let grains = preparation::load_structure_with_payloads(
+            self.transport,
+            self,
+            &state,
+            doc.manifest_root,
+            |journal, id, bytes| journal.repair_grain(id, bytes),
+            |journal, id, bytes| journal.repair_grain(id, bytes),
+        )
+        .await?;
+        let mut codec = granary_store::codec::GrainCodec::new()
+            .map_err(|_| RecoveryError::Invalid("codec unavailable"))?;
+        for (grain, length) in grains {
+            let (bytes, fetched) = preparation::read_novel(
+                self.transport,
+                self,
+                &state,
+                &mut codec,
+                grain,
+                length,
+                || Ok(()),
+            )
+            .await?;
+            if fetched {
+                self.repair_grain(&grain, &bytes)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Restores a missing or hash-corrupt local object from verified bytes.
     pub(super) fn repair_grain(&self, id: &GrainId, bytes: &[u8]) -> Result<(), RecoveryError> {
         self.store
             .recovery_store()
@@ -196,32 +280,46 @@ impl<'a, P: OverlayIo + Send + Sync, T: AuthorityTransport + Sync> RecoveryJourn
         Ok(())
     }
 
-    /// Classify the settled carrier selection before finishing a dirty journal.
+    /// Verifies the published handoff before replay can change the old journal.
+    /// # Cancellation safety
+    /// Dropping abandons the reads and can leave verified immutable objects cached.
+    pub(crate) async fn verify_handoff_history(&mut self) -> Result<(), RecoveryError> {
+        let result = self
+            .selected_relation(super::SelectionProof::Manifest)
+            .await?;
+        if matches!(result.relation, crate::HeadRelation::Subsumed { .. }) {
+            Ok(())
+        } else {
+            Err(RecoveryError::RemoteIntegrity("prepared root ancestry"))
+        }
+    }
+
+    /// Finds a publication witness for the settled selection on a dirty journal.
+    /// A locally proved Register can lack a journal receipt if its reply was lost.
     pub(crate) async fn dirty_witness(
         &mut self,
+        proved_local: bool,
     ) -> Result<Option<DirtyWitness>, CoordinationError> {
-        let scope = self.store.snapshot().scope.clone();
         let volume = self.store.snapshot().volume.clone();
         let selected = self.store.snapshot().root.clone();
         let writer = self.store.writer_uuid();
+        let exact = self.store.has_unanswered_selected_prefix() && !proved_local;
         let super::coordinator::SelectedRelation {
             prepared,
             head,
             relation,
-        } = super::coordinator::selected_relation(
-            self.transport,
-            self,
-            self.keys,
-            &scope,
-            &volume,
-            writer,
-            &selected,
-        )
-        .await
-        .map_err(|error| match error {
-            RecoveryError::Invalid(_) => CoordinationError::Refused("WritableRecoveryRequired"),
-            error => CoordinationError::Recovery(error),
-        })?;
+            ..
+        } = self
+            .selected_relation(if exact {
+                super::SelectionProof::Exact
+            } else {
+                super::SelectionProof::Manifest
+            })
+            .await
+            .map_err(|error| match error {
+                RecoveryError::Invalid(_) => CoordinationError::Refused("WritableRecoveryRequired"),
+                error => CoordinationError::Recovery(error),
+            })?;
         let base = self
             .store
             .shutdown_base()
@@ -232,7 +330,7 @@ impl<'a, P: OverlayIo + Send + Sync, T: AuthorityTransport + Sync> RecoveryJourn
             }
             crate::HeadRelation::NeedsRebase { chain } => {
                 let Some((seq, id, through)) = self
-                    .registered_witness(&volume, chain, &prepared, base)
+                    .registered_witness(&volume, chain, &prepared, base, proved_local)
                     .await?
                 else {
                     return Ok(None);
@@ -247,7 +345,7 @@ impl<'a, P: OverlayIo + Send + Sync, T: AuthorityTransport + Sync> RecoveryJourn
                 .await
                 .map_err(RecoveryError::from)
                 .map_err(CoordinationError::Recovery)?;
-                let tree = self.witness_tree(selected, state).await?;
+                let tree = self.witness_tree(selected, state, false).await?;
                 (seq, id, id, Some((through, tree)))
             }
             crate::HeadRelation::Stale => {
@@ -282,21 +380,34 @@ impl<'a, P: OverlayIo + Send + Sync, T: AuthorityTransport + Sync> RecoveryJourn
             selected: prepared.id(),
             prepared: witness_prepared,
             selection,
-            tree: self.witness_tree(bytes, state).await?,
+            tree: self.witness_tree(bytes, state, id == prepared.id()).await?,
             event: super::coordinator::subsumed_event(witness_prepared, head, seq, id),
         }))
     }
 
+    /// Materializes a verified witness, repairing structure for the exact published selection.
     async fn witness_tree(
         &mut self,
         bytes: Vec<u8>,
         state: publish::RemoteState,
+        repair: bool,
     ) -> Result<WitnessTree, CoordinationError> {
         let doc = root::decode_root(&bytes).map_err(|_| witness_ancestry())?;
         let manifest = doc.manifest_root;
-        preparation::load_structure(self.transport, self, &state, manifest)
+        if repair {
+            preparation::load_structure_with_payloads(
+                self.transport,
+                self,
+                &state,
+                manifest,
+                |journal, id, bytes| journal.repair_grain(id, bytes),
+                |_, _, _| Ok(()),
+            )
             .await
-            .map_err(CoordinationError::Recovery)?;
+        } else {
+            preparation::load_structure(self.transport, self, &state, manifest).await
+        }
+        .map_err(CoordinationError::Recovery)?;
         let mut pin_files = BTreeMap::new();
         let entries = crate::writable_store::capture::overlay_base_entries_within(
             self,
@@ -327,17 +438,23 @@ impl<'a, P: OverlayIo + Send + Sync, T: AuthorityTransport + Sync> RecoveryJourn
         })
     }
 
+    /// Finds a published root covered by this selection's journal receipts.
     async fn registered_witness(
         &mut self,
         volume: &VolumeName,
         mut chain: Vec<(u64, GrainId)>,
         prepared: &OwnedCandidate,
         base: (GrainId, u64),
+        proved_local: bool,
     ) -> Result<Option<(u64, GrainId, u64)>, CoordinationError> {
-        let (through, registrations) = self
-            .store
-            .registered_roots_through_selection()?
-            .ok_or(CoordinationError::Refused("WritableRecoveryRequired"))?;
+        let Some((through, registrations)) = self.store.registered_roots_through_selection()?
+        else {
+            return if proved_local {
+                Ok(None)
+            } else {
+                Err(CoordinationError::Refused("WritableRecoveryRequired"))
+            };
+        };
         let selected = root::decode_root(prepared.bytes()).map_err(|_| witness_ancestry())?;
         // NeedsRebase verified through the selected parent but excluded it
         // from the chain. Extend that same chain through the replay base.

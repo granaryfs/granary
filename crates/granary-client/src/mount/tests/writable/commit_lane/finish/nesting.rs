@@ -81,7 +81,7 @@ fn commit(fixture: &EngineMount) -> Result<(), String> {
 }
 
 /// Start again on `stopped` and read `path`, or give the start's refusal.
-fn restart_and_read(stopped: &Stopped, path: &[u8]) -> Result<Vec<u8>, String> {
+pub(super) fn restart_and_read(stopped: &Stopped, path: &[u8]) -> Result<Vec<u8>, String> {
     restart(stopped, &Events::default())
         .map_err(|error| error.to_string())
         .and_then(|mut ready| read_back(&mut ready, path).map_err(|error| format!("{error:?}")))

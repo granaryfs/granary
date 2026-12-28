@@ -334,7 +334,7 @@ work, check whether the store disk is mounted. See
 | `NoTrustMode`, `ConflictingTrustModes` | Supply exactly one trust mode. |
 | `WritableTrustServerRefused`, `WritableManifestRootRefused` | Use the matching publisher `--root-key`. |
 | `WritableAllowOtherRefused`, `WritableAllowRootRefused` | Remove sharing; writable admission requires Owner ACL. |
-| `WritableSeqRefused` | Remove every explicit `--seq`, including today's head; let startup discover its base. |
+| `WritableSeqRefused` | Remove `--seq` to let startup discover its base. Use the printed command if one is shown. |
 | `WritableSigningKeyRequired`, `WritableCredentialsRequired`, `WritableStoreRequired`, `CacheDirRequired` | Supply the existing seed, certificate/key pair and context, explicit store and cache. |
 | `WritableKeyInputRefused`, `WritableCredentialInputRefused` | Correct custody, file lengths, sidecar consistency and path separation. |
 | `WritableKeyMismatch` | Select the seed corresponding to the configured root key; neither key is printed. |
@@ -347,19 +347,25 @@ work, check whether the store disk is mounted. See
 | `IntentNotImplemented`, `IntentSelectionChanged`, `IntentRetryDeadline`, `IntentFenced (ESTALE)` | Repair authority support, inspect retained selection/retry evidence or stop the displaced instance; do not automatically take over after fencing. If explicit recovery of a fenced store then reports `IntentSelectedWriterMissing` and the authority holds no row for its writer, follow the [fenced-store exit](operating-disk-loss-recovery.md#fenced-store-with-no-live-row). |
 | `WritableStoreScopeDiffers` | The store has a local state directory for this volume under another endpoint or credential context. The message shows the endpoint, TLS pins and credential context recorded in this store by an earlier use when those values are safe to show. If you recognise them and a command is shown, run the full command on the last line. It uses the recorded values. For a deliberate change, use a new store directory and keep this one. If the recorded values are unavailable, check `--endpoint` and `--credential-context` before retrying. |
 | `WritableStoreReplaced` | The store directory no longer names the directory the command opened. Mount the disk with the store first, then run the full command on the last line if one is shown. It uses the settings from your original mount command. |
-| `WritableRecoveryRequired` | Preserve the store. For admitted journal work, follow the [disk-loss recovery guide](operating-disk-loss-recovery.md); inspect damaged or missing evidence before retrying. A cause printed after the name means that evidence is damaged: do not only start again. Another cause, such as a full disk, prints its own text without this name; correct it and start again. |
-| `WritableReadViewRefused` | The text after the name gives the cause, such as an unreachable server or an unreadable cache. Correct that cause and start again. |
+| `WritableRecoveryRequired` | Preserve the store. For admitted journal work, follow the [disk-loss recovery guide](operating-disk-loss-recovery.md); inspect damaged or missing evidence before retrying. Follow the terminal guidance and check the recovery log for the reason. |
+| `WritableReadViewRefused` | The terminal gives the cause, such as an unreachable server or an unreadable cache. Correct that cause and start again. |
 | `JournalFinished` | Journal recovery completed and the writer row was released. Start the writable mount with this store after `gran recover` exits 0. For pending refusal reports, see [finishing a journal with explicit recovery](#finishing-a-journal-with-explicit-recovery). |
-| `RecoveryLandedUnowned` | The commit landed but ownership was lost before refresh. Stop all displaced/displacing processes; preserve this store and the current selected prepared root. Inspect the selection before renewing `--acknowledge-takeover <writer>`. A fresh grant preserves the selected root; it does not prove its content published. Recovery registers the genuine landing and completes only with verified root-ID ancestry, an equal manifest on the verified chain, or immutable local journal evidence that this store registered the exact selection before the retained whole-tree capture's through-prefix. If otherwise valid evidence cannot prove the selection, it returns `RecoveryJournalBlocked` (`selected-root-not-proved-published`), keeps that exact prepared root live, and neither installs the landing nor releases the row. Corrupt ancestry instead reports `RecoveryRemoteIntegrity`, with a rule such as `root ancestry mismatch` or `prepared root ancestry`. A failed remote bin-range call during proof reports its remote error; successful range reads that remain short after one whole re-read or return more bytes than mapped report `RecoveryRemoteIntegrity`. This preservation lasts until an owner's later register legitimately supersedes the selection or an operator acts. Preserve the authority intent state; recover the selection separately with corrected recovery, or resolve reported conflicts before retrying this store. Missing/released selection, unavailable proof or damaged evidence remains refused. Renewed consent never waives the publication proof. Older `gran recover` binaries still use writer-level subsumption and do not enforce this preservation. A displaced instance can still land a publication. |
-| `RecoveryJournalBlocked` | Preserve this store. Journal recovery is incomplete; inspect the reported reason before retrying. Dirty-journal recovery also refuses with `selected-root-not-proved-published` before registering over or releasing an unproved foreign selection. |
-| `IntentFreshInstanceRequired` | Preserve this store; do not delete its overlay area. This run does not hold the writer's grant. Restore service, then run `gran recover` again with this store; it can still finish an earlier run's release after that release's deadline. |
+| `WritableStoreOlder` | The saved files are older than the last work recorded for this store. Keep them and locate the matching newer store files before trying recovery. |
+| `RecoveryLandedUnowned` | A landed commit still needs its local refresh and the store has no confirmed writer ownership. Keep the store, stop other processes using it, and inspect the server's current writer before renewing takeover consent. See [Finishing a journal with explicit recovery](#finishing-a-journal-with-explicit-recovery) for the proof required after takeover. |
+| `RecoveryJournalBlocked` | Recovery could not finish checking or publishing saved work or confirming writer release. Keep the store and use the [recovery refusal table](operating-disk-loss-recovery.md#refusal-table) to decide whether a retry can help. |
+| `IntentFreshInstanceRequired` | Recovery could not take control of the writer. Keep the store and retry recovery when the server is reachable. Recovery can still finish an earlier writer release after its deadline. |
 | `RecoveryConflict` | Inspect the collision evidence. A supported resolution must change the conflict or head before retrying; the same unchanged-head attempt remains blocked. |
 | `RecoveryArchivedLanded` | An acknowledged archived publication landed at the event's `seq`. Stop every process using the volume and preserve the old store unchanged; follow the archived-store steps below. |
 | `RecoveryArchivedUnresolved` | Archived evidence still owes classification. Its event's `seq` is not claimed published. Preserve the old store and follow the archived-store steps below using an independently known, verified published sequence. Never resend from the archive. |
 | `RecoveryRemoteIntegrity: archived non-landing contradicted` | A settled archive contradicts the published chain. The authority/storage administrator must investigate the numbered root, decision log and trusted storage history. No authority repair command exists. Keep the volume read-only and preserve the old store until the administrator restores or validates the chain; then follow the read and fresh-store steps below. |
-| `WritableMountAttachFailed` | The text after the name gives the cause. Correct FUSE/mountpoint availability; ownership and registration may already have landed. |
+| `WritableMountAttachFailed` | The terminal gives the cause. Correct FUSE or mountpoint availability; ownership and registration may already have landed. |
 | `WritableCacheCloseFailed` | The cache the start opened to finish an interrupted shutdown did not close cleanly; its lock is released and the store keeps its work, which may not be finished yet. Check the cache directory's storage, then start again. |
 | `WritableFinishLeaked` | Finishing an interrupted shutdown left its engine holding the store; the finished work is on disk. Start again, and report the defect. |
+
+The table names refusals by their diagnostic identifiers. A plain-language
+refusal ends with its identifier in parentheses. Terminal messages explain
+what happened and give a command when a repeat can help and the values are safe
+to print.
 
 The retry commands for `WritableStoreScopeDiffers` and `WritableStoreReplaced`
 preserve explicit global options such as `--log-paths redacted` before the
@@ -390,16 +396,32 @@ in-place repair: preserve the store and follow the
 [fenced-store exit](operating-disk-loss-recovery.md#fenced-store-with-no-live-row),
 which retires the overlay and continues from a separate fresh store.
 
-A landed commit whose refresh lost ownership uses the same renewed acknowledgement
-on this store. After the fresh grant, recovery proves the selected prepared root
-already represented on the verified published chain before refreshing the intent
-to the landed root. If otherwise valid evidence cannot prove the selection,
-`RecoveryJournalBlocked` preserves the selected root and local residual;
-inspect the selected writer's outstanding work before retrying. Corrupt ancestry instead reports `RecoveryRemoteIntegrity`, with a rule
-such as `root ancestry mismatch` or `prepared root ancestry`. A failed remote bin-range call during proof reports its remote error; successful
-range reads that remain short after one whole re-read or return more bytes
-than mapped report `RecoveryRemoteIntegrity`. A successful refresh installs the landing and retains the
-remaining local work; it does not publish the landed commit again.
+A writable mount can finish a file sync whose answer was lost before a crash.
+Start it with the original store. If the published history or that store's
+saved request and file changes account for the exact version the server
+accepted, recovery can finish the surviving changes and start the mount.
+If an unchanged file was synced and the saved cut and clean journal match
+the current base, startup can continue without an additional publication.
+The same holds if a later delete or overwrite undid the file sync and
+restored the published tree. If a history check reaches its deadline,
+retry with the same store to reuse verified history. A missing or short
+staged range is reported as `selected-root-content-missing`. A range present
+with the wrong bytes is reported as `selected-root-content-damaged`. See
+[When the answer to a file sync was lost](operating-disk-loss-recovery.md#when-the-answer-to-a-file-sync-was-lost).
+
+If a commit landed before the store lost control of the writer, use renewed
+takeover consent on the same store after inspecting the server's selection.
+Recovery also needs proof for the prepared version the server still holds.
+For an unanswered file sync from this store, the verified published history
+can prove the selection, or the store can prove that a later whole-tree
+commit covered it. A commit of only part of the tree needs separate proof
+that the exact selected version was published. Without the necessary proof,
+recovery keeps the selected version and local work and stops before installing
+the landing or releasing the writer. A successful recovery installs the
+landed commit once and finishes any remaining work. Corrupt ancestry is an
+integrity failure. A failed remote range read reports the remote error.
+A range that stays short after a whole re-read or exceeds its mapped size
+is an integrity failure.
 
 Recovery replays the actual journal after a fresh-instance grant, whether the
 journal is plain dirty work or a remainder left by settlement or installation.
@@ -419,22 +441,21 @@ change the head before retrying.
 completion and writer release. `gran recover` can print `JournalFinished` and
 exit 1 if local refusal reporting remains pending. Preserve the store and follow
 the [disk-loss recovery guide's remedies](operating-disk-loss-recovery.md#exit-codes-and-completion)
-for the reported reason before retrying. `report evidence unavailable` can persist
-when retained evidence is missing or damaged. The retry can complete reporting
+for the reported reason before retrying. A message that recovery could not check
+the files needed for a saved report can persist if those files are missing or damaged. The retry can complete reporting
 with `NothingOwed` and no completion line if the journal and release are already
 settled. Partial progress can also end with exit 1 and
 `recover.journal_blocked{reason}` alongside a specific refusal or
 `RecoveryJournalBlocked`.
 
-The closed blocked reasons are `replay`, `publication`, `obligations`, `namespace`,
-`limit`, `release` and `selected-root-not-proved-published`. Restore authenticated
-reads or service before retrying transient failures. Free space outside retained
-recovery files for capacity failures. Missing evidence, namespace mismatch or
-retained debt without a supported repair requires inspection or restoration of
-matching evidence. For release uncertainty, restore service and run `gran recover`
-again with this store; it can still finish the release after the Release deadline.
-Preserve this store. Starting a writable mount does not repair transient or
-capacity failures, missing evidence, a namespace mismatch or retained debt.
+See [journal recovery log reasons](operating-client-observability.md#journal-recovery-reasons)
+for the complete list. Restore authenticated reads or service after a transient
+failure, or free space outside the saved files if storage is full. For
+uncertain writer release, recovery on the same store can finish the release
+even after its deadline. If the log reports missing files or a mismatch,
+keep the store and check the matching files before retrying. The
+[mixed power-loss case](operating-disk-loss-recovery.md#when-the-answer-to-a-file-sync-was-lost)
+can remain blocked with the earlier synced files intact.
 The archived-store refusals below retain their separate remedies.
 
 For an archived-store refusal, stop every process using the volume and leave
@@ -2202,8 +2223,8 @@ In `--root-key` and `--trust-server` modes, discovery stops on a cache
 I/O error reading either saved minimum. On a read-only mount, look for
 `read mount-private floor`
 (`anchors/<volume>.mount`) or `read shared floor` (`anchors/<volume>`) and
-the operating system error. Writable startup prints the same text after
-`WritableReadViewRefused:`. Head discovery for
+the operating system error. Writable startup includes the same cause in the
+sentence that ends with `(WritableReadViewRefused).` Head discovery for
 `gran cat` with a cache also requires a successful shared floor read.
 An explicit mount with `--seq` skips the comparison but can still report
 that the mount-private freshness floor could not be persisted if it

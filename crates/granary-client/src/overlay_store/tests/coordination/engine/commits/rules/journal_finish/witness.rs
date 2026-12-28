@@ -790,9 +790,7 @@ fn accepted_ordinary_foreign_descendant_requires_exact_published_selection() {
             assert!(
                 matches!(
                     result,
-                    Err(crate::RecoveryCommandError::Coordination(
-                        CoordinationError::Refused("RecoveryJournalBlocked")
-                    ))
+                    Err(crate::RecoveryCommandError::JournalBlocked { .. })
                 ),
                 "unpublished selection must refuse: {result:?}"
             );
@@ -815,7 +813,7 @@ fn accepted_ordinary_foreign_descendant_requires_exact_published_selection() {
             assert!(start(&cut.scratch, &cut.io, 168).has_selected_ordinary_recovery_evidence());
             assert_eq!(
                 events.recover(),
-                ["journal_blocked reason=selected-root-not-proved-published"]
+                ["journal_blocked reason=selected-root-no-journal-prefix"]
             );
         }
     }

@@ -97,22 +97,25 @@ impl<P: OverlayIo> WritableStore<P> {
         }
         self.overlay_transaction(|t| t.replace_rejected(*index, *publication_id))
     }
-    /// Reconcile a durable terminal refusal before startup registration. Unknown
-    /// or accepted submissions refuse; no overlay effects are absorbed.
+    /// Reconcile a durable terminal refusal, including the active lane's own
+    /// finished rejection. Unknown or accepted submissions refuse.
     /// # Errors
     /// Missing/foreign evidence, possible landing, custody or persistence.
     pub fn reconcile_commit_rejection(&mut self) -> Result<(), CoordinationError> {
         self.check()?;
         let record = self
             .store
-            .publications(self.config.euid)?
-            .load(&self.config.scope, &self.config.volume)?
-            .ok_or_else(|| refused("SyncCommitNotRetained"))?;
-        if !crate::sync::terminal_non_landing(&record) {
+            .publications_read_only(self.config.euid)?
+            .observe(&self.config.scope, &self.config.volume)?;
+        if record
+            .as_ref()
+            .is_some_and(|record| !crate::sync::terminal_non_landing(record))
+        {
             return Err(refused("SyncCommitUnresolved"));
         }
         let commits = self.recovery_commits()?;
         if commits.is_empty() {
+            let record = record.ok_or_else(|| refused("SyncCommitNotRetained"))?;
             self.archive_proven_non_landing(&record, 0)?;
             return Ok(());
         }
@@ -127,13 +130,24 @@ impl<P: OverlayIo> WritableStore<P> {
         else {
             return Err(refused("SyncCommitRecoveryRequired"));
         };
-        if *publication_id != record.publication_id {
-            return self.reconcile_unsubmitted_commit();
+        let record = if let Some(record) = record {
+            if record.publication_id != *publication_id {
+                return self.reconcile_unsubmitted_commit();
+            }
+            record
+        } else {
+            self.store
+                .publications_read_only(self.config.euid)?
+                .observe_exact_archive(&self.config.scope, &self.config.volume, *publication_id)?
+                .ok_or_else(|| refused("SyncCommitNotRetained"))?
+        };
+        if !crate::sync::terminal_non_landing(&record) {
+            return Err(refused("SyncCommitUnresolved"));
         }
         if *candidate != granary_core::hash::GrainId::of(&record.frozen.initial_root) {
             return Err(refused("SyncCommitIdentity"));
         }
-        self.strip_proven_non_landing(*index, *publication_id)
+        self.strip_proven_non_landing(*index, &record)
     }
     /// Admitted commit evidence, whole-tree and projected alike: a landing
     /// installs either image and a rejection strips either boundary.
@@ -165,6 +179,7 @@ impl<P: OverlayIo> WritableStore<P> {
         }
         Ok(())
     }
+    /// Admits the local evidence and reconstructs any retained commit lane before attachment.
     pub(crate) fn attach_sync_engine(&mut self) -> Result<(), CoordinationError> {
         self.check()?;
         if self.engine_attached || !self.capture_queue.is_empty() {
@@ -173,6 +188,13 @@ impl<P: OverlayIo> WritableStore<P> {
         if self.carrier.pending.iter().any(|p| !p.context.is_empty()) {
             return Err(refused("SyncRecoveryRequired"));
         }
+        super::check_saved_progress(
+            &mut self.store,
+            &mut self.io,
+            &self.config.scope,
+            &self.config.volume,
+            self.config.euid,
+        )?;
         let retained = self
             .store
             .publications(self.config.euid)?
@@ -210,7 +232,7 @@ impl<P: OverlayIo> WritableStore<P> {
                     && *candidate == granary_core::hash::GrainId::of(&r.frozen.initial_root) =>
             {
                 if crate::sync::terminal_non_landing(r) {
-                    self.strip_proven_non_landing(*boundary, *publication)?;
+                    self.strip_proven_non_landing(*boundary, r)?;
                 } else {
                     if self.carrier.phase != granary_core::overlay_ownership::Phase::Serving
                         && self.carrier.phase != granary_core::overlay_ownership::Phase::OwnedStart
@@ -257,6 +279,14 @@ impl<P: OverlayIo> WritableStore<P> {
     pub(crate) fn sync_admission_open(&self) -> Result<bool, CoordinationError> {
         self.check()?;
         Ok(self.commit_lane.is_none())
+    }
+
+    /// Requires admission outside an active commit lane.
+    pub(super) fn check_sync_admission(&self) -> Result<(), CoordinationError> {
+        if !self.sync_admission_open()? {
+            return Err(refused("SyncCommitInFlight"));
+        }
+        Ok(())
     }
 
     pub(crate) fn live_admission(&self) -> Result<LiveAdmission, CoordinationError> {
@@ -573,6 +603,7 @@ impl<P: OverlayIo> WritableStore<P> {
         }
     }
 
+    /// Saves the journal boundary and its outside binding before retaining the submission.
     pub(crate) fn retain_commit(
         &mut self,
         serial: u64,
@@ -603,6 +634,10 @@ impl<P: OverlayIo> WritableStore<P> {
         {
             return Err(refused("SyncInjectedFault"));
         }
+        self.advance_saved_progress(crate::overlay_store::progress::OverlayProgress {
+            boundary_publication: Some(record.publication_id),
+            ..Default::default()
+        })?;
         self.publication_transaction(|j| j.begin(record))?;
         Ok(boundary)
     }
@@ -648,19 +683,13 @@ impl<P: OverlayIo> WritableStore<P> {
         Ok(progress)
     }
 
+    /// Archives an exact no-write answer before removing its journal boundary.
     fn strip_proven_non_landing(
         &mut self,
         boundary: u64,
-        publication: [u8; 16],
+        record: &granary_core::retained_submission::Submission,
     ) -> Result<(), CoordinationError> {
-        let scope = self.config.scope.clone();
-        let volume = self.config.volume.clone();
-        let record = self
-            .publication_transaction(|j| j.load(&scope, &volume))?
-            .ok_or_else(|| refused("SyncCommitNotRetained"))?;
-        if record.publication_id != publication {
-            return Err(refused("SyncCommitIdentity"));
-        }
+        let publication = record.publication_id;
         let progress = self
             .overlay_transaction(|t| t.commit_progress(publication))?
             .ok_or_else(|| refused("SyncCommitRecoveryRequired"))?;
@@ -668,7 +697,7 @@ impl<P: OverlayIo> WritableStore<P> {
             return Err(self.fence_commit_boundary(publication));
         }
         let attempts = progress.attempts;
-        let (proof, archive) = self.archive_proven_non_landing(&record, attempts)?;
+        let (proof, archive) = self.archive_proven_non_landing(record, attempts)?;
         self.record_refusal_before_strip(&archive, boundary, publication)?;
         self.overlay_transaction(|t| t.replace_rejected_with_proof(boundary, publication, proof))?;
         if !self.engine_attached {
@@ -822,6 +851,9 @@ impl<P: OverlayIo> WritableStore<P> {
                 {
                     return Err(refused("SyncInjectedFault"));
                 }
+                if self.has_unanswered_selected_prefix() {
+                    self.retire_proved_ordinary_recovery_evidence()?;
+                }
                 self.overlay_transaction(|t| t.replace_landed(proof))
             });
         if matches!(
@@ -844,6 +876,7 @@ impl<P: OverlayIo> WritableStore<P> {
         Ok(change)
     }
 
+    /// Settles the active lane using a retained no-write answer.
     pub(crate) fn finish_non_landing(
         &mut self,
         serial: u64,
@@ -851,7 +884,15 @@ impl<P: OverlayIo> WritableStore<P> {
         publication: [u8; 16],
     ) -> Result<(), CoordinationError> {
         self.check_commit_lane(serial)?;
-        self.strip_proven_non_landing(boundary, publication)?;
+        let scope = self.config.scope.clone();
+        let volume = self.config.volume.clone();
+        let record = self
+            .publication_transaction(|journal| journal.load(&scope, &volume))?
+            .ok_or_else(|| refused("SyncCommitNotRetained"))?;
+        if record.publication_id != publication {
+            return Err(refused("SyncCommitIdentity"));
+        }
+        self.strip_proven_non_landing(boundary, &record)?;
         self.open_commit_lane();
         Ok(())
     }
@@ -1219,6 +1260,7 @@ impl<P: OverlayIo> WritableStore<P> {
                         body,
                         context: Vec::new(),
                         landing: false,
+                        journal_prefix: None,
                         first: 0,
                         expires: u64::MAX,
                         eligible: 0,

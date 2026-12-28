@@ -292,11 +292,7 @@ pub(crate) fn inventory(
     let mut paths = BTreeSet::new();
     let mut anchors = ResidualAnchors::default();
     for record in &records {
-        let id = match record {
-            Record::RecreateFile { stage_id, .. } => Some(*stage_id),
-            _ => replacement::reference(record),
-        };
-        if let Some(id) = id
+        if let Some(id) = replacement::reference(record)
             && let Some(stage) = residual.stages.get(&id)
             && let Some(path) = &stage.path
             && !same_entry(captured.get(path).copied(), landed.get(path).copied())

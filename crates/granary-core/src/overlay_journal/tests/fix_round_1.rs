@@ -466,6 +466,21 @@ fn visitor_seqs_and_prefix_are_provisional_until_the_scan_finishes() {
 }
 
 #[test]
+fn scan_snapshots_the_requested_admitted_prefix() {
+    let bytes = golden_journal();
+    let mut records = Vec::new();
+    let scan = scan_journal_with(&bytes, |_, record| records.push(record.clone())).unwrap();
+    for count in 0..=records.len() + 1 {
+        let (_, digest) = scan_journal_with_prefix(&bytes, Some(count as u64), |_, _| {}).unwrap();
+        let expected = records.get(..count).map(|prefix| {
+            let bytes = encode_journal(&scan.header, prefix).unwrap();
+            scan_journal(&bytes).unwrap().state.prefix_digest()
+        });
+        assert_eq!(digest, expected, "sequence {count}");
+    }
+}
+
+#[test]
 fn helpers_reuse_the_cursor_header_check_and_staging_layout() {
     let codec = include_str!("../../overlay_journal.rs");
     assert!(codec.contains("struct Reader<'a>(crate::encoding::Cursor<'a>)"));

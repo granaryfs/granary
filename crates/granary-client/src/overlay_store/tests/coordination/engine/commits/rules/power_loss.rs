@@ -1202,7 +1202,8 @@ fn discard_then_takeover_preserves_acknowledged_bytes() {
     assert_eq!(cases, 23);
 }
 
-fn prepared_fixture(rt: &tokio::runtime::Runtime) -> Fixture {
+/// Starts the fixture with a signed registration of its empty base.
+pub(super) fn prepared_fixture(rt: &tokio::runtime::Runtime) -> Fixture {
     let f = rt.block_on(Fixture::new());
     // Start from a signed empty prepared root, as a writable mount does.
     fsyncdir(rt, &f);
@@ -1526,6 +1527,161 @@ fn fsync_after_rollback_and_partial_write() {
     );
     fsync(&rt, &f, y).unwrap();
     assert_synced_bytes(&f, y, b"y-XXta-1");
+}
+
+/// Replaying one selected tree cannot supply a cut for a different signed tree.
+#[test]
+fn verified_cut_refuses_a_different_registration_tree() {
+    let rt = runtime();
+    let f = prepared_fixture(&rt);
+    let a = f.create("a", b"saved");
+    let faults = f.store.lock().unwrap().fault_control();
+    faults.arm("sync.registration", "after_response", 1, FaultAction::Fail);
+    assert!(fsync(&rt, &f, a).is_err());
+    persist_content(&f);
+    let (_scratch, io, remote, mut local) = f.reload_carrier();
+    let clock = Tick(2_000_000);
+    let takeover = {
+        let authority = remote.authority.lock().unwrap();
+        let selected = authority.row.unwrap();
+        local
+            .prepare_succession_from_row(
+                &intent::ReadbackRow {
+                    writer: selected.writer,
+                    epoch: selected.epoch,
+                    generation: selected.generation,
+                    root: &authority.root,
+                },
+                &clock,
+                |_, _| true,
+            )
+            .unwrap()
+    };
+    drive(&remote, &Cell::new(0))(&mut local, &takeover, false).unwrap();
+    let mut header = oj::scan_journal(&io.recovered_bytes("journal").unwrap())
+        .unwrap()
+        .header;
+    header.writer = local.writer_uuid();
+    local
+        .open_overlay_local(header, vec![], io.clone(), false)
+        .unwrap();
+    let proof = local.verify_local_selected().unwrap();
+    let different = rt.block_on(super::super::selected::one_file(
+        &remote,
+        b"a",
+        b"different",
+        local.writer_uuid(),
+    ));
+    let before = io.recovered_bytes("ownership").unwrap();
+    assert!(matches!(
+        local.prepare_registration_with_prefix(&different, proof, &clock, &trusted()),
+        Err(CoordinationError::Refused("WritableRecoveryRequired"))
+    ));
+    assert_eq!(io.recovered_bytes("ownership").unwrap(), before);
+
+    // A damaged journal has its own refusal even when the signed tree differs.
+    io.mutate_recovered("journal", Vec::clear);
+    io.crash();
+    let error = local.prepare_registration_with_prefix(&different, proof, &clock, &trusted());
+    assert!(
+        matches!(
+            error,
+            Err(CoordinationError::Overlay(OverlayError::SelectedProof(
+                crate::SelectedProofError::Damaged,
+            )))
+        ),
+        "{error:?}"
+    );
+    assert_eq!(io.recovered_bytes("ownership").unwrap(), before);
+}
+
+/// Exact publication allows replay to restore a missing checkpoint grain.
+#[test]
+fn published_lost_sync_restores_a_missing_checkpoint_grain() {
+    let rt = runtime();
+    let f = prepared_fixture(&rt);
+    let checkpoint = f.create("checkpoint", b"checkpoint");
+    fsync(&rt, &f, checkpoint).unwrap();
+    let a = f.create("a", b"saved");
+    let faults = f.store.lock().unwrap().fault_control();
+    faults.arm("sync.registration", "after_response", 1, FaultAction::Fail);
+    assert!(fsync(&rt, &f, a).is_err());
+    assert_eq!(faults.sync_fired().len(), 1);
+    let selected = f.remote.authority.lock().unwrap().root.clone();
+    let doc = granary_core::root::decode_root(&selected).unwrap();
+    rt.block_on(recover_without_local_store(&f.remote, selected.clone()));
+    assert_eq!(
+        f.remote.published.lock().unwrap().get(&doc.seq),
+        Some(&selected)
+    );
+
+    let missing = GrainId::of(b"checkpoint");
+    assert!(f.content.objects.lock().unwrap().remove(&missing).is_some());
+    persist_content(&f);
+    let c = cut(f);
+    c.io.mutate_recovered("journal", |bytes| bytes.extend_from_slice(&[0, 0]));
+    let before = c.remote.published.lock().unwrap().len();
+    assert!(!granary_core::grainsource::GrainSource::has(
+        &Store::open(&c.scratch.0).unwrap(),
+        &missing
+    ));
+    let result = recover_in_place(&c, &rt, None);
+    assert!(result.is_ok(), "{result:?}");
+    assert_eq!(c.remote.published.lock().unwrap().len(), before);
+    assert_no_pending_cut(&c);
+    assert!(granary_core::grainsource::GrainSource::has(
+        &Store::open(&c.scratch.0).unwrap(),
+        &missing
+    ));
+    assert_eq!(
+        head_files(&c.remote),
+        files(&[("a", b"saved"), ("checkpoint", b"checkpoint")])
+    );
+}
+
+/// Verifies that power-loss recovery retired all cuts in durable ownership.
+#[track_caller]
+fn assert_no_pending_cut(c: &Cut) {
+    let carrier =
+        granary_core::overlay_ownership::decode(&c.io.recovered_bytes("ownership").unwrap())
+            .unwrap();
+    assert!(
+        !carrier
+            .pending
+            .iter()
+            .any(|request| request.journal_prefix.is_some())
+    );
+}
+
+/// An earlier rollback belongs to a later file sync's cut, even if that file was deleted.
+#[test]
+fn lost_sync_after_a_completed_rollback_recovers_the_synced_bytes() {
+    for deleted in [false, true] {
+        let rt = runtime();
+        let (f, y) = restored_synced_file(&rt);
+        rt.block_on(authenticate_registration(&f));
+        if deleted {
+            unlink(&f, "y", y);
+        }
+        let a = f.create("a", b"saved");
+        let faults = f.store.lock().unwrap().fault_control();
+        faults.arm("sync.registration", "after_response", 1, FaultAction::Fail);
+        assert!(fsync(&rt, &f, a).is_err());
+        assert_eq!(faults.sync_fired().len(), 1);
+        persist_content(&f);
+        let c = cut(f);
+        let before = c.remote.published.lock().unwrap().len();
+        let result = recover_in_place(&c, &rt, None);
+        assert!(result.is_ok(), "{deleted}: {result:?}");
+        assert_eq!(c.remote.published.lock().unwrap().len(), before + 1);
+        assert_no_pending_cut(&c);
+        let published = head_files(&c.remote);
+        assert_eq!(published.get("a").map(Vec::as_slice), Some(&b"saved"[..]));
+        assert_eq!(
+            published.get("y").map(Vec::as_slice),
+            (!deleted).then_some(&b"y-data-1"[..])
+        );
+    }
 }
 
 #[test]

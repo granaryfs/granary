@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use granary_core::overlay_ownership::JournalPrefix;
 
 const ACKNOWLEDGED: &[u8] = b"original";
 const LOST: &[u8] = b"scramble";
@@ -13,6 +14,118 @@ fn synced_stage() -> (Fixture, u64) {
     f.write(id, ACKNOWLEDGED);
     f.sync(id, 1);
     (f, id)
+}
+
+/// Saves the current cut and leaves a damaged overwrite below a surviving directory record.
+pub(super) fn damage_after_cut(f: &mut Fixture, stage: u64) -> (JournalHeader, JournalPrefix) {
+    let journal = f.overlay.journal_path();
+    let cut = codec::scan_journal(&f.io.bytes(&journal)).unwrap();
+    let prefix = JournalPrefix {
+        through_seq: cut.state.next_seq() - 1,
+        prefix_digest: cut.state.prefix_digest(),
+    };
+    f.write(stage, b"buffered");
+    f.overlay
+        .namespace_record(
+            &mut f.store,
+            &f.owner,
+            Record::Create {
+                at: at("suffix"),
+                kind: codec::CreateKind::Dir,
+            },
+        )
+        .unwrap();
+    corrupt_extent(f, stage);
+    (cut.header, prefix)
+}
+
+/// Reopens at the same base with a selection already proved by the caller.
+pub(super) fn reopen_with_selection(
+    f: &mut Fixture,
+    header: JournalHeader,
+    selection: ReplaySelection,
+) -> Result<(), OverlayError> {
+    f.overlay = OverlayStore::open_shared(
+        &f.store,
+        f.overlay.config.clone(),
+        header,
+        f.overlay.base.clone(),
+        &f.owner,
+        &mut local_content::LocalContent::new(&f.store),
+        f.io.clone(),
+        f.overlay.fault_control(),
+        false,
+        f.overlay.cap_retry,
+        Some(selection),
+    )?;
+    Ok(())
+}
+
+/// A handoff accepts the earlier ordinary replay's durable rollback to the cut checkpoint.
+#[test]
+fn handoff_reads_the_whole_cut_after_replay_without_a_selection() {
+    let mut f = Fixture::new();
+    let stage = f.create();
+    f.write(stage, ACKNOWLEDGED);
+    let content = super::cut_operation::local_content(&mut f, ACKNOWLEDGED);
+    f.sync_with_content(stage, 1, |_, _| content);
+    let (header, prefix) = damage_after_cut(&mut f, stage);
+    let journal = f.overlay.journal_path();
+    assert_eq!(rollback_count(&f.io.bytes(&journal)), 0);
+    f.reopen().expect("ordinary replay settles the rollback");
+    f.io.crash();
+    let settled = f.io.bytes(&journal);
+    assert_eq!(rollback_count(&settled), 1);
+    reopen_with_selection(&mut f, header, ReplaySelection::Handoff(prefix))
+        .expect("handoff preserves the durable rollback to the cut checkpoint");
+    assert_eq!(f.overlay.verify_selected_prefix(prefix), Ok(()));
+    assert_eq!(f.io.bytes(&journal), settled);
+    assert_eq!(
+        f.overlay
+            .read_stage(&mut f.store, &f.owner, stage, 0, ACKNOWLEDGED.len())
+            .unwrap(),
+        ACKNOWLEDGED
+    );
+}
+
+/// A published cut can roll back an inherited file only if it still names the base bytes.
+#[test]
+fn published_cut_rollback_checks_the_inherited_base_anchor() {
+    for payload in [false, true] {
+        let super::cut_operation::Script {
+            mut f, id: stage, ..
+        } = super::cut_operation::Script::new(Some(ACKNOWLEDGED));
+        if payload {
+            f.write(stage, b"captured");
+        }
+        let (header, prefix) = damage_after_cut(&mut f, stage);
+        let journal = f.overlay.journal_path();
+        let before = f.io.bytes(&journal);
+        let result = reopen_with_selection(&mut f, header, ReplaySelection::Published(prefix));
+        if payload {
+            assert!(
+                matches!(
+                    result,
+                    Err(OverlayError::SelectedProof(
+                        crate::SelectedProofError::ContentDamaged
+                            | crate::SelectedProofError::ContentMissing,
+                    ))
+                ),
+                "payload in the cut must refuse: {result:?}"
+            );
+            assert_eq!(f.io.bytes(&journal), before);
+        } else {
+            result.expect("the untouched base anchor survives the rollback");
+            assert_eq!(f.overlay.verify_selected_prefix(prefix), Ok(()));
+            assert_eq!(rollback_count(&f.io.bytes(&journal)), 1);
+            assert_eq!(
+                f.overlay
+                    .read_stage(&mut f.store, &f.owner, stage, 0, ACKNOWLEDGED.len())
+                    .unwrap(),
+                ACKNOWLEDGED
+            );
+        }
+    }
 }
 
 /// The seq just below the stage's first write: a boundary there captured none

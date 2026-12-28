@@ -5,6 +5,357 @@
 
 use super::*;
 use granary_core::manifest::{self, FileGrains, GrainRef};
+use granary_core::overlay_ownership::JournalPrefix;
+
+/// Runs local proof with the whole journal as the selected cut.
+fn reopen_selected_cut(f: &mut Fixture) -> Result<(), OverlayError> {
+    let scan = codec::scan_journal(&f.io.bytes(&f.overlay.journal_path())).unwrap();
+    let prefix = JournalPrefix {
+        through_seq: scan.state.next_seq() - 1,
+        prefix_digest: scan.state.prefix_digest(),
+    };
+    super::super::rollback::reopen_with_selection(f, scan.header, ReplaySelection::Local(prefix))
+}
+
+/// Checks that a selected cut refusal leaves journal and staging bytes alone.
+#[track_caller]
+fn selected_content_error(f: &mut Fixture) -> OverlayError {
+    let before = f.io.tree();
+    let result = reopen_selected_cut(f);
+    assert_eq!(f.io.tree(), before);
+    result.unwrap_err()
+}
+
+/// Checks that a read requesting file bytes stops at the first missing object.
+#[track_caller]
+fn assert_read_stops_at_missing(store: &Store, content: GrainId, length: usize) {
+    let mut ordinary = crate::overlay_store::local_content::LocalContent::new(store);
+    assert!(matches!(
+        ordinary.read_verified(content, 0, length),
+        Err(OverlayError::ContentUnavailable)
+    ));
+}
+
+/// A missing short-extent anchor and a damaged extent are independent evidence.
+#[test]
+fn selected_anchor_loss_does_not_hide_other_stage_damage() {
+    use crate::SelectedProofError::{ContentDamaged, ContentMissing};
+
+    let mut observed = Vec::new();
+    for missing_first in [true, false] {
+        for damaged in [true, false] {
+            let mut f = Fixture::new();
+            let left = f.create();
+            let right = f
+                .overlay
+                .create_file(&mut f.store, &f.owner, at("g"), false)
+                .unwrap();
+            let (missing, other) = if missing_first {
+                (left, right)
+            } else {
+                (right, left)
+            };
+            let data = b"original";
+            let content = super::super::cut_operation::local_content(&mut f, data);
+            f.write(missing, data);
+            f.sync_with_content(missing, 1, |_, _| content);
+            let other_data = b"sidework";
+            let other_content = super::super::cut_operation::local_content(&mut f, other_data);
+            f.write(other, other_data);
+            f.sync_with_content(other, 2, |_, _| other_content);
+            let other_path = f.overlay.stage_path(other);
+            if damaged {
+                f.io.write_at(&other_path, codec::STAGING_HEADER_LEN as u64, b"damaged!")
+                    .unwrap();
+            }
+            f.io.resize(
+                &f.overlay.stage_path(missing),
+                codec::STAGING_HEADER_LEN as u64,
+            )
+            .unwrap();
+            let grain = GrainId::of(data);
+            let Fixture {
+                _scratch: scratch, ..
+            } = &f;
+            remove_object(scratch, grain);
+            let error = selected_content_error(&mut f);
+            let expected = if damaged {
+                ContentDamaged
+            } else {
+                ContentMissing
+            };
+            observed.push((missing_first, damaged, error, expected));
+            if !damaged {
+                f.store.put(&grain, data).unwrap();
+                reopen_selected_cut(&mut f).unwrap();
+                assert_eq!(
+                    &f.io.bytes(&f.overlay.stage_path(missing))[codec::STAGING_HEADER_LEN..],
+                    data
+                );
+            }
+        }
+    }
+    for (missing_first, damaged, answer, expected) in observed {
+        assert!(
+            matches!(answer, OverlayError::SelectedProof(reason) if reason == expected),
+            "first={missing_first} damaged={damaged}: {answer}"
+        );
+    }
+}
+
+/// Missing inline grains and missing spill children leave other checkpoint data checkable.
+#[test]
+fn selected_checkpoint_loss_does_not_hide_damage() {
+    use crate::SelectedProofError::{ContentDamaged, ContentMissing};
+    use manifest::node::GrainListIndexChild;
+
+    let mut observed = Vec::new();
+    for (spill, short_stage) in [(false, false), (false, true), (true, false)] {
+        for missing_first in [true, false] {
+            for damaged in [true, false] {
+                let mut f = Fixture::new();
+                let data = [b"a", b"b"];
+                let ids = data.map(|bytes| GrainId::of(bytes));
+                let refs = ids.map(|id| GrainRef {
+                    id,
+                    unpacked_len: 1,
+                });
+                let copies = if spill { 129 } else { 1 };
+                let missing = usize::from(!missing_first);
+                let other = 1 - missing;
+                let mut objects = data.map(|bytes| bytes.to_vec());
+                let grains = if spill {
+                    for (id, bytes) in ids.into_iter().zip(data) {
+                        f.store.put(&id, bytes).unwrap();
+                    }
+                    objects =
+                        refs.map(|r| manifest::encode_grain_list_leaf(&vec![r; copies]).unwrap());
+                    let mut count = 0;
+                    let children = objects.each_ref().map(|bytes| {
+                        count += copies as u64;
+                        GrainListIndexChild {
+                            child: GrainId::of(bytes),
+                            cum_ref_count: count,
+                            cum_unpacked_len: count,
+                        }
+                    });
+                    let index = manifest::encode_grain_list_index(&children).unwrap();
+                    let root = GrainId::of(&index);
+                    f.store.put(&root, &index).unwrap();
+                    FileGrains::Spill {
+                        grain_count: count.try_into().unwrap(),
+                        root,
+                    }
+                } else {
+                    FileGrains::Inline(refs.to_vec())
+                };
+                let bytes = [data[0].repeat(copies), data[1].repeat(copies)].concat();
+                let payload = manifest::node::file_payload(bytes.len() as u64, &grains).unwrap();
+                let content = GrainId::of(&payload);
+                f.store.put(&content, &payload).unwrap();
+                f.store
+                    .put(&GrainId::of(&objects[other]), &objects[other])
+                    .unwrap();
+                if damaged {
+                    let Fixture {
+                        _scratch: scratch, ..
+                    } = &f;
+                    corrupt_object(scratch, ids[other]);
+                }
+                if missing_first {
+                    assert_read_stops_at_missing(&f.store, content, bytes.len());
+                }
+                let id = f.create();
+                if short_stage {
+                    f.write(id, data[0]);
+                    f.overlay
+                        .write(&mut f.store, &f.owner, id, 1, data[1])
+                        .unwrap();
+                } else {
+                    f.write(id, &bytes);
+                }
+                f.sync_with_content(id, 1, |_, _| content);
+                if short_stage {
+                    f.io.resize(&f.overlay.stage_path(id), codec::STAGING_HEADER_LEN as u64)
+                        .unwrap();
+                }
+                let error = selected_content_error(&mut f);
+                let expected = if damaged {
+                    ContentDamaged
+                } else {
+                    ContentMissing
+                };
+                observed.push((
+                    (spill, short_stage, missing_first, damaged),
+                    error,
+                    expected,
+                ));
+                if !damaged {
+                    f.store
+                        .put(&GrainId::of(&objects[missing]), &objects[missing])
+                        .unwrap();
+                    reopen_selected_cut(&mut f).unwrap();
+                }
+            }
+        }
+    }
+    for (row, answer, expected) in observed {
+        assert!(
+            matches!(answer, OverlayError::SelectedProof(reason) if reason == expected),
+            "{row:?}: {answer}"
+        );
+    }
+}
+
+/// Replay reaches each independent anchor read in a stage with a short body.
+#[test]
+fn selected_extent_loss_does_not_hide_a_later_read_error() {
+    use crate::SelectedProofError::ContentMissing;
+
+    let mut observed = Vec::new();
+    for missing_first in [true, false] {
+        let mut f = Fixture::new();
+        let stage = f.create();
+        f.write(stage, b"a");
+        f.overlay
+            .write(&mut f.store, &f.owner, stage, 2, b"b")
+            .unwrap();
+        let content = super::super::cut_operation::local_content(&mut f, b"a\0b");
+        let lost_offset = if missing_first { 0 } else { 2 };
+        let capture = f.capture_before_write(stage, lost_offset, b"x");
+        f.record_synced(&capture, 1, content).unwrap();
+        let path = f.overlay.stage_path(stage);
+        let intact = f.io.bytes(&path);
+        f.io.resize(&path, codec::STAGING_HEADER_LEN as u64)
+            .unwrap();
+        let faults = f.overlay.fault_control();
+        faults.arm(
+            "overlay.replay.authenticated_read",
+            "before",
+            if missing_first { 2 } else { 1 },
+            FaultAction::Fail,
+        );
+        observed.push((missing_first, selected_content_error(&mut f)));
+        f.overlay.faults = FaultControl::default();
+        assert!(matches!(
+            selected_content_error(&mut f),
+            OverlayError::SelectedProof(ContentMissing)
+        ));
+        f.io.write_at(&path, 0, &intact).unwrap();
+        reopen_selected_cut(&mut f).unwrap();
+    }
+    for (missing_first, error) in observed {
+        assert!(
+            matches!(error, OverlayError::Io(_)),
+            "first={missing_first}: {error}"
+        );
+    }
+}
+
+/// A lost range does not hide damage in another range of the same file.
+#[test]
+fn selected_extent_loss_does_not_hide_damage_in_the_same_stage() {
+    use crate::SelectedProofError::{ContentDamaged, ContentMissing};
+
+    for damaged in [true, false] {
+        let mut f = Fixture::new();
+        let stage = f.create();
+        let parts = [b"original".as_slice(), b"tail"];
+        let refs = parts.map(|bytes| GrainRef {
+            id: GrainId::of(bytes),
+            unpacked_len: bytes.len().try_into().unwrap(),
+        });
+        let [_, tail] = refs;
+        let payload = manifest::node::file_payload(12, &FileGrains::Inline(refs.to_vec())).unwrap();
+        let content = GrainId::of(&payload);
+        f.store.put(&content, &payload).unwrap();
+        f.store.put(&refs[0].id, parts[0]).unwrap();
+        f.write(stage, parts[0]);
+        f.overlay
+            .write(&mut f.store, &f.owner, stage, 8, parts[1])
+            .unwrap();
+        f.sync_with_content(stage, 1, |_, _| content);
+        let selection = damaged.then(|| super::super::rollback::damage_after_cut(&mut f, stage));
+        let short = codec::STAGING_HEADER_LEN as u64 + 8;
+        f.io.resize(&f.overlay.stage_path(stage), short).unwrap();
+        let Some((header, prefix)) = selection else {
+            assert!(matches!(
+                selected_content_error(&mut f),
+                OverlayError::SelectedProof(ContentMissing)
+            ));
+            f.store.put(&tail.id, parts[1]).unwrap();
+            reopen_selected_cut(&mut f).unwrap();
+            continue;
+        };
+        let before = f.io.tree();
+        let result = super::super::rollback::reopen_with_selection(
+            &mut f,
+            header,
+            ReplaySelection::Local(prefix),
+        );
+        assert_eq!(f.io.tree(), before);
+        assert!(
+            matches!(result, Err(OverlayError::SelectedProof(ContentDamaged))),
+            "{result:?}"
+        );
+    }
+}
+
+/// A missing checkpoint does not replace damage found in the selected journal history.
+#[test]
+fn selected_history_damage_survives_a_missing_checkpoint() {
+    use crate::SelectedProofError::{ContentDamaged, ContentMissing};
+
+    for missing_first in [true, false] {
+        let mut f = Fixture::new();
+        let left = f.create();
+        let right = f
+            .overlay
+            .create_file(&mut f.store, &f.owner, at("g"), false)
+            .unwrap();
+        let (missing, damaged) = if missing_first {
+            (left, right)
+        } else {
+            (right, left)
+        };
+        for (generation, (id, data)) in (1..).zip([
+            (missing, b"sidework".as_slice()),
+            (damaged, b"original".as_slice()),
+        ]) {
+            let content = super::super::cut_operation::local_content(&mut f, data);
+            f.write(id, data);
+            f.sync_with_content(id, generation, |_, _| content);
+        }
+        let grain = GrainId::of(b"sidework");
+        let Fixture {
+            _scratch: scratch, ..
+        } = &f;
+        remove_object(scratch, grain);
+        assert!(matches!(
+            selected_content_error(&mut f),
+            OverlayError::SelectedProof(ContentMissing)
+        ));
+        f.store.put(&grain, b"sidework").unwrap();
+        reopen_selected_cut(&mut f).unwrap();
+
+        let (header, prefix) = super::super::rollback::damage_after_cut(&mut f, damaged);
+        let Fixture {
+            _scratch: scratch, ..
+        } = &f;
+        remove_object(scratch, grain);
+        let before = f.io.tree();
+        let result = super::super::rollback::reopen_with_selection(
+            &mut f,
+            header,
+            ReplaySelection::Local(prefix),
+        );
+        assert_eq!(f.io.tree(), before);
+        assert!(
+            matches!(result, Err(OverlayError::SelectedProof(ContentDamaged))),
+            "first={missing_first}: {result:?}"
+        );
+    }
+}
 
 fn fixture_entries(
     overlay: &mut crate::WritableOverlay<'_, SimIo>,
@@ -1482,6 +1833,146 @@ fn mediated_verified_spill_range_hits_retain_the_tree_and_parent_checks() {
         (vec![b'x'; 65536], work),
         "eviction reauthenticates the original indexed spill representation"
     );
+}
+
+#[test]
+fn spill_verification_reuses_replay_reads_and_names_missing_objects() {
+    use crate::overlay_store::local_content::{LocalContent, measure_local_reads};
+
+    let scratch = Scratch::new();
+    let store = Store::open(&scratch.0).unwrap();
+    let first = GrainId::of(b"first");
+    let other = GrainId::of(b"other");
+    let mut refs = vec![
+        GrainRef {
+            id: first,
+            unpacked_len: 5
+        };
+        129
+    ];
+    refs[128].id = other;
+    let leaf = manifest::encode_grain_list_leaf(&refs).unwrap();
+    let root = GrainId::of(&leaf);
+    let size = 129 * 5;
+    let payload = manifest::node::file_payload(
+        size,
+        &FileGrains::Spill {
+            grain_count: 129,
+            root,
+        },
+    )
+    .unwrap();
+    let content = GrainId::of(&payload);
+    store.put(&content, &payload).unwrap();
+    store.put(&first, b"first").unwrap();
+    store.put(&root, &leaf).unwrap();
+
+    let mut source = LocalContent::new(&store);
+    source.track_verified_objects();
+    assert_eq!(source.read_verified(content, 0, 5).unwrap(), b"first");
+    let (answer, reads) = measure_local_reads(|| source.verify_checkpoint(content, size));
+    assert!(matches!(answer, Err(OverlayError::ContentUnavailable)));
+    assert_eq!(source.missing_id(), Some(other));
+    assert_eq!(reads, (1, 0));
+    store.put(&other, b"other").unwrap();
+    let (answer, reads) = measure_local_reads(|| source.verify_checkpoint(content, size));
+    assert!(answer.is_ok(), "{answer:?}");
+    assert_eq!(reads, (1, 5));
+
+    // A proof for this list id cannot satisfy another count or size.
+    for (count, other_size) in [(130, size), (129, size + 1)] {
+        let payload = manifest::node::file_payload(
+            other_size,
+            &FileGrains::Spill {
+                grain_count: count,
+                root,
+            },
+        )
+        .unwrap();
+        let id = GrainId::of(&payload);
+        store.put(&id, &payload).unwrap();
+        assert!(matches!(
+            source.verify_checkpoint(id, other_size),
+            Err(OverlayError::ContentCorrupt)
+        ));
+    }
+
+    // A cached grain of five bytes cannot satisfy a six-byte reference.
+    let payload = manifest::node::file_payload(
+        6,
+        &FileGrains::Inline(vec![GrainRef {
+            id: first,
+            unpacked_len: 6,
+        }]),
+    )
+    .unwrap();
+    let id = GrainId::of(&payload);
+    store.put(&id, &payload).unwrap();
+    assert!(matches!(
+        source.verify_checkpoint(id, 6),
+        Err(OverlayError::ContentCorrupt)
+    ));
+}
+
+/// Repeated references share a full proof, including its depth, during checkpoint verification.
+#[test]
+fn selected_checkpoint_proof_walks_each_distinct_list_once() {
+    use crate::overlay_store::local_content::{LocalContent, measure_metadata_visits};
+    use manifest::node::GrainListIndexChild;
+
+    let scratch = Scratch::new();
+    let store = Store::open(&scratch.0).unwrap();
+    let grain = GrainId::of(b"x");
+    store.put(&grain, b"x").unwrap();
+    let leaf = manifest::encode_grain_list_leaf(
+        &[GrainRef {
+            id: grain,
+            unpacked_len: 1,
+        }; 129],
+    )
+    .unwrap();
+    let mut root = GrainId::of(&leaf);
+    store.put(&root, &leaf).unwrap();
+    let mut count = 129u32;
+    let mut source = LocalContent::new(&store);
+    source.track_verified_objects();
+    for depth in 2..=manifest::DEPTH_MAX + 1 {
+        let index = manifest::encode_grain_list_index(&[
+            GrainListIndexChild {
+                child: root,
+                cum_ref_count: u64::from(count),
+                cum_unpacked_len: u64::from(count),
+            },
+            GrainListIndexChild {
+                child: root,
+                cum_ref_count: u64::from(count) * 2,
+                cum_unpacked_len: u64::from(count) * 2,
+            },
+        ])
+        .unwrap();
+        count *= 2;
+        root = GrainId::of(&index);
+        store.put(&root, &index).unwrap();
+        let size = u64::from(count);
+        let payload = manifest::node::file_payload(
+            size,
+            &FileGrains::Spill {
+                grain_count: count,
+                root,
+            },
+        )
+        .unwrap();
+        let id = GrainId::of(&payload);
+        store.put(&id, &payload).unwrap();
+        let (proof, (_, list_visits)) =
+            measure_metadata_visits(|| source.verify_checkpoint(id, size));
+        if depth <= manifest::DEPTH_MAX {
+            proof.unwrap();
+            assert_eq!(list_visits, if depth == 2 { 2 } else { 1 });
+        } else {
+            assert!(matches!(proof, Err(OverlayError::ContentCorrupt)));
+        }
+    }
 }
 
 #[test]

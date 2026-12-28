@@ -1263,6 +1263,7 @@ async fn expired_fenced_takeover_skips_retained_release_and_landed_refresh() {
                 .unwrap(),
                 context: vec![],
                 landing: false,
+                journal_prefix: None,
                 first: expires - 1,
                 eligible: expires - 1,
                 expires: expires + 1,
@@ -1435,7 +1436,13 @@ async fn landed_replay_classifier_fails_closed() {
         .store
         .lock()
         .unwrap()
-        .prepare_registration_inner(&root, vec![], false, &Tick(2_000), |_, _| true)
+        .prepare_registration_inner(
+            &root,
+            vec![],
+            crate::writable_store::RegistrationSource::Ordinary,
+            &Tick(2_000),
+            |_, _| true,
+        )
         .unwrap();
     let (_scratch, _io, _remote, mut duplicate) = duplicate.reload_carrier();
     let two = duplicate
@@ -2408,13 +2415,25 @@ async fn live_landing_mints_beyond_same_root_ordinary_and_later_send() {
     let (old_generation, sent_before) = {
         let mut local = fixture.store.lock().unwrap();
         let old = local
-            .prepare_registration_inner(&landed_root, vec![], false, &Tick(2_000), |_, _| true)
+            .prepare_registration_inner(
+                &landed_root,
+                vec![],
+                crate::writable_store::RegistrationSource::Ordinary,
+                &Tick(2_000),
+                |_, _| true,
+            )
             .unwrap();
         let old_generation = crate::writable_store::sync_engine::generation(&old).unwrap();
         let other_root = root(local.writer_uuid(), 3);
         assert_ne!(other_root, landed_root);
         local
-            .prepare_registration_inner(&other_root, vec![], false, &Tick(2_001), |_, _| true)
+            .prepare_registration_inner(
+                &other_root,
+                vec![],
+                crate::writable_store::RegistrationSource::Ordinary,
+                &Tick(2_001),
+                |_, _| true,
+            )
             .unwrap();
         (old_generation, local.snapshot().sent)
     };

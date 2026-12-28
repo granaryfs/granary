@@ -284,7 +284,14 @@ fn equal_manifest_witnesses_include_intermediate_parent_and_coalesced_head() {
         root::encode_root(&doc).unwrap()
     };
     let mut cases = 0;
-    for position in ["head", "intermediate", "parent", "coalesced"] {
+    for position in [
+        "head",
+        "intermediate",
+        "parent",
+        "coalesced",
+        "exact-head",
+        "exact-parent",
+    ] {
         let parent = signed(1, None, 8, &key);
         let parent = if matches!(position, "parent" | "coalesced") {
             equal_tree(parent)
@@ -293,12 +300,17 @@ fn equal_manifest_witnesses_include_intermediate_parent_and_coalesced_head() {
         };
         let parent_id = GrainId::of(&parent);
         let selected = equal_tree(signed(2, Some(parent_id), 7, &key));
-        let prepared = OwnedCandidate::new("rebase-test", selected.into()).unwrap();
-        let witness = equal_tree(signed(2, Some(parent_id), 9, &key));
+        let prepared = OwnedCandidate::new("rebase-test", selected.clone().into()).unwrap();
+        let exact = position.starts_with("exact-");
+        let witness = if exact {
+            selected
+        } else {
+            equal_tree(signed(2, Some(parent_id), 9, &key))
+        };
         let witness_id = GrainId::of(&witness);
         let last = match position {
-            "head" => witness.clone(),
-            "intermediate" => signed(3, Some(witness_id), 10, &key),
+            "head" | "exact-head" => witness.clone(),
+            "intermediate" | "exact-parent" => signed(3, Some(witness_id), 10, &key),
             "parent" => signed(2, Some(parent_id), 10, &key),
             _ => parent.clone(),
         };
@@ -319,7 +331,22 @@ fn equal_manifest_witnesses_include_intermediate_parent_and_coalesced_head() {
             expected,
             "{position}"
         );
-        if position != "coalesced" {
+        let exact_relation = classify_head_with(
+            &prepared,
+            &head(last.clone(), &keys),
+            |id| roots.get(id).ok(),
+            &keys,
+            true,
+        );
+        if exact {
+            assert_eq!(exact_relation, expected, "{position}");
+        } else {
+            assert!(
+                matches!(exact_relation, HeadRelation::NeedsRebase { .. }),
+                "{position}"
+            );
+        }
+        if !matches!(position, "coalesced" | "exact-head") {
             assert_eq!(
                 classify_head(&prepared, &head(last, &keys), &Roots::default(), &keys),
                 HeadRelation::Corrupt,
@@ -328,5 +355,5 @@ fn equal_manifest_witnesses_include_intermediate_parent_and_coalesced_head() {
         }
         cases += 1;
     }
-    assert_eq!(cases, 4);
+    assert_eq!(cases, 6);
 }

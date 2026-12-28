@@ -1495,7 +1495,7 @@ where
                 local.prepare_registration_inner(
                     published.bytes(),
                     vec![],
-                    true,
+                    crate::writable_store::RegistrationSource::LandedRefresh,
                     self.wall.as_ref(),
                     |d, p| granary_store::crypto::check_signatures(d, p, &self.trusted).is_ok(),
                 )?

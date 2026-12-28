@@ -201,7 +201,7 @@ fn check_cards_help_and_usage() {
     }
 }
 
-/// Writable startup reaches its signing-key check with or without the compatibility switch.
+/// Writable startup gives the same admission guidance with or without the compatibility switch.
 #[test]
 #[cfg_attr(not(target_os = "linux"), ignore = "mount preflight requires Linux")]
 fn writable_mount_reaches_admission_with_or_without_foreground() {
@@ -228,7 +228,9 @@ fn writable_mount_reaches_admission_with_or_without_foreground() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(1), "{extra:?}: {stderr}");
         assert!(
-            stderr.contains("gran mount: WritableSigningKeyRequired"),
+            stderr.contains(
+                "gran mount: Supply the existing seed with --key-seed (WritableSigningKeyRequired)."
+            ),
             "{extra:?}: {stderr}"
         );
     }

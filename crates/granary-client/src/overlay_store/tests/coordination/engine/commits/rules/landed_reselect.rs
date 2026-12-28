@@ -686,8 +686,8 @@ fn landed_reselection_refuses_a_corrupt_selected_chain_before_registering() {
         .build()
         .unwrap();
     let (cut, volume) = reselected(&runtime);
-    // After the journal-base read, verify_base reads the head and its parent;
-    // selected_relation then re-reads the head and fetches that parent again.
+    // After selection ancestry verifies, landing preparation reads the
+    // prepared root's own parent to identify the inherited grains.
     let probes = cut.remote.probes.load(Ordering::Relaxed);
     cut.remote
         .corrupt_probe
@@ -718,7 +718,7 @@ fn landed_reselection_refuses_a_corrupt_selected_chain_before_registering() {
             0,
             RecoveryRule::LandedUnrefreshed,
         ),
-        "a signed head with an unavailable parent must not authorize a refresh"
+        "a signed preparation with a corrupt parent must not authorize a refresh"
     );
 }
 
@@ -861,7 +861,7 @@ fn ordinary_finish_refuses_an_unproved_same_writer_sibling() {
             keys: TrustedKeys::new([*key.public_key()]).unwrap(),
             may_publish: true,
             selection_transport: None,
-            automatic_selected_proof: false,
+            local_proof: local.verify_local_selected(),
             refuse: |error, _| crate::WritableStartError::Coordination(error),
         },
         local,

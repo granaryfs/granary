@@ -28,6 +28,84 @@ fn canonical_roundtrip_and_every_cut_refuses() {
 }
 
 #[test]
+fn journal_prefix_evidence_decodes_as_a_pair() {
+    let mut carrier = maximum_fixture();
+    // Keep one valid Register so its prefix is the last field on the wire.
+    carrier
+        .pending
+        .retain(|p| p.operation == Operation::Register && p.generation() == Ok(128));
+    let v1 = encode(&carrier).unwrap();
+    carrier.refusal_reports = Some(vec![]);
+    let v2 = encode(&carrier).unwrap();
+    carrier.refusal_reports = None;
+    let prefix = JournalPrefix {
+        through_seq: 42,
+        prefix_digest: [23; 32],
+    };
+    carrier.pending[0].journal_prefix = Some(prefix);
+    let v3 = encode(&carrier).unwrap();
+    assert_eq!(&v3[8..10], &[0, 3]);
+    let end = v3.len() - 32;
+    let checked = |mut payload: Vec<u8>| {
+        let check = blake3::derive_key(CHECK_CONTEXT, &payload);
+        payload.extend_from_slice(&check);
+        payload
+    };
+    let mut bad_check = v3.clone();
+    *bad_check.last_mut().unwrap() ^= 1;
+    let mut unknown = v3[..end].to_vec();
+    unknown[9] = 4;
+    for (label, wire, expected) in [
+        ("v1", v1, Ok(None)),
+        ("v2", v2, Ok(None)),
+        ("v3", v3.clone(), Ok(Some(prefix))),
+        (
+            "only sequence",
+            checked(v3[..end - 32].to_vec()),
+            Err(Error("truncated")),
+        ),
+        (
+            "only digest",
+            checked(
+                v3[..end - 40]
+                    .iter()
+                    .chain(&v3[end - 32..end])
+                    .copied()
+                    .collect(),
+            ),
+            Err(Error("truncated")),
+        ),
+        ("bad check", bad_check, Err(Error("check"))),
+        ("cut off", v3[..20].to_vec(), Err(Error("truncated"))),
+        ("unknown version", checked(unknown), Err(Error("version"))),
+    ] {
+        assert_eq!(
+            decode(&wire).map(|c| c.pending[0].journal_prefix),
+            expected,
+            "{label}"
+        );
+    }
+    carrier.refusal_reports = Some(vec![]);
+    assert_eq!(decode(&encode(&carrier).unwrap()).unwrap(), carrier);
+}
+
+#[test]
+fn version_three_preserves_preparation_and_the_original_selection_without_a_pending_register() {
+    let mut carrier = maximum_fixture();
+    carrier
+        .pending
+        .retain(|pending| pending.operation != Operation::Register);
+    let selected = intent::decode_receipt(&carrier.selected).unwrap();
+    carrier.prepared_register = Some((2, carrier.sent));
+    carrier.selection_origin = Some(RegistrationIdentity {
+        epoch: selected.epoch,
+        instance: selected.instance,
+        generation: selected.generation,
+    });
+    assert_eq!(decode(&encode(&carrier).unwrap()).unwrap(), carrier);
+}
+
+#[test]
 fn relations_have_named_refusals_and_valid_controls() {
     let mut c = fixture();
     let mut cases = 0;
@@ -109,6 +187,7 @@ fn fenced_unconsented_takeover_requires_dispatched_unanswered_terminal_evidence(
         .unwrap(),
         context: vec![],
         landing: false,
+        journal_prefix: None,
         first: 1,
         expires: 3,
         eligible: 2,
@@ -144,7 +223,7 @@ fn fenced_unconsented_takeover_requires_dispatched_unanswered_terminal_evidence(
 
 #[test]
 fn bounded_layout_arithmetic_is_exact() {
-    assert_eq!(MAX_LAYOUT_BYTES, 9_110_394);
+    assert_eq!(MAX_LAYOUT_BYTES, 9_115_562);
     assert_eq!(REPLACEMENT_RESERVE, 33_554_432);
 }
 
@@ -304,6 +383,7 @@ fn maximum_fixture() -> Carrier {
         body,
         context: vec![0; CONTEXT_MAX],
         landing: false,
+        journal_prefix: None,
         first: 0,
         expires: 86_400_000,
         eligible: 0,

@@ -37,7 +37,7 @@ pub use command::{
     RecoveryCommand, RecoveryCommandError, RecoveryConflictInventory, RecoveryConflictStage,
     RecoveryOutcome,
 };
-pub(crate) use coordinator::resume_store_publication;
+pub(crate) use coordinator::{SelectedRelation, SelectionProof, resume_store_publication};
 mod journal;
 pub(crate) use journal::{DirtyWitness, WitnessTree};
 mod landing;

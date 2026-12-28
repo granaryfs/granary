@@ -30,6 +30,10 @@ enum Stop {
     Never,
     /// Its record is stored, and nothing is sent.
     Stored,
+    /// Saves the dispatch record but interrupts the next save.
+    Answer {
+        started: bool,
+    },
 }
 
 impl granary_core::grainsource::GrainSource for Journal<'_, '_> {
@@ -48,7 +52,10 @@ impl crate::PublicationJournal for Journal<'_, '_> {
         scope: &Scope,
         volume: &VolumeName,
     ) -> Result<Option<Submission>, PublicationStoreError> {
-        if self.new {
+        if matches!(self.stop, Stop::Answer { .. }) {
+            // Exercise finishing with a publication record beside mount history.
+            self.store.load(scope, volume)
+        } else if self.new {
             let acknowledged = MayLandAcknowledgement::Acknowledged;
             self.store.load_for_new(scope, volume, acknowledged)
         } else {
@@ -74,6 +81,19 @@ impl crate::PublicationJournal for Journal<'_, '_> {
         generation: u64,
         record: &Submission,
     ) -> Result<(), PublicationStoreError> {
+        if let Stop::Answer { started } = &mut self.stop {
+            if *started {
+                return Err(PublicationStoreError {
+                    path: std::path::PathBuf::new(),
+                    reason: STOPPED.into(),
+                    kind: PublicationStoreErrorKind::Io,
+                });
+            }
+            *started = matches!(
+                record.phase,
+                retained_submission::Phase::AwaitingAnswer { .. }
+            );
+        }
         self.store.replace(generation, record)
     }
     fn now(&self) -> tokio::time::Instant {
@@ -157,6 +177,34 @@ fn publish_in(
             error => error.to_string(),
         })?;
     landed_seq(result)
+}
+
+/// Mount finishing reports the waiting publication from its real saved record.
+#[test]
+fn clean_mount_finish_reports_an_unanswered_publication() {
+    let stopped = semantic_clean_fixture(true);
+    stopped.state.lock().unwrap().publish_timeouts = 1;
+    let before = publications(&stopped);
+    let cut = publish_until(&stopped, &["later"], Stop::Answer { started: false }, true);
+    assert!(cut.is_err(), "{cut:?}");
+    assert_eq!(publications(&stopped), before + 1);
+    let pending = record(&stopped).unwrap();
+    assert!(matches!(
+        pending.phase,
+        retained_submission::Phase::AwaitingAnswer { .. }
+    ));
+    let events = Events::default();
+    let result = restart(&stopped, &events);
+    assert!(
+        matches!(
+            result,
+            Err(WritableStartError::RefusedBecause { ref reason, .. }) if reason == "publication-answer"
+        ),
+        "{}: {:?}",
+        outcome(&result),
+        events.lines_of("mount.unmount")
+    );
+    assert_eq!(publications(&stopped), before + 1);
 }
 
 /// Returns the landed sequence or formats the outcome and diagnostic as an error.

@@ -63,9 +63,9 @@ commands.
 `recover.fence_settled` identifies a durable settlement or landing-install
 action. `JournalFinished:` describes durable journal completion and writer
 release. An exit of 1 with that line can indicate pending local refusal
-reports. `recover.journal_blocked` gives one of `replay`, `publication`,
-`obligations`, `namespace`, `limit`, `release`, or
-`selected-root-not-proved-published`.
+reports. The [journal recovery log reasons](operating-client-observability.md#journal-recovery-reasons)
+describe where recovery stopped and, for a prepared version it could not
+verify, what evidence was missing or could not be used.
 
 Before stripping a journal boundary after a proved non-landing, writable
 mount and recovery save a report for the archived `invalid-reference` or
@@ -87,11 +87,13 @@ are retained by a pipe consumer. Terminals, pipes and regular files are
 supported. If stderr is unavailable or redirected to `/dev/null`, retry
 `gran recover` with writable stderr.
 
-The pending diagnostic is
-`gran recover: archived publication refusal reports pending: <reason>`.
-A busy store or delivery lock can clear on retry. If evidence is unavailable,
-preserve the journal and ownership files for inspection. A refused boundary
-that is still open must finish settlement before its report can be delivered.
+If a report remains pending, the terminal says what blocked it and ends the
+sentence with `(WritableRefusalReportsPending: <reason>).` A busy store can
+clear when the other process finishes.
+If recovery could not check the files needed for a report, check that the
+original disk and its saved files are accessible before retrying. If the
+refused publication still needs local cleanup, keep the store for inspection.
+A pending report can leave recovery at exit 1 after the journal has finished.
 Writable start and new discard selections refuse pending reports until
 recovery clears them. Writable start also refuses if it cannot read the
 publication archive. For `WritableRefusalReportsPending`, `gran mount` prints a
@@ -121,7 +123,7 @@ the writer lock and checks the overlay scope under that lock.
 | A writer record without an ownership record names a different writer or volume | Refuse `RecoveryWriterMismatch` before asking for takeover consent. If the record names the requested volume and the command can safely show all inputs, the last line retries recovery for the recorded writer. If the record names another volume, preserve the store for inspection. |
 | No local ownership file, no journal changes, and a saved commit of the selected writer with proof of non-landing, other than the registered version | Report `RecoveryUnpublishedCommit` before takeover, even without consent. Keep the retained record. |
 | `Unowned`, fence zero, no nonterminal request, nothing owed locally | After retained settlement, check the authenticated cursor against retained evidence. A Live row for this writer is the selection for reporting or acknowledged takeover. Without one, return `NothingOwed`. |
-| No owned carrier, beside a landed commit not yet refreshed | Report `RecoveryLandedUnowned`. Matching renewed takeover consent reselects the live row before any landing repair. |
+| Fenced, unowned or handshake carrier beside a landed commit that still needs a refresh | Report `RecoveryLandedUnowned`. Matching renewed takeover consent reselects the live row before any landing repair. |
 | No owned carrier, all other shapes | With matching renewed takeover consent and a Live row for this writer, an unowned or fenced store takes that row over again and continues with the rows below. Otherwise report `IntentSelectedWriterMissing`; nothing is published or released. Without the consent, this report does not show whether the authority still holds a Live row. |
 | Landed commit, refresh or local install still owed | Authenticate the retained record and exact stored landing, replay or register the refresh, install the landing, then finish any suffix. Missing evidence refuses; a residual collision takes the B5 path below. |
 | One open boundary with its complete retained record | Record its verified landing, finish the landing, then finish the remaining journal. |
@@ -133,7 +135,7 @@ the writer lock and checks the overlay scope under that lock.
 | No boundary, no journal changes, and a terminal refusal of the registered version | Archive the refused publication, then continue with the rows below. A registered version that is still live is compared with the published chain and can be sent again as a new publication. |
 | No boundary, incomplete retained publication | Resume its exact retained publication. If recovery proves non-landing of a saved commit other than the registered version and the journal holds no changes, it reports `RecoveryUnpublishedCommit` and keeps the record. If an independent error interrupts the run, the next run names the commit. A landing continues into journal finishing, or, without a journal, into the remaining recovery steps and then release. |
 | Published or installed root with only release owed | Replay or send the retained release. Success requires the durable released receipt. A run that still finishes a clean journal returns `JournalFinished`; otherwise the run returns `Released`. |
-| Dirty journal without a boundary | Replay and finish it once within the shared 30-second recovery deadline. When recovery has retained selected ordinary recovery evidence, it requires a publication witness before registering over or releasing that selected prepared root, unless the root is a signed direct child of the authenticated journal base with this writer's ID, the next sequence and exactly the base's tree. |
+| Dirty journal without a boundary | Replay and finish it within the shared 30-second recovery deadline. A verified published version can account for the saved selection. When this store lost the answer to its own file sync, its matching saved request and verified journal and file data can also let recovery finish. If those changes were undone and the replayed tree matches the published base, recovery keeps the published version as it is. A selection that describes the published base exactly can also be cleared without a new publication. |
 | Clean journal and a live selected prepared root | Compare that root with the verified published chain. Equal, descendant or equal-manifest subsumption publishes nothing; an unchanged parent publishes exactly; disjoint changes merge against the prepared root's own parent; stale ancestry, corruption or a same-path change refuses. A store with an acknowledged takeover and no journal is classified the same way; that run then releases the row and returns `Released`. |
 | Clean journal and no live row | Return `NothingOwed`. |
 
@@ -160,11 +162,52 @@ the exact Release is answered absent. A store already fenced by an earlier
 absence answer needs explicit recovery. With no Live selection, it has no
 in-place repair; use the [fenced-store exit](#fenced-store-with-no-live-row).
 
+## When the answer to a file sync was lost
+
+Putting back an older copy of a store loses changes made after the copy that were never synced.
+
+After a crash, start the writable mount with the original store or run
+`gran recover` with that store. If the server accepted the sync and the answer
+was lost, recovery checks the exact version the server selected against the
+saved request, the local record of changes, and the remaining file data.
+Recovery also checks the published history and settles any later commit.
+If a whole-tree commit already covered that version, recovery installs the
+landing and publishes only work that remains. A commit of only part of the tree
+requires proof that the exact selected version was published before recovery
+can replace it. If the saved changes were undone and the tree again matches the
+published version, recovery leaves that version in place. A lost reply for
+an unchanged file can also settle without another publication when the saved
+cut and clean journal match the current base. Conflicting changes still stop
+recovery, with both sides' work preserved.
+
+Once recovery verifies exact publication, it can restore missing local file
+descriptors and grains from that version. It can also replay a rollback of
+unsynced writes made after the cut to a file checkpoint preserved inside the
+cut. If proof still needs a staged range that is absent or short, the log
+reports `selected-root-content-missing`. If the range is present and fails
+its saved check, the log reports `selected-root-content-damaged`. Keep the store.
+
+A file set to its current size can also need its original data. If the change
+was never published and the data is missing from the local cache, recovery
+reports `selected-root-content-missing`. Run the same command again after
+restoring the matching data to the cache. Ask the volume administrator to
+inspect the store if data cannot be restored or recovery reports damage.
+
 ## Refusal table
 
 A refusal emitted by `gran recover` exits 1. A listed identifier that stops
 writable startup makes `gran mount` exit 1 before attachment. A fenced shutdown
 of an already attached mount is the separate mount exit 5.
+
+A plain-language refusal ends with its identifier in parentheses. Here is a
+conflict reported by `gran recover`.
+
+```text
+gran recover: Saved and published changes conflict and the store keeps your saved files, so inspect the conflicting files before trying to resolve them (RecoveryConflict).
+```
+
+When the journal supplies a reason, look for it with the identifier, such as
+`(RecoveryJournalBlocked: release).`
 
 For `WritableRefusalReportsPending`, `WritableStoreScopeDiffers`,
 `WritableStoreReplaced`, `RecoveryUnpublishedCommit` and a writer mismatch
@@ -182,6 +225,7 @@ the previous pins can cause `WritableReadViewRefused` before that check.
 | refusal identifier | operator-facing meaning | remedy |
 |---|---|---|
 | `WritableStoreScopeDiffers` | An earlier endpoint or credential context has the only local state directory for this volume. | The message shows the endpoint, TLS pins and credential context recorded in this store by an earlier use when those values are safe to show. If you recognise them and a command is shown, run the full command on the last line. It uses the recorded values. For a deliberate change, use a new store directory and keep this one. If the recorded values are unavailable, check `--endpoint` and `--credential-context` before retrying. |
+| `WritableStoreOlder` | The saved files are older than the last work recorded for this store. | Keep the files and locate the matching newer store files before trying recovery. |
 | `WritableStoreReplaced` | The store directory no longer names the directory the command opened. | Mount the disk with the store first, then run the full command on the last line if one is shown. It uses the settings from your original recovery command. |
 | `RecoveryManagedPaths` | The signing seed or TLS private key nests with the store. | Move the private material and store to separate protected paths, then retry. |
 | `RecoverySigningKeyRefused` | The existing seed failed custody/content checks or did not yield the engine key. | Restore the exact protected seed and sidecar. A different key cannot recover this writer. |
@@ -190,11 +234,12 @@ the previous pins can cause `WritableReadViewRefused` before that check.
 | `IntentScope`, `IntentSelection`, `IntentSelectionBinding`, `IntentTakeover` | Scope encoding, selection, acknowledgement or takeover bytes do not bind to the requested writer. | Correct the volume, endpoint/pins, credential context and exact writer acknowledgement; inspect the reported selection first. |
 | `IntentSelectedWriterMissing` | Recovery needed an owned carrier, or a Live selection with matching takeover consent, and did not have it. A fenced store with no Live selection has no in-place repair. | Preserve the store and inspect the authority row. Do not substitute another writer identity or automatically take over. If the row is still Live for this store's writer and every other process using it is stopped, run `gran recover` again with `--acknowledge-takeover <writer>`. When the store is fenced and the authority holds no row for its writer, use the [fenced-store exit](#fenced-store-with-no-live-row). |
 | `IntentSelectionChanged` | The selected row changed, was superseded or disappeared during takeover, or Acquire found an existing row, possibly a hidden Released row. | Read back again and inspect the new selection. Renew takeover consent only for the exact intended row. If a hidden Released row blocks Acquire, wait for eviction. |
-| `RecoveryLandedUnowned` | A commit landed, but this store lost ownership before refreshing that landing. | Stop displaced and displacing processes, preserve the store, inspect the selection, then use renewed exact takeover consent. |
+| `RecoveryLandedUnowned` | A landed commit still needs its local refresh and the store has no confirmed writer ownership. | Keep the store, stop other processes using it, and inspect the server's current writer before renewing takeover consent. Recovery still checks whether the selected version is accounted for by verified publication or a covering whole-tree commit. |
 | `IntentAdoptionBesideEvidence`, `IntentCeilingBelowEvidence`, `IntentOwnershipPending`, `IntentOwnershipUnresolved`, `IntentSelectionAlreadyStarted` | Local ownership evidence makes a new adoption unsafe, or an exact retained ownership operation is still owed. | Preserve the carrier and replay/restore its matching evidence. Do not delete ownership files or start a fresh adoption in this store. |
-| `IntentFreshInstanceRequired` | This run does not hold the writer's grant. | Preserve the store and its overlay. Restore service, then run `gran recover` again with this store; it can still finish an earlier run's release after that release's deadline. |
+| `IntentFreshInstanceRequired` | Recovery could not take control of the writer. | Keep the store and use the printed retry when the server is reachable. Recovery can still finish an earlier writer release after its deadline. |
 | `IntentEntropyUnavailable`, `IntentDeadlineOverflow`, `IntentEpochExhausted`, `IntentGenerationExhausted` | Required identity, deadline, epoch or generation state cannot be represented safely. | Preserve the store. Restore entropy for the first case; the overflow/exhaustion cases require inspection, not a same-state retry. |
 | `WritableRecoveryRequired` | Writable startup found retained recovery work or a visible row for this writer before Acquire. | Stop startup and run `gran recover` on this exact store. If explicit recovery returns the same underlying evidence error, use that row instead of retrying startup. |
+| `SyncCommitNotRetained` | Recovery could not find the record for a saved publication. | Keep the store and restore the matching record if you have it. |
 | `SyncCommitRecoveryRequired` | An open boundary has no single matching retained record, is fenced without one, or has foreign/unsettled evidence. | Preserve journal, staging and retained records; inspect or restore the matching retained evidence. Do not resend or strip it manually. |
 | `RecoveryPublicationMissing`, `RecoveryPublicationUnresolved`, `SyncCommitUnresolved` | A publication owed by the store is absent or still lacks a safe landing/non-landing conclusion. | Restore matching retained evidence or authenticated service. |
 | `SyncCommitIdentity`, `SyncCommitLandingBinding`, `RecoveryLandedEvidenceMissing`, `RecoveryManifest`, `SyncBase`, `SyncCommitManifest`, `SyncGraphPoisoned` | Retained publication, landing, base, manifest or in-memory graph evidence does not match the journal-bound work. | Preserve the store and restore the exact matching evidence. Treat authentication or graph disagreement as damage; never manufacture replacement evidence. |
@@ -205,13 +250,13 @@ the previous pins can cause `WritableReadViewRefused` before that check.
 | `RecoveryArchivedLanded` | A publication archived with operator acknowledgement is now verified as landed at the event's sequence. | Stop all volume users, preserve the old store unchanged, and use the archived-store exit below. Do not recover or resend from it. |
 | `RecoveryArchivedUnresolved` | Archived evidence still cannot be classified; its event sequence is not claimed published. | Preserve the old store and use an independently verified published sequence for read access or the fresh-store exit. Never resend the archive. |
 | `RecoveryUnpublishedCommit` | Recovery gives the publication ID of a saved commit of this writer, other than the registered version, that did not land. The store lacks a journal with its changes and recovery keeps the retained record. If the current run received `invalid-reference` or `publish-work-limit`, it also reports that reason. | Preserve the store. Put back its matching `overlay` directory or mount journal if available and retry `gran recover`. Resolve any merge conflict separately before recovery can publish the saved changes. To recover only the registered version, run `gran recover` with a new store directory and approve takeover. |
-| `RecoveryUnresolved` | A live publication may have written, but probing found no conclusion. | Inspect its publication ID. If one more exact send is intended, retry once with `--acknowledge-resend "$PUBLICATION_ID"`; the fence remains until later evidence settles it. |
+| `RecoveryUnresolved` | A live publication may have written, but probing found no conclusion. | Inspect the retained record and the published history before deciding whether to approve another send. A resend requires explicit consent for that publication as described under [Command and flags](#command-and-flags). The fence remains until later evidence settles it. |
 | `missing-reference` | The authority refused the retained candidate because it could not find a reference. Recovery reports the publication ID and keeps the exact candidate. | Repair the missing objects, then explicitly acknowledge one exact resend using that ID. |
 | `invalid-reference`, `publish-work-limit` | The authority refused the candidate. A work-limit refusal is against the observed head. | Inspect the references or publication work. Recovery archives only with proof of non-landing. |
 | `RecoveryResendCandidate` | The acknowledged publication has no eligible exact active candidate at the unresolved sequence. | Preserve the store and inspect the retained publication; do not choose a different candidate. |
 | `RecoveryResendUnanswered`, `RecoveryResendNoWrite`, `RecoveryResendPending`, `RecoveryResendInvalidAnswer` | The one acknowledged resend completed its transport attempt but did not settle the publication. | Inspect its retained answer and fence. Do not immediately resend again. |
 | `OverlayCapacityExhausted`, `SyncCommitExhausted`, `SyncDeadline`, `SyncWorkspaceExhausted` | The overlay cap, attempt arithmetic, the shared 30-second bound, or the configured construction budget stopped recovery. | For overlay capacity, retry with a justified larger `--overlay-cap-bytes` value; for workspace, increase `--construction-workspace-mib`. For transient slowness, restore service before retrying. Exhaustion requires inspection. |
-| `RecoveryJournalBlocked` | Admitted work remains after replay, publication, obligation, namespace, limit or release checks. | Preserve the store and inspect `recover.journal_blocked.reason`. Change that precondition before retrying; a same-state mount is not a repair. |
+| `RecoveryJournalBlocked` | Recovery could not finish checking or publishing saved work or confirming writer release. | Keep the store and follow the [journal recovery reason](operating-client-observability.md#journal-recovery-reasons). Restore service and use the printed command when an answer or release confirmation is missing. For missing, mismatched or damaged evidence, inspect the store and restore matching files if available. See [the lost-answer cases](#when-the-answer-to-a-file-sync-was-lost) for a refusal that can persist with acknowledged files intact. |
 | `WritableCacheCloseFailed`, `WritableFinishLeaked` | Writable-start finishing closed its cache badly or left its engine holding the store. | Check cache storage and retry startup for the cache case. Retry once and report the engine-leak defect for the latter; keep the store. |
 | `IntentFenced (ESTALE)` (writable start) | Startup reached a B5 landing collision while its authority ownership/commit is fenced. | Preserve the store. Use explicit recovery to obtain the full-path conflict event; startup does not resolve the collision. |
 
@@ -237,9 +282,9 @@ rows above take precedence; the following groups complete that catalogue:
 |---|---|
 | `IntentAcquire`, `IntentAttemptsExhausted`, `IntentBackendDisagreement`, `IntentBound`, `IntentCapExhausted`, `IntentCapOverflow`, `IntentCaptureCompletionStale`, `IntentCaptureProvenanceUnavailable`, `IntentCaptureRecoveryBinding`, `IntentCaptureRecoveryFailed`, `IntentCaptureRegistrationRefused`, `IntentCarrierBinding`, `IntentCarrierCap`, `IntentCarrierChanged`, `IntentClockInvalid`, `IntentCompletionBinding`, `IntentCompletionOwner`, `IntentControlChanged`, `IntentCoveringRootUnknown`, `IntentCursorChanged`, `IntentDrainPending`, `IntentExpiredRegisterUnresolved`, `IntentFenceReceipt`, `IntentForeignControl`, `IntentGrant`, `IntentLandedReplayInvalid`, `IntentNotImplemented`, `IntentOverQuota`, `IntentOwnershipRequest`, `IntentPendingReconciliation`, `IntentPendingSignature`, `IntentPersistencePoisoned`, `IntentPipelineFull`, `IntentPreparedSignature`, `IntentPreparedWriter`, `IntentReceipt`, `IntentRegister`, `IntentRelease`, `IntentReleaseGenerationZero`, `IntentReplacementReserve`, `IntentReplayPending`, `IntentRequestNotRetained`, `IntentRequestRetired`, `IntentRetryDeadline`, `IntentRetryNotEligible`, `IntentRevisionExhausted`, `IntentSnapshotMissing`, `IntentStagingChanged`, `IntentStartupAttemptsExhausted`, `IntentSyncPayloadBinding`, `IntentTerminalRefusal`, `IntentTokenDisplaced`, `IntentUnknownVolume`, `IntentUnmergedChanged`, `IntentUnmergedUnclassified`, `IntentVerdictMismatch`, `OverlayCapacityExhausted` | The authority carrier, a retained request, capture, receipt, grant or its capacity/retry bound prevented safe startup. Preserve the store. Restore service for retry/deadline failures, correct quota/capacity for quota or cap failures, and otherwise inspect or restore the exact retained authority evidence before retrying. A cursor/token displacement requires a fresh readback, not an automatic takeover. |
 | `SyncRecoveryRequired` | The saved ownership state or an unfinished file sync does not let the retained work resume yet. No saved work is removed. Keep the store and run the same command once more: the first attempt can already have saved the step that was missing. If it refuses again, preserve the store and report a defect. |
-| `SyncBaseBinding`, `SyncBaseOverflow`, `SyncBasePoisoned`, `SyncCallerBinding`, `SyncCallerNotRetained`, `SyncCancelled`, `SyncCommitAlreadyRetained`, `SyncCommitBinmap`, `SyncCommitBootstrap`, `SyncCommitCandidateBinding`, `SyncCommitCapture`, `SyncCommitCheckpoint`, `SyncCommitConstructionPending`, `SyncCommitContainment`, `SyncCommitContext`, `SyncCommitDrainPending`, `SyncCommitInFlight`, `SyncCommitInitialRecord`, `SyncCommitLandingIdentity`, `SyncCommitLaneRequired`, `SyncCommitNamespace`, `SyncCommitNotRetained`, `SyncCommitReadback`, `SyncCommitRebaseManifest`, `SyncCommitRebaseUnavailable`, `SyncCommitRecord`, `SyncCommitRefresh`, `SyncCommitScope`, `SyncCommitSignature`, `SyncCompletionBinding`, `SyncContentDeadlineRequired`, `SyncDeadlineOverflow`, `SyncDirectoryTarget`, `SyncEngineAlreadyAttached`, `SyncFaultSupervisorLost`, `SyncFileIndex`, `SyncGraphOverflow`, `SyncInjectedFault`, `SyncLeaseExhausted`, `SyncLeaseMissing`, `SyncLocalTransactionLost`, `SyncMaterializationLost`, `SyncMediatorPoisoned`, `SyncOwnerBinding`, `SyncPreparedBase`, `SyncPreparedRoot`, `SyncProjectedBinding`, `SyncRange`, `SyncRechunkContent`, `SyncSelectionUnrepresentable`, `SyncStatePoisoned`, `SyncSupervisorLost`, `SyncWaiterConsumed` | The retained sync lane, authenticated graph, base, candidate, local transaction or supervisor could not be resumed safely. Preserve journal, staging and retained submission. Restore authenticated reads for unavailable/readback failures; otherwise inspect the named evidence or report an injected/internal/supervisor defect. Do not delete the lane or fabricate a completion. |
+| `SyncBaseBinding`, `SyncBaseOverflow`, `SyncBasePoisoned`, `SyncCallerBinding`, `SyncCallerNotRetained`, `SyncCancelled`, `SyncCommitAlreadyRetained`, `SyncCommitBinmap`, `SyncCommitBootstrap`, `SyncCommitCandidateBinding`, `SyncCommitCapture`, `SyncCommitCheckpoint`, `SyncCommitConstructionPending`, `SyncCommitContainment`, `SyncCommitContext`, `SyncCommitDrainPending`, `SyncCommitInFlight`, `SyncCommitInitialRecord`, `SyncCommitLandingIdentity`, `SyncCommitLaneRequired`, `SyncCommitNamespace`, `SyncCommitReadback`, `SyncCommitRebaseManifest`, `SyncCommitRebaseUnavailable`, `SyncCommitRecord`, `SyncCommitRefresh`, `SyncCommitScope`, `SyncCommitSignature`, `SyncCompletionBinding`, `SyncContentDeadlineRequired`, `SyncDeadlineOverflow`, `SyncDirectoryTarget`, `SyncEngineAlreadyAttached`, `SyncFaultSupervisorLost`, `SyncFileIndex`, `SyncGraphOverflow`, `SyncInjectedFault`, `SyncLeaseExhausted`, `SyncLeaseMissing`, `SyncLocalTransactionLost`, `SyncMaterializationLost`, `SyncMediatorPoisoned`, `SyncOwnerBinding`, `SyncPreparedBase`, `SyncPreparedRoot`, `SyncProjectedBinding`, `SyncRange`, `SyncRechunkContent`, `SyncSelectionUnrepresentable`, `SyncStatePoisoned`, `SyncSupervisorLost`, `SyncWaiterConsumed` | The retained sync lane, authenticated graph, base, candidate, local transaction or supervisor could not be resumed safely. Preserve journal, staging and retained submission. Restore authenticated reads for unavailable/readback failures; otherwise inspect the named evidence or report an injected/internal/supervisor defect. Do not delete the lane or fabricate a completion. |
 | `ViewAdapterLost`, `ViewHeadRefused`, `ViewHookBound`, `ViewHookUnbound`, `ViewPending`, `ViewRootEquivocation`, `ViewRootMismatch`, `ViewRootNotAccepted`, `ViewRootUnavailable`, `ViewRootUnpublished`, `ViewTimeUnrepresentable`, `ViewUnattendedUnsupported`, `ViewUnservable` | The temporary authenticated view required to finish the store was unavailable, inconsistent or could not be installed unattended. Restore service for `Unavailable`/`Pending`; investigate publisher trust, root history and local evidence for mismatch, equivocation or refusal; report adapter/hook defects. Keep the store. |
-| `WritableRefusalReportsPending`, `RefusalReportBoundaryBinding`, `RefusalReportsFull` | Preserve the journal, ownership and archive files. Run `gran recover` with writable standard error. Use the command from the mount refusal when available. If recovery still reports a binding or framing problem, preserve the exact evidence for inspection. |
+| `WritableRefusalReportsPending`, `RefusalReportBoundaryBinding`, `RefusalReportsFull` | Keep the store. Use the printed recovery command with writable standard error for undelivered reports. If cleanup is still needed before a refusal can be reported, or if the saved refusal cannot be matched to the changes it describes, keep the files for inspection. A reporting retry alone cannot repair missing or mismatched files. |
 | `Store binding` | The opened store does not match the store bound to the finishing engine. Preserve both paths and retry only with the exact original store. |
 
 The catalogue also contains the following exact local-evidence refusal strings.

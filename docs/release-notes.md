@@ -63,5 +63,14 @@ output directory. Remove the option from your scripts. See
 The CLI no longer reads `GRANARY_BENCH_MANIFEST_PREFETCH`. Use the
 explicit opt-out to measure a prefetch-off baseline.
 
+After a crash with a lost file sync reply, a writable mount or `gran recover`
+can now finish the saved changes from the original store when it can verify
+them. Recovery checks for work that already landed before publishing anything
+again. If the required evidence is missing, recovery keeps the store and stops.
+This version can read older writable stores. An older version refuses a store
+containing a version 3 ownership record, which holds the new saved registration
+evidence.
+See [When the answer to a file sync was lost](operating-disk-loss-recovery.md#when-the-answer-to-a-file-sync-was-lost).
+
 [#246]: https://github.com/granaryfs/granary/issues/246
 [#247]: https://github.com/granaryfs/granary/issues/247

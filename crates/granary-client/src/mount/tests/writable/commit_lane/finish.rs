@@ -45,6 +45,7 @@ mod outage;
 mod recovery;
 mod refused_commit;
 mod residual;
+mod saved_evidence;
 mod tree_cap;
 mod workspace;
 
@@ -133,14 +134,39 @@ fn recover_with_keys(
     seed: &[u8; 32],
     keys: &granary_store::crypto::TrustedKeys,
 ) -> Result<crate::RecoveryOutcome, crate::RecoveryCommandError> {
+    recover_with_reports(
+        stopped,
+        writer,
+        acknowledge,
+        entropy,
+        faults,
+        (seed, keys),
+        None,
+    )
+}
+
+/// Runs the mount recovery fixture, optionally delivering reports through the command's sink.
+fn recover_with_reports(
+    stopped: &Stopped,
+    writer: [u8; 16],
+    acknowledge: Option<[u8; 16]>,
+    entropy: u8,
+    faults: crate::FaultControl,
+    (seed, keys): (&[u8; 32], &granary_store::crypto::TrustedKeys),
+    reports: Option<&mut Vec<granary_core::overlay_ownership::RefusalReport>>,
+) -> Result<crate::RecoveryOutcome, crate::RecoveryCommandError> {
     let input = input(&stopped.tree, &stopped.paths);
     let runtime = paused_runtime();
     let _entered = runtime.enter();
-    let store = Store::open(&stopped.paths.store).unwrap();
+    let store = match Store::open_existing_for_recovery(&stopped.paths.store) {
+        Err(crate::StoreError::MissingStore { .. }) => Store::open(&stopped.paths.store),
+        result => result,
+    }
+    .unwrap();
     let io = OverlayDisk::new(store.publication_root(), input.euid);
     let authority = Authority::new(&stopped.tree, &stopped.state).with_publication();
     let key = SigningKey::from_seed(seed).unwrap();
-    crate::RecoveryCommand {
+    let command = crate::RecoveryCommand {
         construction_workspace_bytes: crate::SyncOptions::default().workspace_bytes,
         local: Some((store, io)),
         config: crate::OverlayConfig {
@@ -159,13 +185,22 @@ fn recover_with_keys(
         acknowledge_takeover: acknowledge,
         acknowledge_resend: None,
         faults,
+    };
+    let clock = Arc::new(Time(stopped.state.clone()));
+    let key = SigningKey::from_seed(seed).unwrap();
+    let mut entropy = Entropy(entropy);
+    let rng = granary_core::rng::SeededRng::new(2);
+    if let Some(reports) = reports {
+        let (result, pending) =
+            command.run_with_refusal_reports(&clock, key, &mut entropy, rng, |delivered, _lock| {
+                reports.extend_from_slice(delivered);
+                (delivered.len(), None)
+            });
+        assert_eq!(pending, None);
+        result
+    } else {
+        command.run(&clock, key, &mut entropy, rng)
     }
-    .run(
-        &Arc::new(Time(stopped.state.clone())),
-        SigningKey::from_seed(seed).unwrap(),
-        &mut Entropy(entropy),
-        granary_core::rng::SeededRng::new(2),
-    )
 }
 
 /// [`recover_stopped_with_ack`], keeping the command's outcome.
@@ -484,6 +519,40 @@ fn outcome(result: &Result<Readiness, WritableStartError>) -> &'static str {
     result
         .as_ref()
         .map_or_else(WritableStartError::name, |_| "Ok")
+}
+
+/// Whether the stopped mount still carries an unanswered file-sync cut.
+fn owes_selection_proof(stopped: &Stopped) -> bool {
+    release::carrier(stopped)
+        .pending
+        .iter()
+        .any(|request| !request.answered && request.journal_prefix.is_some())
+}
+
+/// Checks that no pending request in durable ownership carries a journal cut.
+#[track_caller]
+fn assert_no_pending_cut(stopped: &Stopped) {
+    let carrier = release::carrier(stopped);
+    for request in &carrier.pending {
+        assert_eq!(
+            request.journal_prefix,
+            None,
+            "generation {:?}",
+            request.generation()
+        );
+    }
+}
+
+/// Checks that the authority saw no Register, Publish or Release after the snapshot.
+#[track_caller]
+fn assert_only_ownership_requests(stopped: &Stopped, (before, published): (usize, usize)) {
+    let authority = stopped.state.lock().unwrap();
+    assert_eq!(authority.publications.len(), published);
+    assert!(
+        authority.sends[before..]
+            .iter()
+            .all(|body| intent::decode_ownership(body).is_ok())
+    );
 }
 
 /// The registrations sent from the `from`th send on, as each prepared

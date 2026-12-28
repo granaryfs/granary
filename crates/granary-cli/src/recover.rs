@@ -36,7 +36,8 @@ use std::{
 pub(crate) const HELP: &str = "gran recover <store-dir> <volume> --writer <32 lowercase hex> --key-seed <file>\n         --endpoint <url> --pin sha256/... --credential-context <name>\n         [--construction-workspace-mib N] [--overlay-cap-bytes N] [--acknowledge-takeover <writer>] [--acknowledge-resend <publication-id>]\n         [--client-cert FILE --client-key FILE] [--publisher-key ed25519:<64 lowercase hex>]\n\
          \x20        Repeat --publisher-key to trust multiple public keys.\n\
          \x20        Without the flag, trust only the signing key. An explicit set must\n\
-         \x20        include that key.";
+         \x20        include that key.\n\
+         \x20        Use the original store after a crash or lost sync reply.";
 
 pub(crate) struct RecoverArgs {
     pub(crate) logging: crate::logging::Flags,
@@ -330,24 +331,17 @@ impl RecoverArgs {
 }
 
 /// Reports workspace exhaustion and returns any applicable retry or input remedy.
-fn retry_advice(error: &RecoverRunError, error_text: &str, args: &RecoverArgs) -> Option<String> {
-    let (workspace, larger) = match (error, error_text) {
-        (
-            RecoverRunError::Command(RecoveryCommandError::Coordination(
-                CoordinationError::Refused("SyncWorkspaceExhausted"),
-            )),
-            _,
-        ) => {
+fn retry_advice(error: &RecoverRunError, can_retry: bool, args: &RecoverArgs) -> Option<String> {
+    let (workspace, larger) = match error {
+        RecoverRunError::Command(RecoveryCommandError::Coordination(
+            CoordinationError::Refused("SyncWorkspaceExhausted"),
+        )) => {
             let (sentence, larger) =
                 crate::attach::construction_workspace_diagnostic(args.construction_workspace_bytes);
             terminal::write_line(format_args!("{sentence}"));
             (larger?.checked_mul(1_048_576)?, larger)
         }
-        (
-            _,
-            "intent refused: RecoveryJournalBlocked"
-            | "intent refused: IntentFreshInstanceRequired",
-        ) => (args.construction_workspace_bytes, None),
+        _ if can_retry => (args.construction_workspace_bytes, None),
         _ => return None,
     };
     let next = args
@@ -390,7 +384,8 @@ fn invoke_result(
     stdout: &mut impl Write,
     args: Option<&RecoverArgs>,
 ) -> ExitCode {
-    let failed = result.is_err() || pending.is_some();
+    let failed_result = result.is_err();
+    let failed = failed_result || pending.is_some();
     let completion = if pending.is_some() {
         ""
     } else {
@@ -442,20 +437,33 @@ fn invoke_result(
             store_diagnostic = args.and_then(|args| error.store_diagnostic(args));
             if store_diagnostic.is_none() {
                 let error_text = error.to_string();
-                terminal::write_line(format_args!("{}", refusal_line(&error_text)));
-                if let Some(remedy) = remedy(&error_text) {
-                    terminal::write_line(format_args!("{remedy}"));
-                }
-                retry = args.and_then(|args| retry_advice(&error, &error_text, args));
+                let advice = error.remedy(&error_text);
+                let message = advice.as_ref().map_or_else(
+                    || refusal_line(&error_text),
+                    |(sentence, _)| format!("gran recover: {sentence}"),
+                );
+                terminal::write_line(format_args!("{message}"));
+                retry = args.and_then(|args| {
+                    retry_advice(&error, advice.is_some_and(|(_, can_retry)| can_retry), args)
+                });
             }
         }
     }
     if let Some(reason) = pending {
-        terminal::write_line(format_args!(
-            "gran recover: archived publication refusal reports pending: {reason}"
-        ));
-        if reason.starts_with("stderr ") {
-            terminal::write_line(format_args!("Retry gran recover with writable stderr."));
+        let (sentence, can_retry) = pending_report_remedy(reason);
+        let refusal = terminal::named_refusal_sentence(
+            sentence,
+            &format!("WritableRefusalReportsPending: {reason}"),
+        );
+        terminal::write_line(format_args!("gran recover: {refusal}"));
+        if can_retry
+            && !failed_result
+            && let Some(args) = args
+        {
+            retry = Some(
+                args.retry_command(&args.logging, args.writer, None)
+                    .unwrap_or_else(|input| terminal::command_input_remedy("gran recover", input)),
+            );
         }
     }
     for line in cut_advice {
@@ -469,6 +477,32 @@ fn invoke_result(
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
+    }
+}
+
+/// Explains why a saved refusal report could not be completed and whether retrying helps.
+fn pending_report_remedy(reason: &str) -> (&'static str, bool) {
+    match reason {
+        "report store busy" | "report delivery busy" => (
+            "Another process is using the store or delivering a saved report and the store keeps your saved files, so retry when that process finishes.",
+            true,
+        ),
+        "stderr destination unsupported" | "stderr write failed" | "stderr deadline expired" => (
+            "Recovery could not write a saved report and the store keeps your saved files, so retry with writable standard error.",
+            true,
+        ),
+        "report acknowledgement failed" => (
+            "Recovery could not record that it delivered a saved report and the store keeps your saved files, so retry once the store can be written.",
+            true,
+        ),
+        "refused boundary still open" => (
+            "Recovery cannot report a saved refusal while the publication still needs local cleanup and the store keeps your saved files, so ask the volume administrator to inspect them.",
+            false,
+        ),
+        _ => (
+            "Recovery could not check the files needed for a saved report and the store keeps your saved files, so check that the original disk and its saved files are accessible before retrying.",
+            true,
+        ),
     }
 }
 
@@ -576,6 +610,19 @@ impl RecoverRunError {
         Some(format!("gran recover: {diagnostic}"))
     }
 
+    /// Gives the terminal guidance and retry decision for a recognized refusal.
+    fn remedy(&self, error_text: &str) -> Option<(String, bool)> {
+        match self {
+            Self::Command(RecoveryCommandError::JournalBlocked { reason }) => {
+                terminal::recovery_remedy(error_text, Some(reason))
+            }
+            Self::Command(RecoveryCommandError::Coordination(error)) => {
+                terminal::coordination_remedy(error, None)
+            }
+            _ => terminal::recovery_remedy(error_text, None),
+        }
+    }
+
     fn conflict_inventory(&self) -> Option<&RecoveryConflictInventory> {
         match self {
             Self::Command(error) => error.conflict_inventory(),
@@ -609,40 +656,6 @@ impl From<&'static str> for RecoverRunError {
 /// The refusal as one terminal line, with control characters escaped.
 fn refusal_line(error: &str) -> String {
     format!("gran recover: {}", terminal::one_line(error))
-}
-
-/// Gives the operator action for a named recovery refusal.
-fn remedy(error: &str) -> Option<&'static str> {
-    match error {
-        "intent refused: RecoveryJournalBlocked" => Some(
-            "Preserve this store. Journal recovery is incomplete; inspect the reported reason before retrying. Restore authenticated access or service before retrying transient failures; free space outside retained recovery files for capacity failures. Missing evidence, namespace mismatch or retained debt requires inspection or restoration of matching evidence. For release uncertainty, restore service and run gran recover again with this store; it can still finish the release after its deadline.",
-        ),
-        "intent refused: IntentFreshInstanceRequired" => Some(
-            "Preserve this store; do not delete its overlay area. This run does not hold the writer's grant. Restore service, then run gran recover again with this store; it can still finish an earlier run's release after that release's deadline.",
-        ),
-        "intent refused: RecoveryConflict" | "RecoveryConflict" => Some(
-            "Preserve this store and inspect the reported collision. Recovery requires a supported resolution that changes the conflict or head before retrying.",
-        ),
-        "intent refused: RecoveryArchivedLanded" => Some(
-            "stop every process using the volume; preserve <old-store> unchanged: do not delete it, reuse it as cache/store, or run recover/resend against it. Read each known published file with gran cat <volume> <path> --seq <published-seq> --root-key ... --endpoint ... --pin ... --cache-dir <separate-read-cache>, using the recover.archived_landed seq. If service may proceed without the old unpublished changes, use empty separate <fresh-store> and <fresh-cache> paths: gran mount <volume> <mountpoint> --writable --endpoint ... --pin ... --root-key ... --key-seed ... --store-dir <fresh-store> --client-cert ... --client-key ... --credential-context ... --cache-dir <fresh-cache>. This acquires a fresh writer; retry a cursor race with that same fresh store. If admission or row quota still refuses, preserve the old store and use gran cat until it clears. No command currently reapplies the preserved residual; the planned overlay-discard verb owns its in-place disposition",
-        ),
-        "intent refused: RecoveryArchivedUnresolved" => Some(
-            "stop every process using the volume; preserve <old-store> unchanged: do not delete it, reuse it as cache/store, or run recover/resend against it. The unresolved seq is not claimed published: read each known published file with gran cat <volume> <path> --seq <independently-known-published-seq> --root-key ... --endpoint ... --pin ... --cache-dir <separate-read-cache>. If service may proceed without the old unpublished changes, use empty separate <fresh-store> and <fresh-cache> paths: gran mount <volume> <mountpoint> --writable --endpoint ... --pin ... --root-key ... --key-seed ... --store-dir <fresh-store> --client-cert ... --client-key ... --credential-context ... --cache-dir <fresh-cache>. This acquires a fresh writer; retry a cursor race with that same fresh store. If admission or row quota still refuses, preserve the old store and use gran cat until it clears. No command currently reapplies the preserved residual; the planned overlay-discard verb owns its in-place disposition",
-        ),
-        "RecoveryRemoteIntegrity: archived non-landing contradicted" => Some(
-            "the authority/storage administrator must investigate the numbered root, decision log and trusted storage history; no authority repair command exists. Keep the volume read-only and preserve <old-store> unchanged until the administrator restores or validates the authoritative chain. Then read each known published file with gran cat <volume> <path> --seq <verified-published-seq> --root-key ... --endpoint ... --pin ... --cache-dir <separate-read-cache>. If service may proceed without the old unpublished changes, use empty separate <fresh-store> and <fresh-cache> paths: gran mount <volume> <mountpoint> --writable --endpoint ... --pin ... --root-key ... --key-seed ... --store-dir <fresh-store> --client-cert ... --client-key ... --credential-context ... --cache-dir <fresh-cache>. Retry a cursor race with that same fresh store; if admission or row quota still refuses, use gran cat until it clears. Do not delete or reuse the old store, or run recover/resend against it; no command currently reapplies its residual, whose in-place disposition belongs to the planned overlay-discard verb",
-        ),
-        "intent refused: RecoveryUnresolved" => Some(
-            "inspect the retained publication; --acknowledge-resend <publication-id> permits one exact send and keeps the fence until evidence settles it",
-        ),
-        "intent refused: RecoveryResendUnanswered"
-        | "intent refused: RecoveryResendNoWrite"
-        | "intent refused: RecoveryResendPending"
-        | "intent refused: RecoveryResendInvalidAnswer" => Some(
-            "one exact resend was sent; inspect its retained answer and fence before deciding what to do next",
-        ),
-        _ => None,
-    }
 }
 
 /// Runs recovery with the admitted route, signing key and publisher trust.
@@ -776,7 +789,7 @@ fn local(args: &RecoverArgs, euid: u32) -> Result<Option<(Store, OverlayDisk)>, 
     let existing = if missing {
         None
     } else {
-        match Store::open_existing_for_write(&args.store_dir) {
+        match Store::open_existing_for_recovery(&args.store_dir) {
             Err(granary_client::StoreError::MissingStore { .. }) => None,
             result => Some(result),
         }

@@ -11,6 +11,7 @@ use super::{
 };
 use granary_core::hash::GrainId;
 use granary_core::overlay_journal::{JournalHeader, Record};
+use granary_core::overlay_ownership::JournalPrefix;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -182,6 +183,7 @@ pub struct SyncBoundary {
     pub(super) instance: [u8; 16],
     pub(super) incarnation: u64,
     pub(super) through_seq: u64,
+    journal_prefix: Option<JournalPrefix>,
     entries: Vec<OverlayEntry>,
     files: Vec<CapturedFile>,
     pub(super) scope: String,
@@ -192,6 +194,11 @@ pub struct SyncBoundary {
     complete_tree: bool,
 }
 impl SyncBoundary {
+    /// Returns the journal history sealed for a file sync.
+    pub(crate) const fn journal_prefix(&self) -> Option<JournalPrefix> {
+        self.journal_prefix
+    }
+
     /// Whether projection includes every frozen name without dependent exclusion.
     /// Only the drained `CommitBoundary` lane grants this capability; scoped Tree
     /// targets and replayed projected boundaries keep ordinary projection.
@@ -315,6 +322,7 @@ impl ReplayContext {
             instance: self.instance,
             incarnation: self.incarnation,
             through_seq,
+            journal_prefix: None,
             entries: namespace.entries.values().cloned().collect(),
             files: Vec::new(),
             scope: self.scope.clone(),
@@ -753,16 +761,24 @@ impl<P: OverlayIo> OverlayStore<P> {
     ) -> Result<SyncBoundary, OverlayError> {
         self.capacity_exhaustion = None;
         self.ready(store, ownership)?;
-        let (header, incarnation, through_seq, length, completion_reserve) = {
-            let journal = self.journal.lock().map_err(Self::lock_error)?;
-            (
-                journal.header,
-                journal.incarnation,
-                journal.state.next_seq() - 1,
-                journal.length,
-                journal.completion.clone(),
-            )
-        };
+        let (header, incarnation, through_seq, journal_prefix, length, completion_reserve) =
+            {
+                let journal = self.journal.lock().map_err(Self::lock_error)?;
+                let through_seq = journal.state.next_seq() - 1;
+                let journal_prefix = matches!(target, SyncTarget::Stage(_) | SyncTarget::File(_))
+                    .then(|| JournalPrefix {
+                        through_seq,
+                        prefix_digest: journal.state.prefix_digest(),
+                    });
+                (
+                    journal.header,
+                    journal.incarnation,
+                    through_seq,
+                    journal_prefix,
+                    journal.length,
+                    journal.completion.clone(),
+                )
+            };
         let plan = self.plan_sync_snapshot(target, incarnation, through_seq);
         let (entries, plan, files) = self.report_capacity_overflow(plan)?;
         let id = plan.id;
@@ -794,6 +810,7 @@ impl<P: OverlayIo> OverlayStore<P> {
             instance: self.config.instance,
             incarnation,
             through_seq,
+            journal_prefix,
             entries,
             files,
             scope: self.scope.clone(),

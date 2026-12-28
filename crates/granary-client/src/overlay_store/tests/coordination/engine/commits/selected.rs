@@ -439,7 +439,7 @@ async fn selected_relation_callers_keep_a_persistently_short_extent_remote() {
         } else {
             let trusted = TrustedKeys::new([*signer().public_key()]).unwrap();
             crate::RecoveryJournal::new(&mut client, &*fx.remote, &trusted)
-                .dirty_witness()
+                .dirty_witness(false)
                 .await
                 .map(|_| ())
                 .map_err(|error| format!("{error:?}"))

@@ -15,6 +15,7 @@ pub(crate) mod export;
 mod fault;
 mod io;
 pub(crate) mod local_content;
+pub(crate) mod progress;
 mod projection;
 mod provenance;
 mod query;
@@ -61,10 +62,10 @@ pub use query::{
     OverlayQueryEntry,
 };
 pub(crate) use recovery::{
-    CutLoss, LandedJournal, RecoveryStageRow, check_unmerged, find_volume_areas, is_unused_area,
-    journal_condition, landed_commits, read_journal, read_writer, refusal_report_journal,
-    remove_interrupted_journal_temporary, scan_journal_clean, scan_journal_condition, settle_area,
-    settle_area_at,
+    CutLoss, LandedJournal, RecoveryStageRow, ReplaySelection, check_unmerged, find_volume_areas,
+    is_unused_area, journal_condition, journal_condition_with, landed_commits, read_journal,
+    read_writer, refusal_report_journal, remove_interrupted_journal_temporary, scan_journal_clean,
+    scan_journal_condition, settle_area, settle_area_at,
 };
 pub(crate) use replacement::scan_clean;
 pub use replacement::{PathChange, ReplacementPlan, ViewChange};
@@ -290,6 +291,30 @@ pub trait ContentSource {
         offset: u64,
         length: usize,
     ) -> Result<Vec<u8>, OverlayError>;
+
+    /// Checks the replay deadline without entering the repair phase.
+    ///
+    /// # Errors
+    /// Returns an error when the replay deadline has expired.
+    fn check_replay_deadline(&self) -> Result<(), OverlayError> {
+        Ok(())
+    }
+
+    /// Checks the replay budget before its first repair, which then runs to completion.
+    ///
+    /// # Errors
+    /// Returns an error when the replay deadline has expired.
+    fn begin_replay_repair(&mut self) -> Result<(), OverlayError> {
+        Ok(())
+    }
+
+    /// Verifies all objects named by a checkpoint when the provider supports full verification.
+    ///
+    /// # Errors
+    /// The provider cannot prove all of the payload, or the verification budget expired.
+    fn verify_checkpoint(&mut self, _content: GrainId, _size: u64) -> Result<(), OverlayError> {
+        Err(OverlayError::ContentUnavailable)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -600,6 +625,8 @@ pub struct OverlayStore<P: OverlayIo = OverlayDisk> {
     faults: FaultControl,
     completion_credit: u64,
     replayed: bool,
+    replay_selection: Option<ReplaySelection>,
+    selected_content: bool,
     // Whether the overlay has served since its last replay, on open or during
     // recover(). A replacement installed before service repairs carried stages
     // from its checkpoint. This repair also runs after an in-process recover().
@@ -1360,15 +1387,15 @@ impl<P: OverlayIo> OverlayStore<P> {
             let before = provenance::touched(&namespace, next);
             self.fold_candidate(&mut namespace, next)?;
             let seq = state.next_seq();
-            state
-                .admit(next)
-                .map_err(|_| OverlayError::refused("journal value rule"))?;
+            let frame = state
+                .encode_and_admit(&header, next)
+                .map_err(|error| match error {
+                    codec::EncodeError::Value { .. } => OverlayError::refused("journal value rule"),
+                    _ => OverlayError::refused("record encode"),
+                })?;
             let mut effect = self.history.annotate(seq, next, &before, &namespace)?;
             effect.content_change = content_change && effects.is_empty();
-            bytes.extend(
-                codec::encode_record(&header, seq, next)
-                    .map_err(|_| OverlayError::refused("record encode"))?,
-            );
+            bytes.extend(frame);
             completion.fold(seq, next)?;
             effects.push((effect, before));
         }

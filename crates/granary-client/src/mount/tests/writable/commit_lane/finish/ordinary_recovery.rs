@@ -88,8 +88,16 @@ fn selected_pending_dirty_fixture(novel_tree: bool) -> Stopped {
 fn dirty_restart_cannot_register_an_unpublished_selected_pending_root() {
     let stopped = selected_pending_dirty_fixture(true);
     let before = sends(&stopped);
-    let result = restart(&stopped, &Events::default());
+    let events = Events::default();
+    let result = restart(&stopped, &events);
     assert!(result.is_err(), "unpublished selected root must refuse");
+    let lines = events.lines_of("recover.journal_blocked");
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("selected-root-no-journal-prefix")),
+        "{lines:?}"
+    );
     assert_eq!(registered(&stopped, before), Vec::new());
     assert_eq!(publications(&stopped), 0);
     let before_retry = sends(&stopped);

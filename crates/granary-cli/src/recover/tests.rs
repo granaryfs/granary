@@ -162,77 +162,58 @@ fn overlay_cap_recover_flag_is_runtime_only_and_checked() {
     );
 }
 
+/// Checks the terminal sentences and exit status through the recovery formatter.
 #[test]
 fn recovery_cli_and_event_contract_match_observed_completion() {
-    let mut cases = 0;
-    for outcome in [
-        RecoveryOutcome::NothingOwed,
-        RecoveryOutcome::JournalFinished { base_seq: 7 },
-        RecoveryOutcome::Released {
-            landed_seq: Some(2),
-        },
-        RecoveryOutcome::Released { landed_seq: None },
-    ] {
-        assert_eq!(
-            invoke_for_test(Ok(outcome.clone())),
-            ExitCode::SUCCESS,
-            "{outcome:?}"
-        );
-        cases += 1;
-    }
-    for error in [
-        "intent refused: RecoveryJournalBlocked",
-        "intent refused: RecoveryConflict",
-    ] {
-        let text = remedy(error).unwrap_or("");
-        assert_eq!(
-            (
-                invoke_for_test(Err(error.to_owned())),
-                text.contains("Preserve this store"),
-                text.contains("before retrying"),
-                text.contains("Start the writable mount")
-            ),
-            (ExitCode::FAILURE, true, true, false),
-            "{error}: {text:?}"
-        );
-        cases += 1;
-    }
-    let fresh_instance = "intent refused: IntentFreshInstanceRequired";
-    assert_eq!(
-        remedy(fresh_instance),
-        Some(
-            "Preserve this store; do not delete its overlay area. This run does not hold the writer's grant. Restore service, then run gran recover again with this store; it can still finish an earlier run's release after that release's deadline."
-        )
-    );
-    cases += 1;
     let (success, stderr) = recovery_probe_stderr("recover::tests::recovery_outcome_output_probe");
-    let lines = stderr.lines().collect::<Vec<_>>();
-    assert_eq!((success, lines.len(), lines.first().copied(),
-        lines.get(1).copied(), lines.get(2).is_some_and(|line| line.starts_with(
-            "Preserve this store. Journal recovery is incomplete; inspect the reported reason before retrying.")),
-        lines.get(3).copied(), lines.get(4).is_some_and(|line| line.contains("changes the conflict or head before retrying")),
-        lines.get(5).copied(), lines.get(6).copied()),
-        (true, 7, Some("JournalFinished: Journal recovery completed and the writer row was released. Start the writable mount with this store."),
-            Some("gran recover: intent refused: RecoveryJournalBlocked"), true,
-            Some("gran recover: intent refused: RecoveryConflict"), true,
-            Some("gran recover: intent refused: IntentFreshInstanceRequired"),
-            Some("Preserve this store; do not delete its overlay area. This run does not hold the writer's grant. Restore service, then run gran recover again with this store; it can still finish an earlier run's release after that release's deadline.")), "{stderr}");
-    cases += 4;
-    assert_eq!(cases, 11);
+    assert!(success, "{stderr}");
+    assert_eq!(
+        stderr.lines().collect::<Vec<_>>(),
+        [
+            "JournalFinished: Journal recovery completed and the writer row was released. Start the writable mount with this store.",
+            "gran recover: Recovery could not finish checking or publishing saved work, so keep the store and check the recovery log and disk-loss recovery guide (RecoveryJournalBlocked).",
+            "gran recover: Saved and published changes conflict and the store keeps your saved files, so inspect the conflicting files before trying to resolve them (RecoveryConflict).",
+            "gran recover: The writer selection changed, so inspect the new selection before approving recovery (IntentSelectionChanged).",
+            "gran recover: Recovery could not take control of the writer and the store keeps your saved files, so retry when the server is reachable (IntentFreshInstanceRequired).",
+            "gran recover: GranaryFS could not finish checking or publishing saved work and the store keeps your saved files, so check the disk-loss recovery guide before trying recovery (WritableRecoveryRequired).",
+            "gran recover: The store has a landed commit that still needs local recovery but has no confirmed writer ownership, so keep the store, stop other processes using it and inspect the server's writer selection before approving takeover (RecoveryLandedUnowned).",
+            "gran recover: The saved writer settings differ from this call and the store keeps your saved files, so check the endpoint, TLS pins, credential context and volume against the original settings (IntentCarrierBinding).",
+            "gran recover: A saved request failed verification and the store keeps your saved files, so ask the volume administrator to check the request and publisher keys (IntentPendingSignature).",
+            "gran recover: The saved request and the server's writer selection disagree and the store keeps your saved files, so ask the volume administrator to check the selection (IntentSelectionBinding).",
+            "gran recover: An earlier request still needs to finish and the store keeps your saved files, so try again once the server and store are available (IntentReplayPending).",
+            "gran recover: Recovery could not match a saved publication refusal to the changes it describes and the store keeps your saved files, so ask the volume administrator to inspect them (RefusalReportBoundaryBinding).",
+            "gran recover: Recovery could not confirm the outcome of a saved publication and the store keeps your saved files, so try again once the server is reachable (SyncCommitUnresolved).",
+            "gran recover: Recovery could not confirm the outcome of a saved publication and the store keeps your saved files, so try again once the server is reachable (RecoveryPublicationUnresolved).",
+            "gran recover: Recovery could not find the record for a saved publication and the store keeps your saved files, so restore the matching record if you have it (SyncCommitNotRetained).",
+            "gran recover: GranaryFS cannot safely settle the saved commit state, so keep the store and have the volume administrator inspect the journal and retained publication records (SyncCommitRecoveryRequired).",
+            "gran recover: The publication identity does not match the saved commit state, so keep the store and have the volume administrator inspect the journal and retained publication records (SyncCommitIdentity).",
+            "gran recover: Recovery could not find the record for a saved publication and the store keeps your saved files, so restore the matching record if you have it (RecoveryPublicationMissing).",
+            "gran recover: Recovery could not validate the saved record of file changes and the store keeps your saved files, so ask the volume administrator to check them against a matching intact copy (journal fenced).",
+            "gran recover: The published history no longer reaches the version the saved work was based on and the store keeps your saved files, so ask the volume administrator to check the volume's history (RecoveryStale).",
+            "gran recover: GranaryFS could not read or write the saved work and the store keeps your saved files, so check that its disk is mounted, accessible and has free space before retrying.",
+            "gran recover: Recovery could not verify the published history and the store keeps your saved files, so ask the volume administrator to check the history before retrying (RecoveryRemoteIntegrity: root ancestry mismatch).",
+        ],
+        "{stderr}"
+    );
+    assert_eq!(
+        invoke_for_test(Ok(RecoveryOutcome::NothingOwed)),
+        ExitCode::SUCCESS
+    );
+    for landed_seq in [Some(2), None] {
+        assert_eq!(
+            invoke_for_test(Ok(RecoveryOutcome::Released { landed_seq })),
+            ExitCode::SUCCESS
+        );
+    }
+    assert!(HELP.contains("Use the original store after a crash or lost sync reply."));
 }
 
 #[test]
 fn b5_default_refuses_all_paths() {
     let conflict = "intent refused: RecoveryConflict";
-    assert_eq!(
-        (invoke_for_test(Err(conflict.to_owned())), remedy(conflict)),
-        (
-            ExitCode::from(1),
-            Some(
-                "Preserve this store and inspect the reported collision. Recovery requires a supported resolution that changes the conflict or head before retrying."
-            )
-        )
-    );
+    let (code, stdout) = invoke_capturing_stdout(Err(conflict.to_owned()));
+    assert_eq!(code, ExitCode::FAILURE);
+    assert!(stdout.is_empty());
 }
 
 fn inventory_names() -> Vec<Vec<granary_core::manifest::Name>> {
@@ -394,7 +375,7 @@ fn b5_conflict_reports_incomplete_inventory_output() {
         "{stderr}"
     );
     assert!(
-        lines.contains(&"gran recover: intent refused: RecoveryConflict"),
+        lines.contains(&"gran recover: Saved and published changes conflict and the store keeps your saved files, so inspect the conflicting files before trying to resolve them (RecoveryConflict)."),
         "{stderr}"
     );
 }
@@ -855,18 +836,73 @@ fn b5_guide_fence_skips_a_cut_file_and_checks_its_count() {
 }
 
 #[test]
+/// Exercises recovery completion and named and unnamed refusals through stderr.
 fn recovery_outcome_output_probe() {
     assert_eq!(
         invoke_for_test(Ok(RecoveryOutcome::JournalFinished { base_seq: 7 })),
         ExitCode::SUCCESS
     );
-    for error in [
-        "intent refused: RecoveryJournalBlocked",
-        "intent refused: RecoveryConflict",
-        "intent refused: IntentFreshInstanceRequired",
+    for reason in [
+        "RecoveryJournalBlocked",
+        "RecoveryConflict",
+        "IntentSelectionChanged",
+        "IntentFreshInstanceRequired",
+        "WritableRecoveryRequired",
+        "RecoveryLandedUnowned",
+        "IntentCarrierBinding",
+        "IntentPendingSignature",
+        "IntentSelectionBinding",
+        "IntentReplayPending",
+        "RefusalReportBoundaryBinding",
+        "SyncCommitUnresolved",
+        "RecoveryPublicationUnresolved",
+        "SyncCommitNotRetained",
+        "SyncCommitRecoveryRequired",
+        "SyncCommitIdentity",
+        "RecoveryPublicationMissing",
+        "journal fenced",
+        "RecoveryStale",
     ] {
-        assert_eq!(invoke_for_test(Err(error.to_owned())), ExitCode::FAILURE);
+        assert_eq!(
+            invoke_result(
+                Err(RecoverRunError::Command(
+                    CoordinationError::Refused(reason).into()
+                )),
+                None,
+                LogPaths::Redacted,
+                &mut Vec::new(),
+                None,
+            ),
+            ExitCode::FAILURE
+        );
     }
+    assert_eq!(
+        invoke_result(
+            Err(RecoverRunError::Command(
+                CoordinationError::Overlay(granary_client::OverlayError::Io(
+                    std::io::ErrorKind::PermissionDenied.into()
+                ),)
+                .into()
+            )),
+            None,
+            LogPaths::Redacted,
+            &mut Vec::new(),
+            None,
+        ),
+        ExitCode::FAILURE
+    );
+    assert_eq!(
+        invoke_result(
+            Err(RecoverRunError::Command(
+                granary_client::RecoveryError::RemoteIntegrity("root ancestry mismatch").into()
+            )),
+            None,
+            LogPaths::Redacted,
+            &mut Vec::new(),
+            None,
+        ),
+        ExitCode::FAILURE
+    );
 }
 
 /// Refuses for a blocked journal, then for a grant this run does not hold:
@@ -883,25 +919,69 @@ fn recovery_retry_output_probe() {
         args.acknowledge_takeover = takeover;
         args.acknowledge_resend = resend;
         for error in [
-            "intent refused: RecoveryJournalBlocked",
-            "intent refused: IntentFreshInstanceRequired",
+            RecoverRunError::Command(RecoveryCommandError::JournalBlocked { reason: "release" }),
+            RecoverRunError::Message("intent refused: IntentFreshInstanceRequired".to_owned()),
         ] {
+            let text = error.to_string();
             let code = invoke_result(
-                Err(RecoverRunError::Message(error.to_owned())),
+                Err(error),
                 None,
                 LogPaths::Redacted,
                 &mut Vec::new(),
                 Some(&args),
             );
-            assert_eq!(code, ExitCode::FAILURE, "{error}");
+            assert_eq!(code, ExitCode::FAILURE, "{text}");
         }
     }
 }
 
-/// A blocked journal and a grant this run does not hold each name the cause,
-/// say that the release can still finish, and end with the command that tries
-/// again. The command keeps this call's values and leaves its consent out; only
-/// a call that gave consent is reminded of it.
+/// Exercises typed saved-evidence refusals with the actual recovery renderer.
+#[test]
+fn recovery_damaged_evidence_output_probe() {
+    use granary_client::{OverlayError, SelectedProofError};
+
+    let args = parse(&arguments(), &|_| None).unwrap();
+    for error in [
+        RecoveryCommandError::JournalBlocked {
+            reason: "selected-root-damaged",
+        },
+        RecoveryCommandError::Coordination(CoordinationError::Overlay(
+            OverlayError::ContentCorrupt,
+        )),
+        RecoveryCommandError::Coordination(CoordinationError::Overlay(
+            OverlayError::SelectedProof(SelectedProofError::Damaged),
+        )),
+    ] {
+        assert_eq!(
+            invoke_result(
+                Err(RecoverRunError::Command(error)),
+                None,
+                LogPaths::Redacted,
+                &mut Vec::new(),
+                Some(&args),
+            ),
+            ExitCode::FAILURE
+        );
+    }
+}
+
+/// Damaged evidence prints its guide reason and never appends a retry.
+#[test]
+fn recovery_damaged_evidence_does_not_offer_a_retry() {
+    let (success, stderr) =
+        recovery_probe_stderr("recover::tests::recovery_damaged_evidence_output_probe");
+    assert!(success, "{stderr}");
+    assert_eq!(
+        stderr.lines().collect::<Vec<_>>(),
+        [
+            "gran recover: Recovery could not verify the saved evidence, so keep the store and have the volume administrator inspect it (RecoveryJournalBlocked: selected-root-damaged).",
+            "gran recover: Recovery could not verify the saved evidence, so keep the store and have the volume administrator inspect it (WritableRecoveryRequired).",
+            "gran recover: Recovery could not verify the saved evidence, so keep the store and have the volume administrator inspect it (selected-root-damaged).",
+        ]
+    );
+}
+
+/// Recovery retries keep this call's values and leave consent out.
 #[test]
 fn recovery_release_refusals_end_with_the_retry() {
     let (success, stderr) = recovery_probe_stderr("recover::tests::recovery_retry_output_probe");
@@ -909,25 +989,11 @@ fn recovery_release_refusals_end_with_the_retry() {
     let mut lines = stderr.lines();
     let args = parse(&arguments(), &|_| None).unwrap();
     for consent in [false, true, true] {
-        for (refusal, cause) in [
-            (
-                "gran recover: intent refused: RecoveryJournalBlocked",
-                "Journal recovery is incomplete",
-            ),
-            (
-                "gran recover: intent refused: IntentFreshInstanceRequired",
-                "This run does not hold the writer's grant.",
-            ),
+        for sentence in [
+            "gran recover: Recovery could not confirm that the writer was released, so retry when the server is reachable (RecoveryJournalBlocked: release).",
+            "gran recover: Recovery could not take control of the writer and the store keeps your saved files, so retry when the server is reachable (IntentFreshInstanceRequired).",
         ] {
-            assert_eq!(lines.next(), Some(refusal), "{stderr}");
-            let remedy = lines.next().unwrap();
-            assert!(remedy.contains(cause), "{stderr}");
-            assert!(
-                remedy.to_lowercase().contains("restore service"),
-                "{stderr}"
-            );
-            assert!(remedy.contains("can still finish"), "{stderr}");
-            assert!(!remedy.contains("No in-place repair"), "{stderr}");
+            assert_eq!(lines.next(), Some(sentence), "{stderr}");
             if consent {
                 assert_eq!(
                     lines.next(),
@@ -1126,97 +1192,120 @@ fn recovery_nothing_owed_probe() {
     );
 }
 
+/// A pending report keeps the completion line and prints a retry when it can help.
 #[test]
 fn recovery_pending_reports_preserve_completion_and_retry() {
     let (success, stderr) = recovery_probe_stderr("recover::tests::recovery_pending_reports_probe");
-    assert_eq!(
-        (success, stderr.lines().collect::<Vec<_>>()),
+    assert!(success, "{stderr}");
+    let args = parse(&arguments(), &|_| None).unwrap();
+    let mut lines = stderr.lines();
+    for (reason, sentence, can_retry) in [
         (
+            "stderr write failed",
+            "Recovery could not write a saved report and the store keeps your saved files, so retry with writable standard error.",
             true,
-            vec![
-                "JournalFinished: Journal recovery completed and the writer row was released.",
-                "gran recover: archived publication refusal reports pending: stderr write failed",
-                "Retry gran recover with writable stderr.",
-            ],
         ),
-        "{stderr}"
-    );
+        (
+            "report acknowledgement failed",
+            "Recovery could not record that it delivered a saved report and the store keeps your saved files, so retry once the store can be written.",
+            true,
+        ),
+        (
+            "refused boundary still open",
+            "Recovery cannot report a saved refusal while the publication still needs local cleanup and the store keeps your saved files, so ask the volume administrator to inspect them.",
+            false,
+        ),
+        (
+            "report evidence unavailable",
+            "Recovery could not check the files needed for a saved report and the store keeps your saved files, so check that the original disk and its saved files are accessible before retrying.",
+            true,
+        ),
+    ] {
+        assert_eq!(
+            lines.next(),
+            Some("JournalFinished: Journal recovery completed and the writer row was released."),
+            "{stderr}"
+        );
+        assert_eq!(
+            lines.next(),
+            Some(
+                format!(
+                    "gran recover: {} (WritableRefusalReportsPending: {reason}).",
+                    sentence.trim_end_matches('.')
+                )
+                .as_str()
+            ),
+            "{stderr}"
+        );
+        if can_retry {
+            let retry = parse(
+                &terminal::shell_command_args(lines.next().unwrap(), "recover"),
+                &|_| None,
+            )
+            .unwrap();
+            assert_eq!(retry.store_dir, args.store_dir);
+            assert_eq!(retry.writer, args.writer);
+            assert_eq!(retry.acknowledge_takeover, None);
+        }
+    }
+    assert_eq!(lines.next(), None, "{stderr}");
 }
 
+/// Emits report failures after completing the journal.
 #[test]
 fn recovery_pending_reports_probe() {
     let mut stdout = Vec::new();
-    assert_eq!(
-        invoke_result(
-            Ok(RecoveryOutcome::JournalFinished { base_seq: 7 }),
-            Some("stderr write failed"),
-            LogPaths::Redacted,
-            &mut stdout,
-            None,
-        ),
-        ExitCode::FAILURE
-    );
+    let mut args = parse(&arguments(), &|_| None).unwrap();
+    args.acknowledge_takeover = Some(args.writer);
+    for reason in [
+        "stderr write failed",
+        "report acknowledgement failed",
+        "refused boundary still open",
+        "report evidence unavailable",
+    ] {
+        assert_eq!(
+            invoke_result(
+                Ok(RecoveryOutcome::JournalFinished { base_seq: 7 }),
+                Some(reason),
+                LogPaths::Redacted,
+                &mut stdout,
+                Some(&args),
+            ),
+            ExitCode::FAILURE
+        );
+    }
     assert!(stdout.is_empty());
 }
 
-#[test]
-fn archived_unresolved_remedy_never_offers_resend() {
-    let mut cases = 0;
-    for error in [
-        "intent refused: RecoveryArchivedUnresolved",
-        "intent refused: RecoveryUnresolved",
-        "intent refused: Unknown",
-    ] {
-        let actual = remedy(error);
-        let checks = actual.map(|text| {
-            (
-                text.contains("--acknowledge-resend"),
-                text.contains("<old-store>"),
-                text.contains("gran cat"),
-                text.contains("<fresh-store>"),
-                text.contains("--foreground"),
-            )
-        });
-        assert_eq!(
-            checks,
-            match cases {
-                0 => Some((false, true, true, true, false)),
-                1 => Some((true, false, false, false, false)),
-                _ => None,
-            },
-            "{error}: {actual:?}"
-        );
-        cases += 1;
-    }
-    assert_eq!(cases, 3);
-}
-
+/// Checks the next steps for an archive whose outcome is known or still uncertain.
 #[test]
 fn archived_landing_remedies_preserve_evidence_and_require_a_trusted_chain() {
-    let mut cases = 0;
-    for (error, integrity) in [
-        ("intent refused: RecoveryArchivedLanded", false),
+    for (error, sentence) in [
+        (
+            "intent refused: RecoveryArchivedLanded",
+            "An archived publication was found in the published history and the store keeps your saved files, so stop processes using the volume and follow the archived-store instructions in the disk-loss recovery guide (RecoveryArchivedLanded).",
+        ),
+        (
+            "intent refused: RecoveryArchivedUnresolved",
+            "The outcome of an archived publication is still unknown and the store keeps your saved files, so stop processes using the volume and follow the archived-store instructions in the disk-loss recovery guide (RecoveryArchivedUnresolved).",
+        ),
         (
             "RecoveryRemoteIntegrity: archived non-landing contradicted",
-            true,
+            "The published history contradicts a saved publication outcome and the store keeps your saved files, so keep the volume read-only and ask the volume administrator to verify the history (RecoveryRemoteIntegrity: archived non-landing contradicted).",
         ),
     ] {
-        let actual = remedy(error).unwrap_or("");
-        assert!(actual.contains("--cache-dir <fresh-cache>."), "{actual}");
         assert_eq!(
-            (
-                actual.contains("<old-store>"),
-                actual.contains("gran cat"),
-                actual.contains("<fresh-store>"),
-                actual.contains("--acknowledge-resend"),
-                actual.contains("administrator")
-            ),
-            (true, true, true, false, integrity),
-            "{error}: {actual:?}"
+            terminal::recovery_remedy(error, None)
+                .map(|(sentence, _)| sentence)
+                .as_deref(),
+            Some(sentence),
+            "{error}"
         );
-        cases += 1;
     }
-    assert_eq!(cases, 2);
+    assert_eq!(
+        terminal::recovery_remedy("intent refused: Unknown", None).map(|(sentence, _)| sentence),
+        None
+    );
 }
 
 #[test]
@@ -1251,7 +1340,9 @@ fn archived_recovery_refusals_exit_one_with_their_remedy() {
         assert_eq!(
             (
                 invoke_for_test(Err(error.to_owned())),
-                remedy(error).is_some()
+                terminal::recovery_remedy(error, None)
+                    .map(|(sentence, _)| sentence)
+                    .is_some()
             ),
             (ExitCode::FAILURE, true),
             "{error}"
@@ -1270,22 +1361,29 @@ fn the_resend_remedy_distinguishes_an_attempt_from_a_probe_without_a_send() {
         "RecoveryResendPending",
         "RecoveryResendInvalidAnswer",
     ] {
-        let actual = remedy(&format!("intent refused: {name}"));
+        let actual = terminal::recovery_remedy(&format!("intent refused: {name}"), None)
+            .map(|(sentence, _)| sentence);
         assert_eq!(
             actual,
-            Some(
-                "one exact resend was sent; inspect its retained answer and fence before deciding what to do next"
-            ),
+            Some(format!(
+                "Recovery tried sending the saved publication again and its outcome is still unsettled and the store keeps your saved files, so check the publication's outcome before deciding whether to try again ({name})."
+            )),
             "{name}"
         );
         cases += 1;
     }
-    assert!(
-        remedy("intent refused: RecoveryUnresolved")
-            .unwrap()
-            .contains("--acknowledge-resend")
+    assert_eq!(
+        terminal::recovery_remedy("intent refused: RecoveryUnresolved", None)
+            .map(|(sentence, _)| sentence),
+        Some(
+            "The outcome of a saved publication is still unknown, so keep the store and follow the unresolved-publication instructions in the disk-loss recovery guide before approving another send (RecoveryUnresolved).".to_owned()
+        ),
     );
-    assert_eq!(remedy("intent refused: RecoveryResendCandidate"), None);
+    assert_eq!(
+        terminal::recovery_remedy("intent refused: RecoveryResendCandidate", None)
+            .map(|(sentence, _)| sentence),
+        None
+    );
     assert_eq!(cases, 4);
 }
 
@@ -1295,7 +1393,7 @@ fn unpublished_commit_prints_the_id_and_retry_command() {
     let (success, stderr) = recovery_probe_stderr("recover::tests::unpublished_commit_probe");
     assert!(success, "{stderr}");
     let refusal = concat!(
-        "gran recover: archived publication refusal reports pending: report pending\n",
+        "gran recover: Recovery could not check the files needed for a saved report and the store keeps your saved files, so check that the original disk and its saved files are accessible before retrying (WritableRefusalReportsPending: report pending).\n",
         "gran recover: RecoveryUnpublishedCommit: the saved commit 000102030405060708090a0b0c0d0e0f ",
         "was not published, and no mount journal in this store holds its changes.\n",
         "Preserve this store. To recover only the registered version, use a new store directory and approve writer takeover. ",
@@ -1825,7 +1923,7 @@ fn recovery_refuses_a_store_with_overlay_data_and_a_lost_or_damaged_marker() {
     }
 }
 
-/// An established store gets the ordinary writer-open preparation without consent.
+/// The CLI locks an established store without repairing it before recovery admission.
 #[test]
 fn unacknowledged_recovery_repairs_and_sweeps_the_store() {
     let scratch = crate::tests::ScratchDir::new();
@@ -1853,18 +1951,22 @@ fn unacknowledged_recovery_repairs_and_sweeps_the_store() {
             "staged" => std::fs::write(&staged, b"orphan staging").unwrap(),
             _ => {}
         }
-        let result = local(&args, euid).map(|opened| opened.is_some());
+        let opened = local(&args, euid);
         let mode = std::fs::metadata(&lock)
             .ok()
             .map(|m| m.permissions().mode() & 0o777);
-        let swept = std::fs::symlink_metadata(&staged)
-            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
-        if !matches!(result, Ok(true))
-            || mode != Some(0o600)
-            || !std::fs::read(&lock).is_ok_and(|bytes| bytes.is_empty())
-            || !swept
+        let kept = std::fs::read(&staged).is_ok_and(|bytes| bytes == b"orphan staging");
+        let (expected_mode, expected_lock): (_, &[u8]) = if case == "public-lock" {
+            (0o644, b"old lock contents")
+        } else {
+            (0o600, b"")
+        };
+        if !matches!(opened, Ok(Some(_)))
+            || mode != Some(expected_mode)
+            || !std::fs::read(&lock).is_ok_and(|bytes| bytes == expected_lock)
+            || kept != (case == "staged")
         {
-            failures.push((case, result, mode, swept));
+            failures.push((case, opened.map(|store| store.is_some()), mode, kept));
         }
     }
     assert!(failures.is_empty(), "{failures:?}");
@@ -1952,7 +2054,7 @@ fn recovery_replaced_store_retry_ends_stderr() {
     let (success, stderr) =
         recovery_probe_stderr("recover::tests::recovery_replaced_store_pending_reports_probe");
     assert!(success, "{stderr}");
-    assert!(stderr.contains("archived publication refusal reports pending: report store busy"));
+    assert!(stderr.contains("Another process is using the store or delivering a saved report and the store keeps your saved files, so retry when that process finishes (WritableRefusalReportsPending: report store busy)."));
     let operands = terminal::shell_command_args(&stderr, "recover");
     let retry = parse(&operands, &|_| None).unwrap();
     assert_eq!(retry.store_dir, Path::new("store"));
@@ -2026,8 +2128,8 @@ fn recovery_retry_uses_the_recorded_context() {
         )
     };
     let refusal = format!(
-        "gran recover: WritableStoreScopeDiffers: the store {} has a local state directory for volume v \
-         under another endpoint or credential context.",
+        "gran recover: The store {} has a local state directory for volume v \
+         under another endpoint or credential context (WritableStoreScopeDiffers).",
         args.store_dir.display(),
     );
     let error = scope_error(Some(recorded.clone()));
@@ -2048,7 +2150,9 @@ fn recovery_retry_uses_the_recorded_context() {
     let replaced_diagnostic = replaced.store_diagnostic(&args).unwrap();
     assert_eq!(
         replaced_diagnostic.lines().rev().nth(1),
-        Some("Mount the disk with the store first.")
+        Some(
+            "gran recover: GranaryFS stopped because the store directory changed while it was in use, so mount the disk with the original store before retrying (WritableStoreReplaced)."
+        )
     );
     for (diagnostic, scope) in [(&diagnostic, &recorded), (&replaced_diagnostic, &requested)] {
         let (flags, words) = terminal::shell_command(diagnostic, "recover");

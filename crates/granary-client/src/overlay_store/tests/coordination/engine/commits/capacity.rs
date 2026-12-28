@@ -444,9 +444,10 @@ async fn full_overlay_commit_reports_named_capacity_bytes_and_not_io() {
         "before={before:?}, capacity={capacity:?}, events={events}"
     );
     let capacity = capacity.unwrap();
+    // The carrier includes the prepared Register's epoch and generation.
     assert!(
         capacity.contains(
-            "\"reason\":\"OverlayCapacityExhausted\",\"cap\":134217728,\"charged\":96624009,\"reserved\":33814682,\"captured\":34180,\"needed\":98685463"
+            "\"reason\":\"OverlayCapacityExhausted\",\"cap\":134217728,\"charged\":96624025,\"reserved\":33814682,\"captured\":34180,\"needed\":98685463"
         ),
         "wrong capacity fields: {capacity}"
     );

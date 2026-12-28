@@ -413,6 +413,7 @@ pub struct JournalState {
     landed: Option<(u64, [u8; 16], GrainId, u64, bool)>,
     disposition: Option<super::ResidualDisposition>,
     base_seq: u64,
+    prefix: Box<blake3::Hasher>,
     receipt_generation: u64,
     next_seq: u64,
     next_stage_id: u64,
@@ -427,10 +428,14 @@ impl JournalState {
     /// The state of an empty journal with this header.
     #[must_use]
     pub fn new(header: &JournalHeader) -> Self {
+        let mut prefix = blake3::Hasher::new_derive_key("granary overlay journal prefix v1");
+        prefix.update(&header.base_root.to_bytes());
+        prefix.update(&header.base_seq.to_be_bytes());
         Self {
             landed: None,
             disposition: None,
             base_seq: header.base_seq,
+            prefix: Box::new(prefix),
             receipt_generation: header.receipt_generation,
             next_seq: 1,
             next_stage_id: header.next_stage_id,
@@ -439,6 +444,48 @@ impl JournalState {
             highest_generation: header.receipt_generation,
             stages: BTreeMap::new(),
             open_boundaries: BTreeMap::new(),
+        }
+    }
+
+    /// Returns the digest of the base and the canonical frames scanned or
+    /// appended with [`Self::encode_and_admit`]. Value-only admission leaves it unchanged.
+    #[must_use]
+    pub fn prefix_digest(&self) -> [u8; 32] {
+        *self.prefix.finalize().as_bytes()
+    }
+
+    /// Encodes the next frame and adds it to the value state and prefix digest.
+    ///
+    /// # Errors
+    /// The record cannot be encoded or breaks a value rule.
+    pub fn encode_and_admit(
+        &mut self,
+        header: &JournalHeader,
+        record: &Record,
+    ) -> Result<Vec<u8>, EncodeError> {
+        self.encode_and_admit_checked(&header.check(), record)
+    }
+
+    /// Encodes and admits the next frame against a precomputed header check.
+    fn encode_and_admit_checked(
+        &mut self,
+        header_check: &[u8; CHECK_LEN],
+        record: &Record,
+    ) -> Result<Vec<u8>, EncodeError> {
+        let index = usize::try_from(self.next_seq.saturating_sub(1)).unwrap_or(usize::MAX);
+        let frame = encode_record_checked(header_check, self.next_seq, record)
+            .map_err(|error| EncodeError::Record { index, error })?;
+        self.admit(record)
+            .map_err(|error| EncodeError::Value { index, error })?;
+        self.include_frame(&frame);
+        Ok(frame)
+    }
+
+    /// Includes the length, kind, sequence and canonical payload of a complete frame.
+    fn include_frame(&mut self, frame: &[u8]) {
+        // The trailing check binds the frame to the physical header.
+        if let Some((canonical, _)) = frame.split_last_chunk::<CHECK_LEN>() {
+            self.prefix.update(canonical);
         }
     }
 
@@ -903,12 +950,8 @@ pub fn encode_journal(header: &JournalHeader, records: &[Record]) -> Result<Vec<
     let mut out = header.encode().map_err(EncodeError::Header)?;
     let header_check = header.check();
     let mut state = JournalState::new(header);
-    for (index, record) in records.iter().enumerate() {
-        let frame = encode_record_checked(&header_check, state.next_seq(), record)
-            .map_err(|error| EncodeError::Record { index, error })?;
-        state
-            .admit(record)
-            .map_err(|error| EncodeError::Value { index, error })?;
+    for record in records {
+        let frame = state.encode_and_admit_checked(&header_check, record)?;
         out.extend_from_slice(&frame);
         if out.len() > JOURNAL_MAX {
             return Err(EncodeError::TooLarge { len: out.len() });
@@ -1095,16 +1138,17 @@ impl JournalScan {
     }
 }
 
-enum Frame {
+enum Frame<'a> {
     /// A believable frame: its total length and its record.
-    Record(usize, Record),
+    Record(&'a [u8], Record),
     /// A frame that cannot be believed yet: a tear unless a witness follows.
     Torn(TornCause),
     /// A check-valid frame that is impossible.
     Impossible(FenceReason),
 }
 
-fn read_frame(header_check: &[u8; CHECK_LEN], rest: &[u8], expected_seq: u64) -> Frame {
+/// Checks frame integrity, sequence and canonical payload before returning the frame.
+fn read_frame<'a>(header_check: &[u8; CHECK_LEN], rest: &'a [u8], expected_seq: u64) -> Frame<'a> {
     let Some(len_bytes) = rest.first_chunk::<4>() else {
         return Frame::Torn(TornCause::ShortLength);
     };
@@ -1144,7 +1188,7 @@ fn read_frame(header_check: &[u8; CHECK_LEN], rest: &[u8], expected_seq: u64) ->
         });
     }
     match Record::decode_payload(kind, payload) {
-        Ok(record) => Frame::Record(total, record),
+        Ok(record) => Frame::Record(frame, record),
         Err(RecordError::UnknownKind { kind }) => {
             Frame::Impossible(FenceReason::UnknownKind { kind })
         }
@@ -1241,8 +1285,21 @@ pub fn scan_journal(bytes: &[u8]) -> Result<JournalScan, Fence> {
 /// The same [`Fence`] as [`scan_journal`].
 pub fn scan_journal_with(
     bytes: &[u8],
-    mut visit: impl FnMut(u64, &Record),
+    visit: impl FnMut(u64, &Record),
 ) -> Result<JournalScan, Fence> {
+    scan_journal_with_prefix(bytes, None, visit).map(|(scan, _)| scan)
+}
+
+/// Scans admitted records and snapshots the digest at one requested sequence.
+/// A sequence beyond the admitted frames has no digest.
+///
+/// # Errors
+/// The same fences as [`scan_journal_with`].
+pub fn scan_journal_with_prefix(
+    bytes: &[u8],
+    through_seq: Option<u64>,
+    mut visit: impl FnMut(u64, &Record),
+) -> Result<(JournalScan, Option<[u8; 32]>), Fence> {
     if bytes.len() > JOURNAL_MAX {
         return Err(Fence {
             offset: 0,
@@ -1258,25 +1315,34 @@ pub fn scan_journal_with(
         })?;
     let header_check = header.check();
     let mut state = JournalState::new(&header);
+    let mut digest = (through_seq == Some(0)).then(|| state.prefix_digest());
     let mut offset = JOURNAL_HEADER_LEN;
     loop {
         let rest = bytes.get(offset..).unwrap_or(&[]);
         if rest.is_empty() {
-            return Ok(JournalScan {
-                header,
-                valid_len: offset,
-                end: JournalEnd::Clean,
-                state,
-            });
+            return Ok((
+                JournalScan {
+                    header,
+                    valid_len: offset,
+                    end: JournalEnd::Clean,
+                    state,
+                },
+                digest,
+            ));
         }
         match read_frame(&header_check, rest, state.next_seq()) {
-            Frame::Record(total, record) => {
+            Frame::Record(frame, record) => {
                 state.admit(&record).map_err(|e| Fence {
                     offset,
                     reason: FenceReason::Value(e),
                 })?;
-                visit(state.next_seq().saturating_sub(1), &record);
-                offset = offset.saturating_add(total);
+                state.include_frame(frame);
+                let seq = state.next_seq().saturating_sub(1);
+                if through_seq == Some(seq) {
+                    digest = Some(state.prefix_digest());
+                }
+                visit(seq, &record);
+                offset = offset.saturating_add(frame.len());
             }
             Frame::Impossible(reason) => return Err(Fence { offset, reason }),
             Frame::Torn(cause) => {
@@ -1289,12 +1355,15 @@ pub fn scan_journal_with(
                         reason: FenceReason::MidFileDamage { cause, witness },
                     });
                 }
-                return Ok(JournalScan {
-                    header,
-                    valid_len: offset,
-                    end: JournalEnd::Torn(cause),
-                    state,
-                });
+                return Ok((
+                    JournalScan {
+                        header,
+                        valid_len: offset,
+                        end: JournalEnd::Torn(cause),
+                        state,
+                    },
+                    digest,
+                ));
             }
         }
     }

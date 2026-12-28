@@ -9,6 +9,43 @@ use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
+/// Startup carries journal reasons to the mount diagnostic.
+#[test]
+fn finish_preserves_journal_refusal_reasons() {
+    for blocked in [
+        "publication-answer",
+        "release",
+        "selected-root-content-missing",
+        "selected-root-content-damaged",
+        "selected-root-damaged",
+        "selected-root-other-history",
+        "selected-root-no-matching-request",
+        "selected-root-no-journal-prefix",
+        "selected-root-not-proved-published",
+    ] {
+        let error = super::finish::finish_error(
+            CoordinationError::Refused("WritableRecoveryRequired").into(),
+            [0; 16],
+            true,
+            Some(blocked),
+        );
+        assert!(
+            matches!(error, WritableStartError::RefusedBecause { ref reason, .. } if reason == blocked),
+            "{blocked}: {error:?}"
+        );
+    }
+    let error = super::finish::finish_error(
+        CoordinationError::Refused("WritableRecoveryRequired").into(),
+        [0; 16],
+        true,
+        Some("namespace"),
+    );
+    assert!(matches!(
+        error,
+        WritableStartError::Coordination(CoordinationError::Refused("WritableRecoveryRequired"))
+    ));
+}
+
 #[test]
 fn mount_preflight_refuses_empty_mountinfo() {
     assert!(matches!(

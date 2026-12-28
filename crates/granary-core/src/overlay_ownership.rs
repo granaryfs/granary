@@ -3,6 +3,9 @@
 
 //! Bounded canonical ownership snapshots.
 
+mod progress;
+pub use progress::{OverlayProgress, PROGRESS_MAX_BYTES};
+
 use crate::encoding::Cursor;
 use crate::hash::GrainId;
 use crate::intent::{self, Receipt, ReceiptState, Reply, Verdict};
@@ -14,7 +17,7 @@ pub const REPLACEMENT_RESERVE: u64 = 33_554_432;
 pub const MAX_PENDING: usize = 128;
 pub const MAX_REFUSAL_REPORTS: usize = 64;
 pub const CONTEXT_MAX: usize = 4096;
-// Both carrier versions use the same derivation context. The payload includes the version.
+// The payload includes the version.
 pub const CHECK_CONTEXT: &str = "granary overlay ownership v1";
 const REFUSAL_REPORT_BYTES: usize = 16 + 32 + 1;
 /// Upper bound on the layout, including maximum fields of all reserved slots.
@@ -37,13 +40,15 @@ pub const MAX_LAYOUT_BYTES: usize = 12
     + 125
     + 2 * (4 + 92 + 4 + 65536)
     + 8
+    + 32
+    + 16
     + 4
     + 16384
     + 1
     + 4
     + 92
     + 2
-    + 128 * (42 + 65594 + 4096 + 125)
+    + 128 * (42 + 65594 + 4096 + 125 + 40)
     + (42 + 94 + 4096 + 125)
     + (42 + 58 + 4096 + 125)
     + 2
@@ -110,6 +115,23 @@ pub enum Operation {
     Release = 3,
 }
 
+/// The canonical journal history covered by a flushed file seal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JournalPrefix {
+    /// Sequence of the last record in the seal's prefix, or zero for an empty journal.
+    pub through_seq: u64,
+    /// Digest of the base and canonical frames through `through_seq`.
+    pub prefix_digest: [u8; 32],
+}
+
+/// Identifies the Register that originally supplied a selected root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegistrationIdentity {
+    pub epoch: u64,
+    pub instance: [u8; 16],
+    pub generation: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pending {
     pub operation: Operation,
@@ -118,6 +140,8 @@ pub struct Pending {
     /// This Register was prepared to refresh an already landed commit.
     /// Stored with its request so cancellation cannot erase its provenance.
     pub landing: bool,
+    /// Retained with a Register prepared from a flushed file seal.
+    pub journal_prefix: Option<JournalPrefix>,
     pub first: u64,
     pub expires: u64,
     pub eligible: u64,
@@ -176,6 +200,8 @@ pub struct Carrier {
     pub cursor: u64,
     pub allocated: u64,
     pub sent: u64,
+    /// The newest locally prepared Register or the arm inherited on disk-loss adoption.
+    pub prepared_register: Option<(u64, u64)>,
     pub handshake: Vec<u8>,
     pub grant: Vec<u8>,
     pub current: Vec<u8>,
@@ -183,12 +209,14 @@ pub struct Carrier {
     pub selected: Vec<u8>,
     pub selected_root: Vec<u8>,
     pub selected_cursor: u64,
+    /// Original registration identity carried by conditional succession.
+    pub selection_origin: Option<RegistrationIdentity>,
     pub consent: Vec<u8>,
     pub fence: u8,
     pub fence_evidence: Vec<u8>,
     pub pending: Vec<Pending>,
-    /// Version 2 stores reports in strictly increasing publication ID order,
-    /// bound to this carrier's scope, volume and writer. `None` is version 1.
+    /// The format-2 field or its flagged format-3 equivalent. Reports are
+    /// bound to this carrier and sorted by publication ID.
     pub refusal_reports: Option<Vec<RefusalReport>>,
 }
 
@@ -258,6 +286,7 @@ impl Carrier {
         }
         let current = snapshot(&self.current, &self.root, self)?;
         let selected = snapshot(&self.selected, &self.selected_root, self)?;
+        self.validate_registrations(selected)?;
         if matches!(
             self.phase,
             Phase::OwnedStart | Phase::Serving | Phase::Releasing | Phase::Released
@@ -310,6 +339,31 @@ impl Carrier {
         Ok(())
     }
 
+    /// Checks the newest prepared registration and the origin of the selected one.
+    fn validate_registrations(&self, selected: Option<Receipt>) -> Result<(), Error> {
+        require(
+            self.prepared_register.is_none_or(|(epoch, generation)| {
+                epoch != 0
+                    && generation != 0
+                    && (generation <= self.sent || !self.consent.is_empty())
+            }),
+            "prepared register",
+        )?;
+        require(
+            self.selection_origin.is_none_or(|origin| {
+                selected.is_some_and(|selected| {
+                    origin.epoch != 0
+                        && origin.epoch <= selected.epoch
+                        && origin.generation == selected.generation
+                        && (origin.epoch < selected.epoch || origin.instance == selected.instance)
+                        && matches!(selected.state, ReceiptState::Live { .. })
+                })
+            }),
+            "selection origin",
+        )
+    }
+
+    /// Validates retained request bounds, ordering, and carrier bindings.
     fn validate_pending(&self) -> Result<(), Error> {
         require(self.pending.len() <= MAX_PENDING + 2, "pending count")?;
         let mut previous = None;
@@ -331,6 +385,10 @@ impl Carrier {
             require(
                 p.first <= p.eligible && p.eligible <= p.expires,
                 "retry interval",
+            )?;
+            require(
+                p.journal_prefix.is_none() || (p.operation == Operation::Register && !p.landing),
+                "journal prefix operation",
             )?;
             let g = p.generation()?;
             let key = (p.operation, g);
@@ -452,14 +510,24 @@ fn byte(c: &mut Cursor<'_>) -> Result<u8, Error> {
     c.u8().map_err(|_| Error("truncated"))
 }
 
+/// Encodes the canonical ownership carrier using the oldest sufficient version.
 /// # Errors
 /// Invalid value relations or a file exceeding its whole-file budget.
 pub fn encode(c: &Carrier) -> Result<Vec<u8>, Error> {
     c.validate()?;
     let mut out = b"GRNOVOWN".to_vec();
-    let version = if c.refusal_reports.is_some() { 2u16 } else { 1 };
+    let identity_flags = (u16::from(c.selection_origin.is_some()) << 1)
+        | (u16::from(c.prepared_register.is_some()) << 2);
+    let version = if identity_flags != 0 || c.pending.iter().any(|p| p.journal_prefix.is_some()) {
+        3u16
+    } else if c.refusal_reports.is_some() {
+        2
+    } else {
+        1
+    };
     out.extend_from_slice(&version.to_be_bytes());
-    out.extend_from_slice(&0u16.to_be_bytes());
+    let flags = u16::from(version == 3 && c.refusal_reports.is_some()) | identity_flags;
+    out.extend_from_slice(&flags.to_be_bytes());
     put(&mut out, &c.scope.authority_base)?;
     put(&mut out, &c.scope.credential_context)?;
     out.push(u8::try_from(c.scope.pins.len()).map_err(|_| Error("pins"))?);
@@ -485,6 +553,15 @@ pub fn encode(c: &Carrier) -> Result<Vec<u8>, Error> {
         put(&mut out, b)?;
     }
     out.extend_from_slice(&c.selected_cursor.to_be_bytes());
+    if let Some(origin) = c.selection_origin {
+        out.extend_from_slice(&origin.epoch.to_be_bytes());
+        out.extend_from_slice(&origin.instance);
+        out.extend_from_slice(&origin.generation.to_be_bytes());
+    }
+    if let Some((epoch, generation)) = c.prepared_register {
+        out.extend_from_slice(&epoch.to_be_bytes());
+        out.extend_from_slice(&generation.to_be_bytes());
+    }
     put(&mut out, &c.consent)?;
     out.push(c.fence);
     put(&mut out, &c.fence_evidence)?;
@@ -501,8 +578,17 @@ pub fn encode(c: &Carrier) -> Result<Vec<u8>, Error> {
             out.extend_from_slice(&n.to_be_bytes());
         }
         out.extend_from_slice(&p.attempts.to_be_bytes());
-        out.push(u8::from(p.terminal) | (u8::from(p.answered) << 1) | (u8::from(p.landing) << 2));
+        out.push(
+            u8::from(p.terminal)
+                | (u8::from(p.answered) << 1)
+                | (u8::from(p.landing) << 2)
+                | (u8::from(p.journal_prefix.is_some()) << 3),
+        );
         put(&mut out, &p.answer)?;
+        if let Some(prefix) = p.journal_prefix {
+            out.extend_from_slice(&prefix.through_seq.to_be_bytes());
+            out.extend_from_slice(&prefix.prefix_digest);
+        }
     }
     if let Some(reports) = &c.refusal_reports {
         out.extend_from_slice(
@@ -522,6 +608,7 @@ pub fn encode(c: &Carrier) -> Result<Vec<u8>, Error> {
     Ok(out)
 }
 
+/// Decodes and validates a checksummed ownership carrier.
 /// # Errors
 /// Oversize, truncated, unsupported, noncanonical or internally inconsistent bytes.
 pub fn decode(bytes: &[u8]) -> Result<Carrier, Error> {
@@ -535,8 +622,10 @@ pub fn decode(bytes: &[u8]) -> Result<Carrier, Error> {
     let mut c = Cursor::new(payload);
     require(array::<8>(&mut c)? == *b"GRNOVOWN", "magic")?;
     let version = c.u16().map_err(|_| Error("truncated"))?;
-    require(matches!(version, 1 | 2), "version")?;
-    require(c.u16().map_err(|_| Error("truncated"))? == 0, "flags")?;
+    require(matches!(version, 1..=3), "version")?;
+    let flags = c.u16().map_err(|_| Error("truncated"))?;
+    let has_prefix = version == 3;
+    require(flags <= if has_prefix { 7 } else { 0 }, "flags")?;
     let authority_base = blob(&mut c, 8192)?.to_vec();
     let credential_context = blob(&mut c, 255)?.to_vec();
     let count = byte(&mut c)?;
@@ -549,16 +638,7 @@ pub fn decode(bytes: &[u8]) -> Result<Carrier, Error> {
     let writer = array(&mut c)?;
     let instance = array(&mut c)?;
     let revision = tick(&mut c)?;
-    let phase = match byte(&mut c)? {
-        0 => Phase::Unowned,
-        1 => Phase::Handshake,
-        2 => Phase::OwnedStart,
-        3 => Phase::Serving,
-        4 => Phase::Releasing,
-        5 => Phase::Released,
-        6 => Phase::Fenced,
-        _ => return Err(Error("phase")),
-    };
+    let phase = decode_phase(byte(&mut c)?)?;
     let cursor = tick(&mut c)?;
     let allocated = tick(&mut c)?;
     let sent = tick(&mut c)?;
@@ -569,11 +649,29 @@ pub fn decode(bytes: &[u8]) -> Result<Carrier, Error> {
     let selected = blob(&mut c, 92)?.to_vec();
     let selected_root = blob(&mut c, 65536)?.to_vec();
     let selected_cursor = tick(&mut c)?;
+    let selection_origin = if flags & 2 != 0 {
+        Some(RegistrationIdentity {
+            epoch: tick(&mut c)?,
+            instance: array(&mut c)?,
+            generation: tick(&mut c)?,
+        })
+    } else {
+        None
+    };
+    let prepared_register = if flags & 4 != 0 {
+        Some((tick(&mut c)?, tick(&mut c)?))
+    } else {
+        None
+    };
     let consent = blob(&mut c, 16384)?.to_vec();
     let fence = byte(&mut c)?;
     let fence_evidence = blob(&mut c, 92)?.to_vec();
-    let pending = decode_pending(&mut c)?;
-    let refusal_reports = if version == 2 {
+    let pending = decode_pending(&mut c, has_prefix)?;
+    require(
+        !has_prefix || flags & 6 != 0 || pending.iter().any(|p| p.journal_prefix.is_some()),
+        "journal prefix missing",
+    )?;
+    let refusal_reports = if version == 2 || flags & 1 != 0 {
         Some(decode_refusal_reports(&mut c)?)
     } else {
         None
@@ -593,6 +691,7 @@ pub fn decode(bytes: &[u8]) -> Result<Carrier, Error> {
         cursor,
         allocated,
         sent,
+        prepared_register,
         handshake,
         grant,
         current,
@@ -600,6 +699,7 @@ pub fn decode(bytes: &[u8]) -> Result<Carrier, Error> {
         selected,
         selected_root,
         selected_cursor,
+        selection_origin,
         consent,
         fence,
         fence_evidence,
@@ -613,7 +713,22 @@ pub fn decode(bytes: &[u8]) -> Result<Carrier, Error> {
 #[cfg(test)]
 mod tests;
 
-fn decode_pending(c: &mut Cursor<'_>) -> Result<Vec<Pending>, Error> {
+/// Decodes the ownership phase from its one-byte tag.
+fn decode_phase(tag: u8) -> Result<Phase, Error> {
+    Ok(match tag {
+        0 => Phase::Unowned,
+        1 => Phase::Handshake,
+        2 => Phase::OwnedStart,
+        3 => Phase::Serving,
+        4 => Phase::Releasing,
+        5 => Phase::Released,
+        6 => Phase::Fenced,
+        _ => return Err(Error("phase")),
+    })
+}
+
+/// Decodes bounded retained requests and their optional seal evidence.
+fn decode_pending(c: &mut Cursor<'_>, allows_prefix: bool) -> Result<Vec<Pending>, Error> {
     let count = c.u16().map_err(|_| Error("truncated"))?;
     require(usize::from(count) <= MAX_PENDING + 2, "pending count")?;
     let mut pending = Vec::new();
@@ -636,16 +751,25 @@ fn decode_pending(c: &mut Cursor<'_>) -> Result<Vec<Pending>, Error> {
         let eligible = tick(c)?;
         let attempts = c.u32().map_err(|_| Error("truncated"))?;
         let flags = byte(c)?;
-        require(flags <= 7, "terminal")?;
+        require(flags <= if allows_prefix { 15 } else { 7 }, "terminal")?;
         let terminal = flags & 1 != 0;
         let answered = flags & 2 != 0;
         let landing = flags & 4 != 0;
         let answer = blob(c, 125)?.to_vec();
+        let journal_prefix = if flags & 8 != 0 {
+            Some(JournalPrefix {
+                through_seq: tick(c)?,
+                prefix_digest: array(c)?,
+            })
+        } else {
+            None
+        };
         pending.push(Pending {
             operation,
             body,
             context,
             landing,
+            journal_prefix,
             first,
             expires,
             eligible,

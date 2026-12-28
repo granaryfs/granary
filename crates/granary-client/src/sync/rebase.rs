@@ -48,7 +48,18 @@ pub fn classify_head(
     content: &dyn GrainSource,
     trusted: &TrustedKeys,
 ) -> HeadRelation {
-    let Ok(mut doc) = root::decode_root(head.bytes()) else {
+    classify_head_with(prepared, head, |id| content.get(id).ok(), trusted, false)
+}
+
+/// Classifies a verified chain, requiring the exact signed root when `exact` is set.
+fn classify_head_with(
+    prepared: &OwnedCandidate,
+    head: &VerifiedBase,
+    mut read: impl FnMut(&GrainId) -> Option<Vec<u8>>,
+    trusted: &TrustedKeys,
+    exact: bool,
+) -> HeadRelation {
+    let Ok(doc) = root::decode_root(head.bytes()) else {
         return HeadRelation::Corrupt;
     };
     let Ok(initial) = crypto::check_head(
@@ -59,54 +70,96 @@ pub fn classify_head(
     ) else {
         return HeadRelation::Corrupt;
     };
-    // Equality is an explicit exception to requiring the parent on the chain.
-    if head.id() == prepared.id() {
-        return HeadRelation::Subsumed {
-            by_seq: head.seq(),
-            by_root: head.id(),
-        };
-    }
-    let (ancestor_id, ancestor_seq) = match (initial.parent, initial.seq.checked_sub(1)) {
-        (Some(parent), Some(seq)) => (parent, seq),
-        (None, _) => (prepared.id(), initial.seq),
-        _ => return HeadRelation::Corrupt,
-    };
-    if head.seq() < ancestor_seq {
-        return HeadRelation::Stale;
-    }
-    let mut id = head.id();
-    let mut chain = Vec::new();
-    let mut subsumed = None;
-    while doc.seq > ancestor_seq {
-        chain.push((doc.seq, id));
-        if subsumed.is_none() && (id == prepared.id() || doc.manifest_root == initial.manifest_root)
+    let mut walk = HeadWalk::new(prepared.id(), &initial, doc, head.id(), exact);
+    while let Some((_, parent)) = walk.next_link() {
+        if !parent
+            .and_then(|id| read(&id))
+            .is_some_and(|bytes| walk.advance(&bytes))
         {
-            subsumed = Some((doc.seq, id));
+            return HeadRelation::Corrupt;
         }
-        let (Some(parent), Some(prev)) = (doc.parent, doc.seq.checked_sub(1)) else {
-            return HeadRelation::Corrupt;
-        };
-        let Ok(bytes) = content.get(&parent) else {
-            return HeadRelation::Corrupt;
-        };
-        let Ok(ancestor) = root::check_link(doc.parent, &bytes, doc.volume.as_str(), prev) else {
-            return HeadRelation::Corrupt;
-        };
-        doc = ancestor;
-        id = parent;
     }
-    if id != ancestor_id {
-        return HeadRelation::Stale;
+    walk.into_relation()
+}
+
+/// Classifies verified links as they arrive, retaining only a possible rebase chain.
+pub(crate) struct HeadWalk {
+    selected: GrainId,
+    manifest: Option<GrainId>,
+    stop: (u64, GrainId),
+    doc: root::RootDoc,
+    id: GrainId,
+    witness: Option<(u64, GrainId)>,
+    chain: Vec<(u64, GrainId)>,
+}
+
+impl HeadWalk {
+    /// Starts at the authenticated head, which proves an exact match without its parent.
+    pub(crate) fn new(
+        selected: GrainId,
+        initial: &root::RootDoc,
+        doc: root::RootDoc,
+        id: GrainId,
+        exact: bool,
+    ) -> Self {
+        Self {
+            selected,
+            manifest: (!exact).then_some(initial.manifest_root),
+            stop: match initial.parent {
+                Some(parent) if selected != id => (initial.seq.saturating_sub(1), parent),
+                _ => (initial.seq, selected),
+            },
+            doc,
+            id,
+            witness: None,
+            chain: Vec::new(),
+        }
     }
-    if subsumed.is_none()
-        && (initial.parent.is_none() || doc.manifest_root == initial.manifest_root)
-    {
-        subsumed = Some((doc.seq, id));
+
+    /// Gives the numbered link and the id the current root binds it to.
+    pub(crate) fn next_link(&self) -> Option<(u64, Option<GrainId>)> {
+        (self.doc.seq > self.stop.0).then(|| (self.doc.seq - 1, self.doc.parent))
     }
-    if let Some((by_seq, by_root)) = subsumed {
-        HeadRelation::Subsumed { by_seq, by_root }
-    } else {
-        HeadRelation::NeedsRebase { chain }
+
+    /// Verifies the next link before keeping the current root's classification.
+    pub(crate) fn advance(&mut self, bytes: &[u8]) -> bool {
+        let Some((seq, Some(id))) = self.next_link() else {
+            return false;
+        };
+        let Ok(doc) = root::check_link(Some(id), bytes, self.doc.volume.as_str(), seq) else {
+            return false;
+        };
+        if self.witness.is_none() {
+            if self.matches_selection() {
+                self.witness = Some((self.doc.seq, self.id));
+                self.chain = Vec::new();
+            } else {
+                self.chain.push((self.doc.seq, self.id));
+            }
+        }
+        self.id = id;
+        self.doc = doc;
+        true
+    }
+
+    /// Tests whether the current authenticated root witnesses the selection.
+    fn matches_selection(&self) -> bool {
+        self.id == self.selected || Some(self.doc.manifest_root) == self.manifest
+    }
+
+    /// Accepts a witness only after the walk reaches the required ancestor.
+    pub(crate) fn into_relation(self) -> HeadRelation {
+        if (self.doc.seq, self.id) != self.stop {
+            return HeadRelation::Stale;
+        }
+        let witness = self
+            .witness
+            .or_else(|| self.matches_selection().then_some(self.stop));
+        if let Some((by_seq, by_root)) = witness {
+            HeadRelation::Subsumed { by_seq, by_root }
+        } else {
+            HeadRelation::NeedsRebase { chain: self.chain }
+        }
     }
 }
 

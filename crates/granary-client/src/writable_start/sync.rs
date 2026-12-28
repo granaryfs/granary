@@ -2867,7 +2867,10 @@ pub fn sync_mount_error(error: &CoordinationError) -> granary_fuse::MountSyncErr
             OverlayError::ContentCorrupt
             | OverlayError::CaptureCoverageLost
             | OverlayError::Refused(
-                "capture extent mismatch" | "short capture extent" | "clean file content",
+                "capture extent mismatch"
+                | "short capture extent"
+                | "clean file content"
+                | "selected-root-damaged",
             ) => M::Corrupt,
             OverlayError::Io(error) => match error.kind() {
                 std::io::ErrorKind::PermissionDenied => M::Access,

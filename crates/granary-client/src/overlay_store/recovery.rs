@@ -10,12 +10,37 @@ use super::{
     StagingHeader, Store, SweepEntry, SyncedMark, UnmergedInventory, VolumeName, WriterRecord,
     codec,
     cut_operation::{CutOperation, LastOperation, OperationScan, WaitingFile},
-    durable_file, observe, point, stage_id,
+    durable_file,
+    error::defer_missing,
+    observe, point, stage_id,
     state::Stage,
     sync_step, usize_bound, verified, write_step,
 };
-use granary_core::{hash::GrainId, overlay_journal::JournalVersion, secure_random::SecureRandom};
+use crate::writable_store::SelectedProofError;
+use granary_core::{
+    hash::GrainId,
+    overlay_journal::{JournalVersion, RecreateAnchor},
+    overlay_ownership::JournalPrefix,
+    secure_random::SecureRandom,
+};
 use std::collections::BTreeSet;
+
+/// The saved cut and the evidence available for its selection during replay.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ReplaySelection {
+    Local(JournalPrefix),
+    Published(JournalPrefix),
+    Handoff(JournalPrefix),
+}
+
+impl ReplaySelection {
+    /// The cut required even when publication has been proved.
+    pub(super) const fn prefix(self) -> JournalPrefix {
+        match self {
+            Self::Local(prefix) | Self::Published(prefix) | Self::Handoff(prefix) => prefix,
+        }
+    }
+}
 
 /// What a file lost when it returned to earlier content, for its report.
 #[derive(Debug, Clone, Copy)]
@@ -204,6 +229,16 @@ pub(super) enum LiveExtentFailure {
 }
 
 impl LiveExtentFailure {
+    /// Distinguishes damaged staged bytes from missing bytes that the anchor cannot supply.
+    const fn selected_proof_error(&self) -> SelectedProofError {
+        match self {
+            Self::MissingAnchor | Self::BeyondAnchor | Self::RefetchedMismatch => {
+                SelectedProofError::ContentMissing
+            }
+            Self::Mismatch => SelectedProofError::ContentDamaged,
+        }
+    }
+
     /// Reports a failed extent check during writer recovery.
     fn refusal(self) -> OverlayError {
         OverlayError::report_refusal();
@@ -222,6 +257,141 @@ impl LiveExtentFailure {
 }
 
 impl<P: OverlayIo> OverlayStore<P> {
+    /// Checks that suffix rollbacks preserve the payload recorded within the cut.
+    fn replay_selected_history(
+        &self,
+        bytes: &[u8],
+        undone: Option<(u64, RollbackReport, SelectedProofError)>,
+        damaged_stages: &BTreeSet<u64>,
+        first_rollback: Option<u64>,
+    ) -> Result<(), OverlayError> {
+        use SelectedProofError as Error;
+        let Some(selection) = self.replay_selection else {
+            return Ok(());
+        };
+        let prefix = selection.prefix();
+        let mut checkpoints = BTreeMap::new();
+        let mut failure = None;
+        codec::scan_journal_with(bytes, |seq, record| {
+            let Some(stage) = super::replacement::reference(record) else {
+                return;
+            };
+            if seq <= prefix.through_seq {
+                let checkpoint = checkpoints.entry(stage).or_insert_with(|| {
+                    self.namespace.stages.get(&stage).and_then(|stage| {
+                        stage.base.map(|content| RecreateAnchor {
+                            content,
+                            size: stage.base_size,
+                        })
+                    })
+                });
+                match record {
+                    Record::FileSynced {
+                        content,
+                        synced_size,
+                        ..
+                    } => {
+                        *checkpoint = Some(RecreateAnchor {
+                            content: *content,
+                            size: *synced_size,
+                        });
+                    }
+                    Record::WriteExtent { .. }
+                    | Record::Truncate { .. }
+                    | Record::StageRollback { .. } => {
+                        *checkpoint = None;
+                    }
+                    _ => {}
+                }
+            } else if let Record::StageRollback { anchor, .. } = record
+                && let Some(checkpoint) = checkpoints.get(&stage)
+            {
+                // A handoff can keep a durable rollback to the cut's unchanged checkpoint because it preserves the cut's payload.
+                let permitted = matches!(selection, ReplaySelection::Published(_))
+                    || matches!(selection, ReplaySelection::Handoff(_))
+                        && first_rollback.is_none_or(|first| seq < first);
+                if permitted && checkpoint.is_some() && anchor == checkpoint {
+                    return;
+                }
+                if damaged_stages.contains(&stage) {
+                    failure = Some(Error::ContentDamaged);
+                } else {
+                    failure.get_or_insert(Error::ContentMissing);
+                }
+            }
+        })
+        .map_err(|_| OverlayError::SelectedProof(Error::Damaged))?;
+        if let Some((_, report, reason)) = undone
+            && report.seq <= prefix.through_seq
+        {
+            if reason == Error::ContentDamaged {
+                failure = Some(reason);
+            } else {
+                failure.get_or_insert(reason);
+            }
+        }
+        if self
+            .waiting
+            .as_ref()
+            .is_some_and(|file| checkpoints.contains_key(&file.stage_id))
+        {
+            failure.get_or_insert(Error::ContentMissing);
+        }
+        failure.map_or(Ok(()), |reason| Err(OverlayError::SelectedProof(reason)))
+    }
+
+    /// Verifies live cut checkpoints and defers absence until the cut has been checked.
+    fn verify_selected_content(
+        &self,
+        cut_stages: &BTreeSet<u64>,
+        source: &mut impl ContentSource,
+        mut anchors: BTreeSet<(GrainId, u64)>,
+        mut missing_cut_content: bool,
+    ) -> Result<(), OverlayError> {
+        use crate::writable_store::SelectedProofError as Error;
+        anchors.extend(cut_stages.iter().filter_map(|id| {
+            let stage = self
+                .namespace
+                .stages
+                .get(id)
+                .filter(|stage| stage.path.is_some())?;
+            let (content, size) = stage.checkpoint();
+            Some((content?, size))
+        }));
+        let mut damaged = false;
+        for (content, size) in anchors {
+            let result = source.verify_checkpoint(content, size);
+            if matches!(result, Err(OverlayError::ContentCorrupt)) {
+                damaged = true;
+            } else {
+                defer_missing(result, Some(&mut missing_cut_content))?;
+            }
+        }
+        if damaged {
+            return Err(OverlayError::SelectedProof(Error::ContentDamaged));
+        }
+        if missing_cut_content {
+            return Err(OverlayError::SelectedProof(Error::ContentMissing));
+        }
+        Ok(())
+    }
+
+    /// Verifies the requested prefix against the local replay and content checks.
+    /// The digested prefix includes any rollback already settled at capture.
+    pub(crate) fn verify_selected_prefix(
+        &self,
+        prefix: granary_core::overlay_ownership::JournalPrefix,
+    ) -> Result<(), crate::writable_store::SelectedProofError> {
+        use crate::writable_store::SelectedProofError as Error;
+        if !self.replayed || self.served || self.readiness == OverlayReadiness::Poisoned {
+            return Err(Error::Damaged);
+        }
+        if self.replay_selection.map(ReplaySelection::prefix) != Some(prefix) {
+            return Err(Error::OtherHistory);
+        }
+        self.selected_content.then_some(()).ok_or(Error::Damaged)
+    }
+
     /// Establish W only in a fresh area. This neither takes ownership nor allocates
     /// a generation. Existing evidence always requires the existing canonical W.
     /// # Errors
@@ -419,6 +589,7 @@ impl<P: OverlayIo> OverlayStore<P> {
             faults,
             false,
             crate::local_report::CapRetry::Mount,
+            None,
         )
     }
 
@@ -438,6 +609,7 @@ impl<P: OverlayIo> OverlayStore<P> {
         faults: FaultControl,
         carry_forward: bool,
         cap_retry: crate::local_report::CapRetry,
+        replay_selection: Option<ReplaySelection>,
     ) -> Result<Self, OverlayError> {
         let root = store.publication_root().to_owned();
         io.check_root(&root, config.euid)?;
@@ -491,6 +663,8 @@ impl<P: OverlayIo> OverlayStore<P> {
             faults,
             completion_credit: 0,
             replayed: false,
+            replay_selection,
+            selected_content: false,
             served: false,
             waiting: None,
             sweep_manifest: Vec::new(),
@@ -525,11 +699,19 @@ impl<P: OverlayIo> OverlayStore<P> {
         }
         result.classify_unmerged(unmerged_inventory)?;
         if result.io.length(&result.journal_path())?.is_none() {
+            if replay_selection.is_some() {
+                return Err(OverlayError::SelectedProof(
+                    crate::SelectedProofError::OtherHistory,
+                ));
+            }
+            source.begin_replay_repair()?;
             header.version = JournalVersion::CURRENT;
             result.create_initial_journal(&header)?;
         }
         result.check(store, ownership)?;
-        result.recover_settled(source, |overlay| overlay.carry_forward(carry_forward))?;
+        result.recover_settled(source, |overlay| {
+            overlay.carry_forward(carry_forward && replay_selection.is_none())
+        })?;
         Ok(result)
     }
 
@@ -551,6 +733,7 @@ impl<P: OverlayIo> OverlayStore<P> {
         self.install_journal(&bytes, "overlay.journal.create", |overlay| {
             overlay.capacity(bytes.len() as u64, 117, 0)
         })?;
+        self.record_installed_base(header.base_seq)?;
         self.readiness = OverlayReadiness::PendingReconciliation;
         Ok(())
     }
@@ -638,6 +821,7 @@ impl<P: OverlayIo> OverlayStore<P> {
         super::unmerged::classify(inventory, bytes.as_deref()).map(|_| ())
     }
 
+    /// Replays after admission, keeping ordinary missing-content reconciliation retryable.
     fn recover_settled(
         &mut self,
         source: &mut impl ContentSource,
@@ -647,6 +831,8 @@ impl<P: OverlayIo> OverlayStore<P> {
         let result = prepare(self).and_then(|carried| self.replay(source, carried));
         if matches!(&result, Err(OverlayError::ContentUnavailable)) {
             self.enter_pending();
+        } else if matches!(&result, Err(OverlayError::SelectedProof(_))) {
+            self.poison();
         } else if result.is_err() {
             observe::overlay_refused(
                 observe::FailureClass::Corrupt,
@@ -729,6 +915,7 @@ impl<P: OverlayIo> OverlayStore<P> {
         let carried = codec::scan_journal(&bytes)
             .map_err(|_| OverlayError::refused("carried journal scan"))?;
         self.install_journal(&bytes, "overlay.journal.carry", |_| Ok(()))?;
+        self.record_installed_base(carried.header.base_seq)?;
         let mut journal = self.journal.lock().map_err(Self::lock_error)?;
         journal.header = carried.header;
         journal.state = carried.state;
@@ -747,16 +934,52 @@ impl<P: OverlayIo> OverlayStore<P> {
         source: &mut impl ContentSource,
         carried: bool,
     ) -> Result<(), OverlayError> {
+        self.selected_content = false;
         self.io.inventory()?;
         self.charge()?;
         let mut bytes = self.journal_bytes()?;
+        let mut cut_stages = BTreeSet::new();
+        if let Some(prefix) = self.replay_selection.map(ReplaySelection::prefix) {
+            use crate::writable_store::SelectedProofError as Error;
+            let mut budget = Ok(());
+            let (scan, digest) =
+                codec::scan_journal_with_prefix(&bytes, Some(prefix.through_seq), |seq, record| {
+                    if budget.is_ok() {
+                        budget = source.check_replay_deadline();
+                    }
+                    if seq <= prefix.through_seq
+                        && let Some(id) = super::replacement::reference(record)
+                    {
+                        cut_stages.insert(id);
+                    }
+                })
+                .map_err(|_| OverlayError::SelectedProof(Error::Damaged))?;
+            budget?;
+            if digest != Some(prefix.prefix_digest) {
+                let error = if digest.is_none() && scan.end != codec::JournalEnd::Clean {
+                    Error::Damaged
+                } else {
+                    Error::OtherHistory
+                };
+                return Err(OverlayError::SelectedProof(error));
+            }
+        }
         let expected = self.journal.lock().map_err(Self::lock_error)?.header;
         let now = self.coalesce_clock.as_ref().map(|clock| (clock.0)());
         // The planned rollbacks reuse the sequence numbers of the cut records.
         let mut discarded = BTreeSet::new();
-        let mut rolled_back = false;
+        let mut first_rollback = None;
+        let stage_error = |id, error| match error {
+            OverlayError::ContentCorrupt if cut_stages.contains(&id) => {
+                OverlayError::SelectedProof(SelectedProofError::ContentDamaged)
+            }
+            error => error,
+        };
         // The one operation that this start removes, before any rollback.
-        let mut undone: Option<(u64, RollbackReport)> = None;
+        let mut undone: Option<(u64, RollbackReport, SelectedProofError)> = None;
+        let mut damaged_stages = BTreeSet::new();
+        let mut missing_cut_content = false;
+        let mut missing_anchors = BTreeSet::new();
         let (
             scan,
             namespace,
@@ -783,6 +1006,12 @@ impl<P: OverlayIo> OverlayStore<P> {
             let mut evidence: BTreeMap<u64, StageReplay> = BTreeMap::new();
             let mut operations = OperationScan::default();
             let scan = codec::scan_journal_with(&bytes, |index, record| {
+                if folded.is_ok() {
+                    folded = source.check_replay_deadline();
+                }
+                if matches!(folded, Err(OverlayError::ReplayDeadline)) {
+                    return;
+                }
                 let dirty = dirty_record(record, |id| namespace.stages.get(&id).map(|s| s.size));
                 if folded.is_ok() {
                     let prior = match record {
@@ -863,8 +1092,8 @@ impl<P: OverlayIo> OverlayStore<P> {
             })
             .map_err(|_| OverlayError::refused("journal fenced"))?;
             folded?;
-            if let Some((_, report)) = &undone
-                && !rolled_back
+            if let Some((_, report, _)) = &undone
+                && first_rollback.is_none()
                 && (scan.end != codec::JournalEnd::Clean || scan.state.next_seq() != report.seq)
             {
                 return Err(OverlayError::refused("undone journal scan"));
@@ -891,6 +1120,7 @@ impl<P: OverlayIo> OverlayStore<P> {
             let mut unmatched_marks = std::collections::BTreeSet::new();
             // All headers, including late unnamed mirrors, precede any mutation.
             for name in self.io.entries(&self.area.join("staging"))? {
+                source.check_replay_deadline()?;
                 let id =
                     stage_id(&name).ok_or_else(|| OverlayError::refused("foreign staging name"))?;
                 let path = self.stage_path(id);
@@ -976,7 +1206,17 @@ impl<P: OverlayIo> OverlayStore<P> {
                 let anchor = evidence
                     .get(&id)
                     .and_then(|proof| proof.extent_anchor(stage));
-                if self.is_undoable(&last, cut.is_some(), anchor, source)? {
+                if let Some(Some(reason)) = defer_missing(
+                    self.undo_evidence(
+                        &last,
+                        cut.is_some(),
+                        anchor,
+                        source,
+                        cut_stages.contains(&id).then_some(&mut missing_anchors),
+                    )
+                    .map_err(|error| stage_error(id, error)),
+                    cut_stages.contains(&id).then_some(&mut missing_cut_content),
+                )? {
                     let journal_changed = || OverlayError::refused("undone journal scan");
                     let seq = scan
                         .state
@@ -999,6 +1239,7 @@ impl<P: OverlayIo> OverlayStore<P> {
                             },
                             how: observe::RollbackMethod::Undone,
                         },
+                        reason,
                     ));
                     discarded.insert(id);
                     bytes.truncate(kept);
@@ -1083,6 +1324,10 @@ impl<P: OverlayIo> OverlayStore<P> {
                     && stage.inherited().0.is_none()
                     && stage.rollback.is_none()
                 {
+                    if cut_stages.contains(&id) {
+                        missing_cut_content = true;
+                        continue;
+                    }
                     return Err(OverlayError::refused("missing unanchored staging"));
                 }
                 let cut = cut.as_ref().filter(|cut| cut.stage_id == id);
@@ -1094,6 +1339,7 @@ impl<P: OverlayIo> OverlayStore<P> {
                     .ok_or_else(|| OverlayError::refused("not extent"))?;
                 // A cut operation loses its file's extents without a check.
                 let mut failed = cut.is_some();
+                let mut missing_stage = false;
                 for (&offset, extent) in &stage.extents {
                     let seq = *proof
                         .extent_seqs
@@ -1103,18 +1349,45 @@ impl<P: OverlayIo> OverlayStore<P> {
                         return Err(OverlayError::refused("not extent"));
                     }
                     if cut.is_none()
-                        && let Some(failure) =
-                            self.replay_extent(id, proof.extent_anchor(stage), extent, source)?
+                        && let Some(Some(failure)) = defer_missing(
+                            self.replay_extent(
+                                id,
+                                proof.extent_anchor(stage),
+                                extent,
+                                source,
+                                cut_stages.contains(&id).then_some(&mut missing_anchors),
+                            )
+                            .map_err(|error| stage_error(id, error)),
+                            cut_stages.contains(&id).then_some(&mut missing_stage),
+                        )?
                     {
                         if !extent_above_acknowledgements(seq, proof.synced_seq, through)
                             || proof.first_payload.is_some_and(|first| first <= through)
                             || unmatched_marks.contains(&id)
                         {
+                            if self
+                                .replay_selection
+                                .is_some_and(|selection| seq <= selection.prefix().through_seq)
+                            {
+                                let reason = failure.selected_proof_error();
+                                if reason == SelectedProofError::ContentDamaged {
+                                    return Err(OverlayError::SelectedProof(reason));
+                                }
+                                missing_stage = true;
+                                continue;
+                            }
                             return Err(failure.refusal());
+                        }
+                        if self.replay_selection.is_some()
+                            && failure.selected_proof_error() == SelectedProofError::ContentDamaged
+                        {
+                            damaged_stages.insert(id);
                         }
                         failed = true;
                     }
                 }
+                missing_cut_content |= missing_stage;
+                // The history check needs the rollback to report damage beside a missing range.
                 if failed {
                     discarded.insert(id);
                     let discarded_bytes = cut.map_or(0, CutOperation::missing_bytes)
@@ -1155,7 +1428,7 @@ impl<P: OverlayIo> OverlayStore<P> {
                 bytes.extend_from_slice(&frame);
             }
             // The next pass checks the image with the rollbacks before its install.
-            rolled_back = true;
+            first_rollback.get_or_insert(scan.state.next_seq());
         };
 
         // A retry may see the installed rollback even if repair awaits content.
@@ -1164,6 +1437,18 @@ impl<P: OverlayIo> OverlayStore<P> {
         self.namespace = namespace;
         self.waiting = waiting;
         self.history = super::provenance::History::replay(&self.base, &bytes, &mut self.namespace)?;
+        if self.replay_selection.is_some() {
+            defer_missing(
+                self.replay_selected_history(&bytes, undone, &damaged_stages, first_rollback),
+                Some(&mut missing_cut_content),
+            )?;
+            self.verify_selected_content(
+                &cut_stages,
+                source,
+                missing_anchors,
+                missing_cut_content,
+            )?;
+        }
         let generation = scan.state.highest_generation();
         if generation > self.writer.ceiling {
             return Err(OverlayError::refused("replay ceiling"));
@@ -1179,22 +1464,23 @@ impl<P: OverlayIo> OverlayStore<P> {
             Ok(()) | Err(OverlayError::NoSpace) => {}
             Err(e) => return Err(e),
         }
+        source.begin_replay_repair()?;
         self.summary.rolled_back_stages = 0;
         self.summary.rolled_back_bytes = 0;
         // Validate the surviving journal and replay evidence before changing
         // the journal. Make it durable before staging repair, which could
         // change the extents that prove the undo.
-        if rolled_back {
+        if first_rollback.is_some() {
             self.install_journal(&bytes, "overlay.journal.rollback", |_| Ok(()))?;
         } else if undone.is_some() {
             self.cut_journal(bytes.len() as u64, scan.state.next_seq())?;
         }
-        if (rolled_back || undone.is_some()) && self.journal_bytes()? != bytes {
+        if (first_rollback.is_some() || undone.is_some()) && self.journal_bytes()? != bytes {
             return Err(OverlayError::refused("repaired journal changed"));
         }
         // Report the journal change before repairing staging. The journal
         // keeps no trace of the undo, so a later start cannot report it.
-        if let Some((id, report)) = undone {
+        if let Some((id, report, _)) = undone {
             self.report_rollback(id, report, true)?;
         }
         // No repair starts before global custody/evidence/extent validation.
@@ -1310,6 +1596,7 @@ impl<P: OverlayIo> OverlayStore<P> {
         self.dirty_split_seq = last_boundary_seq;
         // The in-doubt coordinator or landed replacement must run before service.
         self.query_incarnation = next_incarnation()?;
+        self.selected_content = self.replay_selection.is_some();
         self.replayed = true;
         self.readiness = if commit_pending {
             OverlayReadiness::PendingRecovery
@@ -1322,7 +1609,7 @@ impl<P: OverlayIo> OverlayStore<P> {
         }
         for id in ids {
             if let Some(report) = evidence.get(&id).and_then(|proof| proof.rollback_report) {
-                let count_stage = undone.is_none_or(|(undone_id, _)| undone_id != id);
+                let count_stage = undone.is_none_or(|(undone_id, ..)| undone_id != id);
                 self.report_rollback(id, report, count_stage)?;
             }
         }
@@ -1348,28 +1635,31 @@ impl<P: OverlayIo> OverlayStore<P> {
     ///
     /// # Errors
     /// A failed read of the staging file or of the anchor.
-    fn is_undoable(
+    fn undo_evidence(
         &mut self,
         last: &LastOperation,
         incomplete: bool,
         anchor: Option<(GrainId, u64)>,
         source: &mut impl ContentSource,
-    ) -> Result<bool, OverlayError> {
+        missing_anchors: Option<&mut BTreeSet<(GrainId, u64)>>,
+    ) -> Result<Option<SelectedProofError>, OverlayError> {
         let id = last.stage_id;
-        let unapplied = incomplete
-            || (matches!(last.record, Record::WriteExtent { .. })
-                && self
-                    .replay_extent(id, anchor, &last.record, source)?
-                    .is_some());
-        if !unapplied {
-            return Ok(false);
-        }
+        let reason = if incomplete {
+            SelectedProofError::ContentMissing
+        } else if matches!(last.record, Record::WriteExtent { .. })
+            && let Some(failure) =
+                self.replay_extent(id, anchor, &last.record, source, missing_anchors)?
+        {
+            failure.selected_proof_error()
+        } else {
+            return Ok(None);
+        };
         for extent in &last.replaced {
             if self.check_extent(id, extent)?.is_none() {
-                return Ok(false);
+                return Ok(None);
             }
         }
-        Ok(true)
+        Ok(Some(reason))
     }
 
     /// Cut the journal file to its first `length` bytes, durably. `seq` is the
@@ -1571,12 +1861,14 @@ impl<P: OverlayIo> OverlayStore<P> {
         Ok(repaired)
     }
 
+    /// Verifies a live extent and remembers a short extent's unavailable anchor for selected proof.
     fn replay_extent(
         &mut self,
         id: u64,
         anchor: Option<(GrainId, u64)>,
         extent: &Record,
         source: &mut impl ContentSource,
+        missing_anchors: Option<&mut BTreeSet<(GrainId, u64)>>,
     ) -> Result<Option<LiveExtentFailure>, OverlayError> {
         let Record::WriteExtent {
             offset,
@@ -1597,7 +1889,14 @@ impl<P: OverlayIo> OverlayStore<P> {
             let mut read = |content, offset, length| {
                 replay_verified(source, content, offset, length, &self.faults)
             };
-            return Ok(anchored_extent(id, anchor, (*offset, end), check, &mut read)?.err());
+            let evidence = anchored_extent(id, anchor, (*offset, end), check, &mut read);
+            // A mirror can supply an extent without being the stage's checkpoint.
+            if matches!(evidence, Err(OverlayError::ContentUnavailable))
+                && let (Some(anchors), Some(anchor)) = (missing_anchors, anchor)
+            {
+                anchors.insert(anchor);
+            }
+            return Ok(evidence?.err());
         } else if self.check_extent(id, extent)?.is_none() {
             return Ok(Some(LiveExtentFailure::Mismatch));
         }
@@ -1891,7 +2190,26 @@ pub(crate) fn journal_condition(
     io: &mut impl OverlayIo,
     area: &Path,
 ) -> Result<Option<(JournalHeader, bool)>, OverlayError> {
-    let Some((scan, clean)) = scan_area_journal(io, area, super::replacement::scan_clean)? else {
+    journal_condition_with(io, area, |_| ())
+}
+
+/// Returns the journal's header and whether its records and staging are clean, or `None` if absent.
+/// Calls `inspect` with the clean journal bytes before checking whether staging is empty.
+/// # Errors
+/// The journal scan, writer binding or area I/O may refuse.
+pub(crate) fn journal_condition_with(
+    io: &mut impl OverlayIo,
+    area: &Path,
+    inspect: impl FnOnce(&[u8]),
+) -> Result<Option<(JournalHeader, bool)>, OverlayError> {
+    let Some((scan, clean)) = scan_area_journal(io, area, |bytes, writer| {
+        let (scan, clean) = super::replacement::scan_clean(bytes, writer)?;
+        if clean {
+            inspect(bytes);
+        }
+        Some((scan, clean))
+    })?
+    else {
         return Ok(None);
     };
     let clean = clean && io.entries(&area.join("staging"))?.is_empty();

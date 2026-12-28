@@ -867,6 +867,12 @@ impl<P: OverlayIo> OverlayStore<P> {
         content: &mut impl ContentSource,
         retire_fault: &'static str,
     ) -> Result<(), OverlayError> {
+        self.record_installed_base(image.scan.header.base_seq)?;
+        if let Some(selection) = self.replay_selection
+            && !matches!(source, ImageSource::Rejected(boundary, ..) if *boundary > selection.prefix().through_seq)
+        {
+            self.selected_content = false;
+        }
         // Callers have checked that retired stages have no handles or captures.
         // Carried stages keep their block epochs, and the epoch counter stays intact.
         let retired = image.retired.iter().copied().collect();
@@ -1418,6 +1424,7 @@ pub(super) fn projected_prefix(
     })
 }
 
+/// Returns the stage named by a single-stage journal record.
 pub(super) fn reference(record: &Record) -> Option<u64> {
     match record {
         Record::WriteExtent { stage_id, .. }
@@ -1425,6 +1432,7 @@ pub(super) fn reference(record: &Record) -> Option<u64> {
         | Record::StageRollback { stage_id, .. }
         | Record::FileSynced { stage_id, .. }
         | Record::StageBind { stage_id, .. }
+        | Record::RecreateFile { stage_id, .. }
         | Record::Create {
             kind: codec::CreateKind::File { stage_id, .. },
             ..
