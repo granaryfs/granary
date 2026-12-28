@@ -218,7 +218,7 @@ pub fn run<T>(seed: u64, task: Task<T>) -> T {
         .unwrap_or_else(|| panic!("one task must produce one result"))
 }
 
-/// What one publish did, and how many store operations it took to do it.
+/// The publish result, store operation count, and unfired faults.
 #[derive(Debug)]
 pub struct Published {
     /// The publish's own result.
@@ -226,6 +226,8 @@ pub struct Published {
     /// Store operations this node issued — the range a crash sweep
     /// sweeps, discovered rather than assumed (module doc).
     pub ops: u32,
+    /// Planned faults whose effects never applied.
+    pub unfired_faults: Vec<Fault>,
 }
 
 impl Published {
@@ -280,8 +282,11 @@ pub async fn publish_with(store: SimStore, manifest_root: GrainId, policy: Polic
         Ok(prepared) => commit(&store, prepared).await,
         Err(e) => Err(e),
     };
-    let ops = store.store_ops();
-    Published { outcome, ops }
+    Published {
+        outcome,
+        ops: store.store_ops(),
+        unfired_faults: store.unfired_faults(),
+    }
 }
 
 /// One publish by `node`, driven alone under [`DRIVER_SEED`].
@@ -456,7 +461,9 @@ pub fn held_puts(trace: &Trace) -> usize {
         .entries()
         .iter()
         .filter(|e| {
-            matches!(e.op, Op::PutRoot { .. }) && e.outcome == Outcome::Failed(TraceError::Deferred)
+            e.release_of.is_none()
+                && matches!(e.op, Op::PutRoot { .. })
+                && e.outcome == Outcome::Failed(TraceError::Deferred)
         })
         .count()
 }
@@ -662,9 +669,9 @@ pub fn resolve_seq_collecting(sim: &Sim, seq: u64) -> ResolveWithObjects {
 /// Whether an operation counts in the fault index space.
 ///
 /// The fault indices count REMOTE operations only: the local seam is
-/// synchronous and traced but not indexed (see [`crate::fakes`]), and
-/// neither a deferred write's release nor an admin call is an operation
-/// a node issued. The
+/// synchronous and traced but not indexed (see [`crate::fakes`]).
+/// When counting entries, also exclude those with [`Entry::release_of`]
+/// because some releases use the original operation kind. The
 /// match has no wildcard arm, so a new [`Op`] variant must be classified
 /// here rather than silently joining whichever side happens to be
 /// convenient — and an operation classified wrongly shifts every
@@ -690,6 +697,7 @@ pub const fn is_store_op(op: &Op) -> bool {
         Op::GetGrain { .. }
         | Op::HasGrain { .. }
         | Op::ReleaseRoot { .. }
+        | Op::DeliverAnswer { .. }
         | Op::AdminPlantRoot { .. }
         | Op::AdminDeleteRoot { .. }
         | Op::AdminListRoots { .. }
@@ -697,17 +705,19 @@ pub const fn is_store_op(op: &Op) -> bool {
     }
 }
 
-/// One node's store operations, in the order it issued them.
+/// One node's store invocations, in trace order.
 ///
-/// Position in this list IS the operation index a [`crate::fakes::Fault`]
-/// names, which is what makes an index discoverable from a fault-free
-/// run instead of counted by hand.
+/// In a fault-free run, positions give the operation indices named by
+/// [`Fault`] when calls on this handle are sequential and each one is
+/// recorded. A call claims its index on its first poll: overlapping calls
+/// can reach the trace in a different order, and a call dropped before it
+/// is admitted leaves its index without an entry.
 #[must_use]
 pub fn store_ops(trace: &Trace, node: u32) -> Vec<&Entry> {
     trace
         .entries()
         .iter()
-        .filter(|e| e.node == node && is_store_op(&e.op))
+        .filter(|e| e.node == node && e.release_of.is_none() && is_store_op(&e.op))
         .collect()
 }
 
@@ -732,19 +742,23 @@ pub fn first_put_root(trace: &Trace, node: u32) -> Option<u32> {
 /// recorded under its issuer at a boundary another node's operation
 /// reached, and an admin call is the driver, not a node — counting
 /// either would report a switch between nodes the scheduler never made.
+/// Delayed answer deliveries likewise carry the original issuer without
+/// issuing another call.
 #[must_use]
 pub fn handoffs(trace: &Trace) -> usize {
     let issued: Vec<u32> = trace
         .entries()
         .iter()
         .filter(|e| {
-            !matches!(
-                e.op,
-                Op::ReleaseRoot { .. }
-                    | Op::AdminPlantRoot { .. }
-                    | Op::AdminDeleteRoot { .. }
-                    | Op::AdminListRoots { .. }
-            )
+            e.release_of.is_none()
+                && !matches!(
+                    e.op,
+                    Op::ReleaseRoot { .. }
+                        | Op::DeliverAnswer { .. }
+                        | Op::AdminPlantRoot { .. }
+                        | Op::AdminDeleteRoot { .. }
+                        | Op::AdminListRoots { .. }
+                )
         })
         .map(|e| e.node)
         .collect();

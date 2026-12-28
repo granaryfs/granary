@@ -100,34 +100,6 @@ fn the_fake_passes_rootstore_conformance_with_faults_disabled() {
 
 // ------------------------------------------------- suspension
 
-/// Declare the remote-seam operation kinds AND the list of them from
-/// one set of names, so the list cannot fall behind the enum. That
-/// is the whole reason for the macro: a hand-written `ALL` beside a
-/// hand-written enum is two lists, and the coverage check below is
-/// only as strong as the weaker one.
-macro_rules! remote_ops {
-    ($($kind:ident),+ $(,)?) => {
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        enum RemoteOp { $($kind),+ }
-
-        impl RemoteOp {
-            const ALL: &[RemoteOp] = &[$(RemoteOp::$kind),+];
-        }
-    };
-}
-
-remote_ops!(
-    PutBin,
-    GetBinRange,
-    PutMeta,
-    GetMeta,
-    MaxSeq,
-    PutRoot,
-    GetRoot,
-    WriteHint,
-    ReadHint,
-);
-
 /// Which remote-seam operation an artifact entry is, or `None` for
 /// the synchronous local seam.
 ///
@@ -135,29 +107,30 @@ remote_ops!(
 /// part.** Every store operation must record an [`Op`] (module doc,
 /// rule 1), so a new seam method brings a new `Op` variant, and a new
 /// `Op` variant stops this function compiling until it is either
-/// mapped to a `RemoteOp` — which does not exist until it is added to
-/// `remote_ops!` above, which grows `ALL`, which fails the coverage
+/// mapped to a `StoreOp` — which does not exist until it is added to
+/// `store_ops!` above, which grows `ALL`, which fails the coverage
 /// assertion until the method is actually driven — or declared local
 /// in the arm below.
-fn remote_op(op: &Op) -> Option<RemoteOp> {
+fn remote_op(op: &Op) -> Option<StoreOp> {
     match op {
-        Op::PutBin { .. } => Some(RemoteOp::PutBin),
-        Op::GetBinRange { .. } => Some(RemoteOp::GetBinRange),
-        Op::PutMeta { .. } => Some(RemoteOp::PutMeta),
-        Op::GetMeta { .. } => Some(RemoteOp::GetMeta),
-        Op::MaxSeq { .. } => Some(RemoteOp::MaxSeq),
-        Op::PutRoot { .. } => Some(RemoteOp::PutRoot),
-        Op::GetRoot { .. } => Some(RemoteOp::GetRoot),
-        Op::WriteHint { .. } => Some(RemoteOp::WriteHint),
-        Op::ReadHint { .. } => Some(RemoteOp::ReadHint),
+        Op::PutBin { .. } => Some(StoreOp::PutBin),
+        Op::GetBinRange { .. } => Some(StoreOp::GetBinRange),
+        Op::PutMeta { .. } => Some(StoreOp::PutMeta),
+        Op::GetMeta { .. } => Some(StoreOp::GetMeta),
+        Op::MaxSeq { .. } => Some(StoreOp::MaxSeq),
+        Op::PutRoot { .. } => Some(StoreOp::PutRoot),
+        Op::GetRoot { .. } => Some(StoreOp::GetRoot),
+        Op::WriteHint { .. } => Some(StoreOp::WriteHint),
+        Op::ReadHint { .. } => Some(StoreOp::ReadHint),
         // The one seam with no future to suspend, by construction —
-        // and, not seam methods at all, the store applying an earlier
-        // `put_root` and the out-of-band admin handle. The decision log
+        // and, not seam methods at all, request release, answer delivery
+        // and the out-of-band admin handle. The decision log
         // is another seam, whose steps' suspension
         // `crate::decision_log`'s own tests assert.
         Op::GetGrain { .. }
         | Op::HasGrain { .. }
         | Op::ReleaseRoot { .. }
+        | Op::DeliverAnswer { .. }
         | Op::AdminPlantRoot { .. }
         | Op::AdminDeleteRoot { .. }
         | Op::AdminListRoots { .. }
@@ -178,7 +151,7 @@ fn remote_op(op: &Op) -> Option<RemoteOp> {
 /// would ship un-asserted, which is a real hole in a test whose
 /// whole claim is the word EVERY. What closes it is the chain
 /// through [`remote_op`] — new method → new [`Op`] variant → that
-/// match stops compiling → a new `RemoteOp` in `remote_ops!` → a
+/// match stops compiling → a new `StoreOp` in `store_ops!` → a
 /// longer `ALL` → this test fails naming the operation nobody drove.
 ///
 /// **The one gap, stated rather than papered over:** the chain
@@ -221,13 +194,14 @@ fn every_store_operation_suspends_exactly_once() {
     // Every remote operation the artifact's vocabulary knows about
     // was driven above — see this test's doc for why the coverage is
     // taken from the trace rather than trusted to the list.
-    let driven: Vec<RemoteOp> = sim
+    let driven: Vec<StoreOp> = sim
         .trace()
         .entries()
         .iter()
+        .filter(|e| e.release_of.is_none())
         .filter_map(|e| remote_op(&e.op))
         .collect();
-    for kind in RemoteOp::ALL {
+    for kind in StoreOp::ALL {
         assert!(
             driven.contains(kind),
             "{kind:?} was never driven through pends_once: a seam operation that suspends \
@@ -472,6 +446,42 @@ fn fail_probe_fails_the_get_root_that_follows_a_failed_put_root() {
     );
 }
 
+/// Pause the failed PUT at trace publication and check that the probe is already armed.
+#[test]
+fn failed_put_root_arms_probe_before_recording() {
+    use granary_client::{SyncRuntime, TokioSyncRuntime};
+    use std::time::Duration;
+
+    let sim = Sim::new();
+    let store = sim.node(0, Faults::just(Fault::Fail(0)).with(Fault::FailProbe));
+    std::thread::scope(|scope| {
+        let trace = lock(&sim.world.trace);
+        let writer = scope.spawn(|| pends_once(store.put_root(VOL, 1, vec![1])));
+        // Consuming Fail(0) signals that the writer reached the failure path.
+        // The trace lock prevents it from publishing the failure while we check.
+        let deadline = TokioSyncRuntime.now() + Duration::from_secs(5);
+        let remaining = loop {
+            let remaining = store.unfired_faults();
+            if remaining == [Fault::FailProbe] || TokioSyncRuntime.now() >= deadline {
+                break remaining;
+            }
+            std::thread::yield_now();
+        };
+        let armed = store.put_root_failed.load(Ordering::Relaxed);
+        drop(trace);
+        assert_eq!(writer.join().unwrap(), Err(injected()));
+        assert_eq!(
+            remaining,
+            [Fault::FailProbe],
+            "the writer reached its fault"
+        );
+        assert!(
+            armed,
+            "the probe must be armed before publishing the failed PUT"
+        );
+    });
+}
+
 #[test]
 fn crash_at_refuses_that_operation_and_every_one_after_it() {
     let sim = Sim::new();
@@ -575,9 +585,9 @@ fn defer_put_reports_failure_and_lands_only_at_its_release_point() {
     );
     let rendered: Vec<String> = sim
         .trace()
-        .entries()
-        .iter()
-        .map(|e| format!("n{} {} -> {}", e.node, e.op, e.outcome))
+        .render()
+        .lines()
+        .map(ToOwned::to_owned)
         .collect();
     let words: Vec<&str> = rendered
         .iter()
@@ -603,13 +613,19 @@ fn defer_put_reports_failure_and_lands_only_at_its_release_point() {
     assert!(
         rendered
             .get(3)
-            .is_some_and(|l| l.starts_with("n0 ") && l.ends_with("-> ok")),
+            .is_some_and(|l| l.starts_with("n0 ") && l.ends_with("-> no-answer")),
         "the release is recorded under the issuing node, as landed: {rendered:#?}"
     );
     assert_eq!(
         (writer.store_ops(), reader.store_ops()),
         (1, 3),
         "a release is not an operation either node issued"
+    );
+    let artifact = sim.trace().render();
+    assert!(
+        artifact.lines().any(|line| line.contains(" release-root ")
+            && line.ends_with(" release-of=0 effect=created -> no-answer")),
+        "the landed release must name its invocation and carry no answer: {artifact}"
     );
 }
 
@@ -649,10 +665,16 @@ fn a_released_write_never_overwrites_and_its_refusal_is_recorded() {
     assert_eq!(
         release
             .iter()
-            .map(|e| (e.node, e.outcome))
+            .map(|e| (e.node, e.effect))
             .collect::<Vec<_>>(),
-        vec![(0, Outcome::Failed(TraceError::AlreadyExists))],
+        vec![(0, Some(StoreEffect::Refused(TraceError::AlreadyExists)))],
         "exactly one release, by node 0, refused"
+    );
+    let artifact = sim.trace().render();
+    assert!(
+        artifact.lines().any(|line| line.contains(" release-root ")
+            && line.ends_with(" release-of=0 effect=refused(already-exists) -> no-answer")),
+        "the refused release must name its invocation and carry no answer: {artifact}"
     );
 }
 
@@ -985,4 +1007,564 @@ fn a_crash_before_the_root_leaves_the_volume_with_no_head() {
         matches!(resolve(&sim), Err(ResolveError::NoHead)),
         "a crash at the first operation leaves no head at all"
     );
+}
+
+/// A named occurrence counts only calls of the named operation.
+#[test]
+fn named_fault_matches_operation_and_occurrence() {
+    let sim = Sim::new();
+    let store = sim.node(
+        0,
+        Faults::just(Fault::On {
+            op: StoreOp::PutRoot,
+            occurrence: 1,
+            effect: StoreFault::LoseRequest,
+        }),
+    );
+    assert_eq!(pends_once(store.put_root(VOL, 1, vec![1])), Ok(()));
+    assert_eq!(pends_once(store.get_root(VOL, 1)), Ok(Some(vec![1])));
+    assert_eq!(pends_once(store.put_root(VOL, 2, vec![2])), Err(injected()));
+    assert_eq!(pends_once(store.get_root(VOL, 2)), Ok(None));
+    assert!(store.unfired_faults().is_empty());
+}
+
+/// Reaching a different operation and a different occurrence cannot satisfy the plan.
+#[test]
+fn unused_faults_include_unreached_occurrences() {
+    let sim = Sim::new();
+    let unfired = Fault::On {
+        op: StoreOp::GetRoot,
+        occurrence: 1,
+        effect: StoreFault::LoseAnswer,
+    };
+    let store = sim.node(0, Faults::just(unfired).with(Fault::Fail(4)));
+    assert_eq!(pends_once(store.get_root(VOL, 1)), Ok(None));
+    assert_eq!(store.unfired_faults(), vec![Fault::Fail(4), unfired]);
+}
+
+/// The original and the retry both execute, with the original executing last.
+#[test]
+fn delayed_first_hint_write_lands_after_its_retry() {
+    let sim = Sim::new();
+    let reader = sim.node(1, Faults::none());
+    assert_eq!(
+        pends_once(reader.read_hint(VOL, None)),
+        Ok(HintRead::Missing)
+    );
+    let store = sim.node(
+        0,
+        Faults::just(Fault::On {
+            op: StoreOp::WriteHint,
+            occurrence: 0,
+            effect: StoreFault::DelayRequest { release_after: 2 },
+        }),
+    );
+    assert_eq!(pends_once(store.write_hint(VOL, 7)), Err(injected()));
+    assert_eq!(pends_once(store.write_hint(VOL, 8)), Ok(()));
+    assert_eq!(
+        pends_once(reader.read_hint(VOL, None)),
+        Ok(HintRead::Current {
+            seq: 8,
+            token: HintToken("1".to_owned()),
+        }),
+        "the retry is the only write to take effect before the release boundary"
+    );
+    assert!(matches!(
+        pends_once(reader.read_hint(VOL, None)),
+        Ok(HintRead::Current { seq: 7, token }) if token == HintToken("2".to_owned())
+    ));
+    assert!(store.unfired_faults().is_empty());
+    let trace = sim.trace();
+    assert_eq!(
+        crate::scenario::store_ops(&trace, 0).len(),
+        usize::try_from(store.store_ops()).unwrap(),
+        "the delayed hint release must not count as an invocation"
+    );
+    assert_eq!(
+        crate::scenario::handoffs(&trace),
+        2,
+        "the delayed hint release between two reads must not switch the issuing node"
+    );
+    assert!(
+        trace
+            .render()
+            .contains("n0 write-hint vol=sim-vol seq=7 release-of=1 effect=rewritten -> no-answer"),
+        "the delayed hint rewrites the hint and links back to the first invocation"
+    );
+}
+
+/// Two held writes survive their issuer's crash and land in order at the same boundary.
+#[test]
+fn held_hints_release_in_order_after_issuer_crashes() {
+    let sim = Sim::new();
+    let writer = sim.node(
+        0,
+        Faults::just(Fault::On {
+            op: StoreOp::WriteHint,
+            occurrence: 0,
+            effect: StoreFault::DelayRequest { release_after: 2 },
+        })
+        .with(Fault::On {
+            op: StoreOp::WriteHint,
+            occurrence: 1,
+            effect: StoreFault::DelayRequest { release_after: 1 },
+        })
+        .with(Fault::CrashAt(2)),
+    );
+    assert_eq!(pends_once(writer.write_hint(VOL, 7)), Err(injected()));
+    assert_eq!(pends_once(writer.write_hint(VOL, 8)), Err(injected()));
+    assert_eq!(pends_once(writer.write_hint(VOL, 9)), Err(injected()));
+    assert!(writer.crashed());
+    assert!(writer.unfired_faults().is_empty());
+    let oracle = sim.oracle();
+    assert_eq!(
+        pends_once(oracle.read_hint(VOL, None)),
+        Ok(HintRead::Missing),
+        "neither write has landed by the end of the crash operation"
+    );
+
+    let fail = Fault::Fail(0);
+    let reader = sim.node(1, Faults::just(fail));
+    assert!(matches!(
+        pends_once(reader.put_root("bad/name", 1, vec![1])),
+        Err(RootStoreError::InvalidVolume { .. })
+    ));
+    assert_eq!(reader.unfired_faults(), [fail]);
+    assert_eq!(
+        pends_once(oracle.read_hint(VOL, None)),
+        Ok(HintRead::Current {
+            seq: 8,
+            token: HintToken("2".to_owned()),
+        }),
+        "the malformed request advances the queue before validation and both writes land in order"
+    );
+}
+
+/// A collision leaves the competing bytes at the create-only key.
+#[test]
+fn conditional_create_collision_preserves_the_competing_root() {
+    let sim = Sim::new();
+    let store = sim.node(
+        0,
+        Faults::just(Fault::On {
+            op: StoreOp::PutRoot,
+            occurrence: 0,
+            effect: StoreFault::Collision,
+        }),
+    );
+    assert_eq!(
+        pends_once(store.put_root(VOL, 1, b"ours".to_vec())),
+        Err(RootStoreError::AlreadyExists)
+    );
+    let foreign = pends_once(store.get_root(VOL, 1)).unwrap().unwrap();
+    assert_eq!(foreign, b"foreign");
+    assert!(sim.trace().entries().iter().any(|entry| {
+        entry.node == Sim::ADMIN_NODE
+            && matches!(&entry.op, Op::AdminPlantRoot { seq: 1, .. })
+            && entry.outcome == Outcome::Ok
+    }));
+    assert!(store.unfired_faults().is_empty());
+}
+
+/// A collision at an occupied key has no effect or synthetic admin trace entry.
+#[test]
+fn occupied_root_leaves_collision_unfired() {
+    let sim = Sim::new();
+    let fault = Fault::On {
+        op: StoreOp::PutRoot,
+        occurrence: 0,
+        effect: StoreFault::Collision,
+    };
+    let store = sim.node(0, Faults::just(fault));
+    let admin = sim.admin();
+    let volume = crate::scenario::volume();
+    assert!(admin.plant_root(&volume, 1, vec![1]));
+    assert_eq!(
+        pends_once(store.put_root(VOL, 1, vec![2])),
+        Err(RootStoreError::AlreadyExists)
+    );
+    assert_eq!(store.unfired_faults(), [fault]);
+    assert_eq!(pends_once(sim.oracle().get_root(VOL, 1)), Ok(Some(vec![1])));
+
+    assert!(!admin.plant_root(&volume, 1, vec![3]));
+    let trace = sim.trace();
+    let plants: Vec<_> = trace
+        .entries()
+        .iter()
+        .filter_map(|entry| {
+            if let Op::AdminPlantRoot { addr, .. } = &entry.op {
+                Some((*addr, entry.outcome))
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(
+        plants,
+        [
+            (Address::new(*GrainId::of(&[1]).digest()), Outcome::Ok),
+            (
+                Address::new(*GrainId::of(&[3]).digest()),
+                Outcome::Failed(TraceError::AlreadyExists)
+            ),
+        ],
+        "only explicit admin calls are recorded when the collision cannot plant a root"
+    );
+}
+
+/// A write that runs out of space leaves a previously written object readable.
+#[test]
+fn full_store_changes_no_bytes() {
+    let sim = Sim::new();
+    let store = sim.node(
+        0,
+        Faults::just(Fault::On {
+            op: StoreOp::PutBin,
+            occurrence: 1,
+            effect: StoreFault::Full,
+        }),
+    );
+    let (digest, bin) = a_bin();
+    assert_eq!(pends_once(store.put_bin(&digest, bin)), Ok(true));
+    let new_bin = vec![9];
+    let new_id = GrainId::of(&new_bin);
+    assert_eq!(
+        pends_once(store.put_bin(new_id.digest(), new_bin)),
+        Err(RootStoreError::Backend("store full".to_owned()))
+    );
+    assert_eq!(
+        pends_once(store.get_bin_range(new_id.digest(), 0, 1)),
+        Err(RootStoreError::NotFound)
+    );
+    assert_eq!(
+        pends_once(store.get_bin_range(&digest, 0, 4)),
+        Ok(vec![0, 1, 2, 3])
+    );
+    assert!(store.unfired_faults().is_empty());
+    assert!(
+        sim.trace()
+            .render()
+            .lines()
+            .any(|line| line.contains(" put-bin ")
+                && line.ends_with(" effect=refused(store-full) -> failed(store-full)")),
+        "the caller and the artifact both see the store-full refusal"
+    );
+}
+
+/// Zero additional yields leave the reply and artifact unchanged and the fault unfired.
+#[test]
+fn zero_poll_answer_delay_stays_unfired() {
+    let fault = Fault::On {
+        op: StoreOp::GetRoot,
+        occurrence: 0,
+        effect: StoreFault::DelayAnswer { polls: 0 },
+    };
+    let ordinary = Sim::new();
+    let scheduled = Sim::new();
+    let stored = scheduled.node(0, Faults::just(fault));
+    for sim in [&ordinary, &scheduled] {
+        assert!(
+            sim.admin()
+                .plant_root(&crate::scenario::volume(), 1, vec![1])
+        );
+    }
+    assert_eq!(
+        pends_once(ordinary.node(0, Faults::none()).get_root(VOL, 1)),
+        Ok(Some(vec![1]))
+    );
+    assert_eq!(pends_once(stored.get_root(VOL, 1)), Ok(Some(vec![1])));
+    assert_eq!(scheduled.trace().render(), ordinary.trace().render());
+    assert_eq!(stored.unfired_faults(), [fault]);
+}
+
+/// The simulated caller times out while a successful create's answer is delayed.
+#[test]
+fn slow_create_is_durable_past_the_caller_deadline() {
+    use crate::sync_runtime::SimSyncRuntime;
+    use granary_client::{SyncRuntime, TokioSyncRuntime};
+    use std::time::Duration;
+
+    let sim = Sim::new();
+    let store = sim.node(
+        0,
+        Faults::just(Fault::On {
+            op: StoreOp::PutRoot,
+            occurrence: 0,
+            effect: StoreFault::DelayAnswer { polls: 10 },
+        }),
+    );
+    let runtime = SimSyncRuntime::new(TokioSyncRuntime.now());
+    let (answer, _) = runtime
+        .run(1, 100, async {
+            runtime
+                .timeout_at(
+                    runtime.now() + Duration::from_millis(5),
+                    store.put_root(VOL, 1, b"root".to_vec()),
+                )
+                .await
+        })
+        .unwrap();
+    assert!(
+        answer.is_err(),
+        "the caller deadline elapsed before the reply"
+    );
+    assert_eq!(
+        pends_once(store.get_root(VOL, 1)),
+        Ok(Some(b"root".to_vec()))
+    );
+    assert!(
+        sim.trace()
+            .render()
+            .lines()
+            .any(|line| line.contains(" put-root ")
+                && line.ends_with(" effect=created -> no-answer")),
+        "the caller left without an answer and the create stayed durable"
+    );
+    assert!(store.unfired_faults().is_empty());
+}
+
+/// Delivery can move past a read without moving the invocation or adding a handoff.
+#[test]
+fn delayed_answer_records_delivery_order() {
+    let history = |read_before_delivery| {
+        let sim = Sim::new();
+        let reader = sim.node(1, Faults::none());
+        let writer = sim.node(
+            0,
+            Faults::just(Fault::On {
+                op: StoreOp::PutRoot,
+                occurrence: 0,
+                effect: StoreFault::DelayAnswer { polls: 2 },
+            }),
+        );
+        assert_eq!(pends_once(reader.get_root(VOL, 1)), Ok(None));
+        let mut put = pin!(writer.put_root(VOL, 1, vec![1]));
+        let mut cx = Context::from_waker(Waker::noop());
+        for _ in 0..3 {
+            assert!(put.as_mut().poll(&mut cx).is_pending());
+        }
+        let read = || assert_eq!(pends_once(reader.get_root(VOL, 1)), Ok(Some(vec![1])));
+        if read_before_delivery {
+            read();
+        }
+        assert_eq!(put.as_mut().poll(&mut cx), Poll::Ready(Ok(())));
+        if !read_before_delivery {
+            read();
+        }
+        read();
+        assert!(writer.unfired_faults().is_empty());
+        sim.trace()
+    };
+    let early = history(false);
+    let late = history(true);
+    assert_ne!(early.render(), late.render(), "delivery moved past a read");
+    for (trace, position) in [(&early, 2), (&late, 3)] {
+        let artifact = trace.render();
+        assert_eq!(
+            artifact.lines().nth(position),
+            Some("n0 deliver-answer answer-of=1 -> ok")
+        );
+        assert!(
+            artifact
+                .lines()
+                .nth(1)
+                .unwrap()
+                .ends_with("effect=created -> no-answer")
+        );
+        assert_eq!(crate::scenario::store_ops(trace, 0).len(), 1);
+        assert_eq!(crate::scenario::handoffs(trace), 2);
+        assert_eq!(crate::scenario::held_puts(trace), 0);
+    }
+}
+
+/// An overlapping read can use the store while a refusal is still pending.
+#[test]
+fn delayed_refusal_arms_probe_only_on_delivery() {
+    for deliver in [false, true] {
+        let sim = Sim::new();
+        let store = sim.node(
+            0,
+            Faults::just(Fault::On {
+                op: StoreOp::PutRoot,
+                occurrence: 0,
+                effect: StoreFault::DelayAnswer { polls: 2 },
+            })
+            .with(Fault::FailProbe),
+        );
+        assert!(
+            sim.admin()
+                .plant_root(&crate::scenario::volume(), 1, vec![1])
+        );
+        {
+            let mut put = pin!(store.put_root(VOL, 1, vec![2]));
+            let mut cx = Context::from_waker(Waker::noop());
+            for _ in 0..3 {
+                assert!(put.as_mut().poll(&mut cx).is_pending());
+            }
+            assert_eq!(pends_once(store.get_root(VOL, 1)), Ok(Some(vec![1])));
+            if deliver {
+                assert_eq!(
+                    put.as_mut().poll(&mut cx),
+                    Poll::Ready(Err(RootStoreError::AlreadyExists))
+                );
+            }
+        }
+        if deliver {
+            assert_eq!(pends_once(store.get_root(VOL, 1)), Err(injected_probe()));
+            assert!(store.unfired_faults().is_empty());
+        } else {
+            assert_eq!(pends_once(store.get_root(VOL, 1)), Ok(Some(vec![1])));
+            assert_eq!(store.unfired_faults(), [Fault::FailProbe]);
+        }
+        let trace = sim.trace();
+        let deliveries: Vec<_> = trace
+            .entries()
+            .iter()
+            .filter_map(|entry| match entry.op {
+                Op::DeliverAnswer { answer_of } => Some((answer_of, entry.outcome)),
+                _ => None,
+            })
+            .collect();
+        if deliver {
+            assert_eq!(
+                deliveries,
+                [(1, Outcome::Failed(TraceError::AlreadyExists))]
+            );
+        } else {
+            assert!(deliveries.is_empty());
+        }
+    }
+}
+
+/// The same injected caller error can hide an executed read.
+#[test]
+fn lost_read_request_and_answer_have_different_effects() {
+    let artifacts = [StoreFault::LoseRequest, StoreFault::LoseAnswer].map(|effect| {
+        let sim = Sim::new();
+        assert!(
+            sim.admin()
+                .plant_root(&crate::scenario::volume(), 1, vec![1])
+        );
+        let store = sim.node(
+            0,
+            Faults::just(Fault::On {
+                op: StoreOp::GetRoot,
+                occurrence: 0,
+                effect,
+            }),
+        );
+        assert_eq!(pends_once(store.get_root(VOL, 1)), Err(injected()));
+        assert!(store.unfired_faults().is_empty());
+        sim.trace().render()
+    });
+    assert_ne!(
+        artifacts[0], artifacts[1],
+        "only the second read reached the store"
+    );
+    for (artifact, effect) in artifacts.iter().zip(["none", "read"]) {
+        assert_eq!(
+            artifact.lines().nth(1).unwrap(),
+            format!("n0 get-root vol=sim-vol seq=1 effect={effect} -> failed(injected)")
+        );
+    }
+}
+
+/// Readback distinguishes an equal-body hint overwrite from a refused write.
+#[test]
+fn equal_hint_write_changes_token_when_answer_is_lost() {
+    let sim = Sim::new();
+    let store = sim.node(
+        0,
+        Faults::just(Fault::On {
+            op: StoreOp::WriteHint,
+            occurrence: 1,
+            effect: StoreFault::LoseRequest,
+        })
+        .with(Fault::On {
+            op: StoreOp::WriteHint,
+            occurrence: 2,
+            effect: StoreFault::LoseAnswer,
+        }),
+    );
+    assert_eq!(pends_once(store.write_hint(VOL, 1)), Ok(()));
+    assert_eq!(pends_once(store.write_hint(VOL, 1)), Err(injected()));
+    assert_eq!(pends_once(store.write_hint(VOL, 1)), Err(injected()));
+    assert!(matches!(
+        pends_once(store.read_hint(VOL, Some(&HintToken("1".to_owned())))),
+        Ok(HintRead::Current { seq: 1, token }) if token == HintToken("2".to_owned())
+    ));
+    assert!(sim.trace().entries().iter().any(|entry| {
+        matches!(&entry.op, Op::WriteHint { seq: 1, .. })
+            && entry.outcome == Outcome::Failed(TraceError::Injected)
+    }));
+    assert!(store.unfired_faults().is_empty());
+    let artifact = sim.trace().render();
+    let writes: Vec<_> = artifact
+        .lines()
+        .filter(|line| line.contains(" write-hint "))
+        .collect();
+    assert_eq!(
+        writes,
+        [
+            "n0 write-hint vol=sim-vol seq=1 effect=created -> ok",
+            "n0 write-hint vol=sim-vol seq=1 effect=none -> failed(injected)",
+            "n0 write-hint vol=sim-vol seq=1 effect=rewritten -> failed(injected)",
+        ],
+        "equal hint writes with the same caller error must show which one took effect"
+    );
+}
+
+/// Identical create requests with the same caller error can have different durable effects.
+#[test]
+fn lost_create_request_and_answer_have_different_effects() {
+    for (fault, expected_bytes, expected_effect) in [
+        (StoreFault::LoseRequest, None, "none"),
+        (StoreFault::LoseAnswer, Some(b"root".to_vec()), "created"),
+    ] {
+        let sim = Sim::new();
+        let store = sim.node(
+            0,
+            Faults::just(Fault::On {
+                op: StoreOp::PutRoot,
+                occurrence: 0,
+                effect: fault,
+            }),
+        );
+        assert_eq!(
+            pends_once(store.put_root(VOL, 1, b"root".to_vec())),
+            Err(injected())
+        );
+        assert_eq!(
+            pends_once(sim.oracle().get_root(VOL, 1)),
+            Ok(expected_bytes)
+        );
+        let artifact = sim.trace().render();
+        assert!(
+            artifact
+                .lines()
+                .next()
+                .unwrap()
+                .ends_with(&format!(" effect={expected_effect} -> failed(injected)")),
+            "{fault:?} must preserve the caller error and render effect={expected_effect}: {artifact}"
+        );
+    }
+}
+
+/// A lost probe leaves the lost-answer create unresolved for its caller and durable.
+#[test]
+fn lost_create_with_lost_probe_keeps_the_root() {
+    let sim = Sim::new();
+    let store = sim.node(
+        0,
+        Faults::just(Fault::On {
+            op: StoreOp::PutRoot,
+            occurrence: 0,
+            effect: StoreFault::LoseAnswer,
+        })
+        .with(Fault::FailProbe),
+    );
+    assert_eq!(pends_once(store.put_root(VOL, 1, vec![1])), Err(injected()));
+    assert_eq!(pends_once(store.get_root(VOL, 1)), Err(injected_probe()));
+    assert_eq!(pends_once(sim.oracle().get_root(VOL, 1)), Ok(Some(vec![1])));
+    assert!(store.unfired_faults().is_empty());
 }

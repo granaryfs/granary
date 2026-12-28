@@ -123,38 +123,42 @@ fn artifact(seed: u64) -> String {
 /// all. An address-only reading calls that schedule contended.
 ///
 /// **`won` counts a landed release as a winning write.** A HELD
-/// `put_root` renders `failed(deferred)`, and if its `release-root` line
-/// (same node, seq and address) later ends `-> ok`, the store holds its
-/// bytes at that seq exactly as if the PUT had succeeded.
+/// `put_root` renders `failed(deferred)`. A later `release-root` with
+/// `effect=created` credits the invocation it links to.
 fn put_root_attempts(artifact: &str) -> Vec<(&str, &str, bool)> {
-    /// `(node, seq, addr, outcome)` of one root-writing line, the
+    /// `(seq, addr, effect)` of one root invocation, the
     /// address kept only when it is the whole 64 hex digits.
-    fn fields(line: &str) -> Option<(&str, &str, &str, &str)> {
-        let node = line.split(' ').next()?;
+    fn fields(line: &str) -> Option<(&str, &str, &str)> {
         let seq = line.split(" seq=").nth(1)?.split(' ').next()?;
         let addr = line.split(" addr=").nth(1)?.split(' ').next()?;
-        let outcome = line.split(" -> ").nth(1)?;
+        let effect = line.split_once(" effect=")?.1.split_once(" -> ")?.0;
         let whole = addr.len() == 64
             && addr
                 .chars()
                 .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c));
-        whole.then_some((node, seq, addr, outcome))
+        whole.then_some((seq, addr, effect))
     }
-    let landed: Vec<(&str, &str, &str)> = artifact
+    let landed: Vec<usize> = artifact
         .lines()
-        .filter(|line| line.contains(" release-root "))
-        .filter_map(fields)
-        .filter(|(.., outcome)| *outcome == "ok")
-        .map(|(node, seq, addr, _)| (node, seq, addr))
+        .filter(|line| line.contains(" release-root ") && line.contains(" effect=created "))
+        .filter_map(|line| {
+            line.split_once(" release-of=")?
+                .1
+                .split_once(' ')?
+                .0
+                .parse()
+                .ok()
+        })
         .collect();
     artifact
         .lines()
-        .filter(|line| line.contains(" put-root "))
-        .filter_map(fields)
-        .map(|(node, seq, addr, outcome)| {
-            let won = outcome == "ok"
-                || (outcome == "failed(deferred)" && landed.contains(&(node, seq, addr)));
-            (seq, addr, won)
+        .enumerate()
+        .filter(|(_, line)| line.contains(" put-root "))
+        .filter_map(|(index, line)| {
+            let (seq, addr, effect) = fields(line)?;
+            let won = effect == "created"
+                || (line.ends_with(" -> failed(deferred)") && landed.contains(&index));
+            Some((seq, addr, won))
         })
         .collect()
 }
@@ -303,7 +307,8 @@ fn assert_refused(out: &Output, what: &str) {
 
 /// The held write's two lines — its `put-root` recorded as
 /// `failed(deferred)` and its `release-root` — each with its seq and
-/// full 64-hex address, as `(word, seq, addr, outcome)`.
+/// full 64-hex address. The final field is the hold's answer or the
+/// release's durable effect.
 fn deferred_lines(artifact: &str) -> Vec<(&str, &str, &str, &str)> {
     artifact
         .lines()
@@ -315,8 +320,13 @@ fn deferred_lines(artifact: &str) -> Vec<(&str, &str, &str, &str)> {
             let word = line.split(' ').nth(1)?;
             let seq = line.split(" seq=").nth(1)?.split(' ').next()?;
             let addr = line.split(" addr=").nth(1)?.split(' ').next()?;
-            let outcome = line.split(" -> ").nth(1)?;
-            Some((word, seq, addr, outcome))
+            let (request, answer) = line.split_once(" -> ")?;
+            let fate = if word == "release-root" {
+                request.split_once(" effect=")?.1
+            } else {
+                answer
+            };
+            Some((word, seq, addr, fate))
         })
         .filter(|(_, _, addr, _)| {
             addr.len() == 64
@@ -401,7 +411,7 @@ fn the_deferred_seeds_carry_the_held_write_and_its_fate() {
     }
     assert_eq!(
         (fate_of(DEFERRED_SEED), fate_of(DEFERRED_REFUSED_SEED)),
-        ("ok".to_owned(), "failed(already-exists)".to_owned()),
+        ("created".to_owned(), "refused(already-exists)".to_owned()),
         "the pinned deferred seeds do not reach one landed and one refused release"
     );
     assert_ne!(
@@ -477,6 +487,7 @@ fn field<'a>(line: &'a str, name: &str) -> Option<&'a str> {
         .and_then(|rest| rest.strip_prefix('='))
 }
 
+/// Extract decision-log facts from the rendered trace.
 fn log_facts(artifact: &str) -> LogFacts {
     let mut facts = LogFacts::default();
     let mut survivor_seen = false;
@@ -484,6 +495,9 @@ fn log_facts(artifact: &str) -> LogFacts {
     for line in artifact.lines() {
         let outcome = line.split(" -> ").nth(1).unwrap_or_default();
         let word = line.split(' ').nth(1).unwrap_or_default();
+        if !word.starts_with("log-") {
+            continue;
+        }
         if !matches!(word, "log-call" | "log-crash") && outcome == "failed(injected)" {
             facts.cut_first_process |= facts.crashes == 0;
         }
@@ -545,6 +559,14 @@ fn log_facts(artifact: &str) -> LogFacts {
         }
     }
     facts
+}
+
+/// A store answer in a mixed trace does not mark a cut in the decision log.
+#[test]
+fn answer_delivery_is_not_a_log_cut() {
+    let trace = "n0 get-root vol=demo seq=1 effect=read -> no-answer\n\
+                 n0 deliver-answer answer-of=0 -> failed(injected)\n";
+    assert!(!log_facts(trace).cut_first_process);
 }
 
 /// One pinned decision-log seed: the outcome it is pinned for, what its
@@ -883,43 +905,43 @@ fn digest(artifact: &str) -> String {
 const PINNED_DIGESTS: &[(u64, &str)] = &[
     (
         0,
-        "793e25e9668aefb913c113f70d14db4014ded7b714d8b75d1054b739f55dce42",
+        "091ebad2fd9305d27052a25b15ef3e0ad7ff42dafed7b9f5aa8a485b282cf25b",
     ),
     (
         3,
-        "702d7d48be73016529870e42bc384b2cd08b0d49eff0cce304c5ae953fd6b667",
+        "29832ec47ba11d4ae3ec98bcf3d59384a20dead40aa5170adebc4943df1eacb9",
     ),
     (
         9,
-        "d65f5a68482f58c5eceabbddeb16248a3f3ce3bb17951074ea828bb882452f84",
+        "3e2eacb1ffa456410d3c2755d50c0fca38f43d7c061ce056a1bdf921027e7ea7",
     ),
     (
         17,
-        "4c548ebb94f95e543e5f53be6241da10adc317ccd85305decd8276943fffdcda",
+        "1a5d7e2953a8a60d8cb1861ae2e578eabba605e48fa6a5b4caf87e0baabe2ed8",
     ),
     (
         1_000_003,
-        "568c6dfb06471b947f2fbe80438829a9e94a589d285fde8fcb99a639d798999f",
+        "c22fde3b3a8da3a2b4a5330f9167f4bea3d42cd0c2d1f03931230cc710a3c75e",
     ),
     (
         (1 << 40) + 17,
-        "e54af101f352a7ffe9075f2e28d00bdc6ade6e7e3bfeeaf596af507dbdc2e5d7",
+        "485c0cefb4484681bfb93784d82eb628fe17c2081c1b4a955afa5f7252b6b462",
     ),
     (
         DEFERRED | 3,
-        "41bc8285a283ceb75c86a0e0f12e0a3993f1d7ede019469d3e9627d7dc798f31",
+        "976a4fe78ff1f7befa8fbb6c2d99575b2b90bc25bd69f0b5b0395ad0ec05d1fa",
     ),
     (
         DEFERRED | 9,
-        "74381f609cd7918ae3f390162c5d930c5419e74b78c65b132a2d324bcc2c3a05",
+        "f1795571fe94cc8ddd5c1129530d26b4c9f152ef384b6f60b026b0093619d19a",
     ),
     (
         DEFERRED + 1001,
-        "1f25dcf4b0c87059ee3542c3533b7a14e0ecd078b06cb8c154cc522995ab0742",
+        "f7d21d902c96f3fa520b4ae623dfe13d0e53b8248877f87b0461faf35bf6e983",
     ),
     (
         DEFERRED | ((1 << 40) + 17),
-        "d5d07ac3a75e356edc7f138eb63fa8e7c823f450c56d94affabd068f4b49c905",
+        "b05a3f641771e22533cda73e785ca9e12c5549720b660a4c59efa0baae383c20",
     ),
 ];
 
