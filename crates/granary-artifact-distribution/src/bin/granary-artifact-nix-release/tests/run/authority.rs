@@ -5,18 +5,28 @@
 //! real mount. Nix is scripted. In some releases a wrapper runs the real `gran`:
 //! it is killed before it reports, leaves its `gran` running, or writes down
 //! the calls. One test changes the saved record of a real `gran`, and one
-//! removes it. The tests need Linux
-//! with FUSE, `openssl` and a temporary directory that only its owner can
-//! write, on every level: `gran` refuses a signing seed below a shared
-//! directory such as `/tmp`.
+//! removes it. The tests need Linux with FUSE, `openssl` and a temporary
+//! directory that only its owner can write, on every level: `gran` refuses a
+//! signing seed below a shared directory such as `/tmp`.
 //! Set `GRANARY_GRAN` and `GRANARY_SERVER` to the two built programs.
 //!
 //! ```sh
 //! cargo build --locked -p granary-cli -p granary-server
 //! TMPDIR="$HOME/granary-test" cargo test --locked \
 //!     -p granary-artifact-distribution --features nix-release \
-//!     --bin granary-artifact-nix-release -- --ignored --nocapture real_authority
+//!     --bin granary-artifact-nix-release -- \
+//!     --ignored --nocapture --test-threads 1 real_authority
 //! ```
+//!
+//! One thread, because all tests of one process call the tool in that process.
+//! A program that one test starts holds the open files of the others until it
+//! runs, so for a moment it can keep the lock of a call that has ended.
+//!
+//! The test `real_bucket…` restarts the server, so it needs a bucket, which must
+//! be empty. Set `GRANARY_STORE_BUCKET`, `GRANARY_STORE_REGION`,
+//! `GRANARY_STORE_ENDPOINT`, `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`, for
+//! example for the server of `scripts/minio-harness.sh`, and run the same command
+//! with the filter `real_bucket`. The other tests never use this bucket.
 
 use std::io::{BufRead as _, BufReader};
 use std::process::{Child, Stdio};
@@ -33,9 +43,10 @@ use nix::unistd::Pid;
 use super::*;
 
 const VOLUME: &str = "release";
+const OTHER_VOLUME: &str = "tools";
 const KEY: &str = "-newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes";
 
-fn tool(name: &str) -> PathBuf {
+fn required_variable(name: &str) -> PathBuf {
     std::env::var_os(name)
         .unwrap_or_else(|| panic!("{name} must be set for this ignored test"))
         .into()
@@ -56,6 +67,8 @@ fn run_tool(command: &mut Command) -> Vec<u8> {
 struct Setup {
     dir: PathBuf,
     server: PathBuf,
+    /// Only a bucket survives a restart of the server.
+    store: &'static str,
 }
 
 impl Setup {
@@ -67,37 +80,40 @@ impl Setup {
         )
     }
 
-    fn admin(&self, args: &[&str], directory: &str) {
-        run_tool(
+    fn admin(&self, args: &[&str], directory: &str) -> String {
+        let output = run_tool(
             Command::new(&self.server)
                 .args(args)
                 .arg(self.dir.join(directory))
                 .arg("--accept-unsupported-filesystem"),
         );
+        String::from_utf8(output).unwrap()
     }
 
-    fn enrollment(&self, verb: &str, args: &[&str], client: &str) {
+    /// Changes the enrollment and returns the principal of `client`.
+    fn enrollment(&self, verb: &str, args: &[&str], client: &str) -> String {
         let certificate = self.dir.join(client).with_extension("crt");
         let mut all = vec!["enrollment", verb];
         all.extend(args);
         all.extend(["--credential", certificate.to_str().unwrap(), "--dir"]);
-        self.admin(&all, "enrollment");
+        let answer = self.admin(&all, "enrollment");
+        answer.split_ascii_whitespace().next().unwrap().to_owned()
     }
 
-    /// Makes the server certificate and returns its TLS pin.
-    fn server_certificate(&self) -> String {
+    /// Makes the server certificate `name` and returns its TLS pin.
+    fn server_certificate(&self, name: &str) -> String {
         self.openssl(&format!(
-            "req -x509 {KEY} -keyout server.key -out server.crt -days 2 -subj /CN=localhost \
+            "req -x509 {KEY} -keyout {name}.key -out {name}.crt -days 2 -subj /CN=localhost \
              -addext subjectAltName=DNS:localhost"
         ));
-        let pem = self.openssl("x509 -in server.crt -pubkey -noout");
+        let pem = self.openssl(&format!("x509 -in {name}.crt -pubkey -noout"));
         let pem = String::from_utf8(pem).unwrap();
         let spki: String = pem.lines().filter(|line| !line.contains("--")).collect();
         let spki = STANDARD.decode(spki).unwrap();
         format!("sha256/{}", STANDARD.encode(digest(&SHA256, &spki)))
     }
 
-    /// Makes and enrolls a certificate for each of `clients`.
+    /// Makes a certificate for each of `clients` and enrolls it.
     fn enroll(&self, clients: &[&str]) {
         self.openssl(&format!(
             "req -x509 {KEY} -keyout ca.key -out ca.crt -days 2 -subj /CN=ca"
@@ -105,72 +121,130 @@ impl Setup {
         let usage = "extendedKeyUsage=clientAuth\n";
         fs::write(self.dir.join("client.ext"), usage).unwrap();
         for client in clients {
-            self.openssl(&format!(
-                "req {KEY} -keyout {client}.key -out {client}.csr -subj /CN={client}"
-            ));
-            self.openssl(&format!(
-                "x509 -req -in {client}.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 2 \
-                 -extfile client.ext -out {client}.crt"
-            ));
+            self.client_certificate(client);
             self.enrollment("mint", &["--tenant", "tests"], client);
         }
     }
+
+    fn client_certificate(&self, client: &str) {
+        self.openssl(&format!(
+            "req {KEY} -keyout {client}.key -out {client}.csr -subj /CN={client}"
+        ));
+        self.openssl(&format!(
+            "x509 -req -in {client}.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 2 \
+             -extfile client.ext -out {client}.crt"
+        ));
+    }
 }
 
-struct Venue {
+/// A running authority.
+struct Server {
     setup: Setup,
     child: Child,
-    endpoint: String,
-    pin: String,
-    gran: PathBuf,
+    publisher_keys: String,
+    venue: Venue,
 }
 
-impl Venue {
-    /// Starts an authority that serves [`VOLUME`], trusts `publisher_keys` and
-    /// has enrolled a certificate for each of `clients`.
-    fn start(dir: &Path, publisher_keys: &str, clients: &[&str]) -> Self {
-        let gran = tool("GRANARY_GRAN");
+/// Where a release goes.
+#[derive(Clone)]
+struct Venue {
+    dir: PathBuf,
+    endpoint: String,
+    pins: Vec<String>,
+    gran: PathBuf,
+    volume: &'static str,
+}
+
+impl Server {
+    /// Starts an authority that serves [`VOLUME`] and [`OTHER_VOLUME`], trusts
+    /// `publisher_keys` and has enrolled a certificate for each of `clients`.
+    fn start(dir: &Path, publisher_keys: &[u8], clients: &[&str]) -> Self {
+        Self::start_on("memory:", dir, publisher_keys, clients)
+    }
+
+    /// Starts an authority with this `GRANARY_STORE`.
+    fn start_on(store: &'static str, dir: &Path, publisher_keys: &[u8], clients: &[&str]) -> Self {
+        let gran = required_variable("GRANARY_GRAN");
         for name in ["state", "enrollment"] {
             create_private_dir(&dir.join(name)).unwrap();
         }
         let setup = Setup {
             dir: dir.to_path_buf(),
-            server: tool("GRANARY_SERVER"),
+            server: required_variable("GRANARY_SERVER"),
+            store,
         };
-        setup.admin(&["initialise", "--volume", VOLUME, "--state-dir"], "state");
+        for volume in [VOLUME, OTHER_VOLUME] {
+            setup.admin(&["initialise", "--volume", volume, "--state-dir"], "state");
+        }
         setup.enroll(clients);
-        let pin = setup.server_certificate();
-        let child = Command::new(&setup.server)
+        let venue = Venue {
+            dir: dir.to_path_buf(),
+            endpoint: String::new(),
+            pins: vec![setup.server_certificate("server")],
+            gran,
+            volume: VOLUME,
+        };
+        let publisher_keys: Vec<_> = publisher_keys.iter().copied().map(publisher).collect();
+        let publisher_keys = publisher_keys.join(",");
+        let mut server = Self {
+            child: Self::spawn(&setup, "127.0.0.1:0", &publisher_keys),
+            setup,
+            publisher_keys,
+            venue,
+        };
+        server.venue.endpoint = format!("https://localhost:{}", server.port());
+        server
+    }
+
+    fn spawn(setup: &Setup, listen: &str, publisher_keys: &str) -> Child {
+        let dir = &setup.dir;
+        let mut command = Command::new(&setup.server);
+        command
             // `port` waits for a line of this level.
             .env("RUST_LOG", "info")
-            .env("GRANARY_LISTEN", "127.0.0.1:0")
+            .env("GRANARY_LISTEN", listen)
+            .env("GRANARY_STORE", setup.store)
             .env("GRANARY_TLS_CERT", dir.join("server.crt"))
             .env("GRANARY_TLS_KEY", dir.join("server.key"))
-            .env("GRANARY_STORE", "memory:")
             .env("GRANARY_AUTHORITY", "single-process")
             .env("GRANARY_AUTHORITY_STATE_DIR", dir.join("state"))
             .env("GRANARY_AUTHORITY_ENROLLMENT_DIR", dir.join("enrollment"))
             .env("GRANARY_AUTHORITY_CLIENT_CA", dir.join("ca.crt"))
-            .env("GRANARY_AUTHORITY_VOLUMES", VOLUME)
             .env(
-                "GRANARY_AUTHORITY_VOLUME_RELEASE_PUBLISHER_KEYS",
-                publisher_keys,
+                "GRANARY_AUTHORITY_VOLUMES",
+                [VOLUME, OTHER_VOLUME].join(","),
             )
-            .env("GRANARY_AUTHORITY_ACCEPT_UNSUPPORTED_FILESYSTEM", "true")
+            .env("GRANARY_AUTHORITY_ACCEPT_UNSUPPORTED_FILESYSTEM", "true");
+        for volume in [VOLUME, OTHER_VOLUME] {
+            let volume = volume.to_uppercase();
+            command.env(
+                format!("GRANARY_AUTHORITY_VOLUME_{volume}_PUBLISHER_KEYS"),
+                publisher_keys,
+            );
+        }
+        command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
-            .unwrap();
-        let mut venue = Self {
-            setup,
-            child,
-            endpoint: String::new(),
-            pin,
-            gran,
-        };
-        venue.endpoint = format!("https://localhost:{}", venue.port());
-        venue
+            .unwrap()
+    }
+
+    fn pid(&self) -> Pid {
+        Pid::from_raw(self.child.id().try_into().unwrap())
+    }
+
+    /// Starts the server again on the same address, state and bucket.
+    fn restart(&mut self) {
+        // A killed server starts again only after a reboot.
+        kill(self.pid(), Signal::SIGTERM).unwrap();
+        assert!(self.child.wait().unwrap().success());
+        let listen = self
+            .venue
+            .endpoint
+            .replace("https://localhost", "127.0.0.1");
+        self.child = Self::spawn(&self.setup, &listen, &self.publisher_keys);
+        self.port();
     }
 
     /// Waits for the server's `listening` line and returns the port in it.
@@ -194,7 +268,9 @@ impl Venue {
             }
         }
     }
+}
 
+impl Venue {
     /// Runs one release in the new directory `name`, signed with `seed`.
     fn release(
         &self,
@@ -210,7 +286,7 @@ impl Venue {
 
     /// Prepares a release in the new directory `name`, signed with `seed`.
     fn fixture(&self, name: &str, seed: u8) -> ReleaseFixture {
-        let dir = self.setup.dir.join(name);
+        let dir = self.dir.join(name);
         create_private_dir(&dir).unwrap();
         let mut fixture = ReleaseFixture::new(&dir, "");
         fixture.gran.clone_from(&self.gran);
@@ -232,8 +308,8 @@ impl Venue {
         let flags = flags_with(&[route, &["--expect-root", start]].concat());
         Args::parse(flags).and_then(|mut args| {
             args.gran.clone_from(&fixture.gran);
-            args.connection =
-                Connection::new(self.endpoint.clone(), vec![self.pin.clone()]).unwrap();
+            args.volume = VolumeName::new(self.volume.to_owned()).unwrap();
+            args.connection = Connection::new(self.endpoint.clone(), self.pins.clone()).unwrap();
             // The signing key comes last, so taking the first key fails.
             args.publisher_keys = [OLD, NEW]
                 .into_iter()
@@ -242,7 +318,7 @@ impl Venue {
                 .map(publisher)
                 .collect();
             if let PublishMode::Authority(writer) = &mut args.mode {
-                let client = self.setup.dir.join(&writer.credential_context);
+                let client = self.dir.join(&writer.credential_context);
                 writer.client_cert = client.with_extension("crt");
                 writer.client_key = client.with_extension("key");
             }
@@ -252,7 +328,7 @@ impl Venue {
 
     /// Writes a script in place of gran. `$gran` is the real one.
     fn wrapper(&self, name: &str, script: &str) -> PathBuf {
-        let path = self.setup.dir.join(name);
+        let path = self.dir.join(name);
         // The script finds gran beside itself, so no path needs quotes.
         std::os::unix::fs::symlink(&self.gran, path.with_extension("real")).unwrap();
         fs::write(&path, format!("#!/bin/sh\ngran=\"$0.real\"\n{script}\n")).unwrap();
@@ -261,7 +337,7 @@ impl Venue {
     }
 }
 
-impl Drop for Venue {
+impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
@@ -303,12 +379,8 @@ fn assert_release(release: &ReleaseFixture, receipt: &PublicationReceipt, seed: 
 fn real_authority_publishes_with_an_enrolled_writer_and_refuses_every_other() {
     let scratch = Scratch::new();
     let dir = scratch.0.canonicalize().unwrap();
-    let venue = Venue::start(
-        &dir,
-        &[OLD, NEW].map(publisher).join(","),
-        &["team", "former", "shared"],
-    );
-    let writer = |context| [&WRITER[..7], &[context]].concat();
+    let server = Server::start(&dir, &[OLD, NEW], &["team", "former", "shared"]);
+    let venue = &server.venue;
     let (team, former, shared) = (writer("team"), writer("former"), writer("shared"));
 
     let (release, first) = venue.release("first", OLD, &team, "none");
@@ -317,7 +389,7 @@ fn real_authority_publishes_with_an_enrolled_writer_and_refuses_every_other() {
     assert_release(&release, &first, OLD);
     let start = first.root.to_string();
 
-    venue.setup.enrollment("revoke", &[], "former");
+    server.setup.enrollment("revoke", &[], "former");
     for (name, seed, route, start, reason) in [
         (
             "no-certificate",
@@ -380,9 +452,9 @@ fn real_authority_publishes_with_an_enrolled_writer_and_refuses_every_other() {
     assert_ne!(second.root, first.root);
     assert_release(&release, &second, NEW);
 
-    let fourth = repeat_a_landing_without_an_answer(&venue, &team, &second.root.to_string());
-    let fifth = repeat_while_gran_still_runs(&venue, &team, &fourth);
-    only_one_of_two_publishers_lands(&venue, &[&team, &shared], &fifth);
+    let fourth = repeat_a_landing_without_an_answer(venue, &team, &second.root.to_string());
+    let fifth = repeat_while_gran_still_runs(&server, &team, &fourth);
+    only_one_of_two_publishers_lands(venue, &[&team, &shared], &fifth);
 }
 
 /// Lands version 3 with a wrapper of gran that is killed after gran ended and
@@ -391,22 +463,15 @@ fn real_authority_publishes_with_an_enrolled_writer_and_refuses_every_other() {
 /// between.
 fn repeat_a_landing_without_an_answer(venue: &Venue, route: &[&str], start: &str) -> String {
     let mut release = venue.fixture("no-answer", NEW);
-    release.gran = venue.wrapper("killed-gran", LOST_REPORT);
-    let error = venue
-        .call(&release, NEW, route, start, verify_on_host)
-        .unwrap_err();
-    eprintln!("no answer: {error}");
-    assert!(error.contains("The release may have landed"), "{error}");
-    let report = fs::read(release.gran.with_extension("report")).unwrap();
-    let report: serde_json::Value = serde_json::from_slice(&report).unwrap();
+    let report = lose_the_answer(venue, "killed-gran", &mut release, |release| {
+        venue.call(release, NEW, route, start, verify_on_host)
+    });
     assert_eq!(report["completion"]["seq"], 3);
-    assert_no_receipt(&release.out);
     // Another release replaces this one before the call is repeated.
     let landed = report["completion"]["id"].as_str().unwrap();
     let newer = venue.release("newer", NEW, route, landed).1.unwrap();
     assert_eq!(newer.seq, 4);
 
-    release.gran.clone_from(&venue.gran);
     let error = venue
         .call(&release, NEW, route, start, leave_the_mount)
         .unwrap_err();
@@ -422,10 +487,8 @@ fn repeat_a_landing_without_an_answer(venue: &Venue, route: &[&str], start: &str
         .call(&release, NEW, route, start, verify_on_host)
         .unwrap();
     assert_eq!(third.seq, 3);
-    assert_eq!(report["completion"]["id"], third.root.to_string().as_str());
+    assert_landing(&report, &release, &third);
     assert_release(&release, &third, NEW);
-    let written = release.read_report();
-    assert_eq!(written["publication_id"], report["publication_id"]);
     // The finished run answers without a server.
     release.gran = "/missing/gran".into();
     let again = venue.call(&release, NEW, route, start, verify_on_host);
@@ -438,8 +501,9 @@ fn repeat_a_landing_without_an_answer(venue: &Venue, route: &[&str], start: &str
 fn real_authority_recovers_a_publication_that_was_stopped_while_it_looked() {
     let scratch = Scratch::new();
     let dir = scratch.0.canonicalize().unwrap();
-    let venue = Venue::start(&dir, &publisher(OLD), &["team"]);
-    let route = [&WRITER[..7], &["team"]].concat();
+    let server = Server::start(&dir, &[OLD], &[TEAM]);
+    let venue = &server.venue;
+    let route = writer(TEAM);
     let probe = |seq, reason| Probe {
         cycle: 1,
         seq,
@@ -499,8 +563,9 @@ kill -KILL $$",
 fn real_authority_never_publishes_again_for_a_known_publication() {
     let scratch = Scratch::new();
     let dir = scratch.0.canonicalize().unwrap();
-    let venue = Venue::start(&dir, &publisher(OLD), &["team"]);
-    let route = [&WRITER[..7], &["team"]].concat();
+    let server = Server::start(&dir, &[OLD], &[TEAM]);
+    let venue = &server.venue;
+    let route = writer(TEAM);
     let mut release = venue.fixture("known", OLD);
     release.gran = venue.wrapper(
         "known-gran",
@@ -552,20 +617,17 @@ fn real_authority_never_publishes_again_for_a_known_publication() {
 fn real_authority_landing_is_not_denied_after_a_version_by_an_unknown_key() {
     let scratch = Scratch::new();
     let dir = scratch.0.canonicalize().unwrap();
-    let venue = Venue::start(&dir, &[OLD, UNTRUSTED].map(publisher).join(","), &["team"]);
-    let route = [&WRITER[..7], &["team"]].concat();
+    let server = Server::start(&dir, &[OLD, UNTRUSTED], &[TEAM]);
+    let venue = &server.venue;
+    let route = writer(TEAM);
     let mut release = venue.fixture("replaced", OLD);
-    release.gran = venue.wrapper("lost-gran", LOST_REPORT);
-    venue
-        .call(&release, OLD, &route, "none", verify_on_host)
-        .unwrap_err();
-    let report = fs::read(release.gran.with_extension("report")).unwrap();
-    let report: serde_json::Value = serde_json::from_slice(&report).unwrap();
+    let report = lose_the_answer(venue, "lost-gran", &mut release, |release| {
+        venue.call(release, OLD, &route, "none", verify_on_host)
+    });
     let landed = report["completion"]["id"].as_str().unwrap();
     let newer = venue.release("newer", UNTRUSTED, &route, landed).1.unwrap();
     assert_eq!(newer.seq, 2);
 
-    release.gran.clone_from(&venue.gran);
     let error = venue
         .call(&release, OLD, &route, "none", verify_on_host)
         .unwrap_err();
@@ -635,7 +697,7 @@ fn leave_the_mount(
     for dir in [&private, &private.join("mount"), &private.join("cache")] {
         create_private_dir(dir).unwrap();
     }
-    Command::new(tool("GRANARY_GRAN"))
+    Command::new(required_variable("GRANARY_GRAN"))
         .args(arguments.0)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -649,8 +711,9 @@ fn leave_the_mount(
 
 /// Lands version 5 with a gran that outlives its caller: the server is paused,
 /// so gran still holds the store when the call is repeated.
-fn repeat_while_gran_still_runs(venue: &Venue, route: &[&str], start: &str) -> String {
-    let server = Pid::from_raw(venue.child.id().try_into().unwrap());
+fn repeat_while_gran_still_runs(server: &Server, route: &[&str], start: &str) -> String {
+    let venue = &server.venue;
+    let server = server.pid();
     let mut release = venue.fixture("outlived", NEW);
     release.gran = venue.wrapper(
         "outliving-gran",
@@ -730,4 +793,211 @@ fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
         std::thread::park_timeout(Duration::from_millis(50));
     }
     panic!("timed out: {what}");
+}
+
+const TEAM: &str = "team";
+
+/// The options of the enrolled writer `name`.
+fn writer(name: &str) -> Vec<&str> {
+    [&WRITER[..7], &[name]].concat()
+}
+
+/// Puts the certificate and key of `new` in place of those of `old`.
+fn replace_certificate(dir: &Path, new: &str, old: &str) {
+    for extension in ["crt", "key"] {
+        let file = |name: &str| dir.join(name).with_extension(extension);
+        fs::rename(file(new), file(old)).unwrap();
+    }
+}
+
+/// Makes a call that lands, but whose answer is lost, with a gran in the file
+/// `wrapper`. Returns the report that the tool did not get.
+#[track_caller]
+fn lose_the_answer(
+    venue: &Venue,
+    wrapper: &str,
+    release: &mut ReleaseFixture,
+    call: impl FnOnce(&ReleaseFixture) -> Result<PublicationReceipt, String>,
+) -> serde_json::Value {
+    release.gran = venue.wrapper(wrapper, LOST_REPORT);
+    let error = call(release).unwrap_err();
+    eprintln!("no answer: {error}");
+    assert!(error.contains("The release may have landed"), "{error}");
+    assert_no_receipt(&release.out);
+    let report = fs::read(release.gran.with_extension("report")).unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&report).unwrap();
+    assert_eq!(report["outcome"], "landed");
+    // A missing key reads as null, which could be equal to another one.
+    assert!(report["publication_id"].is_string(), "{report}");
+    release.gran.clone_from(&venue.gran);
+    report
+}
+
+/// Checks that the receipt is about the landing in `report`.
+#[track_caller]
+fn assert_landing(
+    report: &serde_json::Value,
+    release: &ReleaseFixture,
+    receipt: &PublicationReceipt,
+) {
+    assert_eq!(report["completion"]["seq"], receipt.seq);
+    assert_eq!(report["completion"]["id"], receipt.root.to_string());
+    let written = release.read_report();
+    assert_eq!(written["publication_id"], report["publication_id"]);
+}
+
+/// Reads the descriptor of version `receipt` with the key of `seed`. The
+/// command is written out here on purpose: a reader who has only the guide of
+/// `gran cat` must get the release, without the code of this tool.
+fn read_version(venue: &Venue, receipt: &PublicationReceipt, seed: u8) -> std::process::Output {
+    let root = receipt.root.to_string();
+    let mut command = Command::new(&venue.gran);
+    command
+        .args(["cat", venue.volume, DESCRIPTOR_FILE])
+        .args(["--endpoint", &venue.endpoint])
+        .args(["--seq", &receipt.seq.to_string()])
+        .args(["--expect-root", &root, "--root-key", &publisher(seed)]);
+    for pin in &venue.pins {
+        command.args(["--pin", pin]);
+    }
+    command.output().unwrap()
+}
+
+/// Checks that the root of `receipt` verifies with the key of `seed` alone.
+#[track_caller]
+fn assert_signed(
+    venue: &Venue,
+    release: &ReleaseFixture,
+    receipt: &PublicationReceipt,
+    seed: u8,
+    other: u8,
+) {
+    let read = read_version(venue, receipt, seed);
+    assert!(read.status.success(), "{read:?}");
+    let descriptor = fs::read(release.out.join("release").join(DESCRIPTOR_FILE)).unwrap();
+    assert_eq!(read.stdout, descriptor);
+    let read = read_version(venue, receipt, other);
+    assert!(!read.status.success(), "{read:?}");
+    assert!(read.stdout.is_empty());
+    let error = String::from_utf8(read.stderr).unwrap();
+    assert!(
+        error.contains("carries no signature from a configured signing key"),
+        "{error}"
+    );
+}
+
+#[test]
+#[ignore = "needs gran, granary-server, openssl and Linux with FUSE"]
+fn real_authority_keeps_both_releases_valid_after_a_new_key_and_a_new_client_certificate() {
+    let scratch = Scratch::new();
+    let dir = scratch.0.canonicalize().unwrap();
+    let server = Server::start(&dir, &[OLD, NEW], &[TEAM]);
+    let venue = &server.venue;
+    let (first_release, first) = venue.release("first", OLD, &writer(TEAM), "none");
+    let first = first.unwrap();
+    let start = first.root.to_string();
+
+    // The release with the new key starts, but its certificate is revoked.
+    let mut release = venue.fixture("second", NEW);
+    let call =
+        |release: &ReleaseFixture| venue.call(release, NEW, &writer(TEAM), &start, verify_on_host);
+    let principal = server.setup.enrollment("revoke", &[], TEAM);
+    let error = call(&release).unwrap_err();
+    assert!(error.contains("nothing was published"), "{error}");
+    assert!(error.contains("status 403"), "{error}");
+    assert!(error.contains("repeat the same command"), "{error}");
+    assert_no_receipt(&release.out);
+
+    // It continues with a new certificate of the same principal, and its
+    // first answer is lost.
+    let renew = |name| {
+        server.setup.client_certificate(name);
+        let options = ["--principal", &*principal];
+        server.setup.enrollment("attach", &options, name);
+        replace_certificate(&dir, name, TEAM);
+    };
+    renew("renewed");
+    let landed = lose_the_answer(venue, "killed-gran", &mut release, call);
+    // The certificate is replaced once more before the repeat.
+    assert_eq!(server.setup.enrollment("revoke", &[], TEAM), principal);
+    renew("later");
+    let second = call(&release).unwrap();
+    assert_landing(&landed, &release, &second);
+
+    assert_eq!((first.seq, second.seq), (1, 2));
+    assert_release(&first_release, &first, OLD);
+    assert_release(&release, &second, NEW);
+    assert_signed(venue, &first_release, &first, OLD, NEW);
+    assert_signed(venue, &release, &second, NEW, OLD);
+}
+
+#[test]
+#[ignore = "needs gran, granary-server, openssl, Linux with FUSE and the empty bucket GRANARY_STORE_BUCKET"]
+fn real_bucket_repeats_a_release_after_a_new_server_certificate() {
+    let scratch = Scratch::new();
+    let dir = scratch.0.canonicalize().unwrap();
+    required_variable("GRANARY_STORE_ENDPOINT");
+    let mut server = Server::start_on("s3:", &dir, &[OLD, NEW], &[TEAM]);
+    // The run knows both certificates from its start.
+    let next = server.setup.server_certificate("next");
+    server.venue.pins.push(next);
+    let mut release = server.venue.fixture("first", OLD);
+    let call = |venue: &Venue, release: &ReleaseFixture| {
+        venue.call(release, OLD, &writer(TEAM), "none", verify_on_host)
+    };
+    let landed = lose_the_answer(&server.venue, "killed-gran", &mut release, |release| {
+        call(&server.venue, release)
+    });
+
+    replace_certificate(&dir, "next", "server");
+    server.restart();
+    let one_pin = Venue {
+        pins: vec![server.venue.pins[1].clone()],
+        ..server.venue.clone()
+    };
+    let error = call(&one_pin, &release).unwrap_err();
+    assert!(error.contains("a run with another --pin"), "{error}");
+    let first = call(&server.venue, &release).unwrap();
+
+    assert_eq!(first.seq, 1);
+    assert_landing(&landed, &release, &first);
+    assert_release(&release, &first, OLD);
+    // The new certificate alone is enough for a reader.
+    assert_signed(&one_pin, &release, &first, OLD, NEW);
+}
+
+#[test]
+#[ignore = "needs gran, granary-server, openssl and Linux with FUSE"]
+fn real_authority_publishes_to_two_volumes_at_once() {
+    let scratch = Scratch::new();
+    let dir = scratch.0.canonicalize().unwrap();
+    let clients = ["one", "two"];
+    let server = Server::start(&dir, &[OLD, NEW], &clients);
+    let runs = [0, 1].map(|index| {
+        let venue = Venue {
+            volume: [VOLUME, OTHER_VOLUME][index],
+            ..server.venue.clone()
+        };
+        let release = venue.fixture(clients[index], [OLD, NEW][index]);
+        (index, venue, release)
+    });
+    let both = std::sync::Barrier::new(2);
+    let publish = |(index, venue, release): (usize, Venue, ReleaseFixture)| {
+        let route = writer(clients[index]);
+        let seed = [OLD, NEW][index];
+        both.wait();
+        let receipt = venue
+            .call(&release, seed, &route, "none", verify_on_host)
+            .unwrap();
+        assert_eq!((&*receipt.volume, receipt.seq), (venue.volume, 1));
+        assert_release(&release, &receipt, seed);
+        assert_signed(&venue, &release, &receipt, seed, [NEW, OLD][index]);
+        receipt.root
+    };
+    let roots = std::thread::scope(|scope| {
+        let publish = &publish;
+        runs.map(|run| scope.spawn(move || publish(run)))
+            .map(|publisher| publisher.join().unwrap())
+    });
+    assert_ne!(roots[0], roots[1]);
 }
