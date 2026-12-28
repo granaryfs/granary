@@ -15,9 +15,10 @@
 //! as verified.
 //!
 //! **Client settings vary the ALPN offer and idle pool limit.**
-//! `h2` is `HttpStore`'s own setting: ALPN `{h2, http/1.1}`, one idle
-//! connection allowed (`pool_max_idle_per_host(1)`), the stated 2 MiB / 64 MiB
-//! windows with adaptive sizing off, no Nagle, no transparent retries.
+//! The TCP, pool and HTTP/2 settings come from `granary-client`, through
+//! `tcp_connector` and `pooled_client_builder`.
+//! `h2` is `HttpStore`'s own setting: ALPN `{h2, http/1.1}` and one idle
+//! connection allowed.
 //! `h1` offers only `http/1.1` and lets the pool keep `window` idle
 //! connections, which is the fair HTTP/1.1 baseline: one connection per
 //! in-flight request, reused. `h1-idle1` offers only `http/1.1` with the
@@ -87,12 +88,11 @@ use granary_store::backend::GranaryStore;
 use granary_store::codec::GrainCodec;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
-use hyper::header::{CONTENT_RANGE, RANGE};
+use hyper::header::RANGE;
 use hyper::{Method, Request, StatusCode, Version};
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::{HttpConnector, HttpInfo};
-use hyper_util::rt::{TokioExecutor, TokioTimer};
 use object_store::memory::InMemory;
 use tokio::net::TcpListener;
 use tokio::runtime::{Builder, Runtime};
@@ -102,13 +102,6 @@ use tokio::sync::{mpsc, watch};
 mod loopback_identity;
 use loopback_identity::loopback_identity;
 
-/// `HttpStore`'s stream and connection windows (`http_store.rs`
-/// `H2_STREAM_WINDOW` / `H2_CONN_WINDOW`), restated because they are
-/// crate-private there.
-const H2_STREAM_WINDOW: u32 = 2 * 1024 * 1024;
-const H2_CONN_WINDOW: u32 = 64 * 1024 * 1024;
-/// `fetcher.rs` `FETCH_WINDOW`: the read path's requests in flight.
-const FETCH_WINDOW: usize = 32;
 /// Per-request bound, so a stalled run ends with a recorded error.
 const REQUEST_TIMEOUT: Duration = Duration::from_mins(1);
 const MIB: usize = 1024 * 1024;
@@ -167,7 +160,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
         protos: vec![Proto::H1, Proto::H1Idle1, Proto::H2],
         reps: 3,
         passes: 2,
-        window: FETCH_WINDOW,
+        window: granary_client::FETCH_WINDOW,
         bin_mib: 64,
         seed: 157,
         server_workers: 2,
@@ -389,29 +382,6 @@ fn verified_len(
     (GrainId::of(grain) == entry.id).then_some(grain.len() as u64)
 }
 
-// HttpStore's private content_range_of and parse_content_range accept
-// unsigned decimal offsets (including leading zeroes) and no object length.
-fn content_range(headers: &hyper::HeaderMap) -> Option<(u64, u64)> {
-    let mut fields = headers.get_all(CONTENT_RANGE).iter();
-    let (Some(field), None) = (fields.next(), fields.next()) else {
-        return None;
-    };
-    let (first, last) = field
-        .to_str()
-        .ok()?
-        .strip_prefix("bytes ")?
-        .strip_suffix("/*")?
-        .split_once('-')?;
-    let decimal = |s: &str| {
-        if !s.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-        s.parse::<u64>().ok()
-    };
-    let (first, last) = (decimal(first)?, decimal(last)?);
-    (first <= last).then_some((first, last))
-}
-
 async fn checked_request<B>(
     proto: Proto,
     entry: &BinIndexEntry,
@@ -446,7 +416,7 @@ where
         if resp.status() != StatusCode::PARTIAL_CONTENT {
             return Err(format!("status {}", resp.status()));
         }
-        if content_range(resp.headers()) != Some((first, last)) {
+        if granary_client::content_range_of(resp.headers()).ok() != Some((first, last)) {
             return Err("content-range mismatch".to_owned());
         }
         let body = http_body_util::Limited::new(resp.into_body(), entry.comp_len as usize)
@@ -498,11 +468,7 @@ fn run_once(
     // Each run warms its own pool unless --cold is set.
     let verifier = PinnedServerVerifier::new(vec![pin], Arc::new(granary_net::crypto_provider()))?;
     let tls = client_tls_config(Arc::new(verifier), None)?;
-    let mut http = HttpConnector::new();
-    http.enforce_http(false);
-    http.set_connect_timeout(Some(granary_client::CONNECT_TIMEOUT));
-    http.set_nodelay(true);
-    http.set_keepalive(Some(Duration::from_mins(1)));
+    let http = granary_client::tcp_connector();
     let connector = match proto {
         // NOT `HttpsConnectorBuilder::enable_http1()` alone: hyper-rustls
         // leaves the ALPN list EMPTY for an h1-only connector, and the
@@ -523,16 +489,11 @@ fn run_once(
             .enable_http2()
             .wrap_connector(http),
     };
-    let idle = if proto == Proto::H1 { window } else { 1 };
-    let client: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new())
-        .retry_canceled_requests(false)
-        .pool_timer(TokioTimer::new())
-        .pool_idle_timeout(Duration::from_mins(4))
-        .pool_max_idle_per_host(idle)
-        .http2_initial_stream_window_size(H2_STREAM_WINDOW)
-        .http2_initial_connection_window_size(H2_CONN_WINDOW)
-        .http2_adaptive_window(false)
-        .build(connector);
+    let mut builder = granary_client::pooled_client_builder();
+    if proto == Proto::H1 {
+        builder.pool_max_idle_per_host(window);
+    }
+    let client: Client<_, Full<Bytes>> = builder.build(connector);
 
     // A mount reads metadata before bin ranges. Warm the pool similarly
     // unless measuring cold checkouts, which can race to open multiple
@@ -754,6 +715,42 @@ fn finish_server(result: std::io::Result<ShutdownOutcome>) -> Result<(), Box<dyn
     }
 }
 
+/// Serves the bin on `listener` with the shipped server stack for one run, and
+/// returns the run's JSON row.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one run needs both sides of the connection and its place in the schedule"
+)]
+fn serve_and_run(
+    rt: Runtimes,
+    listener: TcpListener,
+    tls: &Arc<rustls::ServerConfig>,
+    store: &Arc<GranaryStore<InMemory>>,
+    args: &Args,
+    proto: Proto,
+    repetition: usize,
+    served: &Served,
+    order: &Arc<Vec<usize>>,
+) -> Result<String, Box<dyn Error>> {
+    let service = GrainService::new(Arc::clone(store), "", args.server_workers).with_read_only();
+    let (shutdown, rx) = watch::channel(false);
+    let accept_loop = rt.server.spawn(serve(
+        listener,
+        Arc::clone(tls),
+        service,
+        rx,
+        AcceptConfig::default(),
+    ));
+
+    let result = run_once(&rt.client, args, proto, repetition, served, order);
+    // When a pooled checkout wins, hyper-util can finish a competing
+    // connect on the executor. Stop those tasks before draining the server.
+    drop(rt.client);
+    let _ = shutdown.send(true);
+    finish_server(rt.server.block_on(accept_loop)?)?;
+    result
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let args = parse_args(std::env::args().skip(1)).map_err(|e| {
         eprintln!("range_transport: {e}");
@@ -786,24 +783,10 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
     for_each_run(&args, served.index.len(), |rt, proto, repetition, order| {
         let listener = rt.server.block_on(TcpListener::bind(addr))?;
-        let service =
-            GrainService::new(Arc::clone(&store), "", args.server_workers).with_read_only();
-        let (shutdown, rx) = watch::channel(false);
-        let accept_loop = rt.server.spawn(serve(
-            listener,
-            Arc::clone(&tls),
-            service,
-            rx,
-            AcceptConfig::default(),
-        ));
-
-        let result = run_once(&rt.client, &args, proto, repetition, &served, order);
-        // When a pooled checkout wins, hyper-util can finish a competing
-        // connect on the executor. Stop those tasks before draining the server.
-        drop(rt.client);
-        let _ = shutdown.send(true);
-        finish_server(rt.server.block_on(accept_loop)?)?;
-        println!("{}", result?);
+        let row = serve_and_run(
+            rt, listener, &tls, &store, &args, proto, repetition, &served, order,
+        )?;
+        println!("{row}");
         Ok(())
     })
 }

@@ -196,6 +196,8 @@ pub use credential::{ClientCredential, CredentialError, CredentialFile};
 pub use custody::acl as private_key_acl;
 #[doc(hidden)]
 pub use custody::{open_private_key, refuse_granting_acl_at_path};
+#[doc(hidden)]
+pub use fetcher::FETCH_WINDOW;
 pub use fsguard::{
     ArchiveSources, MountedNamespace, PrivateArchiveError, PrivateArchiveErrorClass,
     PrivateArchiveParent, PrivateArchiveRefusal, prepare_private_archive_parent, prove_mountpoint,
@@ -215,6 +217,8 @@ pub use http_store::{
     CONNECT_TIMEOUT, HttpStore, HttpStoreError, SEAM_DEADLINE_BASE, SEAM_FLOOR_RATE_BYTES_PER_SEC,
     UPLOAD_PROGRESS_BUDGET, WireByteHandle,
 };
+#[doc(hidden)]
+pub use http_store::{content_range_of, pooled_client_builder, tcp_connector};
 pub use metrics::{
     ByteDirection, CachePhase, CacheResult, ClientMetrics, CommitResult, FuseCallback, HeadRoute,
     METRICS_CATALOGUE, METRICS_CONTENT_TYPE, METRICS_MAX_BYTES, METRICS_MAX_LINE,

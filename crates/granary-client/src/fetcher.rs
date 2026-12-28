@@ -123,7 +123,7 @@ pub(crate) use touching::{Probe, TouchingPair};
 /// connection: 253 requests at 100 ms RTT took 0.84 s at this value and
 /// 26.4 s serial — near-ideal `N·RTT/W`, zero shed). Behavioural — the
 /// number is measured, not derived; this module's own tests pin the literal value.
-pub(crate) const FETCH_WINDOW: usize = 32;
+pub const FETCH_WINDOW: usize = 32;
 
 /// The most bytes that may be reserved across every in-flight want at
 /// once, charged at each want's DECLARED UNPACKED size (not the

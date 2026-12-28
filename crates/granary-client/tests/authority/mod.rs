@@ -611,13 +611,21 @@ fn pool_and_socket_policy_is_explicit() {
         ".retry_canceled_requests(false)",
         ".http2_initial_stream_window_size(H2_STREAM_WINDOW)",
         ".http2_initial_connection_window_size(H2_CONN_WINDOW)",
-        ".http2_adaptive_window(false)",
+        ".http2_adaptive_window(false);",
+        // The store builds its client from the two functions that hold these
+        // settings.
+        "pooled_client_builder().build(connector)",
+        ".wrap_connector(SilenceConnector(tcp_connector()));",
     ] {
         assert!(
             source.lines().map(str::trim).any(|line| line == setting),
             "missing explicit setting {setting}"
         );
     }
+    // `HttpStore::new` and `fresh_pool_facade` both make their client this way.
+    let shared = "let client = Self::build_client(connector.clone());";
+    let calls = source.lines().filter(|line| line.trim() == shared).count();
+    assert_eq!(calls, 2);
 }
 
 #[tokio::test]

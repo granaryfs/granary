@@ -63,8 +63,8 @@ use hyper::header::{
 };
 use hyper::{HeaderMap, Method, Request, Response, StatusCode};
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
-use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::client::legacy::{Builder as ClientBuilder, Client};
 use hyper_util::rt::{TokioExecutor, TokioTimer};
 
 /// Application retry choices, independent of the connector's disabled retries.
@@ -675,6 +675,106 @@ impl crate::MountMetrics for HttpStore {
     }
 }
 
+/// Builds the TCP connector that every [`HttpStore`] connection uses, with
+/// its connect timeout and keep-alive.
+#[must_use]
+pub fn tcp_connector() -> HttpConnector {
+    // Three of the lines below are obligatory rather than optional.
+    // `set_connect_timeout` is the reason this code owns the connector:
+    // `HttpsConnectorBuilder::build` makes its own and gives no way to
+    // reach it. `enforce_http(false)` is what `build()` does for that
+    // connector, and dropping it makes every `https` target fail as
+    // "invalid URL, scheme is not http", so it is not optional hygiene,
+    // it is the reason the wrapped form works at all.
+    //
+    // `set_nodelay(true)` is the THIRD obligatory line, and `build()`
+    // would NOT have given it either. Nagle's algorithm is on by default
+    // in `HttpConnector` (`nodelay: false`, hyper-util 0.1.20,
+    // `client/legacy/connect/http.rs:235`), and this line asks the system to
+    // turn it off for every GranaryFS connection. `reqwest`, which builds the same
+    // connector, sets `nodelay: true` in its own builder default
+    // (`reqwest 0.13.4 async_impl/client.rs:368`).
+    //
+    // What Nagle costs here, measured on Linux. With
+    // Nagle on, a SMALL write issued while earlier bytes are still
+    // unacknowledged is held by the kernel until the peer's delayed
+    // ACK fires — up to ~40 ms on Linux. That is exactly this
+    // client's shape: a cut call writes `RST_STREAM`, and the next
+    // call's `HEADERS` is a small write immediately behind it with
+    // that reset still unacknowledged. Measured cost of the stall:
+    // the follow-up request did not reach the peer for ~15 ms of
+    // real time, on a LOOPBACK socket. On macOS the stall was not
+    // observed.
+    //
+    // The regression gate is behavioural and lives in
+    // `tests/http_store.rs`: the three `put_root`-deadline rows
+    // (`a_blackholed_put_root_probes_before_surfacing`,
+    // `a_landed_but_blackholed_put_root_reports_success_via_the_probe`,
+    // `a_fully_parked_peer_cannot_wedge_commit_past_both_deadlines`)
+    // each issue a probe immediately behind a cut call under a
+    // PAUSED clock, so the ~15 ms stall lands outside the virtual
+    // deadline. Demonstrated both ways on aarch64 Linux: all three
+    // FAIL with this line removed and PASS with it present, on the
+    // same commit and the same container.
+    let mut http = HttpConnector::new();
+    http.enforce_http(false);
+    http.set_connect_timeout(Some(CONNECT_TIMEOUT));
+    http.set_nodelay(true);
+    http.set_keepalive(Some(Duration::from_mins(1)));
+    http
+}
+
+/// Returns the client builder with the pool, retry and HTTP/2 settings of
+/// every [`HttpStore`].
+#[must_use]
+pub fn pooled_client_builder() -> ClientBuilder {
+    // `retry_canceled_requests` DEFAULTS TO TRUE in hyper-util, and
+    // that default is wrong for this protocol. It re-sends a request
+    // that was disrupted on a REUSED pooled connection before it
+    // started — invisible to the caller, and for `PUT root` that is
+    // precisely the blind retry §5a.4 forbids, converting an ambiguity
+    // the ONE-PROBE RULE can resolve into a guess it cannot. Each
+    // client serves all nine seams, so the seam with the strictest
+    // requirement decides: no retry, anywhere.
+    //
+    // hyper-util consults the flag at TWO sites, not one: together
+    // with `connection_reused` when a disrupted request can be taken
+    // back un-sent (0.1.20, `src/client/legacy/client.rs:257` — that
+    // branch's error kind is `Canceled`), and ALONE at `:376-377`
+    // when a pool checkout returns an already-closed connection
+    // (`Connect`) — so `false` also surfaces a lost checkout race as
+    // a transport error rather than a transparent re-checkout, on
+    // all nine seams. What `false` does NOT govern: a request the h2
+    // layer accepted and cannot hand back fails as `SendRequest`
+    // with the flag never consulted (`:335-338`, the `Nope` branch).
+    // The measured sub-millisecond race — a close landing between
+    // the pool's liveness filter (`pool.rs:300-307`) last polling
+    // and a checkout being handed out — produced exactly that
+    // `SendRequest` shape, so flipping this flag would not have
+    // retried it; one millisecond of settle and the filter catches
+    // the close instead. That remedy is the reason-scoped seam
+    // retry; this flag stays false because it is reason-agnostic
+    // and measured irrelevant to the Nope branch. Anyone deleting
+    // this line as unreachable configuration should read §5a.4
+    // first.
+    // §9.5's discipline applied to the client end:
+    // the two HTTP/2 windows STATED rather than inherited, and
+    // adaptive sizing turned explicitly OFF — hyper's own default,
+    // made explicit rather than left implicit. The `const _`
+    // witnesses above tie both windows to the fetcher's own W and
+    // byte budget, so the three cannot drift apart silently.
+    let mut builder = Client::builder(TokioExecutor::new());
+    builder
+        .retry_canceled_requests(false)
+        .pool_timer(TokioTimer::new())
+        .pool_idle_timeout(Duration::from_mins(4))
+        .pool_max_idle_per_host(1)
+        .http2_initial_stream_window_size(H2_STREAM_WINDOW)
+        .http2_initial_connection_window_size(H2_CONN_WINDOW)
+        .http2_adaptive_window(false);
+    builder
+}
+
 impl HttpStore {
     /// Build a store against `base`, pinning `pins`.
     ///
@@ -756,56 +856,13 @@ impl HttpStore {
         // `wrap_connector` and not `build()`, for one reason: `build()`
         // constructs `HttpConnector::new()` internally and there is no
         // way to reach it afterwards, so a connect clock can only be set
-        // on a connector this code owns. Three of the lines below
-        // are then obligatory rather than optional — `enforce_http(false)`
-        // is what `build()` does for us and dropping it makes every
-        // `https` target fail as "invalid URL, scheme must be http", so it
-        // is not optional hygiene, it is the reason the wrapped form works
-        // at all; `set_nodelay(true)` is the other default `build()` would
-        // NOT have given us either, and is its own paragraph below.
-        //
-        // `set_nodelay(true)` is the THIRD obligatory line, and it is the
-        // one nothing here asked for. `HttpConnector`'s own default is
-        // `nodelay: false` (hyper-util 0.1.20,
-        // `client/legacy/connect/http.rs:235`), so wrapping a connector
-        // this code owns — to set the connect timeout above — silently opts every
-        // GranaryFS connection INTO Nagle's algorithm. `reqwest`, which
-        // builds the same connector, sets `nodelay: true` in its own
-        // builder default (`reqwest 0.13.4 async_impl/client.rs:368`);
-        // the default is lost precisely because `build()` is not used.
-        //
-        // What Nagle costs here, measured on Linux. With
-        // Nagle on, a SMALL write issued while earlier bytes are still
-        // unacknowledged is held by the kernel until the peer's delayed
-        // ACK fires — up to ~40 ms on Linux. That is exactly this
-        // client's shape: a cut call writes `RST_STREAM`, and the next
-        // call's `HEADERS` is a small write immediately behind it with
-        // that reset still unacknowledged. Measured cost of the stall:
-        // the follow-up request did not reach the peer for ~15 ms of
-        // real time, on a LOOPBACK socket. On macOS the stall was not
-        // observed.
-        //
-        // The regression gate is behavioural and lives in
-        // `tests/http_store.rs`: the three `put_root`-deadline rows
-        // (`a_blackholed_put_root_probes_before_surfacing`,
-        // `a_landed_but_blackholed_put_root_reports_success_via_the_probe`,
-        // `a_fully_parked_peer_cannot_wedge_commit_past_both_deadlines`)
-        // each issue a probe immediately behind a cut call under a
-        // PAUSED clock, so the ~15 ms stall lands outside the virtual
-        // deadline. Demonstrated both ways on aarch64 Linux: all three
-        // FAIL with this line removed and PASS with it present, on the
-        // same commit and the same container.
-        let mut http = HttpConnector::new();
-        http.enforce_http(false);
-        http.set_connect_timeout(Some(CONNECT_TIMEOUT));
-        http.set_nodelay(true);
-        http.set_keepalive(Some(Duration::from_mins(1)));
+        // on a connector this code owns: `tcp_connector`.
         let connector = HttpsConnectorBuilder::new()
             .with_tls_config(tls)
             .https_only()
             .enable_http1()
             .enable_http2()
-            .wrap_connector(SilenceConnector(http));
+            .wrap_connector(SilenceConnector(tcp_connector()));
         let client = Self::build_client(connector.clone());
         // Read the network identity once. Not stored: a cache is the Phase-2 mechanism
         // this deliberately does not build.
@@ -839,50 +896,7 @@ impl HttpStore {
 
     /// Build a client whose pool will be driven by the runtime that first uses it.
     fn build_client(connector: Connector) -> Client<Connector, Full<Bytes>> {
-        // `retry_canceled_requests` DEFAULTS TO TRUE in hyper-util, and
-        // that default is wrong for this protocol. It re-sends a request
-        // that was disrupted on a REUSED pooled connection before it
-        // started — invisible to the caller, and for `PUT root` that is
-        // precisely the blind retry §5a.4 forbids, converting an ambiguity
-        // the ONE-PROBE RULE can resolve into a guess it cannot. Each
-        // client serves all nine seams, so the seam with the strictest
-        // requirement decides: no retry, anywhere.
-        //
-        // hyper-util consults the flag at TWO sites, not one: together
-        // with `connection_reused` when a disrupted request can be taken
-        // back un-sent (0.1.20, `src/client/legacy/client.rs:257` — that
-        // branch's error kind is `Canceled`), and ALONE at `:376-377`
-        // when a pool checkout returns an already-closed connection
-        // (`Connect`) — so `false` also surfaces a lost checkout race as
-        // a transport error rather than a transparent re-checkout, on
-        // all nine seams. What `false` does NOT govern: a request the h2
-        // layer accepted and cannot hand back fails as `SendRequest`
-        // with the flag never consulted (`:335-338`, the `Nope` branch).
-        // The measured sub-millisecond race — a close landing between
-        // the pool's liveness filter (`pool.rs:300-307`) last polling
-        // and a checkout being handed out — produced exactly that
-        // `SendRequest` shape, so flipping this flag would not have
-        // retried it; one millisecond of settle and the filter catches
-        // the close instead. That remedy is the reason-scoped seam
-        // retry; this flag stays false because it is reason-agnostic
-        // and measured irrelevant to the Nope branch. Anyone deleting
-        // this line as unreachable configuration should read §5a.4
-        // first.
-        // §9.5's discipline applied to the client end:
-        // the two HTTP/2 windows STATED rather than inherited, and
-        // adaptive sizing turned explicitly OFF — hyper's own default,
-        // made explicit rather than left implicit. The `const _`
-        // witnesses above tie both windows to the fetcher's own W and
-        // byte budget, so the three cannot drift apart silently.
-        Client::builder(TokioExecutor::new())
-            .retry_canceled_requests(false)
-            .pool_timer(TokioTimer::new())
-            .pool_idle_timeout(Duration::from_mins(4))
-            .pool_max_idle_per_host(1)
-            .http2_initial_stream_window_size(H2_STREAM_WINDOW)
-            .http2_initial_connection_window_size(H2_CONN_WINDOW)
-            .http2_adaptive_window(false)
-            .build(connector)
+        pooled_client_builder().build(connector)
     }
 
     /// Preserve the authenticated connector and shared observations while
@@ -1935,7 +1949,7 @@ impl BinStore for HttpStore {
                 .await?;
             match resp.status() {
                 StatusCode::PARTIAL_CONTENT => {
-                    let (first, served_last) = content_range_of(&resp)?;
+                    let (first, served_last) = content_range_of(resp.headers())?;
                     // The gate RETURNS the width it validated. Recomputing
                     // it here would be a second arithmetic path over the
                     // same two numbers, and the only way two such paths
@@ -2377,10 +2391,16 @@ fn refused(reason: &str) -> RootStoreError {
     }
 }
 
+/// Reads the first and last byte position from a `206`'s headers.
+///
 /// EXTENT-GATE CHECK 0, the field half: exactly one `Content-Range`, valid
 /// UTF-8, matching §7.2's grammar.
-fn content_range_of(resp: &Response<ResponseBody>) -> Result<(u64, u64), RootStoreError> {
-    let mut fields = resp.headers().get_all(CONTENT_RANGE).iter();
+///
+/// # Errors
+/// Returns [`RootStoreError::RefusedResponse`] if there is no such field, more
+/// than one, or one that does not match the grammar.
+pub fn content_range_of(headers: &HeaderMap) -> Result<(u64, u64), RootStoreError> {
+    let mut fields = headers.get_all(CONTENT_RANGE).iter();
     let (Some(raw), None) = (fields.next(), fields.next()) else {
         return Err(refused("a 206 must carry exactly one Content-Range field"));
     };
