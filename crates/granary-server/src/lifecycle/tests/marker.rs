@@ -156,6 +156,7 @@ fn unreadable_marker_makes_no_log_call_or_write() {
     );
 }
 
+/// Checks an initialise refusal and the files it leaves, including exact stderr for an unknown version.
 fn real_gate_row(row: usize) {
     for (seed, text) in [
         (Some(b"malformed".to_vec()), "run marker is malformed"),
@@ -168,6 +169,11 @@ fn real_gate_row(row: usize) {
             "running in this boot",
         ),
         (None, "state directory is not empty"),
+        (
+            Some(UNKNOWN_VERSION_MARKER.to_vec()),
+            "the run marker has version 2, which this granary-server does not support, \
+             so use a granary-server that supports it\n",
+        ),
     ]
     .into_iter()
     .skip(row)
@@ -183,7 +189,11 @@ fn real_gate_row(row: usize) {
             (
                 code,
                 out.is_empty(),
-                err.contains(text),
+                if row == 3 {
+                    err == text
+                } else {
+                    err.contains(text)
+                },
                 std::fs::read(state.0.join("vol-a.log.tmp")).ok(),
                 std::fs::read(state.0.join("MARKER")).ok(),
                 state.0.join("vol-a.log").exists()
@@ -444,6 +454,7 @@ row_test!(occupied_gate_has_no_writes, refusing_marker_row, 2);
 row_test!(real_malformed_gate_exits_65, real_gate_row, 0);
 row_test!(real_same_boot_gate_exits_65, real_gate_row, 1);
 row_test!(real_occupied_gate_exits_65, real_gate_row, 2);
+row_test!(real_unknown_marker_version_gate_exits_65, real_gate_row, 3);
 row_test!(records_refusal_exits_65_clean, admitted_refusal, 0);
 row_test!(entropy_refusal_exits_65_clean, admitted_refusal, 1);
 row_test!(no_envelope_refusal_exits_65_clean, admitted_refusal, 2);
