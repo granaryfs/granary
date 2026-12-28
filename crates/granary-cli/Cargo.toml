@@ -49,8 +49,6 @@ granary-net = { path = "../granary-net", features = ["connection-card-fixtures",
 # Publication and writable-store fixtures use the in-memory backend.
 object_store = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "test-util"] }
-# SHA-256 checksum for connection-card extension fixtures.
-rustls = { workspace = true }
 # HTTP response builders for the loopback fixtures.
 hyper = { workspace = true, features = ["server"] }
 http-body-util = { workspace = true }

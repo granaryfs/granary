@@ -9,7 +9,9 @@ use crate::config::parse_signing_key;
 use granary_core::root::VolumeName;
 
 const HRP: &str = "grancard-v1";
-use super::fixtures::{fixture, fixture_cases, organization, other_key};
+use super::fixtures::{
+    card_with_body, fixture, fixture_cases, frame, organization, other_key, payload, symbols,
+};
 const KEY_TEXT: &str = "ed25519:d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
 const PINS: [u8; 33] = {
     let mut pins = [0x11; 33];
@@ -36,72 +38,6 @@ fn body(fields: &[(u8, &[u8])]) -> Vec<u8> {
         bytes.extend_from_slice(value);
     }
     bytes
-}
-
-fn payload(hrp: &str, body: &[u8]) -> Vec<u8> {
-    let mut domain = b"granary.connection-card\0".to_vec();
-    domain.extend_from_slice(hrp.as_bytes());
-    domain.push(0);
-    domain.extend_from_slice(body);
-    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &domain);
-    [body, digest.as_ref()].concat()
-}
-
-// Build bit groups and checks independently of the codec's streaming accumulators.
-fn symbols(payload: &[u8]) -> Vec<u8> {
-    let bits: Vec<_> = payload
-        .iter()
-        .flat_map(|byte| (0..8).rev().map(move |i| (byte >> i) & 1))
-        .collect();
-    bits.chunks(5)
-        .map(|group| group.iter().fold(0, |sum, bit| (sum << 1) | bit) << (5 - group.len()))
-        .collect()
-}
-
-fn frame(hrp: &str, symbols: &[u8]) -> String {
-    let alphabet = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
-    let generators = [
-        0x3b6a_57b2,
-        0x2650_8e6d,
-        0x1ea1_19fa,
-        0x3d42_33dd,
-        0x2a14_62b3,
-    ];
-    let expanded = hrp
-        .bytes()
-        .map(|byte| byte >> 5)
-        .chain([0])
-        .chain(hrp.bytes().map(|byte| byte & 31));
-    let sum = expanded
-        .chain(symbols.iter().copied())
-        .chain([0; 6])
-        .fold(1u32, |state, symbol| {
-            let high = state >> 25;
-            generators.iter().enumerate().fold(
-                ((state & 0x1ff_ffff) << 5) ^ u32::from(symbol),
-                |sum, (bit, generator)| {
-                    if high & (1 << bit) == 0 {
-                        sum
-                    } else {
-                        sum ^ generator
-                    }
-                },
-            )
-        })
-        ^ 0x2bc8_30a3;
-    let chars: String = symbols
-        .iter()
-        .map(|&v| char::from(alphabet[usize::from(v)]))
-        .collect();
-    let check: String = (0..6)
-        .rev()
-        .map(|i| char::from(alphabet[((sum >> (5 * i)) & 31) as usize]))
-        .collect();
-    format!("{hrp}1{chars}{check}")
-}
-
-fn card_with_body(hrp: &str, body: &[u8]) -> String {
-    frame(hrp, &symbols(&payload(hrp, body)))
 }
 
 fn decode_fields(fields: &[(u8, &[u8])]) -> Result<super::DecodedCard, CardError> {
