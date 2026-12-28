@@ -506,27 +506,13 @@ fn re_creating_an_existing_lock_still_truncates_it() {
 
 // -- create_regular_exclusive / publish_regular ----------------------
 
-/// Run one test in isolation and return true only in the child changing process state.
+/// Runs `identity` alone in a child whose environment has only `TMPDIR` and the
+/// variable that marks the child.
 #[track_caller]
-fn in_test_child(identity: &str) -> bool {
-    const CHILD: &str = "GRANARY_FSGUARD_TEST_CHILD";
-    if std::env::var_os(CHILD).as_deref() != Some(std::ffi::OsStr::new(identity)) {
-        let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
-            .env_clear()
-            .env("TMPDIR", std::env::temp_dir())
-            .env(CHILD, identity)
-            .args(["--exact", identity, "--test-threads=1"])
-            .output()
-            .expect("run isolated create test");
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success() && stdout.contains("1 passed"),
-            "{stdout}\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        return false;
-    }
-    true
+fn in_clean_child(identity: &str) -> bool {
+    crate::test_child::in_test_child(identity, |child| {
+        child.env_clear().env("TMPDIR", std::env::temp_dir());
+    })
 }
 
 #[test]
@@ -534,7 +520,7 @@ fn create_regular_exclusive_creates_a_fresh_file_and_refuses_a_second_call() {
     use nix::fcntl::{FcntlArg, fcntl};
     use nix::sys::stat::{Mode, umask};
 
-    if !in_test_child(
+    if !in_clean_child(
         "fsguard::tests::create_regular_exclusive_creates_a_fresh_file_and_refuses_a_second_call",
     ) {
         return;
@@ -565,7 +551,7 @@ fn create_regular_exclusive_creates_a_fresh_file_and_refuses_a_second_call() {
 
 #[test]
 fn create_regular_no_replace_accepts_a_bare_relative_leaf() {
-    if !in_test_child("fsguard::tests::create_regular_no_replace_accepts_a_bare_relative_leaf") {
+    if !in_clean_child("fsguard::tests::create_regular_no_replace_accepts_a_bare_relative_leaf") {
         return;
     }
     let dir = ScratchDir::new();

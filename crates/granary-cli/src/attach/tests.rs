@@ -224,7 +224,7 @@ fn run_mount_cases<Case>(
     check: impl FnOnce(&Case),
 ) {
     for (index, case) in cases.iter().enumerate() {
-        if crate::tests::in_test_child(identity, |child| {
+        if granary_client::test_child::in_test_child(identity, |child| {
             child.env("GRANARY_TEST_MOUNT_CASE", index.to_string());
             configure(child, case);
         }) {
@@ -7543,7 +7543,7 @@ fn mount_stale_head_reports_exact_floor_and_safe_retry_text() {
 /// Retry carries the prefetch opt-out and needs no foreground switch.
 #[test]
 fn mount_stale_head_retry_preserves_the_environment_prefetch_opt_out() {
-    if !crate::tests::in_test_child(
+    if !granary_client::test_child::in_test_child(
         "attach::tests::mount_stale_head_retry_preserves_the_environment_prefetch_opt_out",
         |child| {
             child.env("GRANARY_NO_MANIFEST_PREFETCH", "1");

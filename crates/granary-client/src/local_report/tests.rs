@@ -198,20 +198,7 @@ fn close_warning_projects_only_closed_class_and_optional_numeric_errno() {
 #[test]
 fn local_delivery_survives_logging_off_and_refuses_recipient_replacement() {
     let identity = "local_report::tests::local_delivery_survives_logging_off_and_refuses_recipient_replacement";
-    if std::env::var("GRANARY_LOCAL_REPORT_TEST_CHILD")
-        .ok()
-        .as_deref()
-        != Some(identity)
-    {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", identity, "--nocapture"])
-            .env("GRANARY_LOCAL_REPORT_TEST_CHILD", identity)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "isolated local report control failed"
-        );
+    if !crate::test_child::in_test_child(identity, |_| {}) {
         return;
     }
 

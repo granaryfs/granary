@@ -42,39 +42,10 @@ fn every_event_seeded_secret_sweep_checks_projections_outputs_history_and_metric
                 })
                 .collect();
             events.extend(fixtures::events());
-            if !cfg!(feature = "overlay-fault-tests") {
-                events.push(ClientEvent::overlay_fault(
-                    OverlayFaultPoint::StageWrite,
-                    FaultPhase::Before,
-                    2,
-                    9,
-                ));
-                events.push(ClientEvent::sync_fault(
-                    SyncFaultPoint::Capture,
-                    SyncFaultPhase::After,
-                    2,
-                    SyncObjectKind::None,
-                ));
-            }
-            let faults: &[(&str, &[&str])] = if cfg!(feature = "overlay-fault-tests") {
-                &[]
-            } else {
-                &[
-                    (
-                        "overlay.fault",
-                        &["event", "point", "phase", "occurrence", "record_index"],
-                    ),
-                    (
-                        "sync.fault",
-                        &["event", "point", "phase", "occurrence", "object_kind"],
-                    ),
-                ]
-            };
             let inventory: Vec<_> = fixtures::INVENTORY
                 .iter()
                 .chain(fixtures::EVENT_INVENTORY)
                 .copied()
-                .chain(faults.iter().copied())
                 .collect();
             assert_eq!(
                 events.len(),
@@ -102,8 +73,8 @@ fn every_event_seeded_secret_sweep_checks_projections_outputs_history_and_metric
             registered.sort();
             expected.sort();
             // The inventory exercises multiple typed value variants for some
-            // sites. Collapse only the retry diagnostic's second value
-            // variant when comparing it with that site's single registered
+            // sites. Collapse only the value variants of the retry diagnostic
+            // when comparing them with that site's single registered
             // callsite; other same-name callsites retain their multiplicity,
             // and the emitted events and independent inventory remain paired.
             let mut retry_site_seen = false;
@@ -383,5 +354,21 @@ fn every_event_seeded_secret_sweep_checks_projections_outputs_history_and_metric
                 "metrics secret absence"
             );
         }
+    }
+}
+
+#[test]
+fn identity_matches_only_whole_event_names() {
+    for (record, matches) in [
+        (r#"{"event":"mount.unmount","trigger":"signal"}"#, true),
+        (r#" INFO event="mount.unmount" trigger="signal""#, true),
+        (r#"{"event":"client.mount.unmount_failed"}"#, false),
+        (r#"{"event":"mount.unmountmount.unmount"}"#, false),
+    ] {
+        assert_eq!(
+            fixtures::has_identity(record, "mount.unmount"),
+            matches,
+            "{record}"
+        );
     }
 }

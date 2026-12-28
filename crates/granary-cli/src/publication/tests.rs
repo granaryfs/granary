@@ -1786,7 +1786,7 @@ fn explicit_selection_requires_an_existing_store() {
     let r = record(&a, &key, Some(Phase::Ready));
     persist(&mut store, &r);
     a.selection = Selection::Abandon(r.publication_id);
-    if crate::tests::in_test_child(
+    if granary_client::test_child::in_test_child(
         "publication::tests::explicit_selection_requires_an_existing_store",
         |child| {
             child.env("GRANARY_TEST_LOCKED_STORE", &a.store_dir);

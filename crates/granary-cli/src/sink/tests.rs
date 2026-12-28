@@ -1136,17 +1136,9 @@ fn local_loss_notice_has_reserved_priority_above_queued_telemetry() {
     );
 }
 
-#[cfg(feature = "overlay-fault-tests")]
-use granary_client::{FaultPhase, OverlayFaultPoint};
-
-mod fixtures;
 use crate::tests::observability_scan as scan;
-use granary_client::{
-    Age, CacheAction, ClientEvent, FailureClass, FilterDetail, FilterRejection, FilterSource,
-    HttpSeam, IndexFileKind, LogDestination, LogFormat, LogPaths, OperationKind,
-    OperatorDiagnostic, Outcome, ProxyVariableName, PublishOperationId, RecoveryClass, RetryReason,
-    SignalKind, TeardownCause, WalkOutcome, WireRetryClass,
-};
+use granary_client::observability_fixtures as fixtures;
+use granary_client::{LogFormat, LogPaths, OperationKind};
 
 #[test]
 #[expect(

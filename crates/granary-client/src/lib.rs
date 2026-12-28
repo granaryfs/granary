@@ -63,9 +63,13 @@ compile_error!("publish-restart-tests must never compile into a release granary-
 pub mod publish_restart;
 
 #[cfg(any(test, feature = "observability-test-fixtures"))]
+pub mod observability_fixtures;
+#[cfg(any(test, feature = "observability-test-fixtures"))]
 pub mod observability_scan;
 #[cfg(any(test, feature = "overlay-fault-tests"))]
 pub mod overlay_test_support;
+#[cfg(any(test, feature = "observability-test-fixtures"))]
+pub mod test_child;
 
 pub(crate) mod intent_transport;
 pub use intent_transport::{IntentReply, IntentTransportError};

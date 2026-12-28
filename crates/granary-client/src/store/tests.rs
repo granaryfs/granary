@@ -78,25 +78,19 @@ fn refusal_delivery_lock_refuses_an_untrusted_inode() {
 
 #[test]
 fn refusal_delivery_lock_creates_owner_mode_under_restrictive_umask() {
-    const CHILD: &str = "GRANARY_REFUSAL_LOCK_UMASK_CHILD";
-    const NAME: &str =
-        "store::tests::refusal_delivery_lock_creates_owner_mode_under_restrictive_umask";
-    if std::env::var_os(CHILD).is_some() {
-        let scratch = ScratchDir::new();
-        let store = Store::open(&scratch.0).unwrap();
-        let previous = umask(Mode::from_bits_truncate(0o277));
-        let delivery = store.lock_refusal_delivery();
-        umask(previous);
-        let delivery = delivery.unwrap();
-        assert_eq!(delivery.file().metadata().unwrap().mode() & 0o7777, 0o600);
+    if !crate::test_child::in_test_child(
+        "store::tests::refusal_delivery_lock_creates_owner_mode_under_restrictive_umask",
+        |_| {},
+    ) {
         return;
     }
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", NAME, "--nocapture"])
-        .env(CHILD, "1")
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
+    let scratch = ScratchDir::new();
+    let store = Store::open(&scratch.0).unwrap();
+    let previous = umask(Mode::from_bits_truncate(0o277));
+    let delivery = store.lock_refusal_delivery();
+    umask(previous);
+    let delivery = delivery.unwrap();
+    assert_eq!(delivery.file().metadata().unwrap().mode() & 0o7777, 0o600);
 }
 
 /// Test-only scratch dir: unique per test, removed on drop. 0444

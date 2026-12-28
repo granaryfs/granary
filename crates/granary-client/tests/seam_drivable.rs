@@ -2245,6 +2245,9 @@ async fn server_down_after_a_fresh_process_still_serves_cached_reads() {
 }
 
 // The installed local writer belongs to the process for its entire lifetime.
+// This repeats `test_child::in_test_child` on purpose: an integration test sees
+// only the public library, and the feature that exports the shared one is off
+// by default.
 fn in_local_report_child(identity: &str) -> bool {
     if std::env::var("GRANARY_LOCAL_REPORT_TEST_CHILD")
         .ok()

@@ -5005,20 +5005,7 @@ fn degraded_announcement_keeps_volume_sequence_and_age_on_local_when_logging_is_
         }
     }
     let identity = "resolve::tests::degraded_announcement_keeps_volume_sequence_and_age_on_local_when_logging_is_off";
-    if std::env::var("GRANARY_LOCAL_REPORT_TEST_CHILD")
-        .ok()
-        .as_deref()
-        != Some(identity)
-    {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", identity, "--nocapture"])
-            .env("GRANARY_LOCAL_REPORT_TEST_CHILD", identity)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "isolated local report control failed"
-        );
+    if !crate::test_child::in_test_child(identity, |_| {}) {
         return;
     }
 
