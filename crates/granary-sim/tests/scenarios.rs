@@ -50,7 +50,7 @@ use granary_sim::scenario::{
     resolve_seq_collecting, seed_tree,
 };
 use granary_sim::sched::Scheduler;
-use granary_sim::trace::{Address, Entry, Op, Outcome, Trace, TraceError};
+use granary_sim::trace::{Address, Entry, Op, Outcome, StoreEffect, Trace, TraceError};
 
 // ------------------------------------------------------------- helpers
 
@@ -121,24 +121,30 @@ struct RootAttempt {
 /// credited to the attempt rather than listed as a second one, because
 /// it is the same write — one node, one seq, one address.
 fn root_attempts(trace: &Trace) -> Vec<RootAttempt> {
-    let mut attempts: Vec<(RootAttempt, bool)> = Vec::new();
-    for e in trace.entries() {
+    let mut attempts: Vec<(RootAttempt, usize)> = Vec::new();
+    for (index, e) in trace.entries().iter().enumerate() {
         match &e.op {
             Op::PutRoot { seq, addr, .. } => attempts.push((
                 RootAttempt {
                     node: e.node,
                     seq: *seq,
                     addr: *addr.digest(),
-                    won: e.outcome == Outcome::Ok,
+                    won: e.effect == Some(StoreEffect::Created),
                 },
-                e.outcome == Outcome::Failed(TraceError::Deferred),
+                index,
             )),
-            Op::ReleaseRoot { seq, addr, .. } if e.outcome == Outcome::Ok => {
-                if let Some((held, _)) = attempts.iter_mut().find(|(a, deferred)| {
-                    *deferred && a.node == e.node && a.seq == *seq && a.addr == *addr.digest()
-                }) {
-                    held.won = true;
-                }
+            Op::ReleaseRoot { seq, addr, .. } if e.effect == Some(StoreEffect::Created) => {
+                let (held, _) = attempts
+                    .iter_mut()
+                    .find(|(_, index)| e.release_of == Some(*index))
+                    .unwrap_or_else(|| {
+                        panic!("a release must name a preceding put-root invocation")
+                    });
+                assert_eq!(
+                    (held.node, held.seq, held.addr),
+                    (e.node, *seq, *addr.digest())
+                );
+                held.won = true;
             }
             _ => {}
         }
@@ -761,11 +767,11 @@ const AMBIGUOUS: &str =
 /// otherwise SUCCEED, at an unoccupied seq, because at a read or at an
 /// already-failing write that fault is indistinguishable from `Fail` and
 /// the test would be green while proving nothing. Its assertion is on
-/// the STORE read back through a fault-free handle, never on the error
-/// or the trace: a refused `put_root` and one that LANDED and reported
-/// failure both surface `Backend(`[`INJECTED`]`)` and both record
-/// `failed(injected)`, so neither the error nor the artifact can tell
-/// them apart.
+/// the STORE read back through a fault-free handle, never on the error:
+/// a refused `put_root` and one that LANDED and reported failure both
+/// surface `Backend(`[`INJECTED`]`)`. The artifact tells them apart by
+/// its effect (`none` versus `created`), but the store itself is the
+/// evidence that the root is there.
 ///
 /// *Breaks if:* the ONE-PROBE RULE's read-back is removed (there is then
 /// no probe entry after the `put_root` at all), or if a failed probe
@@ -1491,13 +1497,13 @@ enum Fate {
 }
 
 /// Every successful write of a root at `seq`, in trace order, as the
-/// address it wrote: `put-root … -> ok` and `release-root … -> ok`.
+/// address it wrote: a `put-root` or `release-root` with a created effect.
 /// More than one is an overwrite.
 fn winning_writes(trace: &Trace, seq: u64) -> Vec<(u32, Address)> {
     trace
         .entries()
         .iter()
-        .filter(|e| e.outcome == Outcome::Ok)
+        .filter(|e| e.effect == Some(StoreEffect::Created))
         .filter_map(|e| match &e.op {
             Op::PutRoot { seq: s, addr, .. } | Op::ReleaseRoot { seq: s, addr, .. }
                 if *s == seq =>
@@ -1510,22 +1516,20 @@ fn winning_writes(trace: &Trace, seq: u64) -> Vec<(u32, Address)> {
 }
 
 /// The address of the FIRST write of a root at `seq` that reached the
-/// store, in trace order: a `put-root` the store answered (`ok` or
-/// `failed(already-exists)`), or a held write's `release-root` either
-/// way. A `put-root` refused by injection, or held (`failed(deferred)`),
-/// did not reach the store at that point and is not a candidate.
+/// store, in trace order. A `put-root` lost or held at admission has no
+/// store effect at that point. A release either created the root or
+/// encountered a store refusal.
 fn earliest_store_write(trace: &Trace, seq: u64) -> Option<Address> {
     trace.entries().iter().find_map(|e| match &e.op {
-        Op::PutRoot { seq: s, addr, .. }
+        Op::PutRoot { seq: s, addr, .. } | Op::ReleaseRoot { seq: s, addr, .. }
             if *s == seq
                 && matches!(
-                    e.outcome,
-                    Outcome::Ok | Outcome::Failed(TraceError::AlreadyExists)
+                    e.effect,
+                    Some(StoreEffect::Created | StoreEffect::Refused(TraceError::AlreadyExists))
                 ) =>
         {
             Some(*addr)
         }
-        Op::ReleaseRoot { seq: s, addr, .. } if *s == seq => Some(*addr),
         _ => None,
     })
 }
@@ -1625,7 +1629,7 @@ fn deferred_put_released_at_every_boundary_lands_once_or_is_refused() {
             .entries()
             .iter()
             .skip(held_at.saturating_add(1))
-            .filter(|e| scenario::is_store_op(&e.op))
+            .filter(|e| e.release_of.is_none() && scenario::is_store_op(&e.op))
             .count();
         u32::try_from(later).unwrap_or(u32::MAX)
     };
@@ -1658,16 +1662,16 @@ fn deferred_put_released_at_every_boundary_lands_once_or_is_refused() {
             .filter(|e| matches!(e.op, Op::ReleaseRoot { .. }))
             .collect();
         let fate = match releases.as_slice() {
-            [only] => match (&only.op, only.outcome) {
-                (Op::ReleaseRoot { seq, addr, .. }, outcome)
+            [only] => match (&only.op, only.effect) {
+                (Op::ReleaseRoot { seq, addr, .. }, effect)
                     if (*seq, *addr) == (held_seq, held_addr) =>
                 {
-                    match outcome {
-                        Outcome::Ok => Fate::Landed,
-                        Outcome::Failed(TraceError::AlreadyExists) => Fate::Refused,
+                    match effect {
+                        Some(StoreEffect::Created) => Fate::Landed,
+                        Some(StoreEffect::Refused(TraceError::AlreadyExists)) => Fate::Refused,
                         other => panic!(
                             "release after {release_after}: a release is landed or refused, \
-                             got {other}. {}",
+                             got {other:?}. {}",
                             scenario::replay(DEFER_SWEEP, scenario::DRIVER_SEED)
                         ),
                     }
@@ -1804,22 +1808,22 @@ fn deferred_put_released_before_any_reissue_lands_without_an_overwrite() {
         scenario::replay(DEFER_EARLY, scenario::DRIVER_SEED)
     );
     // The release sits immediately before the probe in the artifact.
-    let release_then_probe: Vec<String> = trace
+    let release_then_probe: Vec<&Entry> = trace
         .entries()
         .iter()
         .filter(|e| e.node == 0)
         .skip_while(|e| e.outcome != Outcome::Failed(TraceError::Deferred))
         .skip(1)
         .take(2)
-        .map(|e| format!("{} -> {}", e.op, e.outcome))
         .collect();
     assert!(
         release_then_probe
             .first()
-            .is_some_and(|l| l.starts_with("release-root ") && l.ends_with("-> ok"))
+            .is_some_and(|e| matches!(e.op, Op::ReleaseRoot { .. })
+                && e.effect == Some(StoreEffect::Created))
             && release_then_probe
                 .get(1)
-                .is_some_and(|l| l.starts_with("get-root ")),
+                .is_some_and(|e| matches!(e.op, Op::GetRoot { .. })),
         "expected the landed release and then the probe: {release_then_probe:?}"
     );
     let head = resolve(&sim).unwrap_or_else(|e| panic!("the landed root must resolve: {e}"));
@@ -2160,7 +2164,7 @@ fn a_deferred_put_in_a_concurrent_race_never_leaves_two_winners() {
         let mut occupied: BTreeSet<u64> = BTreeSet::new();
         for e in trace.entries() {
             match &e.op {
-                Op::PutRoot { seq, .. } if e.outcome == Outcome::Ok => {
+                Op::PutRoot { seq, .. } if e.effect == Some(StoreEffect::Created) => {
                     assert!(
                         occupied.insert(*seq),
                         "seed {seed}: a put_root succeeded at occupied seq {seq}. {}",
@@ -2169,19 +2173,19 @@ fn a_deferred_put_in_a_concurrent_race_never_leaves_two_winners() {
                 }
                 Op::ReleaseRoot { seq, .. } => {
                     let expected = if occupied.contains(seq) {
-                        Outcome::Failed(TraceError::AlreadyExists)
+                        StoreEffect::Refused(TraceError::AlreadyExists)
                     } else {
-                        Outcome::Ok
+                        StoreEffect::Created
                     };
                     assert_eq!(
-                        e.outcome,
-                        expected,
+                        e.effect,
+                        Some(expected),
                         "seed {seed}: the release at seq {seq} must be refused exactly when the \
                          seq is occupied. {}",
                         scenario::replay(DEFER_RACE, seed)
                     );
                     occupied.insert(*seq);
-                    fates.insert(e.outcome.to_string());
+                    fates.insert(expected.to_string());
                 }
                 _ => {}
             }

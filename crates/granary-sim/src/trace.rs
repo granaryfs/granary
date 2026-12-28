@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The sim owns its replay artifact: a structured
-//! operation log the fakes append to, rendered by the formatter below.
+//! event log the fakes append to, rendered by the formatter below.
 //!
 //! **Not `tracing`.** The meta-test compares one seed's artifact across
 //! two processes byte for byte, and `tracing` cannot be that artifact:
@@ -72,6 +72,11 @@
 //!    one; [`Volume`]'s closed alphabet is what removes that, and
 //!    `structurally_different_traces_never_render_identically` is the
 //!    property test.
+//!
+//! Store entries record the store effect separately from the caller's
+//! answer. A delayed request's release names the zero-based position of
+//! its original entry, and carries no caller answer of its own.
+//! A delayed answer has its own linked delivery entry once it reaches the caller.
 //!
 //! # Why an address here is a bare `[u8; 32]`
 //!
@@ -314,10 +319,12 @@ pub enum TraceError {
     Corrupt,
     /// The fault schedule made this operation fail.
     Injected,
-    /// The fault schedule told the caller this `put_root` failed and
-    /// HELD the write for a later release — distinct from
+    /// The fault schedule told the caller the request failed and
+    /// HELD it for a later release — distinct from
     /// [`TraceError::Injected`], because a held write may still land.
     Deferred,
+    /// The store had no space for the write.
+    StoreFull,
     /// An io failure, named by its KIND alone.
     Io(IoKind),
     /// A sync returned failure (the decision-log fake's
@@ -340,6 +347,7 @@ impl fmt::Display for TraceError {
             Self::Corrupt => f.write_str("corrupt"),
             Self::Injected => f.write_str("injected"),
             Self::Deferred => f.write_str("deferred"),
+            Self::StoreFull => f.write_str("store-full"),
             Self::Io(kind) => write!(f, "io:{kind}"),
             Self::SyncFailed => f.write_str("sync-failed"),
             Self::OutOfRange => f.write_str("out-of-range"),
@@ -348,7 +356,7 @@ impl fmt::Display for TraceError {
     }
 }
 
-/// One operation against one seam.
+/// The kind and fields of a trace entry.
 ///
 /// The three object PUTs each carry a mandatory [`Address`], and
 /// [`Op::WriteHint`] carries the `(volume, seq)` pair that is a hint's
@@ -432,8 +440,8 @@ pub enum Op {
     },
     /// A deferred `put_root` reaching its release point: the held write
     /// applied create-only, recorded under the node that issued it. Not
-    /// an operation any node issued at that point, so it carries no
-    /// operation index.
+    /// an operation any node issued at that point. The entry links back
+    /// to the original invocation.
     ReleaseRoot {
         /// Volume namespace.
         volume: Volume,
@@ -441,6 +449,11 @@ pub enum Op {
         seq: u64,
         /// Address of the held root bytes.
         addr: Address,
+    },
+    /// Delivery of a delayed store answer under the node that issued the request.
+    DeliverAnswer {
+        /// The zero-based trace position of the invocation.
+        answer_of: usize,
     },
     /// The out-of-band admin handle planting a root.
     AdminPlantRoot {
@@ -470,6 +483,7 @@ pub enum Op {
 }
 
 impl fmt::Display for Op {
+    /// Render the event kind and its fields in the artifact's fixed vocabulary.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::PutBin { addr } => write!(f, "put-bin addr={addr}"),
@@ -490,6 +504,7 @@ impl fmt::Display for Op {
             Self::ReleaseRoot { volume, seq, addr } => {
                 write!(f, "release-root vol={volume} seq={seq} addr={addr}")
             }
+            Self::DeliverAnswer { answer_of } => write!(f, "deliver-answer answer-of={answer_of}"),
             Self::AdminPlantRoot { volume, seq, addr } => {
                 write!(f, "admin-plant-root vol={volume} seq={seq} addr={addr}")
             }
@@ -1106,7 +1121,7 @@ impl fmt::Display for LogOp {
     }
 }
 
-/// What the operation answered.
+/// What reached the caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     /// Succeeded.
@@ -1120,6 +1135,8 @@ pub enum Outcome {
     Absent,
     /// Failed, from the fixed vocabulary.
     Failed(TraceError),
+    /// No answer has reached the caller.
+    NoAnswer,
 }
 
 impl fmt::Display for Outcome {
@@ -1130,11 +1147,40 @@ impl fmt::Display for Outcome {
             Self::Unchanged => f.write_str("unchanged"),
             Self::Absent => f.write_str("absent"),
             Self::Failed(err) => write!(f, "failed({err})"),
+            Self::NoAnswer => f.write_str("no-answer"),
         }
     }
 }
 
-/// One recorded operation.
+/// What the store did with a request, whatever the caller was told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreEffect {
+    /// The store did not act on the request at this entry.
+    None,
+    /// The store executed the read, including a successful lookup that found nothing.
+    Read,
+    /// A new object or hint was stored.
+    Created,
+    /// An existing object or hint was written again, possibly with equal bytes.
+    Rewritten,
+    /// The store refused the operation before writing anything.
+    Refused(TraceError),
+}
+
+impl fmt::Display for StoreEffect {
+    /// Render the store effect independently of the caller's answer.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::None => f.write_str("none"),
+            Self::Read => f.write_str("read"),
+            Self::Created => f.write_str("created"),
+            Self::Rewritten => f.write_str("rewritten"),
+            Self::Refused(error) => write!(f, "refused({error})"),
+        }
+    }
+}
+
+/// One recorded invocation, later store effect, or answer delivery.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     /// Which sim node issued it. A harness-assigned index, not an
@@ -1144,9 +1190,13 @@ pub struct Entry {
     pub op: Op,
     /// What it answered.
     pub outcome: Outcome,
+    /// The effect of a simulated remote store operation.
+    pub effect: Option<StoreEffect>,
+    /// For a delayed effect, the zero-based trace position of its invocation.
+    pub release_of: Option<usize>,
 }
 
-/// The replay artifact: the ordered operation log of one run.
+/// The replay artifact: the ordered event log of one run.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Trace {
     entries: Vec<Entry>,
@@ -1159,9 +1209,42 @@ impl Trace {
         Self::default()
     }
 
-    /// Append an operation.
+    /// Append an entry without a store effect.
     pub fn record(&mut self, node: u32, op: Op, outcome: Outcome) {
-        self.entries.push(Entry { node, op, outcome });
+        self.entries.push(Entry {
+            node,
+            op,
+            outcome,
+            effect: None,
+            release_of: None,
+        });
+    }
+
+    /// Append a store entry and return its zero-based position.
+    pub(crate) fn record_store(
+        &mut self,
+        node: u32,
+        op: Op,
+        effect: StoreEffect,
+        outcome: Outcome,
+        release_of: Option<usize>,
+    ) -> usize {
+        let index = self.entries.len();
+        self.entries.push(Entry {
+            node,
+            op,
+            outcome,
+            effect: Some(effect),
+            release_of,
+        });
+        index
+    }
+
+    /// Append delivery of an answer linked to the invocation at `index`.
+    pub(crate) fn record_answer(&mut self, index: usize, outcome: Outcome) {
+        if let Some(entry) = self.entries.get(index) {
+            self.record(entry.node, Op::DeliverAnswer { answer_of: index }, outcome);
+        }
     }
 
     /// The entries, in the order they happened.
@@ -1180,7 +1263,7 @@ impl Trace {
         self.entries.is_empty()
     }
 
-    /// Render the artifact: one `\n`-terminated line per operation, in
+    /// Render the artifact: one `\n`-terminated line per entry, in
     /// order, fields in a fixed order.
     ///
     /// Nothing here reads the environment, the clock or the process, so
@@ -1197,7 +1280,14 @@ impl fmt::Display for Trace {
     /// use; this is where the bytes are decided.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for entry in &self.entries {
-            writeln!(f, "n{} {} -> {}", entry.node, entry.op, entry.outcome)?;
+            write!(f, "n{} {}", entry.node, entry.op)?;
+            if let Some(index) = entry.release_of {
+                write!(f, " release-of={index}")?;
+            }
+            if let Some(effect) = entry.effect {
+                write!(f, " effect={effect}")?;
+            }
+            writeln!(f, " -> {}", entry.outcome)?;
         }
         Ok(())
     }

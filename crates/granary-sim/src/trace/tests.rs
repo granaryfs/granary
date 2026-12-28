@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Unit tests for `crate::trace` — the sim's replay artifact:
-//! the structured operation log the fakes append to, and its
+//! the structured event log the fakes append to, and its
 //! formatter.
 //!
 //! Out-of-line: `granary-sim`'s non-test artifact has its
@@ -18,7 +18,7 @@
 
 use super::{
     Address, Barrier, Damage, DrawRow, Fill, IoKind, LogCall, LogOp, LogPath, LogViolation, Op,
-    Outcome, Refusal, Trace, TraceError, TruncationDraw, Verdict, Volume,
+    Outcome, Refusal, StoreEffect, Trace, TraceError, TruncationDraw, Verdict, Volume,
 };
 use std::io;
 
@@ -35,31 +35,43 @@ fn every_variant() -> Trace {
     let mut t = Trace::new();
     let vol = demo;
     t.record(0, Op::MaxSeq { volume: vol() }, Outcome::Ok);
-    t.record(0, Op::PutBin { addr: A }, Outcome::Novel);
-    t.record(
+    t.record_store(
+        0,
+        Op::PutBin { addr: A },
+        StoreEffect::Created,
+        Outcome::Novel,
+        None,
+    );
+    t.record_store(
         1,
         Op::PutMeta {
             volume: vol(),
             addr: B,
         },
+        StoreEffect::Rewritten,
         Outcome::Unchanged,
+        None,
     );
-    t.record(
+    t.record_store(
         1,
         Op::PutRoot {
             volume: vol(),
             seq: 2,
             addr: C,
         },
+        StoreEffect::Created,
         Outcome::Ok,
+        None,
     );
-    t.record(
+    t.record_store(
         0,
         Op::WriteHint {
             volume: vol(),
             seq: 2,
         },
+        StoreEffect::Created,
         Outcome::Ok,
+        None,
     );
     t.record(
         2,
@@ -352,27 +364,30 @@ fn log_verdict_ops() -> Vec<LogOp> {
     ops
 }
 
-/// [`every_variant`]'s tail: a held write's two entries and the admin
-/// handle's three, in the order the line-format pin expects.
+/// Record a held write, admin calls and a delayed read for the line-format pin.
 fn record_held_and_admin(t: &mut Trace) {
     let vol = demo;
-    t.record(
+    let invocation = t.record_store(
         1,
         Op::PutRoot {
             volume: vol(),
             seq: 3,
             addr: A,
         },
+        StoreEffect::None,
         Outcome::Failed(TraceError::Deferred),
+        None,
     );
-    t.record(
+    t.record_store(
         1,
         Op::ReleaseRoot {
             volume: vol(),
             seq: 3,
             addr: A,
         },
-        Outcome::Failed(TraceError::AlreadyExists),
+        StoreEffect::Refused(TraceError::AlreadyExists),
+        Outcome::NoAnswer,
+        Some(invocation),
     );
     t.record(
         4,
@@ -392,6 +407,14 @@ fn record_held_and_admin(t: &mut Trace) {
         Outcome::Absent,
     );
     t.record(4, Op::AdminListRoots { volume: vol() }, Outcome::Ok);
+    let delayed_read = t.record_store(
+        2,
+        Op::ReadHint { volume: vol() },
+        StoreEffect::Read,
+        Outcome::NoAnswer,
+        None,
+    );
+    t.record_answer(delayed_read, Outcome::Absent);
 }
 
 #[test]
@@ -399,10 +422,10 @@ fn render_pins_the_line_format() {
     let (a, b, c) = ("aa".repeat(32), "bb".repeat(32), "cc".repeat(32));
     let expected = format!(
         "n0 max-seq vol=demo -> ok\n\
-         n0 put-bin addr={a} -> novel\n\
-         n1 put-meta vol=demo addr={b} -> unchanged\n\
-         n1 put-root vol=demo seq=2 addr={c} -> ok\n\
-         n0 write-hint vol=demo seq=2 -> ok\n\
+         n0 put-bin addr={a} effect=created -> novel\n\
+         n1 put-meta vol=demo addr={b} effect=rewritten -> unchanged\n\
+         n1 put-root vol=demo seq=2 addr={c} effect=created -> ok\n\
+         n0 write-hint vol=demo seq=2 effect=created -> ok\n\
          n2 get-bin-range addr={a} off=10 len=5 -> ok\n\
          n2 get-meta vol=demo addr={b} -> failed(not-found)\n\
          n2 get-root vol=demo seq=9 -> absent\n\
@@ -410,11 +433,13 @@ fn render_pins_the_line_format() {
          n3 get-grain addr={c} -> ok\n\
          n3 has-grain addr={c} -> absent\n\
          n3 max-seq vol=-rejected- -> failed(invalid-volume)\n\
-         n1 put-root vol=demo seq=3 addr={a} -> failed(deferred)\n\
-         n1 release-root vol=demo seq=3 addr={a} -> failed(already-exists)\n\
+         n1 put-root vol=demo seq=3 addr={a} effect=none -> failed(deferred)\n\
+         n1 release-root vol=demo seq=3 addr={a} release-of=12 effect=refused(already-exists) -> no-answer\n\
          n4 admin-plant-root vol=demo seq=7 addr={b} -> ok\n\
          n4 admin-delete-root vol=demo seq=0 -> absent\n\
          n4 admin-list-roots vol=demo -> ok\n\
+         n2 read-hint vol=demo effect=read -> no-answer\n\
+         n2 deliver-answer answer-of=17 -> absent\n\
          n5 log-call call=read-marker -> ok\n\
          n5 log-call call=write-marker -> ok\n\
          n5 log-call call=read -> ok\n\
@@ -641,7 +666,7 @@ fn a_volume_cannot_smuggle_a_second_line_into_the_artifact() {
 /// The root-writing operations for the injectivity corpus below. They
 /// share every field — `(volume, seq, addr)` — so only the operation
 /// word tells a PUT from its later release or from an operator's plant,
-/// and only the outcome tells a held write's two fates apart.
+/// and the durable effect tells a held write's two fates apart.
 fn root_writing_corpus() -> Vec<(&'static str, Trace)> {
     let one = |op: Op, outcome| {
         let mut t = Trace::new();
@@ -649,25 +674,47 @@ fn root_writing_corpus() -> Vec<(&'static str, Trace)> {
         t
     };
     let (seq, addr) = (1, A);
-    let put = |outcome| {
-        one(
+    let put = |effect, outcome| {
+        let mut t = Trace::new();
+        t.record_store(
+            0,
             Op::PutRoot {
                 volume: demo(),
                 seq,
                 addr,
             },
+            effect,
             outcome,
-        )
+            None,
+        );
+        t
     };
-    let release = |outcome| {
-        one(
+    let deferred = Outcome::Failed(TraceError::Deferred);
+    let release = |effect, release_of| {
+        let mut t = put(StoreEffect::None, deferred);
+        t.record_store(
+            0,
+            Op::PutRoot {
+                volume: demo(),
+                seq,
+                addr,
+            },
+            StoreEffect::None,
+            deferred,
+            None,
+        );
+        t.record_store(
+            0,
             Op::ReleaseRoot {
                 volume: demo(),
                 seq,
                 addr,
             },
-            outcome,
-        )
+            effect,
+            Outcome::NoAnswer,
+            Some(release_of),
+        );
+        t
     };
     let delete = |seq| {
         one(
@@ -678,18 +725,29 @@ fn root_writing_corpus() -> Vec<(&'static str, Trace)> {
             Outcome::Ok,
         )
     };
-    let refused = Outcome::Failed(TraceError::AlreadyExists);
+    let injected = Outcome::Failed(TraceError::Injected);
     vec![
+        ("put-root, deferred", put(StoreEffect::None, deferred)),
+        ("put-root, request lost", put(StoreEffect::None, injected)),
+        ("put-root, answer lost", put(StoreEffect::Created, injected)),
         (
-            "put-root, deferred",
-            put(Outcome::Failed(TraceError::Deferred)),
+            "put-root, caller left",
+            put(StoreEffect::Created, Outcome::NoAnswer),
+        ),
+        ("put-root, answered", put(StoreEffect::Created, Outcome::Ok)),
+        ("release, landed", release(StoreEffect::Created, 0)),
+        (
+            "release, different invocation",
+            release(StoreEffect::Created, 1),
         ),
         (
-            "put-root, injected",
-            put(Outcome::Failed(TraceError::Injected)),
+            "release, refused",
+            release(StoreEffect::Refused(TraceError::AlreadyExists), 0),
         ),
-        ("release, landed", release(Outcome::Ok)),
-        ("release, refused", release(refused)),
+        (
+            "release, full",
+            release(StoreEffect::Refused(TraceError::StoreFull), 0),
+        ),
         (
             "admin plant",
             one(
@@ -712,9 +770,8 @@ fn root_writing_corpus() -> Vec<(&'static str, Trace)> {
 
 /// Rule 5, as the property and not as an anecdote: no two
 /// structurally different traces render the same bytes. Each pair
-/// below differs in exactly one place — the node, the op, a field,
-/// the outcome, the entry count — so a rendering that dropped or
-/// merged any of them shows up here.
+/// isolates a difference for the node, operation, outcome, durable
+/// effect, release or delivery link, or entry order or count.
 #[test]
 fn structurally_different_traces_never_render_identically() {
     let read = |node, volume| {
@@ -723,15 +780,17 @@ fn structurally_different_traces_never_render_identically() {
         t
     };
     let evil = || Volume::new("evil").expect("evil is a DNS-1123 label");
-    let hint = |seq, outcome| {
+    let hint = |seq, effect, outcome| {
         let mut t = Trace::new();
-        t.record(
+        t.record_store(
             0,
             Op::WriteHint {
                 volume: demo(),
                 seq,
             },
+            effect,
             outcome,
+            None,
         );
         t
     };
@@ -753,6 +812,26 @@ fn structurally_different_traces_never_render_identically() {
         t.record(0, Op::ReadHint { volume: evil() }, Outcome::Ok);
         t
     };
+    let record_hint_read = |t: &mut Trace, effect, outcome| {
+        t.record_store(0, Op::ReadHint { volume: demo() }, effect, outcome, None);
+    };
+    let delayed_answer = |answer_before_read, answer_of| {
+        let mut t = hint(2, StoreEffect::Created, Outcome::NoAnswer);
+        record_hint_read(&mut t, StoreEffect::Read, Outcome::NoAnswer);
+        if answer_before_read {
+            t.record_answer(answer_of, Outcome::Ok);
+        }
+        t.record(1, Op::ReadHint { volume: demo() }, Outcome::Ok);
+        if !answer_before_read {
+            t.record_answer(answer_of, Outcome::Ok);
+        }
+        t
+    };
+    let injected_read = |effect| {
+        let mut t = Trace::new();
+        record_hint_read(&mut t, effect, Outcome::Failed(TraceError::Injected));
+        t
+    };
     let corpus: Vec<(&str, Trace)> = [
         ("empty", Trace::new()),
         ("one read", read(0, demo())),
@@ -760,14 +839,26 @@ fn structurally_different_traces_never_render_identically() {
         ("one read, other volume", read(0, evil())),
         ("one read, rejected volume", read(0, Volume::rejected())),
         ("two reads", two_reads),
+        ("answer before read", delayed_answer(true, 0)),
+        ("answer after read", delayed_answer(false, 0)),
+        ("answer to another invocation", delayed_answer(false, 1)),
+        ("read, request lost", injected_read(StoreEffect::None)),
+        ("read, answer lost", injected_read(StoreEffect::Read)),
         ("max-seq, same volume", {
             let mut t = Trace::new();
             t.record(0, Op::MaxSeq { volume: demo() }, Outcome::Ok);
             t
         }),
-        ("hint seq 2", hint(2, Outcome::Ok)),
-        ("hint seq 22", hint(22, Outcome::Ok)),
-        ("hint seq 2, other outcome", hint(2, Outcome::Novel)),
+        ("hint seq 2", hint(2, StoreEffect::Created, Outcome::Ok)),
+        ("hint seq 22", hint(22, StoreEffect::Created, Outcome::Ok)),
+        (
+            "hint seq 2, other outcome",
+            hint(2, StoreEffect::Created, Outcome::Novel),
+        ),
+        (
+            "hint seq 2, repeated",
+            hint(2, StoreEffect::Rewritten, Outcome::Ok),
+        ),
         ("range 1..24", range(1, 23)),
         ("range 12..15", range(12, 3)),
     ]
@@ -793,7 +884,7 @@ fn structurally_different_traces_never_render_identically() {
 /// a new arm satisfy the compiler alone.
 #[test]
 fn every_variant_really_builds_every_op() {
-    const OP_KINDS: usize = 16;
+    const OP_KINDS: usize = 17;
     fn kind(op: &Op) -> usize {
         match op {
             Op::PutBin { .. } => 0,
@@ -812,6 +903,7 @@ fn every_variant_really_builds_every_op() {
             Op::AdminDeleteRoot { .. } => 13,
             Op::AdminListRoots { .. } => 14,
             Op::Log(_) => 15,
+            Op::DeliverAnswer { .. } => 16,
         }
     }
     let mut seen: Vec<usize> = every_variant()

@@ -116,8 +116,9 @@ pub type Task<T> = Pin<Box<dyn Future<Output = T>>>;
 
 /// Suspend exactly once, then resume.
 ///
-/// This is the sim's await point. Every fake operation awaits it exactly
-/// once, which is what gives the scheduler a boundary to interleave at:
+/// Each remote store call awaits this at admission, giving the scheduler
+/// a boundary to interleave at. Delayed replies can add further yields.
+/// The admission yield is required:
 /// without a genuine suspension the first task polled runs to completion
 /// and nothing ever contends (the ready-shaped-fake defect — a fake that
 /// never pends makes interleaving impossible however the loop is

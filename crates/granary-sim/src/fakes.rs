@@ -11,21 +11,21 @@
 //!    ([`crate::trace`]), and the fakes are the only things that write to
 //!    it: a store operation nothing recorded is a step of the run that
 //!    the cross-process replay check cannot see.
-//! 2. **It suspends exactly once**, on [`yield_once`]. This is a genuine
+//! 2. **It suspends on admission**, on [`yield_once`]. This is a genuine
 //!    await point, and it is not optional: granary-core's own in-crate
 //!    fakes are `ready`-shaped, to the point that their shared test
 //!    harness asserts `the fake future never pends` — and a fake that
 //!    never pends makes interleaving impossible however the scheduler is
 //!    written, because the first publisher polled runs to completion
-//!    before the second is polled at all. That is the exact degeneracy
-//!    that made the original concurrency scenario vacuous.
-//! 3. **It consults the fault schedule** ([`Faults`]).
-//! 4. **It validates the volume name.** `checked_volume` is a CONTRACT
+//!    before the second is polled at all. Only a planned answer delay
+//!    adds suspension points to a call after admission.
+//! 3. **It validates the volume name.** `checked_volume` is a CONTRACT
 //!    obligation on every implementation of these traits, not the
 //!    production adapter's private business: a fake that skips DNS-1123
 //!    validation accepts names production refuses, and a scenario that
 //!    passes here against a store that would have rejected its volume
 //!    proves nothing.
+//! 4. **It consults the fault schedule** ([`Faults`]).
 //!
 //! **The local seam is the one exception to (2), by construction.**
 //! [`GrainSource`] is SYNCHRONOUS — the local store is a filesystem and
@@ -53,25 +53,18 @@
 //! `put_root`/`get_root`/`max_seq` property, so a `RootStore` that
 //! diverged would make those scenarios prove something about this fake.
 //!
-//! # The fault set, and what is deliberately absent
+//! # Request and answer faults
 //!
-//! [`Fault::Fail`] (the operation errors), [`Fault::LandButReportFailure`]
-//! (the state change APPLIES and the caller sees an error anyway),
-//! [`Fault::FailProbe`] (the `get_root` probe that follows a failed
-//! `put_root` fails too), [`Fault::CrashAt`] (the publish stops dead),
-//! [`Fault::FailFrom`] (the remote stops answering and stays down), and
-//! [`Fault::DeferPut`] (the caller is told a `put_root` failed while the
-//! write is held and lands LATER, after the caller gave up).
-//! Two exclusions are as deliberate as the inclusions:
+//! [`Fault::On`] counts zero-based occurrences of one operation on each
+//! handle. An exact global index takes precedence over a named occurrence,
+//! followed by standing refusals. [`SimStore::unfired_faults`] reports
+//! planned effects that did not apply.
 //!
-//! - **Delay and reorder are the SCHEDULER's job, not a timer's.** There
-//!   are no timers here and no clock. Two publishers observe each other
-//!   in a different order because [`crate::sched::Scheduler`] polled them
-//!   in a different order, which is seed-driven and replayable; a timer
-//!   would make replay depend on tokio's timer ordering, which is the
-//!   dependency this design removes. [`Fault::DeferPut`] keeps to this:
-//!   its release point is a count of later store operations, so where
-//!   it lands is a function of the fault schedule and the seed alone.
+//! Request delay uses a count of intervening run store operations. Held
+//! requests outlive their callers and execute in order when due, just
+//! before the arriving operation acts. Answer delay uses extra scheduler
+//! yields. Both use the scheduler's ordering and have no wall-clock timer.
+//!
 //! - **No torn writes.** A single-shot PUT is atomic per object, so an
 //!   object is never half-written. The authority is S3's consistency
 //!   model — "if you receive a success response, Amazon S3 added the
@@ -116,14 +109,13 @@
 //!
 //! [`Fault::CrashAt`] POISONS the node: the named operation applies
 //! nothing, and so does every operation that node attempts afterwards.
-//! Surviving state is therefore exactly what landed BEFORE the crash
-//! point. The publish future still unwinds its own error path, so a
-//! crash at `put_root` is followed in the trace by the refused `get_root`
-//! probe — a read, which changes nothing, so the surviving state is
-//! unaffected by it.
+//! Requests already held by the store can still land after the crash.
+//! The publish future still unwinds its own error path, so a crash at
+//! `put_root` is followed in the trace by the refused `get_root` probe.
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -139,13 +131,93 @@ use granary_core::root::{Timestamp, VolumeName};
 use granary_core::rootstore::{HintRead, HintToken, RootStore, RootStoreError, filter_above};
 
 use crate::sched::yield_once;
-use crate::trace::{Address, Op, Outcome, Trace, TraceError, Volume};
+use crate::trace::{Address, Op, Outcome, StoreEffect, Trace, TraceError, Volume};
 
 // --------------------------------------------------------------- faults
+
+/// Keep the test's coverage list tied to the set of named operations.
+macro_rules! store_ops {
+    ($($(#[$doc:meta])* $kind:ident),+ $(,)?) => {
+        /// An operation counted by a named store fault.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        pub enum StoreOp {
+            $($(#[$doc])* $kind),+
+        }
+
+        #[cfg(test)]
+        impl StoreOp {
+            const ALL: &[Self] = &[$(Self::$kind),+];
+        }
+    };
+}
+
+store_ops! {
+    /// Create a root if absent.
+    PutRoot,
+    /// Fetch a numbered root.
+    GetRoot,
+    /// Read or revalidate the advisory hint.
+    ReadHint,
+    /// Write the advisory hint.
+    WriteHint,
+    /// List roots to find the highest sequence, optionally filtered by a floor.
+    MaxSeq,
+    /// Store a bin by digest.
+    PutBin,
+    /// Store a metadata object by grain ID.
+    PutMeta,
+    /// Read a metadata object by grain ID.
+    GetMeta,
+    /// Read a range of a bin.
+    GetBinRange,
+}
+
+impl StoreOp {
+    /// Whether the operation can change durable state.
+    const fn writes(self) -> bool {
+        matches!(
+            self,
+            Self::PutRoot | Self::WriteHint | Self::PutBin | Self::PutMeta
+        )
+    }
+}
+
+/// The effect of a fault at a named store operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreFault {
+    /// Refuse before the request reaches the store.
+    LoseRequest,
+    /// Execute a successful request and replace its answer with a transport error.
+    LoseAnswer,
+    /// Return a transport error and execute the request before a later operation.
+    DelayRequest {
+        /// Number of intervening store operations before the request can execute.
+        release_after: u32,
+    },
+    /// Execute on admission and let the caller poll or abandon the delayed answer.
+    DelayAnswer {
+        /// Number of additional scheduler yields before the answer is ready.
+        /// Zero leaves the fault unfired.
+        polls: u32,
+    },
+    /// Create a competing root containing `b"foreign"` before a create of a free key.
+    Collision,
+    /// Refuse a write before it takes effect because the store is full.
+    Full,
+}
 
 /// One injected failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fault {
+    /// Apply an effect to a particular occurrence of one operation on this node.
+    On {
+        /// Operation whose occurrences are counted.
+        op: StoreOp,
+        /// Zero-based occurrence of this operation, counted when issued.
+        occurrence: u32,
+        /// What happens at the named occurrence.
+        effect: StoreFault,
+    },
     /// The node's store operation at this index errors, and nothing it
     /// would have written lands.
     Fail(u32),
@@ -236,37 +308,29 @@ pub enum Fault {
     },
 }
 
-/// What an injection does at the point of an operation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Injection {
-    /// Refuse, applying nothing.
-    Refuse,
-    /// Apply, then refuse.
-    LandThenRefuse,
-    /// Refuse, and poison the node.
-    Crash,
-    /// Refuse, and hold a `put_root` for release after this many
-    /// later store operations.
-    Defer(u32),
+/// Issuance counts and the faults that have yet to apply on this handle.
+#[derive(Debug, Default)]
+struct FaultProgress {
+    occurrences: BTreeMap<StoreOp, u32>,
+    remaining: Faults,
 }
 
-impl Injection {
-    /// Whether the operation is refused WITHOUT applying its write
-    /// now — every injection except [`Injection::LandThenRefuse`].
-    const fn refuses_before_applying(self) -> bool {
-        matches!(self, Self::Refuse | Self::Crash | Self::Defer(_))
-    }
+/// The two ways the plan can identify this request.
+#[derive(Debug, Clone, Copy)]
+struct Occurrence {
+    index: u32,
+    op: StoreOp,
+    number: u32,
 }
 
 /// A node's fault schedule.
 ///
-/// Indexed faults are keyed by operation index, so a schedule cannot
-/// name one index twice: a later [`Faults::with`] at an index already
-/// spoken for REPLACES it rather than stacking, which keeps the meaning
-/// of an index single-valued.
+/// A later [`Faults::with`] for the same global index or the same named
+/// occurrence replaces the earlier effect at that position.
 #[derive(Debug, Clone, Default)]
 pub struct Faults {
-    at: BTreeMap<u32, Injection>,
+    at: BTreeMap<u32, Fault>,
+    on: BTreeMap<(StoreOp, u32), StoreFault>,
     fail_probe: bool,
     /// [`Fault::FailFrom`]'s threshold — `None` when never set. A
     /// standing refusal from this index on, kept apart from `at`
@@ -292,17 +356,18 @@ impl Faults {
     #[must_use]
     pub fn with(mut self, fault: Fault) -> Self {
         match fault {
-            Fault::Fail(at) => {
-                self.at.insert(at, Injection::Refuse);
+            Fault::Fail(at)
+            | Fault::LandButReportFailure(at)
+            | Fault::CrashAt(at)
+            | Fault::DeferPut { at, .. } => {
+                self.at.insert(at, fault);
             }
-            Fault::LandButReportFailure(at) => {
-                self.at.insert(at, Injection::LandThenRefuse);
-            }
-            Fault::CrashAt(at) => {
-                self.at.insert(at, Injection::Crash);
-            }
-            Fault::DeferPut { at, release_after } => {
-                self.at.insert(at, Injection::Defer(release_after));
+            Fault::On {
+                op,
+                occurrence,
+                effect,
+            } => {
+                self.on.insert((op, occurrence), effect);
             }
             Fault::FailProbe => self.fail_probe = true,
             Fault::FailFrom(at) => self.fail_from = Some(at),
@@ -313,7 +378,7 @@ impl Faults {
     /// Whether this schedule injects anything at all.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.at.is_empty() && !self.fail_probe && self.fail_from.is_none()
+        self.at.is_empty() && self.on.is_empty() && !self.fail_probe && self.fail_from.is_none()
     }
 }
 
@@ -335,27 +400,31 @@ struct State {
     meta: BTreeMap<(String, GrainId), Vec<u8>>,
     /// The local object store every node reads from.
     grains: BTreeMap<GrainId, Vec<u8>>,
-    /// Deferred `put_root`s not yet released, in the order they were
+    /// Deferred requests not yet released, in the order they were
     /// held — a `Vec`, so two released at one boundary apply in that
     /// order on every run.
-    held: Vec<HeldRoot>,
+    held: Vec<HeldRequest>,
 }
 
-/// One deferred `put_root` ([`Fault::DeferPut`]), waiting for its
-/// release point.
-#[derive(Debug)]
-struct HeldRoot {
-    /// The node that issued it — the one its release is recorded under.
+/// A held operation retains everything the store needs after the caller returns.
+struct HeldRequest {
     node: u32,
-    /// The volume — already validated, so its rendering IS the store
-    /// key's volume string, and one field serves both.
-    volume: Volume,
-    seq: u64,
-    addr: Address,
-    bytes: Vec<u8>,
-    /// Store operations still to pass before release; released when an
-    /// operation arrives with this at zero.
+    op: Op,
+    release_of: usize,
     remaining: u32,
+    apply: Box<dyn FnOnce(&mut State) -> StoreEffect + Send>,
+}
+
+impl fmt::Debug for HeldRequest {
+    /// Show the held operation and its release boundary.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HeldRequest")
+            .field("node", &self.node)
+            .field("op", &self.op)
+            .field("release_of", &self.release_of)
+            .field("remaining", &self.remaining)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The state and the artifact, behind separate locks so that recording
@@ -373,21 +442,39 @@ pub(crate) struct World {
 }
 
 impl World {
-    /// One store operation is about to act: release every held root
+    /// Create a root out of band and record the result under the admin node.
+    /// Explicit admin calls also record refusals.
+    fn plant_root(&self, volume: Volume, seq: u64, bytes: Vec<u8>, record_refusal: bool) -> bool {
+        let addr = Address::new(*GrainId::of(&bytes).digest());
+        let planted = insert_root(&mut lock(&self.state).roots, volume.as_str(), seq, bytes);
+        if planted || record_refusal {
+            let outcome = if planted {
+                Outcome::Ok
+            } else {
+                Outcome::Failed(TraceError::AlreadyExists)
+            };
+            lock(&self.trace).record(
+                Sim::ADMIN_NODE,
+                Op::AdminPlantRoot { volume, seq, addr },
+                outcome,
+            );
+        }
+        planted
+    }
+
+    /// One store operation is about to act: release every held request
     /// whose release point this is, then count this operation against
     /// the rest.
     ///
-    /// Each release is applied CREATE-ONLY — a late write never
-    /// overwrites — and recorded, landed or refused, BEFORE the
-    /// arriving operation records its own entry, so the artifact shows
-    /// the release at the boundary where it took effect.
+    /// This executes each due request before the arriving operation
+    /// acts. A late create uses the same create-only insertion as a live one.
     fn pass_store_op(&self) {
-        let released: Vec<(u32, Op, Outcome)> = {
+        let released: Vec<_> = {
             let mut state = lock(&self.state);
             if state.held.is_empty() {
                 return;
             }
-            let (due, mut waiting): (Vec<HeldRoot>, Vec<HeldRoot>) =
+            let (due, mut waiting): (Vec<HeldRequest>, Vec<HeldRequest>) =
                 std::mem::take(&mut state.held)
                     .into_iter()
                     .partition(|h| h.remaining == 0);
@@ -397,24 +484,18 @@ impl World {
             state.held = waiting;
             due.into_iter()
                 .map(|h| {
-                    let landed = insert_root(&mut state.roots, h.volume.as_str(), h.seq, h.bytes);
-                    let op = Op::ReleaseRoot {
-                        volume: h.volume,
-                        seq: h.seq,
-                        addr: h.addr,
+                    let effect = (h.apply)(&mut state);
+                    let op = match h.op {
+                        Op::PutRoot { volume, seq, addr } => Op::ReleaseRoot { volume, seq, addr },
+                        other => other,
                     };
-                    let outcome = if landed {
-                        Outcome::Ok
-                    } else {
-                        Outcome::Failed(TraceError::AlreadyExists)
-                    };
-                    (h.node, op, outcome)
+                    (h.node, op, effect, h.release_of)
                 })
                 .collect()
         };
         let mut trace = lock(&self.trace);
-        for (node, op, outcome) in released {
-            trace.record(node, op, outcome);
+        for (node, op, effect, release_of) in released {
+            trace.record_store(node, op, effect, Outcome::NoAnswer, Some(release_of));
         }
     }
 }
@@ -498,6 +579,10 @@ impl Sim {
         SimStore {
             world: Arc::clone(&self.world),
             node,
+            progress: Mutex::new(FaultProgress {
+                remaining: faults.clone(),
+                ..FaultProgress::default()
+            }),
             faults,
             ops: AtomicU32::new(0),
             crashed: AtomicBool::new(false),
@@ -611,8 +696,7 @@ pub(crate) fn oracle_head_context() -> HeadContext {
 /// Take a lock, recovering from poison.
 ///
 /// A poisoned lock here means a panic already unwound while the lock was
-/// held — the run is single-threaded, so there is no other way to poison
-/// one — and the test that panicked is already failing. Dropping trace
+/// held, and the test that panicked is already failing. Dropping trace
 /// entries or erroring out at that point would only hide the failure
 /// behind a second one, so the guard is recovered rather than reported.
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -659,26 +743,8 @@ impl Admin {
     /// Replacing a root is [`Admin::delete_root`] then this.
     #[must_use]
     pub fn plant_root(&self, volume: &VolumeName, seq: u64, bytes: Vec<u8>) -> bool {
-        let addr = Address::new(*GrainId::of(&bytes).digest());
-        let planted = insert_root(
-            &mut lock(&self.world.state).roots,
-            volume.as_str(),
-            seq,
-            bytes,
-        );
-        self.record(
-            Op::AdminPlantRoot {
-                volume: Volume::from_checked(volume),
-                seq,
-                addr,
-            },
-            if planted {
-                Outcome::Ok
-            } else {
-                Outcome::Failed(TraceError::AlreadyExists)
-            },
-        );
-        planted
+        self.world
+            .plant_root(Volume::from_checked(volume), seq, bytes, true)
     }
 
     /// Delete the root at `(volume, seq)`: `true` when there was one.
@@ -736,6 +802,7 @@ pub struct SimStore {
     world: Arc<World>,
     node: u32,
     faults: Faults,
+    progress: Mutex<FaultProgress>,
     ops: AtomicU32,
     crashed: AtomicBool,
     put_root_failed: AtomicBool,
@@ -810,9 +877,44 @@ impl SimStore {
         }
     }
 
-    /// Claim this node's next store-operation index.
-    fn next_op(&self) -> u32 {
-        self.ops.fetch_add(1, Ordering::Relaxed)
+    /// Claim the next overall and per-operation indices before suspending.
+    fn next_op(&self, op: StoreOp) -> Occurrence {
+        let mut progress = lock(&self.progress);
+        let number = progress.occurrences.entry(op).or_default();
+        let occurrence = Occurrence {
+            index: self.ops.fetch_add(1, Ordering::Relaxed),
+            op,
+            number: *number,
+        };
+        *number = number.saturating_add(1);
+        occurrence
+    }
+
+    /// Report faults whose effect has never applied, in plan order by index or operation.
+    ///
+    /// A driver can require an empty result before accepting a completed run.
+    /// A deferred request counts as fired once it is held for release.
+    #[must_use]
+    pub fn unfired_faults(&self) -> Vec<Fault> {
+        let progress = lock(&self.progress);
+        let remaining = &progress.remaining;
+        remaining
+            .at
+            .values()
+            .copied()
+            .chain(
+                remaining
+                    .on
+                    .iter()
+                    .map(|(&(op, occurrence), &effect)| Fault::On {
+                        op,
+                        occurrence,
+                        effect,
+                    }),
+            )
+            .chain(remaining.fail_probe.then_some(Fault::FailProbe))
+            .chain(remaining.fail_from.map(Fault::FailFrom))
+            .collect()
     }
 
     /// Record one operation in the artifact.
@@ -820,35 +922,77 @@ impl SimStore {
         lock(&self.world.trace).record(self.node, op, outcome);
     }
 
-    /// What the schedule says about this node's operation `idx`.
-    ///
-    /// `None` is the ordinary path. A crashed node answers
-    /// [`Injection::Refuse`] to everything, which is what makes the
-    /// crash total rather than a single failed call. The exact-index
-    /// schedule (`at`) is consulted before [`Fault::FailFrom`]'s
-    /// threshold, so a `with` naming one index twice keeps its documented
-    /// REPLACE semantics even when a `FailFrom` also covers that index.
-    fn verdict(&self, idx: u32) -> Option<Injection> {
-        if self.crashed() {
-            return Some(Injection::Refuse);
-        }
-        if let Some(injection) = self.faults.at.get(&idx).copied() {
-            if injection == Injection::Crash {
-                self.crashed.store(true, Ordering::Relaxed);
-            }
-            return Some(injection);
-        }
-        if self.faults.fail_from.is_some_and(|from| idx >= from) {
-            return Some(Injection::Refuse);
-        }
-        None
+    /// Record a remote store invocation and return its trace position.
+    fn record_store(&self, op: Op, effect: StoreEffect, outcome: Outcome) -> usize {
+        lock(&self.world.trace).record_store(self.node, op, effect, outcome, None)
     }
 
-    /// Whether a `get_root` at this point is the probe the schedule was
-    /// told to fail — see [`Fault::FailProbe`] on why the flag rather
-    /// than every `get_root`.
-    fn probe_fails(&self) -> bool {
-        self.faults.fail_probe && self.put_root_failed.load(Ordering::Relaxed)
+    /// Select a planned fault and translate it into the effect at this occurrence.
+    fn verdict(&self, occurrence: Occurrence) -> (Option<Fault>, Option<StoreFault>) {
+        let key = (occurrence.op, occurrence.number);
+        let fault = if self.crashed() {
+            None
+        } else {
+            self.faults
+                .at
+                .get(&occurrence.index)
+                .copied()
+                .or_else(|| {
+                    self.faults.on.get(&key).map(|&effect| Fault::On {
+                        op: occurrence.op,
+                        occurrence: occurrence.number,
+                        effect,
+                    })
+                })
+                .or_else(|| {
+                    self.faults
+                        .fail_from
+                        .filter(|&from| occurrence.index >= from)
+                        .map(Fault::FailFrom)
+                })
+                .or_else(|| {
+                    (occurrence.op == StoreOp::GetRoot
+                        && self.faults.fail_probe
+                        && self.put_root_failed.load(Ordering::Relaxed))
+                    .then_some(Fault::FailProbe)
+                })
+        };
+        let effect = match fault {
+            Some(Fault::On { effect, .. }) => Some(effect),
+            Some(Fault::LandButReportFailure(_)) if occurrence.op.writes() => {
+                Some(StoreFault::LoseAnswer)
+            }
+            Some(Fault::DeferPut { release_after, .. }) if occurrence.op == StoreOp::PutRoot => {
+                Some(StoreFault::DelayRequest { release_after })
+            }
+            Some(Fault::CrashAt(_)) => {
+                self.crashed.store(true, Ordering::Relaxed);
+                Some(StoreFault::LoseRequest)
+            }
+            Some(_) => Some(StoreFault::LoseRequest),
+            None if self.crashed() => Some(StoreFault::LoseRequest),
+            None => None,
+        };
+        (fault, effect)
+    }
+
+    /// Remove a fault from the remaining plan only after applying it.
+    fn mark_fired(&self, fault: Fault) {
+        let mut progress = lock(&self.progress);
+        let remaining = &mut progress.remaining;
+        match fault {
+            Fault::Fail(at)
+            | Fault::LandButReportFailure(at)
+            | Fault::CrashAt(at)
+            | Fault::DeferPut { at, .. } => {
+                remaining.at.remove(&at);
+            }
+            Fault::On { op, occurrence, .. } => {
+                remaining.on.remove(&(op, occurrence));
+            }
+            Fault::FailProbe => remaining.fail_probe = false,
+            Fault::FailFrom(_) => remaining.fail_from = None,
+        }
     }
 
     /// Validate a volume name and hand back the artifact's rendering of
@@ -868,8 +1012,9 @@ impl SimStore {
             // unreachability would rest on two checks agreeing.
             Ok(checked) => Ok(Volume::from_checked(&checked)),
             Err(e) => {
-                self.record(
+                self.record_store(
                     op(Volume::rejected()),
+                    StoreEffect::Refused(TraceError::InvalidVolume),
                     Outcome::Failed(TraceError::InvalidVolume),
                 );
                 Err(RootStoreError::InvalidVolume {
@@ -919,201 +1064,293 @@ fn traced(err: &RootStoreError) -> TraceError {
     }
 }
 
+/// A successful execution carries the result, answer class and store effect.
+type Applied<T> = Result<(T, Outcome, StoreEffect), RootStoreError>;
+
+impl SimStore {
+    /// Admit a request, prepare and apply it, then deliver the planned answer.
+    ///
+    /// Even malformed requests advance the held queue after the admission yield.
+    /// Preparation checks them before fault selection.
+    ///
+    /// # Cancellation safety
+    /// Once the request acts, cancelling answer delivery leaves its effect in the world.
+    async fn execute<T: Send, F>(
+        &self,
+        kind: StoreOp,
+        prepare: impl FnOnce() -> Result<(Op, F), RootStoreError>,
+    ) -> Result<T, RootStoreError>
+    where
+        F: FnOnce(&mut State) -> Applied<T> + Send + 'static,
+    {
+        let occurrence = self.next_op(kind);
+        yield_once().await;
+        self.pass_store_op();
+        let (op, apply) = prepare()?;
+        let (fault, effect) = self.verdict(occurrence);
+        let apply = move |state: &mut State| match apply(state) {
+            Ok((value, answer, durable)) => (Ok(value), answer, durable),
+            Err(error) => {
+                let reason = traced(&error);
+                (
+                    Err(error),
+                    Outcome::Failed(reason),
+                    StoreEffect::Refused(reason),
+                )
+            }
+        };
+
+        let injected_answer = Outcome::Failed(TraceError::Injected);
+        let (result, answer, durable, fired) = match effect {
+            Some(StoreFault::LoseRequest) => {
+                let error = if fault == Some(Fault::FailProbe) {
+                    injected_probe()
+                } else {
+                    injected()
+                };
+                (Err(error), injected_answer, StoreEffect::None, true)
+            }
+            Some(StoreFault::DelayRequest { release_after }) => {
+                // The caller sees a failed PUT while the store still holds the
+                // request. Arm read-back failure before either becomes visible.
+                if kind == StoreOp::PutRoot {
+                    self.put_root_failed.store(true, Ordering::Relaxed);
+                }
+                let release_of = self.record_store(
+                    op.clone(),
+                    StoreEffect::None,
+                    Outcome::Failed(TraceError::Deferred),
+                );
+                self.state().held.push(HeldRequest {
+                    node: self.node,
+                    op,
+                    release_of,
+                    remaining: release_after,
+                    apply: Box::new(move |state| {
+                        let (_, _, durable) = apply(state);
+                        durable
+                    }),
+                });
+                if let Some(fault) = fault {
+                    self.mark_fired(fault);
+                }
+                return Err(injected());
+            }
+            Some(StoreFault::Full) if kind.writes() => (
+                Err(RootStoreError::Backend("store full".to_owned())),
+                Outcome::Failed(TraceError::StoreFull),
+                StoreEffect::Refused(TraceError::StoreFull),
+                true,
+            ),
+            _ => {
+                if effect == Some(StoreFault::Collision)
+                    && let Op::PutRoot { volume, seq, .. } = &op
+                    && self
+                        .world
+                        .plant_root(volume.clone(), *seq, b"foreign".to_vec(), false)
+                    && let Some(fault) = fault
+                {
+                    self.mark_fired(fault);
+                }
+                let (result, answer, durable) = apply(&mut self.state());
+                // Preserve a store refusal. Only a successful operation can
+                // lose its successful answer.
+                if effect == Some(StoreFault::LoseAnswer) && result.is_ok() {
+                    (Err(injected()), injected_answer, durable, true)
+                } else {
+                    (result, answer, durable, false)
+                }
+            }
+        };
+        let polls = match effect {
+            Some(StoreFault::DelayAnswer { polls }) => polls,
+            _ => 0,
+        };
+        let arm_probe = kind == StoreOp::PutRoot && result.is_err();
+        // A reader that sees an immediate failed PUT answer must see the latch.
+        if polls == 0 && arm_probe {
+            self.put_root_failed.store(true, Ordering::Relaxed);
+        }
+        if (fired || polls != 0)
+            && let Some(fault) = fault
+        {
+            self.mark_fired(fault);
+        }
+        if polls == 0 {
+            self.record_store(op, durable, answer);
+        } else {
+            self.delay_answer(op, durable, answer, polls, arm_probe)
+                .await;
+        }
+        result
+    }
+
+    /// Record the invocation now and append its answer after the delay.
+    ///
+    /// # Cancellation safety
+    /// Cancellation leaves the store effect recorded with no answer and does not arm the probe.
+    async fn delay_answer(
+        &self,
+        op: Op,
+        effect: StoreEffect,
+        answer: Outcome,
+        polls: u32,
+        arm_probe: bool,
+    ) {
+        let index = self.record_store(op, effect, Outcome::NoAnswer);
+        for _ in 0..polls {
+            yield_once().await;
+        }
+        if arm_probe {
+            self.put_root_failed.store(true, Ordering::Relaxed);
+        }
+        lock(&self.world.trace).record_answer(index, answer);
+    }
+
+    /// Read the requested extent, accepting an overhang only from inside the bin.
+    fn range(
+        state: &State,
+        digest: &[u8; DIGEST_LEN],
+        offset: u64,
+        len: u32,
+    ) -> Result<Vec<u8>, RootStoreError> {
+        offset
+            .checked_add(u64::from(len))
+            .ok_or(RootStoreError::RangeOverflow)?;
+        let bytes = state.bins.get(digest).ok_or(RootStoreError::NotFound)?;
+        let start = usize::try_from(offset).unwrap_or(usize::MAX);
+        if start >= bytes.len() || len == 0 {
+            return Err(RootStoreError::Backend("invalid range".to_owned()));
+        }
+        let stop = start.saturating_add(len as usize).min(bytes.len());
+        Ok(bytes.get(start..stop).unwrap_or_default().to_vec())
+    }
+}
+
 impl RootStore for SimStore {
     async fn put_root(&self, volume: &str, seq: u64, bytes: Vec<u8>) -> Result<(), RootStoreError> {
-        let idx = self.next_op();
-        yield_once().await;
-        self.pass_store_op();
-        let addr = Address::new(*GrainId::of(&bytes).digest());
-        let vol = self.checked_volume(volume, |volume| Op::PutRoot { volume, seq, addr })?;
-        let op = Op::PutRoot {
-            volume: vol.clone(),
-            seq,
-            addr,
-        };
-        let verdict = self.verdict(idx);
-        if let Some(Injection::Defer(release_after)) = verdict {
-            // Held, not dropped: the caller's view is a refused PUT, the
-            // store's is a request still in flight. `pass_store_op`
-            // lands or refuses it at its release point.
-            self.put_root_failed.store(true, Ordering::Relaxed);
-            self.state().held.push(HeldRoot {
-                node: self.node,
-                volume: vol,
+        self.execute(StoreOp::PutRoot, || {
+            let addr = Address::new(*GrainId::of(&bytes).digest());
+            let volume = self.checked_volume(volume, |volume| Op::PutRoot { volume, seq, addr })?;
+            let op = Op::PutRoot {
+                volume: volume.clone(),
                 seq,
                 addr,
-                bytes,
-                remaining: release_after,
-            });
-            self.record(op, Outcome::Failed(TraceError::Deferred));
-            return Err(injected());
-        }
-        if verdict.is_some_and(Injection::refuses_before_applying) {
-            // The probe rule keys off a put_root that an injection made
-            // fail — including a crash, whose refused probe is the same
-            // ambiguity from the caller's side.
-            self.put_root_failed.store(true, Ordering::Relaxed);
-            self.record(op, Outcome::Failed(TraceError::Injected));
-            return Err(injected());
-        }
-        let landed = if insert_root(&mut self.state().roots, volume, seq, bytes) {
-            Ok(())
-        } else {
-            Err(RootStoreError::AlreadyExists)
-        };
-        match (landed, verdict) {
-            // The one no real backend produces on demand: the root IS at
-            // the seq and the caller is told the PUT failed.
-            (Ok(()), Some(Injection::LandThenRefuse)) => {
-                self.put_root_failed.store(true, Ordering::Relaxed);
-                self.record(op, Outcome::Failed(TraceError::Injected));
-                Err(injected())
-            }
-            (Ok(()), _) => {
-                self.record(op, Outcome::Ok);
-                Ok(())
-            }
-            // A legitimate refusal outranks the injection: nothing
-            // landed, so there is nothing to lie about.
-            (Err(e), _) => {
-                self.put_root_failed.store(true, Ordering::Relaxed);
-                self.record(op, Outcome::Failed(traced(&e)));
-                Err(e)
-            }
-        }
+            };
+            Ok((op, move |state: &mut State| {
+                if insert_root(&mut state.roots, volume.as_str(), seq, bytes) {
+                    Ok(((), Outcome::Ok, StoreEffect::Created))
+                } else {
+                    Err(RootStoreError::AlreadyExists)
+                }
+            }))
+        })
+        .await
     }
 
+    /// Look up a root by volume and sequence, reporting an absent key separately.
     async fn get_root(&self, volume: &str, seq: u64) -> Result<Option<Vec<u8>>, RootStoreError> {
-        let idx = self.next_op();
-        yield_once().await;
-        self.pass_store_op();
-        let vol = self.checked_volume(volume, |volume| Op::GetRoot { volume, seq })?;
-        let op = Op::GetRoot { volume: vol, seq };
-        // TWO guards rather than one disjunction, and the schedule's
-        // comes FIRST: `verdict` latches a crash, so it must be consulted
-        // on exactly the operations it was before. Only when the schedule
-        // says nothing about this index is the failure the probe's — and
-        // then it reports its own message, which is what lets a scenario
-        // prove which of the two errors `commit` surfaced.
-        if self.verdict(idx).is_some() {
-            self.record(op, Outcome::Failed(TraceError::Injected));
-            return Err(injected());
-        }
-        if self.probe_fails() {
-            // The ARTIFACT does not change: `failed(injected)` on both
-            // paths, because trace errors use a fixed vocabulary.
-            // Only the caller-visible error differs.
-            self.record(op, Outcome::Failed(TraceError::Injected));
-            return Err(injected_probe());
-        }
-        let found = self.state().roots.get(&(volume.to_owned(), seq)).cloned();
-        self.record(
-            op,
-            if found.is_some() {
-                Outcome::Ok
-            } else {
-                Outcome::Absent
-            },
-        );
-        Ok(found)
+        self.execute(StoreOp::GetRoot, || {
+            let volume = self.checked_volume(volume, |volume| Op::GetRoot { volume, seq })?;
+            let op = Op::GetRoot {
+                volume: volume.clone(),
+                seq,
+            };
+            Ok((op, move |state: &mut State| {
+                let found = state.roots.get(&(volume.as_str().to_owned(), seq)).cloned();
+                let outcome = if found.is_some() {
+                    Outcome::Ok
+                } else {
+                    Outcome::Absent
+                };
+                Ok((found, outcome, StoreEffect::Read))
+            }))
+        })
+        .await
     }
 
+    /// Read the current hint or revalidate the caller's cached token.
     async fn read_hint(
         &self,
         volume: &str,
         cached: Option<&HintToken>,
     ) -> Result<HintRead, RootStoreError> {
-        let idx = self.next_op();
-        yield_once().await;
-        self.pass_store_op();
-        let vol = self.checked_volume(volume, |volume| Op::ReadHint { volume })?;
-        let op = Op::ReadHint { volume: vol };
-        if self.verdict(idx).is_some() {
-            self.record(op, Outcome::Failed(TraceError::Injected));
-            return Err(injected());
-        }
-        let hint = self.state().hints.get(volume).copied();
-        let read = match hint {
-            // Seq 0 names a root that cannot exist, so it is never a head.
-            None | Some((0, _)) => HintRead::Missing,
-            Some((seq, version)) => {
-                let token = HintToken(version.to_string());
-                if cached == Some(&token) {
-                    HintRead::NotModified
+        self.execute(StoreOp::ReadHint, || {
+            let volume = self.checked_volume(volume, |volume| Op::ReadHint { volume })?;
+            let op = Op::ReadHint {
+                volume: volume.clone(),
+            };
+            let cached = cached.cloned();
+            Ok((op, move |state: &mut State| {
+                let read = match state.hints.get(volume.as_str()).copied() {
+                    // Seq 0 names a root that cannot exist, so it is never a head.
+                    None | Some((0, _)) => HintRead::Missing,
+                    Some((seq, version)) => {
+                        let token = HintToken(version.to_string());
+                        if cached.as_ref() == Some(&token) {
+                            HintRead::NotModified
+                        } else {
+                            HintRead::Current { seq, token }
+                        }
+                    }
+                };
+                let outcome = if matches!(read, HintRead::Missing) {
+                    Outcome::Absent
                 } else {
-                    HintRead::Current { seq, token }
-                }
-            }
-        };
-        self.record(
-            op,
-            if matches!(read, HintRead::Missing) {
-                Outcome::Absent
-            } else {
-                Outcome::Ok
-            },
-        );
-        Ok(read)
+                    Outcome::Ok
+                };
+                Ok((read, outcome, StoreEffect::Read))
+            }))
+        })
+        .await
     }
 
     async fn write_hint(&self, volume: &str, seq: u64) -> Result<(), RootStoreError> {
-        let idx = self.next_op();
-        yield_once().await;
-        self.pass_store_op();
-        let vol = self.checked_volume(volume, |volume| Op::WriteHint { volume, seq })?;
-        let op = Op::WriteHint { volume: vol, seq };
-        let verdict = self.verdict(idx);
-        if verdict.is_some_and(Injection::refuses_before_applying) {
-            self.record(op, Outcome::Failed(TraceError::Injected));
-            return Err(injected());
-        }
-        {
-            let mut state = self.state();
-            let next = state
-                .hints
-                .get(volume)
-                .map_or(1, |&(_, v)| v.saturating_add(1));
-            state.hints.insert(volume.to_owned(), (seq, next));
-        }
-        if verdict == Some(Injection::LandThenRefuse) {
-            self.record(op, Outcome::Failed(TraceError::Injected));
-            return Err(injected());
-        }
-        self.record(op, Outcome::Ok);
-        Ok(())
+        self.execute(StoreOp::WriteHint, || {
+            let volume = self.checked_volume(volume, |volume| Op::WriteHint { volume, seq })?;
+            let op = Op::WriteHint {
+                volume: volume.clone(),
+                seq,
+            };
+            Ok((op, move |state: &mut State| {
+                let (next, effect) = state
+                    .hints
+                    .get(volume.as_str())
+                    .map_or((1, StoreEffect::Created), |&(_, v)| {
+                        (v.saturating_add(1), StoreEffect::Rewritten)
+                    });
+                state.hints.insert(volume.as_str().to_owned(), (seq, next));
+                Ok(((), Outcome::Ok, effect))
+            }))
+        })
+        .await
     }
 
+    /// Find the greatest sequence in this volume that can be a head.
     async fn max_seq(&self, volume: &str) -> Result<Option<u64>, RootStoreError> {
-        let idx = self.next_op();
-        yield_once().await;
-        self.pass_store_op();
-        let vol = self.checked_volume(volume, |volume| Op::MaxSeq { volume })?;
-        let op = Op::MaxSeq { volume: vol };
-        if self.verdict(idx).is_some() {
-            self.record(op, Outcome::Failed(TraceError::Injected));
-            return Err(injected());
-        }
-        let max = self
-            .state()
-            .roots
-            .keys()
-            .filter(|(v, _)| v == volume)
-            .map(|(_, s)| *s)
-            // Seq 0 parses but can hold no root: an object planted there
-            // must never become the head. Neither may the RESERVED
-            // u64::MAX — selecting it would leave no higher
-            // seq for the next publish, permanently.
-            .filter(|&s| s != 0 && s != u64::MAX)
-            .max();
-        self.record(
-            op,
-            if max.is_some() {
-                Outcome::Ok
-            } else {
-                Outcome::Absent
-            },
-        );
-        Ok(max)
+        self.execute(StoreOp::MaxSeq, || {
+            let volume = self.checked_volume(volume, |volume| Op::MaxSeq { volume })?;
+            let op = Op::MaxSeq {
+                volume: volume.clone(),
+            };
+            Ok((op, move |state: &mut State| {
+                let max = state
+                    .roots
+                    .keys()
+                    .filter(|(v, _)| v == volume.as_str())
+                    .map(|(_, seq)| *seq)
+                    // Zero and the reserved maximum cannot be heads.
+                    .filter(|&seq| seq != 0 && seq != u64::MAX)
+                    .max();
+                let outcome = if max.is_some() {
+                    Outcome::Ok
+                } else {
+                    Outcome::Absent
+                };
+                Ok((max, outcome, StoreEffect::Read))
+            }))
+        })
+        .await
     }
 
     async fn max_seq_above(&self, volume: &str, floor: u64) -> Result<Option<u64>, RootStoreError> {
@@ -1127,33 +1364,24 @@ impl BinStore for SimStore {
         digest: &[u8; DIGEST_LEN],
         bytes: Vec<u8>,
     ) -> Result<bool, RootStoreError> {
-        let idx = self.next_op();
-        yield_once().await;
-        self.pass_store_op();
-        let op = Op::PutBin {
-            addr: Address::new(*digest),
-        };
-        let verdict = self.verdict(idx);
-        if verdict.is_some_and(Injection::refuses_before_applying) {
-            self.record(op, Outcome::Failed(TraceError::Injected));
-            return Err(injected());
-        }
-        // Content-addressed: an occupant holds the same bytes, so a
-        // second put is SUCCESS reporting not-novel, never AlreadyExists.
-        let novel = self.state().bins.insert(*digest, bytes).is_none();
-        if verdict == Some(Injection::LandThenRefuse) {
-            self.record(op, Outcome::Failed(TraceError::Injected));
-            return Err(injected());
-        }
-        self.record(
-            op,
-            if novel {
-                Outcome::Novel
-            } else {
-                Outcome::Unchanged
-            },
-        );
-        Ok(novel)
+        self.execute(StoreOp::PutBin, || {
+            let digest = *digest;
+            let op = Op::PutBin {
+                addr: Address::new(digest),
+            };
+            Ok((op, move |state: &mut State| {
+                // The digest names the bytes, so an occupied bin key is
+                // successful deduplication. A root sequence can hold different
+                // bytes, so an occupied root key is a create-only failure.
+                let novel = state.bins.insert(digest, bytes).is_none();
+                Ok(if novel {
+                    (true, Outcome::Novel, StoreEffect::Created)
+                } else {
+                    (false, Outcome::Unchanged, StoreEffect::Rewritten)
+                })
+            }))
+        })
+        .await
     }
 
     async fn put_meta(
@@ -1162,116 +1390,74 @@ impl BinStore for SimStore {
         id: &GrainId,
         bytes: Vec<u8>,
     ) -> Result<bool, RootStoreError> {
-        let idx = self.next_op();
-        yield_once().await;
-        self.pass_store_op();
-        let addr = Address::new(*id.digest());
-        let vol = self.checked_volume(volume, |volume| Op::PutMeta { volume, addr })?;
-        let op = Op::PutMeta { volume: vol, addr };
-        let verdict = self.verdict(idx);
-        if verdict.is_some_and(Injection::refuses_before_applying) {
-            self.record(op, Outcome::Failed(TraceError::Injected));
-            return Err(injected());
-        }
-        let novel = self
-            .state()
-            .meta
-            .insert((volume.to_owned(), *id), bytes)
-            .is_none();
-        if verdict == Some(Injection::LandThenRefuse) {
-            self.record(op, Outcome::Failed(TraceError::Injected));
-            return Err(injected());
-        }
-        self.record(
-            op,
-            if novel {
-                Outcome::Novel
-            } else {
-                Outcome::Unchanged
-            },
-        );
-        Ok(novel)
+        self.execute(StoreOp::PutMeta, || {
+            let id = *id;
+            let addr = Address::new(*id.digest());
+            let volume = self.checked_volume(volume, |volume| Op::PutMeta { volume, addr })?;
+            let op = Op::PutMeta {
+                volume: volume.clone(),
+                addr,
+            };
+            Ok((op, move |state: &mut State| {
+                let novel = state
+                    .meta
+                    .insert((volume.as_str().to_owned(), id), bytes)
+                    .is_none();
+                Ok(if novel {
+                    (true, Outcome::Novel, StoreEffect::Created)
+                } else {
+                    (false, Outcome::Unchanged, StoreEffect::Rewritten)
+                })
+            }))
+        })
+        .await
     }
 
+    /// Retrieve metadata by volume and grain ID, refusing an absent key.
     async fn get_meta(&self, volume: &str, id: &GrainId) -> Result<Vec<u8>, RootStoreError> {
-        let idx = self.next_op();
-        yield_once().await;
-        self.pass_store_op();
-        let addr = Address::new(*id.digest());
-        let vol = self.checked_volume(volume, |volume| Op::GetMeta { volume, addr })?;
-        let op = Op::GetMeta { volume: vol, addr };
-        if self.verdict(idx).is_some() {
-            self.record(op, Outcome::Failed(TraceError::Injected));
-            return Err(injected());
-        }
-        let found = self.state().meta.get(&(volume.to_owned(), *id)).cloned();
-        if let Some(bytes) = found {
-            self.record(op, Outcome::Ok);
-            Ok(bytes)
-        } else {
-            // An absent meta object is an ERROR here, not an empty
-            // success: `get_meta` fetches an object a root already named.
-            self.record(op, Outcome::Failed(TraceError::NotFound));
-            Err(RootStoreError::NotFound)
-        }
+        self.execute(StoreOp::GetMeta, || {
+            let id = *id;
+            let addr = Address::new(*id.digest());
+            let volume = self.checked_volume(volume, |volume| Op::GetMeta { volume, addr })?;
+            let op = Op::GetMeta {
+                volume: volume.clone(),
+                addr,
+            };
+            Ok((op, move |state: &mut State| {
+                let found = state
+                    .meta
+                    .get(&(volume.as_str().to_owned(), id))
+                    .cloned()
+                    .ok_or(RootStoreError::NotFound)?;
+                Ok((found, Outcome::Ok, StoreEffect::Read))
+            }))
+        })
+        .await
     }
 
+    /// Retrieve an extent from a bin, allowing an overhang from inside it.
     async fn get_bin_range(
         &self,
         digest: &[u8; DIGEST_LEN],
         offset: u64,
         len: u32,
     ) -> Result<Vec<u8>, RootStoreError> {
-        let idx = self.next_op();
-        yield_once().await;
-        self.pass_store_op();
-        let op = Op::GetBinRange {
-            addr: Address::new(*digest),
-            offset,
-            len,
-        };
-        if self.verdict(idx).is_some() {
-            self.record(op, Outcome::Failed(TraceError::Injected));
-            return Err(injected());
-        }
-        let read = self.range(digest, offset, len);
-        match read {
-            Ok(bytes) => {
-                self.record(op, Outcome::Ok);
-                Ok(bytes)
-            }
-            Err(e) => {
-                self.record(op, Outcome::Failed(traced(&e)));
-                Err(e)
-            }
-        }
-    }
-}
-
-impl SimStore {
-    /// The pinned range semantic, which turns on where the range STARTS:
-    /// a range beginning inside the object may overhang the end and then
-    /// SHORT-READS; a range beginning at or past the end, or a
-    /// zero-length range, is a backend range error. There is no
-    /// empty-read success. `offset + len` is checked before any lookup,
-    /// because an adversarial extent carries no upper bound.
-    fn range(
-        &self,
-        digest: &[u8; DIGEST_LEN],
-        offset: u64,
-        len: u32,
-    ) -> Result<Vec<u8>, RootStoreError> {
-        offset
-            .checked_add(u64::from(len))
-            .ok_or(RootStoreError::RangeOverflow)?;
-        let state = self.state();
-        let bytes = state.bins.get(digest).ok_or(RootStoreError::NotFound)?;
-        let start = usize::try_from(offset).unwrap_or(usize::MAX);
-        if start >= bytes.len() || len == 0 {
-            return Err(RootStoreError::Backend("invalid range".to_owned()));
-        }
-        let stop = start.saturating_add(len as usize).min(bytes.len());
-        Ok(bytes.get(start..stop).unwrap_or_default().to_vec())
+        self.execute(StoreOp::GetBinRange, || {
+            let digest = *digest;
+            let op = Op::GetBinRange {
+                addr: Address::new(digest),
+                offset,
+                len,
+            };
+            Ok((op, move |state: &mut State| {
+                Ok((
+                    Self::range(state, &digest, offset, len)?,
+                    Outcome::Ok,
+                    StoreEffect::Read,
+                ))
+            }))
+        })
+        .await
     }
 }
 

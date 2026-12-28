@@ -65,6 +65,24 @@ fn the_fixture_trees_are_distinct_and_grow() {
     assert_eq!(volume().as_str(), super::VOLUME);
 }
 
+/// A successful publish still reports the named occurrence that it never reached.
+#[test]
+fn publish_on_reports_unfired_faults() {
+    use crate::fakes::{Fault, Faults, StoreFault, StoreOp};
+    use granary_client::Policy;
+
+    let sim = Sim::new();
+    let fault = Fault::On {
+        op: StoreOp::PutRoot,
+        occurrence: 1,
+        effect: StoreFault::LoseRequest,
+    };
+    let tree = seed_tree(&sim, ONE);
+    let published = super::publish_on(&sim, 0, Faults::just(fault), tree, Policy::default());
+    assert!(published.outcome.is_ok());
+    assert_eq!(published.unfired_faults, [fault]);
+}
+
 /// The pin [`super::DEFERRED_RELEASE_SPAN`]'s doc rests on: every
 /// deferred replay seed holds exactly one write and records its fate
 /// inside the run — a seed whose release point the run never reached
@@ -74,7 +92,7 @@ fn the_fixture_trees_are_distinct_and_grow() {
 /// diverge on.
 #[test]
 fn every_deferred_replay_seed_records_the_fate_of_its_held_write() {
-    use crate::trace::{Op, Outcome, TraceError};
+    use crate::trace::{Op, Outcome, StoreEffect, TraceError};
     const SEEDS: u64 = 64;
     let mut fates = std::collections::BTreeSet::new();
     for seed in 0..SEEDS {
@@ -90,11 +108,11 @@ fn every_deferred_replay_seed_records_the_fate_of_its_held_write() {
             })
             .map(|e| (e.node, e.outcome))
             .collect();
-        let released: Vec<(u32, Outcome)> = trace
+        let released: Vec<(u32, Option<StoreEffect>)> = trace
             .entries()
             .iter()
             .filter(|e| matches!(e.op, Op::ReleaseRoot { .. }))
-            .map(|e| (e.node, e.outcome))
+            .map(|e| (e.node, e.effect))
             .collect();
         assert_eq!(
             (held.len(), released.len()),
@@ -103,11 +121,11 @@ fn every_deferred_replay_seed_records_the_fate_of_its_held_write() {
              released {released:?}:\n{}",
             trace.render()
         );
-        let fate = released.first().map(|(_, o)| *o);
+        let fate = released.first().and_then(|(_, effect)| *effect);
         assert!(
             matches!(
                 fate,
-                Some(Outcome::Ok | Outcome::Failed(TraceError::AlreadyExists))
+                Some(StoreEffect::Created | StoreEffect::Refused(TraceError::AlreadyExists))
             ),
             "seed {seed}: a release is landed or refused, got {fate:?}"
         );
