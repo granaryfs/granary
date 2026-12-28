@@ -123,7 +123,7 @@ pub enum StartRefused {
     /// The run marker could not be read (spec §6.2's table: not a regular
     /// file, a symlink, or any other read error). Nothing was written.
     MarkerUnreadable(LogIoError),
-    /// The run marker is malformed or torn. Nothing was written.
+    /// The run marker could not be decoded. Nothing was written.
     MarkerMalformed(MarkerDecodeError),
     /// The run marker says **running** under the current boot: an earlier
     /// run of this boot did not stop cleanly, or fenced. Nothing was
@@ -148,10 +148,16 @@ pub enum StartRefused {
 }
 
 impl std::fmt::Display for StartRefused {
+    /// Explain why the start was refused and give recovery guidance where available.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::DuplicateVolume(v) => write!(f, "volume {} is configured twice", v.as_str()),
             Self::MarkerUnreadable(e) => write!(f, "the run marker could not be read: {e}"),
+            Self::MarkerMalformed(MarkerDecodeError::UnknownVersion { version }) => write!(
+                f,
+                "the run marker has version {version}, which this granary-server does not support, \
+                 so use a granary-server that supports it"
+            ),
             Self::MarkerMalformed(e) => write!(f, "the run marker is malformed: {e}"),
             Self::RunningInThisBoot => {
                 write!(

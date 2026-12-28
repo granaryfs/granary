@@ -1005,14 +1005,31 @@ async fn await_row(
 
 // --------------------------------------------- the marker's table (§6.2)
 
-/// Malformed and torn markers refuse, and nothing is written.
+/// An intact clean-length marker with format version 2.
+pub(crate) const UNKNOWN_VERSION_MARKER: &[u8] = b"GRNRUNMK\x00\x02\x02\
+    \x8c\x07\xd7\x6a\x80\x72\xfb\x6b\xfd\x47\x0e\xc9\xb8\x47\xd9\x19\
+    \x50\x53\x07\x4d\xa5\xd5\x85\x72\x3d\xb6\x9e\x5b\x63\xbe\xa7\x23";
+
+/// Damaged markers and an intact marker of an unknown version refuse without writes.
 #[test]
 fn a_malformed_or_torn_marker_refuses_and_writes_nothing() {
     let running = encode_marker(&RunMarker::Running(boot(9)));
     let torn = running.as_bytes()[..running.as_bytes().len() - 1].to_vec();
     let mut flipped = running.as_bytes().to_vec();
     flipped[20] ^= 0x01;
-    for bytes in [b"not a marker".to_vec(), torn, flipped, Vec::new()] {
+    for (bytes, text) in [
+        (b"not a marker".to_vec(), None),
+        (torn, None),
+        (flipped, None),
+        (Vec::new(), None),
+        (
+            UNKNOWN_VERSION_MARKER.to_vec(),
+            Some(
+                "the run marker has version 2, which this granary-server does not support, \
+                 so use a granary-server that supports it",
+            ),
+        ),
+    ] {
         let sim = Sim::new();
         let log = sim_log(&sim, LogFaults::none());
         let planted = bytes.clone();
@@ -1026,6 +1043,9 @@ fn a_malformed_or_torn_marker_refuses_and_writes_nothing() {
         assert_eq!(log.steps(), 1, "only the marker was read");
         assert_eq!(marker(&log), MarkerRead::Present(bytes));
         assert_eq!(log.violations(), []);
+        if let Some(text) = text {
+            assert_eq!(refused.to_string(), text);
+        }
     }
 }
 

@@ -34,6 +34,11 @@
 //! `DecisionLog::write_marker` takes, so the file's bytes cannot come from
 //! anywhere but this codec.
 
+// Every later marker format must keep the magic, the two lengths, the
+// version field at bytes 8 and 9, and the checksum context and coverage.
+// Released servers check the magic, length and checksum before reading the
+// version. They treat a failure of those checks as damage and may repair it.
+
 /// The marker's magic.
 pub const MARKER_MAGIC: [u8; 8] = *b"GRNRUNMK";
 /// The format version this module reads and writes.

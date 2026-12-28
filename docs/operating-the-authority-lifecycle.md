@@ -37,10 +37,12 @@ unreadable log, failed temporary removal or unavailable entropy refuse. Creation
 links the temporary without replacing any existing name, even if that name
 appeared after the read. Initialise runs under the run marker as a server start
 does. It refuses the rows startup refuses before writing anything: an unreadable
-or malformed marker, running in this boot, or no marker with an occupied state
-directory. It makes running under the current boot id durable before its first
-change, including temporary removal. When it ends without uncertain publishing
-I/O it writes clean, including on a refusal after that point (exit 65, marker clean).
+or malformed marker, an intact marker of an unknown version, running in this
+boot, or no marker with an occupied state directory. The refusal for an unknown
+version reports the marker's format version. Initialise makes running under the
+current boot id durable before its first change, including temporary removal.
+When it ends without uncertain publishing I/O it writes clean, including on a
+refusal after that point (exit 65, marker clean).
 A failed or uncertain publishing call writes nothing further (exit 74). It
 usually leaves the marker running in this boot, so a same-boot server start
 refuses. Two failures leave a marker the startup table admits: the running
@@ -64,13 +66,16 @@ After reboot, while the server remains stopped:
 sudo -u granary granary-server unfence --state-dir /var/lib/granary/authority
 ```
 
-Unfence refuses a marker that says running in this boot, whatever the times
-say. It then requires every regular file's mtime and ctime and every directory's
+Unfence refuses a marker that says running in this boot or an intact marker of
+an unknown version, whatever the times say. The refusal for an unknown version
+reports the marker's format version. Use a `granary-server` that supports the
+reported version. Unfence requires
+every regular file's mtime and ctime and every directory's
 ctime under the state directory, including the state directory itself, to be
 strictly before the host kernel's boot start. It reads `/proc/stat`'s `btime` and checks
 that the kernel boot identity is stable across the read; the proc mount must
 represent the kernel whose page cache holds the state files. A missing or
-malformed marker does not bypass the time check. An unreadable entry, symbolic
+damaged marker does not bypass the time check. An unreadable entry, symbolic
 link or other nonregular entry refuses. On success it durably publishes a
 `clean` marker and prints `clean`; it does not repair damaged log contents.
 

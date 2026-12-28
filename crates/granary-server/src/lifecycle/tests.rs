@@ -16,6 +16,8 @@ use granary_sim::decision_log::LogFaults;
 use granary_sim::fakes::Sim;
 use granary_sim::rng::Rng;
 
+use crate::authority::tests::UNKNOWN_VERSION_MARKER;
+
 use super::*;
 
 fn block<F: Future>(future: F) -> F::Output {
@@ -428,6 +430,44 @@ fn real_unfence_walks_nested_entries_and_repairs_marker_through_boot_seam() {
         cli(&state.0, "unfence", true, &mut random(), i64::MAX).0,
         65
     );
+}
+
+/// Unfence leaves names and bytes intact even when the times allow repair.
+#[test]
+fn real_unfence_refuses_unknown_marker_version() {
+    let state = State::new();
+    assert_eq!(
+        decode_marker(UNKNOWN_VERSION_MARKER),
+        Err(MarkerDecodeError::UnknownVersion { version: 2 })
+    );
+    std::fs::write(state.0.join("MARKER"), UNKNOWN_VERSION_MARKER).unwrap();
+    std::fs::write(state.0.join("vol-a.log"), records_bytes()).unwrap();
+    std::fs::write(state.0.join("vol-a.log.tmp"), b"leftover").unwrap();
+
+    let state_bytes = || {
+        std::fs::read_dir(&state.0)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                assert!(entry.file_type().unwrap().is_file(), "{entry:?}");
+                (entry.file_name(), std::fs::read(entry.path()).unwrap())
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let before = state_bytes();
+    for boot_start in [i64::MAX, 1] {
+        let (code, out, err) = cli(&state.0, "unfence", true, &mut random(), boot_start);
+        assert_eq!(
+            (code, out.as_str(), err.as_str()),
+            (
+                65,
+                "",
+                "the run marker has version 2, which this granary-server does not support, \
+                 so use a granary-server that supports it\n"
+            )
+        );
+        assert_eq!(state_bytes(), before);
+    }
 }
 
 #[test]

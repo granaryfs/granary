@@ -8,9 +8,9 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 
 use granary_core::authlog::encode_envelope;
-use granary_core::decisionlog::{DecisionLog, LogIoError, MarkerRead};
+use granary_core::decisionlog::{DecisionLog, LogIoError};
 use granary_core::root::VolumeName;
-use granary_core::runmarker::{BootId, RunMarker, decode_marker, encode_marker};
+use granary_core::runmarker::{BootId, MarkerDecodeError, RunMarker, encode_marker};
 use granary_core::secure_random::SecureRandom;
 
 use crate::authority::initialise::{Prepared, prepare};
@@ -228,16 +228,17 @@ async fn initialise_admitted(
 }
 
 /// Write clean only after every observed timestamp predates this boot.
-/// The caller holds the lock across observation and this call. A marker running
-/// in this boot refuses regardless of the times. Absent and malformed markers,
-/// clean, and running in another boot still require the time rule.
+/// The caller holds the lock across observation and this call. An intact marker
+/// of an unknown version or a marker running in this boot refuses regardless
+/// of the times. Absent or damaged markers, clean markers, and markers running
+/// in another boot still require the time rule.
 ///
 /// # Cancellation safety
 /// Not cancel-safe once the marker write begins. Drive it to completion.
 ///
 /// # Errors
-/// A marker-read, current-boot, time or temporary refusal, or uncertain
-/// publishing I/O from the marker write.
+/// A marker-read, unknown-version, current-boot, time or temporary refusal,
+/// or uncertain publishing I/O from the marker write.
 pub async fn unfence_log(
     log: &impl DecisionLog,
     boot_start: i64,
@@ -248,11 +249,12 @@ pub async fn unfence_log(
         .read_marker()
         .await
         .map_err(|e| refusal(StartRefused::MarkerUnreadable(e)))?;
-    if let MarkerRead::Present(bytes) = marker
-        && let Ok(RunMarker::Running(marker_boot)) = decode_marker(&bytes)
-        && marker_boot == boot
-    {
-        return Err(refusal(StartRefused::RunningInThisBoot));
+    match marker_admits(marker, boot) {
+        Err(error @ StartRefused::MarkerMalformed(MarkerDecodeError::UnknownVersion { .. })) => {
+            return Err(refusal(error));
+        }
+        Ok(()) | Err(StartRefused::MarkerMalformed(_) | StartRefused::StateDirectoryOccupied) => {}
+        Err(error) => return Err(refusal(error)),
     }
     times.check(boot_start).map_err(refusal)?;
     log.write_marker(&encode_marker(&RunMarker::Clean))
