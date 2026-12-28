@@ -1000,7 +1000,10 @@ EXPECTED_LICENSED_SITES=241
 # folder: 64 + 1 = 65.
 # Two tests of the all-card check create, rename and link entries in their own
 # scratch folders: 65 + 2 = 67.
-EXPECTED_CLI_LICENSED_SITES=67
+# The newest-version tests have one for the entries of their own scratch folder,
+# one for a delayed answer, one for a slow disk or a blocked stderr, and one for
+# measuring the time limit: 67 + 4 = 71.
+EXPECTED_CLI_LICENSED_SITES=71
 
 # THE LICENSED-SITE SCAN, AS A TABLE — one row per crate, `|`-separated:
 #

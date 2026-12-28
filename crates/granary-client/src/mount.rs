@@ -1362,10 +1362,10 @@ fn open_with_cache<R: RootStore + BinStore>(
             TrustMode::RootKey(_) | TrustMode::TrustServer => {
                 // R3 as narrowed: the effective lower bound is
                 // max(shared_floor, mount_private_floor).
-                let mount_floor = cache.read_mount_anchor(volume)?.unwrap_or(0);
-                let shared_floor = cache.read_anchor(volume)?.map_or(0, |a| a.seq);
-                let effective = mount_floor.max(shared_floor);
-                if candidate_seq < effective {
+                let saved = cache.saved_minimums(volume)?;
+                let mount_floor = saved.mount.unwrap_or(0);
+                let shared_floor = saved.shared.unwrap_or(0);
+                if Some(candidate_seq) < saved.lowest_accepted() {
                     // Say WHICH floor blocked, and when both
                     // do, say BOTH — `--reset-floor` fixes only the
                     // mount-private one, so naming the higher alone

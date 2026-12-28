@@ -22,7 +22,7 @@ use granary_core::{
     retained_submission::{
         Candidate, Evidence, FrozenIntent, Phase, Probe, ProbeReason, RequestIdentity, Role,
     },
-    root::{RootDoc, Timestamp},
+    root::Timestamp,
     rootstore::{HintRead, HintToken, RootStoreError},
 };
 use granary_store::{backend::GranaryStore, testkit::sign_root};
@@ -468,23 +468,7 @@ async fn run_direct(
     report
 }
 fn signed_root(key: &SigningKey, seq: u64, stamp: i64) -> Vec<u8> {
-    let doc = RootDoc {
-        volume: volume(),
-        seq,
-        parent: (seq > 1).then(|| GrainId::of(b"fixture parent")),
-        writer_uuid: [3; 16],
-        epoch: 2,
-        timestamp: Timestamp {
-            secs: stamp,
-            nanos: 0,
-        },
-        chunker_spec: granary_core::thresh::CHUNKER_SPEC.to_string(),
-        manifest_root: GrainId::of(&1_i64.to_le_bytes()),
-        binmap_index: GrainId::of(b"index"),
-        sheaf_head: GrainId::of(b"sheaf"),
-        sigs: Vec::new(),
-    };
-    sign_root(doc, key)
+    crate::tests::signed_root(volume(), key, seq, stamp)
 }
 
 fn record(args: &PublishArgs, key: &SigningKey, phase: Option<Phase>) -> Submission {

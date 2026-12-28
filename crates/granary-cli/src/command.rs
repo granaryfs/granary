@@ -17,6 +17,7 @@ mod addon;
 pub(crate) mod card;
 mod completion;
 mod explore;
+pub(crate) mod newest;
 pub(crate) mod profile;
 
 use completion::Value::{self, Choices, Path, Switch, TrustWord, Word};
@@ -212,6 +213,18 @@ const COMMANDS: &[Command] = &[
             &[Word, Word],
         )
     },
+    Command::new(
+        "newest",
+        newest::HELP,
+        "Show the newest version of a volume",
+        &[
+            ("--endpoint", Word),
+            ("--pin", Word),
+            ("--publisher-key", Word),
+            ("--json", Switch),
+        ],
+        &[Word],
+    ),
     Command::new(
         "recover",
         recover::HELP,

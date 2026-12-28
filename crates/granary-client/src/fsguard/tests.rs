@@ -96,6 +96,31 @@ fn a_private_cache_is_created_and_reused() {
     assert_eq!(std::fs::read(cache.join("keep")).unwrap(), b"saved data");
 }
 
+/// A check without creation finds the same cache and refuses the same modes.
+#[test]
+fn a_private_cache_can_be_checked_without_creating_it() {
+    let scratch = ScratchDir::new();
+    let euid = nix::unistd::geteuid().as_raw();
+    let suffix = Path::new(CACHE_SUFFIX);
+    let check = |base: &Path| check_private_cache(base, suffix, euid);
+    assert!(!check(&scratch.0.join("no-base")).unwrap());
+    assert!(!check(&scratch.0).unwrap());
+    prepare_private_cache(&scratch.0, Path::new("granary"), euid).unwrap();
+    assert!(!check(&scratch.0).unwrap());
+    let entries = std::fs::read_dir(scratch.0.join("granary")).unwrap();
+    assert_eq!(entries.count(), 0);
+
+    prepare_private_cache(&scratch.0, suffix, euid).unwrap();
+    assert!(check(&scratch.0).unwrap());
+    let cache = scratch.0.join(suffix);
+    set_mode(&cache, 0o750);
+    let error = check(&scratch.0).unwrap_err().to_string();
+    assert!(
+        error.starts_with(&format!("{}: permissions 750", cache.display())),
+        "{error}"
+    );
+}
+
 /// Only a directory that the effective user can write to and search counts.
 #[test]
 fn a_new_entry_needs_a_writable_directory() {

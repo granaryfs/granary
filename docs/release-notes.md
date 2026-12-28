@@ -39,6 +39,10 @@ older `gran` refuses a bundle with new names. See
 [Diagnostic names](operating-client-observability.md#diagnostic-names) for each
 earlier name and its replacement.
 
+`gran newest example.com/tools` shows the newest version of a volume and its root ID,
+without a mount and also with `--json`. Apart from log files, it changes no file. See
+[Showing the newest version of a volume](cli.md#showing-the-newest-version-of-a-volume).
+
 The client no longer waits for the disk after each object that it stores in its
 cache. This makes a first mount faster on disks with a slow `fsync`. A power cut
 can remove or damage recently cached objects. The client downloads them again

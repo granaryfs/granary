@@ -23,7 +23,7 @@
 //! `NoPinsRemedy::MountHasNoSecondRoute`.
 //! In the crate root, `cmd_mount_gran` forwards to `cmd_mount_gran_with_support`.
 //! That dispatch writes the `mount.gran` usage diagnostic on parse failure.
-// @file-disposition-lines: 5448
+// @file-disposition-lines: 5480
 // @file-disposition: SPLIT — The kernel's mount table is a second subject and lives in attach/mount_table.rs, whose one production reach back into this file is MountPreflightError. WHAT REMAINS THE SUBJECT HERE is the attachment LIFECYCLE — parsing, preflight, attachment, shutdown and detachment, whose ORDERING decides whether an attachment is stranded, an unrelated filesystem is detached, or shutdown is misreported. The mount_table child holds the OBSERVATION and this file holds the POLICY: TargetRows reports what the kernel's rows say, and umount_preflight_verdict and umount_postcheck_verdict decide what that permits, deliberately disagreeing about AllGran. The stop_signals child owns SIGHUP, SIGINT and SIGTERM from the start of the command, says which coordinator gets them, and lets a SIGINT or SIGTERM end a wait for a mount helper that hangs. The control child owns endpoint custody, authenticated wire exchange and bounded result delivery. This file owns control startup, coordinator ordering, outcome classification and command policy. The evidence functions live in the children and their callers, which fix the ordering, stay in this file. check-file-dispositions.sh reads this directive at EVERY size, and the line-count assertion above is the half it can check; the subject sentences here are maintained by hand, because whether they are true is not a machine question.
 
 use std::borrow::Cow;
@@ -3207,7 +3207,7 @@ fn configured_cache(
 }
 
 /// Selects the trusted start and directory suffix for the default cache.
-fn configured_cache_location(
+pub(crate) fn configured_cache_location(
     euid: u32,
     lookup: impl Fn(&'static str) -> Option<OsString>,
 ) -> Option<(PathBuf, PathBuf)> {
@@ -3863,6 +3863,43 @@ fn mount_retry_command<'a>(
 /// Completes "repeat your command with" where only the operator knows the number.
 const TRUSTED_SEQ: &str = "--seq, followed by the sequence from a trusted release record";
 
+/// Says how to check the installed card when a cache belongs to other settings.
+fn compare_card(card: &Path) -> String {
+    shell_word(card.as_os_str()).map_or_else(
+        || "compare the installed card with the card its publisher gives out".to_owned(),
+        |word| {
+            format!(
+                "run `cat -- {word}` and compare the result with the card its publisher gives out"
+            )
+        },
+    )
+}
+
+/// `--cache-dir` with a new sibling of `cache_dir`, if this process can create one
+/// and a terminal line can show it.
+fn new_cache_words(cache_dir: &Path) -> Option<String> {
+    let word = shell_word(free_cache_beside(cache_dir)?.as_os_str())?;
+    Some(format!("--cache-dir {word}"))
+}
+
+const ANOTHER_CACHE: &str = "another --cache-dir";
+
+/// What `gran mount` advises when the cache of a configured volume belongs to
+/// other settings, for a command that is not a mount itself.
+pub(crate) fn mount_with_new_cache(
+    volume: &granary_client::ConfiguredVolume,
+    card: &Path,
+    cache_dir: &Path,
+) -> String {
+    let cache_words = new_cache_words(cache_dir);
+    let cache_words = cache_words.as_deref().unwrap_or(ANOTHER_CACHE);
+    format!(
+        "{}. If it is right, mount the volume with a new cache: run `gran mount {volume}` with \
+         {cache_words} and {TRUSTED_SEQ}. If you are not root, also give it an empty directory.",
+        compare_card(card)
+    )
+}
+
 /// Finds a missing sibling for a new cache if this process can create it.
 /// The dot in its name keeps it apart from the default cache of every volume.
 fn free_cache_beside(cache_dir: &Path) -> Option<PathBuf> {
@@ -3891,10 +3928,8 @@ fn report_read_only_mount_open_error(
 ) {
     if let Some(card) = &connection.card {
         let shown = cache_dir.display();
-        let new_cache = free_cache_beside(cache_dir)
-            .and_then(|path| shell_word(path.as_os_str()))
-            .map(|word| format!("--cache-dir {word}"));
-        let cache_words = new_cache.as_deref().unwrap_or("another --cache-dir");
+        let new_cache = new_cache_words(cache_dir);
+        let cache_words = new_cache.as_deref().unwrap_or(ANOTHER_CACHE);
         let (cause, next) = match error {
             MountError::DegradedCacheRefused => {
                 let next = if let (Some(seq), Some(new_cache)) = (args.seq, &new_cache)
@@ -3936,13 +3971,10 @@ fn report_read_only_mount_open_error(
             MountError::Cache(error) => (
                 format!("{shown}: {}", error.unquoted()),
                 error.is_marker_mismatch().then(|| {
-                    let inspect = shell_word(card.as_os_str()).map_or_else(
-                        || "compare the installed card with the card its publisher gives out".to_owned(),
-                        |word| format!("run `cat -- {word}` and compare the result with the card its publisher gives out"),
-                    );
                     format!(
-                        "{inspect}. If it is right, repeat your command with {cache_words} \
-                         and {TRUSTED_SEQ}."
+                        "{}. If it is right, repeat your command with {cache_words} \
+                         and {TRUSTED_SEQ}.",
+                        compare_card(card)
                     )
                 }),
             ),

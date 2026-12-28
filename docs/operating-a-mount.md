@@ -207,6 +207,10 @@ or damaged cards in other organizations and succeeds if the requested card
 passes the mount's card checks. Run the check after card installation is
 complete so that it reads the intended set of files.
 
+`gran newest example.com/tools` then asks the server for the newest version, also
+while the volume is mounted. See
+[Showing the newest version of a volume](cli.md#showing-the-newest-version-of-a-volume).
+
 As root, create the mountpoint and start the read-only mount.
 
 ```sh

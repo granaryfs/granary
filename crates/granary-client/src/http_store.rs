@@ -2183,8 +2183,10 @@ impl RootStore for HttpStore {
                     // body's exact width, so an over-long body is
                     // malformed by the same rule rather than by a
                     // separate one.
-                    let hard =
-                        |what: &str| RootStoreError::Backend(format!("max-seq body: {what}"));
+                    let hard = |what: &str| RootStoreError::RefusedResponse {
+                        reason: format!("max-seq body: {what}"),
+                        kind: RefusalKind::Malformed,
+                    };
                     let Some(body) = read_capped(
                         resp.into_body(),
                         SEQ_KEY_DIGITS,

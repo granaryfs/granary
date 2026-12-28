@@ -121,6 +121,23 @@ pub fn can_create_in(directory: &Path) -> bool {
 /// error about a directory names that directory.
 #[doc(hidden)]
 pub fn prepare_private_cache(base: &Path, suffix: &Path, euid: u32) -> io::Result<()> {
+    walk_private_cache(base, suffix, euid, true).map(drop)
+}
+
+/// Checks the same directories as [`prepare_private_cache`] without creating
+/// one. Returns `false` if the base or a directory below it is missing.
+///
+/// # Errors
+/// As [`prepare_private_cache`], for each directory that exists.
+#[doc(hidden)]
+pub fn check_private_cache(base: &Path, suffix: &Path, euid: u32) -> io::Result<bool> {
+    walk_private_cache(base, suffix, euid, false)
+}
+
+/// Checks each directory from the base to the leaf. With `create`, a missing one
+/// below the base is created. Otherwise any missing one, the base included, ends
+/// the walk with `false`.
+fn walk_private_cache(base: &Path, suffix: &Path, euid: u32, create: bool) -> io::Result<bool> {
     use std::os::fd::AsFd as _;
     use std::os::unix::fs::MetadataExt as _;
     use std::path::Component;
@@ -152,15 +169,19 @@ pub fn prepare_private_cache(base: &Path, suffix: &Path, euid: u32) -> io::Resul
         crate::custody::refuse_granting_directory_acl_on_fd(directory.as_fd(), path, what)
             .map_err(io::Error::other)
     };
-    let mut directory = at::anchor(base, true)
+    let mut directory = match at::anchor(base, true)
         .and_then(|anchor| at::directory(&anchor, std::ffi::OsStr::new(".")))
-        .map_err(|error| named(base, error))?;
+    {
+        Err(error) if !create && error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        result => result.map_err(|error| named(base, error))?,
+    };
     check_directory(&directory, base, false, "a cache base")?;
     let mut path = base.to_owned();
     while let Some(Component::Normal(name)) = components.next() {
         path.push(name);
         let leaf = components.peek().is_none();
         directory = match at::directory(&directory, name) {
+            Err(error) if !create && error.kind() == io::ErrorKind::NotFound => return Ok(false),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 match at::create_private_directory(&directory, name) {
                     Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
@@ -182,7 +203,7 @@ pub fn prepare_private_cache(base: &Path, suffix: &Path, euid: u32) -> io::Resul
         })?;
         check_directory(&directory, &path, leaf, "a default cache directory")?;
     }
-    Ok(())
+    Ok(true)
 }
 
 /// The failed step of a no-replace file installation.

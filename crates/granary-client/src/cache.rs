@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
-// @file-disposition-lines: 2854
+// @file-disposition-lines: 2934
 // @file-disposition: SPLIT — cache.rs owns the writer and reader state machines.
 // Its children handle paths, free space, writes, markers, anchors and index
 // loading. This file is under the 3,000-line trigger.
@@ -259,8 +259,8 @@ pub enum CacheError {
 
 /// The per-volume freshness floor plus the persisted head hint the
 /// head-discovery poll consults before any wire call — the parsed contents of
-/// `anchors/<volume>`. Read and raised through [`Cache::read_anchor`] and
-/// [`Cache::raise_anchor`] only.
+/// `anchors/<volume>`. [`Cache::read_anchor`] reads it and
+/// [`Cache::raise_anchor`] raises it. [`SavedMinimums`] has only its seq.
 ///
 /// **Not the root-signing trust anchor.** That is the key a
 /// [`crate::resolve::RootVerifier`] holds — an unrelated sense of the
@@ -277,6 +277,44 @@ pub struct HeadAnchor {
     /// wire confirmation lands, and never touched by a candidate that
     /// only ever cleared the fresh-hint shortcut without a wire call.
     pub hint: Option<PersistedHint>,
+}
+
+/// The two saved minimum versions of one volume in one cache.
+///
+/// A mount refuses an offered version below either of them. A missing or
+/// damaged record supplies no minimum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SavedMinimums {
+    /// The minimum that only mounts raise.
+    pub(crate) mount: Option<u64>,
+    /// The minimum that every reader of the cache shares.
+    pub(crate) shared: Option<u64>,
+}
+
+impl SavedMinimums {
+    fn read(root: &Path, volume: &VolumeName) -> Result<Self, CacheError> {
+        Ok(Self {
+            mount: mount_floor(root, volume)?,
+            shared: shared_floor(root, volume)?.map(|anchor| anchor.seq),
+        })
+    }
+
+    /// The lowest version that both minimums allow.
+    #[must_use]
+    pub fn lowest_accepted(self) -> Option<u64> {
+        self.mount.max(self.shared)
+    }
+}
+
+/// Reads the mount-private floor of the cache at `root`.
+fn mount_floor(root: &Path, volume: &VolumeName) -> Result<Option<u64>, CacheError> {
+    read_and_parse_mount_anchor(&mount_anchor_path(root, volume))
+        .map_err(io_err("read mount-private floor"))
+}
+
+/// Reads the shared floor and hint of the cache at `root`.
+fn shared_floor(root: &Path, volume: &VolumeName) -> Result<Option<HeadAnchor>, CacheError> {
+    read_and_parse_anchor(&anchor_path(root, volume)).map_err(io_err("read shared floor"))
 }
 
 /// The `hint` half of [`HeadAnchor`] — one wire confirmation the
@@ -2494,8 +2532,7 @@ impl Cache {
     /// # Errors
     /// Returns [`CacheError::Io`] if the anchor cannot be inspected or read.
     pub fn read_anchor(&self, volume: &VolumeName) -> Result<Option<HeadAnchor>, CacheError> {
-        let path = anchor_path(&self.root, volume);
-        read_and_parse_anchor(&path).map_err(io_err("read shared floor"))
+        shared_floor(&self.root, volume)
     }
 
     /// Raises the mount-private floor to the maximum of the valid saved
@@ -2584,8 +2621,51 @@ impl Cache {
     /// # Errors
     /// Returns [`CacheError::Io`] if the anchor cannot be inspected or read.
     pub fn read_mount_anchor(&self, volume: &VolumeName) -> Result<Option<u64>, CacheError> {
-        let path = mount_anchor_path(&self.root, volume);
-        read_and_parse_mount_anchor(&path).map_err(io_err("read mount-private floor"))
+        mount_floor(&self.root, volume)
+    }
+
+    /// Reads both saved minimums in either cache mode.
+    ///
+    /// # Errors
+    /// Returns [`CacheError::Io`] if a record cannot be inspected or read.
+    pub(crate) fn saved_minimums(&self, volume: &VolumeName) -> Result<SavedMinimums, CacheError> {
+        SavedMinimums::read(&self.root, volume)
+    }
+
+    /// Reads both saved minimums of the cache at `root` without opening it.
+    ///
+    /// Unlike [`Self::open`], this creates and changes nothing and takes no
+    /// lock, so it also works while a mount uses the cache. `None` means that
+    /// there is no cache: the directory is missing, or no writer has finished
+    /// creating a cache in it.
+    ///
+    /// # Errors
+    /// As [`Self::open`] for the origin, the owner and mode of the directory, its
+    /// marker, a directory without one, and a symlink in place of `anchors`.
+    /// Other entries are not checked. Also if a record cannot be read.
+    pub fn inspect_saved_minimums(
+        root: &Path,
+        origin: &CacheOrigin,
+        volume: &VolumeName,
+    ) -> Result<Option<SavedMinimums>, CacheError> {
+        validate_origin_grammar(origin)?;
+        let directory = match fsguard::at::anchor(root, true) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            result => result.map_err(io_err("open cache root"))?,
+        };
+        check_cache_root(&directory.metadata().map_err(io_err("stat cache root"))?)?;
+        if !entry_present(&root.join(MARKER_NAME), "stat marker")? {
+            check_unmarked_root(root, &directory, false)?;
+            #[cfg(test)]
+            tests::unmarked_root_checked();
+            // A first open can have finished during this check.
+            if !entry_present(&root.join(MARKER_NAME), "stat marker")? {
+                return Ok(None);
+            }
+        }
+        check_marker(root, &marker_contents(origin), false)?;
+        refuse_symlinked_structural_dir(&root.join("anchors"), "stat anchors/")?;
+        SavedMinimums::read(root, volume).map(Some)
     }
 
     /// Read a cached root's raw bytes (both modes). The cache stores

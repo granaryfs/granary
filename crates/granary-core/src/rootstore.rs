@@ -485,6 +485,10 @@ pub enum RefusalKind {
     /// zero-length chunks, or empty DATA frames, past the allowance a
     /// reader tolerates before refusing the response as unproductive.
     NoProgress,
+    /// The content of the answer breaks the rule for this operation: a listed
+    /// newest seq that is not 20 digits, does not fit in a `u64`, or is reserved.
+    /// Reading stops as soon as the answer is longer than the limit.
+    Malformed,
 }
 
 /// The CAS contract granary-store implements.

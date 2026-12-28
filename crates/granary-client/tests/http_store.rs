@@ -1265,6 +1265,18 @@ async fn max_seq_overrides_a_server_zero_to_none() {
     assert_eq!(stub.store().max_seq(VOLUME).await, Ok(None));
 }
 
+/// Whether the client refused an answer that is no version number, and did not
+/// take it for a failed connection.
+fn is_malformed(got: &Result<Option<u64>, RootStoreError>) -> bool {
+    matches!(
+        got,
+        Err(RootStoreError::RefusedResponse {
+            kind: RefusalKind::Malformed,
+            ..
+        })
+    )
+}
+
 /// §5.7: `max-seq` is the ONE place a 20-digit body does not degrade. A
 /// malformed body is a hard error rather than "the volume has no roots",
 /// because guessing here loses a published volume.
@@ -1279,7 +1291,7 @@ async fn a_malformed_max_seq_body_is_a_hard_error() {
         let stub = stub(answering(move |_| ok_body(body))).await;
         let got = stub.store().max_seq(VOLUME).await;
         assert!(
-            matches!(got, Err(RootStoreError::Backend(_))),
+            is_malformed(&got),
             "body {body:?} must be a hard error, got {got:?}"
         );
     }
@@ -1293,7 +1305,7 @@ async fn max_seq_reads_a_well_formed_head() {
 }
 
 /// At the OTHER end of the range, an additional §5.7 refusal: a body of
-/// `18446744073709551615` is a PROTOCOL VIOLATION — a backend error, and
+/// `18446744073709551615` is a PROTOCOL VIOLATION — a refused response, and
 /// deliberately NOT a degrade to `Ok(None)`.
 ///
 /// **The degrade was considered and rejected, and the reason must survive
@@ -1313,7 +1325,7 @@ async fn a_max_seq_body_of_the_reserved_top_of_the_range_is_a_hard_error() {
     let stub = stub(answering(|_| ok_body(&b"18446744073709551615"[..]))).await;
     let got = stub.store().max_seq(VOLUME).await;
     assert!(
-        matches!(got, Err(RootStoreError::Backend(_))),
+        is_malformed(&got),
         "a max-seq body of u64::MAX must be a protocol violation, never Ok(None) and never \
          Ok(Some(u64::MAX)), got {got:?}"
     );

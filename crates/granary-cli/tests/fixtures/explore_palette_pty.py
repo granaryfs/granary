@@ -170,8 +170,10 @@ def palette_freshness():
 
 
 def palette_plain():
-    term = Terminal(["explore"], env(NO_COLOR="1"))
-    frame = term.expect(b"granaryfs", b"> ", b"thresh", b"verify", b"explore")
+    term = Terminal(["explore"], env(NO_COLOR="1"), rows=26)
+    frame = term.expect(
+        b"granaryfs", b"> ", b"thresh", b"verify", b"support-bundle", b"explore"
+    )
     assert b"\x1b[2J" in frame, frame
     assert b"\x1b[1;33m" not in frame and b"\x1b[38;" not in frame, frame
     # Filtering, then navigation within the filtered list.
