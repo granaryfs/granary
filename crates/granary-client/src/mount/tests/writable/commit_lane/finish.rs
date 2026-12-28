@@ -137,7 +137,7 @@ fn recover_with_keys(
     recover_with_reports(
         stopped,
         writer,
-        acknowledge,
+        (acknowledge, None),
         entropy,
         faults,
         (seed, keys),
@@ -149,7 +149,7 @@ fn recover_with_keys(
 fn recover_with_reports(
     stopped: &Stopped,
     writer: [u8; 16],
-    acknowledge: Option<[u8; 16]>,
+    (acknowledge, acknowledge_missing_commit): (Option<[u8; 16]>, Option<[u8; 16]>),
     entropy: u8,
     faults: crate::FaultControl,
     (seed, keys): (&[u8; 32], &granary_store::crypto::TrustedKeys),
@@ -184,6 +184,7 @@ fn recover_with_reports(
         writer,
         acknowledge_takeover: acknowledge,
         acknowledge_resend: None,
+        acknowledge_missing_commit,
         faults,
     };
     let clock = Arc::new(Time(stopped.state.clone()));

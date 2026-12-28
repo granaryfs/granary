@@ -97,6 +97,9 @@ pub(crate) fn recovery_remedy(error: &str, reason: Option<&str>) -> Option<(Stri
         .or_else(|| error.strip_prefix("overlay refused: "))
         .unwrap_or(error);
     let (sentence, can_retry) = match name {
+        "RecoveryUnpublishedCommit" => {
+            return Some((unpublished_commit_sentence(reason?), true));
+        }
         "RecoveryJournalBlocked" | "WritableRecoveryRequired" if reason.is_some() => {
             journal_blocked_remedy(reason)
         }
@@ -165,6 +168,50 @@ pub(crate) fn recovery_remedy(error: &str, reason: Option<&str>) -> Option<(Stri
         name
     };
     Some((named_refusal_sentence(sentence, name), can_retry))
+}
+
+/// Names the refused publication whose changes are missing from the mount state.
+fn unpublished_commit_sentence(publication: &str) -> String {
+    named_refusal_sentence(
+        &format!(
+            "The changes from refused commit {publication} are missing from the mount state, so restore the matching overlay and repeat your original command."
+        ),
+        "RecoveryUnpublishedCommit",
+    )
+}
+
+/// Renders the refusal and retry for a refused commit missing from the mount state.
+/// `other_writer` owns the other changes when the original command named another writer.
+pub(crate) fn unpublished_commit_diagnostic(
+    publication_id: [u8; 16],
+    other_changes: bool,
+    other_writer: Option<[u8; 16]>,
+    admission_refusal: Option<&granary_client::CoordinationError>,
+    command: &str,
+    retry: Result<String, &str>,
+) -> String {
+    let id = granary_core::encoding::hex(&publication_id);
+    let detail = admission_refusal.map(|error| format!("{id} ({error})"));
+    let sentence = unpublished_commit_sentence(detail.as_deref().unwrap_or(&id));
+    let notice = if other_changes {
+        let writer = other_writer.map_or_else(String::new, |writer| {
+            format!("--writer {} and ", granary_core::encoding::hex(&writer))
+        });
+        format!(
+            "To publish only the changes still in the mount state, repeat the original command with {writer}--acknowledge-missing-commit {id}."
+        )
+    } else {
+        "To recover only the registered version, use a new store directory and approve writer takeover. After restoring the overlay, repeat the original command.".to_owned()
+    };
+    refusal_diagnostic(&sentence, true, command, Some(&notice), || {
+        retry.map(|mut next| {
+            if other_changes {
+                next.push_str(" --acknowledge-missing-commit ");
+                next.push_str(&shell_quote(&id));
+            }
+            next
+        })
+    })
 }
 
 /// Gives the remedy for a retained or archived publication refusal.
@@ -510,6 +557,20 @@ pub(crate) fn writable_store_diagnostic<'a>(
     use granary_client::WritableStartError;
     use std::fmt::Write as _;
 
+    if let WritableStartError::UnpublishedCommit {
+        publication_id,
+        other_changes,
+    } = error
+    {
+        return Some(unpublished_commit_diagnostic(
+            *publication_id,
+            *other_changes,
+            None,
+            None,
+            command,
+            retry(None),
+        ));
+    }
     if error.name() == "path bounds" {
         return Some(path_limit_diagnostic(error, command, retry(None)));
     }

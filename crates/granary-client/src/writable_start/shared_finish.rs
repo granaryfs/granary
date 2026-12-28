@@ -317,21 +317,29 @@ where
         }
     }
 
-    // A publication witness can discharge the selection before any new send.
+    // With no selection proof owed, compare the replay against published trees alone.
+    let compare_head = mediator.acknowledged_missing_commit.is_some()
+        && !needs_proof
+        && !marked
+        && !handoff_prefix;
     if let Some(transport) = selection_transport
-        && !base_equivalent
+        && (!base_equivalent || compare_head)
         && !lane
         && landing.is_none()
         && may_publish
-        && !mediator.snapshot().root.is_empty()
-        && (needs_proof || mediator.recovery_rule()? == crate::RecoveryRule::DirtyJournal)
+        && (compare_head
+            || (!mediator.snapshot().root.is_empty()
+                && (needs_proof || mediator.recovery_rule()? == crate::RecoveryRule::DirtyJournal)))
     {
+        let cut = if compare_head { None } else { cut };
         let mut journal = crate::RecoveryJournal::new(&mut mediator, transport, &keys);
-        let witness = super::run_before(
-            runtime,
-            Some(deadline),
-            journal.dirty_witness(cut.is_some()),
-        )
+        let witness = super::run_before(runtime, Some(deadline), async {
+            if compare_head {
+                journal.head_witness().await.map(Some)
+            } else {
+                journal.dirty_witness(cut.is_some()).await
+            }
+        })
         .and_then(|result| result.map_err(Into::into))
         .map(|witness| {
             // An earlier, different tree stays on the ordinary rebase path.
@@ -357,7 +365,7 @@ where
                 .map_err(|_| proof_failure(&mediator, refused("WritableRecoveryRequired").into()))?
                 .writer_uuid
                 != mediator.writer_uuid();
-            let selected_handoff = (cut.is_none() && selected_evidence && foreign)
+            let selected_handoff = (!compare_head && cut.is_none() && selected_evidence && foreign)
                 .then(|| {
                     verify_legacy_selection(&mut mediator, transport, runtime, &keys, deadline)
                 })
@@ -366,7 +374,7 @@ where
             // The whole-tree seal requires serving permission under the closed mutation gate.
             mediator.check_finish_obligations()?;
             mediator.enter_recovery_serving()?;
-            if marked || handoff_prefix {
+            if marked || handoff_prefix || compare_head {
                 mediator.close_mutations();
             }
             let base_bytes = mediator
@@ -374,6 +382,15 @@ where
                 .ok_or_else(|| refused("SyncBase"))?
                 .base_bytes
                 .clone();
+            let base_manifest = if compare_head {
+                Some(
+                    root::decode_root(&base_bytes)
+                        .map_err(|_| refused("SyncBase"))?
+                        .manifest_root,
+                )
+            } else {
+                None
+            };
             let event = witness.event;
             let shared = SharedWritableStore::new(mediator);
             let content = crate::MountSyncContent::for_recovery(shared.clone(), remote.clone());
@@ -403,19 +420,25 @@ where
                     deadline: Some(deadline),
                     ..SyncOptions::default()
                 };
-                let manifest_matches = witness.selection.is_none()
-                    && runtime
+                let manifest_matches = if witness.selection.is_none() {
+                    let replayed = runtime
                         .block_on(async {
                             tokio::time::timeout_at(deadline, engine.replayed_manifest(options))
                                 .await
                         })
-                        .map_err(|_| refused("SyncDeadline"))??
-                        == witness.tree.manifest;
+                        .map_err(|_| refused("SyncDeadline"))??;
+                    replayed == witness.tree.manifest || base_manifest == Some(replayed)
+                } else {
+                    false
+                };
                 super::check_deadline(Some(deadline))?;
                 // An earlier publication needs a proved cut and the ordinary
                 // suffix lane.
                 if !manifest_matches {
                     let key = engine.into_comparison_key().ok_or_else(finish_leaked)?;
+                    if compare_head {
+                        return Ok(ControlFlow::Continue((key, None)));
+                    }
                     witness_suffix = true;
                     // On a rerun the authenticated journal base itself proves the empty cut.
                     let installation =
@@ -453,7 +476,9 @@ where
                     .map_err(|error| report_failure(&store, error))?;
                     report(Outcome::Clean, &store, false, reason.get());
                     close()?;
-                    crate::observe::recover(event);
+                    if let Some(event) = event {
+                        crate::observe::recover(event);
+                    }
                     return Ok((store, true));
                 }
                 Ok(ControlFlow::Continue((returned_key, installation))) => {
@@ -647,6 +672,10 @@ where
     let (base, base_bytes, engine_deadline) = match steps {
         Ok(Some(engine)) => engine,
         Ok(None) => {
+            if mediator.acknowledged_missing_commit.is_some() {
+                mediator.check_finish_obligations()?;
+                mediator.archive_acknowledged_missing_commit(None)?;
+            }
             mediator.retire_finished_journal_prefixes()?;
             report(Outcome::Clean, &mediator, false, reason.get());
             close()?;
@@ -923,6 +952,11 @@ fn install_recovered_witness<R: WritableAuthority, P: OverlayIo, C: Clock>(
     if store.shutdown_base() == Some(base) && store.check_finish_namespace().is_ok() {
         store.normalize_finished(true)?;
     } else {
+        if store.acknowledged_missing_commit.is_some() {
+            crate::overlay_store::validate_tree_paths(&witness.tree.entries, |_, _| {})
+                .map_err(CoordinationError::from)?;
+            store.archive_acknowledged_missing_commit(None)?;
+        }
         store.overlay_transaction(|overlay| overlay.replace_recovered(witness))?;
     }
     if cut.is_some() {

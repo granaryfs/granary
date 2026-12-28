@@ -2253,6 +2253,7 @@ fn domain(meta: &Metadata<'_>, name: &str, text: &str) -> bool {
                 "replay"
                     | "publication"
                     | "publication-answer"
+                    | "unpublished-commit-missing"
                     | "refusal-report-custody"
                     | "obligations"
                     | "namespace"

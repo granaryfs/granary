@@ -471,7 +471,7 @@ event also carries `event`.
 | `recover.selection_changed` | WARN | `token` | takeover refusal (`intent-changed`, `intent-superseded`, `intent-absent`), or `none` when ownership was already lost; only a renewed acknowledgement continues |
 | `recover.landed_unowned` | WARN |  | the store's ownership was lost after its commit landed and before the landing was refreshed; the evidence is kept |
 | `recover.journal_finished` | INFO | `base_seq` | Journal completion and durable writer release. |
-| `recover.journal_blocked` | WARN | `reason` | Incomplete admitted journal work. The `reason` is a [journal recovery reason](#journal-recovery-reasons). |
+| `recover.journal_blocked` | WARN | `reason` | Writable mount startup or recovery stopped while checking or finishing journal work. The `reason` is a [journal recovery reason](#journal-recovery-reasons). |
 | `recover.fence_settled` | INFO | `how` | a settlement/install action; `how` is `landed`, `released` or `stripped` (a proved conflicting boundary was archived and stripped with dirty work preserved); overall journal completion requires `recover.journal_finished` |
 | `recover.unresolved` | WARN | `seq` | publication classification remains unresolved; the boundary and its evidence remain, and an archived deferred tuple's sequence is not claimed published |
 | `recover.resent` | WARN | `seq` | one explicitly acknowledged exact resend completed its transport call; its saved answer determines the ending and the fence remains until settled |
@@ -499,7 +499,7 @@ outside the list is a defect in `gran`, not a new spelling to tolerate.
 | outcome (backoff) | `entered`, `recovered` |
 | cause (commit stopped) | `fenced`, `closed` |
 | relation (recover) | `later`, `equal`, `descendant` |
-| reason (journal recovery) | `replay`, `publication`, `publication-answer`, `refusal-report-custody`, `obligations`, `namespace`, `limit`, `release`, `selected-root-not-proved-published`, `selected-root-no-matching-request`, `selected-root-no-journal-prefix`, `selected-root-other-history`, `selected-root-content-missing`, `selected-root-content-damaged`, `selected-root-damaged` |
+| reason (journal recovery) | `replay`, `publication`, `publication-answer`, `unpublished-commit-missing`, `refusal-report-custody`, `obligations`, `namespace`, `limit`, `release`, `selected-root-not-proved-published`, `selected-root-no-matching-request`, `selected-root-no-journal-prefix`, `selected-root-other-history`, `selected-root-content-missing`, `selected-root-content-damaged`, `selected-root-damaged` |
 | reason (overlay capacity) | `OverlayCapacityExhausted` |
 | outcome (unmount) | `committed`, `clean`, `incomplete`, `fenced` |
 | cause (unmount) | `deadline`, `failed`, `internal` |
@@ -527,6 +527,7 @@ server still holds.
 |---|---|
 | `selected-root-not-proved-published` | Recovery needed publication proof for the selected version and could not establish it. For example, the published version may cover only part of the tree. |
 | `selected-root-no-matching-request` | This store has no saved request matching the selected version. |
+| `unpublished-commit-missing` | The store still holds a refused commit that the mount journal and archive do not name. The terminal message gives the publication ID. |
 | `selected-root-no-journal-prefix` | The matching saved request has no record binding it to the local changes. Older requests can lack this record. |
 | `selected-root-other-history` | The saved request describes a different history from the one the store could replay. |
 | `selected-root-content-missing` | File data or replay evidence needed for proof is missing. A missing staging file or a short staged range can cause this refusal. |

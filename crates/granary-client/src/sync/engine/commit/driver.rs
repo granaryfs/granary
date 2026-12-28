@@ -461,6 +461,7 @@ where
                 &self.lane.entries,
                 (parent, seq),
                 None,
+                None,
                 self.deadline,
                 super::rebase::MergePurpose::Attempt(self.conflict.clone(), anchors),
                 Some(self.drive),
@@ -739,15 +740,20 @@ where
         let capture = self
             .begin_commit_inner(options, true, Some(owner), latched)
             .await?;
-        let result = self
-            .construct_candidate(
-                &capture,
-                options.workspace_bytes,
-                publication,
-                owner.operation,
-                latched.then_some(capture.serial),
-            )
-            .await;
+        let result = async {
+            let (record, mapped) = self
+                .construct_candidate(
+                    &capture,
+                    options.workspace_bytes,
+                    publication,
+                    owner.operation,
+                    latched.then_some(capture.serial),
+                )
+                .await?;
+            self.check_consent_merge(&capture, &record).await?;
+            Ok((record, mapped))
+        }
+        .await;
         match result {
             Ok((record, mapped)) => {
                 self.retain_commit_mapped(capture, &record, Some(Arc::new(mapped)), operation_id)

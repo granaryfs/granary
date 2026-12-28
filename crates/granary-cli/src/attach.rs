@@ -23,7 +23,7 @@
 //! `NoPinsRemedy::MountHasNoSecondRoute`.
 //! In the crate root, `cmd_mount_gran` forwards to `cmd_mount_gran_with_support`.
 //! That dispatch writes the `mount.gran` usage diagnostic on parse failure.
-// @file-disposition-lines: 5697
+// @file-disposition-lines: 5714
 // @file-disposition: SPLIT — The kernel's mount table is a second subject and lives in attach/mount_table.rs, whose one production reach back into this file is MountPreflightError. WHAT REMAINS THE SUBJECT HERE is the attachment LIFECYCLE — parsing, preflight, attachment, shutdown and detachment, whose ORDERING decides whether an attachment is stranded, an unrelated filesystem is detached, or shutdown is misreported. The mount_table child holds the OBSERVATION and this file holds the POLICY: TargetRows reports what the kernel's rows say, and umount_preflight_verdict and umount_postcheck_verdict decide what that permits, deliberately disagreeing about AllGran. The stop_signals child owns SIGHUP, SIGINT and SIGTERM from the start of the command, says which coordinator gets them, and lets a SIGINT or SIGTERM end a wait for a mount helper that hangs. The control child owns endpoint custody, the saved record of a mount by name, authenticated wire exchange and bounded result delivery. The dead_mount child owns the evidence on which gran umount removes a mount by name whose serving process has ended. This file owns control startup, coordinator ordering, outcome classification and command policy. The evidence functions live in the children and their callers, which fix the ordering, stay in this file. check-file-dispositions.sh reads this directive at EVERY size, and the line-count assertion above is the half it can check; the subject sentences here are maintained by hand, because whether they are true is not a machine question.
 
 use std::borrow::Cow;
@@ -186,7 +186,8 @@ pub(crate) const MOUNT_HELP: &str = "gran mount <organization>/<volume> [mountpo
      \x20        Metrics opt-in (all four required): --metrics-listen <127.0.0.1:port|[::1]:port>\n\
      \x20        --metrics-token-file <private-file> --metrics-tls-cert <file> --metrics-tls-key <private-file>.\n\
      \x20        Writable opt-in: --writable [--commit-on-sync] [--view strict] [--contention-rate <rate>] [--construction-workspace-mib N] [--overlay-cap-bytes N] [--shutdown-bound <seconds>] --key-seed <existing-private-file> --store-dir <path>\n\
-     \x20        --client-cert <file> --client-key <private-file> --credential-context <context>.\n\
+     \x20        --client-cert <file> --client-key <private-file> --credential-context <context> [--acknowledge-missing-commit <publication-id>].\n\
+     \x20        --acknowledge-missing-commit <publication-id> keeps only the remaining journal work.\n\
      \x20        Requires --root-key, Owner ACL, discovered base (no --seq), ready durable intent.\n\
      \x20        --commit-on-sync: fsync, fdatasync, fsyncdir and O_SYNC/O_DSYNC writes return only\n\
      \x20        once their own publication has landed; without it they return once registered.\n\
@@ -333,6 +334,7 @@ pub(crate) struct MountArgs {
     shutdown_bound: u32,
     key_seed: Option<PathBuf>,
     store_dir: Option<PathBuf>,
+    acknowledge_missing_commit: Option<[u8; 16]>,
     contention_threshold: granary_client::ContentionThreshold,
     construction_workspace_bytes: u64,
     overlay_cap_bytes: u64,
@@ -660,6 +662,7 @@ pub(crate) fn parse_mount(args: &[OsString]) -> Result<MountArgs, String> {
     let mut contention_threshold = None;
     let mut construction_workspace_bytes = None;
     let mut overlay_cap_bytes = None;
+    let mut acknowledge_missing_commit = None;
     let mut view = None;
     let mut credential = crate::publish_config::PublishConfiguration::default();
     #[cfg(feature = "conformance-breakage")]
@@ -687,6 +690,7 @@ pub(crate) fn parse_mount(args: &[OsString]) -> Result<MountArgs, String> {
                 | "--shutdown-bound"
                 | "--key-seed"
                 | "--store-dir"
+                | "--acknowledge-missing-commit"
                 | "--contention-rate"
                 | "--construction-workspace-mib"
                 | "--overlay-cap-bytes"
@@ -700,7 +704,11 @@ pub(crate) fn parse_mount(args: &[OsString]) -> Result<MountArgs, String> {
         let keep_retry_flag = text.starts_with("--")
             && !matches!(
                 text,
-                "--endpoint" | "--foreground" | "--reset-floor" | "--force"
+                "--endpoint"
+                    | "--foreground"
+                    | "--reset-floor"
+                    | "--force"
+                    | "--acknowledge-missing-commit"
             )
             && text != "--seq";
         // A valueless flag never consumes the next operand.
@@ -762,6 +770,12 @@ pub(crate) fn parse_mount(args: &[OsString]) -> Result<MountArgs, String> {
                 }
                 "--key-seed" => key_seed = Some(PathBuf::from(value)),
                 "--store-dir" => store_dir = Some(PathBuf::from(value)),
+                "--acknowledge-missing-commit" => {
+                    acknowledge_missing_commit = Some(
+                        crate::publication::parse_id(&as_string()?)
+                            .map_err(|error| format!("{text}: {error}"))?,
+                    );
+                }
                 "--contention-rate" => {
                     contention_threshold = Some(
                         granary_client::ContentionThreshold::parse(&as_string()?)
@@ -902,6 +916,7 @@ pub(crate) fn parse_mount(args: &[OsString]) -> Result<MountArgs, String> {
                     || shutdown_bound.is_some()
                     || key_seed.is_some()
                     || store_dir.is_some()
+                    || acknowledge_missing_commit.is_some()
                     || contention_threshold.is_some()
                     || construction_workspace_bytes.is_some()
                     || overlay_cap_bytes.is_some()
@@ -972,6 +987,7 @@ pub(crate) fn parse_mount(args: &[OsString]) -> Result<MountArgs, String> {
         shutdown_bound: shutdown_bound.unwrap_or(DEFAULT_SHUTDOWN_BOUND_SECS),
         key_seed,
         store_dir,
+        acknowledge_missing_commit,
         contention_threshold: contention_threshold.unwrap_or_default(),
         construction_workspace_bytes: construction_workspace_bytes
             .unwrap_or(granary_client::SyncOptions::default().workspace_bytes),
@@ -4126,6 +4142,7 @@ fn writable_mount_attempt(
         credential_key: args.credential.key.as_deref(),
         scope,
         store: args.store_dir.as_deref(),
+        acknowledge_missing_commit: args.acknowledge_missing_commit,
         cache: args.cache_dir.as_deref(),
         cache_origin: cache_origin(
             &connection.endpoint,

@@ -92,7 +92,10 @@ impl<P: OverlayIo> WritableStore<P> {
         {
             return Err(refused("SyncCommitUnresolved"));
         }
-        if let Some(record) = record.filter(crate::sync::terminal_non_landing) {
+        if let Some(record) = record
+            .filter(crate::sync::terminal_non_landing)
+            .filter(|record| Some(record.publication_id) != self.acknowledged_missing_commit)
+        {
             self.archive_proven_non_landing(&record, 0)?;
         }
         self.overlay_transaction(|t| t.replace_rejected(*index, *publication_id))
@@ -638,8 +641,41 @@ impl<P: OverlayIo> WritableStore<P> {
             boundary_publication: Some(record.publication_id),
             ..Default::default()
         })?;
+        self.archive_acknowledged_missing_commit(Some(record.publication_id))?;
+        #[cfg(all(test, feature = "publish-restart-tests"))]
+        if self
+            .faults
+            .point("sync.commit", "first_save", serial)
+            .is_some()
+        {
+            crate::publish_restart::fail_once_for_test("temporary-sync", "after");
+        }
         self.publication_transaction(|j| j.begin(record))?;
         Ok(boundary)
+    }
+
+    /// Archives and consumes the consent before retaining a successor or clearing replayed work.
+    pub(crate) fn archive_acknowledged_missing_commit(
+        &mut self,
+        successor: Option<[u8; 16]>,
+    ) -> Result<(), CoordinationError> {
+        let Some(id) = self.acknowledged_missing_commit else {
+            return Ok(());
+        };
+        if Some(id) == successor {
+            return Err(refused("SyncCommitIdentity"));
+        }
+        let scope = self.config.scope.clone();
+        let volume = self.config.volume.clone();
+        let record = self
+            .publication_read_transaction(|j| j.observe(&scope, &volume))?
+            .filter(|record| {
+                record.publication_id == id && crate::sync::terminal_non_landing(record)
+            })
+            .ok_or_else(|| refused("SyncCommitIdentity"))?;
+        self.archive_proven_non_landing(&record, 0)?;
+        self.acknowledged_missing_commit = None;
+        Ok(())
     }
 
     pub(crate) fn commit_record(
@@ -1136,6 +1172,7 @@ impl<P: OverlayIo> WritableStore<P> {
         if !published {
             return Err(refused("WritableRecoveryRequired"));
         }
+        self.archive_acknowledged_missing_commit(None)?;
         let result = self
             .overlay
             .as_mut()

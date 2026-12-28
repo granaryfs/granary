@@ -5,6 +5,11 @@
 
 ## Unreleased
 
+Writable `gran mount` and `gran recover` now identify a refused commit when
+its journal was lost or replaced with an older copy. If other unpublished
+changes remain, the printed command lets you consent to publishing those
+changes without the named commit. See [An older copy of the mount state](operating-disk-loss-recovery.md#an-older-copy-of-the-mount-state).
+
 `gran mount`, `gran cat`, and `gran publish` accept `--cache-size` to
 set the indexed object limit. The default is 10 GiB. Use `cache_size=` in
 the `mount.gran` option list. See [Choosing a cache size](operating-a-mount.md#choosing-a-cache-size).

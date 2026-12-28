@@ -192,6 +192,7 @@ fn recovery_cli_and_event_contract_match_observed_completion() {
             "gran recover: The published history no longer reaches the version the saved work was based on and the store keeps your saved files, so ask the volume administrator to check the volume's history (RecoveryStale).",
             "gran recover: GranaryFS could not read or write the saved work and the store keeps your saved files, so check that its disk is mounted, accessible and has free space before retrying.",
             "gran recover: Recovery could not verify the published history and the store keeps your saved files, so ask the volume administrator to check the history before retrying (RecoveryRemoteIntegrity: root ancestry mismatch).",
+            "gran recover: IntentSelectionBinding: --acknowledge-takeover must name --writer; selected E=1 G=1 root=blake3:620164a225dd4d5306a48995727ef7ef28f0b2f6d78628fd0bdfb22722432f6f parent_seq=1",
         ],
         "{stderr}"
     );
@@ -903,6 +904,26 @@ fn recovery_outcome_output_probe() {
         ),
         ExitCode::FAILURE
     );
+    let args = parse(&arguments(), &|_| None).unwrap();
+    assert_eq!(
+        invoke_result(
+            Err(RecoverRunError::Command(
+                RecoveryCommandError::Acknowledgement {
+                    epoch: 1,
+                    generation: 1,
+                    parent_seq: 1,
+                    root: cut_root(),
+                    no_local_state: true,
+                    missing_commit_consent: None,
+                }
+            )),
+            None,
+            LogPaths::Redacted,
+            &mut Vec::new(),
+            Some(&args),
+        ),
+        ExitCode::FAILURE
+    );
 }
 
 /// Refuses for a blocked journal, then for a grant this run does not hold:
@@ -1392,27 +1413,49 @@ fn the_resend_remedy_distinguishes_an_attempt_from_a_probe_without_a_send() {
 fn unpublished_commit_prints_the_id_and_retry_command() {
     let (success, stderr) = recovery_probe_stderr("recover::tests::unpublished_commit_probe");
     assert!(success, "{stderr}");
-    let refusal = concat!(
-        "gran recover: Recovery could not check the files needed for a saved report and the store keeps your saved files, so check that the original disk and its saved files are accessible before retrying (WritableRefusalReportsPending: report pending).\n",
-        "gran recover: RecoveryUnpublishedCommit: the saved commit 000102030405060708090a0b0c0d0e0f ",
-        "was not published, and no mount journal in this store holds its changes.\n",
-        "Preserve this store. To recover only the registered version, use a new store directory and approve writer takeover. ",
-        "To retry recovery of the saved changes, put its overlay directory or mount journal back.\n",
+    let id = "000102030405060708090a0b0c0d0e0f";
+    let refusal = format!(
+        concat!(
+            "gran recover: Recovery could not check the files needed for a saved report and the store keeps your saved files, so check that the original disk and its saved files are accessible before retrying (WritableRefusalReportsPending: report pending).\n",
+            "gran recover: The changes from refused commit {} ",
+            "are missing from the mount state, so restore the matching overlay and repeat your original command (RecoveryUnpublishedCommit).\n",
+        ),
+        id
     );
+    let command = format!(
+        concat!(
+            "gran --log-paths 'redacted' recover 'publisher'\\''s store' 'v' --writer '01010101010101010101010101010101' ",
+            "--endpoint 'https://authority' --pin 'sha256/q6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6s=' ",
+            "--key-seed 'seed' --credential-context 'operator' ",
+            "--publisher-key '{}'",
+        ),
+        crate::tests::root_key_str()
+    );
+    let registered = "To recover only the registered version, use a new store directory and approve writer takeover. After restoring the overlay, repeat the original command.";
+    let remaining = format!(
+        "To publish only the changes still in the mount state, repeat the original command with --acknowledge-missing-commit {id}."
+    );
+    let supply = "Supply --key-seed when running gran recover; its value cannot be included in a terminal command.";
     assert_eq!(
         stderr,
         format!(
             concat!(
-                "{}",
-                "gran --log-paths 'redacted' recover 'publisher'\\''s store' 'v' --writer '01010101010101010101010101010101' ",
-                "--endpoint 'https://authority' --pin 'sha256/q6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6s=' ",
-                "--key-seed 'seed' --credential-context 'operator' ",
-                "--publisher-key '{}'\n",
-                "{}Supply --key-seed when running gran recover; its value cannot be included in a terminal command.\n",
+                "{refusal}{registered}\n{command}\n",
+                "{refusal}{remaining}\n{command} --acknowledge-missing-commit '{id}'\n",
+                "{refusal}{registered}\n{supply}\n",
+                "{refusal}{remaining}\n{supply}\n",
+                "{refusal}{other_writer}\n{supply}\n",
             ),
-            refusal,
-            crate::tests::root_key_str(),
-            refusal
+            refusal = refusal,
+            registered = registered,
+            remaining = remaining,
+            other_writer = remaining.replace(
+                "with ",
+                "with --writer 02020202020202020202020202020202 and "
+            ),
+            command = command,
+            supply = supply,
+            id = id,
         )
     );
 }
@@ -1428,14 +1471,22 @@ fn unpublished_commit_probe() {
         OsString::from("--acknowledge-takeover"),
         argv[3].clone(),
     ]);
-    for key_seed in ["seed", "seed\nfile"] {
+    for (key_seed, writer_with_other_work) in [
+        ("seed", None),
+        ("seed", Some([1; 16])),
+        ("seed\nfile", None),
+        ("seed\nfile", Some([1; 16])),
+        ("seed\nfile", Some([2; 16])),
+    ] {
         argv[5] = key_seed.into();
         let mut parsed = parse(&argv, &|_| None).unwrap();
         (parsed.logging, _) =
             crate::logging::Flags::split(["--log-paths", "redacted"].map(OsString::from)).unwrap();
         let error = RecoveryCommandError::UnpublishedCommit {
             publication_id: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+            writer_with_other_work,
             admission_refusal: None,
+            takeover_consent: None,
         };
         let mut stdout = Vec::new();
         assert_eq!(
@@ -2014,6 +2065,7 @@ fn only_a_missing_local_state_is_reported_before_consent() {
                 root: granary_core::hash::GrainId::of(b"root"),
                 parent_seq: 1,
                 no_local_state,
+                missing_commit_consent: None,
             }),
         )
         .map(|report| String::from_utf8(report.render().as_bytes().to_vec()).unwrap())
@@ -2325,5 +2377,85 @@ fn recovery_writer_refusal_retries_only_a_writer_for_the_requested_volume() {
         } else {
             assert_eq!(diagnostic.lines().count(), 1);
         }
+    }
+}
+/// Recovery accepts consent bound to one publication ID independently of takeover.
+#[test]
+fn recover_parses_consent_to_omit_a_missing_commit() {
+    let mut words = arguments();
+    words.extend(
+        [
+            "--acknowledge-missing-commit",
+            "01010101010101010101010101010101",
+        ]
+        .map(OsString::from),
+    );
+    let args = parse(&words, &|_| None).unwrap();
+    assert_eq!(args.acknowledge_missing_commit, Some([1; 16]));
+    let error = RecoverRunError::Command(RecoveryCommandError::UnpublishedCommit {
+        publication_id: [2; 16],
+        writer_with_other_work: Some([3; 16]),
+        admission_refusal: None,
+        takeover_consent: None,
+    });
+    let diagnostic = error.store_diagnostic(&args).unwrap();
+    let mut words = terminal::shell_command_args(&diagnostic, "recover");
+    let retry = parse(&words, &|_| None).unwrap();
+    assert_eq!(retry.acknowledge_missing_commit, Some([2; 16]));
+    assert_eq!(retry.writer, [3; 16]);
+    assert!(retry.acknowledge_takeover.is_none());
+    assert_eq!(retry.store_dir, args.store_dir);
+    *words.last_mut().unwrap() = OsString::from("BAD");
+    assert_eq!(
+        parse(&words, &|_| None).err().as_deref(),
+        Some(
+            "--acknowledge-missing-commit: publication ID must contain exactly 32 lowercase hexadecimal digits"
+        )
+    );
+}
+
+/// Both consent refusals produce a command that carries the other admitted consent.
+#[test]
+fn recover_retry_combines_takeover_and_missing_commit_consent() {
+    let mut args = parse(&arguments(), &|_| None).unwrap();
+    let writer = args.writer;
+    let publication = [2; 16];
+    for takeover in [None, Some(writer), Some([3; 16])] {
+        args.acknowledge_takeover = takeover;
+        let missing = RecoverRunError::Command(RecoveryCommandError::UnpublishedCommit {
+            publication_id: publication,
+            writer_with_other_work: Some(writer),
+            admission_refusal: None,
+            takeover_consent: takeover.filter(|id| *id == writer),
+        });
+        let diagnostic = missing.store_diagnostic(&args).unwrap();
+        let words = terminal::shell_command_args(&diagnostic, "recover");
+        let retry = parse(&words, &|_| None).unwrap();
+        assert_eq!(
+            retry.acknowledge_takeover,
+            takeover.filter(|id| *id == writer)
+        );
+        assert_eq!(retry.acknowledge_missing_commit, Some(publication));
+    }
+    for admitted in [None, Some(publication)] {
+        args.acknowledge_missing_commit = Some(publication);
+        let takeover = RecoverRunError::Command(RecoveryCommandError::Acknowledgement {
+            epoch: 1,
+            generation: 1,
+            parent_seq: 1,
+            root: cut_root(),
+            no_local_state: false,
+            missing_commit_consent: admitted,
+        });
+        let diagnostic = takeover.store_diagnostic(&args);
+        let Some(id) = admitted else {
+            assert!(diagnostic.is_none());
+            continue;
+        };
+        let diagnostic = diagnostic.unwrap();
+        let words = terminal::shell_command_args(&diagnostic, "recover");
+        let retry = parse(&words, &|_| None).unwrap();
+        assert_eq!(retry.acknowledge_takeover, Some(writer));
+        assert_eq!(retry.acknowledge_missing_commit, Some(id));
     }
 }

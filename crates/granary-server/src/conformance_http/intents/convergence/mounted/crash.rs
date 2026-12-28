@@ -178,6 +178,7 @@ impl WriterInputs {
             construction_workspace_bytes: granary_client::SyncOptions::default().workspace_bytes,
             overlay_cap_bytes: 134_217_728,
             reset_floor: false,
+            acknowledge_missing_commit: None,
             policy: granary_vfs::AttrPolicy { uid, gid },
             euid: uid,
             sync_profile: profile,

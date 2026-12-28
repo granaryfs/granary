@@ -291,31 +291,64 @@ fn adoption_carrier(s: SelectedRecovery, instance: [u8; 16]) -> Result<Carrier, 
     Ok(carrier)
 }
 
-/// Finds the publication ID of a saved commit for `writer` whose initial root
-/// differs from `selected`, when its record proves that it did not land.
-///
-/// A commit that was never sent is left out: recovery publishes its saved
-/// candidate.
-///
-/// Compare the initial root, which stays fixed even if the candidate for the
-/// selected root alone was rebased. The observation can refuse recovery
-/// without advancing the record's generation.
+/// A proved refusal missing from the mount state and archive.
+#[derive(Debug)]
+pub(crate) struct UnpublishedCommit {
+    /// The live retained record that proves non-publication.
+    pub(crate) record: granary_core::retained_submission::Submission,
+    /// The journal's writer if omission consent can be offered for other work.
+    pub(crate) writer_with_other_work: Option<[u8; 16]>,
+}
+
+/// Finds a proved refusal whose commit is absent from the journal and archive.
+/// Unsent and possibly landed submissions remain eligible for normal recovery.
+/// Returns the journal's writer when omission consent can be offered for other
+/// work beside the saved ownership.
 /// # Errors
-/// The saved record cannot be read.
-pub(crate) fn find_unpublished_commit_id(
+/// The saved publication, archive or journal cannot be checked.
+pub(crate) fn find_unpublished_commit(
     store: &mut Store,
-    config: &OverlayConfig,
-    writer: [u8; 16],
-    selected: &[u8],
-) -> Result<Option<[u8; 16]>, CoordinationError> {
-    Ok(store
-        .publications_read_only(config.euid)?
-        .observe(&config.scope, &config.volume)?
+    io: &mut impl OverlayIo,
+    scope: &Scope,
+    volume: &VolumeName,
+    euid: u32,
+) -> Result<Option<UnpublishedCommit>, CoordinationError> {
+    let publications = store.publications_read_only(euid)?;
+    // A saved stale-base answer can leave no candidates after the authority
+    // rules out the last possible landing. A new unsent commit has a candidate.
+    let Some(record) = publications
+        .observe(scope, volume)?
         .filter(crate::sync::terminal_non_landing)
-        .filter(|record| {
-            record.frozen.writer_identity == writer && record.frozen.initial_root != selected
-        })
-        .map(|record| record.publication_id))
+    else {
+        return Ok(None);
+    };
+    if publications
+        .observe_exact_archive(scope, volume, record.publication_id)?
+        .is_some()
+    {
+        return Ok(None);
+    }
+    drop(publications);
+    let area = crate::overlay_store::area_path(store.publication_root(), scope, volume)?;
+    let journal = crate::overlay_store::landed_commits(io, &area)?;
+    if journal
+        .boundaries
+        .values()
+        .any(|(id, _)| *id == record.publication_id)
+    {
+        return Ok(None);
+    }
+    let journal = crate::overlay_store::scan_journal_condition(io, &area)?;
+    let writer_with_other_work = match journal {
+        Some((scan, false)) if io.length(&area.join("ownership"))?.is_some() => {
+            Some(scan.header.writer)
+        }
+        _ => None,
+    };
+    Ok(Some(UnpublishedCommit {
+        record,
+        writer_with_other_work,
+    }))
 }
 
 impl<P: OverlayIo> WritableStore<P> {
@@ -479,6 +512,7 @@ impl<P: OverlayIo> WritableStore<P> {
             area,
             carrier,
             overlay: None,
+            acknowledged_missing_commit: None,
             bundle_overlay: Err(BundleRefusal::Unavailable),
             range_cache: crate::overlay_store::verified_range::VerifiedRangeCache::default(),
             poisoned: false,
@@ -812,21 +846,34 @@ impl<P: OverlayIo> WritableStore<P> {
     pub(crate) const fn recovery_store(&self) -> &Store {
         &self.store
     }
-    /// Finds the publication ID of a saved commit for this store's writer whose
-    /// initial root differs from the selected root, when its record proves that
-    /// it did not land.
+    /// Finds a refused commit missing from this store after a recovery attempt.
     /// # Errors
-    /// The saved record cannot be read.
+    /// The store moved or the retained record, journal or archive cannot be checked.
     pub(crate) fn find_unpublished_commit_id(
         &mut self,
-    ) -> Result<Option<[u8; 16]>, CoordinationError> {
-        let (writer, selected) = (self.carrier.writer, &self.carrier.root);
-        find_unpublished_commit_id(&mut self.store, &self.config, writer, selected)
+    ) -> Result<Option<[u8; 16]>, crate::WritableStartError> {
+        let missing = find_unpublished_commit(
+            &mut self.store,
+            &mut self.io,
+            &self.config.scope,
+            &self.config.volume,
+            self.config.euid,
+        );
+        crate::writable_start::check_store_at_root(&self.store)?;
+        Ok(missing?
+            .filter(|missing| {
+                missing.record.frozen.writer_identity != self.carrier.writer
+                    || missing.record.frozen.initial_root != self.carrier.root
+            })
+            .map(|missing| missing.record.publication_id))
     }
-    /// Archive terminal non-landing evidence before generic recovery can resume it.
+    /// Archive terminal non-landing evidence eligible for generic recovery.
     /// The caller has classified a journal without an open boundary.
     pub(crate) fn reconcile_terminal_publication(&mut self) -> Result<bool, CoordinationError> {
         self.check_recovery_owner()?;
+        if self.acknowledged_missing_commit.is_some() {
+            return Ok(false);
+        }
         let scope = self.config.scope.clone();
         let volume = self.config.volume.clone();
         let record = self.publication_transaction(|journal| journal.load(&scope, &volume))?;

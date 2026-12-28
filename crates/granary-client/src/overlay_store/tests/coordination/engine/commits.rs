@@ -381,6 +381,7 @@ fn with_recovery_command_fixture<T>(
         writer,
         acknowledge_takeover: None,
         acknowledge_resend: None,
+        acknowledge_missing_commit: None,
         faults,
     };
     run(command, selected::signer())

@@ -45,6 +45,8 @@ pub struct RecoveryCommand<'a, T, P: OverlayIo> {
     pub writer: [u8; 16],
     pub acknowledge_takeover: Option<[u8; 16]>,
     pub acknowledge_resend: Option<[u8; 16]>,
+    /// Consent to finish other journal work without this exact refused commit.
+    pub acknowledge_missing_commit: Option<[u8; 16]>,
     pub faults: FaultControl,
     pub construction_workspace_bytes: u64,
 }
@@ -296,6 +298,8 @@ pub enum RecoveryCommandError {
         parent_seq: u64,
         /// The store has no local state for the volume, or does not exist.
         no_local_state: bool,
+        /// This call's exact consent for the missing commit, still unused.
+        missing_commit_consent: Option<[u8; 16]>,
     },
     /// A writer record without ownership identifies a different recovery target.
     WriterMismatch {
@@ -311,11 +315,14 @@ pub enum RecoveryCommandError {
         /// The event reason identifying the blocked step or failed proof.
         reason: &'static str,
     },
-    /// The saved commit of this writer was not published, and the store has no
-    /// mount journal with its changes. Its record stays saved.
+    /// The saved commit was not published and its changes are missing.
     UnpublishedCommit {
         publication_id: [u8; 16],
-        admission_refusal: Option<CoordinationError>,
+        /// The journal's writer if it still holds other work that could be finished.
+        writer_with_other_work: Option<[u8; 16]>,
+        admission_refusal: Option<Box<CoordinationError>>,
+        /// This call's takeover consent for the journal's writer, still unused.
+        takeover_consent: Option<[u8; 16]>,
     },
 }
 impl std::fmt::Display for RecoveryCommandError {
@@ -337,7 +344,7 @@ impl std::fmt::Display for RecoveryCommandError {
                 generation,
                 root,
                 parent_seq,
-                no_local_state: _,
+                ..
             } => write!(
                 f,
                 "IntentSelectionBinding: --acknowledge-takeover must name --writer; selected E={epoch} G={generation} root={root} parent_seq={parent_seq}"
@@ -360,13 +367,15 @@ impl std::fmt::Display for RecoveryCommandError {
             }
             Self::UnpublishedCommit {
                 publication_id,
+                writer_with_other_work,
                 admission_refusal,
+                ..
             } => {
-                write!(
-                    f,
-                    "RecoveryUnpublishedCommit: the saved commit {} was not published, and no mount journal in this store holds its changes",
-                    granary_core::encoding::hex(publication_id)
-                )?;
+                WritableStartError::UnpublishedCommit {
+                    publication_id: *publication_id,
+                    other_changes: writer_with_other_work.is_some(),
+                }
+                .fmt(f)?;
                 if let Some(error) = admission_refusal {
                     write!(f, " ({error})")?;
                 }
@@ -440,6 +449,60 @@ impl<
     P: OverlayIo + Clone + Send + Sync + 'static,
 > RecoveryCommand<'a, T, P>
 {
+    /// Admits exact consent or refuses a missing commit before store repair or takeover.
+    /// Recovery of the writer's registered root follows the ordinary recovery rules.
+    fn admit_unpublished_commit(
+        &self,
+        store: &mut Store,
+        io: &mut P,
+    ) -> Result<Option<[u8; 16]>, RecoveryCommandError> {
+        let scope = &self.config.scope;
+        let volume = &self.config.volume;
+        let missing = crate::writable_store::find_unpublished_commit(
+            store,
+            io,
+            scope,
+            volume,
+            self.config.euid,
+        );
+        crate::writable_start::check_store_at_root(store)?;
+        let Some(missing) = missing? else {
+            return Ok(None);
+        };
+        let record = missing.record;
+        let writer_with_other_work = missing.writer_with_other_work;
+        if record.frozen.writer_identity == self.writer {
+            let reply = self.readback(scope, volume, None)?;
+            let (_, selected) = SelectedRecovery::readback_selection(
+                scope.clone(),
+                volume.clone(),
+                self.writer,
+                &reply,
+                |doc, prefix| check_signatures(doc, prefix, self.publisher_keys).is_ok(),
+            )?;
+            crate::writable_start::check_store_at_root(store)?;
+            if selected.is_some_and(|selected| selected.root_bytes() == record.frozen.initial_root)
+            {
+                return Ok(None);
+            }
+        }
+        let publication_id = record.publication_id;
+        if writer_with_other_work.is_some()
+            && self.acknowledge_missing_commit == Some(publication_id)
+        {
+            return Ok(Some(publication_id));
+        }
+        recover(RecoverEvent::JournalBlocked("unpublished-commit-missing"));
+        Err(RecoveryCommandError::UnpublishedCommit {
+            publication_id,
+            writer_with_other_work,
+            admission_refusal: None,
+            takeover_consent: self
+                .acknowledge_takeover
+                .filter(|writer| *writer == self.writer && Some(*writer) == writer_with_other_work),
+        })
+    }
+
     /// Run recovery, then deliver outstanding local refusal reports under a
     /// new store lock if the store passed admission. The sink returns the
     /// fully accepted prefix and an optional delivery failure.
@@ -551,16 +614,19 @@ impl<
         let volume = self.config.volume.clone();
         let mut delay = RecoveryBackoff { rng };
         let Some((mut store, mut io)) = self.local.take() else {
-            return Err(unacknowledged(&self.select(&scope, &volume)?, true));
+            return Err(unacknowledged(&self.select(&scope, &volume)?, true, None));
         };
         // The steps below follow the path, which must still name this store.
         crate::writable_start::check_store_at_root(&store)?;
         crate::writable_start::check_store_scope(&store, &mut io, &scope, &volume)?;
         let area = area_path(store.publication_root(), &scope, &volume)
             .map_err(CoordinationError::from)?;
+        let acknowledged_missing_commit = self.admit_unpublished_commit(&mut store, &mut io)?;
         self.admit_local_area(&mut store, &mut io, &area, reports)?;
         let journal = scan_journal_condition(&mut io, &area).map_err(CoordinationError::from)?;
-        let no_journal_changes = journal.as_ref().is_none_or(|(_, unchanged)| *unchanged);
+        let writer_with_other_work = journal
+            .as_ref()
+            .and_then(|(scan, unchanged)| (!unchanged).then_some(scan.header.writer));
         let deadline = crate::TokioSyncRuntime
             .now()
             .checked_add(crate::sync::DEFAULT_SHUTDOWN_BOUND)
@@ -669,23 +735,12 @@ impl<
                     writer: writer.writer,
                 });
             }
-            let selection = self.select(&scope, &volume)?;
-            if no_journal_changes {
-                let unpublished = crate::writable_store::find_unpublished_commit_id(
-                    &mut store,
-                    &self.config,
-                    self.writer,
-                    selection.root_bytes(),
-                );
-                // The read follows the path, which must still name this store.
+            if acknowledged_missing_commit.is_some() {
+                // Adoption requires the journal to be absent. Omission consent requires it.
                 crate::writable_start::check_store_at_root(&store)?;
-                if let Some(publication_id) = unpublished? {
-                    return Err(RecoveryCommandError::UnpublishedCommit {
-                        publication_id,
-                        admission_refusal: None,
-                    });
-                }
+                return Err(CoordinationError::Refused("IntentAdoptionBesideEvidence").into());
             }
+            let selection = self.select(&scope, &volume)?;
             if self.acknowledge_takeover != Some(self.writer) {
                 let unused = is_unused_area(&mut io, &area, writer.as_ref());
                 // The search follows the path, which must still name this store.
@@ -693,6 +748,7 @@ impl<
                 return Err(unacknowledged(
                     &selection,
                     unused.map_err(CoordinationError::from)?,
+                    None,
                 ));
             }
             let acknowledged = selection.acknowledge_takeover(
@@ -715,6 +771,7 @@ impl<
         if store.writer_uuid() != self.writer {
             return Err(CoordinationError::Refused("IntentSelectionBinding").into());
         }
+        store.acknowledged_missing_commit = acknowledged_missing_commit;
         // A Release this run completes, even one a previous run left
         // pending, is work done: the early returns below report it as
         // `Released` rather than `NothingOwed`.
@@ -777,28 +834,40 @@ impl<
                 return Ok(nothing_left(&store));
             };
             if self.acknowledge_takeover != Some(self.writer) {
-                return Err(unacknowledged(&selection, false));
+                return Err(unacknowledged(
+                    &selection,
+                    false,
+                    acknowledged_missing_commit,
+                ));
             }
             Some(selection)
         } else if matches!(
             store.recovery_rule()?,
             RecoveryRule::OwnershipLost | RecoveryRule::LandedUnowned
         ) && matches!(store.snapshot().phase, Phase::Unowned | Phase::Fenced)
-            && self.acknowledge_takeover == Some(self.writer)
+            && (self.acknowledge_takeover == Some(self.writer)
+                || acknowledged_missing_commit.is_some())
         {
-            Some(
-                self.select_before(&scope, &volume, Some(deadline))
-                    .inspect_err(|error| {
-                        if matches!(
-                            error,
-                            RecoveryCommandError::Coordination(CoordinationError::Refused(
-                                "IntentSelectedWriterMissing"
-                            ))
-                        ) {
-                            recover(RecoverEvent::SelectionChanged("none"));
-                        }
-                    })?,
-            )
+            let selection = self
+                .select_before(&scope, &volume, Some(deadline))
+                .inspect_err(|error| {
+                    if matches!(
+                        error,
+                        RecoveryCommandError::Coordination(CoordinationError::Refused(
+                            "IntentSelectedWriterMissing"
+                        ))
+                    ) {
+                        recover(RecoverEvent::SelectionChanged("none"));
+                    }
+                })?;
+            if self.acknowledge_takeover != Some(self.writer) {
+                return Err(unacknowledged(
+                    &selection,
+                    false,
+                    acknowledged_missing_commit,
+                ));
+            }
+            Some(selection)
         } else {
             None
         };
@@ -900,21 +969,10 @@ impl<
                 }
             }
         }
-        if rule == RecoveryRule::ResumeRecovery
-            && no_journal_changes
-            && let Some(publication_id) = store.find_unpublished_commit_id()?
-        {
-            return Err(RecoveryCommandError::UnpublishedCommit {
-                publication_id,
-                admission_refusal: None,
-            });
-        }
-        let deferred_terminal =
-            rule == RecoveryRule::ResumeRecovery && store.has_unanswered_selected_prefix();
-        if rule == RecoveryRule::ResumeRecovery
-            && !deferred_terminal
-            && store.reconcile_terminal_publication()?
-        {
+        let resume_retained =
+            rule == RecoveryRule::ResumeRecovery && acknowledged_missing_commit.is_none();
+        let deferred_terminal = resume_retained && store.has_unanswered_selected_prefix();
+        if resume_retained && !deferred_terminal && store.reconcile_terminal_publication()? {
             rule = store.recovery_rule()?;
             rule.admitted()?;
             if rule == RecoveryRule::Nothing {
@@ -1002,30 +1060,39 @@ impl<
                                     None,
                                 ),
                             )?;
-                            // A merge conflict can leave a proved refusal live.
+                            // A failed merge can leave a proved refusal live.
                             // The retained record still has to prove non-landing.
-                            let left_out = no_journal_changes
-                                && match &resumed {
-                                    Ok(result) => {
-                                        !matches!(result.outcome, PublicationOutcome::Landed(_))
-                                    }
-                                    Err(error) => matches!(
-                                        error,
-                                        RecoveryError::Journal(crate::PublicationStoreError {
-                                            kind: crate::PublicationStoreErrorKind::Conflict,
-                                            ..
-                                        })
-                                    ),
-                                };
+                            let left_out = match &resumed {
+                                Ok(result) => {
+                                    !matches!(result.outcome, PublicationOutcome::Landed(_))
+                                }
+                                Err(error) => matches!(
+                                    error,
+                                    RecoveryError::Journal(crate::PublicationStoreError {
+                                        kind: crate::PublicationStoreErrorKind::Conflict
+                                            | crate::PublicationStoreErrorKind::PathLimit,
+                                        ..
+                                    })
+                                ),
+                            };
                             if left_out
                                 && let Some(publication_id) = store.find_unpublished_commit_id()?
                             {
+                                recover(RecoverEvent::JournalBlocked("unpublished-commit-missing"));
                                 return Err(RecoveryCommandError::UnpublishedCommit {
                                     publication_id,
+                                    writer_with_other_work,
+                                    takeover_consent: self.acknowledge_takeover.filter(|writer| {
+                                        existing
+                                            && !reselected
+                                            && *writer == self.writer
+                                            && Some(*writer) == writer_with_other_work
+                                    }),
                                     admission_refusal: resumed
                                         .as_ref()
                                         .ok()
-                                        .and_then(super::PublicationResult::admission_error),
+                                        .and_then(super::PublicationResult::admission_error)
+                                        .map(Box::new),
                                 });
                             }
                             let result = resumed?;
@@ -1162,7 +1229,11 @@ impl<
                 } else {
                     rule
                 };
-                if !selected_evidence && action_rule != RecoveryRule::Nothing {
+                if !selected_evidence
+                    && action_rule != RecoveryRule::Nothing
+                    && !(action_rule == RecoveryRule::ResumeRecovery
+                        && acknowledged_missing_commit.is_some())
+                {
                     action(action_rule, &mut store, secure, &mut delay)?;
                 }
                 crate::writable_start::check_deadline(Some(deadline))?;
@@ -1402,7 +1473,11 @@ impl<
                 Ok(RecoveryOutcome::JournalFinished { base_seq })
             })(store);
             return finished.map_err(|error: RecoveryCommandError| {
-                if matches!(error, RecoveryCommandError::JournalBlocked { .. }) {
+                if matches!(
+                    error,
+                    RecoveryCommandError::JournalBlocked { .. }
+                        | RecoveryCommandError::UnpublishedCommit { .. }
+                ) {
                     // The check that identified this reason has already reported it.
                     return error;
                 }
@@ -1514,7 +1589,11 @@ impl<
 }
 
 /// The selection's public identifiers, reported for the operator's consent.
-fn unacknowledged(selection: &SelectedRecovery, no_local_state: bool) -> RecoveryCommandError {
+fn unacknowledged(
+    selection: &SelectedRecovery,
+    no_local_state: bool,
+    missing_commit_consent: Option<[u8; 16]>,
+) -> RecoveryCommandError {
     let receipt = selection.selected_receipt();
     match granary_core::root::decode_root(selection.root_bytes()) {
         Ok(doc) => RecoveryCommandError::Acknowledgement {
@@ -1523,6 +1602,7 @@ fn unacknowledged(selection: &SelectedRecovery, no_local_state: bool) -> Recover
             root: GrainId::of(selection.root_bytes()),
             parent_seq: doc.seq.saturating_sub(1),
             no_local_state,
+            missing_commit_consent,
         },
         Err(_) => CoordinationError::Refused("IntentPreparedRoot").into(),
     }

@@ -395,6 +395,7 @@ work, check whether the store disk is mounted. See
 | `WritableReadViewRefused` | The terminal gives the cause, such as an unreachable server or an unreadable cache. Correct that cause and start again. |
 | `JournalFinished` | Journal recovery completed and the writer row was released. Start the writable mount with this store after `gran recover` exits 0. For pending refusal reports, see [finishing a journal with explicit recovery](#finishing-a-journal-with-explicit-recovery). |
 | `WritableStoreOlder` | The saved files are older than the last work recorded for this store. Keep them and locate the matching newer store files before trying recovery. |
+| `RecoveryUnpublishedCommit` | The named refused commit is missing from the mount state. Restore its matching overlay, or use the printed consent command if you intend to publish only the other changes still in the journal. See [An older copy of the mount state](operating-disk-loss-recovery.md#an-older-copy-of-the-mount-state). |
 | `RecoveryLandedUnowned` | A landed commit still needs its local refresh and the store has no confirmed writer ownership. Keep the store, stop other processes using it, and inspect the server's current writer before renewing takeover consent. See [Finishing a journal with explicit recovery](#finishing-a-journal-with-explicit-recovery) for the proof required after takeover. |
 | `RecoveryJournalBlocked` | Recovery could not finish checking or publishing saved work or confirming writer release. Keep the store and use the [recovery refusal table](operating-disk-loss-recovery.md#refusal-table) to decide whether a retry can help. |
 | `IntentFreshInstanceRequired` | Recovery could not take control of the writer. Keep the store and retry recovery when the server is reachable. Recovery can still finish an earlier writer release after its deadline. |
@@ -545,6 +546,11 @@ Staging holds one copy, sealing pins another, and the ownership reserve and real
 graphs share the same cap. Journal, metadata and other reserves reduce the room
 available, so the capacity left for any one file depends on the rest of the
 boundary.
+
+`--acknowledge-missing-commit <publication-id>` is available on a writable
+mount when GranaryFS finds a refused commit missing from an older journal.
+Use the command printed by `RecoveryUnpublishedCommit` to finish the
+remaining work. See [an older copy of the mount state](operating-disk-loss-recovery.md#an-older-copy-of-the-mount-state).
 
 `--construction-workspace-mib N` and `--overlay-cap-bytes N` are available on
 writable mounts and `gran recover`. The overlay cap defaults to 134,217,728

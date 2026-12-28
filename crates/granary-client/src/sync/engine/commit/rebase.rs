@@ -10,6 +10,7 @@ use super::{
     RetainedCommit, RootStore, Submission, SyncContent, SyncEngine, SyncRemote, SyncRuntime,
     VerifiedBase, bounded, driver, follows, refused, verify_commit_entries,
 };
+use crate::sync::PublishedRoot;
 use granary_core::{retained_submission::FrozenIntent, root};
 
 #[cfg(test)]
@@ -37,6 +38,59 @@ where
     M: MonotonicClock + 'static,
     E: SyncRuntime + 'static,
 {
+    /// Checks that a captured successor can merge before its retention consumes omission consent.
+    pub(super) async fn check_consent_merge(
+        self: &Arc<Self>,
+        capture: &super::CommitCapture,
+        record: &Submission,
+    ) -> Result<(), CoordinationError> {
+        if !self.local(|local| Ok(local.acknowledged_missing_commit.is_some()))? {
+            return Ok(());
+        }
+        let volume = record.volume.as_str();
+        let deadline = capture.deadline;
+        let seq = bounded(self.runtime.as_ref(), deadline, self.remote.max_seq(volume))
+            .await?
+            .map_err(|error| CoordinationError::Recovery(error.into()))?
+            .ok_or_else(|| refused("SyncCommitRebaseUnavailable"))?;
+        let next = granary_core::authority_answer::next_seq(Some(seq))
+            .ok_or_else(|| refused("SyncCommitExhausted"))?;
+        let head = bounded(
+            self.runtime.as_ref(),
+            deadline,
+            PublishedRoot::read(
+                self.remote.as_ref(),
+                &record.volume,
+                seq,
+                None,
+                &self.trusted,
+            ),
+        )
+        .await??;
+        let initial = root::decode_root(&record.frozen.initial_root)
+            .map_err(|_| refused("SyncCommitSignature"))?;
+        let parent = Some(head.id());
+        if (parent, next) == (initial.parent, initial.seq) {
+            return Ok(());
+        }
+        if next <= initial.seq {
+            return Err(refused("SyncCommitRebaseUnavailable"));
+        }
+        self.merge_commit_manifest(
+            &record.frozen,
+            capture.capture.entries(),
+            (parent, next),
+            Some(head),
+            None,
+            deadline,
+            MergePurpose::Verification(Conflict::default()),
+            None,
+            &Arc::new(DriveMaps::new(record.volume.clone())),
+        )
+        .await?;
+        Ok(())
+    }
+
     pub(super) fn commit_error(
         &self,
         error: CoordinationError,
@@ -134,6 +188,7 @@ where
                         &record.frozen,
                         entries,
                         (doc.parent, doc.seq),
+                        None,
                         Some(doc.manifest_root),
                         deadline,
                         // New work can touch a remote path after the rebase
@@ -299,7 +354,8 @@ where
     /// The worker that reads the inputs shares `maps` and holds the commit
     /// driver, so no other drive starts while it runs past a caller that
     /// stopped waiting. `drive` identifies the caller of a new merge so the
-    /// refusal can say whether a running mount will retry it.
+    /// refusal can say whether a running mount will retry it. A checked head
+    /// can be supplied when the caller already read the target parent.
     #[expect(
         clippy::too_many_arguments,
         reason = "the retained inputs, the expected result, its bound and the drive's maps are independent"
@@ -313,6 +369,7 @@ where
         frozen: &FrozenIntent,
         entries: &[crate::OverlayEntry],
         (parent, seq): (Option<GrainId>, u64),
+        published_head: Option<PublishedRoot>,
         expected_manifest: Option<GrainId>,
         deadline: tokio::time::Instant,
         purpose: MergePurpose,
@@ -337,6 +394,19 @@ where
         let mut head = None;
         if seq > initial.seq {
             for n in (base.seq()..=head_seq).rev() {
+                if n == head_seq
+                    && let Some(published) = &published_head
+                {
+                    if published.seq() != n
+                        || published.volume() != &initial.volume
+                        || Some(published.id()) != expected
+                    {
+                        return Err(refused("SyncCommitRebaseUnavailable"));
+                    }
+                    expected = published.doc().parent;
+                    head = Some(published.bytes().to_vec());
+                    continue;
+                }
                 let bytes = bounded(
                     self.runtime.as_ref(),
                     deadline,

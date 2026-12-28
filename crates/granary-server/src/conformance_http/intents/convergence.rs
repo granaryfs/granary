@@ -951,6 +951,7 @@ mod mounted {
                     .workspace_bytes,
                 overlay_cap_bytes: 134_217_728,
                 reset_floor: false,
+                acknowledge_missing_commit: None,
                 policy: granary_vfs::AttrPolicy {
                     uid: euid,
                     gid: group,

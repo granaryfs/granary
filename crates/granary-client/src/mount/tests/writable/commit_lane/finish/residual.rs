@@ -88,6 +88,24 @@ pub(super) fn store_bytes(root: &Path) -> BTreeMap<std::path::PathBuf, Vec<u8>> 
     result
 }
 
+/// Restores captured overlay files and their guarded directories in a fixture.
+pub(super) fn restore_overlay_files(
+    root: &Path,
+    area: &Path,
+    euid: u32,
+    files: BTreeMap<std::path::PathBuf, Vec<u8>>,
+) {
+    use crate::OverlayIo as _;
+
+    let mut io = OverlayDisk::new(root, euid);
+    io.create_directory(area).unwrap();
+    io.create_directory(&area.join("staging")).unwrap();
+    for (path, bytes) in files {
+        io.create(&path).unwrap();
+        io.write_at(&path, 0, &bytes).unwrap();
+    }
+}
+
 #[test]
 fn residual_preflight_preserves_every_store_file_at_both_entries() {
     assert_ending(|| sealed(false, DIRTY, 0), "RecoveryResidualInventoryCount");

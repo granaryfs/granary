@@ -51,7 +51,7 @@ mod saved_evidence;
 #[cfg(test)]
 pub(crate) use overlay::REPLAY_CLOCK;
 pub use recovery::{AcknowledgedRecovery, RecoveryRule, SelectedRecovery};
-pub(crate) use recovery::{check_no_local_work, find_unpublished_commit_id};
+pub(crate) use recovery::{check_no_local_work, find_unpublished_commit};
 pub use saved_evidence::SelectedProofError;
 pub(crate) use saved_evidence::VerifiedJournalPrefix;
 pub(crate) use saved_evidence::check_saved_progress;
@@ -494,6 +494,8 @@ pub struct WritableStore<P: OverlayIo> {
     area: PathBuf,
     carrier: Carrier,
     overlay: Option<OverlayStore<P>>,
+    /// A missing refusal may be archived when its successor is ready to retain.
+    pub(crate) acknowledged_missing_commit: Option<[u8; 16]>,
     bundle_overlay: Result<BundleOverlay, BundleRefusal>,
     range_cache: crate::overlay_store::verified_range::VerifiedRangeCache,
     poisoned: bool,
@@ -641,6 +643,7 @@ impl<P: OverlayIo> WritableStore<P> {
             area,
             carrier,
             overlay: None,
+            acknowledged_missing_commit: None,
             bundle_overlay: Err(BundleRefusal::Unavailable),
             range_cache: crate::overlay_store::verified_range::VerifiedRangeCache::default(),
             poisoned: false,
@@ -1087,6 +1090,9 @@ impl<P: OverlayIo> WritableStore<P> {
     }
     /// Admits user mutations as startup hands a new mount its registered store.
     pub(crate) fn admit_mount_mutations(mut self) -> Result<Self, CoordinationError> {
+        if self.acknowledged_missing_commit.is_some() {
+            return Err(refused("WritableRecoveryRequired"));
+        }
         if self.mutations_closed {
             self.check_readiness()?;
             if self.engine_attached || self.has_open_write_handles() {
@@ -1119,7 +1125,7 @@ impl<P: OverlayIo> WritableStore<P> {
     pub(crate) fn publication_unsettled(&mut self) -> Result<bool, CoordinationError> {
         Ok(self.unsettled_publication_reason()?.is_some())
     }
-    /// Reports the reason a publication is still unsettled, if any.
+    /// Reports the reason a publication is still unsettled, apart from an acknowledged refusal.
     /// Like `PublicationStore::load`, this takes a fresh generation barrier.
     fn unsettled_publication_reason(&mut self) -> Result<Option<&'static str>, CoordinationError> {
         Ok(self
@@ -1127,6 +1133,10 @@ impl<P: OverlayIo> WritableStore<P> {
             .publications(self.config.euid)?
             .load(&self.config.scope, &self.config.volume)?
             .as_ref()
+            .filter(|record| {
+                Some(record.publication_id) != self.acknowledged_missing_commit
+                    || !crate::sync::terminal_non_landing(record)
+            })
             .and_then(publication_blocked_reason))
     }
     /// Clones the history handle of a healthy store. It needs no commit lane, so the

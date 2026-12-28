@@ -1488,7 +1488,7 @@ fn unverifiable_witness_cut_blocks_recovery() {
                 pin_nodes: BTreeMap::new(),
             }),
         },
-        event: crate::observe::RecoverEvent::Nothing,
+        event: Some(crate::observe::RecoverEvent::Nothing),
     };
     fixture.store.lock().unwrap().close_mutations();
     let journal = fixture.io.recovered_bytes("journal").unwrap();
