@@ -43,11 +43,7 @@ fn a_keyed_open_lists_folders_without_fetching_content() {
     assert!(info.signature_checked, "a keyed open must say so");
 
     let after_open = counts.total();
-    assert_eq!(
-        counts.discovery.load(Ordering::SeqCst),
-        0,
-        "open never discovers"
-    );
+    assert_eq!(counts.discovery(), 0, "open never discovers");
     let top = revision.list(&[], 0, 100).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(top.next, None);
     assert_eq!(
@@ -80,11 +76,7 @@ fn a_keyed_open_lists_folders_without_fetching_content() {
         after_open,
         "listing must answer from the opened structure, making no request"
     );
-    assert_eq!(
-        counts.discovery.load(Ordering::SeqCst),
-        0,
-        "never discovers"
-    );
+    assert_eq!(counts.discovery(), 0, "never discovers");
 }
 
 #[test]
@@ -143,7 +135,7 @@ fn a_missing_seq_is_no_head_and_never_another_seq() {
     );
     assert_eq!(counts.total(), 1, "nothing past the absent root");
     assert_eq!(
-        counts.discovery.load(Ordering::SeqCst),
+        counts.discovery(),
         0,
         "a failed open never looks for another seq"
     );
@@ -161,11 +153,7 @@ fn reserved_seqs_are_refused_before_any_request() {
             "{error}"
         );
         assert_eq!(counts.total(), 0, "seq {seq}: refused before any request");
-        assert_eq!(
-            counts.discovery.load(Ordering::SeqCst),
-            0,
-            "seq {seq}: no discovery"
-        );
+        assert_eq!(counts.discovery(), 0, "seq {seq}: no discovery");
     }
 }
 
@@ -298,11 +286,7 @@ fn a_preview_is_planned_without_a_request_then_read_and_checked() {
         1,
         "one grain, one range read"
     );
-    assert_eq!(
-        counts.discovery.load(Ordering::SeqCst),
-        0,
-        "never discovers"
-    );
+    assert_eq!(counts.discovery(), 0, "never discovers");
 }
 
 #[test]
@@ -322,7 +306,7 @@ fn a_cancelled_preview_fetches_nothing() {
         before,
         "a cancelled preview makes no request"
     );
-    assert_eq!(counts.discovery.load(Ordering::SeqCst), 0);
+    assert_eq!(counts.discovery(), 0);
 }
 
 #[test]

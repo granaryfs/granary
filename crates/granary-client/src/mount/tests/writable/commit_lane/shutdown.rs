@@ -8,7 +8,7 @@
 #![cfg(test)]
 
 use super::*;
-use crate::overlay_test_support::{paused_runtime, within_wall_bound};
+use crate::overlay_test_support::{current_thread_runtime, paused_runtime, within_wall_bound};
 use crate::sync::{Cause, Cut, MountShutdown as _, Outcome, Shutdown, ShutdownReport, Trigger};
 use granary_core::overlay_ownership::Phase;
 use granary_fuse::{MountBackend as _, OverlayMutation as M};
@@ -338,12 +338,10 @@ fn walled(
 
 /// The class of each `op.failed` of the unmount among `events`, in order.
 fn unmount_failures(events: &Events) -> Vec<String> {
-    String::from_utf8(events.0.lock().unwrap().clone())
-        .unwrap()
-        .lines()
-        .filter(|line| {
-            line.contains("\"event\":\"op.failed\"") && line.contains("\"kind\":\"unmount\"")
-        })
+    events
+        .lines_of("op.failed")
+        .iter()
+        .filter(|line| line.contains("\"kind\":\"unmount\""))
         .map(|line| {
             line.split_once("\"class\":\"")
                 .and_then(|(_, rest)| rest.split_once('"'))
@@ -354,12 +352,7 @@ fn unmount_failures(events: &Events) -> Vec<String> {
 
 /// The `mount.unmount` lines among `events`.
 pub(super) fn unmount_lines(events: &Events) -> Vec<String> {
-    String::from_utf8(events.0.lock().unwrap().clone())
-        .unwrap()
-        .lines()
-        .filter(|line| line.contains("\"event\":\"mount.unmount\""))
-        .map(str::to_owned)
-        .collect()
+    events.lines_of("mount.unmount")
 }
 
 /// Three dirty files, a rename and a directory: one registration per file
@@ -376,11 +369,7 @@ fn shutdown_syncs_each_dirty_file_then_commits_once_then_releases() {
         let mut fixture = EngineMount::with_profile(
             Paths::new(),
             mounted_operation_tree(),
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build()
-                .unwrap(),
+            multi_thread(),
             profile,
         );
         for (name, length) in [("a", 100), ("b", 200), ("c", 300)] {
@@ -495,11 +484,7 @@ pub(super) fn fixture_with(profile: crate::SyncProfile) -> EngineMount {
     EngineMount::with_profile(
         Paths::new(),
         mounted_operation_tree(),
-        tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap(),
+        multi_thread(),
         profile,
     )
 }
@@ -1377,10 +1362,7 @@ fn latch_refuses_each_write_seam() {
 /// through the handle the attach captured.
 #[test]
 fn shutdown_begins_from_a_thread_outside_the_runtime() {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let runtime = current_thread_runtime();
     let mut fixture = Attached::new(&runtime, |_| Arc::new(crate::TokioSyncRuntime));
     create(
         fixture.ready.backend_for_test(),
@@ -1534,10 +1516,7 @@ fn sequence_panic_reports_internal_within_the_margin() {
 /// parked; that work is released afterwards and finishes.
 #[test]
 fn sync_runtime_drop_returns_within_its_slack() {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let runtime = current_thread_runtime();
     let (entered, running) = std::sync::mpsc::channel();
     let (release, parked) = std::sync::mpsc::channel::<()>();
     let (finished, done) = std::sync::mpsc::channel();
@@ -2723,10 +2702,7 @@ fn cut_records_what_ended_the_sequence() {
 /// An expiry while the steps are parked at a registration cuts them.
 #[test]
 fn a_sequence_ready_when_expired_reports_as_it_ended() {
-    let one_thread = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let one_thread = current_thread_runtime();
     let handle = one_thread.handle().clone();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let driver = std::thread::spawn(move || {

@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
-use crate::observe::tests::{Capture, Fixed, top_level_keys};
+use crate::observe::tests::{Fixed, capture, top_level_keys};
+use crate::test_events::Events;
 use granary_core::secure_random::EntropyUnavailable;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -176,13 +177,6 @@ fn stripped_settlement_requires_the_exact_event_schema() {
             .iter()
             .all(|line| !line.contains("PRIVATE_HOW_SENTINEL"))
     );
-}
-
-fn capture(format: LogFormat, filter: &str, body: impl FnOnce()) -> Vec<String> {
-    let output = Capture::default();
-    let subscriber = closed_subscriber(format, EnvFilter::try_new(filter).unwrap(), output.clone());
-    tracing::subscriber::with_default(subscriber, body);
-    output.lines()
 }
 
 fn all_events() -> Vec<ClientEvent> {
@@ -1022,8 +1016,8 @@ fn nested_operations_keep_their_context_and_restore_the_parent_after_close() {
 fn session_with_history(
     filter: &str,
     history: &BundleHistory,
-) -> (Capture, Box<dyn Subscriber + Send + Sync>) {
-    let output = Capture::default();
+) -> (Events, Box<dyn Subscriber + Send + Sync>) {
+    let output = Events::default();
     let subscriber = closed_subscriber_with_paths(
         LogFormat::Json,
         EnvFilter::try_new(filter).unwrap(),

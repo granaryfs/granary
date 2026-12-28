@@ -2585,11 +2585,7 @@ fn start_sync_enables_the_live_driver() {
             .sync_content(remote.clone())
             .unwrap(),
     );
-    let test_runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap();
+    let test_runtime = multi_thread();
     test_runtime
         .block_on(ready.backend_for_test().attach_sync_with_runtime(
             remote,
@@ -2638,11 +2634,7 @@ fn failed_start_sync_does_not_enable_the_live_driver() {
             .sync_content(remote.clone())
             .unwrap(),
     );
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap();
+    let runtime = multi_thread();
     runtime
         .block_on(ready.backend_for_test().attach_sync_with_runtime(
             remote,
@@ -2699,12 +2691,10 @@ fn live_driver_stops_constructing_at_the_shutdown_latch() {
             result.as_ref().err().map(ToString::to_string),
             fixture.engine.commit_lane_for_test(),
             fixture.retained(),
-            String::from_utf8(events.0.lock().unwrap().clone())
-                .unwrap()
-                .lines()
-                .filter(|line| {
-                    line.contains("\"event\":\"op.failed\"") && line.contains("\"kind\":\"commit\"")
-                })
+            events
+                .lines_of("op.failed")
+                .iter()
+                .filter(|line| line.contains("\"kind\":\"commit\""))
                 .count(),
         ),
         (
@@ -2890,12 +2880,11 @@ fn within_five_seconds(done: impl Fn() -> bool) -> bool {
 }
 
 fn backoff_count(events: &Events, cause: &str, outcome: &str) -> usize {
-    String::from_utf8(events.0.lock().unwrap().clone())
-        .unwrap()
-        .lines()
+    events
+        .lines_of("commit.backoff")
+        .iter()
         .filter(|line| {
-            line.contains("\"event\":\"commit.backoff\"")
-                && line.contains(&format!("\"cause\":\"{cause}\""))
+            line.contains(&format!("\"cause\":\"{cause}\""))
                 && line.contains(&format!("\"outcome\":\"{outcome}\""))
         })
         .count()
@@ -4101,12 +4090,10 @@ fn install_closes_when_the_switched_view_cannot_be_read() {
     let events = Events::default();
     let result =
         tracing::subscriber::with_default(events.subscriber(), || fixture.drive(&lane, 80));
-    let view_failures = String::from_utf8(events.0.lock().unwrap().clone())
-        .unwrap()
-        .lines()
-        .filter(|line| {
-            line.contains("\"event\":\"op.failed\"") && line.contains("\"kind\":\"view\"")
-        })
+    let view_failures = events
+        .lines_of("op.failed")
+        .iter()
+        .filter(|line| line.contains("\"kind\":\"view\""))
         .count();
     assert_eq!(
         (

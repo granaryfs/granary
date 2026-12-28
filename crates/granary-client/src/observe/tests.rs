@@ -6,51 +6,12 @@
 //! the same table.
 
 use super::*;
-use std::sync::{Arc, Mutex};
+use crate::test_events::Events;
 use tracing_subscriber::EnvFilter;
-
-/// A writer a test reads back.
-#[derive(Clone, Default)]
-pub(super) struct Capture(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for Capture {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
-    type Writer = Self;
-    fn make_writer(&'a self) -> Self::Writer {
-        self.clone()
-    }
-}
-
-impl Capture {
-    pub(super) fn lines(&self) -> Vec<String> {
-        let bytes = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        String::from_utf8(bytes)
-            .unwrap_or_else(|e| panic!("log output was not UTF-8: {e}"))
-            .lines()
-            .map(str::to_owned)
-            .collect()
-    }
-}
 
 /// Run `body` under a subscriber built by the production assembler.
 pub(crate) fn capture(format: LogFormat, filter: &str, body: impl FnOnce()) -> Vec<String> {
-    let out = Capture::default();
+    let out = Events::default();
     let filter = EnvFilter::try_new(filter).unwrap_or_else(|e| panic!("{e}"));
     let dispatch = subscriber(format, filter, out.clone());
     tracing::subscriber::with_default(dispatch, body);
@@ -1088,13 +1049,7 @@ fn metrics_entropy_failure_emits_the_stable_session_event() {
 fn contention_event_only_rises_and_carries_current_window_counts() {
     use crate::CommitResult;
     use crate::contention::Window;
-    let output = Capture::default();
-    let subscriber = crate::observe::subscriber(
-        crate::LogFormat::Json,
-        tracing_subscriber::EnvFilter::new("trace"),
-        output.clone(),
-    );
-    tracing::subscriber::with_default(subscriber, || {
+    let lines = capture(LogFormat::Json, "trace", || {
         let mut window = Window::default();
         for _ in 0..5 {
             window.record(CommitResult::Conflict, None);
@@ -1106,7 +1061,6 @@ fn contention_event_only_rises_and_carries_current_window_counts() {
             window.record(CommitResult::Exhausted, None);
         }
     });
-    let lines = output.lines();
     assert_eq!(lines.len(), 2, "{lines:?}");
     for (line, expected) in lines.iter().zip([
         "\"commits\":4,\"conflicts\":4",
@@ -1128,13 +1082,7 @@ fn correlation_id_renders_twenty_wire_alphabet_characters_and_reads_from_current
             Ok(())
         }
     }
-    let output = Capture::default();
-    let sub = crate::observe::subscriber(
-        crate::LogFormat::Json,
-        tracing_subscriber::EnvFilter::new("trace"),
-        output,
-    );
-    tracing::subscriber::with_default(sub, || {
+    capture(LogFormat::Json, "trace", || {
         assert_eq!(super::current_operation_id(), None);
         for (bytes, expected) in [
             ([0x00; 8], "cor-0000000000000000"),

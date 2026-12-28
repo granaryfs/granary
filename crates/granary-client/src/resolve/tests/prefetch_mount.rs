@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The manifest prefetch option at a real read-only mount open: every
-//! request is recorded, and the walk's rounds and peak speculative
+//! read is recorded, and the walk's rounds and peak speculative
 //! reservation are observed across default and opt-out opens.
 
 use std::sync::{Arc, Mutex};
@@ -196,7 +196,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 // ------------------------------------------------------------- recording remote
 
-/// One store call, as the reader or the writer made it.
+/// One store call, as the reader made it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Call {
     ReadHint,
@@ -209,15 +209,11 @@ enum Call {
         offset: u64,
         len: u32,
     },
-    PutRoot(u64, Vec<u8>),
-    WriteHint(u64),
-    PutMeta(GrainId, Vec<u8>),
-    PutBin([u8; DIGEST_LEN], Vec<u8>),
 }
 
-/// A delegating `RootStore + BinStore` that records each request before
-/// forwarding it. The log is behind an `Arc` because `MountSession::open` takes
-/// the remote by value.
+/// A delegating `RootStore + BinStore` that records each read before
+/// forwarding it. A write stops the test. The log is behind an `Arc` because
+/// `MountSession::open` takes the remote by value.
 struct Recorder<R> {
     inner: R,
     log: Arc<Mutex<Vec<Call>>>,
@@ -241,9 +237,13 @@ impl<R> Recorder<R> {
 }
 
 impl<R: RootStore> RootStore for Recorder<R> {
-    async fn put_root(&self, volume: &str, seq: u64, bytes: Vec<u8>) -> Result<(), RootStoreError> {
-        self.push(Call::PutRoot(seq, bytes.clone()));
-        self.inner.put_root(volume, seq, bytes).await
+    async fn put_root(
+        &self,
+        _volume: &str,
+        _seq: u64,
+        _bytes: Vec<u8>,
+    ) -> Result<(), RootStoreError> {
+        unimplemented!("the mount never writes")
     }
 
     async fn get_root(&self, volume: &str, seq: u64) -> Result<Option<Vec<u8>>, RootStoreError> {
@@ -260,9 +260,8 @@ impl<R: RootStore> RootStore for Recorder<R> {
         self.inner.read_hint(volume, cached).await
     }
 
-    async fn write_hint(&self, volume: &str, seq: u64) -> Result<(), RootStoreError> {
-        self.push(Call::WriteHint(seq));
-        self.inner.write_hint(volume, seq).await
+    async fn write_hint(&self, _volume: &str, _seq: u64) -> Result<(), RootStoreError> {
+        unimplemented!("the mount never writes")
     }
 
     async fn max_seq(&self, volume: &str) -> Result<Option<u64>, RootStoreError> {
@@ -279,21 +278,19 @@ impl<R: RootStore> RootStore for Recorder<R> {
 impl<R: BinStore> BinStore for Recorder<R> {
     async fn put_bin(
         &self,
-        digest: &[u8; DIGEST_LEN],
-        bytes: Vec<u8>,
+        _digest: &[u8; DIGEST_LEN],
+        _bytes: Vec<u8>,
     ) -> Result<bool, RootStoreError> {
-        self.push(Call::PutBin(*digest, bytes.clone()));
-        self.inner.put_bin(digest, bytes).await
+        unimplemented!("the mount never writes")
     }
 
     async fn put_meta(
         &self,
-        volume: &str,
-        id: &GrainId,
-        bytes: Vec<u8>,
+        _volume: &str,
+        _id: &GrainId,
+        _bytes: Vec<u8>,
     ) -> Result<bool, RootStoreError> {
-        self.push(Call::PutMeta(*id, bytes.clone()));
-        self.inner.put_meta(volume, id, bytes).await
+        unimplemented!("the mount never writes")
     }
 
     async fn get_meta(&self, volume: &str, id: &GrainId) -> Result<Vec<u8>, RootStoreError> {

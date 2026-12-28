@@ -3,14 +3,14 @@
 
 use super::super::tests::capture_routine;
 use super::*;
+use crate::LogFormat;
 #[cfg(feature = "overlay-fault-tests")]
 use crate::observe::boundary::{
     FaultPhase, OverlayFaultPoint, SyncFaultPhase, SyncFaultPoint, SyncObjectKind,
 };
 use crate::observe::boundary::{FilterDetail, FilterSource, PublishOperationId, RecoveryClass};
+use crate::observe::tests::capture;
 use crate::observe::{FilterRejection, LogDestination, OperationKind, Outcome, RetryReason};
-use crate::{LogFormat, observe::tests::Capture};
-use tracing_subscriber::EnvFilter;
 
 mod fixtures;
 mod scan;
@@ -34,16 +34,12 @@ fn earlier_diagnostic_names_map_to_registered_diagnostics() {
 
 #[test]
 fn the_detach_target_diagnostic_reports_its_class_and_never_the_path() {
-    let output = Capture::default();
-    let subscriber =
-        super::super::closed_subscriber(LogFormat::Json, EnvFilter::new("warn"), output.clone());
-    tracing::subscriber::with_default(subscriber, || {
+    let lines = capture(LogFormat::Json, "warn", || {
         OperatorDiagnostic::gran_mount_detach_target_unavailable_lazy_detach_cannot_be(
             FailureClass::Unavailable,
         )
         .emit();
     });
-    let lines = output.lines();
     assert_eq!(lines.len(), 1, "the diagnostic must emit");
     assert!(
         lines[0].contains("\"error\":\"unavailable\""),
@@ -65,16 +61,12 @@ fn the_shutdown_diagnostic_names_each_signal() {
     );
     for format in [LogFormat::Text, LogFormat::Json] {
         for name in names {
-            let output = Capture::default();
-            let subscriber =
-                super::super::closed_subscriber(format, EnvFilter::new("info"), output.clone());
-            tracing::subscriber::with_default(subscriber, || {
+            let lines = capture(format, "info", || {
                 OperatorDiagnostic::gran_mount_received_signal_unmounting(
                     SignalKind::from_adapter(name),
                 )
                 .emit();
             });
-            let lines = output.lines();
             assert!(
                 matches!(&lines[..], [line] if line.contains("received signal, unmounting")
                     && line.contains(name)),
@@ -103,10 +95,7 @@ fn every_diagnostic_names_the_callsite_its_values_are_built_for() {
 #[test]
 fn every_diagnostic_schema_admits_its_typed_constructor_in_both_formats() {
     for format in [LogFormat::Text, LogFormat::Json] {
-        let output = Capture::default();
-        let subscriber =
-            super::super::closed_subscriber(format, EnvFilter::new("trace"), output.clone());
-        tracing::subscriber::with_default(subscriber, || {
+        let lines = capture(format, "trace", || {
             let events = fixtures::diagnostics();
             assert_eq!(
                 events.len(),
@@ -117,7 +106,6 @@ fn every_diagnostic_schema_admits_its_typed_constructor_in_both_formats() {
                 event.emit();
             }
         });
-        let lines = output.lines();
         assert_eq!(lines.len(), 109, "no event lost or refused");
         assert!(
             lines

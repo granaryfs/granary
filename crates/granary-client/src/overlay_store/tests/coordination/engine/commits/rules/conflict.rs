@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::PublicationJournal as _;
+use crate::overlay_test_support::current_thread_runtime;
 
 fn boundary(runtime: &tokio::runtime::Runtime, mode: &str) -> Fixture {
     let fixture = if mode == "answered" {
@@ -47,15 +48,11 @@ fn boundary(runtime: &tokio::runtime::Runtime, mode: &str) -> Fixture {
     reason = "one restart checks settlement, exact event counts, journal paths and staged bytes together"
 )]
 fn check_conflict(mode: &str) {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let runtime = current_thread_runtime();
     let mut cases = 0;
     for mode in [mode] {
         let local_reports = Arc::new(crate::local_report::Capture::default());
         let _reports = local_reports.enter();
-        let local_baseline = local_reports.len();
         let fixture = boundary(&runtime, mode);
         let record = budget::saved(&fixture);
         let sends = fixture.remote.publication_sends.lock().unwrap().len();
@@ -125,7 +122,7 @@ fn check_conflict(mode: &str) {
             "{observed:?}"
         );
         if mode == "multiple" {
-            let reports = local_reports.since(local_baseline);
+            let reports = local_reports.since(0);
             for path in ["local", "other"] {
                 assert!(
                     reports
@@ -209,10 +206,7 @@ fn multiple_conflicts_report_every_path_once() {
     reason = "one row checks the collision premise, probe completion and landed install together"
 )]
 fn check_landed(variant: bool) {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let runtime = current_thread_runtime();
     let fixture = boundary(&runtime, "never-sent");
     let lane = fixture
         .engine
@@ -238,7 +232,6 @@ fn check_landed(variant: bool) {
     {
         // A merge before the probe would report `local`: the head is strictly
         // past the landing and carries a foreign edit to the lane's changed path.
-        let baseline = reports.len();
         let events = super::super::selected::Events::default();
         let _guard = events.guard();
         let mut local = fixture.store.lock().unwrap();
@@ -256,7 +249,7 @@ fn check_landed(variant: bool) {
         assert_eq!(events.recover(), ["conflict path=<file>"]);
         assert!(
             reports
-                .since(baseline)
+                .since(0)
                 .iter()
                 .any(|r| r.contains("conflict path=\"local\""))
         );
@@ -372,7 +365,6 @@ pub(super) fn check_unresolved(runtime: &tokio::runtime::Runtime, fixture: Fixtu
     let sends = fixture.remote.publication_sends.lock().unwrap().len();
     let reports = Arc::new(crate::local_report::Capture::default());
     let _reports = reports.enter();
-    let baseline = reports.len();
     let (scratch, io, remote, local) = fixture.reload_carrier();
     let writer = local.writer_uuid();
     drop(local);
@@ -403,7 +395,7 @@ pub(super) fn check_unresolved(runtime: &tokio::runtime::Runtime, fixture: Fixtu
                     || e.starts_with("fence_settled")
                     || e.starts_with("journal_finished")),
                 reports
-                    .since(baseline)
+                    .since(0)
                     .iter()
                     .any(|r| r.contains("conflict path=")),
                 remote.publication_sends.lock().unwrap().len()
@@ -468,10 +460,7 @@ pub(super) fn check_unresolved(runtime: &tokio::runtime::Runtime, fixture: Fixtu
 #[test]
 fn unresolved_conflict_does_not_report_or_strip_before_proof() {
     use granary_core::retained_submission::{Phase, Role};
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let runtime = current_thread_runtime();
     let fixture = boundary(&runtime, "unanswered");
     let mut record = budget::saved(&fixture);
     let mut next = record.candidates[0].clone();
@@ -519,10 +508,7 @@ fn unresolved_conflict_does_not_report_or_strip_before_proof() {
 
 #[test]
 fn unanswered_conflict_reports_after_proof_before_archive_and_strip() {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let runtime = current_thread_runtime();
     let fixture = boundary(&runtime, "unanswered");
     let record = budget::saved(&fixture);
     let (scratch, io, remote, local) = fixture.reload_carrier();
@@ -532,7 +518,6 @@ fn unanswered_conflict_reports_after_proof_before_archive_and_strip() {
     let _guard = events.guard();
     let reports = Arc::new(crate::local_report::Capture::default());
     let _reports = reports.enter();
-    let baseline = reports.len();
     let proof_reads = Arc::new(AtomicU64::new(0));
     let observed_reads = proof_reads.clone();
     let event_view = events.clone();
@@ -548,7 +533,7 @@ fn unanswered_conflict_reports_after_proof_before_archive_and_strip() {
         );
         assert!(
             !report_view
-                .since(baseline)
+                .since(0)
                 .iter()
                 .any(|report| report.contains("conflict path=")),
             "typed conflict report preceded the non-landing proof read"
@@ -579,7 +564,7 @@ fn unanswered_conflict_reports_after_proof_before_archive_and_strip() {
     );
     assert_eq!(
         reports
-            .since(baseline)
+            .since(0)
             .iter()
             .filter(|r| r.contains("conflict path=\"local\""))
             .count(),
@@ -607,10 +592,7 @@ fn unanswered_conflict_reports_after_proof_before_archive_and_strip() {
 
 #[test]
 fn conflict_archive_cut_restarts_through_the_unfenced_strip() {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let runtime = current_thread_runtime();
     let fixture = boundary(&runtime, "never-sent");
     let record = budget::saved(&fixture);
     let (scratch, io, remote, local) = fixture.reload_carrier();

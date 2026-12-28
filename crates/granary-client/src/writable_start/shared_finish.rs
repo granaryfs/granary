@@ -1051,9 +1051,7 @@ where
         }
         #[cfg(test)]
         if FINISH_FUTURE_SIZES.with(|sizes| sizes.get().3 == 0) {
-            let transport =
-                crate::HttpStore::new("https://127.0.0.1:1", vec![[1; 32]], &crate::AmbientNetwork)
-                    .unwrap();
+            let transport = crate::overlay_test_support::unreachable_store();
             let mut journal = crate::RecoveryJournal::new(store, &transport, keys);
             let mut delay = RuntimeSeams(&TokioSyncRuntime);
             let measured = selected_publication(

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use crate::overlay_test_support::{current_thread_runtime, paused_runtime};
 use crate::test_events::Events;
 use granary_core::rootstore::filter_above;
 use granary_fuse::{MountError as M, MountSyncError as S};
@@ -722,11 +723,7 @@ impl PausedBoundary {
     }
 
     fn build(mode: super::ViewMode, budget: Option<std::time::Duration>) -> Self {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .start_paused(true)
-            .build()
-            .unwrap();
+        let runtime = paused_runtime();
         let handle = runtime.handle().clone();
         let origin = {
             let _entered = handle.enter();
@@ -1989,16 +1986,8 @@ fn transport_down_classes_enter_the_state_and_answered_refusals_do_not() {
 /// that enters the observer's unreachable state.
 #[test]
 fn a_refused_connect_is_transport_down_at_the_http_seam() {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let store = crate::http_store::HttpStore::new(
-        "https://127.0.0.1:1",
-        vec![[1; 32]],
-        &crate::AmbientNetwork,
-    )
-    .unwrap();
+    let runtime = current_thread_runtime();
+    let store = crate::overlay_test_support::unreachable_store();
     let result = runtime.block_on(store.max_seq("volume"));
     assert!(
         matches!(result, Err(RootStoreError::Backend(_))),

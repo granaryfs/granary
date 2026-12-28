@@ -18,8 +18,9 @@
 
 use super::*;
 use crate::cache::empty_journal_bytes;
+use crate::overlay_test_support::{ScratchDir, origin};
 use granary_core::cacheindex;
-use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+use std::os::unix::fs::PermissionsExt as _;
 
 // ------------------------------------------------------- output format
 
@@ -80,46 +81,6 @@ fn percent_encoding_is_reversible_over_arbitrary_bytes() {
 }
 
 // -------------------------------------------------------------- fixtures
-
-struct ScratchDir(std::path::PathBuf);
-
-impl ScratchDir {
-    fn new() -> Self {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "test module: fixtures use bare fs calls on their own scratch directories; disallowed_methods has no allow-in-tests knob"
-        )]
-        let dir = std::env::temp_dir()
-            .canonicalize()
-            .unwrap_or_else(|e| panic!("{e}"))
-            .join(format!(
-                "granary-verify-test-{}-{}",
-                std::process::id(),
-                COUNTER.fetch_add(1, Ordering::Relaxed)
-            ));
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&dir)
-            .unwrap_or_else(|e| panic!("{e}"));
-        Self(dir)
-    }
-}
-
-impl Drop for ScratchDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn cache_origin() -> crate::cache::CacheOrigin {
-    crate::cache::CacheOrigin {
-        endpoint_url: "https://example.invalid/".to_owned(),
-        pin_set_digest: [0x11; 32],
-        root_key_id: None,
-    }
-}
 
 /// Write a well-formed object directly under `<root>/objects/`,
 /// bypassing `Store`/`Cache` entirely — the walk must find it by
@@ -427,8 +388,7 @@ fn an_objects_dir_that_is_a_regular_file_is_a_refusal_not_a_silent_clean() {
 #[test]
 fn a_clean_tree_exits_zero() {
     let dir = ScratchDir::new();
-    let mut cache =
-        Cache::open(&dir.0, 1_000_000, &cache_origin()).unwrap_or_else(|e| panic!("{e}"));
+    let mut cache = Cache::open(&dir.0, 1_000_000, &origin()).unwrap_or_else(|e| panic!("{e}"));
     let (id, bytes) = (GrainId::of(b"clean object"), b"clean object".to_vec());
     cache.insert(&id, &bytes);
     cache.close().unwrap_or_else(|e| panic!("{e}"));
@@ -447,8 +407,7 @@ fn a_clean_tree_exits_zero() {
 #[test]
 fn verify_reports_a_flipped_byte_and_exits_one() {
     let dir = ScratchDir::new();
-    let mut cache =
-        Cache::open(&dir.0, 1_000_000, &cache_origin()).unwrap_or_else(|e| panic!("{e}"));
+    let mut cache = Cache::open(&dir.0, 1_000_000, &origin()).unwrap_or_else(|e| panic!("{e}"));
     let (id, bytes) = (GrainId::of(b"corrupt me"), b"corrupt me".to_vec());
     cache.insert(&id, &bytes);
     cache.close().unwrap_or_else(|e| panic!("{e}"));
@@ -505,8 +464,7 @@ fn verify_reports_a_flipped_byte_and_exits_one() {
 #[test]
 fn verify_reports_adopted_and_dropped_without_touching_the_index() {
     let dir = ScratchDir::new();
-    let mut cache =
-        Cache::open(&dir.0, 1_000_000, &cache_origin()).unwrap_or_else(|e| panic!("{e}"));
+    let mut cache = Cache::open(&dir.0, 1_000_000, &origin()).unwrap_or_else(|e| panic!("{e}"));
     let (dropped_id, dropped_bytes) =
         (GrainId::of(b"will be dropped"), b"will be dropped".to_vec());
     cache.insert(&dropped_id, &dropped_bytes);
@@ -581,7 +539,7 @@ fn verify_reports_adopted_and_dropped_without_touching_the_index() {
 #[test]
 fn verify_reports_an_unindexed_object_left_by_an_over_quota_insert() {
     let dir = ScratchDir::new();
-    let mut cache = Cache::open(&dir.0, 1, &cache_origin()).unwrap();
+    let mut cache = Cache::open(&dir.0, 1, &origin()).unwrap();
     let bytes = b"over quota";
     let id = write_object(&dir.0, bytes);
     cache.insert(&id, bytes);
@@ -605,8 +563,7 @@ fn verify_reports_an_unindexed_object_left_by_an_over_quota_insert() {
 #[test]
 fn a_transiently_unreadable_indexed_object_is_reported_once_and_never_evicted() {
     let dir = ScratchDir::new();
-    let mut cache =
-        Cache::open(&dir.0, 1_000_000, &cache_origin()).unwrap_or_else(|e| panic!("{e}"));
+    let mut cache = Cache::open(&dir.0, 1_000_000, &origin()).unwrap_or_else(|e| panic!("{e}"));
     let (id, bytes) = (
         GrainId::of(b"healthy but locked out"),
         b"healthy but locked out".to_vec(),
@@ -649,8 +606,7 @@ fn a_transiently_unreadable_indexed_object_is_reported_once_and_never_evicted() 
 #[test]
 fn an_unreadable_fanout_dir_is_reported_but_never_falsely_drops_its_indexed_objects() {
     let dir = ScratchDir::new();
-    let mut cache =
-        Cache::open(&dir.0, 1_000_000, &cache_origin()).unwrap_or_else(|e| panic!("{e}"));
+    let mut cache = Cache::open(&dir.0, 1_000_000, &origin()).unwrap_or_else(|e| panic!("{e}"));
     let (id, bytes) = (
         GrainId::of(b"trapped under an unreadable fanout"),
         b"trapped under an unreadable fanout".to_vec(),
@@ -806,8 +762,7 @@ fn a_hashed_outcome_reports_the_length_of_the_bytes_it_actually_hashed() {
 #[test]
 fn a_recorded_size_that_disagrees_with_the_file_is_reported_and_not_corrected() {
     let dir = ScratchDir::new();
-    let mut cache =
-        Cache::open(&dir.0, 1_000_000, &cache_origin()).unwrap_or_else(|e| panic!("{e}"));
+    let mut cache = Cache::open(&dir.0, 1_000_000, &origin()).unwrap_or_else(|e| panic!("{e}"));
     let (id, bytes) = (
         GrainId::of(b"size mismatch victim"),
         b"size mismatch victim".to_vec(),
@@ -850,7 +805,7 @@ fn a_recorded_size_that_disagrees_with_the_file_is_reported_and_not_corrected() 
 #[test]
 fn report_only_mode_never_mutates_and_reports_no_index_findings() {
     let dir = ScratchDir::new();
-    let holder = Cache::open(&dir.0, 1_000_000, &cache_origin()).unwrap_or_else(|e| panic!("{e}"));
+    let holder = Cache::open(&dir.0, 1_000_000, &origin()).unwrap_or_else(|e| panic!("{e}"));
     // holder keeps the writer lock ALIVE for the whole test.
 
     // An orphan AND a corrupt object both exist while the lock is held.
@@ -894,7 +849,7 @@ fn report_only_mode_never_mutates_and_reports_no_index_findings() {
 #[test]
 fn two_orphans_are_both_reported_on_every_run() {
     let dir = ScratchDir::new();
-    drop(Cache::open(&dir.0, 1_000_000, &cache_origin()).unwrap_or_else(|e| panic!("{e}")));
+    drop(Cache::open(&dir.0, 1_000_000, &origin()).unwrap_or_else(|e| panic!("{e}")));
     let first = write_object(&dir.0, b"orphan alpha");
     let second = write_object(&dir.0, b"orphan beta");
 
@@ -1023,7 +978,7 @@ fn a_hard_linked_object_leaf_is_foreign_and_is_never_hashed() {
 )]
 fn a_run_producing_every_finding_kind_changes_nothing_on_disk() {
     let dir = ScratchDir::new();
-    drop(Cache::open(&dir.0, 1_000_000, &cache_origin()).unwrap_or_else(|e| panic!("{e}")));
+    drop(Cache::open(&dir.0, 1_000_000, &origin()).unwrap_or_else(|e| panic!("{e}")));
 
     let healthy = write_object(&dir.0, b"healthy and correctly indexed");
     let corrupt = GrainId::of(b"claims to be this");
@@ -1481,8 +1436,7 @@ fn classify_object_file_refuses_a_symlinked_leaf_instead_of_hashing_its_target()
 #[test]
 fn a_fifo_under_objects_is_reported_and_the_run_terminates() {
     let dir = ScratchDir::new();
-    let mut cache =
-        Cache::open(&dir.0, 1_000_000, &cache_origin()).unwrap_or_else(|e| panic!("{e}"));
+    let mut cache = Cache::open(&dir.0, 1_000_000, &origin()).unwrap_or_else(|e| panic!("{e}"));
     let (id, bytes) = (
         GrainId::of(b"replaced by a pipe"),
         b"replaced by a pipe".to_vec(),
@@ -1554,7 +1508,7 @@ fn refuse_symlinked_objects_dir_refuses_on_a_non_notfound_lstat_error() {
 #[test]
 fn a_symlinked_objects_dir_is_refused_and_the_walk_cannot_reach_the_victim() {
     let dir = ScratchDir::new();
-    drop(Cache::open(&dir.0, 1_000_000, &cache_origin()).unwrap_or_else(|e| panic!("{e}")));
+    drop(Cache::open(&dir.0, 1_000_000, &origin()).unwrap_or_else(|e| panic!("{e}")));
 
     let victim = ScratchDir::new();
     let claimed_hex = GrainId::of(b"the name this file claims").digest_hex();
@@ -1596,8 +1550,7 @@ fn a_symlinked_objects_dir_is_refused_and_the_walk_cannot_reach_the_victim() {
 #[test]
 fn a_symlinked_index_dir_is_refused_and_the_walk_cannot_read_the_victim() {
     let dir = ScratchDir::new();
-    let mut cache =
-        Cache::open(&dir.0, 1_000_000, &cache_origin()).unwrap_or_else(|e| panic!("{e}"));
+    let mut cache = Cache::open(&dir.0, 1_000_000, &origin()).unwrap_or_else(|e| panic!("{e}"));
     let (id, bytes) = (
         GrainId::of(b"legit indexed object"),
         b"legit indexed object".to_vec(),
@@ -1687,7 +1640,7 @@ fn a_store_marker_alone_selects_store_mode() {
 #[test]
 fn a_cache_marker_alone_selects_cache_mode() {
     let dir = ScratchDir::new();
-    drop(Cache::open(&dir.0, 1_000_000, &cache_origin()).unwrap_or_else(|e| panic!("{e}")));
+    drop(Cache::open(&dir.0, 1_000_000, &origin()).unwrap_or_else(|e| panic!("{e}")));
     let mut err = Vec::new();
     assert!(matches!(
         detect_root_kind(&anchored(&dir.0), &mut err),
@@ -1785,7 +1738,7 @@ fn a_fifo_cache_marker_is_cannot_open_and_does_not_hang() {
 #[test]
 fn an_undecodable_snapshot_is_reported_never_reported_clean() {
     let dir = ScratchDir::new();
-    drop(Cache::open(&dir.0, 1_000_000, &cache_origin()).unwrap_or_else(|e| panic!("{e}")));
+    drop(Cache::open(&dir.0, 1_000_000, &origin()).unwrap_or_else(|e| panic!("{e}")));
     fs::write(
         dir.0.join("index").join("snapshot"),
         b"not a snapshot at all",
@@ -1816,8 +1769,7 @@ fn an_undecodable_snapshot_is_reported_never_reported_clean() {
 #[test]
 fn an_undecodable_snapshot_suppresses_the_index_comparison() {
     let dir = ScratchDir::new();
-    let mut cache =
-        Cache::open(&dir.0, 1_000_000, &cache_origin()).unwrap_or_else(|e| panic!("{e}"));
+    let mut cache = Cache::open(&dir.0, 1_000_000, &origin()).unwrap_or_else(|e| panic!("{e}"));
     let (id, bytes) = (
         GrainId::of(b"a healthy object"),
         b"a healthy object".to_vec(),
@@ -1847,7 +1799,7 @@ fn an_undecodable_snapshot_suppresses_the_index_comparison() {
 #[test]
 fn an_absent_snapshot_beside_a_present_journal_is_untrusted_not_empty() {
     let dir = ScratchDir::new();
-    drop(Cache::open(&dir.0, 1_000_000, &cache_origin()).unwrap_or_else(|e| panic!("{e}")));
+    drop(Cache::open(&dir.0, 1_000_000, &origin()).unwrap_or_else(|e| panic!("{e}")));
     fs::remove_file(dir.0.join("index").join("snapshot")).unwrap_or_else(|e| panic!("{e}"));
 
     let (code, out, err) = run_capture(&dir.0);
@@ -1960,7 +1912,7 @@ fn an_anchored_root_replaced_by_rename_is_never_the_one_verified() {
     let replacement = parent.0.join("replacement");
     drop(crate::store::Store::open(&selected).unwrap_or_else(|e| panic!("{e}")));
     let selected_hex = write_object(&selected, b"the selected store's clean object").digest_hex();
-    Cache::open(&replacement, 1_000_000, &cache_origin())
+    Cache::open(&replacement, 1_000_000, &origin())
         .unwrap_or_else(|e| panic!("{e}"))
         .close()
         .unwrap_or_else(|e| panic!("{e}"));
@@ -2018,7 +1970,7 @@ fn an_anchored_cache_replaced_by_rename_uses_its_own_lock_and_index() {
     let replacement = parent.0.join("replacement");
     let id = GrainId::of(b"the anchored cache's object");
     let mut anchored =
-        Cache::open(&selected, 1_000_000, &cache_origin()).unwrap_or_else(|e| panic!("{e}"));
+        Cache::open(&selected, 1_000_000, &origin()).unwrap_or_else(|e| panic!("{e}"));
     anchored.insert(&id, b"the anchored cache's object");
     anchored.close().unwrap_or_else(|e| panic!("{e}"));
     // The insert must really have landed: a free-space guard that skipped
@@ -2040,8 +1992,7 @@ fn an_anchored_cache_replaced_by_rename_uses_its_own_lock_and_index() {
         other => panic!("the anchored cache must open with a trusted index: {other:?}"),
     }
     drop(anchored_root);
-    let held =
-        Cache::open(&replacement, 1_000_000, &cache_origin()).unwrap_or_else(|e| panic!("{e}"));
+    let held = Cache::open(&replacement, 1_000_000, &origin()).unwrap_or_else(|e| panic!("{e}"));
     fs::write(
         replacement.join("index").join("snapshot"),
         b"not a snapshot at all",
@@ -2189,7 +2140,7 @@ fn traversed_directories_need_no_read_permission() {
     );
 
     let cache = ScratchDir::new();
-    Cache::open(&cache.0, 1_000_000, &cache_origin())
+    Cache::open(&cache.0, 1_000_000, &origin())
         .unwrap_or_else(|e| panic!("{e}"))
         .close()
         .unwrap_or_else(|e| panic!("{e}"));

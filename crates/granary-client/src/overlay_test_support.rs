@@ -426,12 +426,26 @@ for line in sys.stdin:
     print(read(named) if line.startswith('READ') or mode=='file' else listing(named),flush=True)
 ";
 
+/// Builds an [`HttpStore`](crate::HttpStore) for port 1 of this machine, where
+/// normally nothing listens.
+#[cfg(test)]
+pub(crate) fn unreachable_store() -> crate::HttpStore {
+    crate::HttpStore::new("https://127.0.0.1:1", vec![[1; 32]], &crate::AmbientNetwork)
+        .unwrap_or_else(|error| panic!("{error}"))
+}
+
 pub(crate) fn origin() -> CacheOrigin {
     CacheOrigin {
         endpoint_url: "https://example.invalid/".to_owned(),
         pin_set_digest: [0x11; 32],
         root_key_id: None,
     }
+}
+
+/// Opens a cache with a quota of 1 GiB and ample free space in `dir`.
+#[cfg(test)]
+pub(crate) fn fresh_cache(dir: &ScratchDir) -> crate::Cache {
+    crate::cache::tests::open(&dir.0, 1024 * 1024 * 1024)
 }
 
 pub(crate) fn vol(value: &str) -> VolumeName {

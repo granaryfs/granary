@@ -13,65 +13,18 @@
 //! `#[cfg(test)] pub(crate) mod tests;` so tests elsewhere in this crate
 //! can share fixtures.
 #![cfg(test)]
-#![expect(
-    clippy::disallowed_methods,
-    reason = "test module: fixtures use bare fs calls on their own scratch directories; disallowed_methods has no allow-in-tests knob"
-)]
 
 use super::*;
 use std::collections::BTreeMap as StdBTreeMap;
-use std::fs;
-use std::path::PathBuf;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::http_store::SEAM_DEADLINE_BASE;
-use crate::overlay_test_support::origin;
+use crate::overlay_test_support::{ScratchDir, fresh_cache};
 
 mod busy;
 
 // ---------------------------------------------------------- fixtures
-
-struct ScratchDir(PathBuf);
-
-impl ScratchDir {
-    fn new() -> Self {
-        use std::os::unix::fs::DirBuilderExt as _;
-
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "the crate's lint policy bans `std::process::id` as AMBIENT INPUT, because the preimage of a \
-            hashed or signed value must take a `WriterIdentity` instead. Here it is a SCRATCH-DIRECTORY NAME \
-            and nothing else (`granary-fetcher-test-<pid>-<counter>` under the temp dir, created and removed by \
-            this fixture), and it is load-bearing for correctness there: the counter beside it is \
-            per-process, and every test binary runs in its own process, so without the pid two concurrent \
-            runs generate the same name and share one directory. It reaches no hashed or signed value, and \
-            nothing under test reads it: the rows here assert which wire calls were made and what the cache \
-            holds afterwards, and neither is derived from the directory's name"
-        )]
-        let dir = std::env::temp_dir().join(format!(
-            "granary-fetcher-test-{}-{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&dir)
-            .unwrap_or_else(|e| panic!("{e}"));
-        Self(dir)
-    }
-}
-
-impl Drop for ScratchDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn fresh_cache(dir: &ScratchDir) -> Cache {
-    Cache::open(&dir.0, 1024 * 1024 * 1024, &origin()).unwrap_or_else(|e| panic!("{e}"))
-}
 
 /// The third element is `payload`'s own length — the declared
 /// `unpacked_len` a real caller would read off the `GrainRef`
