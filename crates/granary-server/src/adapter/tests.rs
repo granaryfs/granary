@@ -1927,6 +1927,7 @@ fn hex64(digest: &[u8; DIGEST_LEN]) -> String {
 /// the read arm and the accept arm are the shipped ones — against a
 /// store that never answers.
 async fn against_stalled(
+    metrics: Option<&crate::metrics::ServerMetrics>,
     dispatch_deadline: Option<Duration>,
     draining: watch::Receiver<bool>,
     method: &Method,
@@ -1944,6 +1945,7 @@ async fn against_stalled(
     // dropping it closes the channel, and a closed drain level is a
     // different state from a process that is simply not draining.
     let bounds = Bounds {
+        metrics,
         capture: None,
         debug_grants: None,
         authority: None,
@@ -1982,6 +1984,7 @@ async fn against_stalled(
         Some(declared),
         Full::new(Bytes::from(body)),
         &mut None,
+        None,
         &mut None,
         &mut None,
     )
@@ -2009,6 +2012,11 @@ async fn against_stalled(
 /// contract.
 #[tokio::test]
 async fn a_stalled_network_store_times_out_to_503_unavailable() {
+    use crate::metrics::{
+        Limit, MetricsMode,
+        tests::{assert_limits, new_metrics},
+    };
+    let metrics = new_metrics(MetricsMode::Standalone);
     // Held for the whole row: this one never fires, so every arm
     // below is about the DEADLINE and not about the drain race.
     let (never_drains, _watched) = watch::channel(false);
@@ -2025,6 +2033,7 @@ async fn a_stalled_network_store_times_out_to_503_unavailable() {
     let parked_read = timeout(
         Duration::from_millis(200),
         against_stalled(
+            None,
             None,
             never_drains.subscribe(),
             &Method::GET,
@@ -2044,6 +2053,7 @@ async fn a_stalled_network_store_times_out_to_503_unavailable() {
     let parked_write = timeout(
         Duration::from_millis(200),
         against_stalled(
+            None,
             None,
             never_drains.subscribe(),
             &Method::PUT,
@@ -2076,6 +2086,7 @@ async fn a_stalled_network_store_times_out_to_503_unavailable() {
         let response = timeout(
             Duration::from_secs(5),
             against_stalled(
+                Some(&metrics),
                 Some(Duration::from_millis(50)),
                 never_drains.subscribe(),
                 method,
@@ -2106,6 +2117,7 @@ async fn a_stalled_network_store_times_out_to_503_unavailable() {
              reads as retryable to every client in the stack"
         );
     }
+    assert_limits(&metrics, &[(Limit::StoreDispatchTime, 2)]);
 }
 
 /// The bound the drain-race row answers within, SHORTER than both
@@ -2145,7 +2157,9 @@ async fn raced_by_the_drain(
     body: Vec<u8>,
 ) -> Response<Full<Bytes>> {
     let (drain, watched) = watch::channel(false);
+    let metrics = crate::metrics::tests::new_metrics(crate::metrics::MetricsMode::Standalone);
     let mut request = pin!(against_stalled(
+        Some(&metrics),
         Some(STORE_DISPATCH_DEADLINE),
         watched,
         method,
@@ -2154,7 +2168,7 @@ async fn raced_by_the_drain(
         body,
     ));
     let mut raised = false;
-    std::future::poll_fn(move |context| {
+    let response = std::future::poll_fn(move |context| {
         if !raised {
             assert!(
                 request.as_mut().poll(context).is_pending(),
@@ -2167,7 +2181,9 @@ async fn raced_by_the_drain(
         }
         request.as_mut().poll(context)
     })
-    .await
+    .await;
+    crate::metrics::tests::assert_limits(&metrics, &[]);
+    response
 }
 
 /// **A seam dispatch already IN FLIGHT is abandoned when the process
@@ -2192,7 +2208,7 @@ async fn raced_by_the_drain(
 /// NO tear-down token: the content was read to its end on both arms,
 /// so nothing is left unread and the connection stays usable for
 /// whatever the drain still lets through.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_dispatch_in_flight_is_abandoned_when_the_drain_is_raised() {
     assert!(
         RACED_WITHIN < STORE_DISPATCH_DEADLINE,
@@ -2363,6 +2379,7 @@ where
     // channel, which is a different state from "not draining".
     let (_alive, draining) = watch::channel(false);
     let bounds = Bounds {
+        metrics: None,
         capture: None,
         debug_grants: None,
         authority: None,
@@ -2397,6 +2414,7 @@ where
         body.size_hint().exact(),
         body,
         &mut None,
+        None,
         &mut None,
         &mut None,
     )
@@ -2786,6 +2804,7 @@ async fn answered_under(
     // channel, which is a different state from "not draining".
     let (_alive, draining) = watch::channel(false);
     let bounds = Bounds {
+        metrics: None,
         capture: None,
         debug_grants: None,
         authority: None,
@@ -2825,6 +2844,7 @@ async fn answered_under(
         Some(body.len() as u64),
         Full::new(Bytes::copy_from_slice(body)),
         &mut None,
+        None,
         &mut None,
         &mut None,
     )
@@ -3634,6 +3654,7 @@ fn driven(
         // channel, which is a different state from "not draining".
         let (_alive, draining) = watch::channel(false);
         let bounds = Bounds {
+            metrics: None,
             capture: None,
             debug_grants: None,
             authority: None,
@@ -3671,6 +3692,7 @@ fn driven(
             Some(0),
             Full::new(Bytes::new()),
             &mut None,
+            None,
             &mut None,
             &mut None,
         )
@@ -4107,13 +4129,19 @@ fn range_request(target: &str, range: &str) -> Request<Full<Bytes>> {
 
 #[tokio::test(start_paused = true)]
 async fn an_expired_dispatch_does_not_poll_its_range_reader_again() {
+    use crate::metrics::{
+        Limit, MetricsMode,
+        tests::{assert_limits, new_metrics},
+    };
+    let metrics = Arc::new(new_metrics(MetricsMode::Standalone));
     let store = Arc::new(StalledSeam::default());
     let service = GrainService::with_deadline(
         Arc::clone(&store),
         "",
         TEST_WORKER_THREADS,
         Some(STORE_DISPATCH_DEADLINE),
-    );
+    )
+    .with_metrics(metrics.clone());
     let target = format!("/bin/{}", hex64(&[0xcc; DIGEST_LEN]));
     let mut request = pin!(service.request_for_test(range_request(&target, "bytes=0-7")));
 
@@ -4134,6 +4162,7 @@ async fn an_expired_dispatch_does_not_poll_its_range_reader_again() {
         1,
         "the range reader was polled again at the dispatch cutoff"
     );
+    assert_limits(&metrics, &[(Limit::StoreDispatchTime, 1)]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -4905,6 +4934,7 @@ async fn instrumented<R: RootStore + BinStore>(
     // channel, which is a different state from "not draining".
     let (_alive, draining) = watch::channel(false);
     let bounds = Bounds {
+        metrics: None,
         capture: None,
         debug_grants: None,
         authority: None,
@@ -6107,3 +6137,5 @@ async fn instrumentation_the_close_span_event_makes_two_rendered_lines_and_a_sea
 mod capture;
 mod controls;
 mod upload_pace;
+
+mod metrics;

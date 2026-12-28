@@ -214,7 +214,7 @@ mod status;
 
 use crate::authority::{AuthorityHandle, Submission};
 use crate::config::authority::AuthorityConfig;
-use crate::controls::{PrincipalControls, WritePermit};
+use crate::controls::{AdmissionRefusal, PrincipalControls, WritePermit};
 use crate::enrollment::EnrollmentReader;
 use crate::principal::{WritePrincipal, resolve_write_principal};
 use crate::refusals::RefusalCounters;
@@ -251,11 +251,14 @@ use tokio::sync::{Semaphore, SemaphorePermit, watch};
 use tokio::time::{Instant, timeout, timeout_at};
 use tracing::Instrument as _;
 
+use crate::ValidationError;
 use crate::admission::{
     AdmissionMode, Admitted, Conditionals, DECLARED_MAX_EXTENT, Operation, RequestHead,
     admit_service, is_authority_target, is_intent_target, is_publish_target, is_status_target,
 };
+use crate::authority::{Answer, InvalidCandidate};
 use crate::handlers::{RangeFuture, RangeReader, VerifyPermit, dispatch_with_reader};
+use crate::metrics::{Limit, MetricsSources, RequestObservation, ServerMetrics, ShieldMetrics};
 use crate::policy::VerifyPolicy;
 use crate::wire::{Outcome, Resource, ResponseBody, Status};
 
@@ -1011,10 +1014,9 @@ impl WriteBudget {
         let _previous = self.requests_with_body.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// The process-wide request-body byte total, or `None` if poisoned —
-    /// the shutdown snapshot writer's only door into this counter, kept
-    /// as an `Option` rather than a raw `u64` so a caller cannot forget
-    /// to check the poison bit before trusting the number.
+    /// Samples the process-wide request-body byte total.
+    ///
+    /// Returns `None` when the poison bit marks a counter overflow.
     pub(crate) fn request_bytes(&self) -> Option<u64> {
         if self.request_bytes_poisoned.load(Ordering::Acquire) {
             return None;
@@ -1888,12 +1890,32 @@ impl Draining {
 /// The composition root's read-only door onto the process-wide
 /// wire-byte counters — the same `Arc` every serving clone charges, kept
 /// OPAQUE so `WriteBudget` itself can stay `pub(crate)` (the crate's
-/// curated-surface rule, `lib.rs`'s own doc). `serve_and_exit` reads the
-/// totals through it, once, after every connection has drained.
+/// curated-surface rule, `lib.rs`'s own doc). Metrics sample live aggregates,
+/// and `serve_and_exit` reads the totals after every connection has drained.
 #[derive(Debug, Clone)]
 pub struct WireByteHandle(Arc<WriteBudget>);
 
 impl WireByteHandle {
+    /// Samples live body aggregates and occupancy for the configured data listener.
+    ///
+    /// Pass the recorder installed on the data listener and that listener's
+    /// effective configuration. Sampling leaves the shutdown totals intact.
+    #[must_use]
+    pub fn metrics_sources<'a>(
+        &self,
+        metrics: &ServerMetrics,
+        config: &granary_net::accept::AcceptConfig,
+        shield: Option<&'a ShieldMetrics>,
+    ) -> MetricsSources<'a> {
+        MetricsSources {
+            request_bytes: self.0.request_bytes(),
+            response_bytes_produced: Some(self.0.response_bytes_produced()),
+            connections: metrics.connection_count(),
+            connection_limit: u64::try_from(config.max_connections).unwrap_or(u64::MAX),
+            shield,
+        }
+    }
+
     /// The totals as of THIS call — meaningful only once every
     /// connection is closed, which is `serve_and_exit`'s own obligation
     /// to have arranged before calling it.
@@ -1912,6 +1934,7 @@ impl WireByteHandle {
 /// accept.
 #[derive(Debug)]
 struct Bounds<'a> {
+    metrics: Option<&'a ServerMetrics>,
     capture: Option<&'a crate::diagnostics::CaptureHandle>,
     debug_grants: Option<&'a crate::debug_grant::reader::DebugGrantReader>,
     authority: Option<&'a AuthorityWrites>,
@@ -1948,6 +1971,13 @@ struct Bounds<'a> {
 }
 
 impl Bounds<'_> {
+    /// Counts a limit only after its refusal has won response selection.
+    fn record_limit_refusal(&self, limit: Limit) {
+        if let Some(metrics) = self.metrics {
+            metrics.record_limit_refusal(limit);
+        }
+    }
+
     /// The bound on an authority reply: the store's `dispatch_deadline`,
     /// unless a crash-points test set its own reply bound.
     fn reply_deadline(&self) -> Option<Duration> {
@@ -1972,6 +2002,7 @@ impl Bounds<'_> {
 /// connections, and a plain field would give every connection its own —
 /// which is not a smaller bound, it is no bound.
 pub struct GrainService<R> {
+    metrics: Option<Arc<ServerMetrics>>,
     capture: Option<crate::diagnostics::CaptureHandle>,
     debug_grants: Option<crate::debug_grant::reader::DebugGrantReader>,
     store: Arc<R>,
@@ -2060,6 +2091,13 @@ fn read_shielded<'a, B: BinStore>(
 }
 
 impl<R> GrainService<R> {
+    /// Records adapter requests, selected limit refusals and publication submissions.
+    #[must_use]
+    pub fn with_metrics(mut self, metrics: Arc<ServerMetrics>) -> Self {
+        self.metrics = Some(metrics);
+        self
+    }
+
     /// Share the host's scoped diagnostic capture seam with every serving clone.
     #[must_use]
     pub fn with_capture(mut self, handle: crate::diagnostics::CaptureHandle) -> Self {
@@ -2234,6 +2272,7 @@ impl<R> GrainService<R> {
             self.policy,
             self.max_extent,
             Bounds {
+                metrics: self.metrics.as_deref(),
                 capture: self.capture.as_ref(),
                 debug_grants: self.debug_grants.as_ref(),
                 authority: self.authority.as_deref(),
@@ -2327,6 +2366,7 @@ impl<R> GrainService<R> {
             "a base path is empty, or `/`-led and not `/`-terminated (§4.1): {base:?}"
         );
         Self {
+            metrics: None,
             capture: None,
             debug_grants: None,
             store,
@@ -2415,6 +2455,7 @@ impl<R> GrainService<R> {
         dispatch_deadline: Option<Duration>,
     ) -> Self {
         Self {
+            metrics: None,
             capture: None,
             debug_grants: None,
             store,
@@ -2496,6 +2537,7 @@ pub(crate) const TEST_WORKER_THREADS: usize = 2;
 impl<R> Clone for GrainService<R> {
     fn clone(&self) -> Self {
         Self {
+            metrics: self.metrics.clone(),
             capture: self.capture.clone(),
             debug_grants: self.debug_grants.clone(),
             store: Arc::clone(&self.store),
@@ -2547,7 +2589,9 @@ impl<R: RootStore + BinStore + 'static> Service<Request<Incoming>> for GrainServ
     type Error = Infallible;
     type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
 
+    /// Builds the adapter future with the connection service's shared state.
     fn call(&self, request: Request<Incoming>) -> Self::Future {
+        let metrics = self.metrics.clone();
         let store = Arc::clone(&self.store);
         let range_reader = self.range_reader;
         let base = Arc::clone(&self.base);
@@ -2572,6 +2616,7 @@ impl<R: RootStore + BinStore + 'static> Service<Request<Incoming>> for GrainServ
         let draining = self.draining.subscribe();
         Box::pin(async move {
             let bounds = Bounds {
+                metrics: metrics.as_deref(),
                 capture: capture.as_ref(),
                 debug_grants: debug_grants.as_ref(),
                 authority: authority.as_deref(),
@@ -2648,6 +2693,7 @@ where
     B: Body<Data = Bytes> + Unpin,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
+    let mut observation = RequestObservation::start(bounds.metrics);
     let (parts, body) = request.into_parts();
     // Public status is a cached projection. Other requests demand observation
     // without delaying anonymous reads; writes await a later refresh below.
@@ -2721,10 +2767,14 @@ where
             declared_len,
             body,
             &mut operation,
+            observation.as_mut(),
             &mut request_bytes,
             &mut principal,
         )
         .await;
+        if let Some(observation) = observation {
+            observation.finish(response.status());
+        }
         let intent_target = authority.is_some()
             && is_intent_target(
                 parts
@@ -2870,13 +2920,12 @@ fn method_label(method: &Method) -> &'static str {
 /// empty body that was actually counted. It carries what
 /// [`accept_body`] counted for THIS one request — never the
 /// process-wide total, which lives on `WriteBudget` and is read
-/// only by the shutdown snapshot writer.
+/// by the shutdown snapshot writer and metrics sampler.
 ///
 /// **`write_budget` is where THIS event's `bytes` also lands, summed.**
-/// The shutdown snapshot's `response_bytes_produced` is that running
-/// total — the DEMOTED number (see the module's doc): produced,
-/// never confirmed received, so it is kept for debugging and is never
-/// the client-side total counted from response-body DATA frames.
+/// Live metrics and the shutdown snapshot read that running
+/// `response_bytes_produced` total. It measures production by the adapter,
+/// before the peer's receipt of response-body DATA frames.
 fn served(
     response: &Response<Full<Bytes>>,
     operation: Option<&'static str>,
@@ -2958,6 +3007,7 @@ async fn answer<R, B>(
     declared_len: Option<u64>,
     body: B,
     operation: &mut Option<&'static str>,
+    observation: Option<&mut RequestObservation<'_>>,
     request_bytes: &mut Option<u64>,
     principal_observed: &mut Option<PrincipalId>,
 ) -> Response<Full<Bytes>>
@@ -3017,13 +3067,20 @@ where
         Err(refusal) => {
             let outcome = refusal.into_outcome();
             let drain = drain_to_budget(body, bounds.budget).await;
+            if outcome.error() == Some(crate::wire::ErrorToken::ExtentTooWide) {
+                bounds.record_limit_refusal(Limit::ExtentBytes);
+            }
             return render(outcome, drain);
         }
     };
     // The BOUNDED name of one of §4.2's endpoints — never the
     // target the peer sent. Set here, before any exit below can be
     // taken, so every answer a resolved operation produces carries it.
-    *operation = Some(admitted.operation().name());
+    let kind = admitted.operation().kind();
+    *operation = Some(kind.name());
+    if let Some(observation) = observation {
+        observation.set_operation(kind);
+    }
 
     if let Operation::VolumeStatus { volume } = admitted.operation() {
         if let Some(handle) = bounds.authority.and_then(|a| a.handle.as_ref()) {
@@ -3098,13 +3155,16 @@ where
         )]
         let cutoff = Instant::now() + bounds.permit_wait;
         // The shared pool bounds the enrollment lookup, and only that.
-        let Ok(Some(Ok(lookup_permit))) = timeout_at(
+        let lookup = timeout_at(
             cutoff,
             until_draining(&mut bounds.draining, bounds.read_permits.acquire()),
         )
-        .await
-        else {
+        .await;
+        let Ok(Some(Ok(lookup_permit))) = lookup else {
             let drain = drain_to_budget(body, bounds.budget).await;
+            if lookup.is_err() {
+                bounds.record_limit_refusal(Limit::IntentLookupPermit);
+            }
             return render(Outcome::unavailable().refused_on(Resource::Intent), drain);
         };
         let principal = match resolve_write_principal(extensions, &authority.reader).await {
@@ -3134,24 +3194,28 @@ where
         // needs. If the cutoff passed during the lookup, a place that is free
         // now is still taken, but there is no further wait.
         drop(lookup_permit);
-        let Ok(Some(place)) = timeout_at(
+        let place = timeout_at(
             cutoff,
             until_draining(&mut bounds.draining, handle.acquire_readback_place(volume)),
         )
-        .await
-        else {
+        .await;
+        let Ok(Some(place)) = place else {
             let drain = drain_to_budget(body, bounds.budget).await;
+            if place.is_err() {
+                bounds.record_limit_refusal(Limit::IntentReadbackPlace);
+            }
             return render(Outcome::unavailable().refused_on(Resource::Intent), drain);
         };
-        let (outcome, place) = intent_within(
+        let reply = intent_within(
             bounds.reply_deadline(),
             until_draining(
                 &mut bounds.draining,
                 handle.readback(volume, principal.principal, place),
             ),
         )
-        .await
-        .map_or_else(
+        .await;
+        let expired = reply.is_err();
+        let (outcome, place) = reply.ok().flatten().map_or_else(
             || (Outcome::unavailable(), None),
             |(outcome, place)| (outcome, Some(place)),
         );
@@ -3160,9 +3224,13 @@ where
         if let Some(charge) = bounds.read_budget.take(resident, ReadKind::of(&admitted)) {
             drop(place);
             let drain = drain_to_budget(body, bounds.budget).await;
+            if expired {
+                bounds.record_limit_refusal(Limit::IntentReplyTime);
+            }
             return render_charged(outcome, drain, Some(charge));
         }
         let drain = shed_then_drain(outcome, place, body, bounds.budget).await;
+        bounds.record_limit_refusal(Limit::ReadResponseBudget);
         return render(Outcome::unavailable().refused_on(Resource::Intent), drain);
     }
 
@@ -3186,12 +3254,12 @@ where
             // queue has it: a request parked on a permit when a
             // SIGTERM lands must not outlive the drain.
             let read_permit = if takes_a_read_permit(&admitted) {
-                match timeout(
+                let permit = timeout(
                     bounds.permit_wait,
                     until_draining(&mut bounds.draining, bounds.read_permits.acquire()),
                 )
-                .await
-                {
+                .await;
+                match permit {
                     Ok(Some(Ok(permit))) => Some(permit),
                     // A closed semaphore is not a queue: nothing will
                     // ever issue a permit again, and refusing every read
@@ -3205,6 +3273,9 @@ where
                     // store, so nothing is charged.
                     Ok(None) | Err(_) => {
                         let drain = drain_to_budget(body, bounds.budget).await;
+                        if permit.is_err() {
+                            bounds.record_limit_refusal(Limit::ReadPermit);
+                        }
                         return render(Outcome::unavailable(), drain);
                     }
                 }
@@ -3216,7 +3287,7 @@ where
             // writes would leave every `GET` able to hang on a store
             // that stopped answering — and reads are the arm an
             // unauthenticated peer reaches most cheaply.
-            let outcome = dispatch_within(
+            let (outcome, expired) = dispatch_within(
                 dispatch_with_reader(store, admitted, Vec::new(), policy, range_reader, None),
                 bounds.dispatch_deadline,
                 &mut bounds.draining,
@@ -3252,24 +3323,19 @@ where
             if let Some(charge) = bounds.read_budget.take(resident, kind) {
                 drop(read_permit);
                 let drain = drain_to_budget(body, bounds.budget).await;
+                if expired {
+                    bounds.record_limit_refusal(Limit::StoreDispatchTime);
+                }
                 render_charged(outcome, drain, Some(charge))
             } else {
                 let drain = shed_then_drain(outcome, read_permit, body, bounds.budget).await;
+                bounds.record_limit_refusal(Limit::ReadResponseBudget);
                 render(Outcome::unavailable(), drain)
             }
         }
         Some(cap) => {
             let resource = admitted.resource();
-            let write = match admit_write(
-                bounds.authority,
-                bounds.capture,
-                bounds.debug_grants,
-                extensions,
-                admitted,
-                principal_observed,
-            )
-            .await
-            {
+            let write = match admit_write(&bounds, extensions, admitted, principal_observed).await {
                 Ok(write) => write,
                 Err(outcome) => {
                     // Refuse without polling content. Only an exact zero
@@ -3314,14 +3380,12 @@ impl AdmittedWrite<'_> {
 /// Inventory-based refusal belongs between principal resolution and controls;
 /// publish admission uses the same controls with `is_publish = true`.
 async fn admit_write<'a>(
-    authority: Option<&AuthorityWrites>,
-    capture: Option<&crate::diagnostics::CaptureHandle>,
-    debug_grants: Option<&crate::debug_grant::reader::DebugGrantReader>,
+    bounds: &Bounds<'_>,
     extensions: &Extensions,
     admitted: Admitted<'a>,
     principal_observed: &mut Option<PrincipalId>,
 ) -> Result<AdmittedWrite<'a>, Outcome> {
-    let Some(authority) = authority else {
+    let Some(authority) = bounds.authority else {
         return Ok(AdmittedWrite {
             admitted,
             authority: None,
@@ -3331,10 +3395,10 @@ async fn admit_write<'a>(
         .await
         .map_err(crate::principal::PrincipalRefusal::outcome)?;
     *principal_observed = Some(principal.principal);
-    if let Some(reader) = debug_grants {
+    if let Some(reader) = bounds.debug_grants {
         let _snapshot = reader.refresh().await;
     }
-    if let Some(capture) = capture {
+    if let Some(capture) = bounds.capture {
         capture.authenticated_request(principal.principal, admitted.operation());
     }
     if let Operation::PutRoot { volume, .. } = admitted.operation()
@@ -3349,8 +3413,14 @@ async fn admit_write<'a>(
     );
     let permit = authority
         .controls
-        .admit(principal.principal, submission)
-        .map_err(crate::controls::ControlRefusal::outcome)?;
+        .admit_with_limit(principal.principal, submission)
+        .map_err(|(refusal, cause)| {
+            bounds.record_limit_refusal(match cause {
+                AdmissionRefusal::InFlight => Limit::PrincipalInFlight,
+                AdmissionRefusal::SubmissionRate => Limit::PrincipalSubmissionRate,
+            });
+            refusal.outcome()
+        })?;
     Ok(AdmittedWrite {
         admitted,
         authority: Some((principal, permit)),
@@ -3480,6 +3550,7 @@ where
     // arm contributes NOTHING to either counter, stated here and at the
     // process-wide counter's own call site.
     if declared_len.is_some_and(|declared| declared > cap.limit) {
+        bounds.record_limit_refusal(Limit::BodyBytes);
         return render(cap.refusal().refused_on(resource), Drain::Overflowed);
     }
 
@@ -3519,11 +3590,20 @@ where
     *request_bytes = Some(counted);
     let content = match accepted {
         Accepted::Body(content) => content,
-        Accepted::TooLarge => return render(cap.refusal().refused_on(resource), Drain::Overflowed),
+        Accepted::TooLarge => {
+            bounds.record_limit_refusal(Limit::BodyBytes);
+            return render(cap.refusal().refused_on(resource), Drain::Overflowed);
+        }
         Accepted::RateLimited(refusal) => {
+            bounds.record_limit_refusal(Limit::PrincipalByteRate);
             return render(refusal.outcome().refused_on(resource), Drain::Overflowed);
         }
         Accepted::BudgetExhausted | Accepted::TooSlow => {
+            bounds.record_limit_refusal(if matches!(accepted, Accepted::BudgetExhausted) {
+                Limit::WriteBodyBudget
+            } else {
+                Limit::UploadProgress
+            });
             return render(
                 Outcome::unavailable().refused_on(resource),
                 Drain::Overflowed,
@@ -3561,8 +3641,18 @@ where
         )
         .await
         {
-            Some(outcome) => outcome,
-            None => Outcome::unavailable(),
+            Ok(Some(outcome)) => {
+                if outcome.error() == Some(crate::wire::ErrorToken::IntentQuota) {
+                    bounds.record_limit_refusal(Limit::IntentQuota);
+                }
+                outcome
+            }
+            result => {
+                if result.is_err() {
+                    bounds.record_limit_refusal(Limit::IntentReplyTime);
+                }
+                Outcome::unavailable()
+            }
         };
         return render(outcome.refused_on(resource), Drain::Drained);
     }
@@ -3586,7 +3676,26 @@ where
             content,
         );
         let deadline = bounds.reply_deadline();
-        let answer = publication_reply(handle, submission, &mut bounds.draining, deadline).await;
+        let (answer, expired) = publication_reply(
+            handle,
+            submission,
+            &mut bounds.draining,
+            deadline,
+            bounds.metrics,
+        )
+        .await;
+        let limit = match answer.as_ref() {
+            Some(Answer::Validation(ValidationError::WorkLimit)) => Some(Limit::PublishWork),
+            Some(
+                Answer::Validation(ValidationError::LengthLimit)
+                | Answer::InvalidCandidate(InvalidCandidate::TooLong),
+            ) => Some(Limit::PublishLength),
+            None if expired => Some(Limit::PublishReplyTime),
+            _ => None,
+        };
+        if let Some(limit) = limit {
+            bounds.record_limit_refusal(limit);
+        }
         let outcome = answer
             .as_ref()
             .map_or_else(Outcome::unavailable, publish::outcome);
@@ -3609,30 +3718,42 @@ where
             // The queue did not clear, or the process is going away.
             // The content was read to its end either way, so nothing is
             // left unread and the connection stays usable.
-            Ok(None) | Err(_) => return render(Outcome::unavailable(), Drain::Drained),
+            Ok(None) => return render(Outcome::unavailable(), Drain::Drained),
+            Err(_) => {
+                bounds.record_limit_refusal(Limit::VerifyPermit);
+                return render(Outcome::unavailable(), Drain::Drained);
+            }
         }
     } else {
         None
     };
 
-    let outcome = dispatch_within(
+    let (outcome, expired) = dispatch_within(
         dispatch_with_reader(store, write.admitted, content, policy, None, verify_permit),
         bounds.dispatch_deadline,
         &mut bounds.draining,
     )
     .await;
+    if expired {
+        bounds.record_limit_refusal(Limit::StoreDispatchTime);
+    }
     // The content was read to its end, so nothing is left unread and the
     // connection stays usable whatever the seam answered.
     render(outcome, Drain::Drained)
 }
 
-/// Wait for an authority publication reply under the gateway's drain race.
+/// Waits for an authority publication reply and reports whether the deadline expired.
+///
+/// # Cancellation safety
+/// Dropping this wait records an indeterminate exchange. The worker can still commit.
 pub(crate) async fn publication_reply(
     handle: &crate::AuthorityHandle,
     submission: Submission,
     draining: &mut watch::Receiver<bool>,
     deadline: Option<Duration>,
-) -> Option<crate::authority::Answer> {
+    metrics: Option<&ServerMetrics>,
+) -> (Option<crate::authority::Answer>, bool) {
+    let mut observation = PublicationSubmission(metrics);
     #[cfg(feature = "crash-points")]
     let mut dispatched = false;
     #[cfg(feature = "crash-points")]
@@ -3659,12 +3780,24 @@ pub(crate) async fn publication_reply(
     if dispatched && expired {
         crate::authority::crash::observe_dispatch_loss();
     }
-    #[cfg(not(feature = "crash-points"))]
-    let _ = expired;
-    answer
+    if let Some(metrics) = observation.0.take() {
+        metrics.record_publication_submission(answer.as_ref());
+    }
+    (answer, expired)
 }
 
-/// One seam dispatch, bounded — and RACING THE DRAIN.
+/// Records a submission whose local wait ends before a reply is selected.
+struct PublicationSubmission<'a>(Option<&'a ServerMetrics>);
+
+impl Drop for PublicationSubmission<'_> {
+    fn drop(&mut self) {
+        if let Some(metrics) = self.0 {
+            metrics.record_publication_submission(None);
+        }
+    }
+}
+
+/// Runs one seam dispatch and reports whether its deadline selected the refusal.
 ///
 /// **The clock wraps the WHOLE await**, which is the only shape that
 /// bounds anything: the store below has its own retries and its own
@@ -3701,9 +3834,8 @@ pub(crate) async fn publication_reply(
 /// permit queue already answer with, not a second spelling of it. A
 /// dropped connection would be the alternative, and is forbidden here:
 /// a client reads a close as retryable, and a status is what
-/// keeps the contract. The CALLER decides the tear-down signal, and
-/// neither caller reaches this with content unread — so a shed here is
-/// `Drain::Drained` and the connection stays usable.
+/// keeps the contract. The caller decides the tear-down signal. The GET
+/// path drains any request content after dispatch.
 #[expect(
     clippy::disallowed_methods,
     reason = "dispatch expiry uses the same monotonic clock as the runtime timer"
@@ -3712,14 +3844,15 @@ async fn dispatch_within(
     dispatch: impl Future<Output = Outcome>,
     deadline: Option<Duration>,
     draining: &mut watch::Receiver<bool>,
-) -> Outcome {
+) -> (Outcome, bool) {
     // The race is INSIDE the clock: a `None` deadline is a store that cannot
     // stop answering, and it is not a licence to outlive the drain.
     let raced = until_draining(draining, dispatch);
     let Some(deadline) = deadline else {
-        return raced.await.unwrap_or_else(Outcome::unavailable);
+        return (raced.await.unwrap_or_else(Outcome::unavailable), false);
     };
     let cutoff = Instant::now().checked_add(deadline);
+    let mut expired = false;
     let result = if let Some(cutoff) = cutoff {
         let mut raced = std::pin::pin!(raced);
         timeout_at(
@@ -3728,6 +3861,7 @@ async fn dispatch_within(
                 // The timer polls its inner future first. Check the cutoff
                 // before the dispatch can resume synchronous frame verification.
                 if Instant::now() >= cutoff {
+                    expired = true;
                     return Poll::Ready(None);
                 }
                 raced.as_mut().poll(context)
@@ -3740,8 +3874,11 @@ async fn dispatch_within(
     match result {
         // Tokio can return a ready result before checking the timer. A
         // single poll can cross the deadline while verifying a frame.
-        Ok(Some(outcome)) if cutoff.is_none_or(|cutoff| Instant::now() < cutoff) => outcome,
-        _ => Outcome::unavailable(),
+        Ok(Some(outcome)) if cutoff.is_none_or(|cutoff| Instant::now() < cutoff) => {
+            (outcome, false)
+        }
+        Ok(None) => (Outcome::unavailable(), expired),
+        Ok(Some(_)) | Err(_) => (Outcome::unavailable(), true),
     }
 }
 
@@ -3799,13 +3936,14 @@ fn request_id_field(headers: &HeaderMap) -> Option<&str> {
     Some(value)
 }
 
-async fn intent_within<F: std::future::Future>(deadline: Option<Duration>, future: F) -> F::Output
-where
-    F::Output: Default,
-{
+/// Awaits an intent reply, preserving the distinction between expiry and drain.
+async fn intent_within<F: Future>(
+    deadline: Option<Duration>,
+    future: F,
+) -> Result<F::Output, tokio::time::error::Elapsed> {
     if let Some(deadline) = deadline {
-        timeout(deadline, future).await.unwrap_or_default()
+        timeout(deadline, future).await
     } else {
-        future.await
+        Ok(future.await)
     }
 }

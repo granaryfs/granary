@@ -281,7 +281,7 @@ fn tls_key_is_custodied_and_tls_inputs_are_bounded() {
 #[test]
 fn bounded_read_limits_consumed_bytes_and_keeps_io_failure() {
     struct Broken;
-    impl Read for Broken {
+    impl io::Read for Broken {
         fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
             Err(io::ErrorKind::PermissionDenied.into())
         }

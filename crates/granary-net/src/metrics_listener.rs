@@ -5,8 +5,8 @@
 
 use std::convert::Infallible;
 use std::fmt;
-use std::future::{Future, poll_fn};
-use std::io;
+use std::future::{Future, poll_fn, ready};
+use std::io::{self, Read as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::str::FromStr;
@@ -25,13 +25,15 @@ use hyper::{
     Method, Request, Response, StatusCode, Version, server::conn::http1, service::service_fn,
 };
 use hyper_util::rt::TokioIo;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+use rustls::client::verify_server_name;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject};
+use rustls::server::ParsedCertificate;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio::runtime::Builder;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
-use tokio::time::timeout;
+use tokio::time::{Instant, sleep_until, timeout};
 use tokio_rustls::TlsAcceptor;
 
 use crate::accept::{Raced, race};
@@ -43,6 +45,20 @@ const MAX_RESPONSE: usize = 65_536;
 const LIFETIME: Duration = Duration::from_secs(5);
 const CONTENT: &str = "text/plain; version=0.0.4; charset=utf-8";
 const TOKEN_DOMAIN: &[u8; 24] = b"granary-metrics-auth-v1\0";
+const ACCEPT_SPACING: Duration = Duration::from_millis(50);
+
+/// Reads an already checked credential, rejecting input beyond the byte cap.
+///
+/// # Errors
+/// Returns the read error or `InvalidData` when the credential exceeds `cap`.
+pub fn read_bounded(file: impl io::Read, cap: u64) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    file.take(cap.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > cap {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(bytes)
+}
 
 // Pending TCP errors listed in accept(2). Keep the raw values scoped to their
 // OS ABI so unrelated errors with the same numbers stay fatal.
@@ -94,6 +110,14 @@ fn retry_accept_error(error: &io::Error) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Endpoint(SocketAddr);
 
+impl Endpoint {
+    /// Returns the configured socket address for scraping.
+    #[must_use]
+    pub const fn socket_addr(self) -> SocketAddr {
+        self.0
+    }
+}
+
 /// A refused metrics address or configuration. The reason contains no input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigurationError {
@@ -103,6 +127,14 @@ pub enum ConfigurationError {
     Token,
     /// The TLS certificate chain or private key is unusable.
     Tls,
+    /// The server profile could not load the TLS certificate chain.
+    Certificate,
+    /// The server profile could not load the TLS private key.
+    Key,
+    /// The TLS private key does not match the leaf certificate.
+    KeyMismatch,
+    /// The leaf certificate does not identify the configured loopback IP.
+    IpSan,
 }
 
 impl fmt::Display for ConfigurationError {
@@ -111,6 +143,10 @@ impl fmt::Display for ConfigurationError {
             Self::Address => "metrics address must be 127.0.0.1 or [::1] with a nonzero port",
             Self::Token => "invalid metrics token file",
             Self::Tls => "invalid metrics tls certificate or private key",
+            Self::Certificate => "invalid metrics tls certificate chain",
+            Self::Key => "invalid metrics tls private key",
+            Self::KeyMismatch => "metrics tls private key does not match the certificate",
+            Self::IpSan => "metrics tls certificate lacks the listener IP SAN",
         })
     }
 }
@@ -165,6 +201,7 @@ pub struct Configuration {
     endpoint: Endpoint,
     token: GrainId,
     acceptor: TlsAcceptor,
+    server_profile: bool,
 }
 
 impl fmt::Debug for Configuration {
@@ -186,13 +223,74 @@ impl Configuration {
         certificate: &[u8],
         key: &[u8],
     ) -> Result<Self, ConfigurationError> {
+        Self::build(endpoint, token, certificate, key, false)
+    }
+
+    /// Validates the server credentials and selects paced connection admission.
+    /// The bearer may have one trailing newline.
+    ///
+    /// # Errors
+    /// Returns an error for unusable credentials or a missing listener IP SAN.
+    pub fn for_server(
+        endpoint: Endpoint,
+        token: &[u8],
+        certificate: &[u8],
+        key: &[u8],
+    ) -> Result<Self, ConfigurationError> {
+        Self::build(
+            endpoint,
+            token.strip_suffix(b"\n").unwrap_or(token),
+            certificate,
+            key,
+            true,
+        )
+    }
+
+    /// Builds TLS from a parseable chain and checks the leaf IP SAN for servers.
+    fn build(
+        endpoint: Endpoint,
+        token: &[u8],
+        certificate: &[u8],
+        key: &[u8],
+        server_profile: bool,
+    ) -> Result<Self, ConfigurationError> {
         let token = token_hash(token).ok_or(ConfigurationError::Token)?;
+        let cert_error = if server_profile {
+            ConfigurationError::Certificate
+        } else {
+            ConfigurationError::Tls
+        };
         let certs = CertificateDer::pem_slice_iter(certificate)
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|_| ConfigurationError::Tls)?;
-        let key = PrivateKeyDer::from_pem_slice(key).map_err(|_| ConfigurationError::Tls)?;
+            .map_err(|_| cert_error)?;
+        let (leaf, intermediates) = certs.split_first().ok_or(cert_error)?;
+        let leaf = ParsedCertificate::try_from(leaf).map_err(|_| cert_error)?;
+        for cert in intermediates {
+            ParsedCertificate::try_from(cert).map_err(|_| cert_error)?;
+        }
+        if server_profile {
+            verify_server_name(&leaf, &ServerName::IpAddress(endpoint.0.ip().into()))
+                .map_err(|_| ConfigurationError::IpSan)?;
+        }
+        let key_error = if server_profile {
+            ConfigurationError::Key
+        } else {
+            ConfigurationError::Tls
+        };
+        let key = PrivateKeyDer::from_pem_slice(key).map_err(|_| key_error)?;
         let mut tls = crate::tls::server_tls_config(certs, key, crate::tls::ClientAuth::None)
-            .map_err(|_| ConfigurationError::Tls)?;
+            .map_err(|error| match error {
+                crate::tls::TlsConfigError::Rustls(rustls::Error::InconsistentKeys(
+                    rustls::InconsistentKeys::KeyMismatch,
+                )) if server_profile => ConfigurationError::KeyMismatch,
+                crate::tls::TlsConfigError::Rustls(
+                    rustls::Error::InvalidCertificate(_) | rustls::Error::NoCertificatesPresented,
+                ) => cert_error,
+                // The fixed aws-lc-rs provider supports the requested protocol and KX
+                // groups. Its key loader uses General for unusable private-key DER.
+                crate::tls::TlsConfigError::Rustls(rustls::Error::General(_)) => key_error,
+                _ => ConfigurationError::Tls,
+            })?;
         tls.alpn_protocols = vec![b"http/1.1".to_vec()];
         tls.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
         tls.send_tls13_tickets = 0;
@@ -202,6 +300,7 @@ impl Configuration {
             endpoint,
             token,
             acceptor: TlsAcceptor::from(Arc::new(tls)),
+            server_profile,
         })
     }
 }
@@ -289,6 +388,40 @@ where
     F: Future<Output = Result<Vec<u8>, Failure>> + Send + 'static,
     N: Fn(Event) + Send + Sync + 'static,
 {
+    start_worker(config, ready(Some(render)), notify, false)
+}
+
+/// Reserves the socket and starts a worker that waits for its renderer before accepting.
+/// A readiness result of `None` cancels startup. Dropping the owner cancels either phase.
+/// Successful setup returns once the socket is registered, even if the renderer is pending.
+///
+/// # Errors
+/// Returns an error on bind, worker startup failure or startup timeout.
+pub fn start_when_ready<R, F, N>(
+    config: Configuration,
+    renderer: impl Future<Output = Option<R>> + Send + 'static,
+    notify: N,
+) -> Result<Listener, StartError>
+where
+    R: Fn() -> F + Send + Sync + 'static,
+    F: Future<Output = Result<Vec<u8>, Failure>> + Send + 'static,
+    N: Fn(Event) + Send + Sync + 'static,
+{
+    start_worker(config, renderer, notify, true)
+}
+
+/// Starts the dedicated worker and selects when to acknowledge startup.
+fn start_worker<R, F, N>(
+    config: Configuration,
+    renderer: impl Future<Output = Option<R>> + Send + 'static,
+    notify: N,
+    parked: bool,
+) -> Result<Listener, StartError>
+where
+    R: Fn() -> F + Send + Sync + 'static,
+    F: Future<Output = Result<Vec<u8>, Failure>> + Send + 'static,
+    N: Fn(Event) + Send + Sync + 'static,
+{
     let socket = std::net::TcpListener::bind(config.endpoint.0).map_err(StartError::Bind)?;
     if !bound_address(
         config.endpoint,
@@ -300,6 +433,7 @@ where
 
     let (stop, shutdown) = watch::channel(false);
     let worker_stop = stop.clone();
+    let owner = Listener(stop);
     let (ready, startup) = mpsc::sync_channel(1);
     let dispatcher = tracing::dispatcher::get_default(Clone::clone);
     std::thread::Builder::new()
@@ -315,15 +449,26 @@ where
                         let _entered = runtime.enter();
                         TcpListener::from_std(socket)?
                     };
-                    notify(Event::Started);
-                    let _ = ready.send(Ok(()));
-                    let service = Arc::new(Service::new(config, render, notify));
-                    runtime.block_on(worker(
-                        move |cx| listener.poll_accept(cx),
-                        worker_stop,
-                        shutdown,
-                        service,
-                    ));
+                    if parked {
+                        let _ = ready.send(Ok(()));
+                    }
+                    runtime.block_on(async {
+                        let mut shutdown = shutdown;
+                        if let Raced::Ready(Some(render)) = race(&mut shutdown, renderer).await {
+                            notify(Event::Started);
+                            if !parked {
+                                let _ = ready.send(Ok(()));
+                            }
+                            let service = Arc::new(Service::new(config, render, notify));
+                            worker(
+                                move |cx| listener.poll_accept(cx),
+                                worker_stop,
+                                shutdown,
+                                service,
+                            )
+                            .await;
+                        }
+                    });
                     Ok(())
                 });
                 if let Err(error) = result {
@@ -333,11 +478,15 @@ where
         })
         .map_err(StartError::Worker)?;
 
-    startup
-        .recv()
-        .map_err(|_| StartError::Worker(io::Error::other("worker exited during startup")))?
+    let started = if parked {
+        startup.recv_timeout(LIFETIME).map_err(io::Error::other)
+    } else {
+        startup.recv().map_err(io::Error::other)
+    };
+    started
+        .and_then(std::convert::identity)
         .map_err(StartError::Worker)?;
-    Ok(Listener(stop))
+    Ok(owner)
 }
 
 struct Service<R, N> {
@@ -366,6 +515,14 @@ impl<R, N: Fn(Event)> Service<R, N> {
     }
 }
 
+/// Accepts sockets until shutdown, then reaps the connection tasks.
+///
+/// # Cancellation safety
+/// Dropping the worker closes the listening socket and aborts its connection tasks.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "accept pacing and its timer use the same Tokio clock, including paused-time tests"
+)]
 async fn worker<I, R, F, N>(
     mut poll_accept: impl FnMut(&mut Context<'_>) -> Poll<io::Result<(I, SocketAddr)>>,
     stop: watch::Sender<bool>,
@@ -378,12 +535,24 @@ async fn worker<I, R, F, N>(
     N: Fn(Event) + Send + Sync + 'static,
 {
     let mut active = JoinSet::new();
+    let mut pacing = service.config.server_profile.then(|| {
+        let now = Instant::now();
+        (
+            now.checked_sub(ACCEPT_SPACING * 3).unwrap_or(now),
+            Box::pin(sleep_until(now)),
+        )
+    });
     loop {
         let next = poll_fn(|cx| {
             while let Poll::Ready(Some(outcome)) = active.poll_join_next(cx) {
                 if outcome.is_err() {
                     return Poll::Ready(Err(Failure::Internal));
                 }
+            }
+            if let Some((_, timer)) = pacing.as_mut()
+                && (active.len() >= MAX_CONNECTIONS || timer.as_mut().poll(cx).is_pending())
+            {
+                return Poll::Pending;
             }
             poll_accept(cx).map(|result| match result {
                 Ok(accepted) => Ok(Some(accepted)),
@@ -401,6 +570,12 @@ async fn worker<I, R, F, N>(
             // Recheck cancellation and completed tasks before polling accept again.
             Raced::Ready(Ok(None)) => {}
             Raced::Ready(Ok(Some((stream, peer)))) => {
+                if let Some((next, timer)) = pacing.as_mut() {
+                    let now = Instant::now();
+                    *next = (*next).max(now.checked_sub(ACCEPT_SPACING * 3).unwrap_or(now))
+                        + ACCEPT_SPACING;
+                    timer.as_mut().reset(*next);
+                }
                 if can_admit(service.config.endpoint, peer, active.len()) {
                     let task = connection(stream, Arc::clone(&service), shutdown.clone());
                     #[expect(

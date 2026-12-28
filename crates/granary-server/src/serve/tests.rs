@@ -12,14 +12,11 @@ use nix::fcntl::{FcntlArg, OFlag, fcntl};
 use super::{WireSnapshotRequest, write_wire_snapshot};
 use crate::adapter::GrainService;
 use crate::fake::FakeSeam;
-use output::CommandExt as _;
+use crate::output::CommandExt as _;
+use crate::process;
 
-#[path = "../../tests/process/output.rs"]
-mod output;
 #[path = "../../tests/process/pipe.rs"]
 mod pipe;
-#[path = "../../tests/process/mod.rs"]
-mod process;
 
 const CHILD: &str = "serve::tests::refused_snapshot_reporting_child";
 

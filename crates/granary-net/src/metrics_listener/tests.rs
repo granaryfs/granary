@@ -62,6 +62,13 @@ fn fixture() -> Fixture {
     Fixture::new("127.0.0.1:9900", "127.0.0.1")
 }
 
+/// A fixture for a real socket, on a port that was free a moment ago.
+fn free_port_fixture() -> Fixture {
+    let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = reserved.local_addr().unwrap().to_string();
+    Fixture::new(&endpoint, "127.0.0.1")
+}
+
 fn report(sender: UnboundedSender<Event>) -> impl Fn(Event) {
     move |event| {
         let _ = sender.send(event);
@@ -70,6 +77,68 @@ fn report(sender: UnboundedSender<Event>) -> impl Fn(Event) {
 
 fn render() -> Ready<Result<Vec<u8>, Failure>> {
     ready(Ok(b"one_metric 1\n".to_vec()))
+}
+
+/// Deferred startup acknowledges the socket before a renderer is available.
+#[tokio::test]
+async fn parked_listener_acknowledges_before_renderer_arrives() {
+    let fixture = free_port_fixture();
+    let (release, parked) = tokio::sync::oneshot::channel::<()>();
+    let (result, finished) = mpsc::channel();
+    let (tx, mut events) = unbounded_channel();
+    let starter = std::thread::spawn(move || {
+        let listener = start_when_ready(
+            fixture.config(),
+            async move { parked.await.ok().map(|()| render) },
+            report(tx),
+        );
+        let _ = result.send(listener);
+    });
+    let listener = finished.recv_timeout(WATCHDOG).unwrap().unwrap();
+    release.send(()).unwrap();
+    assert!(matches!(outcome(&mut events).await, Event::Started));
+    starter.join().unwrap();
+    drop(listener);
+    assert!(matches!(outcome(&mut events).await, Event::Stopped));
+    assert_eq!(timeout(WATCHDOG, events.recv()).await.unwrap(), None);
+}
+
+/// Reports whether a panic drops the callback of the worker.
+struct WorkerEnd(mpsc::Sender<bool>);
+
+impl Drop for WorkerEnd {
+    fn drop(&mut self) {
+        let _ = self.0.send(std::thread::panicking());
+    }
+}
+
+/// A listener that is dropped while its worker waits for the renderer never
+/// starts, and the wait ends without a panic.
+#[tokio::test]
+async fn parked_listener_ends_quietly_when_it_is_dropped() {
+    let fixture = free_port_fixture();
+    let (_release, parked) = tokio::sync::oneshot::channel::<()>();
+    let (waits, waiting) = mpsc::channel();
+    let (ended, end) = mpsc::channel();
+    let ended = WorkerEnd(ended);
+    let (tx, mut events) = unbounded_channel();
+    let notify = report(tx);
+    let listener = start_when_ready(
+        fixture.config(),
+        async move {
+            waits.send(()).unwrap();
+            parked.await.ok().map(|()| render)
+        },
+        move |event| {
+            let _ = &ended;
+            notify(event);
+        },
+    )
+    .unwrap();
+    waiting.recv_timeout(WATCHDOG).unwrap();
+    drop(listener);
+    assert_eq!(timeout(WATCHDOG, events.recv()).await.unwrap(), None);
+    assert_eq!(end.recv_timeout(WATCHDOG), Ok(false));
 }
 
 async fn connect<I>(
@@ -285,6 +354,175 @@ fn configuration_refuses_unusable_tls_material_by_name() {
         );
         assert_eq!(result.err(), Some(ConfigurationError::Tls), "{label}");
     }
+}
+
+/// The server accepts one trailing newline and requires the exact loopback IP SAN.
+#[test]
+fn server_metrics_credentials_require_the_listener_ip() {
+    let mut token = TOKEN.to_vec();
+    token.push(b'\n');
+    for (address, san) in [("127.0.0.1:9900", "127.0.0.1"), ("[::1]:9900", "::1")] {
+        let f = Fixture::new(address, san);
+        let cert = f.cert.cert.pem();
+        let key = f.cert.signing_key.serialize_pem();
+        assert!(
+            Configuration::for_server(f.endpoint, &token, cert.as_bytes(), key.as_bytes()).is_ok()
+        );
+        let wrong = Fixture::new(address, "localhost");
+        assert_eq!(
+            Configuration::for_server(
+                f.endpoint,
+                &token,
+                wrong.cert.cert.pem().as_bytes(),
+                key.as_bytes()
+            )
+            .err(),
+            Some(ConfigurationError::IpSan)
+        );
+        assert_eq!(
+            Configuration::for_server(
+                f.endpoint,
+                &token,
+                cert.as_bytes(),
+                wrong.cert.signing_key.serialize_pem().as_bytes()
+            )
+            .err(),
+            Some(ConfigurationError::KeyMismatch)
+        );
+    }
+    let f = fixture();
+    token.push(b'\n');
+    assert_eq!(
+        Configuration::for_server(
+            f.endpoint,
+            &token,
+            f.cert.cert.pem().as_bytes(),
+            f.cert.signing_key.serialize_pem().as_bytes()
+        )
+        .err(),
+        Some(ConfigurationError::Token)
+    );
+}
+
+/// Both profiles reject bad TLS material, with specific errors in the server profile.
+#[test]
+fn server_metrics_classifies_bad_pem() {
+    let f = fixture();
+    let cert = f.cert.cert.pem();
+    let key = f.cert.signing_key.serialize_pem();
+    for (certificate, private_key, error) in [
+        (BROKEN_CERT, key.as_str(), ConfigurationError::Certificate),
+        ("", key.as_str(), ConfigurationError::Certificate),
+        (
+            "-----BEGIN CERTIFICATE-----\nYQ==\n-----END CERTIFICATE-----\n",
+            key.as_str(),
+            ConfigurationError::Certificate,
+        ),
+        (
+            &format!("{cert}-----BEGIN CERTIFICATE-----\nYQ==\n-----END CERTIFICATE-----\n"),
+            key.as_str(),
+            ConfigurationError::Certificate,
+        ),
+        (cert.as_str(), BROKEN_CERT, ConfigurationError::Key),
+        (
+            cert.as_str(),
+            "-----BEGIN PRIVATE KEY-----\nYQ==\n-----END PRIVATE KEY-----\n",
+            ConfigurationError::Key,
+        ),
+    ] {
+        assert_eq!(
+            Configuration::for_server(
+                f.endpoint,
+                &TOKEN,
+                certificate.as_bytes(),
+                private_key.as_bytes(),
+            )
+            .err(),
+            Some(error)
+        );
+        assert_eq!(
+            Configuration::new(
+                f.endpoint,
+                &TOKEN,
+                certificate.as_bytes(),
+                private_key.as_bytes(),
+            )
+            .err(),
+            Some(ConfigurationError::Tls)
+        );
+    }
+}
+
+/// A fifth active connection waits for the next vacant slot and rate allowance.
+#[tokio::test(start_paused = true)]
+async fn server_metrics_pauses_accept_at_four_and_paces_the_next_socket() {
+    let f = fixture();
+    let mut config = f.config();
+    config.server_profile = true;
+    let (stop, shutdown) = watch::channel(false);
+    let (tx, mut events) = unbounded_channel();
+    let (opened, mut peers) = unbounded_channel();
+    let mut work = std::pin::pin!(worker(
+        move |_| {
+            let (client, server) = duplex(64);
+            opened.send(client).unwrap();
+            Poll::Ready(Ok((server, f.endpoint.0)))
+        },
+        stop.clone(),
+        shutdown,
+        Arc::new(Service::new(config, render, report(tx))),
+    ));
+    let mut active = Vec::new();
+    for _ in 0..4 {
+        std::future::poll_fn(|cx| {
+            assert!(work.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        active.push(peers.try_recv().unwrap());
+    }
+    assert!(peers.try_recv().is_err());
+    drop(active.pop());
+    tokio::task::yield_now().await;
+    std::future::poll_fn(|cx| {
+        assert!(work.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    assert!(peers.try_recv().is_err());
+    tokio::time::advance(ACCEPT_SPACING).await;
+    std::future::poll_fn(|cx| {
+        assert!(work.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    active.push(peers.try_recv().unwrap());
+    tokio::time::advance(ACCEPT_SPACING).await;
+    std::future::poll_fn(|cx| {
+        assert!(work.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    assert!(
+        peers.try_recv().is_err(),
+        "the full set must block after pacing ends"
+    );
+    drop(active.pop());
+    tokio::task::yield_now().await;
+    std::future::poll_fn(|cx| {
+        assert!(work.as_mut().poll(cx).is_pending());
+        Poll::Ready(())
+    })
+    .await;
+    let fifth = peers.try_recv().unwrap();
+    let connector = f.client(None);
+    let _fifth = timeout(ACCEPT_SPACING, connect(&connector, f.endpoint, fifth))
+        .await
+        .unwrap()
+        .unwrap();
+    stop.send_replace(true);
+    work.await;
+    assert_eq!(events.try_recv().unwrap(), Event::Stopped);
 }
 
 #[test]
@@ -505,11 +743,14 @@ async fn parser_refusals_and_independent_header_cap() {
     assert_eq!(events, [Event::Scrape(ScrapeResult::Refused)]);
 }
 
-// A split is established by the server's actual decrypted read before sending
-// the suffix. One TLS write on the coalesced arm contains the whole head.
-struct ObservedRead<I>(I, UnboundedSender<usize>);
+// Reports reads and pending writes so tests can synchronize with the server's I/O.
+struct ObservedIo<I>(
+    I,
+    Option<UnboundedSender<usize>>,
+    Option<UnboundedSender<()>>,
+);
 
-impl<I: AsyncRead + Unpin> AsyncRead for ObservedRead<I> {
+impl<I: AsyncRead + Unpin> AsyncRead for ObservedIo<I> {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -517,21 +758,27 @@ impl<I: AsyncRead + Unpin> AsyncRead for ObservedRead<I> {
     ) -> Poll<io::Result<()>> {
         let before = buf.filled().len();
         let result = Pin::new(&mut self.0).poll_read(cx, buf);
-        if let Poll::Ready(Ok(())) = result {
+        if let (Poll::Ready(Ok(())), Some(observed)) = (&result, &self.1) {
             let read = buf.filled().len() - before;
-            let _ = self.1.send(read);
+            let _ = observed.send(read);
         }
         result
     }
 }
 
-impl<I: AsyncWrite + Unpin> AsyncWrite for ObservedRead<I> {
+impl<I: AsyncWrite + Unpin> AsyncWrite for ObservedIo<I> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.0).poll_write(cx, bytes)
+        let result = Pin::new(&mut self.0).poll_write(cx, bytes);
+        if result.is_pending()
+            && let Some(blocked) = &self.2
+        {
+            let _ = blocked.send(());
+        }
+        result
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -551,7 +798,7 @@ where
     let (tx, mut rx) = unbounded_channel();
     let worker = tokio::spawn(async move {
         let tls = service.config.acceptor.accept(server).await.unwrap();
-        serve_http(ObservedRead(tls, tx), &service).await
+        serve_http(ObservedIo(tls, Some(tx), None), &service).await
     });
     let mut client = timeout(
         WATCHDOG,
@@ -789,7 +1036,8 @@ async fn render_failure_then_worker_io_failure_emits_both_events() {
     assert!(events.try_recv().is_err());
 }
 
-#[tokio::test]
+/// The deadline closes idle handshakes, incomplete heads and blocked responses.
+#[tokio::test(start_paused = true)]
 async fn one_lifetime_covers_handshake_header_and_blocked_write() {
     let f = fixture();
     let (_stop, shutdown) = watch::channel(false);
@@ -816,10 +1064,20 @@ async fn one_lifetime_covers_handshake_header_and_blocked_write() {
         .unwrap();
 
     let (client, server) = duplex(1024);
-    let write = tokio::spawn(connection(server, service, shutdown));
+    let (blocked, mut pending_write) = unbounded_channel();
+    let write = tokio::spawn(connection(
+        ObservedIo(server, None, Some(blocked)),
+        service,
+        shutdown,
+    ));
     let mut nonreader = connect(&connector, f.endpoint, client).await.unwrap();
+    while pending_write.try_recv().is_ok() {}
     nonreader.write_all(&get(f.endpoint, "")).await.unwrap();
     timeout(WATCHDOG, rendering.recv()).await.unwrap().unwrap();
+    timeout(WATCHDOG, pending_write.recv())
+        .await
+        .unwrap()
+        .unwrap();
 
     let mut byte = [0; 1];
     assert!(
@@ -909,10 +1167,8 @@ async fn metrics_linux_occupied_and_free_ipv4_ipv6() {
 async fn metrics_linux_fifth_connection_closes_and_cancellation_drains() {
     use tokio::net::TcpStream;
 
-    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = held.local_addr().unwrap();
-    let f = Fixture::new(&addr.to_string(), "127.0.0.1");
-    drop(held);
+    let f = free_port_fixture();
+    let addr = f.endpoint.0;
 
     let (tx, mut events) = unbounded_channel();
     let (entered, mut renders) = unbounded_channel();

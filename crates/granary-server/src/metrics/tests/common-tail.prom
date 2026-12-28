@@ -1,0 +1,21 @@
+# SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# HELP granary_server_connections Resident data connection tasks, including handshakes.
+# TYPE granary_server_connections gauge
+granary_server_connections 0
+# HELP granary_server_connection_limit Effective data listener connection cap.
+# TYPE granary_server_connection_limit gauge
+granary_server_connection_limit 0
+# HELP granary_server_connection_limit_ends_total Data connections ended by a confirmed timeout, by limit.
+# TYPE granary_server_connection_limit_ends_total counter
+granary_server_connection_limit_ends_total{limit="tls_handshake"} 0
+granary_server_connection_limit_ends_total{limit="header_or_preface"} 0
+granary_server_connection_limit_ends_total{limit="lifetime"} 0
+# HELP granary_server_metrics_overflow Whether observations in this group became invalid.
+# TYPE granary_server_metrics_overflow gauge
+granary_server_metrics_overflow{group="requests"} 0
+granary_server_metrics_overflow{group="request_duration"} 0
+granary_server_metrics_overflow{group="transport"} 0
+granary_server_metrics_overflow{group="storage"} 0
+granary_server_metrics_overflow{group="limits"} 0
+granary_server_metrics_overflow{group="scrapes"} 0

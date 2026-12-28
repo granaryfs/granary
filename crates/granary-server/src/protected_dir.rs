@@ -103,6 +103,7 @@ pub(crate) struct Stat {
     pub(crate) uid: u32,
     pub(crate) gid: u32,
     pub(crate) size: i64,
+    pub(crate) nlink: u128,
     pub(crate) mtime: (i64, i64),
     pub(crate) ctime: (i64, i64),
 }
@@ -113,6 +114,7 @@ impl Stat {
         self.dev == other.dev && self.ino == other.ino
     }
 
+    /// Copies descriptor metadata using field widths that fit all supported platforms.
     fn from_nix(st: &FileStat) -> Self {
         Self {
             dev: i128::from(st.st_dev),
@@ -121,6 +123,7 @@ impl Stat {
             uid: st.st_uid,
             gid: st.st_gid,
             size: st.st_size,
+            nlink: u128::from(st.st_nlink),
             mtime: (st.st_mtime, st.st_mtime_nsec),
             ctime: (st.st_ctime, st.st_ctime_nsec),
         }

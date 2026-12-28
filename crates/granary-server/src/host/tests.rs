@@ -827,13 +827,10 @@ type NoServe = fn(
 /// saw: a signal began it, the engine answered stopped, the serving
 /// drained. `fence` is the fence's sender; the watchdog never fires on its
 /// own within a test.
-fn finished_cleanly(
+fn finished_cleanly<B>(
     fence: &watch::Sender<Option<Fence>>,
-) -> Lifecycle<
-    NoServe,
-    std::future::Ready<std::io::Result<ShutdownOutcome>>,
-    std::future::Pending<()>,
-> {
+    serve: Option<B>,
+) -> Lifecycle<B, std::future::Ready<std::io::Result<ShutdownOutcome>>, std::future::Pending<()>> {
     let watchdog = Watchdog::spawn(Duration::from_hours(1))
         .unwrap_or_else(|error| panic!("the watchdog's thread: {error}"));
     let (shutdown, _) = watch::channel(true);
@@ -845,7 +842,7 @@ fn finished_cleanly(
         refusal: None,
         reported: None,
         thread_ended: None,
-        serve: None,
+        serve,
         serving: None,
         shutdown,
         handle: None,
@@ -863,7 +860,7 @@ fn finished_cleanly(
 #[test]
 fn a_fence_set_after_its_poll_and_before_the_decision_exits_four() {
     let (fence, _) = watch::channel(None);
-    let mut lifecycle = finished_cleanly(&fence);
+    let mut lifecycle = finished_cleanly(&fence, None::<NoServe>);
     assert_eq!(lifecycle.decide().code, EXIT_DRAINED, "the control");
     fence.send_replace(Some(Fence {
         call: crate::authority::LogCall::WriteMarker,
@@ -879,7 +876,7 @@ fn a_fence_set_after_its_poll_and_before_the_decision_exits_four() {
 #[test]
 fn a_budget_expired_after_its_check_and_before_the_decision_exits_three() {
     let (fence, _) = watch::channel(None);
-    let mut lifecycle = finished_cleanly(&fence);
+    let mut lifecycle = finished_cleanly(&fence, None::<NoServe>);
     assert_eq!(lifecycle.decide().code, EXIT_DRAINED, "the control");
     lifecycle.watchdog.expiry.fire();
     assert_eq!(lifecycle.decide().code, EXIT_DEADLINE_EXPIRED);
@@ -888,7 +885,7 @@ fn a_budget_expired_after_its_check_and_before_the_decision_exits_three() {
 #[test]
 fn a_later_cause_does_not_restart_the_first_shutdown_budget() {
     let (fence, _) = watch::channel(None);
-    let mut lifecycle = finished_cleanly(&fence);
+    let mut lifecycle = finished_cleanly(&fence, None::<NoServe>);
     lifecycle.cause = None;
     // The first cause must send the watchdog's arm signal. Observe the
     // channel directly so this check is independent of thread scheduling.
@@ -909,4 +906,28 @@ fn a_later_cause_does_not_restart_the_first_shutdown_budget() {
     assert_eq!(lifecycle.cause, Some(ShutdownCause::Signal));
     lifecycle.watchdog.expiry.fire();
     assert_eq!(lifecycle.decide().code, EXIT_DEADLINE_EXPIRED);
+}
+
+/// A first cause drops the captured resources before the engine is ready.
+#[test]
+fn first_cause_drops_parked_serve() {
+    let (fence, _) = watch::channel(None);
+    let (parked, dropped) = mpsc::channel::<()>();
+    let mut lifecycle = finished_cleanly(
+        &fence,
+        Some(move |_, _| {
+            drop(parked);
+            Ok::<_, String>(std::future::ready(Ok(ShutdownOutcome::Drained)))
+        }),
+    );
+    lifecycle.cause = None;
+    lifecycle.stop = Stop::NotAsked;
+    lifecycle.drain = Drain::Done;
+    lifecycle.shutdown.send_replace(false);
+    assert_eq!(dropped.try_recv(), Err(mpsc::TryRecvError::Empty));
+    lifecycle.begin(ShutdownCause::Signal);
+    assert_eq!(dropped.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    assert!(lifecycle.serve.is_none());
+    assert!(*lifecycle.shutdown.borrow());
+    assert_eq!(lifecycle.cause, Some(ShutdownCause::Signal));
 }

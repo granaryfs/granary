@@ -233,6 +233,52 @@ pub(super) const fn cfg(mode: ShieldMode) -> ShieldConfig {
     }
 }
 
+/// Samples disabled, cancelled, settled and evicted occupancy through the store API.
+#[test]
+fn metrics_stats_tracks_fill_waiter_and_retention_lifetimes() {
+    assert!(
+        ShieldedStore::builder(Origin::new(true), cfg(ShieldMode::Collapse))
+            .build()
+            .metrics_stats()
+            .is_none()
+    );
+    let (origin, digest) = planted();
+    let store = ShieldedStore::builder(
+        origin,
+        ShieldConfig {
+            retain_max_entries: 1,
+            ..cfg(ShieldMode::Retain)
+        },
+    )
+    .metrics(true)
+    .build();
+    let occupancy = || {
+        let stats = store.metrics_stats().unwrap();
+        (
+            stats.active_fills,
+            stats.active_waiters,
+            stats.resident_entries,
+            stats.resident_bytes,
+        )
+    };
+    let mut fill = std::pin::pin!(store.get_bin_range(&digest, 0, 100));
+    assert!(poll_once(fill.as_mut(), Waker::noop()).is_pending());
+    {
+        let mut cancelled = std::pin::pin!(store.get_bin_range(&digest, 0, 100));
+        assert!(poll_once(cancelled.as_mut(), Waker::noop()).is_pending());
+        assert_eq!(occupancy(), (1, 1, 0, 0));
+    }
+    assert_eq!(occupancy(), (1, 0, 0, 0));
+    let mut shared = std::pin::pin!(store.get_bin_range(&digest, 0, 100));
+    assert!(poll_once(shared.as_mut(), Waker::noop()).is_pending());
+    store.inner.gate.open();
+    assert_eq!(block_on(fill).unwrap(), block_on(shared).unwrap());
+    assert_eq!(occupancy(), (0, 0, 1, 100));
+    block_on(store.get_bin_range(&digest, 100, 50)).unwrap();
+    assert_eq!(occupancy(), (0, 0, 1, 50));
+    assert_eq!(store.metrics_stats().unwrap().evictions, 1);
+}
+
 type Read<'a> = Pin<Box<dyn Future<Output = Result<Vec<u8>, RootStoreError>> + Send + 'a>>;
 
 fn read<'a>(s: &'a ShieldedStore<Origin>, d: &'a [u8; DIGEST_LEN], off: u64, len: u32) -> Read<'a> {

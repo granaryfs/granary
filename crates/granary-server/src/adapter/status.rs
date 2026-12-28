@@ -37,6 +37,8 @@ fn select(handle: &AuthorityHandle, volume: &VolumeName) -> Outcome {
     }
 }
 
+/// Selects and charges the initial status before draining the request, then
+/// checks whether terminal state overrides it.
 pub(super) async fn answer<B>(
     handle: &AuthorityHandle,
     volume: &VolumeName,
@@ -62,6 +64,9 @@ where
         drop(outcome);
         drop(charge);
         return render(terminal, drain);
+    }
+    if charge.is_none() {
+        bounds.record_limit_refusal(crate::metrics::Limit::ReadResponseBudget);
     }
     render_charged(outcome, drain, charge)
 }

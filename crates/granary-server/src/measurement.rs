@@ -28,5 +28,13 @@ fn nearest_rank(len: usize, percent: usize) -> Result<usize, &'static str> {
     usize::try_from(rank).map_err(|_| "invalid percentile")
 }
 
+/// Shows the result of a timing test. The subscriber lives only for this line,
+/// so it costs nothing while the test measures.
+#[cfg(test)]
+pub(crate) fn report_timing(result: &str) {
+    let subscriber = tracing_subscriber::fmt().with_test_writer().finish();
+    tracing::subscriber::with_default(subscriber, || tracing::info!("{result}"));
+}
+
 #[cfg(test)]
 mod tests;

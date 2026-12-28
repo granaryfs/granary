@@ -1,0 +1,8 @@
+# SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
+# SPDX-License-Identifier: AGPL-3.0-or-later
+granary_server_metrics_overflow{group="shield"} 0
+# HELP granary_server_shield_configured_bytes Effective shield byte caps by budget, zero for an unused cap.
+# TYPE granary_server_shield_configured_bytes gauge
+granary_server_shield_configured_bytes{budget="ceiling"} 3
+granary_server_shield_configured_bytes{budget="retain"} 2
+granary_server_shield_configured_bytes{budget="delivery_pin"} 1

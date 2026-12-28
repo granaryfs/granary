@@ -501,6 +501,8 @@ where
         if self.cause.is_none() {
             self.cause = Some(kind);
             self.watchdog.arm();
+            // Release the pre-readiness serving resources if startup was interrupted.
+            self.serve.take();
         }
         self.shutdown.send_replace(true);
         self.request_stop();

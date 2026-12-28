@@ -6,6 +6,8 @@ use crate::controls::tests::TestClock;
 use crate::controls::{ControlsConfig, PrincipalControls, WritePermit};
 use crate::enrollment::{EnrollmentReader, VerbOptions, attach, mint, revoke};
 use crate::loopback::{RequestIdShape, ResponseTuple, request_id_shapes};
+use crate::metrics::tests::{assert_limits, new_metrics};
+use crate::metrics::{Limit, MetricsMode};
 use crate::protected_dir::tests::{chmod, scratch};
 use granary_core::enrollment::{ClientSpkiDigest, PrincipalId, TenantName};
 use granary_core::secure_random::{EntropyUnavailable, SecureRandom};
@@ -247,8 +249,14 @@ async fn principal_rates_and_cap_are_independent() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "The ordered refusals share the same principal, allowance and body budget"
+)]
 async fn admission_refusals_follow_contract_order() {
-    let fx = Fx::new("controls-order");
+    let mut fx = Fx::new("controls-order");
+    let metrics = Arc::new(new_metrics(MetricsMode::Authority));
+    fx.service = fx.service.with_metrics(metrics.clone());
     let held = fx.fill_cap();
     let id = GrainId::of(b"meta");
     for path in [
@@ -347,6 +355,15 @@ async fn admission_refusals_follow_contract_order() {
         response.status(),
         400,
         "hint keeps its body-bound exception"
+    );
+    assert_limits(
+        &metrics,
+        &[
+            (Limit::PrincipalInFlight, 4),
+            (Limit::BodyBytes, 3),
+            (Limit::PrincipalByteRate, 1),
+            (Limit::WriteBodyBudget, 1),
+        ],
     );
 }
 
@@ -812,7 +829,9 @@ async fn a_write_without_progress_records_its_received_bytes() {
     const SENT: u64 = 5;
     let (capture, _writer, subscriber) = capturing();
     let _default = tracing::subscriber::set_default(subscriber);
-    let fx = Fx::new("controls-no-progress");
+    let mut fx = Fx::new("controls-no-progress");
+    let metrics = Arc::new(new_metrics(MetricsMode::Authority));
+    fx.service = fx.service.with_metrics(metrics.clone());
     // One frame, then silence.
     let body = super::upload_pace::Schedule::new(vec![(0, usize::try_from(SENT).unwrap())], false);
     let response = through(&fx.service, request(Method::PUT, ROOT, Some(DA), body)).await;
@@ -831,6 +850,7 @@ async fn a_write_without_progress_records_its_received_bytes() {
         rest.charge_bytes(1).is_err(),
         "the refused bytes stay debited"
     );
+    assert_limits(&metrics, &[(Limit::UploadProgress, 1)]);
 }
 
 // Raw zstd blocks make the fixture's exact wire size independent of the

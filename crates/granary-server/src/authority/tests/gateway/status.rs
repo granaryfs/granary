@@ -263,8 +263,30 @@ async fn status_terminal_overrides_snapshot() {
 
 #[tokio::test]
 async fn status_terminal_during_drain_releases_success() {
-    for fenced in [false, true] {
-        let (fx, _driver) = Fx::new(false, &[a()], &[]).await;
+    use crate::metrics::tests::{assert_limits, new_metrics, sample};
+    use crate::metrics::{Limit, MetricsMode};
+    use granary_net::accept::AcceptConfig;
+
+    for (fenced, budget_exhausted) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (mut fx, _driver) = Fx::new(false, &[a()], &[]).await;
+        let metrics = Arc::new(new_metrics(MetricsMode::Authority));
+        fx.service = fx.service.with_metrics(metrics.clone());
+        let budget = fx.service.read_budget();
+        let held = budget_exhausted.then(|| {
+            budget
+                .take(
+                    crate::adapter::READ_BODY_BUDGET_BYTES,
+                    crate::adapter::ReadKind::Small,
+                )
+                .unwrap()
+        });
+        let expected = if budget_exhausted {
+            status_bytes(fx.send(get(&a())).await, 503, Some("unavailable")).await;
+            &[(Limit::ReadResponseBudget, 1)][..]
+        } else {
+            &[]
+        };
+        assert_limits(&metrics, expected);
         for v in [a(), b()] {
             let polled = Arc::new(AtomicBool::new(false));
             let released = Arc::new(AtomicBool::new(false));
@@ -298,16 +320,25 @@ async fn status_terminal_during_drain_releases_success() {
                 Some(if fenced { "fenced" } else { "stopped" }),
             )
             .await;
-            assert!(
-                fx.service
-                    .read_budget()
-                    .take(
-                        crate::adapter::READ_BODY_BUDGET_BYTES,
-                        crate::adapter::ReadKind::Small
-                    )
-                    .is_some()
-            );
+            assert_limits(&metrics, expected);
         }
+        drop(held);
+        assert_eq!(budget.in_flight(), 0);
+        let text = metrics
+            .snapshot(fx.service.wire_bytes().metrics_sources(
+                &metrics,
+                &AcceptConfig::default(),
+                None,
+            ))
+            .render_prometheus()
+            .unwrap();
+        assert_eq!(
+            sample(
+                &text,
+                "requests_total{operation=\"volume_status\",result=\"failed\"}"
+            ),
+            2 + u64::from(budget_exhausted)
+        );
     }
 }
 

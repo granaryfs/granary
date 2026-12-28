@@ -290,6 +290,7 @@ fn serve_at_readiness(case: Readiness) -> Result<(), Box<dyn std::error::Error>>
         capture,
         allow_unauthenticated_writes: false,
         shield_wire_env: Some(wire_env),
+        export: None,
     }
     .run(
         shield,

@@ -41,6 +41,58 @@ mod s3;
 mod shield_config;
 use shield_config::{REQUIRED_SHIELD_PARAMETERS, shield_env};
 
+/// Samples shield counters from a real frame read with periodic logging still idle.
+#[test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "protected filesystem verification requires Linux"
+)]
+fn shipped_metrics_samples_a_shield_frame_read() -> Result<(), Box<dyn std::error::Error>> {
+    use super::metrics_fixture::{LISTEN, assert_series, provision_listener, scrape};
+    let fixture = ShippedShield::new("metrics-shield", None)?;
+    let (address, cert) = provision_listener(&fixture.key.with_file_name("metrics"))?;
+    for ceiling in [64 * 1024 * 1024, 128 * 1024 * 1024] {
+        let server = spawn_ready_server(
+            fixture
+                .command()
+                .env(LISTEN, address.to_string())
+                .env(ENV_SHIELD_CEILING_BYTES, ceiling.to_string()),
+            READY_BOUND,
+        )?;
+        let (path, range) = fixture.frame_target();
+        fixture.runtime.block_on(assert_frame_response(
+            server.addr,
+            &fixture.chain,
+            &path,
+            &range,
+            &fixture.frame.bytes,
+        ))?;
+        let text = fixture
+            .runtime
+            .block_on(scrape(address, &cert, READY_BOUND))?;
+        assert!(
+            text.contains("granary_server_shield_requests_total 1\n"),
+            "{text}"
+        );
+        assert_series(
+            &text,
+            granary_server::metrics::MetricsMode::Shield {
+                ceiling,
+                retain: 0,
+                delivery_pin: 0,
+            },
+            &[
+                release::VOLUME,
+                &path,
+                &fixture.frame.bin.digest_hex(),
+                FRAME_REQUEST_ID,
+            ],
+        );
+        assert_sigterm_drained(server.child, &server.log)?;
+    }
+    Ok(())
+}
+
 #[test]
 fn shipped_shield_refuses_invalid_mode_before_binding() -> std::io::Result<()> {
     let dir = scratch_dir("shipped-store-config-shield-refusal");
@@ -1053,8 +1105,13 @@ async fn frame_response(
     Ok(body)
 }
 
+const FRAME_REQUEST_ID: &str = "series-shield-frame-request";
+
+/// Builds an HTTP/1.1 frame request with a sentinel for the metrics leak check.
 fn frame_request(path: &str, range: &str) -> String {
-    format!("GET {path} HTTP/1.1\r\nHost: {HOST}\r\nRange: {range}\r\n\r\n")
+    format!(
+        "GET {path} HTTP/1.1\r\nHost: {HOST}\r\nRange: {range}\r\nGranary-Request-Id: {FRAME_REQUEST_ID}\r\n\r\n"
+    )
 }
 
 async fn s3_get(

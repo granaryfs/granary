@@ -51,7 +51,7 @@ use hyper::http::uri::{Authority, PathAndQuery, Scheme};
 use hyper::{HeaderMap, Uri};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -207,9 +207,17 @@ async fn tls_connect(
     let tcp = TcpStream::connect(addr)
         .await
         .unwrap_or_else(|e| panic!("tcp: {e}"));
+    tls_handshake(tcp, config).await
+}
+
+/// Negotiates TLS over the test's selected transport.
+async fn tls_handshake<IO: AsyncRead + AsyncWrite + Unpin>(
+    io: IO,
+    config: ClientConfig,
+) -> tokio_rustls::client::TlsStream<IO> {
     let name = ServerName::try_from(HOST).unwrap_or_else(|e| panic!("server name: {e}"));
     TlsConnector::from(Arc::new(config))
-        .connect(name, tcp)
+        .connect(name, io)
         .await
         .unwrap_or_else(|e| panic!("tls: {e}"))
 }
@@ -389,13 +397,7 @@ impl<R: RootStore + BinStore + 'static> Loopback<R> {
 
     async fn h2(&self) -> H2 {
         let stream = tls_connect(self.addr, client_config(&self.ca, ALPN_H2)).await;
-        let (send, connection) = h2::client::handshake(stream)
-            .await
-            .unwrap_or_else(|e| panic!("h2 handshake: {e}"));
-        let pump = spawn(async move {
-            let _ended = connection.await;
-        });
-        H2 { send, pump }
+        H2::over(stream).await
     }
 }
 
@@ -403,6 +405,102 @@ impl<R> Drop for Loopback<R> {
     fn drop(&mut self) {
         let _observed = self.shutdown.send(true);
         self.served.abort();
+    }
+}
+
+/// Counts each adapter request once across persistent HTTP/1.1 and HTTP/2.
+#[tokio::test]
+async fn request_metrics_shared_connection_counts_each_request() {
+    use crate::metrics::MetricsMode;
+    use crate::metrics::tests::{new_metrics, sample};
+    use tracing_subscriber::prelude::*;
+
+    /// Yields one in-memory connection to the production accept loop.
+    struct OneConnection(Option<DuplexStream>);
+
+    impl granary_net::accept::Listener for OneConnection {
+        type Io = DuplexStream;
+
+        async fn accept(&mut self) -> std::io::Result<Self::Io> {
+            if let Some(io) = self.0.take() {
+                Ok(io)
+            } else {
+                std::future::pending().await
+            }
+        }
+    }
+
+    for log in ["off", "info"] {
+        let subscriber =
+            tracing_subscriber::registry().with(tracing_subscriber::EnvFilter::new(log));
+        let _default = tracing::subscriber::set_default(subscriber);
+        for http2 in [false, true] {
+            let metrics = Arc::new(new_metrics(MetricsMode::Standalone));
+            let config = AcceptConfig {
+                observer: Some(metrics.clone()),
+                ..AcceptConfig::default()
+            };
+            let service = GrainService::new(Arc::new(FakeSeam::default()), "", TEST_WORKER_THREADS)
+                .with_metrics(metrics.clone());
+            let wire = service.wire_bytes();
+            let certs = mint();
+            let tls =
+                Arc::new(server_tls_config(vec![certs.leaf], certs.key, ClientAuth::None).unwrap());
+            let (peer, io) = tokio::io::duplex(16 * 1024);
+            let (shutdown, rx) = watch::channel(false);
+            let served = spawn(serve(
+                OneConnection(Some(io)),
+                tls,
+                service,
+                rx,
+                config.clone(),
+            ));
+            let peer = tls_handshake(
+                peer,
+                client_config(&certs.ca, if http2 { ALPN_H2 } else { ALPN_HTTP11 }),
+            )
+            .await;
+            let assert_counts = || {
+                let text = metrics
+                    .snapshot(wire.metrics_sources(&metrics, &config, None))
+                    .render_prometheus()
+                    .unwrap();
+                assert_eq!(sample(&text, "connections"), 1);
+                assert_eq!(
+                    sample(
+                        &text,
+                        "requests_total{operation=\"unknown\",result=\"refused\"}"
+                    ),
+                    3
+                );
+            };
+            if http2 {
+                let mut peer = H2::over(peer).await;
+                for _ in 0..3 {
+                    assert_eq!(peer.request("GET", "/absent", &[]).await.status, 404);
+                }
+                assert_counts();
+            } else {
+                let mut peer = RawH1 {
+                    stream: peer,
+                    buffered: Vec::new(),
+                };
+                for _ in 0..3 {
+                    assert_eq!(peer.get("/absent").await.status, 404);
+                }
+                assert_counts();
+            }
+            shutdown.send(true).unwrap();
+            assert_eq!(
+                timeout(GENEROUS, served).await.unwrap().unwrap().unwrap(),
+                ShutdownOutcome::Drained,
+            );
+            let text = metrics
+                .snapshot(wire.metrics_sources(&metrics, &config, None))
+                .render_prometheus()
+                .unwrap();
+            assert_eq!(sample(&text, "connections"), 0);
+        }
     }
 }
 
@@ -575,12 +673,12 @@ enum Ending {
     StillOpen,
 }
 
-struct RawH1 {
-    stream: tokio_rustls::client::TlsStream<TcpStream>,
+struct RawH1<IO = TcpStream> {
+    stream: tokio_rustls::client::TlsStream<IO>,
     buffered: Vec<u8>,
 }
 
-impl RawH1 {
+impl<IO: AsyncRead + AsyncWrite + Unpin> RawH1<IO> {
     async fn send(&mut self, bytes: &[u8]) {
         self.stream
             .write_all(bytes)
@@ -792,6 +890,17 @@ fn h2_uri(path: &str) -> Uri {
 }
 
 impl H2 {
+    /// Starts the client protocol driver on an established transport.
+    async fn over(io: impl AsyncRead + AsyncWrite + Unpin + Send + 'static) -> Self {
+        let (send, connection) = h2::client::handshake(io)
+            .await
+            .unwrap_or_else(|e| panic!("h2 handshake: {e}"));
+        let pump = spawn(async move {
+            let _ended = connection.await;
+        });
+        Self { send, pump }
+    }
+
     /// Open a stream WITHOUT ending it, handing back the response future
     /// and the send half.
     async fn open(

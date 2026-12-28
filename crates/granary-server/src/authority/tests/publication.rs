@@ -596,18 +596,7 @@ fn no_put_precedes_the_attestation() {
     let put = trace.find("put-root").unwrap();
     assert!(append < put, "the attestation precedes the PUT");
 
-    let dry = World::with_records(&a(), &decided, Faults::none());
-    dry.start(&[a()]);
-    // The attestation's record sync: the second step after the start.
-    let fail_at = dry.log.steps() + 1;
-    let sim = Sim::new();
-    let log = sim_log(&sim, LogFaults::just(LogFault::FailSync { at: fail_at }));
-    seed(
-        &log,
-        &a(),
-        log_bytes(&envelope(&a(), WORLD_EPOCH), &decided),
-    );
-    let world = World::over(sim, log, Faults::none());
+    let world = first_record_sync_failure(&decided);
     let (handle, driver) = world.start(&[a()]);
     let (end, _) = run_to_stop(0, handle, driver);
     assert!(matches!(end, RunEnd::Fenced(_)), "{end:?}");
@@ -1333,5 +1322,284 @@ fn restart_reads_cold_with_or_without_a_recovered_open_entry() {
         });
         assert_eq!(end, RunEnd::Stopped);
         assert_eq!(committed(&world.log, &a()), previous);
+    }
+}
+
+/// Counts a newly durable close, then replays it through a fresh authority.
+#[test]
+fn publication_metrics_record_durable_close_once_across_restart() {
+    use crate::metrics::MetricsMode;
+    use crate::metrics::tests::{new_metrics, sample, sources};
+
+    for log in ["off", "info"] {
+        let _default = crate::metrics::tests::set_log_filter(log);
+        for (variant, terminal) in [(1, "landed"), (2, "refused")] {
+            let candidate = good_root(&a(), 1, None, 1);
+            let world = World::with_records(&a(), &open_entry(&candidate), Faults::none());
+            world.plant(&a(), 1, &good_root(&a(), 1, None, variant));
+            let submission = submission(&a(), 1, &candidate);
+            let mut last = None;
+            for restart in [false, true] {
+                let metrics = Arc::new(new_metrics(MetricsMode::Authority));
+                let mut parts = parts_with(&world.log, world.store.clone(), 1);
+                parts.admission = parts.admission.with_metrics(metrics.clone());
+                let (handle, driver) = block(start(parts, boot(1), configs(&[a()]))).unwrap();
+                let submitted = submission.clone();
+                let (end, answer) = run_beside(0, driver, async move {
+                    let answer = settle(&handle, &submitted).await;
+                    handle.stop().await;
+                    answer
+                });
+                assert_eq!(end, RunEnd::Stopped);
+                assert!(matches!(
+                    (&answer, terminal),
+                    (Answer::Landed { .. }, "landed") | (Answer::Lost { .. }, "refused")
+                ));
+                if restart {
+                    assert_eq!(last.as_ref(), Some(&answer));
+                }
+                last = Some(answer);
+                let text = metrics.snapshot(sources()).render_prometheus().unwrap();
+                for label in ["landed", "refused"] {
+                    assert_eq!(
+                        sample(
+                            &text,
+                            &format!("publication_decisions_total{{result=\"{label}\"}}")
+                        ),
+                        u64::from(!restart && label == terminal),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Seeds a world whose first record append after startup fails at its record sync.
+fn first_record_sync_failure(records: &[Record]) -> World {
+    let volume = a();
+    let dry = World::with_records(&volume, records, Faults::none());
+    dry.start(std::slice::from_ref(&volume));
+    let at = dry.log.steps() + 1;
+    let sim = Sim::new();
+    let log = sim_log(&sim, LogFaults::just(LogFault::FailSync { at }));
+    seed(
+        &log,
+        &volume,
+        log_bytes(&envelope(&volume, WORLD_EPOCH), records),
+    );
+    World::over(sim, log, Faults::none())
+}
+
+/// Fences on a failed terminal append and leaves both durable decision counters at zero.
+#[test]
+fn publication_metrics_skip_failed_durable_close() {
+    use crate::metrics::MetricsMode;
+    use crate::metrics::tests::{new_metrics, sample, sources};
+
+    let candidate = good_root(&a(), 1, None, 1);
+    let records = open_entry(&candidate);
+    for variant in [1, 2] {
+        let world = first_record_sync_failure(&records);
+        world.plant(&a(), 1, &good_root(&a(), 1, None, variant));
+        let metrics = Arc::new(new_metrics(MetricsMode::Authority));
+        let mut parts = parts_with(&world.log, world.store.clone(), 1);
+        parts.admission = parts.admission.with_metrics(metrics.clone());
+        let (handle, driver) = block(start(parts, boot(1), configs(&[a()]))).unwrap();
+        let sub = submission(&a(), 1, &candidate);
+        let (end, answer) = run_beside(0, driver, async move {
+            let answer = settle(&handle, &sub).await;
+            handle.stop().await;
+            answer
+        });
+        assert_eq!(answer, Answer::Fenced);
+        assert_eq!(
+            end,
+            RunEnd::Fenced(Fence {
+                call: LogCall::Append,
+                volume: Some(a()),
+                cause: FenceCause::Failed(LogIoError::SyncFailed),
+            })
+        );
+        assert_eq!(committed(&world.log, &a()), records);
+        let text = metrics.snapshot(sources()).render_prometheus().unwrap();
+        for result in ["landed", "refused"] {
+            assert_eq!(
+                sample(
+                    &text,
+                    &format!("publication_decisions_total{{result=\"{result}\"}}")
+                ),
+                0,
+                "{result}"
+            );
+        }
+    }
+}
+
+/// Checks the metrics meaning of typed answers separately from durable terminal records.
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one exchange table covers the full typed answer domain"
+)]
+async fn metrics_publication_exchanges_and_decisions_are_independent() {
+    use crate::authority::content::ValidationError;
+
+    use crate::adapter::publication_reply;
+    use crate::authority::{HandleInner, Shared, worker::Request};
+    use crate::metrics::MetricsMode;
+    use crate::metrics::tests::{new_metrics, sample, sources};
+    use tokio::sync::{mpsc, watch};
+
+    let candidate = good_root(&a(), 1, None, 1);
+    let candidate_id = GrainId::of(&candidate);
+    let position = World::position(1);
+    let head = verified(1, &candidate);
+    for log in ["off", "info"] {
+        let _default = crate::metrics::tests::set_log_filter(log);
+        let metrics = new_metrics(MetricsMode::Authority);
+        let (send, mut inbox) = mpsc::channel(1);
+        let (_end, ended) = watch::channel(None);
+        let handle = AuthorityHandle {
+            inner: Arc::new(HandleInner {
+                shared: Arc::new(Shared::default()),
+                ended,
+                views: BTreeMap::new(),
+                inboxes: [(a(), send)].into(),
+                readback_places: BTreeMap::new(),
+            }),
+        };
+        let (_drain, mut draining) = watch::channel(false);
+        for answer in [
+            Answer::Landed {
+                receipt: Receipt {
+                    position,
+                    seq: 1,
+                    stored_id: candidate_id,
+                },
+                head: Some(head),
+            },
+            Answer::Lost {
+                position,
+                candidate_id,
+                occupant: GrainId::of(b"another candidate"),
+                head: Some(head),
+            },
+            Answer::StaleBase { head },
+            Answer::OperationBound(Bound::Open {
+                position,
+                candidate_id,
+            }),
+            epoch_reply(Some(head)),
+            Answer::InvalidCandidate(InvalidCandidate::TooLong),
+            Answer::NoLog,
+            Answer::VolumeDamaged,
+            Answer::Validation(ValidationError::MissingReference),
+            Answer::Validation(ValidationError::InvalidReference),
+            Answer::Validation(ValidationError::WorkLimit),
+            Answer::Validation(ValidationError::LengthLimit),
+            Answer::Accepted {
+                position,
+                candidate_id,
+            },
+            Answer::Open {
+                position,
+                candidate_id,
+            },
+            Answer::NotDecided {
+                position,
+                candidate_id,
+            },
+            Answer::Validation(ValidationError::Unavailable),
+            Answer::Fenced,
+            Answer::Stopped,
+        ] {
+            let mut exchange = pin!(publication_reply(
+                &handle,
+                submission(&a(), 1, &candidate),
+                &mut draining,
+                None,
+                Some(&metrics)
+            ));
+            let crate::race::Raced::Second(Some(Request::Submit { reply, .. })) =
+                crate::race::race(exchange.as_mut(), pin!(inbox.recv())).await
+            else {
+                panic!("missing worker handoff")
+            };
+            reply.send(answer.clone()).unwrap();
+            assert_eq!(exchange.await, (Some(answer), false));
+        }
+        assert_eq!(
+            publication_reply(
+                &handle,
+                submission(&b(), 1, &candidate),
+                &mut draining,
+                None,
+                Some(&metrics)
+            )
+            .await,
+            (Some(Answer::UnconfiguredVolume), false),
+        );
+        let reply = {
+            let mut exchange = pin!(publication_reply(
+                &handle,
+                submission(&a(), 1, &candidate),
+                &mut draining,
+                None,
+                Some(&metrics)
+            ));
+            let crate::race::Raced::Second(Some(Request::Submit { reply, .. })) =
+                crate::race::race(exchange.as_mut(), pin!(inbox.recv())).await
+            else {
+                panic!("missing worker handoff")
+            };
+            reply
+        };
+        assert!(
+            reply.is_closed(),
+            "the local exchange was dropped with the reply outstanding"
+        );
+
+        let text = metrics.snapshot(sources()).render_prometheus().unwrap();
+        for (result, total) in [
+            ("landed", 1),
+            ("refused", 11),
+            ("pending", 2),
+            ("unconfigured", 1),
+            ("indeterminate", 5),
+        ] {
+            assert_eq!(
+                sample(
+                    &text,
+                    &format!("publication_submissions_total{{result=\"{result}\"}}")
+                ),
+                total
+            );
+        }
+        for result in ["landed", "refused"] {
+            assert_eq!(
+                sample(
+                    &text,
+                    &format!("publication_decisions_total{{result=\"{result}\"}}")
+                ),
+                0
+            );
+        }
+
+        let record = decision_of(1, 1, &candidate);
+        metrics.record_publication_decision(record.body());
+        metrics.record_publication_decision(attestation(&record).body());
+        metrics.record_publication_decision(landed(&record).body());
+        let other = decision_of(1, 2, &good_root(&a(), 1, None, 2));
+        metrics.record_publication_decision(lost(&other, candidate_id).body());
+        let text = metrics.snapshot(sources()).render_prometheus().unwrap();
+        for result in ["landed", "refused"] {
+            assert_eq!(
+                sample(
+                    &text,
+                    &format!("publication_decisions_total{{result=\"{result}\"}}")
+                ),
+                1
+            );
+        }
     }
 }

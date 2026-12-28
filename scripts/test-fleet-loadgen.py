@@ -4,7 +4,7 @@
 """Socket-free regression tests for the loopback load generator."""
 
 import asyncio
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextlib import asynccontextmanager, contextmanager, redirect_stderr, redirect_stdout
 import csv
 import errno
 import hashlib
@@ -36,7 +36,7 @@ SPEC.loader.exec_module(loadgen)
 
 def load_args(**overrides):
     options = dict(endpoint="https://127.0.0.1:1", cacert="unused", digest="fixture",
-                   bin_bytes=10_000, range_bytes=100, seed=1, venue="test",
+                   bin_bytes=10_000, range_bytes=100, first_byte=0, seed=1, venue="test",
                    backend_delay_s=0, connections=1, rate=[20, 40],
                    duration_s=0.2, drain_s=1, rest_s=0,
                    lag_budget_s=0.05, stop_p99_s=8, stop_error_share=0.5,
@@ -159,6 +159,84 @@ class LoadTests(unittest.IsolatedAsyncioTestCase):
               patch.object(loadgen.Conn, "get_range", return_value=(206, 100)),
               redirect_stdout(io.StringIO())):
             yield
+
+    async def test_scrape_load_requires_complete_body(self):
+        body = b"granary_server_metrics_schema_version 1\n"
+        head = f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n\r\n".encode()
+        for reply, expected, stalled in (
+            (head + body, 0, False),
+            (head + body[:-1], 1, False),
+            (head.replace(b"200 OK", b"401 Unauthorized") + body, 1, False),
+            (head.replace(b"200 OK", b"401 Unauthorized") + body, 1, True),
+            (head.replace(b"\r\n\r\n", b"\r\nTransfer-Encoding: chunked\r\n\r\n") + body, 1, False),
+        ):
+            reader, writer = streams(reply)
+            writer.transport = SimpleNamespace(abort=lambda: None, pause_reading=lambda: None)
+            args = SimpleNamespace(endpoint="https://127.0.0.1:9843",
+                                   credentials_dir=Path("."), duration_s=1, stalled=stalled)
+            with (FakeClock().patched(),
+                  patch.object(loadgen, "tls_context"),
+                  patch.object(Path, "open", return_value=io.BytesIO(b"a" * 64 + b"\n")),
+                  patch.object(loadgen.socket, "socket"),
+                  patch.object(asyncio.get_running_loop(), "sock_connect", new_callable=AsyncMock),
+                  patch.object(asyncio, "open_connection", return_value=(reader, writer)),
+                  redirect_stdout(io.StringIO()) as output):
+                self.assertEqual(await loadgen.scrape_load(args), expected)
+            observations = [json.loads(line) for line in output.getvalue().splitlines()]
+            self.assertEqual(observations[0].get("scrape_load"), "ready" if expected == 0 else None)
+
+    async def test_stalled_scrape_holds_after_connect_timeout(self):
+        """A two-second handshake leaves the full five-second stalled hold available."""
+        clock = FakeClock()
+        preflight = True
+
+        @asynccontextmanager
+        async def timeout(seconds):
+            """Apply the deadline to the same fake time as the connect and hold."""
+            started = clock.now
+            yield
+            if clock.now - started > seconds:
+                raise TimeoutError
+
+        async def connect(*args, **kwargs):
+            """Spend two seconds handshaking TLS and return a mock stream."""
+            nonlocal preflight
+            if kwargs.get("ssl") and not preflight:
+                await clock.sleep(2)
+            preflight = False
+            body = b"granary_server_metrics_schema_version 1\n"
+            head = f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\n\r\n".encode()
+            reader, writer = streams(head + body)
+            writer.transport = SimpleNamespace(abort=lambda: None, pause_reading=lambda: None)
+            return reader, writer
+
+        async def gather(*workers):
+            """Give each worker an independent timeline after preflight."""
+            results = []
+            started = clock.now
+            for worker in workers:
+                clock.now = started
+                results.append(await worker)
+            return results
+
+        args = SimpleNamespace(endpoint="https://127.0.0.1:9843",
+                               credentials_dir=Path("."), duration_s=10, stalled=True)
+        with (clock.patched(), patch.object(loadgen, "tls_context"),
+              patch.object(asyncio, "gather", gather),
+              patch.object(Path, "open", return_value=io.BytesIO(b"a" * 64)),
+              patch.object(loadgen.socket, "socket"),
+              patch.object(asyncio.get_running_loop(), "sock_connect", new_callable=AsyncMock),
+              patch.object(asyncio, "open_connection", side_effect=connect),
+              patch.object(asyncio, "timeout", timeout),
+              redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(await loadgen.scrape_load(args), 0)
+        observations = [json.loads(line) for line in output.getvalue().splitlines()]
+        ready = {"scrape_load": "ready"}
+        self.assertEqual(observations.count(ready), 1)
+        self.assertEqual(observations[observations.index(ready) + 1], {"scrape_load": "holding"})
+        stalled = observations[observations.index(ready) + 2]
+        self.assertEqual(stalled["result"], "request_sent_without_reading")
+        self.assertAlmostEqual(stalled["end_s"] - stalled["start_s"], 7)
 
     @contextmanager
     def load_with_fake_clock(self, clock, *, sleep=None):
@@ -1154,6 +1232,7 @@ class ArgumentTests(unittest.TestCase):
         good = f"30 70 {digest}\n"
         cases = [(good, ("--wants=1",), "--wants"), (good, ("--seed=1",), "--seed"),
                  (good, ("--range-bytes=70",), "--range-bytes"),
+                 (good, ("--first-byte=30",), "--first-byte"),
                  ("", (), "no frames"), (None, (), "No such file"),
                  (good + good, (), "line 2"), (good + f"31 70 {digest}\n", (), "line 2"),
                  (f"0 0 {digest}\n", (), "line 1"), (f"-1 5 {digest}\n", (), "line 1"),
@@ -1187,6 +1266,27 @@ class ArgumentTests(unittest.TestCase):
             loadgen.main(["sweep", "--help"])
         self.assertEqual(exit_status.exception.code, 0)
         self.assertIn("sender_errors", output.getvalue())
+
+    def test_failed_sweep_writes_results_and_returns_failure(self):
+        """A successful probe followed by 503s or a stalled drain fails the command."""
+        for reply in (503, None, 206):
+            async def get_range(conn, path, first, length):
+                if reply is None:
+                    await asyncio.Future()
+                return reply, length if reply == 206 else 0
+
+            with self.subTest(reply=reply), tempfile.TemporaryDirectory() as scratch:
+                path = Path(scratch) / "sweep.json"
+                with (patch.object(loadgen, "check_readiness"), patch.object(loadgen, "tls_context"),
+                      patch.object(loadgen.Conn, "get_range", get_range), redirect_stdout(io.StringIO())):
+                    status = loadgen.main(["sweep", *self.LOAD_TARGET_ARGS, "--rate=20",
+                                           "--duration-s=0.2", "--drain-s=0.05", "--connections=1",
+                                           "--bin-bytes=100", "--range-bytes=100", "--json", str(path)])
+                row, = json.loads(path.read_text(encoding="utf-8"))
+                self.assertGreater(row["scheduled"], 0)
+                self.assertEqual(row["shed_503"], row["scheduled"] if reply == 503 else 0)
+                self.assertEqual(row["drain_timed_out"], reply is None)
+                self.assertEqual(status, 0 if reply == 206 else 1)
 
     def test_output_file_errors_preserve_other_outputs(self):
         for bad_option in ("json", "records"):
@@ -1290,9 +1390,128 @@ class ArgumentTests(unittest.TestCase):
                 except ValueError as exc:
                     self.fail(f"bad URL escaped validation: {exc}")
 
+    def test_scrape_load_refuses_non_loopback(self):
+        with (patch.object(loadgen, "tls_context") as tls,
+              self.assertRaisesRegex(SystemExit, "--endpoint.*loopback")):
+            loadgen.main(["scrape-load", "--endpoint", "https://192.0.2.1:9843"])
+        tls.assert_not_called()
+
+    def test_documented_prometheus_alerts(self):
+        """Check the guide's rules against idle, sustained and restarted traffic."""
+        promtool = shutil.which("promtool")
+        if promtool is None:
+            print("Prometheus alert tests skipped because promtool was not found on PATH.", file=sys.stderr)
+            self.skipTest("promtool was not found on PATH")
+        guide = Path(__file__).resolve().parent.parent / "docs/operating-the-server.md"
+        _, marker, block = guide.read_text().partition("<!-- granary-server alert rules -->")
+        self.assertTrue(marker)
+        _, fence, rest = block.partition("```yaml\n")
+        rules, end, _ = rest.partition("```")
+        self.assertTrue(fence and end and rules.strip())
+
+        slow = "0x17 0+30x14 0+30x12"
+        inputs = [dict(series='granary_server_metrics_incarnation{word="0"}', values="1x45")]
+        for operation, requests, fast, failed in (
+            ("idle", "0x45", "0x45", "0x45"),
+            ("slow", slow, "0x45", "0x45"),
+            ("failed", slow, slow, slow),
+        ):
+            labels = f'operation="{operation}"'
+            for limit, values in (("0.1", fast), ("1", requests), ("+Inf", requests)):
+                inputs.append(dict(series=f'granary_server_request_duration_seconds_bucket'
+                                         f'{{{labels},le="{limit}"}}', values=values))
+            for result, values in (("ok", "0x45" if operation == "failed" else requests),
+                                   ("failed", failed)):
+                inputs.append(dict(series=f'granary_server_requests_total'
+                                         f'{{{labels},result="{result}"}}', values=values))
+
+        checks = []
+        for minute in (15, 26, 40):
+            for operation, alert, summary in (
+                ("slow", "GranaryServerSlowRequests", "An operation exceeds the p99 latency limit"),
+                ("failed", "GranaryServerFailedRequests", "An operation exceeds the failed-request share limit"),
+            ):
+                expected = [] if minute == 15 else [
+                    dict(exp_labels=dict(operation=operation), exp_annotations=dict(summary=summary))
+                ]
+                checks.append(dict(eval_time=f"{minute}m", alertname=alert, exp_alerts=expected))
+
+        target = dict(job="granary-server", instance="test")
+        down = dict(exp_labels=target, exp_annotations=dict(
+            summary="Prometheus has been unable to scrape the exporter for 30 seconds"))
+        target_checks = [
+            dict(eval_time=f"{second}s", alertname="GranaryServerTargetDown",
+                 exp_alerts=[down] if second == 45 else [])
+            for second in (15, 30, 45, 60)
+        ]
+
+        shared = dict(job="granary-server", instance="127.0.0.1:9843", granary_mode="standalone")
+        hosts = []
+        for host, family_count, incarnation in (("one", 416, "1x10"), ("two", 415, "1x3 2x6")):
+            labels = ",".join(f'{name}="{value}"' for name, value in shared.items())
+            labels += f',granary_host="{host}"'
+            hosts.extend([
+                dict(series=f'up{{{labels}}}', values="1x10"),
+                dict(series=f'granary_server_metrics_schema_version{{{labels}}}', values="1x10"),
+                dict(series=f'granary_server_metrics_incarnation{{{labels},word="0"}}', values=incarnation),
+                dict(series=f'granary_server_limit_refusals_total{{{labels},limit="read_permit"}}',
+                     values="0+20x10"),
+            ])
+            # The catalogue also includes the incarnation and refusal series above.
+            hosts.extend(dict(series=f'granary_server_example_{index}{{{labels}}}', values="0x10")
+                         for index in range(family_count - 2))
+        host_checks = [
+            dict(eval_time="7m", alertname="GranaryServerCatalogueIncomplete", exp_alerts=[
+                dict(exp_labels=dict(shared, granary_host="two"), exp_annotations=dict(
+                    summary="The exporter is reachable but its v1 census differs from the selected mode"))
+            ]),
+            dict(eval_time="7m", alertname="GranaryServerLimitRefusals", exp_alerts=[
+                dict(exp_labels=dict(shared, granary_host="one", limit="read_permit"), exp_annotations=dict(
+                    summary="A data or authority limit is repeatedly refusing work"))
+            ]),
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            (directory / "rules.yml").write_text(rules)
+            (directory / "alerts.yml").write_text(json.dumps(dict(
+                rule_files=["rules.yml"],
+                evaluation_interval="15s",
+                tests=[
+                    dict(interval="1m", input_series=inputs, alert_rule_test=checks),
+                    dict(interval="15s", alert_rule_test=target_checks, input_series=[
+                        dict(series='up{job="granary-server",instance="test"}', values="1 0 0 0 1")
+                    ]),
+                    dict(interval="1m", alert_rule_test=host_checks, input_series=hosts),
+                ],
+            )))
+            for args in (("check", "rules", "rules.yml"), ("test", "rules", "alerts.yml")):
+                result = subprocess.run([promtool, *args], cwd=directory, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_last_offset_is_reachable(self):
         rng = random.Random(1)
         self.assertEqual({loadgen.offsets(rng, 101, 100) for _ in range(20)}, {0, 1})
+
+    def test_bin_frame_finds_the_first_bounded_extent(self):
+        """Use the index even when the first frame is too large for this workload."""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "bin"
+            first, second = 118_001, 500
+            offset = 14 + 2 * 45
+            index = b"".join(b"\0" * 33 + start.to_bytes(8, "big") + size.to_bytes(4, "big")
+                             for start, size in ((offset, first), (offset + first, second)))
+            packed = b"GRANARY\0\x05\x01\0\0\0\x02" + index + bytes(first + second)
+            path.write_bytes(packed)
+            self.assertEqual(loadgen.bin_frame(path), (offset + first, second))
+            path.write_bytes(packed[:-1])
+            with self.assertRaisesRegex(ValueError, "invalid GranaryFS bin index"):
+                loadgen.bin_frame(path)
+
+    def test_exact_shield_frame_for_sweep_and_fetchers(self):
+        args = load_args(bin_bytes=118, first_byte=17, range_bytes=101)
+        self.assertEqual(loadgen.offsets(random.Random(1), 118, 101, 17), 17)
+        self.assertEqual(loadgen.fetcher_plan(args), ([loadgen.Want(17, 101, None)], 1))
 
     def test_invalid_arguments_are_refused_before_network_work(self):
         common = [*self.LOAD_TARGET_ARGS, "--bin-bytes=10000", "--range-bytes=100"]

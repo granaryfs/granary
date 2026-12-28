@@ -5,12 +5,12 @@
 
 use std::ffi::OsString;
 use std::fs::OpenOptions;
-use std::io::{self, Read};
+use std::io;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
 use granary_client::{FailureClass, OperationKind, op_failed};
-use granary_net::metrics_listener::{Configuration, Endpoint};
+use granary_net::metrics_listener::{Configuration, Endpoint, read_bounded};
 
 const FILE_CAP: u64 = 65_536;
 
@@ -126,18 +126,13 @@ fn read_configuration(
         refused(match error {
             ConfigurationError::Address => "invalid metrics listener address",
             ConfigurationError::Token => "invalid metrics token file",
-            ConfigurationError::Tls => "invalid metrics tls certificate or private key",
+            ConfigurationError::Tls
+            | ConfigurationError::Certificate
+            | ConfigurationError::Key
+            | ConfigurationError::KeyMismatch
+            | ConfigurationError::IpSan => "invalid metrics tls certificate or private key",
         })
     })
-}
-
-fn read_bounded(file: impl Read, cap: u64) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    file.take(cap + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > cap {
-        return Err(io::ErrorKind::InvalidData.into());
-    }
-    Ok(bytes)
 }
 
 #[cfg(any(target_os = "linux", test))]

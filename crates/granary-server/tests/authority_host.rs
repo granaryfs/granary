@@ -31,6 +31,10 @@ mod listener;
 // Registered once here, because `publish_restart` includes the probe too.
 #[path = "process/listener/tests.rs"]
 mod listener_tests;
+#[path = "authority_host/metrics_bench.rs"]
+mod metrics_bench;
+#[path = "fixtures/metrics.rs"]
+mod metrics_fixture;
 #[path = "process/output.rs"]
 mod output;
 mod process;
@@ -42,8 +46,11 @@ mod scratch;
 mod signal;
 #[path = "authority_host/support.rs"]
 mod support;
+#[path = "support/tls.rs"]
+mod tls;
 use granary_core::runmarker::RunMarker;
 use granary_net::accept::SHUTDOWN_DEADLINE;
+use granary_net::alpn::ALPN_HTTP11;
 use granary_server::{EXIT_DEADLINE_EXPIRED, EXIT_DRAINED, EXIT_FENCED, EXIT_STARTUP_FAILED};
 use granary_store::testkit::sign_root;
 use output::CommandExt as _;
@@ -54,6 +61,106 @@ use tokio::io::AsyncWriteExt as _;
 // A five-second scheduling tolerance is separate from the shipped ten-second
 // budget. No test sets or overrides the host's shutdown budget.
 const EXIT_BOUND: Duration = Duration::from_secs(15);
+
+/// Serves data and publication series through the authority binary's own exporter.
+#[tokio::test]
+#[cfg_attr(
+    not(target_os = "linux"),
+    ignore = "production authority boot identity requires Linux"
+)]
+async fn shipped_metrics_samples_authority_requests() {
+    use metrics_fixture::{
+        STOP_BOUND, assert_peer_held, assert_series, assert_signal_met_held_peers, hold_peer,
+        scrape,
+    };
+    let fx = Fixture::new(0);
+    let (mut command, address, cert) = fx.metrics_command();
+    let mut process = Process::spawn(&mut command);
+    let addr = process.ready().await;
+    for (cred, volume, id) in [
+        (&fx.peer, "alpha", "series-publisher-request"),
+        (
+            &fx.other,
+            "series-unknown-authority-volume",
+            "series-other-request",
+        ),
+    ] {
+        let mut peer = fx.connect(addr, Some(cred)).await;
+        let response = peer
+            .request(
+                "GET",
+                &format!("/volume/{volume}/max-seq"),
+                &[("Granary-Request-Id", id.as_bytes())],
+                &[],
+            )
+            .await;
+        assert_eq!(response.status, 404);
+    }
+    let candidate = fx.candidate().await;
+    let mut writer = fx.connect(addr, Some(&fx.peer)).await;
+    assert!(candidate.seed(&mut writer).await > 0);
+    let operation = "543abcde98765432";
+    let publication_id = "series-publication-request";
+    let response = writer
+        .request(
+            "POST",
+            "/volume/alpha/publish",
+            &[
+                ("granary-epoch", EPOCH.as_bytes()),
+                ("granary-operation", operation.as_bytes()),
+                ("granary-request-id", publication_id.as_bytes()),
+            ],
+            &candidate.root,
+        )
+        .await;
+    let result = match response.status {
+        200 => "landed",
+        202 => "pending",
+        _ => panic!("publication failed: {response:?}"),
+    };
+    let text = scrape(address, &cert, WAIT).await.unwrap();
+    let submission =
+        format!("granary_server_publication_submissions_total{{result=\"{result}\"}} 1");
+    assert!(text.lines().any(|line| line == submission), "{text}");
+    let missing = text
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix(
+                "granary_server_storage_calls_total{operation=\"max_seq\",result=\"missing\"} ",
+            )
+        })
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    // The background check of a volume can add calls to those of the two requests.
+    assert!(missing >= 2, "{text}");
+    assert!(
+        text.lines().any(|line| line
+            == "granary_server_requests_total{operation=\"max_seq\",result=\"refused\"} 2"),
+        "{text}"
+    );
+    assert_series(
+        &text,
+        granary_server::metrics::MetricsMode::Authority,
+        &[
+            "alpha",
+            "series-unknown-authority-volume",
+            "series-publisher-request",
+            "series-other-request",
+            operation,
+            publication_id,
+            &granary_core::hash::GrainId::of(&candidate.root).digest_hex(),
+            &fx.peer.digest().to_string(),
+            &fx.other.digest().to_string(),
+        ],
+    );
+    let opened = std::time::Instant::now();
+    let mut held = hold_peer(address, &cert).await.unwrap();
+    assert_peer_held(&mut held);
+    process.signal("TERM");
+    assert_signal_met_held_peers(opened);
+    process.exit(EXIT_DRAINED, STOP_BOUND).await;
+}
 
 fn assert_refusal(process: &Process, reasons: &[&str]) {
     let stderr = process.output();
@@ -232,9 +339,16 @@ async fn directory_lost_before_the_grant_walk_refuses_before_the_engine_starts()
     ignore = "production authority boot identity requires Linux"
 )]
 async fn hung_flush_keeps_http_live_and_exits_without_runtime_destruction() {
+    use tokio::io::AsyncReadExt as _;
+
     let fx = Fixture::new(0);
     let candidate = fx.candidate().await;
-    let mut cmd = fx.command();
+    let (mut cmd, metrics) = if fx.accept_unsupported {
+        (fx.command(), None)
+    } else {
+        let (command, address, cert) = fx.metrics_command();
+        (command, Some((address, cert)))
+    };
     fx.plan(&mut cmd, "HostLogAppend", 1, false);
     cmd.env("GRANARY_TEST_HOST_WORKER", "hold");
     let mut process = Process::spawn(&mut cmd);
@@ -246,7 +360,36 @@ async fn hung_flush_keeps_http_live_and_exits_without_runtime_destruction() {
     peer.submit(&candidate.root).await;
     fx.reached("REACHED HostLogAppend 1").await;
     fx.read(addr).await; // A 200 response while the actual log thread is blocked.
+    let monitoring = if let Some((address, cert)) = metrics {
+        Some(
+            tokio::time::timeout(
+                WAIT,
+                tls::connect(address, &tls::connector(&cert, ALPN_HTTP11)),
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+        )
+    } else {
+        None
+    };
     process.signal("TERM");
+    if let Some(mut monitoring) = monitoring {
+        // The exporter cancels before the independently held log forces process exit.
+        // Two seconds is below both the connection lifetime and the shutdown budget.
+        let close = tokio::time::timeout(Duration::from_secs(2), monitoring.read(&mut [0; 1]))
+            .await
+            .unwrap();
+        assert!(
+            matches!(close, Ok(0))
+                || close.is_err_and(|error| matches!(
+                    error.kind(),
+                    std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+                )),
+            "expected the monitoring peer to close on shutdown"
+        );
+        assert!(process.child.try_wait().unwrap().is_none());
+    }
     process
         .exit(
             EXIT_DEADLINE_EXPIRED,

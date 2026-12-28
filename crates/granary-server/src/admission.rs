@@ -356,6 +356,8 @@ impl Operation<'_> {
         self.kind().name()
     }
 
+    /// Returns the closed diagnostic identity of this operation.
+    #[must_use]
     pub(crate) const fn kind(&self) -> OperationKind {
         match self {
             Self::Intent { operation, .. } => match operation {
@@ -379,24 +381,60 @@ impl Operation<'_> {
     }
 }
 
-/// The operation set and its single mapping to closed diagnostic names.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum OperationKind {
-    IntentRegister,
-    IntentRelease,
-    IntentOwnership,
-    IntentReadback,
-    Publish,
-    VolumeStatus,
-    PutBin,
-    GetBinRange,
-    PutMeta,
-    GetMeta,
-    PutRoot,
-    GetRoot,
-    MaxSeq,
-    ReadHint,
-    WriteHint,
+// Keep the exhaustive operation domain and its diagnostic names in one list.
+macro_rules! operation_kinds {
+    ($($(#[$doc:meta])* $kind:ident => $name:expr),+ $(,)?) => {
+        /// An admitted operation's closed diagnostic identity.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(crate) enum OperationKind {
+            $($(#[$doc])* $kind),+
+        }
+
+        impl OperationKind {
+            pub(crate) const ALL: &'static [Self] = &[$(Self::$kind),+];
+
+            /// The fixed diagnostic name of this operation.
+            #[must_use]
+            pub(crate) const fn name(self) -> &'static str {
+                match self {
+                    $(Self::$kind => $name),+
+                }
+            }
+        }
+    };
+}
+
+operation_kinds! {
+    /// Register an intent.
+    IntentRegister => crate::authority::IntentOperation::Register.kind(),
+    /// Release an intent.
+    IntentRelease => crate::authority::IntentOperation::Release.kind(),
+    /// Acquire or conditionally transfer intent ownership.
+    IntentOwnership => crate::authority::IntentOperation::Ownership.kind(),
+    /// Read back a registered intent.
+    IntentReadback => crate::authority::IntentOperation::Readback.kind(),
+    /// Submit a publication.
+    Publish => "publish",
+    /// Read a volume's status.
+    VolumeStatus => "volume_status",
+    /// Store a bin.
+    PutBin => "put_bin",
+    /// Read a bin range.
+    GetBinRange => "get_bin_range",
+    /// Store metadata.
+    PutMeta => "put_meta",
+    /// Read metadata.
+    GetMeta => "get_meta",
+    /// Store a root.
+    PutRoot => "put_root",
+    /// Read a root.
+    GetRoot => "get_root",
+    /// Read the highest root sequence.
+    MaxSeq => "max_seq",
+    /// Read a hint.
+    ReadHint => "read_hint",
+    /// Write a hint.
+    WriteHint => "write_hint",
 }
 
 impl OperationKind {
@@ -412,26 +450,6 @@ impl OperationKind {
     ];
 
     pub(crate) const AUTHENTICATED_READS: [Self; 1] = [Self::IntentReadback];
-
-    pub(crate) const fn name(self) -> &'static str {
-        match self {
-            Self::IntentRegister => "intent_register",
-            Self::IntentRelease => "intent_release",
-            Self::IntentOwnership => "intent_ownership",
-            Self::IntentReadback => "intent_readback",
-            Self::Publish => "publish",
-            Self::VolumeStatus => "volume_status",
-            Self::PutBin => "put_bin",
-            Self::GetBinRange => "get_bin_range",
-            Self::PutMeta => "put_meta",
-            Self::GetMeta => "get_meta",
-            Self::PutRoot => "put_root",
-            Self::GetRoot => "get_root",
-            Self::MaxSeq => "max_seq",
-            Self::ReadHint => "read_hint",
-            Self::WriteHint => "write_hint",
-        }
-    }
 }
 
 /// A request that passed target, method, conditional and range admission.

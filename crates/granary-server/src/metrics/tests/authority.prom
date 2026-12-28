@@ -1,0 +1,14 @@
+# SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
+# SPDX-License-Identifier: AGPL-3.0-or-later
+granary_server_metrics_overflow{group="publication"} 0
+# HELP granary_server_publication_submissions_total Authority submission exchanges by observed result.
+# TYPE granary_server_publication_submissions_total counter
+granary_server_publication_submissions_total{result="landed"} 0
+granary_server_publication_submissions_total{result="refused"} 0
+granary_server_publication_submissions_total{result="pending"} 0
+granary_server_publication_submissions_total{result="unconfigured"} 0
+granary_server_publication_submissions_total{result="indeterminate"} 0
+# HELP granary_server_publication_decisions_total New durable terminal publication decisions by result.
+# TYPE granary_server_publication_decisions_total counter
+granary_server_publication_decisions_total{result="landed"} 0
+granary_server_publication_decisions_total{result="refused"} 0

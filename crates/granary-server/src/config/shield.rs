@@ -70,7 +70,8 @@ const RETAIN_MAX_ENTRIES: usize = 4_096;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const VERIFICATION_RETRIES: u8 = 0;
 
-/// The origin backend used by the shipped standalone shield.
+/// The origin backend of a standalone shield, without the counting layer that
+/// the server puts around it.
 pub type ShieldOrigin = GranaryStore<Arc<dyn ObjectStore>>;
 
 /// A read-only server's shield policy and signed release pin.
@@ -84,9 +85,27 @@ pub struct Shield {
     delivery_pin_cap: u64,
     max_work: u64,
     limits: ShieldConfig,
+    metrics: bool,
 }
 
 impl Shield {
+    /// Returns the effective shield caps exposed by server metrics.
+    #[must_use]
+    pub const fn metrics_mode(&self) -> crate::metrics::MetricsMode {
+        crate::metrics::MetricsMode::Shield {
+            ceiling: self.ceiling_bytes,
+            retain: self.limits.retain_max_bytes,
+            delivery_pin: self.delivery_pin_cap,
+        }
+    }
+
+    /// Enables metrics occupancy tracking when the server has a recorder.
+    #[must_use]
+    pub fn with_metrics(mut self, enabled: bool) -> Self {
+        self.metrics = enabled;
+        self
+    }
+
     /// Validate the signed release and eligibility before admitting traffic.
     ///
     /// Call from outside the active, multi-threaded runtime with I/O and
@@ -101,12 +120,12 @@ impl Shield {
     /// # Panics
     /// Panics if called from an asynchronous Tokio runtime context or if
     /// `runtime` has no time driver.
-    pub fn build(
+    pub fn build<B: BinStore + RootStore + 'static>(
         self,
         runtime: &Runtime,
-        origin: ShieldOrigin,
+        origin: B,
         shutdown: Pin<&mut impl Future<Output = ()>>,
-    ) -> Result<Option<ShieldedStore<ShieldOrigin>>, String> {
+    ) -> Result<Option<ShieldedStore<B>>, String> {
         let Some((config, store)) = wait_for_verification(
             runtime,
             STARTUP_TIMEOUT,
@@ -147,6 +166,7 @@ impl Shield {
         origin: B,
     ) -> Result<ShieldedStore<B>, String> {
         ShieldedStore::builder(origin, self.limits)
+            .metrics(self.metrics)
             .memory_ceiling(self.ceiling_bytes)
             .delivery_pin_cap(self.delivery_pin_cap)
             .build_verified_pinned(
@@ -296,6 +316,7 @@ fn parse(
         ceiling_bytes,
         delivery_pin_cap,
         max_work,
+        metrics: false,
         limits: ShieldConfig {
             mode,
             max_extent: FRAME_COMP_MAX,

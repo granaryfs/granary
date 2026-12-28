@@ -11,6 +11,11 @@ use granary_core::{
     binstore::BinStore as _,
     hash::{DIGEST_LEN, GrainId},
 };
+use granary_server::config::shield::ShieldOrigin;
+use granary_server::metrics::{
+    MetricsMode, MetricsSources, ObservedStore, ServerMetrics, ShieldMetrics,
+};
+use granary_sim::secure_random::SeededSecureRandom;
 use granary_store::crypto::TrustedKeys;
 use granary_store::shield::{DeliveryPin, ShieldConfig, ShieldMode, ShieldStats};
 use object_store::limit::LimitStore;
@@ -75,6 +80,7 @@ async fn shield_stats_reports_every_ten_seconds_and_skips_missed_ticks() {
         ShieldOrigin::new(Arc::new(InMemory::new())),
         config(ShieldMode::PassThrough),
     ));
+    assert!(store.metrics_stats().is_none());
     let reports = Samples::default();
     let subscriber = tracing_subscriber::registry().with(Reports(reports.clone()));
     let _default = tracing::subscriber::set_default(subscriber);
@@ -124,6 +130,131 @@ async fn shield_stats_reports_completed_collapse_at_info() -> Result<(), Box<dyn
     assert_eq!(follower.await?, data);
 
     assert_info_report(store.clone(), &[("collapsed", 1)]).await;
+    Ok(())
+}
+
+/// Supplies zero data-source values for a shield-only sample.
+fn sources(shield: &ShieldMetrics) -> MetricsSources<'_> {
+    MetricsSources {
+        request_bytes: Some(0),
+        response_bytes_produced: Some(0),
+        connections: 0,
+        connection_limit: 0,
+        shield: Some(shield),
+    }
+}
+
+/// Samples live occupancy through a fill, a dropped follower, and an eviction.
+#[tokio::test(start_paused = true)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one shield and recorder track occupancy through the whole fill and eviction sequence"
+)]
+async fn shield_metrics_sample_miss_join_hit_and_direct_read()
+-> Result<(), Box<dyn std::error::Error>> {
+    for log in ["off", "info"] {
+        let subscriber =
+            tracing_subscriber::registry().with(tracing_subscriber::EnvFilter::new(log));
+        let _default = tracing::subscriber::set_default(subscriber);
+        let metrics = Arc::new(ServerMetrics::new(
+            MetricsMode::Shield {
+                ceiling: 7,
+                retain: 7,
+                delivery_pin: 0,
+            },
+            &mut SeededSecureRandom::for_incarnation(543, 0),
+        )?);
+        let origin = Arc::new(LimitStore::new(InMemory::new(), 1));
+        let observed = ObservedStore::new(ShieldOrigin::new(origin.clone()), Some(metrics.clone()));
+        let store = ShieldedStore::builder(
+            observed,
+            ShieldConfig {
+                max_extent: 5,
+                retain_max_bytes: 7,
+                retain_max_entries: 1,
+                ..config(ShieldMode::Retain)
+            },
+        )
+        .memory_ceiling(7)
+        .metrics(true)
+        .build();
+        let data = b"frame-data";
+        let id = GrainId::of(data);
+        store.put_bin(id.digest(), data.to_vec()).await?;
+        let gate = Path::from("held-read");
+        origin.put(&gate, b"gate".as_slice().into()).await?;
+        let held = origin.get(&gate).await?;
+        let mut leader = pin!(store.get_bin_range(id.digest(), 0, 5));
+        let mut follower = pin!(store.get_bin_range(id.digest(), 0, 5));
+        park([leader.as_mut(), follower.as_mut()]).await;
+
+        let mut shield = ShieldMetrics::default();
+        let mut check = |lines: &[&str]| {
+            shield.sample(&store);
+            let text = metrics
+                .snapshot(sources(&shield))
+                .render_prometheus()
+                .unwrap();
+            for &line in lines {
+                assert!(
+                    text.lines()
+                        .any(|row| row.strip_prefix("granary_server_") == Some(line)),
+                    "{line}"
+                );
+            }
+        };
+        check(&[
+            "shield_requests_total 2",
+            "shield_origin_reads_total 1",
+            "shield_active_fills 1",
+            "shield_active_waiters 1",
+        ]);
+        drop(held);
+        assert_eq!(leader.await?, &data[..5]);
+        assert_eq!(follower.await?, &data[..5]);
+        assert_eq!(store.get_bin_range(id.digest(), 0, 5).await?, &data[..5]);
+        assert_eq!(store.get_bin_range(id.digest(), 0, 10).await?, data);
+        check(&[
+            "shield_requests_total 4",
+            "shield_origin_reads_total 2",
+            "shield_hits_total 1",
+            "shield_collapsed_total 1",
+            "shield_active_fills 0",
+            "shield_active_waiters 0",
+            "shield_resident_entries 1",
+            "shield_resident_bytes 5",
+            "storage_calls_total{operation=\"get_bin_range\",result=\"ok\"} 2",
+        ]);
+
+        // The new reservation evicts the five-byte entry before the origin can answer.
+        let held = origin.get(&gate).await?;
+        let mut leader = pin!(store.get_bin_range(id.digest(), 5, 3));
+        let mut follower = Box::pin(store.get_bin_range(id.digest(), 5, 3));
+        park([leader.as_mut(), follower.as_mut()]).await;
+        check(&[
+            "shield_evictions_total 1",
+            "shield_active_fills 1",
+            "shield_active_waiters 1",
+            "shield_resident_entries 0",
+            "shield_resident_bytes 0",
+        ]);
+        drop(follower);
+        check(&[
+            "shield_collapsed_total 1",
+            "shield_active_fills 1",
+            "shield_active_waiters 0",
+            "shield_resident_entries 0",
+            "shield_resident_bytes 0",
+        ]);
+        drop(held);
+        assert_eq!(leader.await?, &data[5..8]);
+        check(&[
+            "shield_active_fills 0",
+            "shield_active_waiters 0",
+            "shield_resident_entries 1",
+            "shield_resident_bytes 3",
+        ]);
+    }
     Ok(())
 }
 
@@ -217,6 +348,45 @@ async fn shield_stats_reports_fill_rejection_eviction_and_budget_bypass_at_info(
     Ok(())
 }
 
+// Prometheus series suffixes paired with their source stats fields.
+const SHIELD_METRIC_FIELDS: [(&str, &str); 19] = [
+    ("requests_total", "requests"),
+    ("origin_reads_total", "origin_reads"),
+    ("hits_total", "hits"),
+    ("collapsed_total", "collapsed"),
+    ("fills_total", "fills"),
+    ("evictions_total", "evictions"),
+    (
+        "delivery_cap_fallback_copies_total",
+        "delivery_cap_fallback_copies",
+    ),
+    (
+        "fill_verifications_total{result=\"verified\"}",
+        "verified_fills",
+    ),
+    (
+        "fill_verifications_total{result=\"rejected\"}",
+        "rejected_fills",
+    ),
+    (
+        "budget_bypasses_total{reason=\"fill_reservation\"}",
+        "fill_reservation_denied",
+    ),
+    (
+        "budget_bypasses_total{reason=\"decode_scratch\"}",
+        "decode_scratch_denied",
+    ),
+    ("copied_out_bytes_total", "copied_out_bytes"),
+    ("native_bytes_total", "native_bytes"),
+    ("active_fills", "active_fills"),
+    ("active_waiters", "active_waiters"),
+    ("resident_entries", "resident_entries"),
+    ("resident_bytes", "resident_bytes"),
+    ("charged_bytes", "charged_bytes"),
+    ("delivery_pinned_bytes", "delivery_pinned_bytes"),
+];
+
+/// Checks both exporters against real snapshots which distinguish every field.
 #[tokio::test(start_paused = true)]
 async fn shield_stats_reports_every_field_as_sampled() -> Result<(), Box<dyn std::error::Error>> {
     let mut reports = Vec::new();
@@ -254,19 +424,59 @@ async fn shield_stats_reports_every_field_as_sampled() -> Result<(), Box<dyn std
     let origin = Arc::new(InMemory::new());
     let seeded = release::seed(origin.clone(), dir.path()).await?;
     let verification = verification_scenario(origin, seeded).await?;
-    reports.push(assert_report_matches_stats(&verification).await);
+    let verification = assert_report_matches_stats(&verification).await;
 
+    let metrics = ServerMetrics::new(
+        MetricsMode::Shield {
+            ceiling: 250,
+            retain: 1024,
+            delivery_pin: 100,
+        },
+        &mut SeededSecureRandom::for_incarnation(543, 0),
+    )?;
+    for series in [reports.as_slice(), std::slice::from_ref(&verification)] {
+        let mut shield = ShieldMetrics::default();
+        for (stats, report) in series {
+            shield.record(stats);
+            let text = metrics.snapshot(sources(&shield)).render_prometheus()?;
+            for (series, field) in SHIELD_METRIC_FIELDS {
+                let expected = format!("granary_server_shield_{series} {}", report[field]);
+                assert!(
+                    text.lines().any(|line| line == expected),
+                    "missing {expected}"
+                );
+            }
+        }
+    }
+    reports.push(verification);
     // Each field moves, and no two hold the same value in every report, so
     // the event cannot carry one field's value under another's name.
     let fields: Vec<_> = stats_fields(&ShieldStats::default()).into_keys().collect();
+    // Prometheus reports the two budget refusal reasons and the current gauges.
+    // The aggregate bypass count and high-water marks appear in tracing.
+    let log_only = [
+        "bypass_budget_full",
+        "peak_charged_bytes",
+        "peak_delivery_pinned_bytes",
+    ];
+    assert_eq!(
+        SHIELD_METRIC_FIELDS
+            .into_iter()
+            .map(|(_, field)| field)
+            .chain(log_only)
+            .collect::<std::collections::BTreeSet<_>>(),
+        fields.iter().map(String::as_str).collect(),
+    );
     for (index, field) in fields.iter().enumerate() {
         assert!(
-            reports.iter().any(|report| report[field] > 0),
+            reports.iter().any(|(_, report)| report[field] > 0),
             "{field} never moved"
         );
         for other in fields.iter().skip(index + 1) {
             assert!(
-                reports.iter().any(|report| report[field] != report[other]),
+                reports
+                    .iter()
+                    .any(|(_, report)| report[field] != report[other]),
                 "{field} and {other} are equal in every report"
             );
         }
@@ -435,11 +645,14 @@ async fn read(
 }
 
 /// Assert that the report carries exactly the sampled snapshot's fields
-/// and values, and return them.
-async fn assert_report_matches_stats(store: &Arc<ShieldedStore<ShieldOrigin>>) -> Counters {
+/// and values, and return the snapshot and report.
+async fn assert_report_matches_stats(
+    store: &Arc<ShieldedStore<ShieldOrigin>>,
+) -> (ShieldStats, Counters) {
     let reported = info_report(Arc::clone(store)).await;
-    assert_eq!(reported, stats_fields(&store.stats()));
-    reported
+    let stats = store.stats();
+    assert_eq!(reported, stats_fields(&stats));
+    (stats, reported)
 }
 
 /// Every [`ShieldStats`] field with its value, read from the derived `Debug`
