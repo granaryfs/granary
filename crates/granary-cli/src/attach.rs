@@ -11,6 +11,7 @@
 //! `PREFETCH_OPT_OUT_READ_ONLY`, `PREFETCH_OPT_OUT_TAKES_NO_VALUE`,
 //! `writable_flag_given`, `writable_argument_rule`,
 //! `unlisted_option_lacks_value`, and the inferred `MountArgs` return type.
+//! The `boot` child has `HELP` and `invoke` for `gran prepare-mount`.
 //! Dispatch tests also read `MountOutcome` and `mount_exit_code`. On feature
 //! builds they also read `MountRefusal` and `mount_attempt_with_credentials`.
 //! The refusal payload also exposes the `MountPreflightError` type.
@@ -23,8 +24,8 @@
 //! `NoPinsRemedy::MountHasNoSecondRoute`.
 //! In the crate root, `cmd_mount_gran` forwards to `cmd_mount_gran_with_support`.
 //! That dispatch writes the `mount.gran` usage diagnostic on parse failure.
-// @file-disposition-lines: 5714
-// @file-disposition: SPLIT — The kernel's mount table is a second subject and lives in attach/mount_table.rs, whose one production reach back into this file is MountPreflightError. WHAT REMAINS THE SUBJECT HERE is the attachment LIFECYCLE — parsing, preflight, attachment, shutdown and detachment, whose ORDERING decides whether an attachment is stranded, an unrelated filesystem is detached, or shutdown is misreported. The mount_table child holds the OBSERVATION and this file holds the POLICY: TargetRows reports what the kernel's rows say, and umount_preflight_verdict and umount_postcheck_verdict decide what that permits, deliberately disagreeing about AllGran. The stop_signals child owns SIGHUP, SIGINT and SIGTERM from the start of the command, says which coordinator gets them, and lets a SIGINT or SIGTERM end a wait for a mount helper that hangs. The control child owns endpoint custody, the saved record of a mount by name, authenticated wire exchange and bounded result delivery. The dead_mount child owns the evidence on which gran umount removes a mount by name whose serving process has ended. This file owns control startup, coordinator ordering, outcome classification and command policy. The evidence functions live in the children and their callers, which fix the ordering, stay in this file. check-file-dispositions.sh reads this directive at EVERY size, and the line-count assertion above is the half it can check; the subject sentences here are maintained by hand, because whether they are true is not a machine question.
+// @file-disposition-lines: 5932
+// @file-disposition: SPLIT — The kernel's mount table is a second subject and lives in attach/mount_table.rs, whose one production reach back into this file is MountPreflightError. WHAT REMAINS THE SUBJECT HERE is the attachment LIFECYCLE — parsing, preflight, attachment, shutdown and detachment, whose ORDERING decides whether an attachment is stranded, an unrelated filesystem is detached, or shutdown is misreported. The mount_table child holds the OBSERVATION and this file holds the POLICY: TargetRows reports what the kernel's rows say, and umount_preflight_verdict and umount_postcheck_verdict decide what that permits, deliberately disagreeing about AllGran. The stop_signals child owns SIGHUP, SIGINT and SIGTERM from the start of the command, says which coordinator gets them, and lets a SIGINT or SIGTERM end a wait for a mount helper that hangs. The control child owns endpoint custody, the saved record of a mount by name, authenticated wire exchange and bounded result delivery. The dead_mount child owns the evidence on which gran umount removes a mount by name whose serving process has ended. The boot child owns the directories of a mount that a service starts from its card, and the command that makes them. This file owns control startup, coordinator ordering, outcome classification and command policy. The evidence functions live in the children and their callers, which fix the ordering, stay in this file. check-file-dispositions.sh reads this directive at EVERY size, and the line-count assertion above is the half it can check; the subject sentences here are maintained by hand, because whether they are true is not a machine question.
 
 use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
@@ -64,6 +65,7 @@ use crate::{
     wire_snapshot_args,
 };
 
+pub(crate) mod boot;
 #[cfg(any(test, target_os = "linux"))]
 mod control;
 #[cfg(target_os = "linux")]
@@ -173,6 +175,10 @@ pub(crate) const MOUNT_HELP: &str = "gran mount <organization>/<volume> [mountpo
      \x20        to serve the same publication on several machines. If the address, pins or\n\
      \x20        key change, use a new cache with --seq N from that record on the first start.\n\
      \x20        A new or emptied cache has no saved minimum.\n\
+     gran mount --systemd-instance [--cache-size <size>] [--allow-other] [--seq N] [--] <instance>\n\
+     \x20        The same mount, as the service gran-boot@ starts it. The instance is what\n\
+     \x20        systemd-escape prints for <organization>/<volume>. The directories in\n\
+     \x20        /gran and /var/cache/granary must be there. gran prepare-mount makes them.\n\
      gran mount <volume> <mountpoint> --endpoint <url> --pin \
      sha256/... \
      (--root-key ed25519:<64 hex> | --manifest-root <algo>:<hex> | --trust-server) \
@@ -265,7 +271,23 @@ enum MountTarget {
     Configured {
         name: OsString,
         mountpoint: Option<PathBuf>,
+        /// Use the directories that `gran prepare-mount` checks, and no others.
+        at_boot: bool,
     },
+}
+
+impl MountTarget {
+    /// The name of the volume for a mount at boot.
+    fn at_boot(&self) -> Option<&str> {
+        match self {
+            Self::Configured {
+                name,
+                at_boot: true,
+                ..
+            } => name.to_str(),
+            Self::Configured { .. } | Self::Explicit(_) => None,
+        }
+    }
 }
 
 /// The connection and mountpoint used by the serving process.
@@ -385,6 +407,7 @@ struct MountSwitches {
     support_bundle: bool,
     force: bool,
     no_manifest_prefetch: bool,
+    systemd_instance: bool,
 }
 
 impl MountSwitches {
@@ -400,6 +423,7 @@ impl MountSwitches {
             "--support-bundle" => &mut self.support_bundle,
             "--force" => &mut self.force,
             "--no-manifest-prefetch" => &mut self.no_manifest_prefetch,
+            boot::SYSTEMD_INSTANCE => &mut self.systemd_instance,
             _ => return false,
         };
         *toggle = true;
@@ -419,6 +443,9 @@ pub(crate) fn writable_flag_given(args: &[OsString]) -> bool {
             continue;
         }
         let flag = arg.to_str().unwrap_or_default();
+        if flag == "--" {
+            break;
+        }
         value = flag.starts_with("--") && !switches.consume(flag);
         if switches.writable {
             return true;
@@ -678,6 +705,10 @@ pub(crate) fn parse_mount(args: &[OsString]) -> Result<MountArgs, String> {
         // Native mountpoints can contain `=` in a non-UTF-8 operand. Only
         // UTF-8 operands enter the flag parser.
         let text = arg.to_str().unwrap_or_default();
+        if text == "--" {
+            positional.extend(it);
+            break;
+        }
         if matches!(
             text,
             "--endpoint"
@@ -708,6 +739,7 @@ pub(crate) fn parse_mount(args: &[OsString]) -> Result<MountArgs, String> {
                     | "--foreground"
                     | "--reset-floor"
                     | "--force"
+                    | boot::SYSTEMD_INSTANCE
                     | "--acknowledge-missing-commit"
             )
             && text != "--seq";
@@ -870,7 +902,31 @@ pub(crate) fn parse_mount(args: &[OsString]) -> Result<MountArgs, String> {
         support_bundle,
         force,
         no_manifest_prefetch,
+        systemd_instance,
     } = switches;
+    let instance = if systemd_instance {
+        let [instance] = positional.as_slice() else {
+            return Err(format!(
+                "{} takes the instance name and no mountpoint",
+                boot::SYSTEMD_INSTANCE
+            ));
+        };
+        if cache_dir.is_some() {
+            return Err(format!(
+                "{} takes no --cache-dir, because gran prepare-mount makes the cache",
+                boot::SYSTEMD_INSTANCE
+            ));
+        }
+        let name =
+            granary_client::ConfiguredVolume::from_systemd_instance(instance.as_encoded_bytes())
+                .map_err(|error| format!("{}: {error}", boot::SYSTEMD_INSTANCE))?;
+        Some(OsString::from(name.to_string()))
+    } else {
+        None
+    };
+    if let Some(name) = &instance {
+        positional = vec![name];
+    }
     let (target, wire) = match positional.as_slice() {
         [name] | [name, _] if name.as_encoded_bytes().contains(&b'/') => {
             if let Some(flag) = explicit_only {
@@ -884,6 +940,7 @@ pub(crate) fn parse_mount(args: &[OsString]) -> Result<MountArgs, String> {
                 MountTarget::Configured {
                     name: (*name).clone(),
                     mountpoint: positional.get(1).map(|path| PathBuf::from(*path)),
+                    at_boot: systemd_instance,
                 },
                 wire,
             )
@@ -1490,6 +1547,9 @@ pub(crate) enum MountPreflightError {
         path: PathBuf,
         detail: String,
     },
+    /// A directory of a mount at boot is missing or unsafe.
+    #[cfg(target_os = "linux")]
+    BootFolder(granary_client::BootFolderError),
 }
 
 impl std::fmt::Display for MountPreflightError {
@@ -1555,6 +1615,8 @@ impl std::fmt::Display for MountPreflightError {
                  runs on Linux"
             ),
             Self::Io { path, detail } => write!(f, "{}: {detail}", path.display()),
+            #[cfg(target_os = "linux")]
+            Self::BootFolder(error) => error.fmt(f),
         }
     }
 }
@@ -2823,6 +2885,19 @@ fn retry_needs_empty_mountpoint(force: bool, mountpoint: &Path) -> bool {
         )
 }
 
+/// Reports a refusal by a look at the mountpoint after the server answered.
+#[cfg(target_os = "linux")]
+fn refuse_late(config: &fuser::Config, error: &MountPreflightError) -> MountOutcome {
+    if config.mount_options.contains(&fuser::MountOption::RW) {
+        granary_client::op_failed(
+            granary_client::OperationKind::Session,
+            granary_client::FailureClass::Refused,
+        );
+    }
+    crate::terminal::write_line(format_args!("gran mount: {error}"));
+    MountOutcome::RuntimeFailure
+}
+
 /// Renders a failure to set up FUSE, attach to the kernel or bind the live
 /// view of a writable mount.
 #[cfg(any(test, target_os = "linux"))]
@@ -3132,6 +3207,7 @@ pub(crate) enum MountRefusal {
         MountPreflightError,
     ),
     ConfiguredName,
+    NotRoot,
     ConfiguredVolume,
     ConfiguredCache,
     CacheDirRequired,
@@ -3150,6 +3226,7 @@ fn manifest_prefetch_env_opt_out(lookup: impl FnOnce(&'static str) -> Option<OsS
 
 fn read_only_mount_options(
     args: &MountArgs,
+    existing_cache_only: bool,
     lookup: impl FnOnce(&'static str) -> Option<OsString>,
 ) -> MountOpenOptions {
     MountOpenOptions {
@@ -3158,6 +3235,7 @@ fn read_only_mount_options(
             allow_root: false,
         },
         manifest_prefetch: !args.no_manifest_prefetch && !manifest_prefetch_env_opt_out(lookup),
+        existing_cache_only,
     }
 }
 
@@ -3178,6 +3256,7 @@ pub(crate) fn mount_attempt_with_credentials(
         margs,
         credentials,
         &granary_client::VolumeCards::system(),
+        &boot::Places::system(),
         std::env::var_os,
         log,
         report,
@@ -3200,7 +3279,8 @@ fn configured_mount(
     let loaded = crate::command::card::load_configured(cards, &name, "gran mount", report)
         .map_err(|error| {
             report(format_args!(
-                "gran mount: {error}. Run gran check cards {name}"
+                "gran mount: {}",
+                crate::command::card::refused_card(cards, &name, &error)
             ));
             MountRefusal::ConfiguredVolume
         })?;
@@ -3292,6 +3372,7 @@ fn mount_attempt(
     margs: &MountArgs,
     credentials: &ProcessCredentials,
     cards: &granary_client::VolumeCards,
+    places: &boot::Places,
     lookup: impl Fn(&'static str) -> Option<OsString>,
     log: &mut dyn granary_client::LocalReporter,
     report: &dyn Fn(std::fmt::Arguments<'_>),
@@ -3355,11 +3436,37 @@ fn mount_attempt(
     }
 
     let configured;
+    let mut at_boot = None;
     let (connection, name) = match &margs.target {
         MountTarget::Explicit(connection) => (connection, None),
-        MountTarget::Configured { name, mountpoint } => {
+        MountTarget::Configured {
+            name,
+            mountpoint,
+            at_boot: false,
+        } => {
             configured =
                 configured_mount(name, mountpoint.as_deref(), credentials.euid, cards, report)?;
+            (&configured.1, Some(&configured.0))
+        }
+        MountTarget::Configured { name, .. } => {
+            if credentials.euid != 0 {
+                report(format_args!(
+                    "gran mount: {} is for root, as in the service gran-boot@",
+                    boot::SYSTEMD_INSTANCE
+                ));
+                return Err(MountRefusal::NotRoot);
+            }
+            let mountpoint = places.mounts.join(name);
+            configured =
+                configured_mount(name, Some(&mountpoint), credentials.euid, cards, report)?;
+            let volume = boot::BootVolume::new(places, &configured.0);
+            // Nothing before this may touch the mountpoint, where a dead mount
+            // can keep every caller waiting.
+            if let Err(error) = volume.check() {
+                report(format_args!("gran mount: {error}"));
+                return Err(MountRefusal::Preflight(error));
+            }
+            at_boot = Some(volume);
             (&configured.1, Some(&configured.0))
         }
     };
@@ -3384,7 +3491,11 @@ fn mount_attempt(
                 return Some(Cow::Borrowed(cache.as_path()));
             }
             let name = name?;
-            let (base, suffix) = configured_cache_location(credentials.euid, &lookup)?;
+            let (base, suffix) = if at_boot.is_some() {
+                (places.caches.clone(), PathBuf::new())
+            } else {
+                configured_cache_location(credentials.euid, &lookup)?
+            };
             let suffix = suffix.join(name.to_string());
             let cache = base.join(&suffix);
             default_cache = Some((base, suffix));
@@ -3407,7 +3518,10 @@ fn mount_attempt(
     if connection.writable {
         return writable_mount_attempt(margs, connection, credentials, metrics_config, log, report);
     }
-    let default_cache = if margs.cache_dir.is_none() && name.is_some() {
+    let default_cache = if at_boot.is_some() {
+        // `BootVolume` checked it by its own rules. Nothing here creates it.
+        default_cache.map(|(base, suffix)| base.join(suffix))
+    } else if margs.cache_dir.is_none() && name.is_some() {
         Some(configured_cache(
             default_cache.as_ref(),
             credentials.euid,
@@ -3421,9 +3535,10 @@ fn mount_attempt(
         connection,
         name,
         default_cache.as_deref(),
+        at_boot.as_ref(),
         credentials,
         metrics_config,
-        read_only_mount_options(margs, lookup),
+        read_only_mount_options(margs, at_boot.is_some(), lookup),
         log,
         report,
     )
@@ -3438,10 +3553,14 @@ fn mount_preflight_diagnostic(error: &MountPreflightError, args: &MountArgs) -> 
     } = error
         && args.cache_dir.is_none()
     {
+        let next = if args.target.at_boot().is_some() {
+            "Correct the link that leads there"
+        } else {
+            "Use another mountpoint or choose another folder with --cache-dir \
+             (a new cache starts without saved minimum versions)"
+        };
         return crate::terminal::one_line(&format!(
-            "the default cache '{}' resolves to a path that overlaps mountpoint '{}'. \
-             Use another mountpoint or choose another folder with --cache-dir \
-             (a new cache starts without saved minimum versions)",
+            "the default cache '{}' resolves to a path that overlaps mountpoint '{}'. {next}",
             root.display(),
             mountpoint.display()
         ));
@@ -3454,16 +3573,24 @@ fn mount_preflight_diagnostic(error: &MountPreflightError, args: &MountArgs) -> 
     } = error
         && args.cache_dir.is_none()
     {
+        let next = if args.target.at_boot().is_some() {
+            ""
+        } else {
+            ". Choose another folder with --cache-dir (a new cache starts without saved minimum \
+             versions)"
+        };
         return crate::terminal::one_line(&format!(
-            "cannot resolve the default cache '{}' ({source}). Choose another folder with \
-             --cache-dir (a new cache starts without saved minimum versions)",
+            "cannot resolve the default cache '{}' ({source}){next}",
             root.display()
         ));
     }
     if let MountPreflightError::NotFound(path) = error
         && matches!(&args.target, MountTarget::Configured { .. })
     {
-        return missing_mountpoint_diagnostic(error.to_string(), path);
+        return match args.target.at_boot() {
+            Some(name) => format!("{error}. Run `gran prepare-mount {name}`"),
+            None => missing_mountpoint_diagnostic(error.to_string(), path),
+        };
     }
     error.to_string()
 }
@@ -3510,6 +3637,11 @@ fn read_only_mount_attempt(
     connection: &MountConnection,
     name: Option<&granary_client::ConfiguredVolume>,
     default_cache: Option<&Path>,
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(unused_variables, reason = "only the Linux daemon attaches a mount")
+    )]
+    at_boot: Option<&boot::BootVolume>,
     credentials: &ProcessCredentials,
     metrics_config: Option<granary_net::metrics_listener::Configuration>,
     options: MountOpenOptions,
@@ -3549,7 +3681,12 @@ fn read_only_mount_attempt(
             );
             Err(MountRefusal::ResetFloorOpen)
         };
-        match Cache::open(cache_dir, margs.cache_size.bytes(), &origin) {
+        let open = if options.existing_cache_only {
+            Cache::open_existing
+        } else {
+            Cache::open
+        };
+        match open(cache_dir, margs.cache_size.bytes(), &origin) {
             Ok(cache) if name.is_some() && cache.is_read_only_degraded() => {
                 return refuse(MountError::DegradedCacheRefused);
             }
@@ -3719,6 +3856,7 @@ fn read_only_mount_attempt(
             generation,
             granary_fuse::MountWritability::ReadOnly,
             &connection.mountpoint,
+            at_boot,
             &config,
             #[cfg(feature = "conformance-breakage")]
             margs.breakage,
@@ -3950,6 +4088,55 @@ pub(crate) fn mount_with_new_cache(
     )
 }
 
+/// The cause and the next step where a mount at boot needs its cache for itself
+/// or a new one. It takes no --cache-dir. `seq` is what the operator gave.
+fn boot_cache_refusal(
+    error: &MountError,
+    name: &str,
+    seq: Option<u64>,
+    card: &Path,
+    cache_dir: &Path,
+) -> Option<(String, String)> {
+    let shown = cache_dir.display();
+    match error {
+        MountError::DegradedCacheRefused => Some((
+            format!(
+                "{shown}: another process is using this cache. You can use it again after that \
+                 process has ended"
+            ),
+            format!(
+                "the process can be a mount of this volume or another `gran` command. To see the \
+                 mounts, run `findmnt --source {name}`. If one of them uses this cache, stop it \
+                 with gran umount. Then repeat your command."
+            ),
+        )),
+        MountError::Cache(error) if error.is_marker_mismatch() => {
+            let words = |path: &Path| shell_word(path.as_os_str());
+            let aside = free_cache_beside(cache_dir);
+            let new_cache = match words(cache_dir).zip(aside.as_deref().and_then(words)) {
+                Some((cache, aside)) => format!(
+                    "run `mv -nT -- {cache} {aside}` as root. It can end without an error and \
+                     without a move, so go on only if the old directory is gone from its place"
+                ),
+                None => "give the old cache another name".to_owned(),
+            };
+            let repeat = match seq {
+                Some(_) => "repeat your command".to_owned(),
+                None => format!("repeat your command with {TRUSTED_SEQ}"),
+            };
+            Some((
+                format!("{shown}: {}", error.unquoted()),
+                format!(
+                    "{}. If it is right, {new_cache}. Then run `gran prepare-mount {name}` as \
+                     root and {repeat}. Keep the old cache, because it holds the saved minimum.",
+                    compare_card(card)
+                ),
+            ))
+        }
+        _ => None,
+    }
+}
+
 /// Finds a missing sibling for a new cache if this process can create it.
 /// The dot in its name keeps it apart from the default cache of every volume.
 fn free_cache_beside(cache_dir: &Path) -> Option<PathBuf> {
@@ -3976,7 +4163,23 @@ fn report_read_only_mount_open_error(
     manifest_prefetch: bool,
     report: &dyn Fn(std::fmt::Arguments<'_>),
 ) {
+    let report_lines = |cause: &str, next: Option<&str>| {
+        report(format_args!(
+            "gran mount: {}",
+            crate::terminal::one_line(cause)
+        ));
+        if let Some(next) = next {
+            report(format_args!("gran mount: {next}"));
+        }
+    };
     if let Some(card) = &connection.card {
+        if let Some((cause, next)) = args
+            .target
+            .at_boot()
+            .and_then(|name| boot_cache_refusal(error, name, args.seq, card, cache_dir))
+        {
+            return report_lines(&cause, Some(&next));
+        }
         let shown = cache_dir.display();
         let new_cache = new_cache_words(cache_dir);
         let cache_words = new_cache.as_deref().unwrap_or(ANOTHER_CACHE);
@@ -4034,14 +4237,7 @@ fn report_read_only_mount_open_error(
             ),
             error => (error.to_string(), None),
         };
-        report(format_args!(
-            "gran mount: {}",
-            crate::terminal::one_line(&cause)
-        ));
-        if let Some(next) = next {
-            report(format_args!("gran mount: {next}"));
-        }
-        return;
+        return report_lines(&cause, next.as_deref());
     }
     let MountError::StaleHead { .. } = error else {
         report(format_args!("gran mount: {error}"));
@@ -4257,6 +4453,7 @@ fn writable_mount_attempt(
             u64::try_from(WallClock.now().secs).unwrap_or(0),
             granary_fuse::MountWritability::Writable,
             &connection.mountpoint,
+            None,
             &attachment.config,
             #[cfg(feature = "conformance-breakage")]
             args.breakage,
@@ -5254,6 +5451,7 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
     generation: u64,
     writability: granary_fuse::MountWritability,
     mountpoint: &Path,
+    at_boot: Option<&boot::BootVolume>,
     config: &fuser::Config,
     #[cfg(feature = "conformance-breakage")] breakage: Option<granary_fuse::Breakage>,
     wire: &MountWireSnapshot,
@@ -5375,6 +5573,11 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
             crate::terminal::write_line(format_args!("gran mount: support producer unavailable"));
             return MountOutcome::RuntimeFailure;
         };
+        // The next call opens the path, where a dead mount could have appeared
+        // since the first look.
+        if let Err(error) = mount_table::refuse_if_mounted_at(target, mountpoint) {
+            return refuse_late(config, &error);
+        }
         let Ok((identity, _)) = granary_client::prove_mountpoint(target) else {
             crate::terminal::write_line(format_args!("gran mount: support producer unavailable"));
             return MountOutcome::RuntimeFailure;
@@ -5426,6 +5629,21 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
         // Every mount carries a mark, so the end of the session can tell this
         // mount from a later one with the same device number.
         config.mount_options.push(mark.mount_option());
+        // The server can take long to answer, so look again before the
+        // attachment. The endpoint above holds the control lock of this path,
+        // but anybody else can have mounted something there meanwhile.
+        let look = || mount_table::refuse_if_mounted_at(target, mountpoint);
+        let ready = match at_boot {
+            // The walk opens the mountpoint, so it needs a look of its own. It
+            // can take long on a slow disk, so nothing may come after the last.
+            Some(volume) => look().and_then(|()| volume.check_folders()),
+            None => Ok(()),
+        };
+        #[cfg(test)]
+        tests::before_last_look();
+        if let Err(error) = ready.and_then(|()| look()) {
+            return refuse_late(&config, &error);
+        }
         let _wait = stop_signals::HelperWait::start();
         fuser::Session::new(fs, mountpoint, &config)
     };

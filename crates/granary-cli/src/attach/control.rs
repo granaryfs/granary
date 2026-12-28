@@ -25,7 +25,7 @@ pub(super) use client::Failure;
 #[cfg(target_os = "linux")]
 pub(super) use client::{HANDSHAKE_BOUND, umount};
 #[cfg(target_os = "linux")]
-pub(super) use endpoint::{MountCustody, MountRecordFile};
+pub(super) use endpoint::{MountCustody, MountRecordFile, lock_preparation};
 pub(super) use service::Control;
 #[cfg(any(test, target_os = "linux"))]
 pub(super) use support::Producer as SupportProducer;

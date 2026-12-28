@@ -12,10 +12,10 @@ concurrency:
 jobs:
   fuzz:
     runs-on: ubuntu-24.04
-    # 16 targets at 420 seconds, 16 at 120 and one at 60 require
-    # 8,700 seconds of fuzzing. The store corpus-replay suite checks the
-    # sum plus a 20-minute build reserve: 8,700 + 1,200 = 9,900 < 10,320.
-    timeout-minutes: 172
+    # 16 targets at 420 seconds, 16 at 120 and three at 60 require
+    # 8,820 seconds of fuzzing. The store corpus-replay suite checks the
+    # sum plus a 20-minute build reserve: 8,820 + 1,200 = 10,020 < 10,440.
+    timeout-minutes: 174
     permissions: { contents: read }
     env:
       # env outranks rust-toolchain.toml, as in lint's MSRV check.
@@ -100,6 +100,11 @@ jobs:
       - run: cd crates/granary-client && cargo fuzz run authority_validate --target x86_64-unknown-linux-gnu -- -max_total_time=420 -max_len=157
       # Public connection cards, including one byte beyond the raw input cap.
       - run: cd crates/granary-client && cargo fuzz run connection_card_decode --target x86_64-unknown-linux-gnu -- -max_total_time=120 -max_len=1786
+      # The access list of a directory for a mount at boot, up to the most bytes that
+      # Linux allows for one attribute.
+      - run: cd crates/granary-client && cargo fuzz run access_list_decode --target x86_64-unknown-linux-gnu -- -max_total_time=60 -max_len=65536
+      # The instance name of a service, with one byte beyond the longest one.
+      - run: cd crates/granary-client && cargo fuzz run systemd_instance_decode --target x86_64-unknown-linux-gnu -- -max_total_time=60 -max_len=227
       # Strict mountinfo bodies and byte-preserving mount-point queries.
       - run: cd crates/granary-fuse && cargo fuzz run mountinfo_body --target x86_64-unknown-linux-gnu -- -max_total_time=120 -max_len=65536
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

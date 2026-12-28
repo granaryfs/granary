@@ -250,6 +250,84 @@ The answer has limits:
 - With `name_confirmed: false`, `newest: null` does not prove that the volume exists. The
   text says to check the name.
 
+### The saved minimum
+
+The saved minimum is the lowest version that `gran mount` still accepts in its default
+cache when it takes the newest version. With `--seq`, a mount can still use an older one.
+`--saved-minimum` prints the number. The command then asks no server and takes no lock, so
+it also works while the volume is mounted.
+
+```sh
+gran newest example.com/tools --saved-minimum
+```
+
+```text
+example.com/tools: saved minimum 41
+```
+
+```json
+{"schema_version":1,"volume":"example.com/tools","saved_minimum":41}
+```
+
+The cache can hold two records, and the number is the higher one. Without a cache or a
+record, the text is `no saved minimum`, the number is `null`, and the exit code is 0. If
+either record is damaged or cannot be read, or if the cache lost the directory of its
+records, the command ends with exit code 1 and `settings`, and the message names the path.
+`gran mount` and the ordinary `gran newest` take a damaged or lost record as missing. The
+option needs a volume with a card. Read the number before you install a card with another
+address, pin set or key, because the cache belongs to the old one.
+
+For root, both forms of `gran newest` read the cache of a mount by hand and the cache of a
+mount at boot. The rules for the directories differ, as
+[Making the directories for a mount at boot](#making-the-directories-for-a-mount-at-boot)
+says. `gran newest` accepts what either mount accepts, and asks the rules of a mount at
+boot only on Linux. One difference stays: an entry for
+root in the access list of a cache directory can look like access for the group in the
+mode. `gran mount` without `--systemd-instance` then refuses the directory.
+
+## Making the directories for a mount at boot
+
+`gran mount --systemd-instance` mounts a volume from its card alone, with a mountpoint and
+a cache that `gran prepare-mount` made. Both need root. A service calls them in this
+order, with its escaped instance name:
+
+```sh
+gran prepare-mount --systemd-instance -- example.com-tools
+gran mount --systemd-instance --allow-other -- example.com-tools
+```
+
+Without `--systemd-instance`, `gran prepare-mount` takes the ordinary name, such as
+`example.com/tools`. It checks the name and the card first and contacts no server.
+
+| Directory | New directory | An existing one is refused if |
+| --- | --- | --- |
+| `/gran` | never made here | others can write to it, or not every user can go through it |
+| `/gran/<organization>` | `0755` | the same |
+| `/gran/<organization>/<volume>` | `0500` | others have any access, or it is not empty |
+| `/var/cache/granary` | never made here | others can write to it |
+| `/var/cache/granary/<organization>` | `0755` | the same |
+| `/var/cache/granary/<organization>/<volume>` | `0700` | others have any access, or its mode lets the group write |
+
+Each one must be a real directory of root. Its access list counts as well as its mode.
+With an access list, the group digit of the mode is the mask of the list. An entry for
+root itself can set a write bit there, and `gran mount` opens no cache with such a mode.
+The directories above the two bases, such as `/var/cache`, must also belong to root, and
+others must not be able to write to them. A link that root made there works, for example
+to another disk, if this is true for every directory that it leads through.
+
+A directory that exists is never changed. All directories are checked before the first one
+is made, and if one is refused then, nothing is made. If an error comes later, the
+directories that are already finished stay, and one with the name `.<name>.new` can be left.
+The next call goes on from there.
+
+`gran mount --systemd-instance` makes the same checks and creates none of these
+directories, also not the cache. Both commands end with "already a mount point" if
+something is mounted at the mountpoint, also if that mount no longer answers.
+
+The mount looks a last time directly before it attaches the volume. Between that look and
+the attachment there is a short moment that Linux gives no way to close. A mount that
+another program of root makes there in this moment ends up below the volume.
+
 ## Checking which publication supplied a file
 
 `gran cat` writes file bytes to stdout. After checking the publication it

@@ -442,7 +442,7 @@ fn manifest_prefetch_defaults_on_with_exact_read_only_opt_outs() {
             &[&["--trust-server", "--allow-other"], flags].concat(),
         ))
         .unwrap();
-        let options = read_only_mount_options(&args, |key| {
+        let options = read_only_mount_options(&args, false, |key| {
             assert_eq!(key, "GRANARY_NO_MANIFEST_PREFETCH");
             value.map(OsString::from)
         });
@@ -457,11 +457,13 @@ fn mount_gran_translates_manifest_prefetch_opt_out_and_refuses_a_value() {
     let argv = fixed_mount_gran_argv;
     for mode in [&[][..], &["ro"]] {
         let default = parse_mount_gran(&argv(mode)).unwrap();
-        assert!(read_only_mount_options(&default, |_| None).manifest_prefetch);
+        assert!(read_only_mount_options(&default, false, |_| None).manifest_prefetch);
+        assert!(!read_only_mount_options(&default, false, |_| None).existing_cache_only);
+        assert!(read_only_mount_options(&default, true, |_| None).existing_cache_only);
 
         let options = [mode, &["no_manifest_prefetch"]].concat();
         let parsed = parse_mount_gran(&argv(&options)).unwrap();
-        let prefetch = read_only_mount_options(&parsed, |_| None).manifest_prefetch;
+        let prefetch = read_only_mount_options(&parsed, false, |_| None).manifest_prefetch;
         assert!(!prefetch);
         assert!(
             discovery_command(&parsed, parsed.explicit(), prefetch, None, false)
@@ -6940,7 +6942,7 @@ fn contention_rate_help_belongs_to_writable_opt_in() {
 #[cfg(target_os = "linux")]
 mod daemon_linux;
 #[cfg(target_os = "linux")]
-pub(super) use daemon_linux::{before_mount_record, on_control_break};
+pub(super) use daemon_linux::{before_last_look, before_mount_record, on_control_break};
 
 /// Builds a command that runs this test binary with the signal state that the
 /// four words of `signal_state.py` name.
@@ -7421,7 +7423,7 @@ fn mount_open_diagnostic(
     lookup: impl FnOnce(&'static str) -> Option<OsString>,
 ) -> String {
     let messages = std::cell::RefCell::new(Vec::new());
-    let options = read_only_mount_options(args, lookup);
+    let options = read_only_mount_options(args, false, lookup);
     report_read_only_mount_open_error(
         error,
         args,
@@ -8357,7 +8359,7 @@ fn mount_gran_accepts_configured_source_and_explains_an_absolute_source() {
     let args = parse_mount_gran(&words).unwrap();
     assert!(!args.mount_gran_missing_foreground);
     assert!(
-        matches!(args.target, MountTarget::Configured { name, mountpoint }
+        matches!(args.target, MountTarget::Configured { name, mountpoint, at_boot: false }
         if name == "example.com/tools" && mountpoint.as_deref() == Some(Path::new("/mnt")))
     );
     assert_eq!(args.cache_dir.as_deref(), Some(Path::new("/cache")));
@@ -8407,6 +8409,7 @@ fn mount_by_name_checks_credentials_name_and_cards_before_local_files_or_server(
                 ..process_credentials()
             },
             &cards,
+            &boot::Places::system(),
             |_| panic!("looked up environment before card or mountpoint refusal"),
             &mut std::io::sink(),
             &|message| messages.borrow_mut().push(message.to_string()),
@@ -8608,6 +8611,15 @@ fn mount_by_name_selects_mountpoint_and_keeps_connection_details_out_of_retry() 
         )
         .ends_with("Run `mkdir -p -- '/gran/example.com/tools'`")
     );
+    // The directories of a mount at boot have a command of their own.
+    let at_boot = parse_mount(&["--systemd-instance", "example.com-tools"].map(osstr)).unwrap();
+    assert_eq!(
+        mount_preflight_diagnostic(
+            &MountPreflightError::NotFound(root.mountpoint.clone()),
+            &at_boot
+        ),
+        "/gran/example.com/tools: no such directory. Run `gran prepare-mount example.com/tools`"
+    );
     assert!(matches!(
         configured_mount(OsStr::new("example.com/tools"), None, 1234, &cards, &emit),
         Err(MountRefusal::ConfiguredName)
@@ -8716,6 +8728,7 @@ fn mount_by_name_refuses_default_cache_overlap_before_creation() {
                 ..process_credentials()
             },
             &cards,
+            &boot::Places::system(),
             |key| (key == "HOME").then(|| mountpoint.clone().into()),
             &mut std::io::sink(),
             &|message| messages.borrow_mut().push(message.to_string()),
@@ -9021,6 +9034,7 @@ fn mount_by_name_names_the_cache_it_cannot_open() {
                 &args,
                 &process_credentials(),
                 &cards,
+                &boot::Places::system(),
                 |_| None,
                 &mut std::io::sink(),
                 &|message| messages.borrow_mut().push(message.to_string()),
@@ -9049,6 +9063,113 @@ fn mount_by_name_names_the_cache_it_cannot_open() {
         }
     }
     Cache::close(held).unwrap();
+}
+
+/// A mount at boot takes no other cache, so its advice names none.
+#[test]
+fn mount_at_boot_names_the_next_step_for_its_cache() {
+    let scratch = MountScratchDir::new();
+    let args = parse_mount(&["--systemd-instance", "example.com-tools"].map(osstr)).unwrap();
+    let name = args.target.at_boot().unwrap();
+    let card = scratch.0.join("tools.card");
+    let cache = scratch.0.join("tools");
+    std::fs::create_dir(&cache).unwrap();
+    let origin = |endpoint| cache_origin(endpoint, &[], None);
+    Cache::close(Cache::open(&cache, 1 << 20, &origin("https://old.example.com")).unwrap())
+        .unwrap();
+    let error = Cache::open(&cache, 1 << 20, &origin("https://new.example.com"))
+        .err()
+        .unwrap();
+    let cause = error.unquoted();
+    let mismatch = MountError::Cache(error);
+    let word = |path: &Path| shell_word(path.as_os_str()).unwrap();
+    let compare = format!(
+        "run `cat -- {}` and compare the result with the card its publisher gives out",
+        word(&card)
+    );
+    for (seq, repeat) in [
+        (
+            None,
+            "repeat your command with --seq, followed by the sequence from a trusted release \
+             record.",
+        ),
+        (Some(7), "repeat your command."),
+    ] {
+        assert_eq!(
+            boot_cache_refusal(&mismatch, name, seq, &card, &cache),
+            Some((
+                format!("{}: {cause}", cache.display()),
+                format!(
+                    "{compare}. If it is right, run `mv -nT -- {} {}` as root. It can end without \
+                     an error and without a move, so go on only if the old directory is gone from \
+                     its place. Then run `gran prepare-mount example.com/tools` as root and \
+                     {repeat} Keep the old cache, because it holds the saved minimum.",
+                    word(&cache),
+                    word(&scratch.0.join("tools.2"))
+                )
+            ))
+        );
+    }
+    assert_eq!(
+        boot_cache_refusal(&MountError::DegradedCacheRefused, name, None, &card, &cache),
+        Some((
+            format!(
+                "{}: another process is using this cache. You can use it again after that \
+                 process has ended",
+                cache.display()
+            ),
+            "the process can be a mount of this volume or another `gran` command. To see the \
+             mounts, run `findmnt --source example.com/tools`. If one of them uses this cache, \
+             stop it with gran umount. Then repeat your command."
+                .to_owned()
+        ))
+    );
+    assert_eq!(
+        boot_cache_refusal(&MountError::NoTrustMode, name, None, &card, &cache),
+        None
+    );
+
+    let overlap = MountPreflightError::RootNestsWithMountpoint {
+        flag: "--cache-dir",
+        root: cache.clone(),
+        mountpoint: PathBuf::from("/gran/example.com/tools"),
+    };
+    let unresolved = MountPreflightError::RootResolutionFailed {
+        flag: "--cache-dir",
+        root: cache,
+        mountpoint: PathBuf::from("/gran/example.com/tools"),
+        source: std::io::Error::from_raw_os_error(libc::EACCES),
+    };
+    for error in [overlap, unresolved] {
+        let message = mount_preflight_diagnostic(&error, &args);
+        assert!(message.contains("default cache"), "{message}");
+        assert!(!message.contains("--cache-dir"), "{message}");
+    }
+}
+
+/// A look that finds the mountpoint taken is a refusal, not a failed attachment.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_late_refusal_is_recorded_as_one() {
+    let scratch = MountScratchDir::new();
+    let log = scratch.0.join("log");
+    let error = MountPreflightError::AlreadyMounted(PathBuf::from("/mnt"));
+    for (config, recorded) in [
+        (granary_fuse::writable_session_config(), true),
+        (granary_fuse::session_config(false), false),
+    ] {
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(Mutex::new(std::fs::File::create(&log).unwrap()))
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            assert_eq!(refuse_late(&config, &error), MountOutcome::RuntimeFailure);
+        });
+        let text = std::fs::read_to_string(&log).unwrap();
+        for part in ["op.failed", "refused"] {
+            assert_eq!(text.contains(part), recorded, "{part}: {text}");
+        }
+    }
 }
 
 /// Only a cache of another card asks for a comparison and a new cache.

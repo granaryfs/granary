@@ -21,6 +21,9 @@ use std::os::unix::{
     process::{CommandExt as _, ExitStatusExt as _},
 };
 
+#[cfg(not(feature = "conformance-breakage"))]
+mod boot_mount;
+
 /// How long a row waits for the daemon before it names the hang.
 const HANG: std::time::Duration = std::time::Duration::from_secs(30);
 /// How long drop keeps fixture paths alive for a daemon cleanup already asked to stop.
@@ -880,6 +883,16 @@ pub(in crate::attach) fn before_mount_record() {
         pause(std::time::Duration::from_millis(5));
     }
 }
+
+/// Mounts something at the path that the environment names, so that a mount
+/// can appear between the checks and the attachment.
+pub(in crate::attach) fn before_last_look() {
+    if let Some(target) = std::env::var_os(LATE_MOUNT) {
+        mount_tmpfs("other", Path::new(&target));
+    }
+}
+const LATE_MOUNT: &str = "GRANARY_TEST_LATE_MOUNT";
+
 const RECORD_BARRIER: &str = "GRANARY_TEST_RECORD_BARRIER";
 
 /// Runs `then` when the file that the environment names appears. Never, if it
@@ -1784,6 +1797,7 @@ impl Daemon {
                 1,
                 setup.writability,
                 &target,
+                None,
                 &setup.config,
                 #[cfg(feature = "conformance-breakage")]
                 None,
@@ -2973,6 +2987,7 @@ fn daemon_linux_mount_by_name_child() {
             &args,
             &process_credentials(),
             &granary_client::VolumeCards::new(base, 0),
+            &boot::Places::system(),
             |_| None,
             &mut std::io::sink(),
             &crate::terminal::write_line,
@@ -3345,6 +3360,7 @@ fn daemon_linux_mount_by_name() {
             &args,
             &process_credentials(),
             &granary_client::VolumeCards::new(scratch.0.clone(), 0),
+            &boot::Places::system(),
             |_| None,
             &mut std::io::sink(),
             &|line| messages.borrow_mut().push(line.to_string()),

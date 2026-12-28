@@ -28,6 +28,7 @@ fn manifest_prefetch_is_local_to_one_mount_open() {
         MountOpenOptions {
             sharing: MountOptions::default(),
             manifest_prefetch: false,
+            existing_cache_only: false,
         },
         MountOptions::default().into(),
     ] {
@@ -65,6 +66,7 @@ fn warm_remount_does_the_same_store_work_with_manifest_prefetch_on_and_off() {
         let options = || MountOpenOptions {
             sharing: MountOptions::default(),
             manifest_prefetch,
+            existing_cache_only: false,
         };
         let cache = ScratchDir::new();
         let (_, cold_walk) = open_read_only(&tree, &cache, options(), "cold");

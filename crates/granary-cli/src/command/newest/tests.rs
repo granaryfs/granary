@@ -61,6 +61,9 @@ struct Setup {
     key: SigningKey,
     credentials: ProcessCredentials,
     limit: Duration,
+    /// The directories for mounts at boot, for a test of root's cache.
+    #[cfg(target_os = "linux")]
+    boot: Option<granary_client::BootFolders>,
     /// How long the read of the local files takes.
     slow: Duration,
     /// How long stderr takes no text.
@@ -118,6 +121,8 @@ impl Setup {
             key: key(1),
             credentials: process_credentials(),
             limit: LIMIT,
+            #[cfg(target_os = "linux")]
+            boot: None,
             slow: Duration::ZERO,
             blocked: Duration::ZERO,
         };
@@ -158,7 +163,16 @@ impl Setup {
     }
 
     fn cache_path(&self) -> PathBuf {
-        self.scratch.0.join(".cache/granary").join(NAME)
+        let (root, caches) = self.cache_location();
+        root.join(caches).join(NAME)
+    }
+
+    /// The directories for mounts at boot, with the default cache folder.
+    #[cfg(target_os = "linux")]
+    fn boot_folders(&self) -> granary_client::BootFolders {
+        let (root, caches) = self.cache_location();
+        let (mounts, caches) = (root.join("gran"), root.join(caches));
+        granary_client::BootFolders::new(root, mounts, caches, self.credentials.euid)
     }
 
     /// Opens the default cache of a mount, as `gran mount` does.
@@ -220,6 +234,8 @@ impl Setup {
                 cards: VolumeCards::new(self.scratch.0.clone(), self.credentials.euid),
                 cache,
                 euid: self.credentials.euid,
+                #[cfg(target_os = "linux")]
+                boot: self.boot.clone(),
                 slow: self.slow,
             }),
             credentials,
@@ -737,6 +753,187 @@ fn a_damaged_record_gives_no_minimum_and_an_unreadable_one_stops_the_command() {
     setup.assert_refused(&[NAME], "settings", unreadable, &keep);
 }
 
+/// The higher record is the answer, and the server is not asked.
+#[test]
+fn the_saved_minimum_is_read_without_the_server() {
+    let setup = Setup::new(&[7]);
+    let minimum = [NAME, "--saved-minimum"];
+    let assert_answer = |text: &str, number: &str| {
+        let before = tree(&setup.scratch.0);
+        let found = setup.call(&minimum);
+        assert_eq!(found.exit, ExitCode::SUCCESS, "{}", found.reports);
+        assert_eq!(found.stdout, format!("{NAME}: {text}\n"));
+        let found = setup.call(&["--saved-minimum", NAME, "--json"]);
+        assert_eq!(found.exit, ExitCode::SUCCESS, "{}", found.reports);
+        assert_eq!(
+            found.stdout,
+            format!("{{\"schema_version\":1,\"volume\":\"{NAME}\",\"saved_minimum\":{number}}}\n")
+        );
+        assert_eq!(tree(&setup.scratch.0), before);
+        assert_eq!(setup.requests(), Vec::<String>::new());
+    };
+    assert_answer("no saved minimum", "null");
+    // The cache stays open, as it does under a mount.
+    let mut cache = setup.open_cache();
+    assert_answer("no saved minimum", "null");
+    cache.raise_mount_anchor(&volume(), 8).unwrap();
+    assert_answer("saved minimum 8", "8");
+    cache.raise_anchor(&volume(), Some(41), HintUpdate::Unchanged);
+    assert_answer("saved minimum 41", "41");
+    cache.raise_mount_anchor(&volume(), 42).unwrap();
+    assert_answer("saved minimum 42", "42");
+
+    // Another card asks for another cache.
+    setup.install_card(|card| card.publisher_key = [9; 32]);
+    setup.assert_refused(
+        &minimum,
+        "settings",
+        "belongs to another server address",
+        "The saved minimum for this card is unknown. Check the card first, or run `gran newest \
+         example.com/tools --saved-minimum` on another machine that mounts this volume. Keep the \
+         old folder, because it holds the saved minimum. To check the card, run `cat -- ",
+    );
+
+    // Without the directory of its records, a cache with a marker is damaged.
+    let setup = Setup::new(&[7]);
+    drop(setup.open_cache());
+    let records = setup.cache_path().join("anchors");
+    std::fs::remove_dir(&records).unwrap();
+    setup.assert_refused(
+        &minimum,
+        "settings",
+        &format!("stat {}: ", records.display()),
+        &format!("Then run:\n  gran newest {NAME} --saved-minimum\n"),
+    );
+    assert_eq!(setup.call(&[NAME]).exit, ExitCode::SUCCESS);
+}
+
+/// A number from one record would hide that the other one may hold a higher one.
+#[test]
+fn a_damaged_or_unreadable_record_has_no_saved_minimum_to_print() {
+    for (record, other, floor) in [
+        (
+            "anchors/tools.mount",
+            "anchors/tools",
+            "mount-private floor",
+        ),
+        ("anchors/tools", "anchors/tools.mount", "shared floor"),
+    ] {
+        let setup = Setup::new(&[7]);
+        let mut cache = setup.open_cache();
+        cache.raise_mount_anchor(&volume(), 8).unwrap();
+        cache.raise_anchor(&volume(), Some(8), HintUpdate::Unchanged);
+        drop(cache);
+        let next = format!("Then run:\n  gran newest {NAME} --saved-minimum\n");
+        let path = setup.cache_path().join(record);
+        assert!(setup.cache_path().join(other).is_file());
+        let refused = |cause: &str| {
+            let cause = format!("read {floor} {}: {cause}", path.display());
+            setup.assert_refused(&[NAME, "--saved-minimum"], "settings", &cause, &next);
+        };
+        std::fs::write(&path, b"damaged").unwrap();
+        refused("the record is damaged");
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink("nowhere", &path).unwrap();
+        refused("");
+    }
+}
+
+#[test]
+fn a_slow_disk_ends_the_read_of_the_saved_minimum_in_time() {
+    let mut setup = Setup::new(&[7]);
+    setup.limit = Duration::from_millis(50);
+    setup.slow = Duration::from_secs(5);
+    setup.assert_refused(
+        &[NAME, "--saved-minimum"],
+        "settings",
+        "the card and the saved minimum were not read within 0 seconds",
+        "Check the disks of both, then run:",
+    );
+}
+
+/// The cache of a mount at boot can have an entry for its owner in the access
+/// list. In the mode, this looks like access for the group.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_cache_of_a_mount_at_boot_is_judged_by_its_own_rule() {
+    let mut setup = Setup::new(&[7]);
+    let euid = setup.credentials.euid;
+    setup.open_cache().raise_mount_anchor(&volume(), 8).unwrap();
+    let cache = setup.cache_path();
+    let organization = cache.parent().unwrap();
+    let minimum = [NAME, "--saved-minimum"];
+    let folders = setup.boot_folders();
+    let assert_found = |setup: &Setup, found: bool, cause: &str| {
+        if found {
+            let answer = setup.call(&minimum);
+            assert_eq!(answer.stdout, format!("{NAME}: saved minimum 8\n"));
+        } else {
+            let next = "Correct what the message names.";
+            setup.assert_refused(&minimum, "settings", cause, next);
+        }
+    };
+    crate::tests::set_access_list(&cache, euid, 5, 0);
+    for (boot, found) in [(None, false), (Some(folders), true)] {
+        setup.boot = boot;
+        assert_found(&setup, found, "tools: permissions 750");
+    }
+    // What the mount at boot refuses is refused here too.
+    crate::tests::set_access_list(&cache, euid, 7, 0);
+    assert_found(&setup, false, "tools: permissions 770");
+    crate::tests::set_access_list(&cache, euid ^ 1, 5, 0);
+    assert_found(&setup, false, "tools: other users have access to it");
+    crate::tests::set_access_list(&cache, euid, 5, 0);
+    // The rule for the directory above it.
+    crate::tests::set_access_list(organization, euid, 7, 5);
+    assert_found(&setup, true, "");
+    crate::tests::set_access_list(organization, euid ^ 1, 7, 5);
+    assert_found(&setup, false, "example.com: other users can write to it");
+}
+
+/// The directory of the organization is there with an entry for its owner, and
+/// the volume was never mounted.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_check_for_a_mount_at_boot_gives_its_own_answer() {
+    let mut setup = Setup::new(&[7]);
+    let euid = setup.credentials.euid;
+    let cache = setup.cache_path();
+    let organization = cache.parent().unwrap();
+    std::fs::create_dir_all(organization).unwrap();
+    crate::tests::set_access_list(organization, euid, 7, 5);
+    let calls: [&[&str]; 2] = [&[NAME, "--saved-minimum"], &[NAME]];
+    for call in calls {
+        setup.assert_refused(call, "settings", "example.com: permissions 775", "Correct ");
+    }
+    setup.boot = Some(setup.boot_folders());
+
+    // Missing means that there is no cache yet.
+    // Only the second form asks the server.
+    for (call, answer, asks) in [
+        (calls[0], "no saved minimum\n", false),
+        (calls[1], "newest version 7\n", true),
+    ] {
+        let found = setup.call(call);
+        assert_eq!(found.exit, ExitCode::SUCCESS, "{}", found.reports);
+        assert!(found.stdout.contains(answer), "{}", found.stdout);
+        assert!(asks || found.stdout == format!("{NAME}: {answer}"));
+        assert_eq!(!setup.requests().is_empty(), asks, "{call:?}");
+    }
+
+    // The directory of the organization is fine, so the message names the other.
+    std::fs::create_dir(&cache).unwrap();
+    set_mode(&cache, 0o755);
+    for call in calls {
+        setup.assert_refused(
+            call,
+            "settings",
+            "tools: other users have access",
+            "Correct ",
+        );
+    }
+}
+
 #[test]
 fn every_folder_on_the_way_to_the_cache_is_checked() {
     let setup = Setup::new(&[7]);
@@ -934,7 +1131,7 @@ fn an_answer_that_stdout_does_not_take_is_a_failure() {
 fn parse_words(args: &[&str], pins: Option<&str>) -> Result<Target, String> {
     let args: Vec<_> = args.iter().map(OsString::from).collect();
     let env = |name: &str| (name == ENV_TLS_PINS).then(|| pins.map(str::to_owned))?;
-    parse(&args, &env)
+    parse(&args, &env).map(|(target, _)| target)
 }
 
 #[test]
@@ -952,6 +1149,18 @@ fn only_complete_and_unmixed_settings_are_taken() {
         (vec!["Tools"], "invalid volume name"),
         (vec!["tools", "--pin"], "--pin needs a value"),
         (vec!["tools", "--pin", "--json"], "--pin needs a value"),
+        (
+            vec!["tools", "--pin", "--saved-minimum"],
+            "--pin needs a value",
+        ),
+        (
+            vec!["tools", "--saved-minimum"],
+            "--saved-minimum needs a volume with a card",
+        ),
+        (
+            vec![NAME, "--saved-minimum", "--endpoint", "x"],
+            "leave out --endpoint",
+        ),
         // The option does not belong there, so its value does not matter.
         (vec![NAME, "--pin", "x"], "leave out --pin"),
         (

@@ -275,6 +275,36 @@ pub(crate) fn pause(duration: std::time::Duration) {
     let _ = wait.recv_timeout(duration);
 }
 
+/// Gives `path` an access list with one entry for `user`. The owner has full
+/// access. The user and the mask get `named`, and the group and everybody else
+/// get `others`.
+#[cfg(target_os = "linux")]
+pub(crate) fn set_access_list(path: &Path, user: u32, named: u16, others: u16) {
+    let mut list = 2u32.to_le_bytes().to_vec();
+    for (tag, permissions, id) in [
+        (0x01_u16, 7, u32::MAX),
+        (0x02, named, user),
+        (0x04, others, u32::MAX),
+        (0x10, named, u32::MAX),
+        (0x20, others, u32::MAX),
+    ] {
+        list.extend(tag.to_le_bytes());
+        list.extend(permissions.to_le_bytes());
+        list.extend(id.to_le_bytes());
+    }
+    let status = std::process::Command::new("python3")
+        .args([
+            "-c",
+            "import os, sys\n\
+             os.setxattr(sys.argv[1], 'system.posix_acl_access', bytes.fromhex(sys.argv[2]))",
+        ])
+        .arg(path)
+        .arg(granary_core::encoding::hex(&list))
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
 /// Installs a real encoded card in the test machine's card tree.
 pub(crate) fn install_mount_card(
     base: &Path,

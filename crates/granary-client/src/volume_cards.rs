@@ -24,8 +24,8 @@ use crate::local_report::escaped_path;
 /// With it, a service `gran-mount@<instance>.service` has at most 245 bytes.
 /// systemd also makes directories named after a unit, and the longest suffix
 /// is `.requires`, which gives 254 of the 255 bytes that Linux allows for a
-/// file name.
-const SYSTEMD_INSTANCE_MAX: usize = 226;
+/// file name. `gran-boot@<instance>.service` is one byte shorter.
+pub(crate) const SYSTEMD_INSTANCE_MAX: usize = 226;
 const _: () = assert!(
     "gran-mount@".len() + SYSTEMD_INSTANCE_MAX + ".service".len() + ".requires".len() <= 255
 );
@@ -54,6 +54,9 @@ pub enum ConfiguredVolumeError {
         /// Length of the systemd instance name in bytes.
         len: usize,
     },
+    /// A systemd instance name is not what `systemd-escape` prints for a
+    /// configured volume.
+    Instance,
 }
 
 impl fmt::Display for ConfiguredVolumeError {
@@ -69,6 +72,10 @@ impl fmt::Display for ConfiguredVolumeError {
                 "organization and volume need {len} bytes in a systemd unit name \
                  (max {SYSTEMD_INSTANCE_MAX}, each '-' in a name counts as 4)"
             ),
+            Self::Instance => f.write_str(
+                "not a systemd instance name of a volume. Use what `systemd-escape \
+                 <organization>/<volume>` prints",
+            ),
         }
     }
 }
@@ -78,7 +85,7 @@ impl std::error::Error for ConfiguredVolumeError {
         match self {
             Self::Organization(error) => Some(error),
             Self::Volume(error) => Some(error),
-            Self::MissingSeparator | Self::TooLong { .. } => None,
+            Self::MissingSeparator | Self::TooLong { .. } | Self::Instance => None,
         }
     }
 }
@@ -145,6 +152,27 @@ impl ConfiguredVolume {
             escape(self.organization.as_str()),
             escape(self.volume.as_str())
         )
+    }
+
+    /// Parse the instance name of a systemd template unit, `%i` in the unit.
+    /// It is accepted only as [`Self::to_systemd_instance`] writes it.
+    ///
+    /// # Errors
+    /// [`ConfiguredVolumeError::Instance`] for every other escape, and
+    /// otherwise the error of [`Self::parse`].
+    pub fn from_systemd_instance(raw: &[u8]) -> Result<Self, ConfiguredVolumeError> {
+        let instance = std::str::from_utf8(raw).map_err(|_| ConfiguredVolumeError::Instance)?;
+        // Undoes `-` for `/` first, so that an unescaped `-` stays one.
+        let name = instance.replace('-', "/").replace(r"\x2d", "-");
+        if name.contains('\\') {
+            return Err(ConfiguredVolumeError::Instance);
+        }
+        let name = Self::parse(name.as_bytes())?;
+        if name.to_systemd_instance() == instance {
+            Ok(name)
+        } else {
+            Err(ConfiguredVolumeError::Instance)
+        }
     }
 }
 
@@ -220,6 +248,25 @@ pub enum VolumeCardError {
         /// Unusable directories and cards encountered during the comparison.
         skipped: Vec<Self>,
     },
+}
+
+impl VolumeCardError {
+    /// The path that was refused. It can be a directory above the card.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Missing { path }
+            | Self::Unsafe { path, .. }
+            | Self::Unreadable { path, .. }
+            | Self::InvalidName { path, .. }
+            | Self::InvalidSuffix { path }
+            | Self::InvalidCard { path, .. }
+            | Self::WrongVolume { path }
+            | Self::MissingOrganization { path }
+            | Self::WrongOrganization { path }
+            | Self::SharedKey { path, .. } => path,
+        }
+    }
 }
 
 impl fmt::Display for VolumeCardError {
@@ -347,6 +394,15 @@ impl VolumeCards {
     #[must_use]
     pub fn new(base: PathBuf, owner: u32) -> Self {
         Self { base, owner }
+    }
+
+    /// The path of the card of `name`, whether it exists or not.
+    #[must_use]
+    pub fn path_of(&self, name: &ConfiguredVolume) -> PathBuf {
+        let mut path = self.base.join("granary/volumes");
+        path.push(name.organization.as_str());
+        path.push(card_file_name(&name.volume));
+        path
     }
 
     /// Load the card of `name` and compare its publisher key with the valid

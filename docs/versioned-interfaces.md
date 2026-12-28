@@ -214,9 +214,11 @@ exactly one of `newest` and `error`. `newest` is null for an empty volume, and a
 with `seq` and `id` otherwise. The boolean `name_confirmed` is always beside it. Rules
 for readers: refuse another `schema_version` and any other shape, accept additional
 fields and unknown values of `error.kind`, never take an error for an empty volume, and
-do not rely on a null `newest` without `name_confirmed: true` (`newest_json` and `refusal_json` in
+do not rely on a null `newest` without `name_confirmed: true` (`Answer::json` and `refusal_json` in
 [`newest.rs`][newest-rs]; documented under [Showing the newest version of a
-volume][newest-guide]). It has the same status as the publication report.
+volume][newest-guide]). With `--saved-minimum`, the object has `saved_minimum` in place
+of `newest` and `name_confirmed`: a number, or null if there is none. It has the same
+status as the publication report.
 
 The pinned mount report line (`gran mount: pinned volume=… seq=… root=…`,
 parsed by `check_report` in [`mount.rs`][mount-rs]) is an explicit candidate

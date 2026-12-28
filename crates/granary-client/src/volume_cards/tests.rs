@@ -227,9 +227,24 @@ fn configured_names_refuse_each_broken_rule() {
     );
 }
 
-/// The expected values are the output of `systemd-escape` 255.
+/// The expected values are the output of `systemd-escape` 255. A machine that has
+/// the command compares them with its own version too.
 #[test]
 fn systemd_instance_equals_systemd_escape() {
+    let systemd_escape = |argument: &[&str]| match std::process::Command::new("systemd-escape")
+        .args(argument)
+        .output()
+    {
+        Ok(output) => {
+            assert!(output.status.success(), "{argument:?}: {output:?}");
+            Some(output.stdout)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            eprintln!("SKIP: systemd-escape is not installed");
+            None
+        }
+        Err(error) => panic!("{error}"),
+    };
     for (name, instance) in [
         ("example.com/tools", "example.com-tools"),
         ("my-org.com/my-tools", r"my\x2dorg.com-my\x2dtools"),
@@ -240,7 +255,71 @@ fn systemd_instance_equals_systemd_escape() {
         ("1.example/0", "1.example-0"),
     ] {
         assert_eq!(configured(name).to_systemd_instance(), instance);
+        for (argument, expected) in [
+            (["--", name].as_slice(), instance),
+            (["--unescape", "--", instance].as_slice(), name),
+        ] {
+            if let Some(printed) = systemd_escape(argument) {
+                assert_eq!(printed, format!("{expected}\n").as_bytes());
+            }
+        }
+        assert_eq!(
+            ConfiguredVolume::from_systemd_instance(instance.as_bytes()),
+            Ok(configured(name))
+        );
     }
+}
+
+/// Anything that `systemd-escape` does not print for a volume is refused, also
+/// if systemd itself would read the same name from it.
+#[test]
+fn only_the_canonical_systemd_instance_is_a_volume() {
+    use ConfiguredVolumeError::{Instance, MissingSeparator, Organization, Volume};
+    for (instance, expected) in [
+        (r"example\x2ecom-tools", Instance),
+        (r"example.com\x2ftools", Instance),
+        (r"my\x2Dorg.com-tools", Instance),
+        (r"my\x2dorg.com-a\x2", Instance),
+        (r"example.com-tools\", Instance),
+        (r"example.com-a\\x2db", Instance),
+        (r"..\x2f..\x2fx", Instance),
+        ("example.com/tools", Instance),
+        ("", MissingSeparator),
+        ("tools", MissingSeparator),
+        (r"\x2d\x2dhelp", MissingSeparator),
+    ] {
+        assert_eq!(
+            ConfiguredVolume::from_systemd_instance(instance.as_bytes()),
+            Err(expected),
+            "{instance}"
+        );
+    }
+    for instance in [
+        "--help",
+        "../../x",
+        "-",
+        ".-.",
+        "..-..-x",
+        // A `-` of the volume that is not escaped.
+        "example.com-my-tools",
+    ] {
+        assert!(
+            matches!(
+                ConfiguredVolume::from_systemd_instance(instance.as_bytes()),
+                Err(Organization(_) | Volume(_))
+            ),
+            "{instance}"
+        );
+    }
+    assert_eq!(
+        ConfiguredVolume::from_systemd_instance(b"example.com-\xff"),
+        Err(Instance)
+    );
+    assert_eq!(
+        Instance.to_string(),
+        "not a systemd instance name of a volume. Use what `systemd-escape \
+         <organization>/<volume>` prints"
+    );
 }
 
 #[test]
@@ -260,10 +339,21 @@ fn configured_names_fit_in_a_systemd_unit_name() {
     ] {
         let result = ConfiguredVolume::parse(name.as_bytes());
         if len == 226 {
-            assert_eq!(result.unwrap().to_systemd_instance().len(), len, "{name}");
+            let name = result.unwrap();
+            let instance = name.to_systemd_instance();
+            assert_eq!(instance.len(), len, "{name}");
+            assert_eq!(
+                ConfiguredVolume::from_systemd_instance(instance.as_bytes()),
+                Ok(name)
+            );
         } else {
             let error = ConfiguredVolumeError::TooLong { len };
             assert_eq!(result, Err(error), "{name}");
+            let instance = name.replace('-', r"\x2d").replace('/', "-");
+            assert_eq!(
+                ConfiguredVolume::from_systemd_instance(instance.as_bytes()),
+                Err(error)
+            );
             assert_eq!(
                 error.to_string(),
                 "organization and volume need 227 bytes in a systemd unit name \

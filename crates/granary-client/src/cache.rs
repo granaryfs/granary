@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
-// @file-disposition-lines: 2933
+// @file-disposition-lines: 2967
 // @file-disposition: SPLIT — cache.rs owns the writer and reader state machines.
-// Its children handle paths, free space, writes, markers, anchors and index
-// loading. This file is under the 3,000-line trigger.
+// Its children handle paths, free space, writes, markers, anchors, the saved
+// minimums and index loading. This file is under the 3,000-line trigger.
 
 //! The client cache: a persistent, crash-safe,
 //! single-writer/lockless-reader disk cache of fetched objects, roots and
@@ -279,44 +279,6 @@ pub struct HeadAnchor {
     pub hint: Option<PersistedHint>,
 }
 
-/// The two saved minimum versions of one volume in one cache.
-///
-/// A mount refuses an offered version below either of them. A missing or
-/// damaged record supplies no minimum.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SavedMinimums {
-    /// The minimum that only mounts raise.
-    pub(crate) mount: Option<u64>,
-    /// The minimum that every reader of the cache shares.
-    pub(crate) shared: Option<u64>,
-}
-
-impl SavedMinimums {
-    fn read(root: &Path, volume: &VolumeName) -> Result<Self, CacheError> {
-        Ok(Self {
-            mount: mount_floor(root, volume)?,
-            shared: shared_floor(root, volume)?.map(|anchor| anchor.seq),
-        })
-    }
-
-    /// The lowest version that both minimums allow.
-    #[must_use]
-    pub fn lowest_accepted(self) -> Option<u64> {
-        self.mount.max(self.shared)
-    }
-}
-
-/// Reads the mount-private floor of the cache at `root`.
-fn mount_floor(root: &Path, volume: &VolumeName) -> Result<Option<u64>, CacheError> {
-    read_and_parse_mount_anchor(&mount_anchor_path(root, volume))
-        .map_err(io_err("read mount-private floor"))
-}
-
-/// Reads the shared floor and hint of the cache at `root`.
-fn shared_floor(root: &Path, volume: &VolumeName) -> Result<Option<HeadAnchor>, CacheError> {
-    read_and_parse_anchor(&anchor_path(root, volume)).map_err(io_err("read shared floor"))
-}
-
 /// The `hint` half of [`HeadAnchor`] — one wire confirmation the
 /// head-discovery poll can revalidate cheaply next time, or trust outright while it
 /// stays inside the jittered TTL (`head.rs`).
@@ -427,8 +389,14 @@ use anchor::{
     ANCHOR_SEQ_WIDTH, ANCHOR_TOKEN_MAX_BYTE, ANCHOR_TOKEN_MAX_LEN, ANCHOR_TOKEN_MIN_BYTE,
     PATH_READ_POST_STAT_HOOKS, PathReadPostStatHook, run_path_read_post_stat_hook,
 };
+use anchor::{
+    Damaged, persistable_anchor_hint, read_and_parse_anchor, read_and_parse_mount_anchor,
+};
 pub(crate) use anchor::{parse_anchor_bytes, render_anchor_bytes};
-use anchor::{persistable_anchor_hint, read_and_parse_anchor, read_and_parse_mount_anchor};
+
+mod saved_minimums;
+pub use saved_minimums::SavedMinimums;
+use saved_minimums::{mount_floor, shared_floor};
 
 mod index_load;
 #[cfg(test)]
@@ -1554,7 +1522,7 @@ impl WriterState {
         hint: HintUpdate,
     ) {
         let path = anchor_path(root, volume);
-        let Ok(current) = read_and_parse_anchor(&path) else {
+        let Ok(current) = read_and_parse_anchor(&path, Damaged::Absent) else {
             // The write-failure diagnostic also covers a raise skipped
             // because the saved minimum could not be read.
             crate::observe::OperatorDiagnostic::cache_anchor_write_failed(crate::FailureClass::Io)
@@ -1666,7 +1634,7 @@ crate::observe::OperatorDiagnostic::anchor_floor_candidate_is_an_absent_class_se
         seq: u64,
     ) -> Result<(), String> {
         let path = mount_anchor_path(root, volume);
-        let existing = read_and_parse_mount_anchor(&path)
+        let existing = read_and_parse_mount_anchor(&path, Damaged::Absent)
             .map_err(|e| format!("cannot read the mount-private floor: {e}"))?;
 
         // Same absent-class refusal `Self::raise_anchor` applies to its
@@ -2062,6 +2030,13 @@ pub(crate) enum VerifyIndex {
     },
 }
 
+/// What an open does if the cache directory is missing.
+#[derive(Clone, Copy)]
+enum MissingRoot {
+    Create,
+    Refuse,
+}
+
 impl Cache {
     /// Open (or create) a cache directory at `root`, bound to `origin`
     /// with an indexed byte limit of `quota_bytes`. With the exclusive lock,
@@ -2104,12 +2079,37 @@ impl Cache {
         )
     }
 
+    /// [`Self::open`] for a cache whose directory another program prepares. It
+    /// may be empty, and a missing one is not created.
+    ///
+    /// # Errors
+    /// As [`Self::open`]. A missing directory gives [`CacheError::Io`] with
+    /// [`io::ErrorKind::NotFound`].
+    pub fn open_existing(
+        root: &Path,
+        quota_bytes: u64,
+        origin: &CacheOrigin,
+    ) -> Result<Self, CacheError> {
+        let free_space = Box::new(SystemFreeSpace::new(root.to_owned()));
+        Self::open_root(root, quota_bytes, origin, free_space, MissingRoot::Refuse)
+    }
+
     /// [`Self::open`] with an injected [`FreeSpace`] — the seam tests
     /// (and any future deterministic caller, matching the `Clock`/`Rng`
     /// precedent) use in place of the real filesystem query.
     ///
     /// # Errors
     /// Same as [`Self::open`].
+    pub fn open_with_free_space(
+        root: &Path,
+        quota_bytes: u64,
+        origin: &CacheOrigin,
+        free_space: Box<dyn FreeSpace>,
+    ) -> Result<Self, CacheError> {
+        Self::open_root(root, quota_bytes, origin, free_space, MissingRoot::Create)
+    }
+
+    /// Opens the cache after `missing` says what to do without its directory.
     #[expect(
         clippy::disallowed_methods,
         reason = "root itself may be a symlink: a \
@@ -2119,22 +2119,25 @@ impl Cache {
                   refuse_cache_dir_nesting; every structural SUBDIR created after this line \
                   goes through the guarded create_structural_dir"
     )]
-    pub fn open_with_free_space(
+    fn open_root(
         root: &Path,
         quota_bytes: u64,
         origin: &CacheOrigin,
         free_space: Box<dyn FreeSpace>,
+        missing: MissingRoot,
     ) -> Result<Self, CacheError> {
         validate_origin_grammar(origin)?;
 
-        // Request 0700 for the cache root and every missing ancestor.
-        // Existing directories keep their modes. The operator controls
-        // filesystem ACLs and the trust of the full path.
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(root)
-            .map_err(io_err(format!("create {}", root.display())))?;
+        if let MissingRoot::Create = missing {
+            // Request 0700 for the cache root and every missing ancestor.
+            // Existing directories keep their modes. The operator controls
+            // filesystem ACLs and the trust of the full path.
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(root)
+                .map_err(io_err(format!("create {}", root.display())))?;
+        }
         check_cache_root(&fs::metadata(root).map_err(io_err(format!("stat {}", root.display())))?)?;
         let directory = fsguard::at::anchor(root, true).map_err(io_err("open cache root"))?;
         let marker = root.join(MARKER_NAME);
@@ -2531,7 +2534,7 @@ impl Cache {
     /// # Errors
     /// Returns [`CacheError::Io`] if the anchor cannot be inspected or read.
     pub fn read_anchor(&self, volume: &VolumeName) -> Result<Option<HeadAnchor>, CacheError> {
-        shared_floor(&self.root, volume)
+        shared_floor(&self.root, volume, Damaged::Absent)
     }
 
     /// Raises the mount-private floor to the maximum of the valid saved
@@ -2620,7 +2623,7 @@ impl Cache {
     /// # Errors
     /// Returns [`CacheError::Io`] if the anchor cannot be inspected or read.
     pub fn read_mount_anchor(&self, volume: &VolumeName) -> Result<Option<u64>, CacheError> {
-        mount_floor(&self.root, volume)
+        mount_floor(&self.root, volume, Damaged::Absent)
     }
 
     /// Reads both saved minimums in either cache mode.
@@ -2628,7 +2631,7 @@ impl Cache {
     /// # Errors
     /// Returns [`CacheError::Io`] if a record cannot be inspected or read.
     pub(crate) fn saved_minimums(&self, volume: &VolumeName) -> Result<SavedMinimums, CacheError> {
-        SavedMinimums::read(&self.root, volume)
+        SavedMinimums::read(&self.root, volume, Damaged::Absent)
     }
 
     /// Reads both saved minimums of the cache at `root` without opening it.
@@ -2647,6 +2650,30 @@ impl Cache {
         origin: &CacheOrigin,
         volume: &VolumeName,
     ) -> Result<Option<SavedMinimums>, CacheError> {
+        Self::inspect_with(root, origin, volume, Damaged::Absent)
+    }
+
+    /// As [`Self::inspect_saved_minimums`], for a caller that reports the
+    /// minimums themselves: a damaged record is not a missing one.
+    ///
+    /// # Errors
+    /// As [`Self::inspect_saved_minimums`], and if a record is damaged or the
+    /// directory of the records is missing. The error names it.
+    pub fn inspect_intact_saved_minimums(
+        root: &Path,
+        origin: &CacheOrigin,
+        volume: &VolumeName,
+    ) -> Result<Option<SavedMinimums>, CacheError> {
+        Self::inspect_with(root, origin, volume, Damaged::Refused)
+    }
+
+    /// Checks the cache at `root` without opening it, then reads its minimums.
+    fn inspect_with(
+        root: &Path,
+        origin: &CacheOrigin,
+        volume: &VolumeName,
+        damaged: Damaged,
+    ) -> Result<Option<SavedMinimums>, CacheError> {
         validate_origin_grammar(origin)?;
         let directory = match fsguard::at::anchor(root, true) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -2663,8 +2690,15 @@ impl Cache {
             }
         }
         check_marker(root, &marker_contents(origin), false)?;
-        refuse_symlinked_structural_dir(&root.join("anchors"), "stat anchors/")?;
-        SavedMinimums::read(root, volume).map(Some)
+        let anchors = root.join("anchors");
+        refuse_symlinked_structural_dir(&anchors, "stat anchors/")?;
+        if damaged == Damaged::Refused {
+            // The marker is written after this directory, so a cache with a
+            // marker has lost its records if the directory is missing.
+            fs::symlink_metadata(&anchors)
+                .map_err(io_err(format!("stat {}", anchors.display())))?;
+        }
+        SavedMinimums::read(root, volume, damaged).map(Some)
     }
 
     /// Read a cached root's raw bytes (both modes). The cache stores

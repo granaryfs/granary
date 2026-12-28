@@ -16,6 +16,8 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
+use granary_client::BootFolderError;
 use granary_client::publication_config::PublisherTrust;
 use granary_client::{
     AmbientNetwork, AuthorityError, Cache, CacheError, ConfiguredVolume, HttpStore, PublishError,
@@ -40,7 +42,7 @@ use crate::{
 mod tests;
 
 pub(super) const HELP: &str = "\
-gran newest <organization>/<volume> [--json]\n\
+gran newest <organization>/<volume> [--saved-minimum] [--json]\n\
 gran newest <volume> --endpoint <url> --pin sha256/... \
 --publisher-key ed25519:<64 lowercase hex> [--json]\n\
 \x20        Print the newest version of a volume and its root ID. Apart from log files,\n\
@@ -54,13 +56,18 @@ gran newest <volume> --endpoint <url> --pin sha256/... \
 \x20        the saved minimum in the default cache folder of gran mount. A mount of\n\
 \x20        another user, or with another --cache-dir, is not compared. A damaged record\n\
 \x20        gives no minimum.\n\
+\x20        --saved-minimum prints that saved minimum instead and asks no server. A mount\n\
+\x20        that takes the newest version accepts no older one. With --seq it still can.\n\
+\x20        Here a damaged record is refused, and so is a cache that lost its records.\n\
 \x20        The command looks for the answer for 45 seconds at most.\n\
-\x20        Exit status is 0 for a version and for an empty volume, 2 for wrong use and\n\
-\x20        1 for everything else.";
+\x20        Exit status is 0 for a version, an empty volume and a saved minimum, also if\n\
+\x20        there is none yet, 2 for wrong use and 1 for everything else.";
 const HELP_COMMAND: &str = "gran newest --help";
 
 /// The time to find the answer, with all local files: one read's own limit.
 const LIMIT: Duration = SEAM_DEADLINE_BASE;
+
+const SAVED_MINIMUM: &str = "--saved-minimum";
 
 const EXPLICIT: [&str; 3] = ["--endpoint", "--pin", "--publisher-key"];
 
@@ -101,6 +108,8 @@ enum Target {
 /// One parsed call.
 struct Call {
     target: Target,
+    /// Whether the answer is the saved minimum, with no question to the server.
+    saved_minimum: bool,
     json: bool,
     logging: logging::Flags,
 }
@@ -126,9 +135,14 @@ impl Call {
     /// terminal cannot show an input, a sentence names it instead.
     fn command_with(&self, arguments: Result<String, &'static str>) -> String {
         let line = || -> Result<String, &'static str> {
+            let minimum = if self.saved_minimum {
+                " --saved-minimum"
+            } else {
+                ""
+            };
             let json = if self.json { " --json" } else { "" };
             Ok(format!(
-                "{} {}{json}",
+                "{} {}{minimum}{json}",
                 self.logging.command("newest")?,
                 arguments?
             ))
@@ -198,6 +212,34 @@ struct Newest {
     name_confirmed: bool,
 }
 
+/// What a call found out.
+#[derive(Debug, PartialEq, Eq)]
+enum Answer {
+    Newest(Newest),
+    SavedMinimum(Option<u64>),
+}
+
+impl Answer {
+    fn text(&self, name: &str) -> String {
+        match self {
+            Self::Newest(newest) => newest_text(name, newest),
+            Self::SavedMinimum(Some(seq)) => format!("{name}: saved minimum {seq}"),
+            Self::SavedMinimum(None) => format!("{name}: no saved minimum"),
+        }
+    }
+
+    fn json(&self, name: &str) -> String {
+        match self {
+            Self::Newest(newest) => newest_json(name, newest),
+            Self::SavedMinimum(seq) => object(&[
+                ("schema_version", "1".to_owned()),
+                ("volume", quote(name)),
+                ("saved_minimum", number(*seq)),
+            ]),
+        }
+    }
+}
+
 /// The parts of the machine that a call uses.
 struct Machine<'a> {
     files: Arc<Files>,
@@ -211,6 +253,10 @@ struct Files {
     /// The trusted base of the default cache folders and the path below it.
     cache: Option<(PathBuf, PathBuf)>,
     euid: u32,
+    /// The directories for mounts at boot, which only root has. Their caches are
+    /// in the same place under rules of their own.
+    #[cfg(target_os = "linux")]
+    boot: Option<granary_client::BootFolders>,
     /// How long a slow disk keeps the read waiting.
     #[cfg(test)]
     slow: Duration,
@@ -226,6 +272,8 @@ pub(crate) fn invoke(args: &[OsString], logging: logging::Flags) -> ExitCode {
                 std::env::var_os(name)
             }),
             euid: credentials.euid,
+            #[cfg(target_os = "linux")]
+            boot: (credentials.euid == 0).then(crate::attach::boot::system_folders),
             #[cfg(test)]
             slow: Duration::ZERO,
         }),
@@ -254,8 +302,8 @@ fn run(
 ) -> ExitCode {
     // It is never a value, so it counts wherever it stands.
     let json = args.iter().any(|arg| arg == "--json");
-    let target = match parse(args, env) {
-        Ok(target) => target,
+    let (target, saved_minimum) = match parse(args, env) {
+        Ok(parsed) => parsed,
         Err(error) if json => {
             let refusal = Refusal::new(Kind::Usage, error, String::new());
             return write_answer(&refusal_json(None, &refusal), 2, out, report);
@@ -264,6 +312,7 @@ fn run(
     };
     let call = Arc::new(Call {
         target,
+        saved_minimum,
         json,
         logging,
     });
@@ -273,8 +322,8 @@ fn run(
         report(format_args!("{warning}"));
     }
     match found {
-        Ok(newest) if json => write_answer(&newest_json(&call.name(), &newest), 0, out, report),
-        Ok(newest) => write_answer(&newest_text(&call.name(), &newest), 0, out, report),
+        Ok(answer) if json => write_answer(&answer.json(&call.name()), 0, out, report),
+        Ok(answer) => write_answer(&answer.text(&call.name()), 0, out, report),
         Err(refusal) if json => {
             write_answer(&refusal_json(Some(&call.name()), &refusal), 1, out, report)
         }
@@ -353,8 +402,13 @@ fn refusal_json(name: Option<&str>, refusal: &Refusal) -> String {
     ])
 }
 
-fn parse(args: &[OsString], env: &dyn Fn(&str) -> Option<String>) -> Result<Target, String> {
+/// The volume, and whether the call asks for its saved minimum.
+fn parse(
+    args: &[OsString],
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<(Target, bool), String> {
     let mut volume = None;
+    let mut saved_minimum = false;
     let mut explicit = Vec::new();
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -362,9 +416,11 @@ fn parse(args: &[OsString], env: &dyn Fn(&str) -> Option<String>) -> Result<Targ
         if let Some(option) = EXPLICIT.into_iter().find(|option| *option == text) {
             let value = args
                 .next()
-                .filter(|value| *value != "--json")
+                .filter(|value| *value != "--json" && *value != SAVED_MINIMUM)
                 .ok_or_else(|| format!("{option} needs a value"))?;
             explicit.push((option, value));
+        } else if text == SAVED_MINIMUM {
+            saved_minimum = true;
         } else if text.starts_with('-') {
             if text != "--json" {
                 return Err("unknown option".to_owned());
@@ -382,8 +438,13 @@ fn parse(args: &[OsString], env: &dyn Fn(&str) -> Option<String>) -> Result<Targ
             ));
         }
         return ConfiguredVolume::parse(volume.as_encoded_bytes())
-            .map(Target::Configured)
+            .map(|name| (Target::Configured(name), saved_minimum))
             .map_err(|error| error.to_string());
+    }
+    if saved_minimum {
+        return Err(format!(
+            "{SAVED_MINIMUM} needs a volume with a card, named like example.com/tools"
+        ));
     }
     let volume = volume
         .to_str()
@@ -428,17 +489,18 @@ fn parse(args: &[OsString], env: &dyn Fn(&str) -> Option<String>) -> Result<Targ
     if !publishers.is_explicit() {
         return Err(missing("--publisher-key"));
     }
-    Ok(Target::Explicit(Connection {
+    let connection = Connection {
         volume,
         endpoint,
         pins,
         publisher_keys: publishers.explicit_keys().to_vec(),
-    }))
+    };
+    Ok((Target::Explicit(connection), false))
 }
 
 /// Answers within the machine's time limit. Also returns the warnings about cards,
 /// if the local files were read in time.
-fn find(call: &Arc<Call>, machine: &Machine<'_>) -> (Result<Newest, Refusal>, Vec<String>) {
+fn find(call: &Arc<Call>, machine: &Machine<'_>) -> (Result<Answer, Refusal>, Vec<String>) {
     let mut warnings = Vec::new();
     let found = find_with(call, machine, &mut warnings);
     (found, warnings)
@@ -448,7 +510,7 @@ fn find_with(
     call: &Arc<Call>,
     machine: &Machine<'_>,
     warnings: &mut Vec<String>,
-) -> Result<Newest, Refusal> {
+) -> Result<Answer, Refusal> {
     if let Some(reason) = set_id_refusal(machine.credentials) {
         return Err(Refusal::new(
             Kind::Settings,
@@ -469,16 +531,31 @@ fn find_with(
     let found = runtime.block_on(async {
         tokio::time::timeout(machine.limit, async {
             match &call.target {
-                Target::Explicit(connection) => ask(call, connection, None).await,
+                Target::Explicit(connection) => {
+                    ask(call, connection, None).await.map(Answer::Newest)
+                }
                 Target::Configured(name) => {
                     let files = &machine.files;
                     let (connection, minimum) = read_files(call, name, files, warnings).await?;
-                    ask(call, &connection, minimum).await
+                    if call.saved_minimum {
+                        return Ok(Answer::SavedMinimum(minimum));
+                    }
+                    ask(call, &connection, minimum).await.map(Answer::Newest)
                 }
             }
         })
         .await
         .unwrap_or_else(|_| {
+            if call.saved_minimum {
+                return Err(Refusal::new(
+                    Kind::Settings,
+                    format_args!(
+                        "the card and the saved minimum were not read within {} seconds",
+                        machine.limit.as_secs()
+                    ),
+                    call.then_repeat("Check the disks of both, then run:"),
+                ));
+            }
             Err(unreachable(
                 call,
                 format_args!("no answer within {} seconds", machine.limit.as_secs()),
@@ -571,34 +648,57 @@ fn configured(
         ));
     };
     let suffix = suffix.join(name.to_string());
-    let minimum = saved_minimum(base, &suffix, files.euid, &connection)
+    let exists = check_private_cache(base, &suffix, files.euid);
+    // For root, a default cache can also be one of a mount at boot. The mode shows
+    // the access list's mask in the group bits. The check for boot reads the
+    // entries, and accepts a list that gives nobody but root too much.
+    // So its answer counts where the first one refuses. Where the first one
+    // accepts, it is not asked, because it refuses a sticky directory that other
+    // users can write to.
+    #[cfg(target_os = "linux")]
+    let exists = match (exists, &files.boot) {
+        (Err(_), Some(folders)) => match folders.check_cache(name) {
+            Ok(()) => Ok(true),
+            Err(BootFolderError::MissingBase { .. } | BootFolderError::Missing { .. }) => Ok(false),
+            Err(error) => Err(io::Error::other(error)),
+        },
+        (exists, _) => exists,
+    };
+    let minimum = exists
+        .map_err(|source| CacheError::Io {
+            context: "check the folder".to_owned(),
+            source,
+        })
+        .and_then(|exists| {
+            if exists {
+                saved_minimum(&base.join(&suffix), &connection, call.saved_minimum)
+            } else {
+                Ok(None)
+            }
+        })
         .map_err(|error| cache_refusal(call, name, &base.join(&suffix), &loaded.path, &error))?;
     Ok((connection, minimum))
 }
 
-/// The lowest version that the default mount cache still accepts, if it exists.
+/// The lowest version that the mount cache at `root` still accepts. With
+/// `intact`, a damaged record is an error and not a missing one.
 fn saved_minimum(
-    base: &Path,
-    suffix: &Path,
-    euid: u32,
+    root: &Path,
     connection: &Connection,
+    intact: bool,
 ) -> Result<Option<u64>, CacheError> {
-    let exists = check_private_cache(base, suffix, euid).map_err(|source| CacheError::Io {
-        context: "check the folder".to_owned(),
-        source,
-    })?;
-    if !exists {
-        return Ok(None);
-    }
     let origin = cache_origin(
         &connection.endpoint,
         &connection.pins,
         connection.publisher_keys.first(),
     );
-    Ok(
-        Cache::inspect_saved_minimums(&base.join(suffix), &origin, &connection.volume)?
-            .and_then(granary_client::SavedMinimums::lowest_accepted),
-    )
+    let inspect = if intact {
+        Cache::inspect_intact_saved_minimums
+    } else {
+        Cache::inspect_saved_minimums
+    };
+    Ok(inspect(root, &origin, &connection.volume)?
+        .and_then(granary_client::SavedMinimums::lowest_accepted))
 }
 
 /// The saved minimum is unknown, so an old version could pass unnoticed.
@@ -610,6 +710,19 @@ fn cache_refusal(
     error: &CacheError,
 ) -> Refusal {
     if error.is_marker_mismatch() {
+        let new_cache = crate::attach::mount_with_new_cache(name, card, cache);
+        let next = if call.saved_minimum {
+            format!(
+                "The saved minimum for this card is unknown. Check the card first, or run `gran \
+                 newest {name} --saved-minimum` on another machine that mounts this volume. Keep \
+                 the old folder, because it holds the saved minimum. To check the card, \
+                 {new_cache}"
+            )
+        } else {
+            format!(
+                "To go on, {new_cache} Keep the old folder, because it holds the saved minimum."
+            )
+        };
         return Refusal::new(
             Kind::Settings,
             format_args!(
@@ -617,10 +730,7 @@ fn cache_refusal(
                  key or version of gran",
                 cache.display()
             ),
-            format!(
-                "To go on, {} Keep the old folder, because it holds the saved minimum.",
-                crate::attach::mount_with_new_cache(name, card, cache)
-            ),
+            next,
         );
     }
     Refusal::new(

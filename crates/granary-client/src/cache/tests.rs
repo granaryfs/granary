@@ -506,6 +506,54 @@ fn a_cache_that_appears_during_the_inspection_gives_its_minimum() {
     assert_eq!(found.and_then(SavedMinimums::lowest_accepted), Some(7));
 }
 
+/// The strict reader refuses each kind of damage in either record by its path,
+/// also if the other record is good.
+#[test]
+fn a_damaged_record_is_refused_by_the_strict_reader() {
+    let scratch = ScratchDir::new();
+    let root = scratch.0.join("cache");
+    let volume = VolumeName::new("vol".to_owned()).unwrap();
+    let inspect = || Cache::inspect_intact_saved_minimums(&root, &origin(), &volume);
+    assert_eq!(inspect().unwrap(), None);
+    drop(open(&root, 1_000_000));
+    assert_eq!(inspect().unwrap().unwrap().lowest_accepted(), None);
+    let (mount, shared) = (
+        mount_anchor_path(&root, &volume),
+        anchor_path(&root, &volume),
+    );
+    let good = format!("seq {:020}\n", 7);
+    let hint = format!("seq {0:020}\nhint {0:020} token 1\n", 9);
+    let unknown = format!("{good}note 1\n");
+    for (record, other, floor) in [
+        (&mount, &shared, "mount-private floor"),
+        (&shared, &mount, "shared floor"),
+    ] {
+        fs::write(other, &good).unwrap();
+        let long = "7".repeat(1 << 20);
+        for damage in ["", "seq 7\n", &long, &hint, &unknown] {
+            fs::write(record, damage).unwrap();
+            // Only the shared record can hold a hint, and the higher one counts.
+            if damage == hint && *record == shared {
+                assert_eq!(inspect().unwrap().unwrap().lowest_accepted(), Some(9));
+                continue;
+            }
+            let expected = format!("read {floor} {}: the record is damaged", record.display());
+            assert_eq!(inspect().unwrap_err().to_string(), expected);
+        }
+        fs::remove_file(record).unwrap();
+        fs::create_dir(record).unwrap();
+        assert!(
+            inspect()
+                .unwrap_err()
+                .to_string()
+                .ends_with("the record is damaged")
+        );
+        fs::remove_dir(record).unwrap();
+        assert_eq!(inspect().unwrap().unwrap().lowest_accepted(), Some(7));
+        fs::remove_file(other).unwrap();
+    }
+}
+
 /// A damaged record supplies no minimum and an unreadable one is an error, for
 /// an open cache and for a read without opening it.
 #[test]
@@ -550,6 +598,45 @@ fn both_readers_of_the_saved_minimums_treat_records_alike() {
     fs::remove_file(root.join("anchors")).unwrap();
     std::os::unix::fs::symlink(&scratch.0, root.join("anchors")).unwrap();
     assert!(inspect().unwrap_err().to_string().contains("symlink"));
+}
+
+/// A cache with a marker always has the directory of its records. Without it,
+/// only the reader that reports the minimums refuses.
+#[test]
+fn a_cache_that_lost_its_records_has_no_minimum_to_report() {
+    let scratch = ScratchDir::new();
+    let root = scratch.0.join("cache");
+    let volume = VolumeName::new("vol".to_owned()).unwrap();
+    drop(open(&root, 1_000_000));
+    let ordinary = || Cache::inspect_saved_minimums(&root, &origin(), &volume);
+    let intact = || Cache::inspect_intact_saved_minimums(&root, &origin(), &volume);
+    let none = SavedMinimums {
+        mount: None,
+        shared: None,
+    };
+    assert_eq!(intact().unwrap(), Some(none));
+    fs::remove_dir(root.join("anchors")).unwrap();
+    assert_eq!(ordinary().unwrap(), Some(none));
+    let error = intact().unwrap_err().to_string();
+    let expected = format!("stat {}: ", root.join("anchors").display());
+    assert!(error.starts_with(&expected), "{error}");
+}
+
+#[test]
+fn an_existing_cache_is_opened_and_a_missing_one_is_not_created() {
+    let scratch = ScratchDir::new();
+    let root = scratch.0.join("parent/cache");
+    let open_existing = || Cache::open_existing(&root, 1_000_000, &origin());
+    let error = open_existing().err().unwrap();
+    assert!(
+        matches!(&error, CacheError::Io { source, .. } if source.kind() == io::ErrorKind::NotFound),
+        "{error}"
+    );
+    assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 0);
+    fs::create_dir_all(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    Cache::close(open_existing().unwrap()).unwrap();
+    Cache::close(open_existing().unwrap()).unwrap();
 }
 
 #[test]

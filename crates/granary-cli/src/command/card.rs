@@ -379,6 +379,22 @@ pub(crate) fn load_configured(
     loaded
 }
 
+/// Say why the card of `name` was refused, and which file it is if the refusal
+/// names a directory above it.
+pub(crate) fn refused_card(
+    cards: &VolumeCards,
+    name: &ConfiguredVolume,
+    error: &VolumeCardError,
+) -> String {
+    let path = cards.path_of(name);
+    let card = if error.path() == path {
+        String::new()
+    } else {
+        format!(" The card is {}.", path.display())
+    };
+    format!("{error}.{card} Run gran check cards {name}")
+}
+
 /// Check cards without opening mountpoints, caches or network connections.
 pub(crate) fn check_cards(
     args: &[OsString],

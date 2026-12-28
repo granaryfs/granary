@@ -125,3 +125,41 @@ pub fn connection_card_decode_probe(data: &[u8]) {
     let _ = crate::ConfiguredVolume::parse(data);
     granary_net::connection_card::connection_card_decode_probe(data);
 }
+
+/// One byte beyond the longest instance name.
+pub const SYSTEMD_INSTANCE_DECODE_MAX_BYTES: usize = crate::volume_cards::SYSTEMD_INSTANCE_MAX + 1;
+
+/// Decode the name of a systemd instance, which systemd takes from the name of
+/// a unit file or link.
+///
+/// # Panics
+/// Panics if an accepted name is not the only spelling of its volume.
+pub fn systemd_instance_decode_probe(data: &[u8]) {
+    if let Ok(volume) = crate::ConfiguredVolume::from_systemd_instance(data) {
+        assert_eq!(volume.to_systemd_instance().as_bytes(), data);
+        let name = volume.to_string();
+        assert_eq!(crate::ConfiguredVolume::parse(name.as_bytes()), Ok(volume));
+    }
+}
+
+/// The most bytes that Linux allows for one extended attribute.
+pub const ACCESS_LIST_DECODE_MAX_BYTES: usize = 64 * 1024;
+#[cfg(target_os = "linux")]
+const _: () =
+    assert!(ACCESS_LIST_DECODE_MAX_BYTES == crate::fsguard::boot_folders::access::MAX_BYTES);
+
+/// Decode the POSIX access list of a directory for a mount at boot, which any
+/// filesystem can hold. Only Linux has the decoder.
+///
+/// # Panics
+/// Panics if an accepted list is too short for its three base entries, or if
+/// other users can write without having access.
+pub fn access_list_decode_probe(data: &[u8]) {
+    #[cfg(target_os = "linux")]
+    if let Some(access) = crate::fsguard::boot_folders::access::Access::parse(data, 0) {
+        assert!(data.len() >= 4 + 3 * 8);
+        assert!(access.others_have_access() || !access.others_can_write());
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = data;
+}

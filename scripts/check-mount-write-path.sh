@@ -11,6 +11,7 @@
 #   command.rs and command/completion.rs: help, version and completion;
 #   command/addon.rs: the add-on dispatch, which execs only an installed sibling;
 #   attach.rs: parsing, admission, preflight, session, daemon and shutdown;
+#   attach/boot.rs: the directories and the checks of a mount at boot;
 #   attach/dead_mount.rs: removal of a mount by name whose process has ended;
 #   attach/control/support.rs: bounded support-producer lifecycle and framing;
 #   attach/mount_table.rs: mount preflight and shutdown verification;
@@ -80,6 +81,7 @@ import tempfile
 
 SRC = pathlib.Path("crates/granary-cli/src")
 PRODUCTION = {
+    "attach/boot.rs",
     "attach/control.rs",
     "attach/control/client.rs",
     "attach/control/endpoint.rs",
@@ -121,11 +123,11 @@ TESTS = {
     "attach/control/service/tests.rs",
     "attach/control/support/tests.rs",
     "attach/control/transport/tests.rs",
-    "attach/dead_mount/tests.rs", "attach/metrics_export/tests.rs",
+    "attach/boot/tests.rs", "attach/dead_mount/tests.rs", "attach/metrics_export/tests.rs",
     "attach/stop_signals/tests.rs", "attach/stop_signals/tests/process.rs",
 
     "tests.rs", "attach/tests.rs", "support_bundle/tests.rs",
-    "attach/tests/daemon_linux.rs", "attach/tests/bounded_unmount.rs", "attach/mount_table/tests.rs", "admission/tests.rs", "sink/tests.rs",
+    "attach/tests/daemon_linux.rs", "attach/tests/daemon_linux/boot_mount.rs", "attach/tests/bounded_unmount.rs", "attach/mount_table/tests.rs", "admission/tests.rs", "sink/tests.rs",
     "keys/tests.rs", "path_separation/tests.rs", "publish_config/tests.rs", "cache_size/tests.rs",
     "terminal/tests.rs", "signals/tests.rs", "publication/tests.rs",
     "publication/tests/finished.rs", "publication/tests/mount_state.rs", "publication/tests/refusals.rs",
@@ -161,6 +163,7 @@ REQUIRED = {
     "attach/control/service.rs": {"serve", "Control::start", "Control::finish"},
     "attach/control/support.rs": {"answer", "request", "serve", "Support::start"},
     "attach/control/transport.rs": {"allocate_body"},
+    "attach/boot.rs": {"BootVolume::prepare", "run"},
     "attach/dead_mount.rs": {"remove"},
     "attach/stop_signals.rs": {"watch", "arm", "arm_with_helper_timeout", "set_helper_wait", "now", "HelperWait::start", "follow", "act", "end", "lock_route", "read_status", "mask_of", "holds"},
     "attach/metrics_export.rs": {"Options::prepare", "read_configuration", "start_with", "start", "record_event"},
@@ -581,6 +584,7 @@ def scan():
         "newest": 'Some("newest") => command::newest::invoke(rest, flags)',
         "verify": 'Some("verify") => match parse_verify(rest) {',
         "mount": 'Some("mount") => match parse_mount(rest) {',
+        "prepare-mount": 'Some("prepare-mount") => attach::boot::invoke(rest)',
         "umount": 'Some("umount") => match parse_umount(rest) {',
         "fallback": '_ => command::invalid_top_level(args.first())',
     }
@@ -592,7 +596,7 @@ def scan():
         key = matches[0]
         need(key not in seen, f"duplicate main verb arm: {key}")
         seen.add(key)
-        if key not in ("mount", "umount", "fallback"):
+        if key not in ("mount", "prepare-mount", "umount", "fallback"):
             exclusions["main.rs"].append((start, end))
     need(seen == set(headers), "missing main verb arm anchor")
     sink_statement = "let destination = logging::Destination::with_policy(original_stderr, log_file, log_settings.format, log_settings.paths, bundle_history.clone(),);"
