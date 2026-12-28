@@ -84,7 +84,13 @@ fn an_option_this_connector_does_not_apply_is_refused_by_name() {
 #[test]
 fn every_client_option_is_applied_ignored_by_design_or_refused() {
     use ClientConfigKey as K;
-    let applied = [K::AllowHttp, K::Timeout, K::ConnectTimeout, K::Http1Only];
+    let applied = [
+        K::AllowHttp,
+        K::Timeout,
+        K::ConnectTimeout,
+        K::Http1Only,
+        K::PoolMaxIdlePerHost,
+    ];
     // Not client settings (content type) or a documented loss (DNS shuffle).
     let ignored = [K::DefaultContentType, K::RandomizeAddresses];
     let every = [
@@ -118,7 +124,7 @@ fn every_client_option_is_applied_ignored_by_design_or_refused() {
     for (key, default) in UNSUPPORTED {
         let set = match default {
             "false" => "true",
-            _ if matches!(key, K::PoolMaxIdlePerHost | K::Http2MaxFrameSize) => "7",
+            _ if matches!(key, K::Http2MaxFrameSize) => "7",
             _ if format!("{key:?}").contains("Timeout")
                 || format!("{key:?}").contains("Interval") =>
             {
@@ -242,5 +248,26 @@ fn an_unreadable_timeout_option_refuses_the_client() {
             reason.contains("is not a whole number"),
             "{key:?}: {reason}"
         );
+    }
+}
+
+/// Both zero and a positive idle pool limit build a client.
+#[test]
+fn an_idle_pool_limit_accepts_whole_numbers() {
+    let key = ClientConfigKey::PoolMaxIdlePerHost;
+    for value in ["0", "7"] {
+        let options = ClientOptions::default().with_config(key, value);
+        client(&options).unwrap_or_else(|reason| panic!("{key:?} = {value:?}: {reason}"));
+    }
+}
+
+/// Invalid idle pool limits fail with a diagnostic that names the setting.
+#[test]
+fn an_idle_pool_limit_refuses_invalid_values_by_name() {
+    let key = ClientConfigKey::PoolMaxIdlePerHost;
+    for value in ["1.5", "", "-1", "18446744073709551616"] {
+        let options = ClientOptions::default().with_config(key, value);
+        let reason = client(&options).expect_err("an invalid idle pool limit must refuse");
+        assert_eq!(reason, format!("{key:?} is {value:?}, not a whole number"));
     }
 }

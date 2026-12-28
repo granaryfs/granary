@@ -1,8 +1,18 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
+use std::pin::{Pin, pin};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use super::*;
+use object_store::client::{
+    HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpService,
+};
 use object_store::memory::InMemory;
+use reqwest::{Method, StatusCode};
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::net::TcpListener;
+use tokio::task::JoinSet;
 use tokio::time::timeout_at;
 
 /// A range read consumes 4 KiB, and cleanup preserves unrelated names.
@@ -351,7 +361,6 @@ impl object_store::client::HttpService for MissingPutEtag {
         'a: 'f,
         Self: 'f,
     {
-        use object_store::client::HttpResponse;
         Box::pin(async move {
             let timed = request.uri().path().contains("/create_1_kib/");
             let size = if timed {
@@ -372,15 +381,7 @@ impl object_store::client::HttpService for MissingPutEtag {
                 }
                 Ok(response)
             } else {
-                let mut response = HttpResponse::new(vec![BYTE; size].into());
-                let headers = response.headers_mut();
-                headers.insert("etag", "\"fixture\"".parse().unwrap());
-                headers.insert(
-                    "last-modified",
-                    "Tue, 01 Dec 2026 00:00:00 GMT".parse().unwrap(),
-                );
-                headers.insert("content-length", size.to_string().parse().unwrap());
-                Ok(response)
+                Ok(s3_get_response(vec![BYTE; size]))
             }
         })
     }
@@ -551,4 +552,210 @@ async fn cancelled_window_keeps_keys_ready_for_cleanup() {
     .await;
     assert!(result.is_err());
     assert_eq!(pending.len(), 32);
+}
+
+/// Builds a successful S3 GET response with the metadata required by the adapter.
+fn s3_get_response(body: Vec<u8>) -> HttpResponse {
+    let length = body.len().into();
+    let mut response = HttpResponse::new(body.into());
+    let headers = response.headers_mut();
+    headers.insert("etag", "\"fixture\"".parse().unwrap());
+    headers.insert(
+        "last-modified",
+        "Tue, 01 Dec 2026 00:00:00 GMT".parse().unwrap(),
+    );
+    headers.insert("content-length", length);
+    response
+}
+
+/// Records requests by client and simulates an unanswered create and failed cleanup.
+#[derive(Clone, Debug, Default)]
+struct Requests {
+    next: Arc<AtomicUsize>,
+    calls: Arc<std::sync::Mutex<Vec<(usize, Method, String)>>>,
+    client: usize,
+}
+
+impl HttpConnector for Requests {
+    // Assigns an identity and checks that only the two checked clients disable pooling.
+    fn connect(&self, options: &ClientOptions) -> object_store::Result<HttpClient> {
+        let client = self.next.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(
+            options
+                .get_config_value(&object_store::ClientConfigKey::PoolMaxIdlePerHost)
+                .as_deref(),
+            if client == 0 { None } else { Some("0") },
+            "unexpected idle pool setting for client {client}"
+        );
+        Ok(HttpClient::new(Self {
+            client,
+            ..self.clone()
+        }))
+    }
+}
+
+impl HttpService for Requests {
+    // The first create commits before its 503, and the cleanup DELETE fails.
+    fn call<'a, 'f>(
+        &'a self,
+        request: HttpRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<HttpResponse, HttpError>> + Send + 'f>>
+    where
+        'a: 'f,
+        Self: 'f,
+    {
+        let method = request.method();
+        let mut calls = self.calls.lock().unwrap();
+        let repeated = calls.iter().any(|(_, called, _)| called == method);
+        let path = request.uri().path();
+        calls.push((self.client, method.clone(), path.to_owned()));
+        let (parent, name) = path.rsplit_once('/').unwrap();
+        let run = parent.rsplit('/').next().unwrap();
+        if method == Method::GET && name == "create" {
+            let response = s3_get_response(format!("{run}/original").into_bytes());
+            return Box::pin(std::future::ready(Ok(response)));
+        }
+        let mut response = HttpResponse::new(Vec::new().into());
+        *response.status_mut() = match (method, name, repeated) {
+            (&Method::PUT | &Method::DELETE, "create", false) => StatusCode::SERVICE_UNAVAILABLE,
+            (&Method::PUT, "create", true) => StatusCode::PRECONDITION_FAILED,
+            (&Method::GET, _, _) => StatusCode::NOT_FOUND,
+            _ => StatusCode::FORBIDDEN,
+        };
+        Box::pin(std::future::ready(Ok(response)))
+    }
+}
+
+/// The example sends a create once and reports failure from the separate cleanup client.
+#[tokio::test(start_paused = true)]
+async fn probe_clients_send_once_and_cleanup_reports_remaining_keys() {
+    let options = parse_args(
+        [
+            "--prefix=scratch",
+            "--endpoint=https://example.invalid",
+            "--bucket=scratch",
+        ]
+        .map(str::to_owned),
+        |_| None,
+    )
+    .unwrap()
+    .unwrap();
+    let requests = Requests::default();
+    let builder = s3_client(&options, |_| Ok("synthetic".to_owned()))
+        .unwrap()
+        .with_http_connector(requests.clone());
+    let error = run(&options, builder).await.unwrap_err();
+    let calls = requests.calls.lock().unwrap();
+    let checked = calls
+        .iter()
+        .filter(|(_, method, _)| *method != Method::DELETE);
+    let deletes: Vec<_> = calls
+        .iter()
+        .filter(|(_, method, _)| *method == Method::DELETE)
+        .collect();
+    let puts = checked
+        .clone()
+        .filter(|(_, method, _)| *method == Method::PUT)
+        .count();
+    let distinct_cleanup = deletes
+        .iter()
+        .all(|(client, _, _)| checked.clone().all(|(checked, _, _)| checked != client));
+    let has_guidance = error.contains("check scratch delete permissions and store availability");
+    assert_eq!(
+        (puts, deletes.len(), distinct_cleanup, has_guidance),
+        (2, 2, true, true),
+        "{calls:?}\n{error}"
+    );
+    let (_, _, path) = deletes.first().unwrap();
+    let key = path.strip_prefix("/scratch/").unwrap();
+    assert!(error.lines().any(|line| line == key), "{error}");
+}
+
+/// The first checked client sends its PUT and cleanup verification GET on separate sockets.
+#[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "drives real loopback connections outside the deterministic simulator"
+)]
+async fn probe_clients_open_new_connections() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let options = parse_args(
+        [
+            "--prefix=scratch".to_owned(),
+            format!("--endpoint=http://{}", listener.local_addr().unwrap()),
+            "--bucket=scratch".to_owned(),
+        ],
+        |_| None,
+    )
+    .unwrap()
+    .unwrap();
+    let builder = s3_client(&options, |_| Ok("synthetic".to_owned())).unwrap();
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut serve = pin!(async {
+        let mut connections = JoinSet::new();
+        loop {
+            let (stream, peer) = listener.accept().await.unwrap();
+            let calls = Arc::clone(&calls);
+            connections.spawn(async move {
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                while stream.read_line(&mut line).await.unwrap() != 0 {
+                    let mut parts = line.split_ascii_whitespace();
+                    let method = parts.next().unwrap().to_owned();
+                    let path = parts.next().unwrap().to_owned();
+                    let mut length = 0;
+                    loop {
+                        line.clear();
+                        assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                        if line == "\r\n" {
+                            break;
+                        }
+                        if let Some((name, value)) = line.split_once(':')
+                            && name.eq_ignore_ascii_case("content-length")
+                        {
+                            length = value.trim().parse().unwrap();
+                        }
+                    }
+                    let body =
+                        tokio::io::copy(&mut (&mut stream).take(length), &mut tokio::io::sink())
+                            .await
+                            .unwrap();
+                    assert_eq!(body, length);
+                    let status = match method.as_str() {
+                        "PUT" => "403 Forbidden",
+                        "GET" => "404 Not Found",
+                        _ => panic!("unexpected request method {method}"),
+                    };
+                    calls.lock().unwrap().push((method, path, peer));
+                    let response = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n");
+                    stream.write_all(response.as_bytes()).await.unwrap();
+                    line.clear();
+                }
+            });
+        }
+    });
+    let mut probe = pin!(run(&options, builder));
+    timeout(
+        Duration::from_secs(10),
+        poll_fn(|cx| {
+            let _ = serve.as_mut().poll(cx);
+            probe.as_mut().poll(cx)
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    let calls = calls.lock().unwrap();
+    let first_key: Vec<_> = calls
+        .iter()
+        .filter(|(_, path, _)| path.ends_with("/create"))
+        .map(|(method, _, peer)| (method.as_str(), *peer))
+        .collect();
+    let [("PUT", put), ("GET", _), ("GET", cleanup_get)] = first_key.as_slice() else {
+        panic!("expected a create, its read-back and its cleanup read, saw {calls:?}");
+    };
+    assert_ne!(
+        put, cleanup_get,
+        "the first client reused its PUT connection"
+    );
 }

@@ -37,7 +37,7 @@ reqwest = { workspace = true, optional = true, features = ["rustls", "http2"] }
 
 [dev-dependencies]
 # The tests create their own runtime and coordinate requests with barriers.
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["sync", "test-util"] }
 # The bounded-read tests need a DISHONEST backend, which means fabricating
 # a `GetResultPayload::Stream` — and IMPLEMENTING `Stream` requires naming
 # the trait. The library does not: it only calls `poll_next` on a
