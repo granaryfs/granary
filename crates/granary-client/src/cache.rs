@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
-// @file-disposition-lines: 2934
+// @file-disposition-lines: 2933
 // @file-disposition: SPLIT — cache.rs owns the writer and reader state machines.
 // Its children handle paths, free space, writes, markers, anchors and index
 // loading. This file is under the 3,000-line trigger.
@@ -1876,7 +1876,7 @@ fn build_writer_state(
     // foreign; following one would truncate a file outside the root,
     // and an `O_WRONLY` open of a FIFO would BLOCK until a reader
     // appeared, wedging `Cache::open` with the flock already held.
-    fsguard::create_regular_lock(&guard_path, true).map_err(io_err("create guard"))?;
+    fsguard::create_regular_lock(&guard_path).map_err(io_err("create guard"))?;
 
     sweep_orphaned_txn_files(root)?;
 
@@ -2190,8 +2190,7 @@ impl Cache {
                 if !marker_was_present {
                     create_dirs()?;
                 }
-                fsguard::normalize_regular_lock(lock.file(), true)
-                    .map_err(io_err("normalize lock"))?;
+                fsguard::normalize_regular_lock(lock.file()).map_err(io_err("normalize lock"))?;
                 if !marker_present {
                     check_marker(root, &expected_marker, true)?;
                 }

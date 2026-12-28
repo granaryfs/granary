@@ -595,9 +595,7 @@ impl Store {
 
     /// Normalizes the lock file only while holding its exclusive lock.
     fn normalize_write_lock(root: &Path, lock: &LockedFile) -> Result<(), StoreError> {
-        lock.file()
-            .set_permissions(fs::Permissions::from_mode(0o600))
-            .and_then(|()| lock.file().set_len(0))
+        fsguard::normalize_regular_lock(lock.file())
             .map_err(io_err(format!("normalize {}", root.join("lock").display())))
     }
 

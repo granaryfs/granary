@@ -292,7 +292,7 @@ fn a_fifo_with_no_reader_is_refused_promptly_rather_than_blocking() {
     mkfifo(&p);
     assert!(
         within_deadline("create_regular_lock on a reader-less FIFO", move || {
-            create_regular_lock(&p, false)
+            create_regular_lock(&p)
         })
         .is_err(),
         "a FIFO must never be accepted as a lock file"
@@ -337,7 +337,7 @@ fn a_fifo_with_a_live_reader_is_refused_by_the_fstat_not_by_enxio() {
 
     let probe = p.clone();
     let result = within_deadline("create_regular_lock on a peer-connected FIFO", move || {
-        create_regular_lock(&probe, false)
+        create_regular_lock(&probe)
     });
     let _ = done_tx.send(());
     let err = result
@@ -419,11 +419,11 @@ fn open_regular_append_refuses_a_fifo_and_never_creates() {
 fn create_regular_lock_still_creates_an_ordinary_lock() {
     let dir = ScratchDir::new();
     let p = dir.0.join("lock");
-    let f = create_regular_lock(&p, false).unwrap_or_else(|e| panic!("{e}"));
+    let f = create_regular_lock(&p).unwrap_or_else(|e| panic!("{e}"));
     assert!(f.metadata().unwrap_or_else(|e| panic!("{e}")).is_file());
     // Re-opening an existing lock must keep working — the flock
     // protocol depends on it.
-    drop(create_regular_lock(&p, false).unwrap_or_else(|e| panic!("{e}")));
+    drop(create_regular_lock(&p).unwrap_or_else(|e| panic!("{e}")));
 }
 /// A HARD LINK planted at the lock path must be REFUSED, and — the
 /// half that is the actual defect — its target must still hold its
@@ -442,7 +442,7 @@ fn a_hard_linked_lock_is_refused_without_truncating_its_target() {
     let planted = dir.0.join("lock");
     std::fs::hard_link(&victim, &planted).unwrap_or_else(|e| panic!("{e}"));
 
-    let refused = create_regular_lock(&planted, false);
+    let refused = create_regular_lock(&planted);
     assert!(
         refused.is_err(),
         "a hard link at the lock path must be refused: O_NOFOLLOW does not \
@@ -457,7 +457,7 @@ fn a_hard_linked_lock_is_refused_without_truncating_its_target() {
 
     // CONTROL: an ordinary, sole-linked path still works.
     let ordinary = dir.0.join("ordinary-lock");
-    drop(create_regular_lock(&ordinary, false).unwrap_or_else(|e| panic!("{e}")));
+    drop(create_regular_lock(&ordinary).unwrap_or_else(|e| panic!("{e}")));
 }
 
 /// The append open has the same gap with a different sink: records
@@ -494,7 +494,7 @@ fn re_creating_an_existing_lock_still_truncates_it() {
     let dir = ScratchDir::new();
     let p = dir.0.join("lock");
     std::fs::write(&p, b"stale contents from a previous run").unwrap_or_else(|e| panic!("{e}"));
-    drop(create_regular_lock(&p, false).unwrap_or_else(|e| panic!("{e}")));
+    drop(create_regular_lock(&p).unwrap_or_else(|e| panic!("{e}")));
     assert_eq!(
         std::fs::metadata(&p)
             .unwrap_or_else(|e| panic!("{e}"))

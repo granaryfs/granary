@@ -167,16 +167,7 @@ impl MetadataBudget {
     /// prospective node's overhead; they do pay for the nodes already
     /// held, through [`retained_total`](Self::retained_total).
     pub(super) fn charge_before_structure_node(&self, worst_case: u64) -> Result<(), ResolveError> {
-        let attempted = self
-            .retained_total()
-            .saturating_add(NODE_COST_BYTES)
-            .saturating_add(worst_case);
-        if attempted > METADATA_BUDGET_BYTES {
-            return Err(ResolveError::MetadataBudgetExceeded { attempted });
-        }
-        #[cfg(test)]
-        Self::record_peak(attempted);
-        Ok(())
+        self.charge_before_fetch(worst_case.saturating_add(NODE_COST_BYTES))
     }
 
     /// [`fold`](Self::fold) for a structure node: its actual bytes, and
