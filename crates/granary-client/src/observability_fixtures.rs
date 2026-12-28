@@ -1,16 +1,30 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-use super::*;
-use crate::observe::RecoverEvent;
-use crate::{BackoffCause, BackoffOutcome, CommitStopCause, MetricsFailureClass};
+//! Samples of every diagnostic and event, with the names and fields that each
+//! must show, shared by the observability tests of the client and the CLI.
+//!
+//! Some occur more than once, with other values. Outside the client's own tests,
+//! the two fault events need the feature `overlay-fault-tests`.
 
-/// Build the typed diagnostics in inventory order.
+use crate::observe::RecoverEvent;
+use crate::{
+    Age, BackoffCause, BackoffOutcome, CacheAction, ClientEvent, CommitStopCause, FailureClass,
+    FilterDetail, FilterRejection, FilterSource, HttpSeam, IndexFileKind, LogDestination,
+    LogFormat, MetricsFailureClass, OperationKind, OperatorDiagnostic, Outcome, ProxyVariableName,
+    PublishOperationId, RecoveryClass, RetryReason, SignalKind, TeardownCause, WalkOutcome,
+    WireRetryClass,
+};
+#[cfg(any(test, feature = "overlay-fault-tests"))]
+use crate::{FaultPhase, OverlayFaultPoint, SyncFaultPhase, SyncFaultPoint, SyncObjectKind};
+
+/// Builds samples of every diagnostic, in the order of [`INVENTORY`].
 #[expect(
     clippy::too_many_lines,
     reason = "exhaustive typed constructor fixtures"
 )]
-pub(super) fn diagnostics() -> Vec<OperatorDiagnostic> {
+#[must_use]
+pub fn diagnostics() -> Vec<OperatorDiagnostic> {
     vec![
         OperatorDiagnostic::cache_journal_is_broken_after_a_failed_reopen_mid(),
         OperatorDiagnostic::cache_journal_flush_failed_records_stay_buffered(FailureClass::Io),
@@ -93,6 +107,11 @@ pub(super) fn diagnostics() -> Vec<OperatorDiagnostic> {
         OperatorDiagnostic::seam_attempt_failed_retrying_once(
             HttpSeam::PutMeta,
             WireRetryClass::Unsent,
+            FailureClass::Io,
+        ),
+        OperatorDiagnostic::seam_attempt_failed_retrying_once(
+            HttpSeam::PutMeta,
+            WireRetryClass::ConnectionFailed,
             FailureClass::Io,
         ),
         OperatorDiagnostic::seam_attempt_failed_retrying_once(
@@ -201,11 +220,13 @@ pub(super) fn diagnostics() -> Vec<OperatorDiagnostic> {
     ]
 }
 
-pub(super) fn structure_walk(outcome: WalkOutcome) -> OperatorDiagnostic {
+/// Builds the structure walk diagnostic of a step that ended with `outcome`.
+pub(crate) fn structure_walk(outcome: WalkOutcome) -> OperatorDiagnostic {
     OperatorDiagnostic::structure_walk(7, outcome, 7, 7, 7, 7, 7)
 }
 
-pub(super) const INVENTORY: &[(&str, &[&str])] = &[
+/// The name and the fields that each entry of [`diagnostics`] must show.
+pub const INVENTORY: &[(&str, &[&str])] = &[
     (
         "client.cache.journal_appends_stopped",
         &["event", "message"],
@@ -445,6 +466,10 @@ pub(super) const INVENTORY: &[(&str, &[&str])] = &[
         &["event", "message", "seam", "class", "error"],
     ),
     (
+        "client.seam.attempt_retry",
+        &["event", "message", "seam", "class", "error"],
+    ),
+    (
         "client.writable.shutdown_coordination_failed",
         &["event", "message", "coordination", "cache_closed"],
     ),
@@ -659,7 +684,12 @@ pub(super) const INVENTORY: &[(&str, &[&str])] = &[
     ),
 ];
 
-pub(super) fn events() -> Vec<ClientEvent> {
+/// Builds samples of every event, in the order of [`EVENT_INVENTORY`].
+///
+/// # Panics
+/// Panics if the fixed bytes give no publish operation id.
+#[must_use]
+pub fn events() -> Vec<ClientEvent> {
     vec![
         ClientEvent::commit_contention(4, 1),
         ClientEvent::commit_backoff(BackoffCause::Outage, BackoffOutcome::Entered),
@@ -711,9 +741,9 @@ pub(super) fn events() -> Vec<ClientEvent> {
         ClientEvent::overlay_reconcile_refused(crate::OverlayRefusal::Unresolved),
         ClientEvent::overlay_sweep(7, 800),
         ClientEvent::overlay_failures_dropped(3),
-        #[cfg(feature = "overlay-fault-tests")]
+        #[cfg(any(test, feature = "overlay-fault-tests"))]
         ClientEvent::overlay_fault(OverlayFaultPoint::StageWrite, FaultPhase::Before, 2, 9),
-        #[cfg(feature = "overlay-fault-tests")]
+        #[cfg(any(test, feature = "overlay-fault-tests"))]
         ClientEvent::sync_fault(
             SyncFaultPoint::Capture,
             SyncFaultPhase::After,
@@ -725,7 +755,10 @@ pub(super) fn events() -> Vec<ClientEvent> {
         ClientEvent::op_retry(OperationKind::Rebase, 3, RetryReason::Conflict),
         ClientEvent::op_failed(OperationKind::Fsync, FailureClass::Io),
         ClientEvent::metrics_export_failed(MetricsFailureClass::Internal),
-        ClientEvent::publish_bound(PublishOperationId::draw(&mut SeedRandom, 8).unwrap()),
+        ClientEvent::publish_bound(
+            PublishOperationId::draw(&mut SeedRandom, 8)
+                .unwrap_or_else(|error| panic!("{error:?}")),
+        ),
         ClientEvent::log_config(LogFormat::Json, LogDestination::File),
         ClientEvent::log_filter_rejected(
             FilterSource::RustLog,
@@ -757,7 +790,9 @@ pub(super) fn events() -> Vec<ClientEvent> {
     ]
 }
 
-pub(super) struct SeedRandom;
+/// Randomness that always gives the same byte, for ids that tests compare.
+#[derive(Debug)]
+pub struct SeedRandom;
 impl granary_core::secure_random::SecureRandom for SeedRandom {
     fn fill(
         &mut self,
@@ -768,7 +803,8 @@ impl granary_core::secure_random::SecureRandom for SeedRandom {
     }
 }
 
-pub(super) const EVENT_INVENTORY: &[(&str, &[&str])] = &[
+/// The name and the fields that each entry of [`events`] must show.
+pub const EVENT_INVENTORY: &[(&str, &[&str])] = &[
     ("commit.contention", &["event", "commits", "conflicts"]),
     ("commit.backoff", &["event", "cause", "outcome"]),
     ("commit.backoff", &["event", "cause", "outcome", "attempts"]),
@@ -853,12 +889,12 @@ pub(super) const EVENT_INVENTORY: &[(&str, &[&str])] = &[
     ("overlay.reconcile_refused", &["event", "reason"]),
     ("overlay.sweep", &["event", "files", "bytes"]),
     ("overlay.failures_dropped", &["event", "dropped"]),
-    #[cfg(feature = "overlay-fault-tests")]
+    #[cfg(any(test, feature = "overlay-fault-tests"))]
     (
         "overlay.fault",
         &["event", "point", "phase", "occurrence", "record_index"],
     ),
-    #[cfg(feature = "overlay-fault-tests")]
+    #[cfg(any(test, feature = "overlay-fault-tests"))]
     (
         "sync.fault",
         &["event", "point", "phase", "occurrence", "object_kind"],
@@ -899,8 +935,14 @@ pub(super) const EVENT_INVENTORY: &[(&str, &[&str])] = &[
     ),
 ];
 
-pub(super) fn has_identity(record: &str, name: &str) -> bool {
-    record.contains(name)
-        || (name == "client.structure.walk"
-            && record.contains("granary_client::resolve: structure walk"))
+/// Returns whether `record` shows the event `name`, by its name or, for the
+/// structure walk, by its text form.
+#[must_use]
+pub fn has_identity(record: &str, name: &str) -> bool {
+    // `mount.unmount` is also a part of `client.mount.unmount_failed`.
+    let in_name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.');
+    record.match_indices(name).any(|(at, _)| {
+        !record[..at].ends_with(in_name) && !record[at + name.len()..].starts_with(in_name)
+    }) || (name == "client.structure.walk"
+        && record.contains("granary_client::resolve: structure walk"))
 }

@@ -7,12 +7,11 @@ use super::*;
 use crate::attach::control::testkit::{Script, ScriptedListener, ScriptedStream, blocking_drop};
 use granary_client::{
     BundleHistory, ClientEvent, ClientMetrics, CorrelationId, FailureClass, LocalConflictStatus,
-    LogFormat, LogPaths, OperationKind, RecordWriter,
+    LogFormat, LogPaths, OperationKind, RecordWriter, observability_fixtures::SeedRandom,
 };
 use granary_core::{
     hash::GrainId,
     mount_control::MountKey,
-    secure_random::{EntropyUnavailable, SecureRandom},
     sheaf::Timestamp,
     support::{
         BundleCache, BundleConfiguration, BundleEntryStatus, BundleFailures, BundleKind,
@@ -90,15 +89,6 @@ impl RecordWriter for StalledWriter {
     fn write_record(&self, _: &granary_client::LogRecord) {
         let _ = self.entered.send(());
         let _ = self.release.lock().unwrap().recv();
-    }
-}
-
-struct Seed;
-
-impl SecureRandom for Seed {
-    fn fill(&mut self, destination: &mut [u8]) -> Result<(), EntropyUnavailable> {
-        destination.fill(42);
-        Ok(())
     }
 }
 
@@ -191,7 +181,7 @@ fn emit_history(
         history.clone(),
     );
     tracing::subscriber::with_default(subscriber, || {
-        let id = CorrelationId::draw(&mut Seed).unwrap();
+        let id = CorrelationId::draw(&mut SeedRandom).unwrap();
         LocalConflictStatus::new(Path::new("S3CR3T"), id)
             .unwrap()
             .emit_telemetry();
@@ -203,7 +193,7 @@ fn test_owners(
     history: BundleHistory,
     overlay: Option<Arc<dyn Fn() -> Result<BundleOverlay, BundleRefusal> + Send + Sync>>,
 ) -> crate::support_bundle::LiveOwners {
-    let metrics = ClientMetrics::new(&mut Seed);
+    let metrics = ClientMetrics::new(&mut SeedRandom);
     metrics.record_rebase_conflict();
     crate::support_bundle::LiveOwners {
         configuration: Ok(configuration()),

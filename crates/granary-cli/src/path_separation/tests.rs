@@ -520,7 +520,7 @@ fn a_relative_store_path_with_a_nonexistent_top_component_resolves() {
 #[test]
 fn a_relative_path_in_a_deleted_working_directory_returns_error() {
     let mut dir = None;
-    if !crate::tests::in_test_child(
+    if !granary_client::test_child::in_test_child(
         "path_separation::tests::a_relative_path_in_a_deleted_working_directory_returns_error",
         |child| {
             let cwd = dir.insert(ScratchDir::new());

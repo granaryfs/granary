@@ -244,6 +244,9 @@ fn sample_time() -> Instant {
     Instant::now()
 }
 
+// `runtime`, `lock` and `signing_key` repeat those of `layout_compat.rs` on
+// purpose: its guide copies that file and `scratch/mod.rs` to an older tag, and
+// a shared module for these three would be one more file to copy.
 fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()

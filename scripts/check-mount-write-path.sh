@@ -131,7 +131,7 @@ TESTS = {
     "publication/tests/finished.rs", "publication/tests/mount_state.rs", "publication/tests/refusals.rs",
     "publication_report/tests.rs", "recover/tests.rs", "recover/cut_files/tests.rs",
     "overlay_discard/tests.rs", "overlay_discard/reconcile/tests.rs",
-    "logging/tests.rs", "sink/tests/fixtures.rs", "tests/observability_scan.rs",
+    "logging/tests.rs", "tests/observability_scan.rs",
     "command/tests.rs",
     "command/explore/tests.rs", "command/explore/details/tests.rs",
     "command/explore/revision/tests.rs", "command/explore/revision/preview/tests.rs",

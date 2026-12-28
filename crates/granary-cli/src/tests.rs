@@ -2409,28 +2409,6 @@ async fn read_live_cat_files<R: RootStore + BinStore>(
     (receipt, expected)
 }
 
-pub(crate) fn in_test_child(
-    identity: &str,
-    configure: impl FnOnce(&mut std::process::Command),
-) -> bool {
-    if std::env::var("GRANARY_TEST_CHILD").ok().as_deref() == Some(identity) {
-        return true;
-    }
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-    child
-        .args(["--exact", identity, "--nocapture"])
-        .env("GRANARY_TEST_CHILD", identity);
-    configure(&mut child);
-    let output = child.output().unwrap();
-    assert!(output.status.success(), "{output:?}");
-    // A stale identity runs zero tests and still exits 0: require this one ran.
-    assert!(
-        String::from_utf8_lossy(&output.stdout).contains(&format!("test {identity} ... ok")),
-        "{output:?}"
-    );
-    false
-}
-
 /// **THE MOTIVATING SCENARIO, end to end.**
 ///
 /// An unauthenticated peer plants one object at a free seq above the
@@ -2452,7 +2430,7 @@ pub(crate) fn in_test_child(
 #[tokio::test]
 async fn seq_reads_the_honest_head_of_a_volume_a_planted_root_denied() {
     // The installed local writer belongs to the process for its entire lifetime.
-    if !in_test_child(
+    if !granary_client::test_child::in_test_child(
         "tests::seq_reads_the_honest_head_of_a_volume_a_planted_root_denied",
         |_| {},
     ) {

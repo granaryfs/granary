@@ -2368,27 +2368,7 @@ fn live_driver_reports_each_non_shutdown_end_once() {
     let identity = full_identity
         .strip_prefix(concat!(env!("CARGO_CRATE_NAME"), "::"))
         .unwrap_or(full_identity);
-    if std::env::var("GRANARY_LIVE_REPORT_TEST_CHILD")
-        .ok()
-        .as_deref()
-        != Some(identity)
-    {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", identity, "--nocapture"])
-            .env("GRANARY_LIVE_REPORT_TEST_CHILD", identity)
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success(),
-            "isolated live report control failed:\nstdout:\n{stdout}\nstderr:\n{}",
-            String::from_utf8_lossy(&output.stderr),
-        );
-        assert_eq!(
-            stdout.matches("test result: ok. 1 passed;").count(),
-            1,
-            "the isolated child must run exactly one passing test:\n{stdout}"
-        );
+    if !crate::test_child::in_test_child(identity, |_| {}) {
         return;
     }
 
