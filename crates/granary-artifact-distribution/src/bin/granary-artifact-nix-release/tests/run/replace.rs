@@ -164,6 +164,47 @@ fn nothing_starts_without_a_version_and_the_same_command_can_go_on() {
     call_with(&fixture, replacing_args()).unwrap();
 }
 
+/// Checks the advice when the first read of the newest version needs another key.
+#[test]
+fn a_fresh_replace_with_an_unknown_signer_gives_signer_advice() {
+    // The kind also covers bad signatures. Keep the more specific words tied
+    // to the UnknownSigner arm in gran's newest report.
+    let newest = include_str!("../../../../../../granary-cli/src/command/newest.rs");
+    assert!(newest.contains(
+        "PublishError::UnknownSigner { seq } => Refusal::new(\n            Kind::Untrusted,\n            \
+         format_args!(\"version {seq} is not signed with a trusted publisher key\")"
+    ));
+    let dir = Scratch::new();
+    let fixture = fixture_on(&dir.0, "none");
+    for (message, advice) in [
+        (
+            "version 5 is not signed with a trusted publisher key",
+            ". Nothing was published. Get the newest version's key from its owner over a channel \
+             you trust. Verify the version with it. Start again with --replace, a new --output-dir \
+             and that key as one more --publisher-key",
+        ),
+        ("root 5: signature verification failed", NOT_PUBLISHED),
+    ] {
+        fs::write(
+            &fixture.gran,
+            format!(
+                "#!/bin/sh\nPATH=\"${{0%/*}}\"\nexport PATH\n\
+                 if test \"$1\" != newest; then echo call >> \"$0.calls\"; exit 9; fi\n\
+                 printf '%s\\n' '{{\"schema_version\":1,\"volume\":\"release\",\"error\":\
+                 {{\"kind\":\"untrusted\",\"message\":\"{message}\"}}}}'\nexit 1\n"
+            ),
+        )
+        .unwrap();
+
+        let error = call_with(&fixture, replacing_args()).unwrap_err();
+
+        assert_eq!(fixture.nix_version_runs.get(), 0);
+        assert_eq!(file_names(&fixture.out), ["lock"]);
+        assert_eq!(lines(&fixture, "calls"), 0);
+        assert_eq!(error, format!("gran newest: {message} (exit 1: ){advice}"));
+    }
+}
+
 #[test]
 fn a_recorded_stop_asks_for_no_version() {
     let dir = Scratch::new();
@@ -314,10 +355,17 @@ fn real_flags(fixture: &ReleaseFixture, out: &Path, extra: &[&str]) -> Vec<OsStr
 
 /// The words of a command that a message shows, as a shell reads them.
 fn shell_words(command: &str) -> Vec<OsString> {
+    let (change_dir, command) = command.trim_start().split_once(" && ").unwrap();
+    assert!(change_dir.starts_with("cd "), "{change_dir}");
     let output = Command::new("/bin/sh")
-        .args(["-c", &format!("set -- {command}; printf '%s\\0' \"$@\"")])
+        .env("PATH", "")
+        .args([
+            "-c",
+            &format!("{change_dir} && set -- {command} && printf '%s\\0' \"$@\""),
+        ])
         .output()
         .unwrap();
+    assert!(output.status.success(), "{output:?}");
     String::from_utf8(output.stdout)
         .unwrap()
         .split_terminator('\0')
@@ -367,7 +415,8 @@ fn a_refusal_after_another_release_gives_the_next_command() {
             let cause = diagnostic.unwrap_or("server_answer=\"stale-base\"");
             assert!(reason.contains(cause), "{error}");
             let words = shell_words(command);
-            assert_eq!(words[0], std::env::args_os().next().unwrap());
+            let program = std::env::current_exe().unwrap().canonicalize().unwrap();
+            assert_eq!(words[0], program.as_os_str());
             // The same options in the same order, with these two at the end.
             let mut expected = real_flags(&fixture, &fixture.out, &["--replace", "--output-dir"]);
             let out = expected.iter().position(|arg| arg == "--output-dir");

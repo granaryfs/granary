@@ -23,6 +23,8 @@ use granary_core::hash::GrainId;
 use granary_core::root::VolumeName;
 use granary_core::rootstore::is_reserved_seq;
 use granary_net::endpoint::check_endpoint_userinfo;
+use nix::fcntl::{AT_FDCWD, AtFlags};
+use nix::unistd::{AccessFlags, faccessat};
 
 use super::narinfo::TrustedPublicKey;
 use super::plan::ClosurePlan;
@@ -361,19 +363,19 @@ impl PublisherKeys {
 /// The command that starts a release again in a new output directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartAgain {
-    /// The program of this release tool.
-    pub program: PathBuf,
-    /// Its arguments, without `--output-dir`.
+    /// The release tool's arguments, without `--output-dir`.
     pub args: Vec<OsString>,
     /// The absolute output directory of this run.
     pub output_dir: PathBuf,
 }
 
 impl StartAgain {
-    /// The command with a directory beside this one that does not exist yet.
-    /// `None` if a terminal cannot show it, if this process cannot create a
-    /// directory there, or if no name up to `-99` is free or can be looked up.
-    fn command(&self) -> Option<String> {
+    /// The command to restart from this run's working directory with a free
+    /// output directory beside the old one.
+    /// `None` if a terminal cannot show the command, the working directory cannot
+    /// be read, this process cannot create a directory there, or no name up to
+    /// `-99` can be used.
+    fn command(&self, program: &Path) -> Option<String> {
         let name = self.output_dir.file_name()?;
         if !granary_client::can_create_in(self.output_dir.parent()?) {
             return None;
@@ -388,8 +390,34 @@ impl StartAgain {
         })?;
         let mut args = self.args.clone();
         args.extend(["--output-dir".into(), free.into()]);
-        shell_command(&self.program, &args)
+        let folder = shell_command(&std::env::current_dir().ok()?, &[])?;
+        let command = shell_command(program, &args)?;
+        Some(format!("cd {folder} && {command}"))
     }
+}
+
+/// Finds an executable invocation path that resolves to the path of the running
+/// program. An upgrade during the run can have put a newer version there.
+fn find_restart_program() -> Option<PathBuf> {
+    let can_execute = |path: &Path| {
+        path.is_file() && faccessat(AT_FDCWD, path, AccessFlags::X_OK, AtFlags::AT_EACCESS).is_ok()
+    };
+    let invoked = std::env::args_os().next()?;
+    let path = if invoked.as_encoded_bytes().contains(&b'/') {
+        let path = PathBuf::from(invoked);
+        // realpath can drop a trailing /. even when stat rejects the name.
+        if !can_execute(&path) {
+            return None;
+        }
+        path
+    } else {
+        std::env::split_paths(&std::env::var_os("PATH")?)
+            .map(|dir| dir.join(&invoked))
+            .find(|path| can_execute(path))?
+    };
+    let invoked = fs::canonicalize(path).ok()?;
+    let running = fs::canonicalize(std::env::current_exe().ok()?).ok()?;
+    (invoked == running).then_some(invoked)
 }
 
 /// Settings for a single publication.
@@ -430,6 +458,26 @@ impl PublishConfig {
         } else {
             UNKNOWN_LANDING
         }
+    }
+
+    /// Advises how to verify the newest version's signer and start again.
+    /// With an authority, names `--replace` only if `start_again` is set.
+    #[must_use]
+    pub fn head_signer_advice(&self) -> String {
+        let steps = if !self.has_authority() {
+            "Build the release on that version. To publish again, use a new \
+             --output-dir, that version in --expect-root, that key as the only --publisher-key and \
+             its signing seed in --key-seed"
+        } else if self.start_again.is_some() {
+            "Start again with --replace, a new --output-dir and that key as one more --publisher-key"
+        } else {
+            "Build the release on that version. Start again with a new \
+             --output-dir, that key as one more --publisher-key and that version in --expect-root"
+        };
+        format!(
+            "Get the newest version's key from its owner over a channel you trust. \
+             Verify the version with it. {steps}"
+        )
     }
 
     /// The arguments that every `gran publish` call for this release has.
@@ -814,6 +862,20 @@ fn parse_report(
         );
         message.push_str(". ");
         match report {
+            Ok(report)
+                if status == Some(6)
+                    && names_this_volume(&report, config)
+                    && unknown_head_signer(&report)
+                    && (unpublished
+                        || !config.has_authority()
+                        || repeat_without_record(&report, call)) =>
+            {
+                if !unpublished {
+                    message.push_str(UNKNOWN_LANDING);
+                    message.push_str(". ");
+                }
+                message.push_str(&config.head_signer_advice());
+            }
             Ok(report) if unpublished => message.push_str(&next_attempt(&report, config)),
             Ok(report) if finished(&report, status, config, call) => {
                 message.push_str(FINISHED_BUT_REFUSED);
@@ -858,6 +920,20 @@ fn archived(report: &Json, status: Option<i32>, config: &PublishConfig, call: Ca
 /// a run.
 fn asked_status(report: &Json) -> bool {
     matches!(field(report, "routing_evidence"), Some(Json::Obj(_)))
+}
+
+/// Whether an authority report on a repeat shows that gran found no record.
+/// Gran asks for status before reading the newest version on that path.
+fn repeat_without_record(report: &Json, call: Call) -> bool {
+    matches!(
+        call,
+        Call::Repeat {
+            publication_id: None
+        }
+    ) && chose_authority(report)
+        && asked_status(report)
+        && field(report, "retention") == Some(&Json::s("none"))
+        && field(report, "publication_id") == Some(&Json::Null)
 }
 
 /// Whether gran refused beside a finished publication in its store. Gran does
@@ -965,29 +1041,41 @@ fn starts_from_another_version(report: &Json, config: &PublishConfig) -> bool {
     }
 }
 
+/// Recognises gran's diagnostic for a newest version signed by an unknown key.
+fn unknown_head_signer(report: &Json) -> bool {
+    field(report, "outcome") == Some(&Json::s("backend-error"))
+        && !refused_with_token(report)
+        && matches!(field(report, "diagnostic"), Some(Json::Str(text)) if text.starts_with(
+            "publication failed verifying remote state: the head root carries no signature \
+             by this key; inspect verified remote state before retrying"
+        ))
+}
+
+/// Whether the submission response carries a refusal token.
+fn refused_with_token(report: &Json) -> bool {
+    field(report, "response")
+        .and_then(|response| field(response, "token"))
+        .is_some_and(|token| *token != Json::Null)
+}
+
 /// The next step after a publication that did not land.
 fn next_attempt(report: &Json, config: &PublishConfig) -> String {
-    let refused_with = field(report, "response").and_then(|response| field(response, "token"));
-    if refused_with.is_none_or(|token| *token == Json::Null)
-        && field(report, "outcome") != Some(&Json::s("refused"))
-    {
+    if !refused_with_token(report) && field(report, "outcome") != Some(&Json::s("refused")) {
         return "Correct the cause, then repeat the same command".into();
     }
     if let Some(again) = &config.start_again
         && starts_from_another_version(report, config)
     {
-        return again.command().map_or_else(
-            || {
-                "This release does not start from the newest version. Start again with --replace \
-                 and a new --output-dir"
-                    .into()
-            },
-            |command| {
-                format!(
-                    "This release does not start from the newest version. Start again with this \
-                     command, which replaces the version that is the newest one then:\n  {command}"
-                )
-            },
+        let reason = "This release does not start from the newest version.";
+        if let Some(command) = find_restart_program().and_then(|program| again.command(&program)) {
+            return format!(
+                "{reason} Start again with this command, which replaces the version \
+                            that is the newest one then:\n  {command}"
+            );
+        }
+        return format!(
+            "{reason} Start again the same way as this run, with --replace and a new \
+                        --output-dir"
         );
     }
     let cause = match server_answer(report) {

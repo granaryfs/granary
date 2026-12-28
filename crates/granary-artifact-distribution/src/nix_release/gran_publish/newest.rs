@@ -35,6 +35,8 @@ const WRONG: &str = "it gave a wrong answer";
 pub enum NewestError {
     /// This `gran` has no `gran newest`.
     TooOld(PathBuf),
+    /// The newest version was signed by a key that this call does not trust.
+    UnknownSigner(String),
     /// `gran newest` did not run, did not end, or refused, for this reason.
     Failed(String),
 }
@@ -47,7 +49,7 @@ impl std::fmt::Display for NewestError {
                 "{} is too old for --replace with an authority: it has no `gran newest`",
                 gran.display()
             ),
-            Self::Failed(reason) => f.write_str(reason),
+            Self::UnknownSigner(reason) | Self::Failed(reason) => f.write_str(reason),
         }
     }
 }
@@ -84,12 +86,7 @@ impl GranProcess {
         {
             return Err(NewestError::TooOld(self.executable.clone()));
         }
-        read_answer(&output, volume).map_err(|reason| {
-            NewestError::Failed(format!(
-                "gran newest: {reason} ({})",
-                command_failure(output.status, &output.stderr)
-            ))
-        })
+        read_answer(&output, volume)
     }
 
     /// Run gran and keep a limited part of its output. If it does not end within
@@ -162,23 +159,36 @@ async fn read_stderr(mut stderr: impl AsyncRead + Unpin) -> io::Result<Vec<u8>> 
 
 /// Read the version from the one line that `gran newest --json` prints. `gran`
 /// ends an error with status 1, or 2 for wrong usage.
-fn read_answer(output: &CommandOutput, volume: &VolumeName) -> Result<Option<GrainId>, String> {
-    let line = std::str::from_utf8(&output.stdout).map_err(|_| WRONG)?;
+fn read_answer(
+    output: &CommandOutput,
+    volume: &VolumeName,
+) -> Result<Option<GrainId>, NewestError> {
+    let detail = |reason: &str| {
+        format!(
+            "gran newest: {reason} ({})",
+            command_failure(output.status, &output.stderr)
+        )
+    };
+    let failed = |reason: &str| NewestError::Failed(detail(reason));
+    let wrong = || failed(WRONG);
+    let line = std::str::from_utf8(&output.stdout).map_err(|_| wrong())?;
     let line = line.strip_suffix('\n').unwrap_or(line);
     // The parser would skip white space around the object.
     if line.contains('\n') || !line.starts_with('{') || !line.ends_with('}') {
-        return Err(WRONG.into());
+        return Err(wrong());
     }
-    let answer = Json::parse(line).map_err(|_| WRONG)?;
+    let answer = Json::parse(line).map_err(|_| wrong())?;
     let (Json::Obj(fields), Some(Json::UInt(1))) = (&answer, field(&answer, "schema_version"))
     else {
-        return Err(WRONG.into());
+        return Err(wrong());
     };
     let has = |name| fields.iter().any(|(field, _)| field == name);
     let asked = |found: Option<&Json>| found == Some(&Json::s(volume.as_str()));
     let named = field(&answer, "volume");
     match (has("newest"), has("error"), output.status) {
-        (true, false, Some(0)) if asked(named) => read_newest(&answer, volume),
+        (true, false, Some(0)) if asked(named) => {
+            read_newest(&answer, volume).map_err(|reason| failed(&reason))
+        }
         (false, true, Some(status @ (1 | 2))) => {
             let error = field(&answer, "error");
             let text = |name| match error.and_then(|error| field(error, name)) {
@@ -191,12 +201,24 @@ fn read_answer(output: &CommandOutput, volume: &VolumeName) -> Result<Option<Gra
                     if (kind == "usage") == (status == 2)
                         && (asked(named) || named == Some(&Json::Null) && status == 2) =>
                 {
-                    Err(message.clone())
+                    // Gran also uses "untrusted" for a bad signature.
+                    let unknown_signer = kind == "untrusted"
+                        && message
+                            .strip_prefix("version ")
+                            .and_then(|text| {
+                                text.strip_suffix(" is not signed with a trusted publisher key")
+                            })
+                            .is_some_and(|seq| seq.parse::<u64>().is_ok());
+                    if unknown_signer {
+                        Err(NewestError::UnknownSigner(detail(message)))
+                    } else {
+                        Err(failed(message))
+                    }
                 }
-                _ => Err(WRONG.into()),
+                _ => Err(wrong()),
             }
         }
-        _ => Err(WRONG.into()),
+        _ => Err(wrong()),
     }
 }
 

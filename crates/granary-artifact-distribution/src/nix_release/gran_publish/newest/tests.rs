@@ -12,7 +12,8 @@ use crate::nix_release::tests::{Scratch, run_bounded};
 
 const ROOT: &str = "blake3:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
-fn answer(stdout: &str, status: Option<i32>) -> Result<Option<GrainId>, String> {
+/// Reads a report about the test volume with empty stderr.
+fn answer(stdout: &str, status: Option<i32>) -> Result<Option<GrainId>, NewestError> {
     let output = CommandOutput {
         status,
         stdout: stdout.into(),
@@ -46,7 +47,13 @@ fn only_a_complete_answer_about_this_volume_names_a_version() {
              --endpoint",
         ),
     ] {
-        assert_eq!(answer(stdout, Some(status)), Err(reason.into()), "{stdout}");
+        assert_eq!(
+            answer(stdout, Some(status)),
+            Err(NewestError::Failed(format!(
+                "gran newest: {reason} (exit {status}: )"
+            ))),
+            "{stdout}"
+        );
     }
 
     let sequence = |seq: &str| newest.replace("\"seq\":7", seq);
@@ -106,9 +113,12 @@ fn only_a_complete_answer_about_this_volume_names_a_version() {
             Some(0),
         ),
     ] {
+        let exit = status.map_or_else(|| "ended by a signal".into(), |code| format!("exit {code}"));
         assert_eq!(
             answer(&stdout, status),
-            Err("it gave a wrong answer".into()),
+            Err(NewestError::Failed(format!(
+                "gran newest: it gave a wrong answer ({exit}: )"
+            ))),
             "{status:?}: {stdout}"
         );
     }

@@ -43,7 +43,7 @@ granary-artifact-nix-release \
 The credential context is your own name for this writer, such as the name of the
 build job. Keep it the same when you renew the certificate.
 
-Give `--publisher-key` twice while you replace a signing key: the old key verifies
+With an authority, give `--publisher-key` twice during key rotation: the old key verifies
 the version that the release replaces, and the new key belongs to `--key-seed`. The
 receipt and the mount check use the key of `--key-seed`. Follow the order in
 [Using publisher keys during rotation](../../../../docs/client-publication-configuration.md#using-publisher-keys-during-rotation).
@@ -143,7 +143,8 @@ These are the usual ones:
 | `server_answer="invalid-candidate"` | Check that the authority trusts the publisher key for this volume. |
 | `status 403` for an upload | Attach a new client certificate, or use one that was not revoked. Repeat the same command. |
 | `server_answer="not-enrolled"` | Enroll the client certificate. |
-| `server_answer="stale-base"`, `Its newest version is` or `has moved on to` | The release does not start from the newest version, mostly because another release landed. Build the release on the newest version and name that version with `--expect-root`. With `--replace` and an authority, run the command in the message if there is one. |
+| `server_answer="stale-base"`, `Its newest version is` or `has moved on to` | Build on the newest version and name it with `--expect-root`. If you used `--replace` with an authority, follow the restart advice in the message. |
+| `the head root carries no signature by this key` or `is not signed with a trusted publisher key` | Get the key from its owner over a channel you trust and verify the newest version with it. Follow the steps below for your publishing mode. |
 
 Each of these can also come with `The release may have landed`. Then repeat the same
 command first, unless the message says that nothing can show whether it did.
@@ -196,6 +197,10 @@ repeat then publishes nothing and refuses. Look at the newest version of the vol
 you publish again with a new `--output-dir`. If it is another version, this release can
 still have landed before it.
 
+If the newest version needs a different key, get it from its owner over a trusted channel.
+Verify the version with it and build the release on that version. Use a new `--output-dir`,
+that version in `--expect-root`, the sole `--publisher-key` and its seed in `--key-seed`.
+
 ### Say which version the release replaces
 
 Each release replaces the whole tree of the volume. For the first release of a
@@ -205,28 +210,28 @@ on. The tool always tells `gran publish` what to expect, and gran stops if the v
 is not as stated. It needs a gran that has this option; an older one stops with a
 usage error.
 
-Give `--replace` instead to replace the newest version whatever it holds. On an empty
-volume, it publishes the first version. With an authority, the tool then asks
-`gran newest` for the newest version, before Nix runs. It needs a gran that has this
-command, and a server that confirms the name of the volume. The tool saves the version in
-`run.json` when it has planned the closure, long before it calls `gran publish`. If the run
-stops earlier, nothing was sent, and a repeat asks again. That is also so if `gran newest`
-fails: the output directory and its `lock` stay, and you repeat the command with the same
-`--output-dir`. As soon as the version is saved, no repeat asks again: the run works as if
-you had named this version with `--expect-root`. So a repeat cannot replace a release that
-landed after its own.
+Use `--replace` to replace the newest version or publish the first one on an empty volume.
+With an authority, the tool runs `gran newest` before Nix. It needs a gran with that
+command and a server that confirms the volume name. Once the closure is planned, the tool
+saves the starting version in `run.json` before publishing. Repeat with the same
+`--output-dir` if the run stops. The output directory and lock stay if `gran newest` fails.
+A repeat asks again until the starting version is saved, then uses it like `--expect-root`.
 
-If another release lands between the question and the publication, this one is refused: by
-`gran publish`, or by the authority if `gran` did not see the other one yet. Nothing is
-published, and the message says how to start again with a new `--output-dir`. It has the
-complete command, unless a value cannot be shown on one line of a terminal, you cannot
-create a directory beside the old one, or no name up to `-99` there is free or can be
-looked up, for example because it gets too long. The same happens if the server names an
-old version: the release starts from it, and is refused because a newer one exists. After
-any other refusal, the message says only what to correct. That is also so if `gran publish`
-finds at its start that the other release was signed with a key that this run does not
-trust. If such a release lands during the publication, the message can also be that this
-one may have landed. Then repeat the same command.
+If the starting version is stale, `gran publish` or the authority refuses the release.
+The message can print a command if the launch name resolves to the running tool.
+The command changes to the folder of this run, uses the resolved executable path and
+picks a free output directory beside the old one (up to `-99`). The message gives only
+words if any argument cannot fit on one terminal line, or if the tool cannot find or
+show the program, working folder or a free output directory.
+
+With an authority, if the newest version is signed with a key this run does not have,
+get the key from its owner over a trusted channel and verify the version with it.
+Use a new `--output-dir` and add the key with `--publisher-key`. Use `--replace` again
+or build on the verified version and name it with `--expect-root`. If a stopped run
+had saved the `publishing` step and a repeat hits this key refusal in `gran publish`
+without a publication record, the message says the release may have landed and gives
+this key advice. If a run with `--replace` stopped before saving its starting version,
+the refusal comes from `gran newest` and the message says `Nothing was published`.
 
 Without an authority, the tool passes `--replace` on to `gran publish` if you gave it.
 
