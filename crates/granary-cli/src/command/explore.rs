@@ -796,8 +796,9 @@ fn anchored_row<T>(rows: &[(usize, T)], anchor: usize, last: usize) -> usize {
         .min(last)
 }
 
-/// A resize can clamp the visible first row. Keep the saved position
-/// until a key actually moves that row.
+/// Returns the first visible row after Up or Down, or `None` if the key
+/// moves nothing. A resize can clamp that row, so the caller keeps its saved
+/// position until a key actually moves it.
 fn scroll_step(key: &Key, first: usize, last: usize) -> Option<usize> {
     let next = match key {
         Key::Up => first.saturating_sub(1),

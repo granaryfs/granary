@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
-// @file-disposition-lines: 2496
+// @file-disposition-lines: 2497
 // @file-disposition: SPLIT — The crate root keeps argument parsing, ordinary command dispatch and the subjects not cut out as children. src/command.rs owns the command catalog and information requests. src/keys.rs holds private-key custody: the Ed25519 signing seed `gran publish` signs roots with, and its public sidecar. src/attach.rs holds the mount/umount attachment lifecycle, and its child src/attach/mount_table.rs holds the reading of the kernel's mount table. src/path_separation.rs holds the filesystem-separation refusals, which run before the store, cache or seed file they protect is created. src/admission.rs holds execution admission and the process-identity snapshot, and reaches no sibling. src/sink.rs holds the stderr sink with nonblocking admission and bounded confirmation for cat receipts, src/logging.rs the selection of log format, destination and filter and the destination the sink drains, and src/terminal.rs the direct terminal diagnostics. src/signals.rs holds the thread's signal mask, the wait for a blocked signal and the sending of one, for `gran explore` and a mount. src/support_bundle.rs owns live and offline bundle parsing, bounded assembly, live owner collection and private archive publication. The crate root's unit tests are out of line in src/tests.rs. An item several children share belongs to the subject whose invariant it implements, never to the count of its consumers. src/publication.rs owns publication selection, routing and coordinator dispatch; src/publication_report.rs owns typed publication results and their human/JSON rendering. src/recover.rs owns explicit writer recovery flags and its credential and key custody boundary. src/overlay_discard.rs owns discard selection and output; its reconcile child owns reconciliation routing. SIX subjects are still held in this file, each a candidate child at its own measured seam — origin, wire_snapshot, cat, thresh, harvest, verify; re-measure before deriving one, because every landing moves the spans. check-file-dispositions.sh reads this directive at every size, and the `@file-disposition-lines` assertion above is the half it can check; the subject sentences are maintained by hand. check-fsguard-sites.sh points maintainers at this directive for the remaining subjects, which is why it must move with the code.
 
 //! `gran` — the `GranaryFS` CLI. `gran thresh <file>` prints the grain
@@ -436,7 +436,7 @@ fn after_stripped_logging(args: &[OsString], logging_refusal: Option<&str>) -> O
 /// left them. They differ on a dash-prefixed word after a repeated value
 /// option (`--log-file=a --log-file -backup --version`): the strip takes it
 /// as the value, so the request after it must still be refused with the
-/// logging problem (Sol r10).
+/// logging problem.
 fn after_stripped_logging_either(
     read_past: &[OsString],
     stripped: &[OsString],
@@ -770,9 +770,9 @@ impl std::fmt::Debug for PublishArgs {
 /// pins is therefore not a transport, and the two things it could be
 /// taken for are both wrong: as a PIN SET it selects the
 /// through-the-server route with a verifier nothing can satisfy, and the
-/// operator hears about their typo as a handshake failure; as ABSENT it
-/// falls through to the opt-out, and the operator who blanked the
-/// variable gets a bucket publish nobody asked for.
+/// operator hears about their typo as a handshake failure; as ABSENT the
+/// mistake goes unseen with `--direct-s3`, and without it the refusal says
+/// that no transport was named, although the operator set one.
 ///
 /// So it is a usage error naming its own source — `--pin` or
 /// `GRANARY_TLS_PINS` — and BOTH entry points run through here, which is
@@ -1474,9 +1474,10 @@ fn split_cat_path(path: &[u8]) -> Result<Vec<Name>, String> {
 /// path inside it). A saved-profile selector supplies both trust anchors;
 /// a bare volume uses the explicit transport and optional reader anchor.
 ///
-/// Unknown flags are refused rather than ignored, on `parse_publish`'s
-/// reasoning: a mistyped `--root-keys` must not read a volume with no
-/// signature check while the operator believes they asked for one.
+/// Unknown flags are refused rather than ignored, on
+/// [`parse_publish_checked`]'s reasoning: a mistyped `--root-keys` must not
+/// read a volume with no signature check while the operator believes they
+/// asked for one.
 #[derive(Debug)]
 struct CatArgs {
     volume: VolumeName,
@@ -1608,12 +1609,12 @@ fn cat_profile_selector(arg: &OsStr) -> Result<(VolumeName, ProfileName), String
 /// visible in the invocation that used it, and a stale export from an
 /// earlier session is exactly the value nobody re-reads.
 ///
-/// `parse_publish` is not the same case and its fallback is not an
-/// inconsistency: there, the pin set SELECTS a route, so "no pins" is a
-/// decision (go to the bucket) rather than a refusal, and the operator
-/// needs a way to express that decision in the same place the bucket
-/// credentials already live. A fallback that chooses between two
-/// spelled-out routes is not a fallback that manufactures a read.
+/// [`parse_publish_checked`] is not the same case and its fallback is not an
+/// inconsistency: there, the variable supplies the pins of the server
+/// route, and so it can select that route. With neither pins nor
+/// `--direct-s3` the command is refused, and with both too. The variable
+/// therefore never turns a refusal into a bucket publish, which only
+/// `--direct-s3` selects.
 ///
 /// **`--root-key` goes through the SHIPPED parser** —
 /// `granary_net::config::parse_signing_key`, which the server's own
@@ -2459,7 +2460,7 @@ fn cmd_thresh_with_credentials(
 /// The grain table, written to `out`. A read error and a failed write
 /// (a closed pipe, a full disk) each end the report with a one-line
 /// reason instead of a panic. Rust's stdout reports a write to a closed
-/// descriptor (`EBADF`) as success, so that loss is not seen, as on main.
+/// descriptor (`EBADF`) as success, so that loss is not seen.
 fn write_thresh_report(file: std::fs::File, out: &mut impl Write) -> Result<(), String> {
     let report_error = |e: std::io::Error| format!("cannot write report to stdout: {e}");
     writeln!(out, "{:>12}  {:>9}  grain", "offset", "length").map_err(report_error)?;

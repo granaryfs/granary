@@ -1077,8 +1077,8 @@ fn cat_takes_attached_option_values() {
 }
 
 /// `gran overlay reconcile` names a discard-only switch as unknown before
-/// it checks its own required options (Sol r10: `--plan` was reported as
-/// five missing options).
+/// it checks its own required options, so `--plan` is not reported as five
+/// missing options.
 #[test]
 fn reconcile_names_a_discard_switch_before_missing_options() {
     for switch in [
@@ -1386,7 +1386,7 @@ fn bash_completion_handles_escaped_values_under_nounset() {
                 &["gran", "verify", r"space\ n"],
                 "",
             ),
-            // Sol round 5: `$`, a backslash and a newline in file names are
+            // `$`, a backslash and a newline in file names are
             // bash's to quote; gran replies nothing for a file name slot.
             BashRow::new(
                 r#"gran --log-file="pri"#,
@@ -1409,7 +1409,7 @@ fn bash_completion_handles_escaped_values_under_nounset() {
                 &["gran", "--color", "=", "ne"],
                 "never\n",
             ),
-            // Sol round 8: inside double quotes bash keeps a backslash before
+            // Inside double quotes bash keeps a backslash before
             // an ordinary character, so `"n\e` is the value `n\e` and matches
             // no color; unquoted, `n\e` is `ne` and completes.
             BashRow::new(
@@ -1445,7 +1445,7 @@ fn bash_completion_reads_continuations_and_skips_redirections() {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")),
         "",
         &[
-            // Sol r10: a backslash and a newline are a line continuation,
+            // A backslash and a newline are a line continuation,
             // inside double quotes and out: bash removes both, so the value
             // is `ne` and completes.
             BashRow::new(
@@ -1462,7 +1462,7 @@ fn bash_completion_reads_continuations_and_skips_redirections() {
                 &["gran", "--color", "=", "n\\\ne"],
                 "never\n",
             ),
-            // Sol r10: a redirection is the shell's, never an argument, with
+            // A redirection is the shell's, never an argument, with
             // its target attached or separate.
             BashRow::new(
                 "gran 2>/dev/null --color=ne",
@@ -1825,11 +1825,11 @@ fn overlay_parse_failures_name_the_problem() {
 }
 
 /// A trailing `--help` that `--output` consumes as its value is not a help
-/// request: the offline bundle runs as on main, which never read logging
-/// options, and its own parser answers (exit 1, invalid output path), not
-/// the logging check.
+/// request. Early dispatch splits the logging options off and does not check
+/// their values for this command, and the check of the output path refuses
+/// `--help` (exit 1).
 #[test]
-fn support_bundle_output_named_help_runs_as_on_main() {
+fn support_bundle_output_named_help_is_not_a_help_request() {
     let output = run(&[
         "--log-format",
         "bogus",

@@ -73,7 +73,7 @@ fn attached_log_values_keep_native_bytes_and_later_equals() {
     }
 
     // A value spelled like a global option is taken only attached: as a
-    // separate word it is that option (GLM r10), and the value is missing.
+    // separate word it is that option, and the value is missing.
     let (flags, rest) = Flags::split(args(&["--log-file=--color=never", "thresh", "f"])).unwrap();
     assert_eq!(flags.file, Some(os("--color=never")));
     assert!(flags.color.is_none());

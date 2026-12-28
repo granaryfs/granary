@@ -20,14 +20,6 @@ import termios
 import time
 
 GRAN = sys.argv[1]
-BASE_ENV = {
-    key: value
-    for key, value in os.environ.items()
-    if not key.startswith(("GRANARY_", "LC_"))
-    and key not in ("NO_COLOR", "COLORTERM", "TERM", "LANG")
-}
-
-
 LEAVE = b"\x1b[?2004l\x1b[?25h\x1b[?1049l"
 
 

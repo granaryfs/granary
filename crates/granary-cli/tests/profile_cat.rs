@@ -746,20 +746,9 @@ fn profile_cat_store_paths() {
     assert_eq!(fixture.traffic(), before);
 
     assert_sample(
-        &home
-            .command()
+        &fixture
+            .explicit(&home, true)
             .env("GRANARY_PROFILE_DIR", "relative")
-            .args([
-                "cat",
-                "example",
-                "hello",
-                "--endpoint",
-                &fixture.server.endpoint,
-                "--pin",
-                &render_tls_pin(&fixture.server.pin),
-                "--root-key",
-                &format!("ed25519:{}", hex(&fixture.publisher_key)),
-            ])
             .output()
             .unwrap_or_else(|error| panic!("run subprocess: {error}")),
     );

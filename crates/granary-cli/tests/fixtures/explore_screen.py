@@ -9,6 +9,7 @@ import os
 import re
 import select
 import struct
+import subprocess
 import termios
 import time
 
@@ -19,6 +20,16 @@ UPDATE = re.compile(re.escape(BEGIN_FRAME) + rb"(.*?)" + re.escape(END_FRAME), r
 POSITION = re.compile(rb"\x1b\[(\d+);\d+H")
 ERASE_LINE_TAIL = b"\x1b[K"
 CLEAR = b"\x1b[2J"
+# The caller's environment without `GRANARY_*` and without the terminal,
+# locale and color variables that would change what `gran` draws.
+BASE_ENV = {
+    key: value
+    for key, value in os.environ.items()
+    if not key.startswith(("GRANARY_", "LC_"))
+    and key not in ("NO_COLOR", "COLORTERM", "TERM", "LANG")
+}
+# The environment of a `gran` run on the terminal.
+CHILD_ENV = {**BASE_ENV, "TERM": "xterm", "LANG": "C.UTF-8", "NO_COLOR": "1"}
 # The count is a whole cell: the direct verify view prints it at column 1,
 # the folder picker in its details pane.
 FINDINGS_CELL = re.compile(rb"\x1b\[\d+;\d+H(Findings: \d+)" + re.escape(ERASE_LINE_TAIL))
@@ -26,6 +37,14 @@ FINDINGS_CELL = re.compile(rb"\x1b\[\d+;\d+H(Findings: \d+)" + re.escape(ERASE_L
 
 def resize(fd, cols, rows):
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+
+
+def harvest(binary, source, target):
+    """Harvest `source` into the store `target`, away from the terminal."""
+    subprocess.run(
+        [binary, "--quiet", "harvest", str(source), str(target)],
+        check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=BASE_ENV,
+    )
 
 
 def verify_contains(frame, needle, wrapped=True):

@@ -16,13 +16,6 @@ import tempfile
 import termios
 import time
 
-BASE_ENV = {
-    key: value
-    for key, value in os.environ.items()
-    if not key.startswith(("GRANARY_", "LC_"))
-    and key not in ("NO_COLOR", "COLORTERM", "TERM", "LANG")
-}
-
 
 def exercise(args, home, long_target):
     pid, fd = pty.fork()
@@ -30,9 +23,7 @@ def exercise(args, home, long_target):
         resize(0, 104, 24)
         os.chdir(home)
         original = termios.tcgetattr(0)
-        result = subprocess.run(
-            args, env={**BASE_ENV, "TERM": "xterm", "LANG": "C.UTF-8", "NO_COLOR": "1"}
-        )
+        result = subprocess.run(args, env=CHILD_ENV)
         os._exit(result.returncode if termios.tcgetattr(0) == original else 111)
 
     expect = Screen(fd).expect
@@ -183,10 +174,7 @@ with tempfile.TemporaryDirectory(prefix="gran-verify-picker-") as scratch:
     long_target = root / ("a" * 180) / ("b" * 180) / "long store"
     long_target.parent.mkdir(parents=True)
     for target in [browser / "store one", browser / "store two", long_target]:
-        subprocess.run(
-            [binary, "--quiet", "harvest", str(source), str(target)],
-            check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=BASE_ENV,
-        )
+        harvest(binary, source, target)
     objects = sorted(p for p in (browser / "store two" / "objects").rglob("*") if p.is_file())
     assert objects, "the harvest wrote an object"
     objects[0].chmod(0o600)

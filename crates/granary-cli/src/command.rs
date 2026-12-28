@@ -833,8 +833,8 @@ const EXPLORE_HELP: &str = "gran explore [--verify <store-or-cache-root>]\n\
      \x20        Without the key the revision opens in integrity-only mode.\n\
      \x20        --root-key trusts one public key. The last occurrence wins.";
 
-/// `gran verify`'s help, HOISTED OUT the same way [`CAT_HELP`] is.
-/// States the two root-type/mode splits and, in the operator's own
+/// `gran verify`'s help.
+/// It states the two root-type/mode splits and, in the operator's own
 /// terms, the one thing that most needs saying: this verb REPORTS and
 /// REPAIRS NOTHING, in either mode. A cache's corrupt object is
 /// refetchable and could in principle be reclaimed, but reclaiming it

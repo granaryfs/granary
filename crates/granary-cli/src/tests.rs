@@ -713,7 +713,7 @@ fn parse_cat_accepts_cache_dir_and_is_absent_by_default() {
 
 /// `gran cat` takes a known value option attached, split on bytes: a native
 /// value that is not UTF-8 stays that option's value, never a positional
-/// operand (Sol r1). A non-UTF-8 attached value of a text option is refused
+/// operand. A non-UTF-8 attached value of a text option is refused
 /// as that option's value.
 #[test]
 fn parse_cat_takes_attached_values_with_native_bytes() {
@@ -3755,7 +3755,7 @@ fn recovery_dispatch_passes_the_configured_path_policy() {
 /// before `overlay`, `support-bundle` or `explore` is a usage error naming the logging
 /// problem (exit 2), never routed to "unknown command". Options that split
 /// leave these verbs to early dispatch, so without a refusal nothing is
-/// answered here (GLM round 8: the former no-refusal arm was unreachable).
+/// answered here.
 #[test]
 fn an_early_verb_reached_after_stripped_logging_is_a_usage_error() {
     for verb in ["overlay", "support-bundle", "explore"] {
@@ -3779,9 +3779,9 @@ fn an_early_verb_reached_after_stripped_logging_is_a_usage_error() {
 
 /// After a set-ID run strips logging options it could not split, every
 /// information request (help, version, completion) is refused with the
-/// logging problem, never parsed as the verb's operands (Sol round 5:
-/// `gran --log-paths=redacted --log-paths=full mount --help` reported
-/// `--help needs a value`). An ordinary verb runs on to its own checks.
+/// logging problem, never parsed as the verb's operands: parsed that
+/// way, `gran --log-paths=redacted --log-paths=full mount --help` answers
+/// `--help needs a value`. An ordinary verb runs on to its own checks.
 #[test]
 fn an_information_request_after_stripped_logging_names_the_logging_problem() {
     let refusal = Some("--log-paths: given more than once");
@@ -3806,10 +3806,10 @@ fn an_information_request_after_stripped_logging_names_the_logging_problem() {
 }
 
 /// A set-ID run reads past each malformed logging option alone, so the
-/// request after it is still that request (Sol round 6: `--log-unknown -h`
-/// consumed `-h` as a value and reported that a command is required; GLM
-/// round 6: `--quiet=x --help` was left as an unknown option). Each case
-/// is decided on what `rest_after` leaves.
+/// request after it is still that request: `--log-unknown` must not consume
+/// a following `-h` as its value, and `--quiet=x` must not stay behind as an
+/// unknown option before `--help`. Each case is decided on what `rest_after`
+/// leaves.
 #[test]
 fn a_request_after_a_malformed_logging_option_is_still_that_request() {
     let os = |list: &[&str]| list.iter().map(OsString::from).collect::<Vec<_>>();
@@ -3832,10 +3832,10 @@ fn a_request_after_a_malformed_logging_option_is_still_that_request() {
             &["--log-unknown", "thresh", "input.bin"],
             &["thresh", "input.bin"],
         ),
-        // A repeated logging option is refused before its value is read
-        // (Sol round 7), so a dash-prefixed word after it is the request;
-        // a separate value it was given drops with it (Sol round 8:
-        // `--log-format json` twice left `json` as an unexpected argument).
+        // A repeated logging option is refused before its value is read,
+        // so a dash-prefixed word after it is the request; a separate
+        // value it was given drops with it, so that `--log-format json`
+        // twice does not leave `json` as an unexpected argument.
         (
             &["--log-format=text", "--log-format", "--version"],
             &["--version"],
@@ -3903,11 +3903,11 @@ fn a_request_after_a_malformed_logging_option_is_still_that_request() {
     );
 }
 
-/// A set-ID run's two readings of refused logging options agree that the
-/// request after them is refused with the logging problem (Sol r10:
-/// `--log-file=first --log-file -backup --version`, where the strip takes
-/// `-backup` as the value and leaves `--version`, while the read-past view
-/// leaves `-backup --version`). An ordinary command runs on in both.
+/// A set-ID run has two readings of refused logging options, and checking
+/// both refuses the request after them with the logging problem. In
+/// `--log-file=first --log-file -backup --version` the read-past view leaves
+/// `-backup --version` and alone finds no request. The strip takes `-backup`
+/// as the value and leaves `--version`. An ordinary command runs on.
 #[test]
 fn either_reading_of_stripped_logging_refuses_the_request_after_it() {
     let os = |list: &[&str]| list.iter().map(OsString::from).collect::<Vec<_>>();
