@@ -26,7 +26,10 @@ use granary_core::{
 };
 use granary_net::{
     config::{ENV_ROOT_KEYS, ENV_TLS_PINS, render_tls_pin},
-    connection_card::{ConnectionCard, ProfileName, encode},
+    connection_card::{
+        ConnectionCard, ProfileName, encode,
+        fixtures::{ALPHABET, card_with_body},
+    },
     http_fixture::{LoopbackTls, loopback_runtime, serving_key},
     pin::SpkiPin,
 };
@@ -897,8 +900,6 @@ fn assert_bad_locations(command: impl Fn() -> Command) {
     }
 }
 
-const ALPHABET: &[u8] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
-
 // Frame an extension tag the encoder does not emit, keeping the fixture's
 // dynamic endpoint and pin and rebuilding both checksums.
 fn with_card_field(card: &str, tag: u8) -> String {
@@ -926,57 +927,5 @@ fn with_card_field(card: &str, tag: u8) -> String {
         .first_mut()
         .unwrap_or_else(|| panic!("missing TLV count")) += 1;
     body.extend_from_slice(&[tag, 0, 1, 0x42]);
-    let mut domain = b"granary.connection-card\0".to_vec();
-    domain.extend_from_slice(hrp.as_bytes());
-    domain.push(0);
-    domain.extend_from_slice(&body);
-    let sha256 = rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256
-        .tls13()
-        .unwrap_or_else(|| panic!("expected a TLS 1.3 suite"))
-        .common
-        .hash_provider;
-    body.extend_from_slice(sha256.hash(&domain).as_ref());
-    bech32m(hrp, &body)
-}
-
-fn bech32m(hrp: &str, payload: &[u8]) -> String {
-    let bits: Vec<_> = payload
-        .iter()
-        .flat_map(|byte| (0..8).rev().map(move |shift| (byte >> shift) & 1))
-        .collect();
-    let symbols = bits
-        .chunks(5)
-        .map(|group| group.iter().fold(0u8, |sum, bit| (sum << 1) | bit) << (5 - group.len()));
-    let expanded = hrp
-        .bytes()
-        .map(|byte| byte >> 5)
-        .chain([0])
-        .chain(hrp.bytes().map(|byte| byte & 31));
-    let generators = [
-        0x3b6a_57b2,
-        0x2650_8e6d,
-        0x1ea1_19fa,
-        0x3d42_33dd,
-        0x2a14_62b3,
-    ];
-    let mut sum = 1u32;
-    for symbol in expanded.chain(symbols.clone()).chain([0; 6]) {
-        let high = sum >> 25;
-        sum = ((sum & 0x1ff_ffff) << 5) ^ u32::from(symbol);
-        for (bit, generator) in generators.iter().enumerate() {
-            if high & (1 << bit) != 0 {
-                sum ^= generator;
-            }
-        }
-    }
-    sum ^= 0x2bc8_30a3;
-    let check = (0..6).rev().map(|i| ((sum >> (5 * i)) & 31) as u8);
-    let mut text = format!("{hrp}1");
-    for symbol in symbols.chain(check) {
-        let ch = ALPHABET
-            .get(usize::from(symbol))
-            .unwrap_or_else(|| panic!("invalid Bech32m symbol"));
-        text.push(char::from(*ch));
-    }
-    text
+    card_with_body(hrp, &body)
 }

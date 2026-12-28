@@ -797,7 +797,6 @@ dependencies = [
  "hyper",
  "libc",
  "object_store",
- "rustls",
  "tokio",
  "tracing",
  "tracing-subscriber",
