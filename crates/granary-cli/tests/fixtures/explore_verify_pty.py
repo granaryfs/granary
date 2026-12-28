@@ -15,16 +15,6 @@ import tempfile
 import termios
 import time
 
-BASE_ENV = {
-    key: value
-    for key, value in os.environ.items()
-    if not key.startswith(("GRANARY_", "LC_"))
-    and key not in ("NO_COLOR", "COLORTERM", "TERM", "LANG")
-}
-
-# The environment of a `gran` run on the terminal.
-CHILD_ENV = {**BASE_ENV, "TERM": "xterm", "LANG": "C.UTF-8", "NO_COLOR": "1"}
-
 
 def spawn(args, cwd=None, stderr=None, term="xterm"):
     """Run args on a new pseudo-terminal, in `cwd`, with stderr on the write
@@ -136,13 +126,6 @@ def refuse(binary, cwd, path, shown_path, error, term="xterm"):
     ), (path, line)
     assert b"\x1b[?1049h" not in shown, (path, shown)
     assert shown == b"", (path, shown)
-
-
-def harvest(binary, source, target):
-    subprocess.run(
-        [binary, "--quiet", "harvest", str(source), str(target)],
-        check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=BASE_ENV,
-    )
 
 
 binary = str(Path(sys.argv[1]).resolve())

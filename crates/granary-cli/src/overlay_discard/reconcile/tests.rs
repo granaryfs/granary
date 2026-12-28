@@ -38,35 +38,11 @@ fn complete_flags() -> Vec<OsString> {
 
 #[test]
 fn exact_selection_and_authority_options() {
-    let pin = granary_net::config::render_tls_pin(&[1; 32]);
-    let scope = "11".repeat(32);
+    let flags = complete_flags();
     let writer = "22".repeat(16);
-    let incarnation = "33".repeat(32);
-    let public = format!("ed25519:{}", "44".repeat(32));
-    let flags = [
-        "--store-dir",
-        "/store",
-        "--scope",
-        &scope,
-        "--volume",
-        "vol",
-        "--writer",
-        &writer,
-        "--journal-incarnation",
-        &incarnation,
-        "--endpoint",
-        "https://authority.example",
-        "--pin",
-        &pin,
-        "--credential-context",
-        "writer",
-        "--publisher-key",
-        &public,
-    ]
-    .map(OsString::from);
     assert!(parse(&flags, &|_| None).is_ok());
     for index in (0..flags.len()).step_by(2) {
-        let mut missing = flags.to_vec();
+        let mut missing = flags.clone();
         missing.drain(index..index + 2);
         assert!(parse(&missing, &|_| None).is_err(), "{index}");
     }
@@ -81,7 +57,7 @@ fn exact_selection_and_authority_options() {
         vec!["--pin", "garbage"],
         vec!["--publisher-key", "garbage"],
     ] {
-        let mut bad = flags.to_vec();
+        let mut bad = flags.clone();
         bad.extend(extra.into_iter().map(OsString::from));
         assert!(parse(&bad, &|_| None).is_err(), "{bad:?}");
     }
@@ -206,8 +182,8 @@ fn an_incomplete_client_credential_pair_names_both_options() {
     }
 }
 
-/// A reconcile without `--publisher-key` names the missing option (Sol
-/// round 8), not an unreadable key.
+/// A reconcile without `--publisher-key` names the missing option, not an
+/// unreadable key.
 #[test]
 fn a_missing_publisher_key_is_named_as_missing() {
     let mut flags = complete_flags();
