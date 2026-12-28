@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
-// @file-disposition-lines: 2492
+// @file-disposition-lines: 2493
 // @file-disposition: SPLIT — DISCHARGED. All three children have landed in the
 // planned order: emission, structure, budget. The file is well under the
 // 3,000-line trigger, so this directive is not OWED — it is kept
@@ -1266,12 +1266,14 @@ async fn read_root_bytes<R: RootStore>(
     }
 }
 
-/// The sink a resolve hands `target`'s bytes to, in manifest-walk
-/// order, DURING the resolve — see the module doc's emission section.
+/// The sink a resolve hands `target`'s bytes to, DURING the resolve — see
+/// the module doc's emission section. [`ResolveTarget::WholeTree`] emits
+/// the structure nodes first, in the order of their ids, and then the
+/// files in manifest-walk order.
 /// `(id, bytes)`: for [`ResolveTarget::WholeTree`] `id` is the object's
 /// own id (structure node or content grain); for
-/// [`ResolveTarget::Path`] every call is the target file's content, in
-/// file order, and `id` is that grain's id.
+/// [`ResolveTarget::Path`] and [`ResolveTarget::Cat`] every call is the
+/// target file's content, in file order, and `id` is that grain's id.
 pub type EmitSink<'a> = dyn FnMut(GrainId, &[u8]) -> Result<(), String> + 'a;
 
 /// What a resolve should emit, and to whom. A caller-selected target
@@ -1279,9 +1281,9 @@ pub type EmitSink<'a> = dyn FnMut(GrainId, &[u8]) -> Result<(), String> + 'a;
 /// `ResolveOutcome.objects` regardless of what the caller wanted.
 #[derive(Debug, Clone, Copy)]
 pub enum ResolveTarget<'a> {
-    /// Every file's bytes, in manifest-walk order, PLUS every manifest
-    /// structure node as it is fetched — the closest equivalent to a
-    /// whole-tree object map, and what the oracle/tests use.
+    /// Every manifest structure node and every file's bytes, in the order
+    /// that [`EmitSink`] gives — the closest equivalent to a whole-tree
+    /// object map, and what the oracle/tests use.
     ///
     /// **This target's path enumeration is bounded, not left open: at
     /// most 1,048,576 (2^20) EXPANDED ACTIONS per resolve.** The walk
@@ -1308,11 +1310,10 @@ pub enum ResolveTarget<'a> {
     /// consumer that resolves a whole tree it does not control must
     /// size that byte ceiling itself; this budget will not do it.**
     WholeTree,
-    /// One file's bytes only, named by path from the manifest root —
-    /// `gran cat`'s shape. The whole tree STRUCTURE is still walked and
-    /// validated exactly as strictly as [`WholeTree`](Self::WholeTree)
-    /// walks it (a change in SCOPE, not a
-    /// weakening); structure nodes are fetched for that but never
+    /// One file's bytes only, named by path from the manifest root.
+    /// The whole tree STRUCTURE is still walked and validated exactly as
+    /// strictly as [`WholeTree`](Self::WholeTree) walks it (a change in
+    /// SCOPE, not a weakening); structure nodes are fetched for that but never
     /// handed to the sink.
     Path(&'a [Name]),
     /// Like [`Self::Path`], with a best-effort local receipt before the
@@ -1340,9 +1341,9 @@ pub enum ResolveTarget<'a> {
 /// with [`HeadContext::new`]. `cache` is optional (`None` is today's
 /// cacheless behaviour, and also the shape a reader with no cache dir
 /// gets: no anchor, no persisted hint, full discovery every time —
-/// `head.rs`'s own self-check). `sink` is invoked with `target`'s bytes,
-/// in manifest-walk order, DURING the resolve — see the module doc's
-/// emission section.
+/// `head.rs`'s own self-check). `sink` is invoked with `target`'s bytes
+/// DURING the resolve, in the order that [`EmitSink`] gives — see the
+/// module doc's emission section.
 ///
 /// **This keyless wrapper never degrades.** [`RootVerifier::unverified`]
 /// carries no key to check a transport-down cache serve against,

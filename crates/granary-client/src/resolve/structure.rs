@@ -329,9 +329,9 @@ pub(super) async fn fetch_tree_structure<R: BinStore>(
         //    queued root (never evicts). What the pass reached is folded
         //    into `demoted`, which OUTLIVES the round — a per-round set
         //    is unsound, see `demote_pooled_provenance` — and is read by
-        //    `is_eviction_victim` inside `prefetch_structure_nodes`,
-        //    where the eviction decision is actually made. The fold runs
-        //    before that call and the order is normative.
+        //    `is_eviction_victim` inside `make_room_for_hint`, which makes
+        //    the eviction decision for `prefetch_structure_nodes`. The fold
+        //    runs before that call and the order is normative.
         let (mut hints, reached) = hints_for_round(&cursor, &nodes, &pool);
         if let Some(frontier) = &mut frontier {
             frontier.note_resident(id);

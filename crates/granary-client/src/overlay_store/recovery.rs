@@ -2551,15 +2551,4 @@ pub(super) fn dirty_record(record: &Record, stage_size: impl FnOnce(u64) -> Opti
 }
 
 #[cfg(test)]
-#[test]
-fn rollback_extent_sequence_must_be_above_sync() {
-    let cases = [9, 10, 11].map(|seq| extent_above_acknowledgements(seq, 10, 0));
-    assert_eq!(cases, [false, false, true], "sync cutoff is exclusive");
-}
-
-#[cfg(test)]
-#[test]
-fn rollback_extent_sequence_must_be_above_boundary() {
-    let cases = [9, 10, 11].map(|seq| extent_above_acknowledgements(seq, 0, 10));
-    assert_eq!(cases, [false, false, true], "boundary cutoff is exclusive");
-}
+mod tests;
