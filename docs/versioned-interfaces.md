@@ -238,7 +238,18 @@ some words that are not a field. If the error output begins with `gran: unknown 
 with exit status 2 and nothing on standard output, `gran` is older than `gran newest`. If
 the `diagnostic` of a refusal without a server token begins with
 `VOLUME has moved on to seq=` or `VOLUME is not empty. Its newest version is seq=`, the
-release does not start from the newest version. If these words change, only the advice in the message gets less exact.
+release does not start from the newest version. For a `backend-error` without a response token,
+the `diagnostic` beginning `publication failed verifying remote state: the head root carries no
+signature by this key; inspect verified remote state before retrying` means the run does not
+trust the newest version's signer. In `gran newest`, `error.kind` is `untrusted` for both an
+unknown signer and a bad signature. The message `version SEQ is not signed with a trusted
+publisher key` identifies the unknown signer. Both commands lead to the same advice to verify
+the version with a key from its owner. Authority mode can add that key. A fresh refusal from
+`gran newest` precedes publication, including on a repeat after a stop before saving the starting
+version. A repeat of a saved publishing run that hits the signer refusal in `gran publish` without
+a publication record still warns that the release may have landed. Legacy server mode keeps the
+landing warning and requires the key alone and its signing seed. If these words change, the advice
+gets less exact.
 Decided.
 
 ## Decided direction

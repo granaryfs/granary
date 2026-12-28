@@ -406,8 +406,7 @@ where
         volume: args.volume,
         replace: start.root,
         start_again: (args.mode != PublishMode::LegacyServer && start.with_replace())
-            .then(|| start_again(args.kept, out))
-            .flatten(),
+            .then(|| start_again(args.kept, out)),
         mode: args.mode,
         key_seed: args.key_seed,
         publisher_keys,
@@ -505,6 +504,12 @@ fn named_start(
                         NewestError::TooOld(_) => {
                             format!("{error}. Nothing was published. Give --gran a newer one")
                         }
+                        NewestError::UnknownSigner(_) => {
+                            format!(
+                                "{error}. Nothing was published. {}",
+                                config.head_signer_advice()
+                            )
+                        }
                         NewestError::Failed(_) => not_published(error),
                     })
             })
@@ -514,13 +519,12 @@ fn named_start(
 }
 
 /// This call with `--replace`, for another output directory.
-fn start_again(mut args: Vec<OsString>, output_dir: &Path) -> Option<StartAgain> {
+fn start_again(mut args: Vec<OsString>, output_dir: &Path) -> StartAgain {
     args.push(REPLACE_OPTION.into());
-    Some(StartAgain {
-        program: std::env::args_os().next()?.into(),
+    StartAgain {
         args,
         output_dir: output_dir.to_owned(),
-    })
+    }
 }
 
 fn not_published(error: impl std::fmt::Display) -> String {

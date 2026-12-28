@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::VecDeque;
+use std::os::unix::fs::PermissionsExt as _;
 use std::time::Duration;
 
 use super::*;
@@ -441,6 +442,105 @@ fn authority_refusals_name_the_answer_and_say_that_nothing_was_published() {
         assert!(!error.contains("may have landed"), "{error}");
         assert_eq!(calls.len(), 1, "a refusal is never tried again");
     }
+}
+
+/// Checks complete signer advice for both authority choices and legacy mode.
+#[test]
+fn an_untrusted_head_requires_mode_specific_advice() {
+    let diagnostic = UNKNOWN_HEAD_DIAGNOSTIC;
+    let report = unlanded_report(
+        "test-volume",
+        "backend-error",
+        None,
+        Some(diagnostic),
+        false,
+    );
+    for (mode, steps) in [
+        (
+            "--expect-root",
+            "Build the release on that version. Start again with a new --output-dir, \
+         that key as one more --publisher-key and that version in --expect-root",
+        ),
+        (
+            "--replace",
+            "Start again with --replace, a new --output-dir and that key as one more --publisher-key",
+        ),
+        (
+            "legacy-server",
+            "Build the release on that version. To publish again, use a new --output-dir, \
+         that version in --expect-root, that key as the only --publisher-key and its signing seed in --key-seed",
+        ),
+    ] {
+        let dir = Scratch::new();
+        let mut config = if mode == "legacy-server" {
+            config(&dir.0)
+        } else {
+            authority_config(&dir.0)
+        };
+        if mode == "--replace" {
+            config.start_again = Some(StartAgain {
+                args: vec![],
+                output_dir: dir.0.join("out"),
+            });
+        }
+        let (report, landing, warning) = if config.has_authority() {
+            (report.clone(), "nothing was published:", String::new())
+        } else {
+            (
+                report.replace("\"authority\"", "\"server-seam\""),
+                "publication landing not confirmed",
+                format!("{UNKNOWN_LANDING}. "),
+            )
+        };
+        let error =
+            parse_report(report.as_bytes(), Some(6), &[], &config, Call::First).unwrap_err();
+        assert_eq!(
+            error,
+            format!(
+                "gran publish: {landing} outcome=\"backend-error\" diagnostic=\"{diagnostic}\" \
+                 uncertain=false (exit 6: ). {warning}Get the newest version's key from its owner \
+                 over a channel you trust. Verify the version with it. {steps}"
+            ),
+            "{mode}"
+        );
+    }
+}
+
+const UNKNOWN_HEAD_DIAGNOSTIC: &str = "publication failed verifying remote state: the head root \
+    carries no signature by this key; inspect verified remote state before retrying";
+
+/// Checks advice when gran cannot reach submission on a repeat with no record.
+#[test]
+fn a_repeat_blocked_by_the_newest_signer_keeps_the_landing_warning() {
+    let dir = Scratch::new();
+    let mut config = authority_config(&dir.0);
+    config.start_again = Some(StartAgain {
+        args: vec!["--replace".into()],
+        output_dir: dir.0.join("out"),
+    });
+    let report = unlanded_report(
+        "test-volume",
+        "backend-error",
+        None,
+        Some(UNKNOWN_HEAD_DIAGNOSTIC),
+        false,
+    );
+    let mut gran = Gran::new([reply(report, 6)]);
+
+    let error = publish_with(&config, &mut gran, REPEAT).unwrap_err();
+
+    assert_eq!(gran.calls.len(), 1);
+    assert!(!gran.calls[0].iter().any(|arg| arg == "--recover"));
+    assert_eq!(
+        error,
+        format!(
+            "gran publish: publication landing not confirmed outcome=\"backend-error\" \
+             diagnostic=\"{UNKNOWN_HEAD_DIAGNOSTIC}\" uncertain=false (exit 6: ). \
+             {UNKNOWN_LANDING}. Get the newest version's key from its owner over a channel you \
+             trust. Verify the version with it. Start again with --replace, a new --output-dir \
+             and that key as one more --publisher-key"
+        )
+    );
 }
 
 /// The report of a publication that ended without a response, after the
@@ -1024,46 +1124,223 @@ fn the_publication_of_a_report_is_known_also_without_an_exit_status() {
     }
 }
 
-/// The release started from an old version, but there is no command that a user
-/// could run.
+const RESTART_PROBE: &str = "nix_release::gran_publish::tests::print_restart_advice";
+const RESTART_CASE: &str = "GRANARY_TEST_RESTART_CASE";
+const RESTART_WORDS: &str = "This release does not start from the newest version. Start again \
+                            the same way as this run, with --replace and a new --output-dir";
+const RESTART_COMMAND: &str = "This release does not start from the newest version. Start again \
+                              with this command, which replaces the version that is the newest \
+                              one then:\n  ";
+
+/// Returns the complete advice from a probe with a shell-selected invocation.
+fn restart_advice(dir: &Path, path: &std::ffi::OsStr, launch: &str, case: &str) -> String {
+    let output = Command::new("/bin/bash")
+        .current_dir(dir)
+        .env_remove("BASH_ENV")
+        .env("PATH", path)
+        .env(RESTART_CASE, case)
+        .args(["-c", launch, "/bin/bash"])
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", RESTART_PROBE, "--ignored", "--nocapture"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{launch}: {stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let (_, advice) = stdout.split_once("restart advice:\n").unwrap();
+    let (advice, _) = advice.split_once("\nend restart advice").unwrap();
+    advice.to_owned()
+}
+
+/// Runs the suggested line from outside the folder that the wrapper chose.
 #[test]
-fn a_refusal_without_a_command_still_says_how_to_start_again() {
+fn a_restart_from_another_folder_reaches_the_same_relative_file() {
     let dir = Scratch::new();
-    let taken = dir.0.join("taken");
+    let run = dir.0.join("release's files");
+    for (folder, contents) in [(&dir.0, "outside"), (&run, "from the release folder")] {
+        fs::create_dir_all(folder.join("keys")).unwrap();
+        fs::write(folder.join("keys/publisher"), contents).unwrap();
+    }
+    let advice = restart_advice(
+        &dir.0,
+        dir.0.as_os_str(),
+        r#"cd "release's files" && exec "$@""#,
+        "relative",
+    );
+    let command = advice.strip_prefix(RESTART_COMMAND).unwrap();
+    let output = Command::new("/bin/sh")
+        .current_dir(&dir.0)
+        .env("PATH", &dir.0)
+        .env(RESTART_CASE, "read")
+        .args(["-c", command])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        output.status.success() && stdout.contains("seed: from the release folder"),
+        "{command}\n{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Checks that an executable followed by a slash and a dot is not runnable.
+#[test]
+fn a_launch_name_ending_in_slash_dot_gives_words_only() {
+    let dir = Scratch::new();
+    let advice = restart_advice(&dir.0, dir.0.as_os_str(), r#"exec -a "$1/." "$@""#, "");
+    assert_eq!(advice, RESTART_WORDS);
+}
+
+/// Checks that a path that stops being executable gives words only.
+#[test]
+fn a_launch_path_that_stops_being_executable_gives_words_only() {
+    let dir = Scratch::new();
+    let exe = std::env::current_exe().unwrap();
+    let copy = dir.0.join("release-copy");
+    for case in ["removed", "nonexecutable"] {
+        fs::copy(&exe, &copy).unwrap();
+        let advice = restart_advice(
+            &dir.0,
+            dir.0.as_os_str(),
+            r#"shift; exec ./release-copy "$@""#,
+            case,
+        );
+        assert_eq!(advice, RESTART_WORDS, "{case}");
+    }
+}
+
+/// Checks which other launch names can be used to run the printed command.
+#[test]
+fn restart_command_uses_only_a_verified_absolute_invocation() {
+    let dir = Scratch::new();
+    let exe = std::env::current_exe().unwrap().canonicalize().unwrap();
+    std::os::unix::fs::symlink(&exe, dir.0.join("test")).unwrap();
+    for launch in [
+        r#"exec -a 'release launcher label' "$@""#,
+        r#"exec -a "$0" "$@""#,
+    ] {
+        let advice = restart_advice(&dir.0, dir.0.as_os_str(), launch, "");
+        assert_eq!(advice, RESTART_WORDS, "{launch}");
+    }
+    let shown = |launch| {
+        let advice = restart_advice(&dir.0, dir.0.as_os_str(), launch, "");
+        let command = advice.strip_prefix(RESTART_COMMAND).unwrap();
+        let (change_dir, words) = command.split_once(" && ").unwrap();
+        assert!(change_dir.starts_with("cd "), "{command}");
+        let output = Command::new("/bin/sh")
+            .env("PATH", "")
+            .args([
+                "-c",
+                &format!("{change_dir} && set -- {words} && printf '%s' \"$1\""),
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{command}: {output:?}");
+        assert_eq!(
+            output.stdout,
+            exe.as_os_str().as_encoded_bytes(),
+            "{command}"
+        );
+    };
+    shown(r#"exec -a test "$@""#);
+    #[cfg(target_os = "linux")]
+    shown(r#"exec -a /proc/self/exe "$@""#);
+}
+
+/// Checks that the first executable on PATH controls lookup of a bare name.
+#[test]
+fn an_earlier_executable_on_path_gives_words_only() {
+    let dir = Scratch::new();
+    let earlier = dir.0.join("earlier");
+    fs::create_dir(&earlier).unwrap();
+    std::os::unix::fs::symlink("/bin/sh", earlier.join("test")).unwrap();
+    std::os::unix::fs::symlink(std::env::current_exe().unwrap(), dir.0.join("test")).unwrap();
+    let path = std::env::join_paths([&earlier, &dir.0]).unwrap();
+    let advice = restart_advice(&dir.0, &path, r#"exec -a test "$@""#, "");
+    assert_eq!(advice, RESTART_WORDS);
+}
+
+/// Checks that an argument spanning terminal lines suppresses a runnable command.
+#[test]
+fn an_unprintable_restart_argument_gives_words_only() {
+    let dir = Scratch::new();
+    let advice = restart_advice(&dir.0, dir.0.as_os_str(), r#"exec "$@""#, "unprintable");
+    assert_eq!(advice, RESTART_WORDS);
+}
+
+/// Tests stale-base advice in the process with the selected invocation.
+#[test]
+#[ignore = "invoked by the restart advice tests"]
+fn print_restart_advice() {
+    let Ok(case) = std::env::var(RESTART_CASE) else {
+        return;
+    };
+    if case == "read" {
+        let seed = std::env::args_os()
+            .skip_while(|arg| arg != "--")
+            .nth(1)
+            .unwrap();
+        println!("seed: {}", fs::read_to_string(seed).unwrap());
+        return;
+    }
+    let cwd = std::env::current_dir().unwrap();
+    if matches!(case.as_str(), "removed" | "nonexecutable") {
+        let copy = cwd.join("release-copy");
+        assert_eq!(
+            std::env::current_exe().unwrap().canonicalize().unwrap(),
+            copy
+        );
+        if case == "removed" {
+            fs::remove_file(copy).unwrap();
+        } else {
+            let mut permissions = fs::metadata(&copy).unwrap().permissions();
+            permissions.set_mode(permissions.mode() & !0o111);
+            fs::set_permissions(copy, permissions).unwrap();
+        }
+    }
+    let dir = Scratch::new();
+    let mut config = authority_config(&dir.0);
+    config.start_again = Some(StartAgain {
+        args: match case.as_str() {
+            "relative" => [
+                "--exact",
+                RESTART_PROBE,
+                "--ignored",
+                "--nocapture",
+                "--",
+                "keys/publisher",
+            ]
+            .map(OsString::from)
+            .to_vec(),
+            "unprintable" => vec![OsString::from("two\nlines")],
+            _ => vec![],
+        },
+        output_dir: cwd.join("out"),
+    });
+    let report = Json::parse(r#"{"response":{"token":"stale-base"}}"#).unwrap();
+    println!(
+        "restart advice:\n{}\nend restart advice",
+        next_attempt(&report, &config)
+    );
+}
+
+/// Checks that the command names an available output directory.
+#[test]
+fn a_shown_command_needs_an_available_output_directory() {
+    let dir = Scratch::new();
     for number in 2..100 {
         fs::create_dir(dir.0.join(format!("taken-{number}"))).unwrap();
     }
     // One more character is too much for a name.
-    let long = dir.0.join("x".repeat(255));
-    let free = dir.0.join("free");
-    let nowhere = dir.0.join("missing/free");
-    let refused = unlanded_report(
-        "test-volume",
-        "refused",
-        Some((409, "stale-base")),
-        None,
-        false,
-    );
-    for (output_dir, arg, shown) in [
-        (&free, "--replace", true),
-        (&free, "two\nlines", false),
-        (&taken, "--replace", false),
-        (&long, "--replace", false),
-        (&nowhere, "--replace", false),
-    ] {
-        let base = Scratch::new();
-        let mut config = authority_config(&base.0);
-        config.start_again = Some(StartAgain {
-            program: "/bin/release".into(),
-            args: vec![arg.into()],
-            output_dir: output_dir.clone(),
-        });
-        let mut gran = Gran::new([reply(refused.clone(), 4)]);
-        let error = publish_with(&config, &mut gran, Call::First).unwrap_err();
-        let sentence = "This release does not start from the newest version. Start again with \
-                        --replace and a new --output-dir";
-        assert_eq!(error.ends_with(sentence), !shown, "{error}");
-        assert_eq!(error.contains("free-2"), shown, "{error}");
+    for name in ["taken", &"x".repeat(255), "missing/free"] {
+        let again = StartAgain {
+            args: vec![],
+            output_dir: dir.0.join(name),
+        };
+        assert!(again.command(Path::new("/bin/release")).is_none(), "{name}");
     }
 }
 
