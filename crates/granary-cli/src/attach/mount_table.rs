@@ -70,6 +70,13 @@ fn is_gran_source(source: &[u8]) -> bool {
     source == b"gran" || granary_client::ConfiguredVolume::parse(source).is_ok()
 }
 
+/// Whether the row looks like a mount of `GranaryFS`. Only its serving process
+/// or its record can confirm that.
+#[cfg(target_os = "linux")]
+pub(super) fn is_candidate(row: &granary_fuse::MountRow<'_>) -> bool {
+    matches!(row.filesystem, b"fuse" | b"fuse.gran") && is_gran_source(row.source)
+}
+
 /// Reads the owners and sources of the mounts at `path`. A foreign mount there is an error.
 #[cfg(any(test, target_os = "linux"))]
 pub(super) fn control_mounts_in(
@@ -94,41 +101,48 @@ fn control_mounts_of(
             "refusing: the target carries a mount that is not GranaryFS's",
         ));
     }
-    let mut mounts = Vec::new();
-    for row in rows {
-        let mut owners = row
-            .super_options
-            .split(|b| *b == b',')
-            .filter_map(|option| option.strip_prefix(b"user_id="));
-        let first = owners.next();
-        let owner = first
-            .and_then(|digits| std::str::from_utf8(digits).ok())
-            .filter(|digits| !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()))
-            .and_then(|digits| digits.parse::<u32>().ok());
-        let (Some(owner), None) = (owner, owners.next()) else {
-            return Err(std::io::Error::other(
-                "refusing: missing, duplicate or malformed FUSE user_id",
-            ));
-        };
-        if namespace.1 == 0 || row.mount_id == 0 {
-            return Err(std::io::Error::other(
-                "refusing: invalid mount namespace or mount id",
-            ));
-        }
-        mounts.push(ControlMount {
-            owner,
-            configured: row.source != b"gran",
-            key: granary_core::mount_control::MountKey {
-                namespace_dev: namespace.0,
-                namespace_ino: namespace.1,
-                mount_id: row.mount_id,
-                fuse_major: row.device.0,
-                fuse_minor: row.device.1,
-            },
-            identity: granary_fuse::MountIdentity::of_row(row),
-        });
+    rows.iter()
+        .map(|row| control_mount(row, namespace))
+        .collect()
+}
+
+/// The owner and numbers of the mount in one row.
+#[cfg(any(test, target_os = "linux"))]
+pub(super) fn control_mount(
+    row: &granary_fuse::MountRow<'_>,
+    namespace: (u64, u64),
+) -> std::io::Result<ControlMount> {
+    let mut owners = row
+        .super_options
+        .split(|b| *b == b',')
+        .filter_map(|option| option.strip_prefix(b"user_id="));
+    let first = owners.next();
+    let owner = first
+        .and_then(|digits| std::str::from_utf8(digits).ok())
+        .filter(|digits| !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|digits| digits.parse::<u32>().ok());
+    let (Some(owner), None) = (owner, owners.next()) else {
+        return Err(std::io::Error::other(
+            "refusing: missing, duplicate or malformed FUSE user_id",
+        ));
+    };
+    if namespace.1 == 0 || row.mount_id == 0 {
+        return Err(std::io::Error::other(
+            "refusing: invalid mount namespace or mount id",
+        ));
     }
-    Ok(mounts)
+    Ok(ControlMount {
+        owner,
+        configured: row.source != b"gran",
+        key: granary_core::mount_control::MountKey {
+            namespace_dev: namespace.0,
+            namespace_ino: namespace.1,
+            mount_id: row.mount_id,
+            fuse_major: row.device.0,
+            fuse_minor: row.device.1,
+        },
+        identity: granary_fuse::MountIdentity::of_row(row),
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -148,7 +162,7 @@ pub(super) fn control_mounts(path: &Path) -> std::io::Result<Vec<ControlMount>> 
 }
 
 #[cfg(target_os = "linux")]
-fn read_mountinfo() -> std::io::Result<Vec<u8>> {
+pub(super) fn read_mountinfo() -> std::io::Result<Vec<u8>> {
     let file = open_regular_read(Path::new("/proc/self/mountinfo"))?;
     read_bounded(file, MOUNTINFO_MAX_BYTES)
 }
@@ -203,8 +217,8 @@ pub(super) fn place_of(
     place_in(&read_mountinfo()?, identity, path)
 }
 
-/// What the mount table says about one mount by name, in the form in which its
-/// serving process saves it.
+/// What the mount table says about one mount, in the form in which its serving
+/// process saves it.
 #[cfg(any(test, target_os = "linux"))]
 #[derive(Debug)]
 pub(super) struct MountRecord {
@@ -214,12 +228,32 @@ pub(super) struct MountRecord {
     pub text: Vec<u8>,
 }
 
+/// The first line of a record. In this form, the process that writes the record
+/// holds a lock on it as long as it can serve the mount, and it answers the
+/// question of `gran status`.
+#[cfg(any(test, target_os = "linux"))]
+const RECORD_FORM: &[u8] = b"granary-mount-v2";
+/// The first line before that. The rest was the same, but only a mount by name
+/// had a record.
+#[cfg(any(test, target_os = "linux"))]
+const EARLIER_FORM: &[u8] = b"granary-mount-v1";
+
+#[cfg(any(test, target_os = "linux"))]
+impl MountRecord {
+    /// The record as the version of `gran` before this one wrote it. That
+    /// version recorded only mounts by name.
+    pub(super) fn earlier_text(&self) -> Option<Vec<u8>> {
+        let rest = self.text.strip_prefix(RECORD_FORM)?;
+        self.mount.configured.then(|| [EARLIER_FORM, rest].concat())
+    }
+}
+
 /// Builds the record of the only mount at `path`. `None` if nothing is mounted
 /// there.
 ///
 /// # Errors
-/// Refuses a mount that is not a whole volume mounted by name with a mark, a
-/// second mount at `path`, and a mount that is attached to this one.
+/// Refuses a mount that is not a whole volume with a mark, a second mount at
+/// `path`, and a mount that is attached to this one.
 #[cfg(any(test, target_os = "linux"))]
 pub(super) fn mount_record_in(
     bytes: &[u8],
@@ -245,26 +279,45 @@ pub(super) fn mount_record_in(
     if attached_to.contains(&row.mount_id) {
         return refused("refusing: another mount is on top of this one or inside it");
     }
-    let Some(mark) = mount.identity.mark() else {
+    let Some(text) = record_text(row, &mount, path, namespace, boot_id) else {
         return refused("refusing: this mount does not carry the mark of gran mount");
     };
-    if !mount.configured || row.root != b"/" {
-        return refused("refusing: this is not a whole volume mounted by name");
+    if row.root != b"/" {
+        return refused(if mount.configured {
+            "refusing: this is not a whole volume mounted by name"
+        } else {
+            "refusing: this is not a whole volume"
+        });
     }
-    let mut text = b"granary-mount-v1\nboot=".to_vec();
+    Ok(Some(MountRecord { mount, text }))
+}
+
+/// The text of the record of one mount. `None` if it does not carry a mark.
+#[cfg(any(test, target_os = "linux"))]
+pub(super) fn record_text(
+    row: &granary_fuse::MountRow<'_>,
+    mount: &ControlMount,
+    path: &Path,
+    namespace: (u64, u64),
+    boot_id: &[u8],
+) -> Option<Vec<u8>> {
+    let mark = mount.identity.mark()?;
+    let mut text = [RECORD_FORM, b"\nboot="].concat();
     text.extend_from_slice(boot_id);
     text.extend_from_slice(
         format!(
-            "\nnamespace={}:{}\nuser={}\nmount={}\ndevice={}:{}\nmark={mark}\nroot=/\nsource=",
+            "\nnamespace={}:{}\nuser={}\nmount={}\ndevice={}:{}\nmark={mark}\nroot=",
             namespace.0, namespace.1, mount.owner, row.mount_id, row.device.0, row.device.1,
         )
         .as_bytes(),
     );
+    text.extend_from_slice(row.root);
+    text.extend_from_slice(b"\nsource=");
     text.extend_from_slice(row.source);
     text.extend_from_slice(b"\npath=");
     text.extend_from_slice(path.as_os_str().as_bytes());
     text.push(b'\n');
-    Ok(Some(MountRecord { mount, text }))
+    Some(text)
 }
 
 /// Reads the mount table for [`mount_record_in`].
@@ -483,7 +536,7 @@ fn findmnt_unescape(field: &[u8]) -> Option<Vec<u8>> {
                   needing no findmnt binary anywhere near it"
     )
 )]
-fn is_fuse_family_fstype(fstype: &[u8]) -> bool {
+pub(super) fn is_fuse_family_fstype(fstype: &[u8]) -> bool {
     fstype == b"fuse" || fstype.starts_with(b"fuse.")
 }
 

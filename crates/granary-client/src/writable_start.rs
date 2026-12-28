@@ -456,7 +456,9 @@ fn coordination_cause(error: &CoordinationError) -> String {
 fn remote_cause(error: &granary_core::rootstore::RootStoreError) -> String {
     use granary_core::rootstore::RootStoreError;
     match error {
-        RootStoreError::Backend(_) => format!("remote: {SERVER_CAUSE}"),
+        RootStoreError::PeerRefused(_) | RootStoreError::Backend(_) => {
+            format!("remote: {SERVER_CAUSE}")
+        }
         RootStoreError::Elapsed { operation, after } => format!(
             "remote: the server did not answer {operation} within {} seconds",
             after.as_secs()
@@ -947,6 +949,8 @@ pub struct WritableMount<R, P: OverlayIo> {
     sync_profile: SyncProfile,
     view: ViewMode,
     live_driver: bool,
+    /// The facts that the attached engine keeps up to date.
+    facts: Option<crate::MountFacts>,
     #[cfg(test)]
     live_options: crate::SyncOptions,
     sync_jobs: Option<sync::SyncJobs<P>>,
@@ -1278,6 +1282,14 @@ impl<R, P: OverlayIo> WritableAttachment<R, P> {
             self.backend.session.metrics().cloned(),
             self.backend.mediator.clone(),
         )
+    }
+
+    /// Keeps the facts of this mount for `gran status`. Called before
+    /// [`WritableAttachment::start_sync`], which stores the version that the
+    /// mount starts with.
+    #[must_use]
+    pub fn watch(&self, clock: std::sync::Arc<dyn Clock>) -> Option<crate::MountFacts> {
+        self.backend.session.watch(clock)
     }
 
     #[must_use]
@@ -2533,6 +2545,7 @@ where
             sync_profile: input.sync_profile,
             view: input.view,
             live_driver: false,
+            facts: None,
             #[cfg(test)]
             live_options: crate::SyncOptions::default(),
             sync_jobs: None,

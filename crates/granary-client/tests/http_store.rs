@@ -807,8 +807,8 @@ async fn a_wrong_pin_says_so_and_names_the_configured_pins() {
         .get_root(VOLUME, 1)
         .await
         .expect_err("a client pinned to a certificate the server does not hold gets nothing");
-    let RootStoreError::Backend(text) = &err else {
-        panic!("a failed handshake is a transport failure, got {err:?}");
+    let RootStoreError::PeerRefused(text) = &err else {
+        panic!("a refused certificate has its own variant, got {err:?}");
     };
     // The WHOLE message, not a substring of it. Every clause is load
     // bearing: the outer hyper `Display` (what the operator sees in the
@@ -850,8 +850,8 @@ async fn an_empty_pin_set_says_it_is_empty_rather_than_listing_nothing() {
         .get_root(VOLUME, 1)
         .await
         .expect_err("a client with no pins trusts no server");
-    let RootStoreError::Backend(text) = &err else {
-        panic!("a failed handshake is a transport failure, got {err:?}");
+    let RootStoreError::PeerRefused(text) = &err else {
+        panic!("a refused certificate has its own variant, got {err:?}");
     };
     // The WHOLE message again, for the row above's reason and one more:
     // an exact match is the only assertion no ADDED sentence can pass,
@@ -905,8 +905,8 @@ async fn the_pin_message_names_the_value_and_never_claims_a_provenance() {
             .get_root(VOLUME, 1)
             .await
             .expect_err("neither configuration authenticates this server");
-        let RootStoreError::Backend(text) = &err else {
-            panic!("{what}: a failed handshake is a transport failure, got {err:?}");
+        let RootStoreError::PeerRefused(text) = &err else {
+            panic!("{what}: a refused certificate has its own variant, got {err:?}");
         };
         for provenance in [granary_net::config::ENV_TLS_PINS, "--pin"] {
             assert!(
@@ -2458,7 +2458,10 @@ async fn d5_flip_pin_breaks_tls_and_leaves_root_verification_unreached() {
     )
     .await;
     assert!(
-        matches!(got, Err(ResolveError::Remote(RootStoreError::Backend(_)))),
+        matches!(
+            got,
+            Err(ResolveError::Remote(RootStoreError::PeerRefused(_)))
+        ),
         "a flipped pin is a transport refusal, got {got:?}"
     );
 }

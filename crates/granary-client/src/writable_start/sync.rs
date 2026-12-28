@@ -2191,7 +2191,12 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static> Wr
             return Err(KeptOpen(refused("SyncInjectedFault")));
         }
         let change = match commit() {
-            Ok(change) => change,
+            Ok(change) => {
+                if let Some(facts) = &self.facts {
+                    facts.serves(root.seq());
+                }
+                change
+            }
             Err(error) => {
                 // A commit that failed before the switch leaves the store on
                 // the pin's base; one that failed part way leaves another
@@ -2566,6 +2571,10 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static> Wr
         }
         let (view, pin) = self.check_sync_binding(true)?;
         self.completion_tokens.admit_generation(view.generation);
+        self.facts = metrics.mount_facts().cloned();
+        if let Some(facts) = &self.facts {
+            facts.serves(pin.base_seq);
+        }
         let trusted = TrustedKeys::new([self.signer.public]).map_err(|_| refused("SyncBase"))?;
         let view_remote = remote.clone();
         let volume = self

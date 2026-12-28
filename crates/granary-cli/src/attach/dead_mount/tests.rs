@@ -236,3 +236,18 @@ fn each_end_has_its_whole_message() {
     }
     assert_eq!(cases, 6);
 }
+
+/// `gran status` needs a record of every mount. Only one by name is removed with
+/// its record.
+#[test]
+fn a_mount_without_a_name_is_refused() {
+    let table = "8 1 0:42 / /mnt rw - fuse gran ro,user_id=0,max_read=1342177311\n";
+    let mounts =
+        super::super::mount_table::control_mounts_in(table.as_bytes(), Path::new("/mnt"), (4, 77));
+    assert_eq!(
+        remove(Path::new("/mnt"), &mounts.unwrap()[0]),
+        Err(Failure::NothingUnmounted(
+            "refusing: this is not a volume mounted by name".to_owned()
+        ))
+    );
+}

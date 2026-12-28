@@ -14,7 +14,7 @@ use crate::terminal::{self, Color};
 mod details;
 mod picker;
 mod revision;
-mod status;
+pub(super) mod status;
 mod tty;
 mod verify;
 

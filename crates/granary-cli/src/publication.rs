@@ -1568,7 +1568,8 @@ fn record_kind(error: &granary_core::retained_submission::Error) -> String {
 /// carry an endpoint, a key or server-supplied bytes, so it is never
 /// rendered. A call that carries a status names the call and the number;
 /// every other variant is its [`RootStoreError::kind`] label, except the
-/// free-text `Backend`, which stays the fixed phrase "backend error".
+/// free-text `PeerRefused` and `Backend`, which stay the fixed phrase
+/// "backend error".
 ///
 /// The server keeps the labels it logs and this diagnostic reuses them, so
 /// one vocabulary names a store failure on both sides.
@@ -1581,7 +1582,7 @@ fn remote_kind(error: &RootStoreError) -> String {
         RootStoreError::Elapsed { operation, after } => {
             format!("{operation}: no answer within {}s", after.as_secs())
         }
-        RootStoreError::Backend(_) => "backend error".into(),
+        RootStoreError::PeerRefused(_) | RootStoreError::Backend(_) => "backend error".into(),
         other => other.kind().into(),
     }
 }

@@ -73,17 +73,17 @@ const EXPLICIT: [&str; 3] = ["--endpoint", "--pin", "--publisher-key"];
 
 /// Where to read a volume, and the keys that its versions must be signed with.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Connection {
-    volume: VolumeName,
-    endpoint: String,
-    pins: Vec<SpkiPin>,
-    publisher_keys: Vec<[u8; SIGNING_KEY_LEN]>,
+pub(super) struct Connection {
+    pub(super) volume: VolumeName,
+    pub(super) endpoint: String,
+    pub(super) pins: Vec<SpkiPin>,
+    pub(super) publisher_keys: Vec<[u8; SIGNING_KEY_LEN]>,
 }
 
 impl Connection {
     /// The arguments of the second form, or the input that no terminal line
     /// can show.
-    fn arguments(&self) -> Result<String, &'static str> {
+    pub(super) fn arguments(&self) -> Result<String, &'static str> {
         use std::fmt::Write as _;
 
         let endpoint = shell_word(OsStr::new(&self.endpoint)).ok_or("--endpoint")?;
@@ -306,7 +306,7 @@ fn run(
         Ok(parsed) => parsed,
         Err(error) if json => {
             let refusal = Refusal::new(Kind::Usage, error, String::new());
-            return write_answer(&refusal_json(None, &refusal), 2, out, report);
+            return write_answer("gran newest", &refusal_json(None, &refusal), 2, out, report);
         }
         Err(error) => return usage(format_args!("gran newest: {error}"), HELP_COMMAND),
     };
@@ -322,11 +322,17 @@ fn run(
         report(format_args!("{warning}"));
     }
     match found {
-        Ok(answer) if json => write_answer(&answer.json(&call.name()), 0, out, report),
-        Ok(answer) => write_answer(&answer.text(&call.name()), 0, out, report),
-        Err(refusal) if json => {
-            write_answer(&refusal_json(Some(&call.name()), &refusal), 1, out, report)
+        Ok(answer) if json => {
+            write_answer("gran newest", &answer.json(&call.name()), 0, out, report)
         }
+        Ok(answer) => write_answer("gran newest", &answer.text(&call.name()), 0, out, report),
+        Err(refusal) if json => write_answer(
+            "gran newest",
+            &refusal_json(Some(&call.name()), &refusal),
+            1,
+            out,
+            report,
+        ),
         Err(refusal) => {
             report(format_args!(
                 "gran newest: {}\n{}",
@@ -337,8 +343,10 @@ fn run(
     }
 }
 
-/// Writes the whole answer. The exit code counts only if stdout took it.
-fn write_answer(
+/// Writes the whole answer of `command`. The exit code counts only if stdout
+/// took it.
+pub(super) fn write_answer(
+    command: &str,
     text: &str,
     code: u8,
     out: &mut dyn Write,
@@ -347,7 +355,7 @@ fn write_answer(
     match writeln!(out, "{text}").and_then(|()| out.flush()) {
         Ok(()) => ExitCode::from(code),
         Err(error) => {
-            report(format_args!("gran newest: stdout: {error}"));
+            report(format_args!("{command}: stdout: {error}"));
             ExitCode::FAILURE
         }
     }
@@ -848,7 +856,8 @@ fn contradiction(call: &Call, verb: &str, first: u64, then: Option<u64>) -> Refu
 fn read_refusal(call: &Call, error: &PublishError) -> Refusal {
     match error {
         PublishError::Remote(
-            RootStoreError::Backend(_)
+            RootStoreError::PeerRefused(_)
+            | RootStoreError::Backend(_)
             | RootStoreError::Elapsed { .. }
             | RootStoreError::Unavailable { .. }
             | RootStoreError::RefusedResponse {

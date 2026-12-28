@@ -3,7 +3,7 @@
 
 #![cfg(test)]
 
-use super::super::tests::hello;
+use super::super::tests::{MARK, ask_status, hello, status as mount_status};
 use super::*;
 use granary_core::mount_control::{Report, ReportKind, ResultKind};
 
@@ -660,4 +660,135 @@ async fn control_peer_and_message_order_refusals() {
         cases += 1;
     }
     assert_eq!(cases, 8);
+}
+
+/// The answer counts only if the process names the mount that was asked for, at
+/// both steps.
+#[tokio::test]
+async fn control_question_takes_only_the_answer_of_its_mount() {
+    use super::super::testkit::{ScriptedStream, frame};
+    let first = |hello: Hello| frame(&Message::Hello(hello));
+    let answer = |status| frame(&Message::Status(Box::new(status)));
+    let mut other_mount = hello();
+    other_mount.key.mount_id += 1;
+    let mut other_process = mount_status();
+    other_process.instance = [8; 16];
+    let good = [first(hello()), answer(mount_status())].concat();
+    let rows = [
+        ("this mount", good.clone(), Some(0), true, "status"),
+        (
+            "not served yet",
+            frame(&Message::Reject(Reject::Starting)),
+            Some(0),
+            false,
+            "starting",
+        ),
+        ("another mount", first(other_mount), Some(0), false, "none"),
+        (
+            "another process",
+            [first(hello()), answer(other_process)].concat(),
+            Some(0),
+            true,
+            "none",
+        ),
+        (
+            "a refusal",
+            [
+                first(hello()),
+                frame(&Message::Reject(Reject::IdentityMismatch)),
+            ]
+            .concat(),
+            Some(0),
+            true,
+            "none",
+        ),
+        (
+            "a shutdown",
+            [first(hello()), frame(&Message::Reject(Reject::Closing))].concat(),
+            Some(0),
+            true,
+            "closing",
+        ),
+        ("the end after Hello", first(hello()), Some(0), true, "none"),
+        ("the end at once", Vec::new(), Some(0), false, "none"),
+        ("another user", good.clone(), Some(1), false, "none"),
+        ("an unknown user", good, None, false, "none"),
+    ];
+    assert_eq!(rows.len(), 10);
+    for (name, input, peer, asks, expected) in rows {
+        let (stream, script) = ScriptedStream::new(input);
+        {
+            let mut script = script.lock().unwrap();
+            script.eof = true;
+            script.peer = peer;
+        }
+        let reply = question(
+            stream,
+            hello().key,
+            MARK,
+            0,
+            0,
+            TokioSyncRuntime.now() + HANDSHAKE_BOUND,
+            &TokioSyncRuntime,
+        )
+        .await;
+        let got = match reply {
+            Ok(Reply::Status(mode, status)) => {
+                assert_eq!((mode, *status), (hello().mode, mount_status()));
+                "status"
+            }
+            Ok(Reply::Starting) => "starting",
+            Ok(Reply::Closing) => "closing",
+            Ok(Reply::None) | Err(_) => "none",
+        };
+        assert_eq!(got, expected, "{name}");
+        let sent = if asks {
+            frame(&ask_status())
+        } else {
+            Vec::new()
+        };
+        assert_eq!(script.lock().unwrap().output, sent, "{name}");
+    }
+}
+
+/// Both steps have one limit together: a late greeting leaves only the rest of it
+/// for the answer.
+#[tokio::test(start_paused = true)]
+async fn control_question_has_one_deadline() {
+    use super::super::testkit::{ScriptedStream, frame};
+    for greets in [false, true] {
+        let (stream, script) = ScriptedStream::new(Vec::new());
+        let started = TokioSyncRuntime.now();
+        let mut asked = std::pin::pin!(question(
+            stream,
+            hello().key,
+            MARK,
+            0,
+            0,
+            started + HANDSHAKE_BOUND,
+            &TokioSyncRuntime,
+        ));
+        // It waits for the greeting for three quarters of the time.
+        let late = started + HANDSHAKE_BOUND * 3 / 4;
+        assert!(
+            TokioSyncRuntime
+                .timeout_at(late, asked.as_mut())
+                .await
+                .is_err()
+        );
+        let sent = if greets {
+            let wake = {
+                let mut script = script.lock().unwrap();
+                script.input.extend(frame(&Message::Hello(hello())));
+                script.wake.take()
+            };
+            wake.unwrap().wake();
+            frame(&ask_status())
+        } else {
+            Vec::new()
+        };
+        asked.await.unwrap_err();
+        assert_eq!(started.elapsed(), HANDSHAKE_BOUND);
+        assert_eq!(script.lock().unwrap().output, sent);
+    }
 }

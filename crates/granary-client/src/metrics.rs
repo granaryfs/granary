@@ -198,6 +198,9 @@ struct Store {
     head: HeadRequests,
     listener: AtomicU8,
     scrapes: [Cell; 4],
+    /// Never exported. It is here because every part of a session that knows
+    /// one of these facts already holds this store.
+    mount: std::sync::OnceLock<crate::MountFacts>,
 }
 
 /// A clone shares exactly one session's store, never a process-global registry.
@@ -244,7 +247,16 @@ impl ClientMetrics {
             head: HeadRequests::default(),
             listener: AtomicU8::new(0),
             scrapes: std::array::from_fn(|_| Cell::new()),
+            mount: std::sync::OnceLock::new(),
         }))
+    }
+    /// Keeps the facts of the mount from now on. The first call counts.
+    pub(crate) fn watch_mount(&self, facts: crate::MountFacts) -> crate::MountFacts {
+        self.0.mount.get_or_init(|| facts).clone()
+    }
+    /// The facts of the mount, if a daemon asked for them.
+    pub(crate) fn mount_facts(&self) -> Option<&crate::MountFacts> {
+        self.0.mount.get()
     }
     pub fn set_available(&self, group: MetricsGroup, available: bool) {
         if let Some(cell) = self.0.available.get(group as usize) {

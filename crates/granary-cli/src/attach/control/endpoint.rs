@@ -32,8 +32,8 @@ const UMOUNT: &str = "granary-umount";
 /// The runtime directory for the lock of `gran prepare-mount`.
 const PREPARE: &str = "granary-prepare";
 
-#[cfg(test)]
-pub(super) fn directory_name(owner: u32) -> PathBuf {
+/// The runtime directory with the control files of this user.
+pub(in crate::attach) fn directory_name(owner: u32) -> PathBuf {
     Path::new("/run").join(below_run(owner, UMOUNT))
 }
 fn below_run(owner: u32, name: &str) -> PathBuf {
@@ -60,7 +60,8 @@ pub(super) fn support_socket_name(namespace: (u64, u64), target: &Path) -> Strin
         .collect::<String>();
     format!("{stem}.support.sock")
 }
-fn alias(dir: &File, name: impl AsRef<Path>) -> PathBuf {
+/// A path to the relative `name` in `dir`, valid only while `dir` is open.
+pub(in crate::attach) fn alias(dir: &File, name: impl AsRef<Path>) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd())).join(name)
 }
 fn pathname(path: &Path) -> io::Result<()> {
@@ -382,6 +383,7 @@ impl Endpoint {
                 directory: self.directory.try_clone()?,
                 stem: self.name.trim_end_matches(".sock").to_owned(),
             },
+            alive: None,
             // One lock with two holders: it is free when both are dropped. The
             // endpoint is dropped before the daemon's result goes out.
             _lock: self.lock.try_clone()?,
@@ -411,6 +413,8 @@ impl Drop for Endpoint {
 /// takes the mount for a dead one.
 pub(in crate::attach) struct MountCustody {
     pub record: MountRecordFile,
+    /// The locked record, once it is written.
+    pub alive: Option<File>,
     _lock: File,
 }
 
@@ -423,6 +427,24 @@ pub(in crate::attach) struct MountRecordFile {
     directory: Directory,
     stem: String,
 }
+/// What a record says about one mount.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::attach) enum RecordState {
+    /// There is none.
+    Missing,
+    /// Another version of `gran` wrote it.
+    OtherForm,
+    /// It describes a mount that was here before.
+    OtherMount,
+    /// The serving process still runs.
+    Running {
+        /// Its control socket is there. This does not say that it answers.
+        has_socket: bool,
+    },
+    /// The serving process has ended.
+    Ended,
+}
+
 impl MountRecordFile {
     /// Opens the runtime directory of `owner`, which must exist, for the mount at `target`.
     pub(in crate::attach) fn open_for(
@@ -439,11 +461,17 @@ impl MountRecordFile {
         alias(&self.directory.fd, format!("{}.{suffix}", self.stem))
     }
     /// Replaces the record. It appears complete or not at all.
+    ///
+    /// The returned file holds an exclusive lock on the new record. Its holder
+    /// keeps it as long as it can serve the mount, because `gran status` takes
+    /// a free lock for the end of the process. The lock belongs to the open
+    /// file, and the standard library opens it so that no program which this
+    /// process starts inherits it.
     #[expect(
         clippy::disallowed_methods,
         reason = "writes a new nofollow mode 0600 file beneath the pinned private directory, under the lifetime lock that MountCustody holds, and renames it over the record of an earlier mount"
     )]
-    pub(in crate::attach) fn write(&self, record: &[u8]) -> io::Result<()> {
+    pub(in crate::attach) fn write(&self, record: &[u8]) -> io::Result<File> {
         use io::Write as _;
         let staged = self.path("mount.new");
         // One left by a process that was killed here.
@@ -458,7 +486,10 @@ impl MountRecordFile {
             .open(&staged)?;
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
         file.write_all(record)?;
-        fs::rename(&staged, self.path("mount"))
+        // Before anyone can find it.
+        file.try_lock()?;
+        fs::rename(&staged, self.path("mount"))?;
+        Ok(file)
     }
     /// Removes the record of a mount that is gone.
     #[expect(
@@ -474,6 +505,10 @@ impl MountRecordFile {
     /// Fails if the record is missing, is not a file that is private to its
     /// owner, or cannot be read.
     pub(in crate::attach) fn holds(&self, record: &[u8]) -> io::Result<bool> {
+        Ok(self.read(record.len())?.1 == record)
+    }
+    /// The open record and its first bytes, one more than `length`.
+    fn read(&self, length: usize) -> io::Result<(File, Vec<u8>)> {
         use io::Read as _;
         let file = open_private(
             &self.path("mount"),
@@ -481,9 +516,47 @@ impl MountRecordFile {
             "the record of the mount is not a sole regular owner-owned mode 0600 file",
         )?;
         let mut saved = Vec::new();
-        let limit = u64::try_from(record.len()).unwrap_or(u64::MAX);
-        file.take(limit.saturating_add(1)).read_to_end(&mut saved)?;
-        Ok(saved == record)
+        let limit = u64::try_from(length).unwrap_or(u64::MAX);
+        (&file)
+            .take(limit.saturating_add(1))
+            .read_to_end(&mut saved)?;
+        Ok((file, saved))
+    }
+    /// What the record says about the mount that `record` describes.
+    ///
+    /// It takes a shared lock for a moment and never waits. Several commands can
+    /// hold it at once, and nobody else needs it: `gran mount` locks a new file,
+    /// and `gran umount` uses the lock of the path.
+    ///
+    /// # Errors
+    /// Fails if the record is not a file that is private to its owner, or cannot
+    /// be read or locked.
+    pub(in crate::attach) fn state(&self, record: &[u8]) -> io::Result<RecordState> {
+        let (file, saved) = match self.read(record.len()) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(RecordState::Missing);
+            }
+            read => read?,
+        };
+        if saved != record {
+            let form = |text: &[u8]| text.split(|&byte| byte == b'\n').next().map(<[u8]>::to_vec);
+            return Ok(if form(&saved) == form(record) {
+                RecordState::OtherMount
+            } else {
+                RecordState::OtherForm
+            });
+        }
+        match file.try_lock_shared() {
+            Ok(()) => Ok(RecordState::Ended),
+            Err(fs::TryLockError::WouldBlock) => Ok(RecordState::Running {
+                has_socket: match fs::symlink_metadata(self.path("sock")) {
+                    Ok(meta) => meta.file_type().is_socket(),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+                    Err(error) => return Err(error),
+                },
+            }),
+            Err(fs::TryLockError::Error(error)) => Err(error),
+        }
     }
     /// Takes the lock that the serving process holds as long as the mount can be
     /// served. `None` if it is still held after `timeout`.

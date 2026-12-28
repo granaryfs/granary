@@ -15,7 +15,7 @@ use std::path::Path;
 use granary_fuse::{DetachOutcome, UnmountAction, UnmountError};
 
 use super::control::{HANDSHAKE_BOUND, MountRecordFile};
-use super::mount_table::{ControlMount, MountRecord, Place, boot_id, mount_record, place_of};
+use super::mount_table::{ControlMount, Place, boot_id, mount_record, place_of};
 
 /// What became of the mount.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,11 +42,16 @@ pub(super) enum Failure {
 /// Unmounts the dead mount by name at the resolved `target`, if it is still
 /// the one that was `seen` there.
 pub(super) fn remove(target: &Path, seen: &ControlMount) -> Result<Removal, Failure> {
+    if !seen.configured {
+        return Err(Failure::NothingUnmounted(
+            "refusing: this is not a volume mounted by name".to_owned(),
+        ));
+    }
     let (file, _lock) = claim(target, seen).map_err(Failure::NothingUnmounted)?;
     let boot = boot_id().map_err(|error| {
         Failure::NothingUnmounted(format!("could not read the boot ID: {error}"))
     })?;
-    let Some(MountRecord { mount, text }) = mount_record(target, &boot)
+    let Some(record) = mount_record(target, &boot)
         .map_err(|error| Failure::NothingUnmounted(error.to_string()))?
     else {
         // The record can belong to a later mount, so it stays.
@@ -56,23 +61,30 @@ pub(super) fn remove(target: &Path, seen: &ControlMount) -> Result<Removal, Fail
             target,
         );
     };
-    if mount != *seen {
+    if record.mount != *seen {
         return Err(Failure::NothingUnmounted(
             "refusing: another mount took the place of the one that this command found first"
                 .to_owned(),
         ));
     }
-    if !file
-        .holds(&text)
-        .map_err(|error| Failure::NothingUnmounted(no_record(&error)))?
-    {
+    let holds = |text: &[u8]| {
+        file.holds(text)
+            .map_err(|error| Failure::NothingUnmounted(no_record(&error)))
+    };
+    // Every version holds the lock that is taken above, so the text of the
+    // version before this one proves the same.
+    let recorded = match record.earlier_text() {
+        Some(earlier) => holds(&record.text)? || holds(&earlier)?,
+        None => holds(&record.text)?,
+    };
+    if !recorded {
         return Err(Failure::NothingUnmounted(
             "refusing: this mount is not the one that gran mount recorded here".to_owned(),
         ));
     }
     let unmounted = granary_fuse::unmount_unused(target, || match mount_record(target, &boot)? {
         None => Ok(UnmountAction::AlreadyGone),
-        Some(now) if now.text == text => Ok(UnmountAction::Proceed),
+        Some(now) if now.text == record.text => Ok(UnmountAction::Proceed),
         Some(_) => Err(std::io::Error::other("another mount took its place")),
     });
     let removal = settle(unmounted, place_of(seen.identity, target), target);

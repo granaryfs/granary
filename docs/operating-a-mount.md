@@ -255,12 +255,13 @@ with 1, because the process can no longer report its result.
 
 A source such as `example.com/tools` is only a label. So `gran mount` gives
 each mount a random number, which the mount table shows as `max_read=`, and
-saves a record of a mount by name in `/run/granary-umount`, or in
+saves a record of it in `/run/granary-umount`, or in
 `/run/user/<uid>/granary-umount` for other users. The number lies above every
 read limit of Linux and changes no reads. It has 30 random bits, so two mounts
-with the same number are very unlikely, but not impossible. If the record cannot
-be saved, the mount does not start. After a crash, `gran umount` removes the
-mount only if
+with the same number are very unlikely, but not impossible. If the record of a
+mount by name cannot be saved, the mount does not start. Other mounts start with
+a warning, and `gran status` cannot tell later whether their process has ended.
+After a crash, `gran umount` removes a mount by name only if
 
 - the serving process has ended,
 - the record belongs to exactly this mount, and
@@ -276,7 +277,15 @@ mounted, in the same mount namespace. It refuses
 - a mount whose process was killed in the moment before it saved the record, and
 - a mount of an older `gran`, which has neither the number nor a record.
 
-For these, an administrator removes the mount by hand. Check that the
+The first line of the record is `granary-mount-v2`. This `gran umount` also takes a dead
+mount by name whose record starts with `granary-mount-v1`, which the version of `gran`
+before this one wrote, if everything else in the record is as expected. That version
+compares the whole record, so its `gran umount` refuses a dead mount by name of this version
+and says that it is not the one that `gran mount` recorded. Run the newer `gran umount`
+then. The older one still removes a dead mount without a name. A mount whose process still
+runs can be ended with both versions.
+
+An administrator removes the mounts in this list by hand. Check that the
 process has ended and that the only row at the mountpoint belongs to the
 mount you intend to remove.
 
@@ -2391,12 +2400,95 @@ of the four required `GRAN_*` names is missing, `gran` gets an empty argument
 and refuses it. `GRAN_MOUNT_EXTRA` with the wrong prefix, or a `GRANARY_*`
 setting written as `GRAN_*`, is silently not applied.
 
+## Seeing what the mounts are doing
+
+`gran status` shows every GranaryFS mount in the mount table of this machine, also when a
+mount hangs or its process was killed. It needs no network, opens no mountpoint and
+changes nothing.
+
+```sh
+gran status
+gran status /mnt/tools
+gran status example.com/tools
+```
+
+```text
+/mnt/tools   example.com/tools   user 0   read-only   version 41   working
+/mnt/old     ?                   user 0   ?           ?            its process has ended
+  next: gran umount '/mnt/old'
+```
+
+With a mountpoint or a name, it shows all details of these mounts: when the mount
+started, the server, the cache with its size and limit, and the store of a writable mount.
+Give the mountpoint as `gran status` lists it. Links in it are not followed. The address of
+the server appears without a user name, a password or a query, and no secret or key file is
+named. If an `@` stands behind the host, a part of a password could be there, so the address
+is left out.
+
+Run the command as the user who runs the mount. The mount process answers only that user,
+so a mount of anyone else is "unknown", also for root.
+
+| State | What it means | What to do |
+| --- | --- | --- |
+| working | The process answered. A lost server or a failed read stands in its place, and can make the exit code 1 | Run the command after `next:`, if there is one. It only looks at the server. A mount by address has no such line without a publisher key or if its address is left out |
+| its process runs and does not answer | No answer came within 2 seconds | Follow [Recovering a wedged mount](#recovering-a-wedged-mount) |
+| its process has ended | Reads fail with `Transport endpoint is not connected` | Run the command after `next:`, then mount again. Without such a line, follow [the manual steps](#mount-by-name) |
+| unknown | The reason follows: another user, starting, closing, no record of this mount, or a change at this moment | Nothing, or ask as the other user |
+
+A mount is "closing" from the start of its shutdown. A writable mount can stay in this state
+for as long as its last publication may take. The state is also shown if the mount process
+lost its control service.
+
+If a FUSE mount is at or above `/run/granary-umount`, or `/run/user/<uid>/granary-umount`
+for other users, `gran status` does not look into that folder, because this could hang. It
+then says only that the mounts of this user are unknown.
+
+A failed read stays in the output until a later read gets its data from the server. If the
+server gave no usable answer or was too busy, the failure counts as a problem for five
+minutes after the last such read. So an alarm lasts as long as people run into it, and an
+idle mount does not raise one for ever. Every other reason counts until a read succeeds,
+because someone has to act: a wrong certificate, refused access, or content that is
+missing or damaged. A later timeout does not hide such a reason.
+
+### Use it for monitoring
+
+The exit code is 1 if a mount has a problem, and 0 otherwise. A mount whose process works
+can have one too, such as a failed read. An unknown mount counts as none. So this line is
+enough for a check that runs as the user of the mounts:
+
+```sh
+gran status > /dev/null || echo "a GranaryFS mount needs attention"
+```
+
+It does not notice a mount that is missing. For a mount that must be there, name it. The
+command then also ends with 1 if nothing is mounted there:
+
+```sh
+gran status /mnt/tools
+```
+
+For scripts, `--json` prints one line. This lists the path, state and next command of each
+problem:
+
+```sh
+gran status --json |
+  jq -r '.mounts[] | select(.problem) | [.path, .state, .next_command // ""] | @tsv'
+```
+
+[The fields and exit codes](cli.md#showing-the-mounts-of-this-machine) are in the
+reference of the command line.
+
 ## Recovering a wedged mount
 
 Symptoms: reads hang; or they fail with `Transport endpoint is not connected`; or
 removing the mountpoint entry fails with `EBUSY`.
 
-**Put every probe under a bound.** The first instinct at a wedged mount is to `ls`
+**Start with `gran status`**, as the user who runs the mount. It never touches the
+mountpoint, so it cannot hang there, and it says whether the process still runs. If it
+prints a command after `next:`, run that one first. Then come back here only if the mount
+is still there.
+
+**Put every other probe under a bound.** The first instinct at a wedged mount is to `ls`
 it, and that hangs — a task blocked in a FUSE request is in a killable wait, so
 plain `timeout` will signal and then wait forever for a child that ignores it. Use
 `timeout -k 5 30 …`, and read the mount TABLE (`findmnt`) rather than `stat`ting

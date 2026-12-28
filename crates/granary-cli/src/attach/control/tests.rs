@@ -152,3 +152,104 @@ fn control_peer_policy() {
     assert_eq!(cases, 6);
     assert_eq!(escaped_path(b"a\n\x1b\xff"), "a\\n\\x1b\\xff");
 }
+
+/// The mark that [`serving`] carries.
+pub(super) const MARK: u32 = 0x4000_0001;
+
+/// The mount of [`hello`], with everything that `gran status` shows.
+pub(super) fn serving() -> std::sync::Arc<service::Serving> {
+    std::sync::Arc::new(service::Serving {
+        hello: hello(),
+        mark: MARK,
+        status: mount_status(),
+        ending: false.into(),
+    })
+}
+
+pub(super) fn mount_status() -> MountStatus {
+    MountStatus::new(
+        1_000,
+        "tools".to_owned(),
+        "https://granary.example",
+        &[],
+        None,
+        None,
+        None,
+    )
+}
+
+/// The question of `gran status` about the mount of [`hello`].
+pub(super) fn ask_status() -> wire::Message {
+    wire::Message::AskStatus {
+        instance: hello().instance,
+        key: hello().key,
+        mark: MARK,
+    }
+}
+
+/// The answer of [`serving`].
+pub(super) fn status() -> wire::Status {
+    wire::Status {
+        instance: hello().instance,
+        started: 1_000,
+        volume: "tools".to_owned(),
+        server: Some("https://granary.example".to_owned()),
+        pins: Vec::new(),
+        publisher_key: None,
+        version: None,
+        cache: None,
+        unreachable_since: None,
+        read_failure: None,
+    }
+}
+
+/// A text or a list that is too long for the message is left out, so that the
+/// rest still arrives.
+#[test]
+fn a_status_leaves_out_what_does_not_fit() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let status = |server: usize, pins: usize, cache: usize| {
+        let prefix = "https://";
+        let server = format!("{prefix}{}", "s".repeat(server - prefix.len()));
+        let path = vec![b'/'; cache];
+        MountStatus::new(
+            1,
+            "tools".to_owned(),
+            &server,
+            &vec![[3; 32]; pins],
+            Some([4; 32]),
+            Some((std::path::Path::new(std::ffi::OsStr::from_bytes(&path)), 5)),
+            None,
+        )
+        .now([7; 16])
+    };
+    let most = status(
+        wire::MAX_STATUS_SERVER,
+        wire::MAX_STATUS_PINS,
+        wire::MAX_STATUS_CACHE,
+    );
+    assert_eq!(
+        (
+            most.server.as_ref().map(String::len),
+            most.pins.len(),
+            most.cache.as_ref().map(|cache| cache.path.len()),
+        ),
+        (
+            Some(wire::MAX_STATUS_SERVER),
+            wire::MAX_STATUS_PINS,
+            Some(wire::MAX_STATUS_CACHE)
+        )
+    );
+    wire::encode(&wire::Message::Status(Box::new(most))).unwrap();
+    let over = status(
+        wire::MAX_STATUS_SERVER + 1,
+        wire::MAX_STATUS_PINS + 1,
+        wire::MAX_STATUS_CACHE + 1,
+    );
+    assert_eq!(
+        (&over.server, &over.pins, &over.cache),
+        (&None, &vec![], &None)
+    );
+    assert_eq!(over.publisher_key, Some([4; 32]));
+    wire::encode(&wire::Message::Status(Box::new(over))).unwrap();
+}

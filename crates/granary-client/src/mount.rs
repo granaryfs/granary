@@ -18,7 +18,9 @@ use std::path::Path;
 
 use granary_core::binmap::ShardEntry;
 use granary_core::binstore::BinStore;
+use granary_core::clock::Clock;
 use granary_core::hash::GrainId;
+use granary_core::mount_control::ReadFailureCode;
 use granary_core::root::VolumeName;
 use granary_core::rootstore::{RootStore, is_reserved_seq};
 use granary_fuse::FUSE_SERVE_LIMITS;
@@ -26,7 +28,7 @@ use granary_net::config::SIGNING_KEY_LEN;
 use granary_vfs::{AttrPolicy, GrainSlice, GrainUnavailable, Snapshot, SnapshotError};
 
 use crate::cache::{Cache, CacheError, CacheOrigin, InsertOutcome};
-use crate::fetcher::{FetchState, Fetcher, Probe, TouchingPair, Want, backoff};
+use crate::fetcher::{FetchState, Fetcher, Origin, Probe, TouchingPair, Want, backoff};
 use crate::http_store::pair_timeout;
 use crate::resolve::{
     AnchorError, MetadataBudget, Preamble, ResolveError, RootVerifier, preamble, resolve_root,
@@ -505,11 +507,31 @@ async fn fetch_checked_grain_async<R: BinStore>(
     id: &GrainId,
     unpacked_len: u32,
 ) -> Result<(Vec<u8>, Option<InsertOutcome>), GrainUnavailable> {
-    let (delivery, insert) = fetcher.fetch_one(cache, want).await;
+    let (delivery, origin) = fetcher.fetch_one(cache, want).await;
     let outcome = delivery
         .ok_or_else(|| GrainUnavailable::new(format!("{id}: the fetch produced no outcome")))?;
-    let bytes = outcome.map_err(|e| GrainUnavailable::new(e.to_string()))?;
-    Ok((check_fetched_grain(id, unpacked_len, bytes)?, insert))
+    let facts = fetcher.mount_facts();
+    let failed = |code| {
+        if let Some(facts) = facts {
+            facts.read_failed(code);
+        }
+    };
+    let bytes = outcome.map_err(|error| {
+        failed(error.read_failure_code());
+        GrainUnavailable::new(error.to_string())
+    })?;
+    let bytes = check_fetched_grain(id, unpacked_len, bytes)
+        .inspect_err(|_| failed(ReadFailureCode::Damaged))?;
+    match origin {
+        // It says nothing about the server.
+        Origin::Cache => Ok((bytes, None)),
+        Origin::Server(insert) => {
+            if let Some(facts) = facts {
+                facts.read_succeeded();
+            }
+            Ok((bytes, insert))
+        }
+    }
 }
 
 /// The grain seam's contract, checked on the bytes a fetch returned for
@@ -667,6 +689,11 @@ impl<R: RootStore + BinStore + Send> granary_vfs::GrainFetch for MountSession<R>
         {
             return None;
         }
+        let facts = self
+            .fetch_state
+            .metrics()
+            .and_then(crate::ClientMetrics::mount_facts)
+            .cloned();
         let read = async {
             let budget = pair.deadline_budget();
             let started = TokioSyncRuntime.now();
@@ -675,6 +702,9 @@ impl<R: RootStore + BinStore + Send> granary_vfs::GrainFetch for MountSession<R>
             // a peer stalls only on the larger range.
             let merged_deadline = started + budget / 3;
             let elapsed = || {
+                if let Some(facts) = &facts {
+                    facts.read_failed(ReadFailureCode::Unreachable);
+                }
                 GrainUnavailable::new(format!(
                     "touching pair network deadline expired after {budget:?}"
                 ))
@@ -686,12 +716,22 @@ impl<R: RootStore + BinStore + Send> granary_vfs::GrainFetch for MountSession<R>
                 fetcher.admit_pair(deadline);
                 match fetcher.fetch_touching(cache, pair, merged_deadline).await {
                     Probe::Verified([left, right], [left_insert, right_insert]) => {
-                        let left = check_fetched_grain(&first.id, first.unpacked_len, left)?;
-                        let right = check_fetched_grain(&second.id, second.unpacked_len, right)?;
+                        let damaged = |_: &GrainUnavailable| {
+                            if let Some(facts) = &facts {
+                                facts.read_failed(ReadFailureCode::Damaged);
+                            }
+                        };
+                        let left = check_fetched_grain(&first.id, first.unpacked_len, left)
+                            .inspect_err(damaged)?;
+                        let right = check_fetched_grain(&second.id, second.unpacked_len, right)
+                            .inspect_err(damaged)?;
                         self.ram
                             .retain_if_refused(first.id, &left, Some(left_insert));
                         self.ram
                             .retain_if_refused(second.id, &right, Some(right_insert));
+                        if let Some(facts) = &facts {
+                            facts.read_succeeded();
+                        }
                         return Ok([left, right]);
                     }
                     Probe::Shed => backoff().await,
@@ -1033,6 +1073,16 @@ impl<R> MountSession<R> {
     #[must_use]
     pub fn metrics(&self) -> Option<&crate::ClientMetrics> {
         self.fetch_state.metrics()
+    }
+
+    /// Keeps the facts of this mount for `gran status` from now on, with the
+    /// opened version as the served one. A second call returns the same facts.
+    /// `None` without a session recorder.
+    #[must_use]
+    pub fn watch(&self, clock: std::sync::Arc<dyn Clock>) -> Option<crate::MountFacts> {
+        let used = self.cache.as_ref().and_then(Cache::used_bytes);
+        let facts = crate::MountFacts::new(clock, used, self.pre.doc.seq);
+        Some(self.metrics()?.watch_mount(facts))
     }
 
     /// Read-path instrument. ONE line per session,

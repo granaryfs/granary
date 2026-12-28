@@ -805,3 +805,109 @@ async fn touching_http_transport_retry_cannot_start_at_cutoff() {
         );
     }
 }
+
+/// `gran status` names a wrong certificate apart from a server that is away. A
+/// mount reads, looks for new versions and publishes through one store at the
+/// same time, so each call must carry its own reason.
+#[test]
+fn a_read_names_its_own_reason_while_other_calls_fail() {
+    use crate::fetcher::FetchError;
+    use crate::mount_facts::MountFacts;
+    use granary_core::mount_control::ReadFailureCode;
+    use granary_net::http_fixture::{LoopbackTls, loopback_runtime};
+    use tokio::task::JoinHandle;
+
+    struct Never;
+    impl granary_core::clock::Clock for Never {
+        fn now(&self) -> granary_core::sheaf::Timestamp {
+            granary_core::sheaf::Timestamp { secs: 0, nanos: 0 }
+        }
+    }
+
+    let runtime = loopback_runtime();
+    let server = LoopbackTls::start(&runtime, || {
+        |_: hyper::Request<hyper::body::Incoming>| async {
+            Ok::<_, Infallible>(hyper::Response::new(http_body_util::Full::new(
+                hyper::body::Bytes::new(),
+            )))
+        }
+    });
+    let metrics = crate::metrics::tests::metrics();
+    let facts = metrics.watch_mount(MountFacts::new(Arc::new(Never), None, 1));
+    let server = server.endpoint.strip_prefix("https://").unwrap();
+    let listener = runtime
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let endpoint = format!("https://{}", listener.local_addr().unwrap());
+    // The next connection to the store's address, which waits until it is passed.
+    let connection = |limit| {
+        let next = async { tokio::time::timeout(limit, listener.accept()).await };
+        Some(runtime.block_on(next).ok()?.unwrap().0)
+    };
+    // Passes a connection to the server, or closes it.
+    let pass = |mut client, server: Option<&str>| {
+        let Some(server) = server.map(str::to_owned) else {
+            return;
+        };
+        runtime.spawn(async move {
+            let mut server = tokio::net::TcpStream::connect(server).await.unwrap();
+            // The client ends the connection when it refuses the certificate.
+            let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+        });
+    };
+    let wrong_pin = (Some(server), ReadFailureCode::WrongPin);
+    let away = (None, ReadFailureCode::Unreachable);
+    let mut cases = 0;
+    for (read_at, other_at) in [(wrong_pin, away), (away, wrong_pin)] {
+        for read_ends_last in [true, false] {
+            // Every call of one mount shares its store.
+            let store = Arc::new(
+                HttpStore::new(&endpoint, vec![[1; 32]], &crate::AmbientNetwork)
+                    .unwrap()
+                    .with_metrics(metrics.clone()),
+            );
+            let (error, other) = {
+                let connected = |call: &str| {
+                    connection(Duration::from_secs(10))
+                        .unwrap_or_else(|| panic!("{call} did not connect within 10 seconds"))
+                };
+                // Both calls are connected before the first one fails.
+                let read_store = Arc::clone(&store);
+                let read = runtime
+                    .spawn(async move { read_store.get_bin_range(&[7; 32], 0, 1).await.err() });
+                let read = (read, connected("the read"), read_at.0);
+                let other = runtime.spawn(async move { store.get_root("vol", 1).await.err() });
+                let other = (other, connected("the other call"), other_at.0);
+                // Relays retries until the call ends or the test deadline passes.
+                let end = |(call, client, server): (JoinHandle<Option<RootStoreError>>, _, _)| {
+                    let budget = seam_deadline(ROOT_MAX_BYTES) + Duration::from_secs(5);
+                    let deadline = TokioSyncRuntime.now() + budget;
+                    pass(client, server);
+                    // Only this call can connect again, for another try.
+                    while !call.is_finished() && TokioSyncRuntime.now() < deadline {
+                        let left = deadline.saturating_duration_since(TokioSyncRuntime.now());
+                        if let Some(client) = connection(left.min(Duration::from_millis(5))) {
+                            pass(client, server);
+                        }
+                    }
+                    assert!(call.is_finished(), "a call did not end within {budget:?}");
+                    runtime.block_on(call).unwrap().unwrap()
+                };
+                if read_ends_last {
+                    let other = end(other);
+                    (end(read), other)
+                } else {
+                    (end(read), end(other))
+                }
+            };
+            let other = FetchError::Remote(other).read_failure_code();
+            assert_eq!(other, other_at.1, "the other call");
+            let shown = error.to_string();
+            facts.read_failed(FetchError::Remote(error).read_failure_code());
+            assert_eq!(facts.read_failure().unwrap().code, read_at.1, "{shown}");
+            facts.read_succeeded();
+            cases += 1;
+        }
+    }
+    assert_eq!(cases, 4);
+}

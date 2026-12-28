@@ -16,6 +16,14 @@ pub const VERSION: u16 = 1;
 pub const MAX_BODY: usize = 8192;
 /// Maximum raw store path in Hello.
 pub const MAX_STORE_PATH: usize = 4096;
+/// Maximum name of a volume in a [`Status`]: an organization, a slash and a volume.
+pub const MAX_STATUS_VOLUME: usize = 317;
+/// Maximum server address in a [`Status`].
+pub const MAX_STATUS_SERVER: usize = 2048;
+/// Maximum cache path in a [`Status`].
+pub const MAX_STATUS_CACHE: usize = 4096;
+/// Maximum number of TLS pins in a [`Status`].
+pub const MAX_STATUS_PINS: usize = 16;
 
 /// One public daemon incarnation, drawn before mounting.
 pub type Instance = [u8; 16];
@@ -131,6 +139,132 @@ pub enum Reject {
     CoordinatorLost,
 }
 
+/// What kind of failure ended a read. A code and never a text, because the text
+/// of an error can hold a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadFailureCode {
+    /// The server gave no usable answer.
+    Unreachable,
+    /// The certificate of the server matches none of the pins.
+    WrongPin,
+    /// The server refused access.
+    Denied,
+    /// The server does not have the content.
+    Missing,
+    /// The content does not match the signed version.
+    Damaged,
+    /// The server answered with something else.
+    Server,
+    /// The server was too busy to answer.
+    Busy,
+}
+impl ReadFailureCode {
+    /// The number of this code in a message, never zero.
+    #[must_use]
+    pub const fn number(self) -> u8 {
+        match self {
+            Self::Unreachable => 1,
+            Self::WrongPin => 2,
+            Self::Denied => 3,
+            Self::Missing => 4,
+            Self::Damaged => 5,
+            Self::Server => 6,
+            Self::Busy => 7,
+        }
+    }
+
+    /// The code with this [`number`](Self::number).
+    #[must_use]
+    pub const fn from_number(number: u8) -> Option<Self> {
+        Some(match number {
+            1 => Self::Unreachable,
+            2 => Self::WrongPin,
+            3 => Self::Denied,
+            4 => Self::Missing,
+            5 => Self::Damaged,
+            6 => Self::Server,
+            7 => Self::Busy,
+            _ => return None,
+        })
+    }
+
+    /// Whether the cause can go away by itself. All others last until somebody
+    /// changes something, so a later failure of this kind does not end them.
+    #[must_use]
+    pub const fn is_transient(self) -> bool {
+        matches!(self, Self::Unreachable | Self::Busy)
+    }
+}
+
+/// The last failed read, until a read from the server succeeds. A transient
+/// failure does not take the place of a lasting one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadFailure {
+    pub code: ReadFailureCode,
+    /// Seconds since 1970.
+    pub at: i64,
+}
+
+/// The cache folder of a mount.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacheStatus {
+    pub path: Vec<u8>,
+    pub limit_bytes: u64,
+    /// Absent when this process does not count it.
+    pub used_bytes: Option<u64>,
+}
+
+/// What a serving process says about its mount. Every time is in seconds since
+/// 1970.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Status {
+    pub instance: Instance,
+    pub started: i64,
+    /// `example.com/tools` for a mount by name, otherwise the plain volume name.
+    pub volume: String,
+    /// Absent when it is longer than [`MAX_STATUS_SERVER`], or when it was left
+    /// out because it could show a secret.
+    pub server: Option<String>,
+    /// Empty when there are more than [`MAX_STATUS_PINS`].
+    pub pins: Vec<[u8; 32]>,
+    pub publisher_key: Option<[u8; 32]>,
+    /// The version that the mount serves now.
+    pub version: Option<u64>,
+    pub cache: Option<CacheStatus>,
+    /// Only for a writable mount, which looks for newer versions.
+    pub unreachable_since: Option<i64>,
+    pub read_failure: Option<ReadFailure>,
+}
+impl Status {
+    /// Check the version, and the limits of the texts and lists, so that every
+    /// status fits into one body.
+    ///
+    /// # Errors
+    /// Refuses an empty or overlong text or path, a control character in a
+    /// text, NUL in a path, too many pins, and version 0, which no volume has.
+    pub fn validate(&self) -> Result<(), Error> {
+        let text = |text: &str, limit| {
+            (1..=limit).contains(&text.len()) && !text.contains(|c: char| c.is_control())
+        };
+        let valid = text(&self.volume, MAX_STATUS_VOLUME)
+            && self
+                .server
+                .as_ref()
+                .is_none_or(|server| text(server, MAX_STATUS_SERVER))
+            && self.pins.len() <= MAX_STATUS_PINS
+            && self.cache.as_ref().is_none_or(|cache| {
+                (1..=MAX_STATUS_CACHE).contains(&cache.path.len()) && !cache.path.contains(&0)
+            });
+        if !valid {
+            return Err(invalid("mount control status text or list"));
+        }
+        if self.version == Some(0) {
+            return Err(invalid("mount control status version"));
+        }
+        Ok(())
+    }
+}
+
 /// One body. Stream ordering is checked by the exchange state machine.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Message {
@@ -146,6 +280,15 @@ pub enum Message {
         report: Option<Report>,
     },
     Reject(Reject),
+    /// Asks for a [`Status`]. It is never a request to stop.
+    AskStatus {
+        instance: Instance,
+        key: MountKey,
+        /// The random `max_read` of the mount. The numbers in `key` are used
+        /// again at once after a mount is gone.
+        mark: u32,
+    },
+    Status(Box<Status>),
 }
 
 /// A strict encoding/decoding failure.

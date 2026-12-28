@@ -1145,7 +1145,9 @@ impl HttpStore {
     /// The pin sentence is added on a TYPED test and never on the
     /// status: see [`granary_net::pin::is_pin_rejection`] for why that
     /// answer is definite, and for the seven-class list that makes
-    /// guessing from `is_connect()` worse than saying nothing.
+    /// guessing from `is_connect()` worse than saying nothing. The type of the
+    /// error carries the same answer, so this call's caller has it without a
+    /// look at what other calls of the store did meanwhile.
     ///
     /// **It names the pin VALUE and never where the pin came from.**
     /// A message ending `GRANARY_TLS_PINS holds …` would be false for
@@ -1178,6 +1180,7 @@ impl HttpStore {
         if granary_net::pin::is_pin_rejection(error) {
             self.pin_rejected.store(true, Ordering::Relaxed);
             let _ = write!(text, " — pin mismatch: {}", self.rendered_pins());
+            return RootStoreError::PeerRefused(text);
         }
         RootStoreError::Backend(text)
     }

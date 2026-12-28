@@ -19,6 +19,7 @@ mod completion;
 mod explore;
 pub(crate) mod newest;
 pub(crate) mod profile;
+pub(crate) mod status;
 
 use completion::Value::{self, Choices, Path, Switch, TrustWord, Word};
 
@@ -157,7 +158,8 @@ pub(super) fn mount_has_option(name: &str) -> bool {
         .is_some_and(|mount| mount.options.iter().any(|&(option, _)| option == name))
 }
 
-pub(super) const REFUSES_LOGGING: &[&str] = &["addon", "card", "check", "overlay", "profile"];
+pub(super) const REFUSES_LOGGING: &[&str] =
+    &["addon", "card", "check", "overlay", "profile", "status"];
 
 const COMMANDS: &[Command] = &[
     Command::new(
@@ -376,6 +378,13 @@ const COMMANDS: &[Command] = &[
         "Make the directories for a mount at boot",
         &[("--systemd-instance", Switch)],
         &[Word],
+    ),
+    Command::new(
+        "status",
+        status::HELP,
+        "Show what the mounts of this machine are doing",
+        &[("--json", Switch)],
+        &[Path],
     ),
     Command::new(
         "umount",

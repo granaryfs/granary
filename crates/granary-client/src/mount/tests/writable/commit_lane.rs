@@ -362,6 +362,11 @@ impl EngineMount {
                 .unwrap(),
         );
         let metrics = crate::ClientMetrics::new(&mut Entropy(35));
+        metrics.watch_mount(crate::MountFacts::new(
+            Arc::new(Time(state.clone())),
+            None,
+            1,
+        ));
         let engine = runtime
             .block_on(ready.backend_for_test().attach_sync_with_runtime(
                 remote,

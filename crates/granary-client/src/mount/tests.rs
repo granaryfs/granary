@@ -5499,3 +5499,235 @@ fn a_first_mount_does_not_sync_each_object() {
     );
     assert_eq!(many_syncs, few_syncs);
 }
+
+/// The clock of a watched mount.
+struct Noon;
+impl Clock for Noon {
+    fn now(&self) -> granary_core::sheaf::Timestamp {
+        granary_core::sheaf::Timestamp {
+            secs: 43_200,
+            nanos: 0,
+        }
+    }
+}
+
+/// A failed read is remembered with its reason until a read from the server
+/// succeeds. A hit in the cache says nothing about the server.
+#[test]
+fn a_failed_read_is_remembered_until_the_server_answers() {
+    use granary_core::mount_control::{ReadFailure, ReadFailureCode};
+    use granary_vfs::GrainFetch as _;
+
+    let tree = PublishedTree::publish("read-failures");
+    let (packed, index, [first, second]) = pair_bin();
+    let scratch = scratch_cache_dir();
+    let metrics = crate::metrics::tests::metrics();
+    let (mut remote, counts) = CountingRemote::new(&tree.remote);
+    remote.metrics = Some(metrics.clone());
+    let mut session = open_pair_session(remote, &tree, &scratch);
+    let facts = session.watch(Arc::new(Noon)).unwrap();
+    assert_eq!(facts.served_version(), Some(1));
+    install_pair_bin(&mut session, &tree.remote, &packed, &index);
+    let length = |id| {
+        let entry = index.iter().find(|entry| entry.id == id).unwrap();
+        u64::from(entry.comp_len)
+    };
+    let failure = |code| Some(ReadFailure { code, at: 43_200 });
+
+    let used = facts.cache_used_bytes().unwrap();
+    session.grain(&first.id, first.unpacked_len).unwrap();
+    assert!(facts.cache_used_bytes().unwrap() > used);
+    assert_eq!(facts.read_failure(), None);
+
+    counts
+        .fail_range_len
+        .store(length(second.id), Ordering::SeqCst);
+    session.grain(&second.id, second.unpacked_len).unwrap_err();
+    assert_eq!(facts.read_failure(), failure(ReadFailureCode::Missing));
+    session.grain(&first.id, first.unpacked_len).unwrap();
+    assert_eq!(facts.read_failure(), failure(ReadFailureCode::Missing));
+
+    counts.fail_range_len.store(0, Ordering::SeqCst);
+    counts
+        .corrupt_range_len
+        .store(length(second.id), Ordering::SeqCst);
+    session.grain(&second.id, second.unpacked_len).unwrap_err();
+    assert_eq!(facts.read_failure(), failure(ReadFailureCode::Damaged));
+
+    counts.corrupt_range_len.store(0, Ordering::SeqCst);
+    session.grain(&second.id, second.unpacked_len).unwrap();
+    assert_eq!(facts.read_failure(), None);
+}
+
+/// Without a cache, or with one that takes no more, the server still answered.
+#[test]
+fn a_read_without_an_insert_ends_the_failure() {
+    use granary_core::mount_control::ReadFailureCode;
+
+    let tree = PublishedTree::publish("read-without-insert");
+    let (packed, index, [first, _]) = pair_bin();
+    let scratch = scratch_cache_dir();
+    let metrics = crate::metrics::tests::metrics();
+    let (mut remote, _) = CountingRemote::new(&tree.remote);
+    remote.metrics = Some(metrics.clone());
+    let mut session = open_pair_session(remote, &tree, &scratch);
+    let facts = session.watch(Arc::new(Noon)).unwrap();
+    install_pair_bin(&mut session, &tree.remote, &packed, &index);
+    let (id, length) = (first.id, first.unpacked_len);
+    let read = |session: &mut MountSession<CountingRemote<'_, _>>, with_cache: bool| {
+        facts.read_failed(ReadFailureCode::Missing);
+        let mapping = (&session.pre.entries, session.pre.bins.as_slice());
+        let want = binmap_want(mapping, &id, length).unwrap();
+        let cache = session.cache.as_mut().filter(|_| with_cache);
+        let fetcher = Fetcher::new(session.remote.as_ref(), &mut session.fetch_state);
+        fetch_checked_grain(&session.runtime, fetcher, cache, want, &id, length).unwrap();
+        facts.read_failure().is_none()
+    };
+    assert!(read(&mut session, false), "no cache");
+    // Its disk is full, so it refuses every insert.
+    let full = scratch_cache_dir();
+    let no_space = crate::cache::fixed_free_space(crate::cache::FreeSpaceInfo {
+        free_bytes: 0,
+        capacity_bytes: 1_000_000_000_000,
+    });
+    let full = Cache::open_with_free_space(&full.0, 1_000_000, &origin(), no_space).unwrap();
+    let working = session.cache.replace(full);
+    for _ in 0..2 {
+        assert!(read(&mut session, true), "the cache takes no more");
+    }
+    session.cache = working;
+    assert!(read(&mut session, true), "the server fills the cache");
+    assert!(!read(&mut session, true), "a hit in the cache");
+}
+
+/// A grain that is shorter than the manifest says is damaged, on either side. The
+/// read of both in one request does not take it, and the exact one after it
+/// records the reason.
+#[test]
+fn a_pair_with_a_damaged_grain_is_a_failed_read() {
+    use granary_core::mount_control::ReadFailureCode;
+    use granary_vfs::GrainFetch as _;
+
+    let tree = PublishedTree::publish("pair-damaged");
+    let (packed, index, pair) = pair_bin();
+    for damaged in [0, 1] {
+        let scratch = scratch_cache_dir();
+        let (mut remote, _) = CountingRemote::new(&tree.remote);
+        remote.metrics = Some(crate::metrics::tests::metrics());
+        let mut session = open_pair_session(remote, &tree, &scratch);
+        let facts = session.watch(Arc::new(Noon)).unwrap();
+        install_pair_bin(&mut session, &tree.remote, &packed, &index);
+        session.merge_exact_reads = true;
+        let mut pair = pair;
+        pair[damaged].unpacked_len += 1;
+        let [first, second] = pair;
+        session.grain_pair(first, second).unwrap().unwrap_err();
+        let code = facts.read_failure().map(|failure| failure.code);
+        assert_eq!(code, Some(ReadFailureCode::Damaged), "{damaged}");
+    }
+}
+
+/// Two reads in one request succeed or fail together.
+#[test]
+fn a_pair_of_reads_counts_as_a_read() {
+    use crate::sync::SyncRuntime as _;
+    use granary_core::mount_control::ReadFailureCode;
+    use granary_vfs::GrainFetch as _;
+
+    let tree = PublishedTree::publish("pair-facts");
+    let (packed, index, [first, second]) = pair_bin();
+    let mut codes = Vec::new();
+    for in_time in [true, false] {
+        let scratch = scratch_cache_dir();
+        let (mut remote, counts) = CountingRemote::new(&tree.remote);
+        remote.metrics = Some(crate::metrics::tests::metrics());
+        let mut session = open_pair_session(remote, &tree, &scratch);
+        let facts = session.watch(Arc::new(Noon)).unwrap();
+        install_pair_bin(&mut session, &tree.remote, &packed, &index);
+        session.merge_exact_reads = true;
+        session.runtime.block_on(async {
+            tokio::time::pause();
+            TokioSyncRuntime.now()
+        });
+        if in_time {
+            facts.read_failed(ReadFailureCode::Denied);
+        } else {
+            let length = |id| index.iter().find(|entry| entry.id == id).unwrap().comp_len;
+            let both = u64::from(length(first.id) + length(second.id));
+            counts.corrupt_range_len.store(both, Ordering::SeqCst);
+            counts
+                .stall_range_len
+                .store(u64::from(length(first.id)), Ordering::SeqCst);
+        }
+        let result = session.grain_pair(first, second).unwrap();
+        assert_eq!(result.is_ok(), in_time);
+        codes.push(facts.read_failure().map(|failure| failure.code));
+    }
+    assert_eq!(codes, [None, Some(ReadFailureCode::Unreachable)]);
+}
+
+/// The first call counts, also for the version.
+#[test]
+fn a_mount_is_watched_once() {
+    let tree = PublishedTree::publish("watched-once");
+    let scratch = scratch_cache_dir();
+    let (mut remote, _) = CountingRemote::new(&tree.remote);
+    remote.metrics = Some(crate::metrics::tests::metrics());
+    let session = open_pair_session(remote, &tree, &scratch);
+    let facts = session.watch(Arc::new(Noon)).unwrap();
+    assert_eq!(facts.served_version(), Some(1));
+    facts.serves(2);
+    let again = session.watch(Arc::new(Noon)).unwrap();
+    assert_eq!(again.served_version(), Some(2));
+    assert_eq!(facts.served_version(), Some(2));
+}
+
+/// Each kind of error has its reason. Only an error without an answer from the
+/// server can be a lost server.
+#[test]
+fn every_fetch_error_has_a_reason_for_the_status() {
+    use crate::fetcher::FetchError;
+    use granary_core::mount_control::ReadFailureCode as Code;
+    use granary_core::rootstore::RefusalKind;
+
+    let refused = |kind| RootStoreError::RefusedResponse {
+        reason: String::new(),
+        kind,
+    };
+    let answered = |status| RootStoreError::UnexpectedStatus {
+        operation: "GET bin",
+        status,
+        token: None,
+    };
+    let cases = [
+        (RootStoreError::Backend(String::new()), Code::Unreachable),
+        (RootStoreError::PeerRefused(String::new()), Code::WrongPin),
+        (refused(RefusalKind::Framing), Code::Unreachable),
+        (answered(502), Code::Unreachable),
+        (answered(401), Code::Denied),
+        (answered(403), Code::Denied),
+        (RootStoreError::NotFound, Code::Missing),
+        (refused(RefusalKind::OverCap), Code::Server),
+        (
+            RootStoreError::Unavailable {
+                operation: "GET bin",
+                status: 503,
+            },
+            Code::Busy,
+        ),
+    ];
+    assert_eq!(cases.len(), 9);
+    for (error, code) in cases {
+        let text = error.to_string();
+        assert_eq!(
+            FetchError::Remote(error).read_failure_code(),
+            code,
+            "{text}"
+        );
+    }
+    let id = GrainId::of(b"content");
+    assert_eq!(
+        FetchError::Corrupt { id }.read_failure_code(),
+        Code::Damaged
+    );
+}

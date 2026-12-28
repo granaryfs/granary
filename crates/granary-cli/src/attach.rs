@@ -24,8 +24,8 @@
 //! `NoPinsRemedy::MountHasNoSecondRoute`.
 //! In the crate root, `cmd_mount_gran` forwards to `cmd_mount_gran_with_support`.
 //! That dispatch writes the `mount.gran` usage diagnostic on parse failure.
-// @file-disposition-lines: 5932
-// @file-disposition: SPLIT — The kernel's mount table is a second subject and lives in attach/mount_table.rs, whose one production reach back into this file is MountPreflightError. WHAT REMAINS THE SUBJECT HERE is the attachment LIFECYCLE — parsing, preflight, attachment, shutdown and detachment, whose ORDERING decides whether an attachment is stranded, an unrelated filesystem is detached, or shutdown is misreported. The mount_table child holds the OBSERVATION and this file holds the POLICY: TargetRows reports what the kernel's rows say, and umount_preflight_verdict and umount_postcheck_verdict decide what that permits, deliberately disagreeing about AllGran. The stop_signals child owns SIGHUP, SIGINT and SIGTERM from the start of the command, says which coordinator gets them, and lets a SIGINT or SIGTERM end a wait for a mount helper that hangs. The control child owns endpoint custody, the saved record of a mount by name, authenticated wire exchange and bounded result delivery. The dead_mount child owns the evidence on which gran umount removes a mount by name whose serving process has ended. The boot child owns the directories of a mount that a service starts from its card, and the command that makes them. This file owns control startup, coordinator ordering, outcome classification and command policy. The evidence functions live in the children and their callers, which fix the ordering, stay in this file. check-file-dispositions.sh reads this directive at EVERY size, and the line-count assertion above is the half it can check; the subject sentences here are maintained by hand, because whether they are true is not a machine question.
+// @file-disposition-lines: 6011
+// @file-disposition: SPLIT — The kernel's mount table is a second subject and lives in attach/mount_table.rs, whose one production reach back into this file is MountPreflightError. WHAT REMAINS THE SUBJECT HERE is the attachment LIFECYCLE — parsing, preflight, attachment, shutdown and detachment, whose ORDERING decides whether an attachment is stranded, an unrelated filesystem is detached, or shutdown is misreported. The mount_table child holds the OBSERVATION and this file holds the POLICY: TargetRows reports what the kernel's rows say, and umount_preflight_verdict and umount_postcheck_verdict decide what that permits, deliberately disagreeing about AllGran. The stop_signals child owns SIGHUP, SIGINT and SIGTERM from the start of the command, says which coordinator gets them, and lets a SIGINT or SIGTERM end a wait for a mount helper that hangs. The control child owns endpoint custody, the saved record of every mount, authenticated wire exchange and bounded result delivery. The dead_mount child owns the evidence on which gran umount removes a mount by name whose serving process has ended. The boot child owns the directories of a mount that a service starts from its card, and the command that makes them. The status child owns what gran status can find out about the mounts of this machine without touching a mountpoint. This file owns control startup, coordinator ordering, outcome classification and command policy. The evidence functions live in the children and their callers, which fix the ordering, stay in this file. check-file-dispositions.sh reads this directive at EVERY size, and the line-count assertion above is the half it can check; the subject sentences here are maintained by hand, because whether they are true is not a machine question.
 
 use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
@@ -72,6 +72,7 @@ mod control;
 mod dead_mount;
 mod metrics_export;
 mod mount_table;
+pub(crate) mod status;
 #[cfg(target_os = "linux")]
 pub(crate) mod stop_signals;
 #[cfg(target_os = "linux")]
@@ -143,6 +144,8 @@ pub(crate) use control::SupportRequestFailure;
 
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use tests::mount_answer;
 #[cfg(test)]
 pub(crate) use tests::{MountScratchDir, mount_argv};
 
@@ -2469,6 +2472,7 @@ struct EngineStop<S, X> {
 )]
 fn run_coordinator<T, S, X>(
     rx: &std::sync::mpsc::Receiver<Exit>,
+    ending: impl Fn(),
     check: impl Fn() -> std::io::Result<UnmountAction>,
     metrics: Option<granary_net::metrics_listener::Listener>,
     stop: Option<EngineStop<S, X>>,
@@ -2494,7 +2498,12 @@ where
     // Serving: no shutdown thread runs yet, so no outcome can arrive.
     let arm = loop {
         match rx.recv().unwrap_or(Exit::SessionEnded) {
-            Exit::Teardown => teardown = true,
+            // The kernel ended the mount. The backend shuts down on its own now,
+            // which can take long, while the mount can still be listed.
+            Exit::Teardown => {
+                ending();
+                teardown = true;
+            }
             Exit::Outcome(_) => (),
             Exit::ControlError { kind, fatal } => report_control_error(kind, fatal),
             arm @ (Exit::Signal(_)
@@ -2504,6 +2513,7 @@ where
             | Exit::WorkerPanicked) => break arm,
         }
     };
+    ending();
     drop(metrics);
     let stopping = match arm {
         Exit::Signal(_) | Exit::Hangup => {
@@ -3850,6 +3860,12 @@ fn read_only_mount_attempt(
         // attributes and listings on the other workers.
         let (read_stop, stopped) = tokio::sync::watch::channel(false);
         session.set_read_stop(stopped);
+        let status = mount_status(
+            connection,
+            name,
+            Some((cache_dir, margs.cache_size)),
+            session.watch(std::sync::Arc::new(WallClock)),
+        );
         Ok(run_fuse_daemon(
             granary_fuse::SharedBackend::new(session),
             snapshot,
@@ -3866,8 +3882,11 @@ fn read_only_mount_attempt(
             Some(read_stop),
             support,
             export,
-            credentials.euid,
-            granary_core::mount_control::Mode::ReadOnly,
+            DaemonControl {
+                owner: credentials.euid,
+                mode: granary_core::mount_control::Mode::ReadOnly,
+                status,
+            },
             stop_signals::arm,
             #[cfg(feature = "conformance-breakage")]
             log,
@@ -3892,6 +3911,35 @@ fn read_only_mount_attempt(
         ));
         Ok(MountOutcome::RuntimeFailure)
     }
+}
+
+/// What the serving process will answer to `gran status`.
+#[cfg(target_os = "linux")]
+fn mount_status(
+    connection: &MountConnection,
+    name: Option<&granary_client::ConfiguredVolume>,
+    cache: Option<(&Path, CacheSize)>,
+    facts: Option<granary_client::MountFacts>,
+) -> control::MountStatus {
+    // The user who asks has another working directory.
+    let cache = cache.map(|(path, size)| {
+        (
+            std::path::absolute(path).unwrap_or_else(|_| path.to_owned()),
+            size.bytes(),
+        )
+    });
+    control::MountStatus::new(
+        WallClock.now().secs,
+        name.map_or_else(
+            || connection.volume.as_str().to_owned(),
+            ToString::to_string,
+        ),
+        &connection.endpoint,
+        &connection.tls_pins,
+        connection.root_key,
+        cache.as_ref().map(|(path, limit)| (path.as_path(), *limit)),
+        facts,
+    )
 }
 
 /// Reports how to select the mounted publication again, then returns its snapshot.
@@ -4378,6 +4426,14 @@ fn writable_mount_attempt(
     {
         let mut attachment = attachment;
         attachment.set_shutdown_bound(std::time::Duration::from_secs(args.shutdown_bound.into()));
+        let status = mount_status(
+            connection,
+            None,
+            args.cache_dir
+                .as_deref()
+                .map(|cache| (cache, args.cache_size)),
+            attachment.watch(std::sync::Arc::new(WallClock)),
+        );
         let _sync_runtime = attachment
             .start_sync(std::sync::Arc::new(WallClock))
             .map_err(|error| {
@@ -4463,16 +4519,19 @@ fn writable_mount_attempt(
             None,
             support,
             export,
-            credentials.euid,
-            granary_core::mount_control::Mode::Writable {
-                bound_seconds: args.shutdown_bound,
-                store: {
-                    use std::os::unix::ffi::OsStrExt as _;
-                    args.store_dir
-                        .as_deref()
-                        .map(|store| store.as_os_str().as_bytes().to_vec())
-                        .unwrap_or_default()
+            DaemonControl {
+                owner: credentials.euid,
+                mode: granary_core::mount_control::Mode::Writable {
+                    bound_seconds: args.shutdown_bound,
+                    store: {
+                        use std::os::unix::ffi::OsStrExt as _;
+                        args.store_dir
+                            .as_deref()
+                            .map(|store| store.as_os_str().as_bytes().to_vec())
+                            .unwrap_or_default()
+                    },
                 },
+                status,
             },
             stop_signals::arm,
             #[cfg(feature = "conformance-breakage")]
@@ -5391,7 +5450,17 @@ fn is_mount_by_name(config: &fuser::Config) -> bool {
         .contains(&fuser::MountOption::FSName("gran".to_owned()))
 }
 
-/// Saves what `gran umount` needs to recognize this mount after a crash.
+/// Who may control a mount, how it is served and what it says about itself.
+#[cfg(target_os = "linux")]
+struct DaemonControl {
+    owner: u32,
+    mode: granary_core::mount_control::Mode,
+    status: control::MountStatus,
+}
+
+/// Saves what `gran umount` and `gran status` need to recognize this mount after
+/// a crash. The caller keeps the returned file as long as the mount can be
+/// served.
 ///
 /// # Errors
 /// Fails if `mounted` is not the only mount at `target`, or if the record
@@ -5401,7 +5470,7 @@ fn save_mount_record(
     file: &control::MountRecordFile,
     target: &Path,
     mounted: granary_fuse::MountIdentity,
-) -> std::io::Result<()> {
+) -> std::io::Result<std::fs::File> {
     let record = mount_table::mount_record(target, &mount_table::boot_id()?)?
         .filter(|record| record.mount.identity == mounted)
         .ok_or_else(|| std::io::Error::other("the mount table does not show this mount"))?;
@@ -5460,11 +5529,15 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
     read_stop: Option<tokio::sync::watch::Sender<bool>>,
     support: Option<SupportOwners>,
     metrics: Option<granary_net::metrics_listener::Listener>,
-    control_owner: u32,
-    control_mode: granary_core::mount_control::Mode,
+    served: DaemonControl,
     signals: impl FnOnce(std::sync::mpsc::Sender<Exit>) -> std::io::Result<()>,
     #[cfg(feature = "conformance-breakage")] log: &mut dyn Write,
 ) -> MountOutcome {
+    let DaemonControl {
+        owner: control_owner,
+        mode: control_mode,
+        status,
+    } = served;
     // Before the adapter, so `destroy` can say it is running. The daemon
     // keeps a sender for the shutdown thread, so the coordinator's channel
     // never disconnects while it runs.
@@ -5600,7 +5673,7 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
     // A worker can serve on after any unclear end, also after a panic in this
     // function. So the lock stays held to the end of the process unless
     // `release_after` frees it.
-    let Some((mut control, custody, target)) = start_control(
+    let Some((mut control, mut custody, target)) = start_control(
         &detach_target,
         |target| {
             control::Control::start(control_owner, target, control_mode, tx.clone())
@@ -5696,20 +5769,25 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
     // Before the control service reports ready, so a mount that was ready has
     // its record. A process that is killed before this leaves a mount that
     // gran umount refuses.
-    let by_name = is_mount_by_name(config);
-    if by_name {
-        #[cfg(test)]
-        tests::before_mount_record();
-        let saved = match &identity {
-            Ok(mounted) => save_mount_record(&custody.record, target, *mounted),
-            Err(error) => Err(std::io::Error::other(error.to_string())),
-        };
-        if let Err(error) = saved {
+    #[cfg(test)]
+    tests::before_mount_record();
+    let saved = match &identity {
+        Ok(mounted) => save_mount_record(&custody.record, target, *mounted),
+        Err(error) => Err(std::io::Error::other(error.to_string())),
+    };
+    match saved {
+        Ok(record) => custody.alive = Some(record),
+        Err(error) if is_mount_by_name(config) => {
             crate::terminal::write_line(format_args!(
                 "gran mount: the record for gran umount cannot be saved: {error}"
             ));
             return MountOutcome::RuntimeFailure;
         }
+        // gran umount removes this mount without the record.
+        Err(error) => crate::terminal::write_line(format_args!(
+            "gran mount: the record for gran status cannot be saved, so it will not see when this \
+             process has ended: {error}"
+        )),
     }
     let (support_service, support_presence) = if let Some(support) = support {
         let Some((mountpoint, roots, endpoint)) = support_proof else {
@@ -5745,7 +5823,7 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
     } else {
         (None, None)
     };
-    if let Err(error) = control.serving(key) {
+    if let Err(error) = control.serving(key, mark.number(), status) {
         crate::terminal::write_line(format_args!("gran mount: control startup failed: {error}"));
         return MountOutcome::RuntimeFailure;
     }
@@ -5809,6 +5887,7 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
     let listed = || expected.map_or(Ok(true), granary_fuse::MountIdentity::listed);
     let coordinated = run_coordinator(
         &rx,
+        || control.mark_ending(),
         || {
             // Wake reads before the coordinator checks or removes the
             // mount, even if it was notified that the session already ended.
@@ -5884,8 +5963,8 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
         crate::terminal::write_line(format_args!("{line}"));
     }
     // While the lock is still held. A mount that stays keeps its record, so
-    // that gran umount can remove it later.
-    if gone && by_name {
+    // that gran status can show it and gran umount can remove it later.
+    if gone && custody.alive.is_some() {
         let _ = custody.record.remove();
     }
     // Before `gran umount` hears the result: a new mount at this path can

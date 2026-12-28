@@ -924,6 +924,7 @@ fn control_service_error_notice_child() {
     let expires = std::cell::Cell::new(0);
     let result = run_coordinator(
         &receive,
+        || (),
         || Ok(UnmountAction::Proceed),
         None,
         Some(EngineStop {
@@ -1014,6 +1015,7 @@ fn control_subscription_does_not_reset_grace() {
     let start = granary_client::SyncRuntime::now(&granary_client::TokioSyncRuntime);
     let coordinated = run_coordinator(
         &receive,
+        || (),
         || Ok(UnmountAction::Proceed),
         None,
         None::<NoEngine>,
@@ -1092,6 +1094,7 @@ fn control_signal_orders() {
         let begins = std::cell::Cell::new(0);
         let coordinated = run_coordinator(
             &receive,
+            || (),
             || Ok(UnmountAction::Proceed),
             None,
             Some(EngineStop {
@@ -1143,6 +1146,7 @@ fn a_hangup_while_draining_waits_for_destroy() {
     let (started, expired, joins) = (calls.clone(), calls.clone(), calls.clone());
     let coordinated = run_coordinator(
         &rx,
+        || (),
         || Ok(UnmountAction::Proceed),
         None,
         Some(EngineStop {
@@ -4283,6 +4287,7 @@ fn coordinator_runs_the_shutdown_before_the_unmount() {
     let joins = calls.clone();
     let coordinated = run_coordinator(
         &rx,
+        || (),
         || Ok(UnmountAction::Proceed),
         None,
         Some(answering(&calls, &tx, Some(committed()))),
@@ -4336,6 +4341,7 @@ fn coordinator_expires_on_each_later_signal() {
     let joins = calls.clone();
     let coordinated = run_coordinator(
         &rx,
+        || (),
         || Ok(UnmountAction::Proceed),
         None,
         Some(stop),
@@ -4389,6 +4395,7 @@ fn coordinator_signal_during_a_session_end_sequence() {
         let joins = calls.clone();
         let coordinated = run_coordinator(
             &rx,
+            || (),
             || Ok(UnmountAction::Proceed),
             None,
             Some(answering(&calls, &tx, None)),
@@ -4433,6 +4440,7 @@ fn coordinator_waits_for_session_end_on_the_channel() {
         };
         let coordinated = run_coordinator(
             &rx,
+            || (),
             || Ok(UnmountAction::Proceed),
             None,
             None::<NoEngine>,
@@ -4470,6 +4478,7 @@ fn coordinator_teardown_lifts_the_grace() {
     };
     let coordinated = run_coordinator(
         &rx,
+        || (),
         || Ok(UnmountAction::Proceed),
         None,
         None::<NoEngine>,
@@ -4507,6 +4516,7 @@ fn coordinator_signal_during_drain_stops_waiting() {
         let unmount = unmounting(&coordinator_calls, &coordinator_tx, vec![Exit::Teardown]);
         let coordinated = run_coordinator(
             &rx,
+            || (),
             || Ok(UnmountAction::Proceed),
             None,
             Some(answering(
@@ -4560,6 +4570,7 @@ fn coordinator_a_further_signal_ends_the_wait_for_destroy() {
         let joins = coordinator_calls.clone();
         let coordinated = run_coordinator(
             &rx,
+            || (),
             || Ok(UnmountAction::Proceed),
             None,
             Some(EngineStop {
@@ -4628,6 +4639,7 @@ fn coordinator_expires_a_destroy_path_sequence() {
         let joins = calls.clone();
         let coordinated = run_coordinator(
             &rx,
+            || (),
             || Ok(UnmountAction::Proceed),
             None,
             Some(stop),
@@ -4677,6 +4689,7 @@ fn coordinator_unmounts_on_a_worker_panic_and_exits_one() {
         let calls = Calls::default();
         let coordinated = run_coordinator(
             &rx,
+            || (),
             || Ok(UnmountAction::Proceed),
             None,
             None::<NoEngine>,
@@ -4787,6 +4800,7 @@ fn coordinator_checks_the_top_mount_before_each_unmount() {
                 };
                 let coordinated = run_coordinator(
                     &rx,
+                    || (),
                     || daemon_unmount_action(startup.as_ref(), top, || calls.push("replacement")),
                     None,
                     None::<NoEngine>,
@@ -4869,6 +4883,7 @@ fn coordinator_ebusy_keeps_the_outcome() {
         let calls = Calls::default();
         let coordinated = run_coordinator(
             &rx,
+            || (),
             || Ok(UnmountAction::Proceed),
             None,
             Some(answering(&calls, &tx, Some(committed()))),
@@ -4916,6 +4931,8 @@ fn coordinator_ebusy_keeps_the_outcome() {
 struct FakeStop {
     answer: granary_client::ShutdownReport,
     panics: bool,
+    /// The shutdown waits until this ends.
+    held: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     began: std::sync::atomic::AtomicUsize,
     done: std::sync::Mutex<Option<granary_client::ShutdownReport>>,
 }
@@ -4925,6 +4942,7 @@ impl FakeStop {
         Self {
             answer,
             panics: false,
+            held: std::sync::Mutex::new(None),
             began: std::sync::atomic::AtomicUsize::new(0),
             done: std::sync::Mutex::new(None),
         }
@@ -4938,6 +4956,9 @@ impl DaemonStop for FakeStop {
             !self.panics,
             "simulated shutdown panic, for the outcome guard's own test"
         );
+        if let Some(held) = self.held.lock().unwrap().take() {
+            let _ = held.recv();
+        }
         *self.done.lock().unwrap() = Some(self.answer);
         self.answer
     }
@@ -4960,6 +4981,7 @@ fn coordinator_spawn_failure_falls_back() {
     let joins = calls.clone();
     let coordinated = run_coordinator(
         &rx,
+        || (),
         || Ok(UnmountAction::Proceed),
         None,
         Some(EngineStop {
@@ -5045,6 +5067,7 @@ fn coordinator_unmounts_before_it_joins() {
     let joins = calls.clone();
     let coordinated = run_coordinator(
         &rx,
+        || (),
         || Ok(UnmountAction::Proceed),
         None,
         None::<NoEngine>,
@@ -5080,6 +5103,7 @@ fn coordinator_terminates_on_session_ended_alone_no_signal_ever_sent() {
         .unwrap_or_else(|e| std::panic::resume_unwind(e));
     let coordinated = run_coordinator(
         &rx,
+        || (),
         || Ok(UnmountAction::Proceed),
         None,
         None::<NoEngine>,
@@ -5107,6 +5131,7 @@ fn coordinator_does_not_join_when_unmount_fails() {
     let join_called_inner = std::sync::Arc::clone(&join_called);
     let coordinated = run_coordinator(
         &rx,
+        || (),
         || Ok(UnmountAction::Proceed),
         None,
         None::<NoEngine>,
@@ -5144,6 +5169,7 @@ fn coordinator_never_calls_detach_when_unmount_succeeds() {
     let join_called_inner = std::sync::Arc::clone(&join_called);
     let coordinated = run_coordinator(
         &rx,
+        || (),
         || Ok(UnmountAction::Proceed),
         None,
         None::<NoEngine>,
@@ -5176,6 +5202,7 @@ fn coordinator_calls_detach_and_still_skips_join_when_unmount_fails() {
     let join_called_inner = std::sync::Arc::clone(&join_called);
     let coordinated = run_coordinator(
         &rx,
+        || (),
         || Ok(UnmountAction::Proceed),
         None,
         None::<NoEngine>,
@@ -5207,6 +5234,7 @@ fn coordinator_reports_both_unmount_and_detach_failures() {
         .unwrap_or_else(|e| panic!("{e}"));
     let coordinated = run_coordinator(
         &rx,
+        || (),
         || Ok(UnmountAction::Proceed),
         None,
         None::<NoEngine>,
@@ -5273,6 +5301,7 @@ fn coordinator_distinguishes_target_checks_from_detach_failures() {
         tx.send(Exit::SessionEnded).unwrap();
         let coordinated = run_coordinator(
             &rx,
+            || (),
             || Ok(UnmountAction::Proceed),
             None,
             None::<NoEngine>,
@@ -5331,6 +5360,7 @@ fn a_timed_out_detach_helper_leaves_the_exit_to_the_final_listing() {
         }
         let coordinated = run_coordinator(
             &rx,
+            || (),
             || Ok(UnmountAction::Proceed),
             None,
             None::<NoEngine>,
@@ -5383,6 +5413,7 @@ fn coordinator_starts_on_the_first_of_two_queued_signals_and_the_second_expires(
     let joins = calls.clone();
     let coordinated = run_coordinator(
         &rx,
+        || (),
         || Ok(UnmountAction::Proceed),
         None,
         Some(answering(&calls, &tx, Some(committed()))),
@@ -6941,6 +6972,8 @@ fn contention_rate_help_belongs_to_writable_opt_in() {
 
 #[cfg(target_os = "linux")]
 mod daemon_linux;
+#[cfg(target_os = "linux")]
+pub(crate) use daemon_linux::mount_answer;
 #[cfg(target_os = "linux")]
 pub(super) use daemon_linux::{before_last_look, before_mount_record, on_control_break};
 

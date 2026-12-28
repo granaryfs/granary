@@ -13,6 +13,7 @@
 #   attach.rs: parsing, admission, preflight, session, daemon and shutdown;
 #   attach/boot.rs: the directories and the checks of a mount at boot;
 #   attach/dead_mount.rs: removal of a mount by name whose process has ended;
+#   attach/status.rs: what gran status can know about the mounts, read only;
 #   attach/control/support.rs: bounded support-producer lifecycle and framing;
 #   attach/mount_table.rs: mount preflight and shutdown verification;
 #   attach/stop_signals.rs: what a stop signal does before and during a mount;
@@ -88,7 +89,7 @@ PRODUCTION = {
     "attach/control/service.rs",
     "attach/control/support.rs",
     "attach/control/transport.rs",
-    "attach/dead_mount.rs", "attach/metrics_export.rs", "attach/stop_signals.rs",
+    "attach/dead_mount.rs", "attach/metrics_export.rs", "attach/status.rs", "attach/stop_signals.rs",
     "command.rs", "command/addon.rs", "command/completion.rs", "command/explore.rs",
     "command/explore/details.rs", "command/explore/revision.rs",
     "command/explore/revision/preview.rs", "command/explore/revision/reader.rs",
@@ -96,9 +97,9 @@ PRODUCTION = {
     "command/explore/picker.rs", "command/explore/picker/presentation.rs",
     "command/explore/verify.rs",
 "main.rs", "attach.rs", "attach/mount_table.rs", "admission.rs", "sink.rs", "terminal.rs", "logging.rs", "keys.rs", "path_separation.rs", "publish_config.rs", "cache_size.rs", "signals.rs"}
-# Offline overlay, card and profile commands dispatch before logging setup, outside the mount path.
+# Offline overlay, card, profile and status commands dispatch before logging setup, outside the mount path.
 OTHER_VERBS = {"overlay_discard.rs", "overlay_discard/reconcile.rs",
-               "command/card.rs", "command/newest.rs", "command/profile.rs",
+               "command/card.rs", "command/newest.rs", "command/profile.rs", "command/status.rs",
                "publication.rs", "publication_report.rs", "recover.rs", "recover/cut_files.rs",
                "support_bundle.rs"}
 CLIENT_SRC = pathlib.Path("crates/granary-client/src")
@@ -123,11 +124,11 @@ TESTS = {
     "attach/control/service/tests.rs",
     "attach/control/support/tests.rs",
     "attach/control/transport/tests.rs",
-    "attach/boot/tests.rs", "attach/dead_mount/tests.rs", "attach/metrics_export/tests.rs",
+    "attach/boot/tests.rs", "attach/dead_mount/tests.rs", "attach/metrics_export/tests.rs", "attach/status/tests.rs",
     "attach/stop_signals/tests.rs", "attach/stop_signals/tests/process.rs",
 
     "tests.rs", "attach/tests.rs", "support_bundle/tests.rs",
-    "attach/tests/daemon_linux.rs", "attach/tests/daemon_linux/boot_mount.rs", "attach/tests/bounded_unmount.rs", "attach/mount_table/tests.rs", "admission/tests.rs", "sink/tests.rs",
+    "attach/tests/daemon_linux.rs", "attach/tests/daemon_linux/boot_mount.rs", "attach/tests/daemon_linux/gran_status.rs", "attach/tests/bounded_unmount.rs", "attach/mount_table/tests.rs", "admission/tests.rs", "sink/tests.rs",
     "keys/tests.rs", "path_separation/tests.rs", "publish_config/tests.rs", "cache_size/tests.rs",
     "terminal/tests.rs", "signals/tests.rs", "publication/tests.rs",
     "publication/tests/finished.rs", "publication/tests/mount_state.rs", "publication/tests/refusals.rs",
@@ -142,7 +143,7 @@ TESTS = {
     "command/explore/tty/tests.rs",
     "command/explore/picker/tests.rs", "command/explore/picker/presentation/tests.rs",
     "command/explore/verify/tests.rs",
-    "command/addon/tests.rs", "command/card/tests.rs", "command/newest/tests.rs",
+    "command/addon/tests.rs", "command/card/tests.rs", "command/newest/tests.rs", "command/status/tests.rs",
     "command/profile/tests.rs",
 }
 # These are item identities, never spans. Their bodies belong to other verbs.
@@ -165,6 +166,7 @@ REQUIRED = {
     "attach/control/transport.rs": {"allocate_body"},
     "attach/boot.rs": {"BootVolume::prepare", "run"},
     "attach/dead_mount.rs": {"remove"},
+    "attach/status.rs": {"mounts", "mounts_with"},
     "attach/stop_signals.rs": {"watch", "arm", "arm_with_helper_timeout", "set_helper_wait", "now", "HelperWait::start", "follow", "act", "end", "lock_route", "read_status", "mask_of", "holds"},
     "attach/metrics_export.rs": {"Options::prepare", "read_configuration", "start_with", "start", "record_event"},
     "command.rs": {"request", "answer", "invalid_top_level", "help_for", "write_information"},

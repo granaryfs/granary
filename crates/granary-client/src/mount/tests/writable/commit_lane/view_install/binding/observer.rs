@@ -584,6 +584,9 @@ fn a_bound_hooks_refresh_clears_the_unreachable_state() {
             (BoundaryOutcome::Served, true),
             "premise: the boundary entered the unreachable state"
         );
+        let facts = fixture.metrics.mount_facts().unwrap();
+        assert!(facts.unreachable_since().is_some());
+        assert_eq!(facts.served_version(), Some(fixture.tree.seq));
 
         let (send, receive) = std::sync::mpsc::channel();
         let at_install = boundary.clone();
@@ -606,6 +609,10 @@ fn a_bound_hooks_refresh_clears_the_unreachable_state() {
         } else {
             receive.recv_timeout(BOUND).ok()
         };
+        assert_eq!(facts.unreachable_since(), None);
+        // Without an adapter, nobody is served.
+        let served = if unattended { fixture.tree.seq } else { seq };
+        assert_eq!(facts.served_version(), Some(served));
         let rendered = fixture
             .metrics
             .snapshot()
@@ -650,6 +657,24 @@ fn a_bound_hooks_refresh_clears_the_unreachable_state() {
         "(unattended, landed, fresh label, mount.view fresh events, gauge, fresh at install)"
     );
     assert_eq!(observed.len(), 2);
+}
+
+/// `gran status` shows the version that the mount serves, so a head of another
+/// writer changes it when it is installed, and not when it is published.
+#[test]
+fn the_served_version_follows_an_adopted_head() {
+    let fixture = BoundMount::new();
+    let observer = fixture.observer();
+    let facts = fixture.metrics.mount_facts().unwrap();
+    disjoint_head(&fixture.tree, &fixture.runtime);
+    let head = fixture.tree.seq + 1;
+    assert_eq!(facts.served_version(), Some(fixture.tree.seq));
+    let adopted = fixture.observe(&observer, false);
+    assert_eq!(
+        observed(&adopted),
+        observed(&Some(Ok(Observed::Installed(head))))
+    );
+    assert_eq!(facts.served_version(), Some(head));
 }
 
 /// A boundary while a write-capable descriptor is held defers, and once it

@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
-// @file-disposition-lines: 2967
+// @file-disposition-lines: 2986
 // @file-disposition: SPLIT — cache.rs owns the writer and reader state machines.
 // Its children handle paths, free space, writes, markers, anchors, the saved
 // minimums and index loading. This file is under the 3,000-line trigger.
@@ -71,6 +71,7 @@ use std::fs::{self, File, TryLockError};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use granary_core::cacheindex::{self, IndexState, Record};
@@ -469,6 +470,8 @@ struct WriterState {
     /// by summing `live` (that would be the O(n) cost this restructure
     /// exists to remove).
     total_bytes: u64,
+    /// `total_bytes` for a reader that must not wait for this cache.
+    shown_total: Arc<AtomicU64>,
     journal_file: File,
     /// Current on-disk journal file length (envelope + body), updated
     /// only when `journal_buf` is actually flushed.
@@ -746,6 +749,7 @@ impl WriterState {
         if let Some((seq, size)) = self.live.remove(id) {
             self.by_seq.remove(&seq);
             self.total_bytes = self.total_bytes.saturating_sub(u64::from(size));
+            self.shown_total.store(self.total_bytes, Ordering::Relaxed);
         }
         self.debug_assert_index_invariant();
         self.append_journal_record(&Record::Evict { id: *id });
@@ -1371,6 +1375,7 @@ impl WriterState {
         self.live.insert(*id, (new_seq, size));
         self.by_seq.insert(new_seq, *id);
         self.total_bytes = self.total_bytes.saturating_add(u64::from(size));
+        self.shown_total.store(self.total_bytes, Ordering::Relaxed);
         self.debug_assert_index_invariant();
         self.append_journal_record(&Record::Insert { id: *id, size });
     }
@@ -1824,6 +1829,10 @@ fn entry_present(path: &Path, context: &'static str) -> Result<bool, CacheError>
 }
 
 /// Prepares the cache folder and loads the writer index, under the exclusive lock.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one sequence that ends in a literal with every field of the writer"
+)]
 fn build_writer_state(
     root: &Path,
     quota_bytes: u64,
@@ -1940,6 +1949,7 @@ fn build_writer_state(
         by_seq,
         next_seq,
         total_bytes,
+        shown_total: Arc::new(AtomicU64::new(total_bytes)),
         journal_file,
         journal_len,
         journal_buf: Vec::new(),
@@ -2894,6 +2904,15 @@ impl Cache {
         }
     }
 
+    /// The size of the live objects, kept up to date for a reader that holds
+    /// nothing of this cache. `None` if this process does not write it.
+    pub(crate) fn used_bytes(&self) -> Option<Arc<AtomicU64>> {
+        match &self.mode {
+            Mode::Writer(writer) => Some(Arc::clone(&writer.shown_total)),
+            Mode::ReadOnlyDegraded => None,
+        }
+    }
+
     /// Whether this cache opened READ-ONLY-DEGRADED (another process holds
     /// the writer lock). Hits still serve hash-verified; every write —
     /// insert, touch, eviction, `put_root_bytes`, `raise_anchor` — is a
@@ -2964,4 +2983,4 @@ impl Cache {
 #[cfg(test)]
 pub(crate) mod tests;
 #[cfg(test)]
-pub(crate) use tests::plenty;
+pub(crate) use tests::{fixed_free_space, plenty};

@@ -64,7 +64,65 @@ fn messages(instance: Instance, key: MountKey, seq: u64, elapsed_ms: u64) -> Vec
             }),
         });
     }
+    messages.push(Message::AskStatus {
+        instance,
+        key,
+        mark: 0x4000_0001,
+    });
+    let quiet = Status {
+        instance,
+        started: seq.cast_signed(),
+        volume: "tools".to_owned(),
+        server: None,
+        pins: Vec::new(),
+        publisher_key: None,
+        version: None,
+        cache: None,
+        unreachable_since: None,
+        read_failure: None,
+    };
+    let full = Status {
+        volume: "example.com/tools".to_owned(),
+        server: Some("https://granary.example:8443".to_owned()),
+        pins: vec![[1; 32], [2; 32]],
+        publisher_key: Some([3; 32]),
+        version: Some(seq),
+        cache: Some(CacheStatus {
+            path: b"/cache/\xff".to_vec(),
+            limit_bytes: 20,
+            used_bytes: Some(elapsed_ms),
+        }),
+        unreachable_since: Some(-1),
+        read_failure: Some(ReadFailure {
+            code: ReadFailureCode::Damaged,
+            at: 11,
+        }),
+        ..quiet.clone()
+    };
+    messages.extend([quiet, full].map(|status| Message::Status(Box::new(status))));
     messages
+}
+/// A status with every text and list at its limit.
+fn largest_status() -> Status {
+    Status {
+        instance: [7; 16],
+        started: i64::MAX,
+        volume: "v".repeat(MAX_STATUS_VOLUME),
+        server: Some("s".repeat(MAX_STATUS_SERVER)),
+        pins: vec![[255; 32]; MAX_STATUS_PINS],
+        publisher_key: Some([255; 32]),
+        version: Some(u64::MAX),
+        cache: Some(CacheStatus {
+            path: vec![255; MAX_STATUS_CACHE],
+            limit_bytes: u64::MAX,
+            used_bytes: Some(u64::MAX),
+        }),
+        unreachable_since: Some(i64::MIN),
+        read_failure: Some(ReadFailure {
+            code: ReadFailureCode::Server,
+            at: i64::MAX,
+        }),
+    }
 }
 fn key() -> MountKey {
     MountKey {
@@ -131,6 +189,7 @@ fn mount_control_vectors() {
                 residue: None,
             }),
         },
+        Message::Status(Box::new(largest_status())),
     ]);
     let mut cases = 0;
     let rows: Vec<_> = include_str!("../vectors/mount-control.txt")
@@ -150,7 +209,7 @@ fn mount_control_vectors() {
         cases += 1;
     }
     assert_eq!(cases, expected.len());
-    assert_eq!(cases, 26);
+    assert_eq!(cases, 30);
 }
 
 /// Pin wire refusals and check writable modes independently of the encoder's decode.
@@ -170,7 +229,7 @@ fn mount_control_reject_vectors() {
         assert_eq!(decode(&malformed).unwrap_err().to_string(), reason);
         cases += 1;
     }
-    assert_eq!(cases, 18);
+    assert_eq!(cases, 25);
     assert_eq!(
         (MAX_BODY, MAX_STORE_PATH, VERSION, MAGIC),
         (8192, 4096, 1, *b"GRNUMCTL")
@@ -403,6 +462,98 @@ fn mount_control_encoder_refuses_invalid_shapes() {
     assert_eq!(cases, 7);
 }
 
+/// Makes one field of a status invalid.
+type Change = fn(&mut Status);
+
+/// Every status fits into one body, and each limit counts on its own.
+#[test]
+fn mount_control_status_limits() {
+    let largest = largest_status();
+    let bytes = encode(&Message::Status(Box::new(largest.clone()))).unwrap();
+    assert_eq!(bytes.len(), 7_095);
+    assert!(bytes.len() <= MAX_BODY);
+
+    let cache = |path: Vec<u8>| {
+        Some(CacheStatus {
+            path,
+            limit_bytes: 1,
+            used_bytes: None,
+        })
+    };
+    let refused: [(&str, Change); 6] = [
+        ("empty volume", |status| status.volume.clear()),
+        ("long volume", |status| status.volume.push('v')),
+        ("control character", |status| status.volume = "a\nb".into()),
+        ("empty server", |status| status.server = Some(String::new())),
+        ("long server", |status| {
+            status.server = Some("s".repeat(MAX_STATUS_SERVER + 1));
+        }),
+        ("pins", |status| status.pins.push([0; 32])),
+    ];
+    let mut cases: Vec<(&str, Status)> = refused
+        .into_iter()
+        .map(|(name, change)| {
+            let mut status = largest.clone();
+            change(&mut status);
+            (name, status)
+        })
+        .collect();
+    for (name, path) in [
+        ("empty path", Vec::new()),
+        ("long path", vec![1; MAX_STATUS_CACHE + 1]),
+        ("NUL in path", b"/a\0".to_vec()),
+    ] {
+        let status = Status {
+            cache: cache(path),
+            ..largest.clone()
+        };
+        cases.push((name, status));
+    }
+    assert_eq!(cases.len(), 9);
+    for (name, status) in cases {
+        assert_eq!(
+            encode(&Message::Status(Box::new(status)))
+                .unwrap_err()
+                .to_string(),
+            "invalid mount control status text or list",
+            "{name}"
+        );
+    }
+}
+
+/// Each reason for a failed read has its own number, and comes back as itself.
+#[test]
+fn mount_control_read_failures() {
+    let codes = [
+        ReadFailureCode::Unreachable,
+        ReadFailureCode::WrongPin,
+        ReadFailureCode::Denied,
+        ReadFailureCode::Missing,
+        ReadFailureCode::Damaged,
+        ReadFailureCode::Server,
+        ReadFailureCode::Busy,
+    ];
+    let mut bodies = Vec::new();
+    for (code, number) in codes.into_iter().zip(1_u8..) {
+        let mut status = largest_status();
+        status.read_failure = Some(ReadFailure { code, at: 5 });
+        let message = Message::Status(Box::new(status));
+        let bytes = encode(&message).unwrap();
+        // The number comes before the time, which is last.
+        assert_eq!(bytes[bytes.len() - 9], number, "{code:?}");
+        assert_eq!(decode(&bytes), Ok(message));
+        assert_eq!(ReadFailureCode::from_number(code.number()), Some(code));
+        bodies.push(bytes);
+    }
+    let count = bodies.len();
+    bodies.sort();
+    bodies.dedup();
+    assert_eq!((bodies.len(), count), (7, 7));
+    for unknown in [0, 8, 255] {
+        assert_eq!(ReadFailureCode::from_number(unknown), None);
+    }
+}
+
 #[test]
 fn mount_control_rejects_and_properties() {
     let values = messages([7; 16], key(), 9, 12);
@@ -457,7 +608,7 @@ fn mount_control_rejects_and_properties() {
     for (offset, byte, reason) in [
         (0, 0, "bad mount control magic"),
         (9, 2, "unknown mount control version 2"),
-        (10, 6, "invalid mount control kind"),
+        (10, 8, "invalid mount control kind"),
     ] {
         let mut malformed = encode(&values[2]).unwrap();
         malformed[offset] = byte;
@@ -515,7 +666,7 @@ proptest! {
             prop_assert_eq!(encode(&decode(&bytes).unwrap()).unwrap(),bytes);
             cases+=1;
         }
-        prop_assert_eq!(cases,21);
+        prop_assert_eq!(cases,24);
     }
     #[test]
     fn mount_control_raw_paths_and_residue(instance in any::<[u8;16]>(),bound_seconds in 1..=3600_u32,store in prop::collection::vec(1..=255_u8,1..=4096),elapsed_ms in any::<u64>(),files in any::<u64>(),bytes in any::<u64>(),operations in any::<u64>()) {

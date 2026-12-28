@@ -2,10 +2,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! One bounded socket loop, woken by sticky lifecycle publication.
+//!
+//! It stops the mount for `gran umount` and answers the question of
+//! `gran status`. Each connection has its own state and deadline, so neither
+//! waits for the other.
 
 use super::super::Exit;
 use super::{
-    peer_admitted,
+    MountStatus, peer_admitted,
     transport::{Listener, Reader, Stream, Writer, malformed},
 };
 use granary_client::{SyncRuntime, TokioSyncRuntime};
@@ -15,7 +19,11 @@ use std::{
     future::{Future as _, poll_fn},
     io,
     pin::pin,
-    sync::mpsc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     task::Poll,
     time::Duration,
 };
@@ -39,10 +47,22 @@ pub(super) fn fatal_listener_error(error: &io::Error) -> bool {
     )
 }
 
+/// What a mount that is served says about itself.
+#[derive(Debug)]
+pub(super) struct Serving {
+    pub hello: Hello,
+    /// The random `max_read` of the mount.
+    pub mark: u32,
+    pub status: MountStatus,
+    /// The shutdown has started. A client can still ask to stop and wait for
+    /// the result, which can take long on a writable mount.
+    pub ending: AtomicBool,
+}
+
 #[derive(Debug, Clone)]
 pub(super) enum State {
     Starting,
-    Serving(Hello),
+    Serving(Arc<Serving>),
     Final {
         message: Message,
         published_at: tokio::time::Instant,
@@ -52,7 +72,7 @@ pub(super) enum State {
 
 struct Connection<S> {
     stream: S,
-    hello: Option<Hello>,
+    serving: Option<Arc<Serving>>,
     reader: Reader,
     output: VecDeque<Writer>,
     deadline: Option<tokio::time::Instant>,
@@ -70,9 +90,10 @@ impl<S: Stream> Connection<S> {
         requested: &mut bool,
         coordinator: &mpsc::Sender<Exit>,
     ) -> io::Result<()> {
-        let Some(hello) = &self.hello else {
+        let Some(serving) = &self.serving else {
             return Err(malformed("request before Hello"));
         };
+        let hello = &serving.hello;
         match message {
             Message::Stop { instance, key } if *instance == hello.instance && *key == hello.key => {
                 if !*requested {
@@ -85,7 +106,20 @@ impl<S: Stream> Connection<S> {
                 self.subscribed = true;
                 self.queue(&Message::Accepted(*instance))
             }
-            Message::Stop { .. } => {
+            // It never stops anything, and one answer ends the connection.
+            Message::AskStatus {
+                instance,
+                key,
+                mark,
+            } if *instance == hello.instance && *key == hello.key && *mark == serving.mark => {
+                self.close_after_write = true;
+                if serving.ending.load(Ordering::Relaxed) {
+                    return self.queue(&Message::Reject(Reject::Closing));
+                }
+                let status = serving.status.now(*instance);
+                self.queue(&Message::Status(Box::new(status)))
+            }
+            Message::Stop { .. } | Message::AskStatus { .. } => {
                 self.close_after_write = true;
                 self.queue(&Message::Reject(Reject::IdentityMismatch))
             }
@@ -267,22 +301,25 @@ pub(super) async fn serve<R: SyncRuntime, L: Listener>(
                         {
                             continue;
                         }
-                        let hello = match &current {
-                            State::Serving(hello) => Some(hello.clone()),
+                        let serving = match &current {
+                            State::Serving(serving) => Some(Arc::clone(serving)),
                             _ => None,
                         };
+                        let first = serving
+                            .as_ref()
+                            .map_or(Message::Reject(Reject::Starting), |serving| {
+                                Message::Hello(serving.hello.clone())
+                            });
                         let mut connection = Connection {
                             stream,
-                            hello: hello.clone(),
+                            close_after_write: serving.is_none(),
+                            serving,
                             reader: Reader::default(),
                             output: VecDeque::new(),
                             deadline: runtime.now().checked_add(IO_BOUND),
                             subscribed: false,
-                            close_after_write: hello.is_none(),
                         };
-                        connection.queue(
-                            &hello.map_or(Message::Reject(Reject::Starting), Message::Hello),
-                        )?;
+                        connection.queue(&first)?;
                         connections.push(connection);
                         accepted = true;
                         cx.waker().wake_by_ref();
@@ -345,7 +382,7 @@ pub(in crate::attach) struct Control {
     thread: Option<std::thread::JoinHandle<()>>,
     instance: granary_core::mount_control::Instance,
     mode: granary_core::mount_control::Mode,
-    hello: Option<Hello>,
+    serving: Option<Arc<Serving>>,
 }
 impl Control {
     /// Starts the control worker and gives the daemon its own hold on the lock,
@@ -437,7 +474,7 @@ impl Control {
                 thread: Some(thread),
                 instance,
                 mode,
-                hello: None,
+                serving: None,
             })
         } else {
             state.send_replace(State::Closing);
@@ -450,18 +487,38 @@ impl Control {
     pub(in crate::attach) fn serving(
         &mut self,
         key: granary_core::mount_control::MountKey,
+        mark: u32,
+        status: MountStatus,
     ) -> io::Result<()> {
-        let hello = Hello {
-            instance: self.instance,
-            key,
-            mode: self.mode.clone(),
-        };
-        granary_core::mount_control::encode(&Message::Hello(hello.clone())).map_err(malformed)?;
+        let serving = Arc::new(Serving {
+            hello: Hello {
+                instance: self.instance,
+                key,
+                mode: self.mode.clone(),
+            },
+            mark,
+            status,
+            ending: AtomicBool::new(false),
+        });
+        for message in [
+            Message::Hello(serving.hello.clone()),
+            Message::Status(Box::new(serving.status.now(self.instance))),
+        ] {
+            granary_core::mount_control::encode(&message).map_err(malformed)?;
+        }
         self.state
-            .send(State::Serving(hello.clone()))
+            .send(State::Serving(Arc::clone(&serving)))
             .map_err(malformed)?;
-        self.hello = Some(hello);
+        self.serving = Some(serving);
         Ok(())
+    }
+    /// Tells `gran status` from now on that the mount is closing. Nothing
+    /// changes for `gran umount`.
+    #[cfg(target_os = "linux")]
+    pub(in crate::attach) fn mark_ending(&self) {
+        if let Some(serving) = &self.serving {
+            serving.ending.store(true, Ordering::Relaxed);
+        }
     }
     pub(in crate::attach) fn finish(
         mut self,
@@ -475,9 +532,9 @@ impl Control {
             report: report.map(super::wire_report),
         };
         let valid = self
-            .hello
+            .serving
             .as_ref()
-            .is_some_and(|hello| hello.validate_final(&message).is_ok());
+            .is_some_and(|serving| serving.hello.validate_final(&message).is_ok());
         self.state.send_replace(if valid {
             State::Final {
                 message,

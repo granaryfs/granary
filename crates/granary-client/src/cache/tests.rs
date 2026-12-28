@@ -1321,11 +1321,17 @@ fn quota_eviction_evicts_lru_single_objects() {
     let (id4, b4) = id_of(4);
     let object_len = b1.len() as u64;
     let mut cache = open(&dir.0, object_len * 3);
+    // What a reader without the cache sees after each change.
+    let used = cache.used_bytes().unwrap();
+    let used = || used.load(Ordering::Relaxed) / object_len;
 
+    assert_eq!(used(), 0);
     cache.insert(&id1, &b1);
+    assert_eq!(used(), 1);
     cache.insert(&id2, &b2);
     cache.insert(&id3, &b3);
     cache.insert(&id4, &b4);
+    assert_eq!(used(), 3);
     force_flush(&mut cache);
 
     assert_eq!(
@@ -2031,6 +2037,8 @@ fn a_corrupt_object_whose_unlink_fails_is_still_evicted_and_refunded() {
             w.total_bytes, 0,
             "and its bytes go with it, leaving the residue on disk for gran verify"
         );
+        let shown = cache.used_bytes().unwrap();
+        assert_eq!(shown.load(Ordering::Relaxed), 0, "without another insert");
     } else {
         panic!("expected writer mode");
     }

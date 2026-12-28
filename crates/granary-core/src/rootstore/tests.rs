@@ -437,6 +437,10 @@ fn kind_labels_are_pinned_one_per_variant() {
             },
             "unexpected-status",
         ),
+        (
+            RootStoreError::PeerRefused("boom".to_owned()),
+            "peer-refused",
+        ),
         (RootStoreError::Backend("boom".to_owned()), "backend"),
     ];
     for (error, label) in &all {
@@ -446,6 +450,17 @@ fn kind_labels_are_pinned_one_per_variant() {
     labels.sort_unstable();
     labels.dedup();
     assert_eq!(labels.len(), all.len());
+}
+
+/// Why a call without an answer failed is in its type. Its text stays the one of
+/// `Backend`, which it was before.
+#[test]
+fn a_refused_peer_renders_as_every_call_without_an_answer() {
+    let text = || "transport: no".to_owned();
+    assert_eq!(
+        RootStoreError::PeerRefused(text()).to_string(),
+        RootStoreError::Backend(text()).to_string()
+    );
 }
 
 /// An unexpected status renders as the free-text `Backend` it replaced did,

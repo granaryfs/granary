@@ -6,14 +6,17 @@
 //! Scripted readiness for the same framing and service poll loop.
 
 use super::transport::{Listener, Stream};
-#[cfg(target_os = "linux")]
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     collections::VecDeque,
     io,
     pin::Pin,
     sync::{Arc, Mutex, mpsc},
     task::{Context, Poll, Waker},
+};
+#[cfg(target_os = "linux")]
+use std::{
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
@@ -189,4 +192,21 @@ impl Listener for BreakableListener {
         }
         Listener::poll_accept(&self.listener, cx)
     }
+}
+
+/// How long the search for a socket takes longer on this thread.
+#[cfg(target_os = "linux")]
+pub(in crate::attach) fn slow_down_socket_search(time: Duration) {
+    SEARCH_DELAY.set(time);
+}
+#[cfg(target_os = "linux")]
+pub(super) fn after_socket_search() {
+    let delay = SEARCH_DELAY.get();
+    if !delay.is_zero() {
+        crate::tests::pause(delay);
+    }
+}
+#[cfg(target_os = "linux")]
+thread_local! {
+    static SEARCH_DELAY: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
 }
