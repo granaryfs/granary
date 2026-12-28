@@ -240,13 +240,37 @@ pub(super) fn run_path_read_post_stat_hook(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// What a reader makes of a record that is there and is not one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Damaged {
+    /// It supplies no floor, and the log says so.
+    Absent,
+    /// It is an error, because the reader reports the floor itself.
+    Refused,
+}
+
+impl Damaged {
+    fn found<T>(self, log: impl FnOnce()) -> io::Result<Option<T>> {
+        match self {
+            Self::Absent => {
+                log();
+                Ok(None)
+            }
+            Self::Refused => Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "the record is damaged",
+            )),
+        }
+    }
+}
+
 /// Reads either anchor within the size limit, propagating I/O failures.
-/// Missing, non-regular and oversized entries carry no floor.
-fn read_anchor_bytes_bounded(path: &Path) -> io::Result<Option<Vec<u8>>> {
+/// A missing entry carries no floor. A non-regular or oversized one is damaged.
+fn read_anchor_bytes_bounded(path: &Path, damaged: Damaged) -> io::Result<Option<Vec<u8>>> {
     // Skip special files without opening them. The guarded open checks
     // the descriptor again if the entry changes under us.
     match fs::symlink_metadata(path) {
-        Ok(meta) if !meta.is_file() => return Ok(None),
+        Ok(meta) if !meta.is_file() => return damaged.found(|| ()),
         Ok(_) => {}
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
@@ -256,54 +280,64 @@ fn read_anchor_bytes_bounded(path: &Path) -> io::Result<Option<Vec<u8>>> {
     let f = match fsguard::open_regular_read(path) {
         Ok(f) => f,
         // The guard reports InvalidData for a non-regular descriptor.
-        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::InvalidData) => {
-            return Ok(None);
-        }
+        Err(e) if e.kind() == ErrorKind::InvalidData => return damaged.found(|| ()),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
     let meta = f.metadata()?;
     if meta.len() > ANCHOR_FILE_MAX_BYTES {
-        crate::observe::OperatorDiagnostic::cache_anchor_file_exceeds_the_size_bound_treating_it(
-            meta.len(),
-        )
-        .emit();
-        return Ok(None);
+        return damaged.found(|| {
+            crate::observe::OperatorDiagnostic::cache_anchor_file_exceeds_the_size_bound_treating_it(
+                meta.len(),
+            )
+            .emit();
+        });
     }
     let mut buf = Vec::new();
     f.take(ANCHOR_FILE_MAX_BYTES + 1).read_to_end(&mut buf)?;
     if buf.len() as u64 > ANCHOR_FILE_MAX_BYTES {
-        crate::observe::OperatorDiagnostic::cache_anchor_file_exceeds_the_size_bound_treating_it(
-            (buf.len()) as u64,
-        )
-        .emit();
-        return Ok(None);
+        return damaged.found(|| {
+            crate::observe::OperatorDiagnostic::cache_anchor_file_exceeds_the_size_bound_treating_it(
+                (buf.len()) as u64,
+            )
+            .emit();
+        });
     }
     Ok(Some(buf))
 }
 
-/// Reads the shared anchor, treating a failed strict parse as absence.
-pub(super) fn read_and_parse_anchor(path: &Path) -> io::Result<Option<HeadAnchor>> {
-    let Some(bytes) = read_anchor_bytes_bounded(path)? else {
+/// Reads the shared anchor. A failed strict parse is damage.
+pub(super) fn read_and_parse_anchor(
+    path: &Path,
+    damaged: Damaged,
+) -> io::Result<Option<HeadAnchor>> {
+    let Some(bytes) = read_anchor_bytes_bounded(path, damaged)? else {
         return Ok(None);
     };
     let parsed = parse_anchor_bytes(&bytes);
     if parsed.is_none() {
-        crate::observe::OperatorDiagnostic::cache_anchor_file_failed_strict_parse_treating_it_as()
-            .emit();
+        return damaged.found(|| {
+            crate::observe::OperatorDiagnostic::cache_anchor_file_failed_strict_parse_treating_it_as()
+                .emit();
+        });
     }
     Ok(parsed)
 }
 
 /// Reads the mount-private floor with the shared grammar, rejecting
 /// the entire record if it includes a hint.
-pub(super) fn read_and_parse_mount_anchor(path: &Path) -> io::Result<Option<u64>> {
-    let Some(anchor) = read_and_parse_anchor(path)? else {
+pub(super) fn read_and_parse_mount_anchor(
+    path: &Path,
+    damaged: Damaged,
+) -> io::Result<Option<u64>> {
+    let Some(anchor) = read_and_parse_anchor(path, damaged)? else {
         return Ok(None);
     };
     if anchor.hint.is_some() {
-        crate::observe::OperatorDiagnostic::mount_anchor_file_carries_a_hint_line_which_its()
-            .emit();
-        return Ok(None);
+        return damaged.found(|| {
+            crate::observe::OperatorDiagnostic::mount_anchor_file_carries_a_hint_line_which_its()
+                .emit();
+        });
     }
     Ok(Some(anchor.seq))
 }

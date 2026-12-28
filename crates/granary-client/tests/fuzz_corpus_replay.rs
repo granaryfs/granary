@@ -61,6 +61,14 @@ const REGISTRY: &[(&str, Probe)] = &[
         "connection_card_decode",
         granary_client::fuzz_probe::connection_card_decode_probe,
     ),
+    (
+        "access_list_decode",
+        granary_client::fuzz_probe::access_list_decode_probe,
+    ),
+    (
+        "systemd_instance_decode",
+        granary_client::fuzz_probe::systemd_instance_decode_probe,
+    ),
 ];
 
 fn corpus_root() -> PathBuf {
@@ -233,6 +241,10 @@ fn the_client_fuzz_target_runs_in_the_weekly_lane() {
                 granary_client::fuzz_probe::ANCHOR_FILE_MAX_BYTES.to_string()
             } else if line.contains("cargo fuzz run connection_card_decode ") {
                 granary_client::fuzz_probe::CONNECTION_CARD_DECODE_MAX_BYTES.to_string()
+            } else if line.contains("cargo fuzz run access_list_decode ") {
+                granary_client::fuzz_probe::ACCESS_LIST_DECODE_MAX_BYTES.to_string()
+            } else if line.contains("cargo fuzz run systemd_instance_decode ") {
+                granary_client::fuzz_probe::SYSTEMD_INSTANCE_DECODE_MAX_BYTES.to_string()
             } else {
                 granary_client::fuzz_probe::AUTHORITY_VALIDATE_MAX_BYTES.to_string()
             },

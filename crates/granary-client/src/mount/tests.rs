@@ -348,6 +348,38 @@ fn no_trust_mode_is_refused_naming_all_three() {
     }
 }
 
+/// The cache folder of a mount at boot is not made here if it is gone.
+#[test]
+fn existing_cache_only_refuses_a_missing_cache() {
+    let tree = PublishedTree::publish("existing-cache-only");
+    let scratch = scratch_cache_dir();
+    let cache = scratch.0.join("cache");
+    let options = MountOpenOptions {
+        existing_cache_only: true,
+        ..MountOpenOptions::default()
+    };
+    let err = MountSession::open(
+        tree.remote,
+        tree.volume,
+        None,
+        None,
+        true,
+        None,
+        &cache,
+        1_000_000,
+        &origin(),
+        options,
+        &mut Vec::new(),
+    )
+    .expect_err("the cache folder is missing");
+    assert!(
+        matches!(&err, MountError::Cache(CacheError::Io { source, .. })
+            if source.kind() == std::io::ErrorKind::NotFound),
+        "{err}"
+    );
+    assert!(std::fs::symlink_metadata(&cache).is_err());
+}
+
 // ------------------------------------------------ row 3: conflicting trust modes are refused
 
 /// NEGATIVE: two modes given is refused.

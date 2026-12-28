@@ -2592,6 +2592,7 @@ fn open_base_session<R: WritableAuthority>(
         crate::MountOpenOptions {
             sharing: input.options,
             manifest_prefetch: false,
+            existing_cache_only: false,
         },
         sink,
     )

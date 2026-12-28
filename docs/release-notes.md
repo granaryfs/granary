@@ -47,6 +47,12 @@ earlier name and its replacement.
 `gran newest example.com/tools` shows the newest version of a volume and its root ID,
 without a mount and also with `--json`. Apart from log files, it changes no file. See
 [Showing the newest version of a volume](cli.md#showing-the-newest-version-of-a-volume).
+With `--saved-minimum` it prints the lowest version that `gran mount` still accepts as the
+newest one, and asks no server.
+
+`gran mount` now looks at the mount table again directly before it attaches the volume. If
+something was mounted at the mountpoint while the server answered, the command ends with
+"already a mount point".
 
 The client no longer waits for the disk after each object that it stores in its
 cache. This makes a first mount faster on disks with a slow `fsync`. A power cut

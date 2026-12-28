@@ -55,6 +55,8 @@ use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::Path;
 
 pub(crate) mod at;
+#[cfg(target_os = "linux")]
+pub(crate) mod boot_folders;
 mod private_archive;
 pub(crate) mod profile;
 pub(crate) mod volume_cards;
@@ -71,16 +73,25 @@ pub(crate) fn file_identity(file: &File) -> io::Result<(u64, u64)> {
     Ok((meta.dev(), meta.ino()))
 }
 
+fn check_owner(uid: u32, owner: u32) -> io::Result<()> {
+    if uid == owner {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "entry is owned by uid {uid}, expected {owner}"
+        )))
+    }
+}
+
 /// Check that `owner` owns the entry and that its `0o777` mode has no bit of
 /// `forbidden_mode`.
-fn check_owner_mode(meta: &Metadata, owner: u32, forbidden_mode: u32) -> io::Result<()> {
+///
+/// # Errors
+/// The entry belongs to another user, or its mode has a forbidden bit.
+#[doc(hidden)]
+pub fn check_owner_mode(meta: &Metadata, owner: u32, forbidden_mode: u32) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt as _;
-    if meta.uid() != owner {
-        return Err(io::Error::other(format!(
-            "entry is owned by uid {}, expected {owner}",
-            meta.uid()
-        )));
-    }
+    check_owner(meta.uid(), owner)?;
     let mode = meta.mode() & 0o777;
     let violated = mode & forbidden_mode;
     if violated != 0 {

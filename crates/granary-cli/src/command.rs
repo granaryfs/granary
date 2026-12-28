@@ -8,7 +8,7 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::process::ExitCode;
 
 use crate::{
-    attach::MOUNT_HELP,
+    attach::{MOUNT_HELP, boot},
     overlay_discard, recover,
     terminal::{self, Color},
 };
@@ -225,6 +225,7 @@ const COMMANDS: &[Command] = &[
             ("--endpoint", Word),
             ("--pin", Word),
             ("--publisher-key", Word),
+            ("--saved-minimum", Switch),
             ("--json", Switch),
         ],
         &[Word],
@@ -345,6 +346,7 @@ const COMMANDS: &[Command] = &[
             ("--reset-floor", Switch),
             ("--force", Switch),
             ("--no-manifest-prefetch", Switch),
+            ("--systemd-instance", Switch),
             ("--metrics-listen", Word),
             ("--metrics-token-file", Path),
             ("--metrics-tls-cert", Path),
@@ -367,6 +369,13 @@ const COMMANDS: &[Command] = &[
             ("--wire-role", Word),
         ],
         &[Word, Path],
+    ),
+    Command::new(
+        "prepare-mount",
+        boot::HELP,
+        "Make the directories for a mount at boot",
+        &[("--systemd-instance", Switch)],
+        &[Word],
     ),
     Command::new(
         "umount",

@@ -30,7 +30,7 @@
 //! Inbound names — what `attach` reads back: `TargetRows` (and its `Absent`,
 //! `AllGran` and `Mixed` variants, and `Mixed`'s `any_gran` field, none of
 //! which a lexical seam measure can see), `still_mounted_via_findmnt` and
-//! `refuse_if_already_mounted`, `ControlMount`, `control_mounts`,
+//! `refuse_if_already_mounted`, `refuse_if_mounted_at`, `ControlMount`, `control_mounts`,
 //! `mount_namespace`, `Place`, `place_of`, `MountRecord`, `mount_record` and
 //! `boot_id`. Control observation reuses the strict FUSE parser;
 //! `umount_control_target` in the parent decides owner wait or root detach.
@@ -349,12 +349,26 @@ pub(super) fn refuse_if_already_mounted(mountpoint: &Path) -> Result<PathBuf, Mo
         })
     }
     let real = canonical(mountpoint)?;
+    refuse_if_mounted_at(&real, mountpoint)?;
+    Ok(real)
+}
+
+/// Looks for a mount at the resolved path `target` in the mount table alone.
+/// Nothing touches the path, because a mount there can be dead and never answer.
+///
+/// # Errors
+/// Refuses a mount at `target`, or a table that cannot be read or checked. The
+/// error names `mountpoint`, the path that was asked for.
+#[cfg(target_os = "linux")]
+pub(super) fn refuse_if_mounted_at(
+    target: &Path,
+    mountpoint: &Path,
+) -> Result<(), MountPreflightError> {
     let bytes = read_mountinfo().map_err(|e| MountPreflightError::Io {
         path: Path::new("/proc/self/mountinfo").to_owned(),
         detail: e.to_string(),
     })?;
-    refuse_if_mounted_in(&bytes, &real, mountpoint)?;
-    Ok(real)
+    refuse_if_mounted_in(&bytes, target, mountpoint)
 }
 
 /// Checks whether a complete mount table leaves the resolved target free.

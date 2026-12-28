@@ -87,3 +87,17 @@ path = "fuzz_targets/connection_card_decode.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "access_list_decode"
+path = "fuzz_targets/access_list_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "systemd_instance_decode"
+path = "fuzz_targets/systemd_instance_decode.rs"
+test = false
+doc = false
+bench = false

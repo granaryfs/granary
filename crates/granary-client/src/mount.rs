@@ -105,6 +105,8 @@ pub struct MountOpenOptions {
     /// is writable. Set this to `false` to opt out temporarily
     /// ([#246](https://github.com/granaryfs/granary/issues/246)).
     pub manifest_prefetch: bool,
+    /// Refuse a missing cache directory instead of creating it.
+    pub existing_cache_only: bool,
 }
 
 impl Default for MountOpenOptions {
@@ -113,11 +115,25 @@ impl Default for MountOpenOptions {
     }
 }
 
+fn open_cache(
+    options: MountOpenOptions,
+    root: &Path,
+    quota_bytes: u64,
+    origin: &CacheOrigin,
+) -> Result<Cache, crate::CacheError> {
+    if options.existing_cache_only {
+        Cache::open_existing(root, quota_bytes, origin)
+    } else {
+        Cache::open(root, quota_bytes, origin)
+    }
+}
+
 impl From<MountOptions> for MountOpenOptions {
     fn from(sharing: MountOptions) -> Self {
         Self {
             sharing,
             manifest_prefetch: true,
+            existing_cache_only: false,
         }
     }
 }
@@ -1639,10 +1655,7 @@ impl<R: RootStore + BinStore> MountSession<R> {
         cache_dir: &Path,
         cache_quota_bytes: u64,
         cache_origin: &CacheOrigin,
-        MountOpenOptions {
-            sharing: options,
-            manifest_prefetch,
-        }: MountOpenOptions,
+        open_options: MountOpenOptions,
         sink: &mut dyn crate::LocalReporter,
         clock: &dyn crate::MonotonicClock,
     ) -> Result<Self, MountError>
@@ -1652,6 +1665,7 @@ impl<R: RootStore + BinStore> MountSession<R> {
         use crate::HeadRoute::{Hint, MaxSeq, Root};
 
         let started = clock.start();
+        let options = open_options.sharing;
 
         // The trust gate. Exactly one of the three; zero
         // is an error naming all three.
@@ -1706,7 +1720,7 @@ impl<R: RootStore + BinStore> MountSession<R> {
         };
 
         // Open the cache after selecting the verifier.
-        let mut cache = Cache::open(cache_dir, cache_quota_bytes, cache_origin)?;
+        let mut cache = open_cache(open_options, cache_dir, cache_quota_bytes, cache_origin)?;
 
         // A writable session can have used this facade before the base mount.
         // Sample the cumulative M23 cells without resetting the session.
@@ -1727,7 +1741,7 @@ impl<R: RootStore + BinStore> MountSession<R> {
             &mut cache,
             sink,
             remote.client_metrics().cloned(),
-            manifest_prefetch,
+            open_options.manifest_prefetch,
         );
         let OpenResult {
             fetch_state,

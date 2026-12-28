@@ -27,11 +27,20 @@ fn refused(what: &'static str) -> io::Error {
     io::Error::other(what)
 }
 
+/// The runtime directory for the unmount controls.
+const UMOUNT: &str = "granary-umount";
+/// The runtime directory for the lock of `gran prepare-mount`.
+const PREPARE: &str = "granary-prepare";
+
+#[cfg(test)]
 pub(super) fn directory_name(owner: u32) -> PathBuf {
+    Path::new("/run").join(below_run(owner, UMOUNT))
+}
+fn below_run(owner: u32, name: &str) -> PathBuf {
     if owner == 0 {
-        PathBuf::from("/run/granary-umount")
+        PathBuf::from(name)
     } else {
-        PathBuf::from(format!("/run/user/{owner}/granary-umount"))
+        PathBuf::from(format!("user/{owner}/{name}"))
     }
 }
 fn socket_stem(namespace: (u64, u64), target: &Path) -> String {
@@ -65,7 +74,7 @@ fn pathname(path: &Path) -> io::Result<()> {
 }
 fn ancestor(file: &File) -> io::Result<()> {
     let meta = file.metadata()?;
-    if !meta.is_dir() || meta.uid() != 0 || meta.mode() & 0o022 != 0 {
+    if !meta.is_dir() || granary_client::check_owner_mode(&meta, 0, 0o022).is_err() {
         return Err(refused(
             "refusing: insecure root-owned control runtime ancestor",
         ));
@@ -102,18 +111,51 @@ fn claim_lock(lock: File, owner: u32) -> io::Result<File> {
 
 #[expect(
     clippy::disallowed_methods,
-    reason = "open a runtime lock intact with nofollow/nonblocking and mode 0600 on creation; claim_lock verifies the opened descriptor before exclusive acquisition, with no truncation or permission repair"
+    reason = "open a runtime lock intact with nofollow/nonblocking and mode 0600 on creation; claim_lock and lock_preparation verify the opened descriptor before exclusive acquisition, with no truncation or permission repair"
 )]
-fn open_lock(path: &Path, owner: u32) -> io::Result<File> {
-    let lock = fs::OpenOptions::new()
+fn open_lock_file(path: &Path) -> io::Result<File> {
+    fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
-    claim_lock(lock, owner)
+        .open(path)
+}
+
+fn open_lock(path: &Path, owner: u32) -> io::Result<File> {
+    claim_lock(open_lock_file(path)?, owner)
+}
+
+/// Waits for the lock of an open file. `None` if it is still held after `timeout`.
+fn wait_for_lock(lock: File, timeout: Duration) -> io::Result<Option<File>> {
+    let (locked, wait) = std::sync::mpsc::channel();
+    // `File::lock` has no timeout. After one, the thread drops the lock as
+    // soon as it gets it, or ends with this process.
+    std::thread::Builder::new()
+        .name("granary-mount-lock".into())
+        .spawn(move || {
+            let _ = locked.send(lock.lock().map(|()| lock));
+        })?;
+    wait.recv_timeout(timeout).ok().transpose()
+}
+
+/// Takes the lock under which `owner` creates the directories of volumes that
+/// are mounted at boot. `None` if it is still held after `timeout`.
+///
+/// The lock file is never removed, so all callers lock the same one.
+pub(in crate::attach) fn lock_preparation(
+    run: &Path,
+    owner: u32,
+    timeout: Duration,
+) -> io::Result<Option<File>> {
+    let directory = Directory::open_named(run, owner, PREPARE, true)?;
+    let lock = open_lock_file(&alias(&directory.fd, "lock"))?;
+    if !is_private_file(&lock, owner)? {
+        return Err(refused(LOCK_REFUSAL));
+    }
+    wait_for_lock(lock, timeout)
 }
 
 /// Opens an existing file that is private to `owner`, or refuses it with
@@ -136,11 +178,14 @@ impl Directory {
     pub(super) fn open(owner: u32, create: bool) -> io::Result<Self> {
         Self::open_under(Path::new("/run"), owner, create)
     }
+    pub(super) fn open_under(run_path: &Path, owner: u32, create: bool) -> io::Result<Self> {
+        Self::open_named(run_path, owner, UMOUNT, create)
+    }
     #[expect(
         clippy::disallowed_methods,
         reason = "create only the private child through its pinned checked parent, atomically at 0700; never repair existing permissions"
     )]
-    pub(super) fn open_under(run_path: &Path, owner: u32, create: bool) -> io::Result<Self> {
+    fn open_named(run_path: &Path, owner: u32, name: &str, create: bool) -> io::Result<Self> {
         let run = open_directory(run_path)?;
         ancestor(&run)?;
         let parent = if owner == 0 {
@@ -152,7 +197,7 @@ impl Directory {
             private(&user, owner)?;
             user
         };
-        let child = alias(&parent, "granary-umount");
+        let child = alias(&parent, name);
         if create {
             match fs::DirBuilder::new().mode(0o700).create(&child) {
                 Ok(()) => (),
@@ -162,13 +207,9 @@ impl Directory {
         }
         let fd = open_directory(&child)?;
         private(&fd, owner)?;
-        let advertised = directory_name(owner);
-        let relative = advertised
-            .strip_prefix("/run")
-            .map_err(|_| refused("invalid control runtime prefix"))?;
         let directory = Self {
             fd,
-            original: run_path.join(relative),
+            original: run_path.join(below_run(owner, name)),
             owner,
         };
         directory.recheck()?;
@@ -448,15 +489,7 @@ impl MountRecordFile {
     /// served. `None` if it is still held after `timeout`.
     pub(in crate::attach) fn lock_within(&self, timeout: Duration) -> io::Result<Option<File>> {
         let lock = open_private(&self.path("lock"), self.directory.owner, LOCK_REFUSAL)?;
-        let (locked, wait) = std::sync::mpsc::channel();
-        // `File::lock` has no timeout. After one, the thread drops the lock as
-        // soon as it gets it, or ends with this process.
-        std::thread::Builder::new()
-            .name("granary-mount-lock".into())
-            .spawn(move || {
-                let _ = locked.send(lock.lock().map(|()| lock));
-            })?;
-        wait.recv_timeout(timeout).ok().transpose()
+        wait_for_lock(lock, timeout)
     }
 }
 
