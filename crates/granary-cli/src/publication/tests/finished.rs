@@ -797,6 +797,8 @@ async fn a_later_version_requires_explicit_replacement_even_for_the_saved_tree()
         let first_manifest = first.manifest_root;
         write(&other, b"independent changes");
         let refusal = run(&args, &peer, &mut store, &key, &protected, saved.clone()).await;
+        // The Nix release tool tells this from a call without a saved publication.
+        assert!(refusal.routing_evidence.is_none());
         assert_finished_refusal(
             &refusal,
             &args,
@@ -1371,6 +1373,7 @@ async fn empty_server_refuses_to_reuse_a_finished_record() {
             "the server does not show the saved publication or a later version"
         };
         assert_eq!(refused.diagnostic.as_deref(), Some(reason));
+        assert!(refused.routing_evidence.is_none());
         assert_finished_refusal(
             &refused,
             &args,

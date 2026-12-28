@@ -15,7 +15,6 @@ use core::fmt::Write as _;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read as _};
-use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -23,15 +22,13 @@ use granary_core::encoding::{hex, parse_hex};
 use granary_core::hash::GrainId;
 use granary_core::root::VolumeName;
 use granary_core::rootstore::is_reserved_seq;
+use granary_net::endpoint::check_endpoint_userinfo;
 
-use super::cache_url::file_cache_url;
 use super::narinfo::TrustedPublicKey;
 use super::plan::ClosurePlan;
-use super::preflight::{
-    ClosurePublisher, NixHost, Program, PublicationReceipt, STDERR_KEEP, command_failure, succeed,
-};
+use super::preflight::{PublicationReceipt, STDERR_KEEP, command_failure};
 use super::regular_file::open_regular;
-use super::release::{ReleaseReport, check_release, finish_nix_copy};
+use super::release::{ReleaseReport, check_release};
 use crate::{digest_hex, read_one_past};
 use granary_bench::json::Json;
 
@@ -53,9 +50,6 @@ pub trait GranHost {
         args: &[OsString],
         read: impl FnOnce(&mut dyn io::Read) -> io::Result<T>,
     ) -> Result<StreamOutput<T>, StreamError>;
-
-    /// The executable, as a message to the user names it.
-    fn executable(&self) -> &Path;
 }
 
 /// Why a streaming gran command did not finish. A complete report can come
@@ -139,10 +133,6 @@ impl GranHost for GranProcess {
         };
         output().map_err(StreamError::Lost)
     }
-
-    fn executable(&self) -> &Path {
-        &self.executable
-    }
 }
 
 fn capture_stderr(mut stderr: impl io::Read) -> io::Result<Vec<u8>> {
@@ -167,15 +157,33 @@ impl Connection {
     /// parses the individual arguments, including comma-separated pins.
     ///
     /// # Errors
-    /// The endpoint or pin set is missing or blank.
+    /// The endpoint or pin set is missing or blank, or the endpoint has a user
+    /// name or a password. Such an endpoint would be saved and shown.
     pub fn new(endpoint: String, pins: Vec<String>) -> Result<Self, &'static str> {
         if endpoint.trim().is_empty() {
             return Err("a GranaryFS endpoint is required");
+        }
+        if check_endpoint_userinfo(&endpoint).is_err() {
+            return Err("--endpoint must not have a user name or a password");
         }
         if pins.is_empty() || pins.iter().any(|pin| pin.trim().is_empty()) {
             return Err("at least one nonblank GranaryFS TLS pin is required");
         }
         Ok(Self { endpoint, pins })
+    }
+
+    /// The endpoint as it was given.
+    #[must_use]
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    /// Every single pin, also of arguments that list several.
+    pub fn pins(&self) -> impl Iterator<Item = &str> {
+        self.pins
+            .iter()
+            .flat_map(|pins| pins.split(','))
+            .map(str::trim)
     }
 
     fn append_to(&self, args: &mut Vec<OsString>) {
@@ -321,6 +329,12 @@ impl PublisherKeys {
         Ok(Self { trusted, signing })
     }
 
+    /// All trusted keys, in the order they were given.
+    #[must_use]
+    pub fn trusted(&self) -> &[String] {
+        &self.trusted
+    }
+
     /// The key of the signing seed.
     #[must_use]
     pub fn signing(&self) -> &str {
@@ -333,7 +347,7 @@ impl PublisherKeys {
 pub struct PublishConfig {
     /// The `gran` store of this publication. No other publication uses it.
     pub store_dir: PathBuf,
-    /// Fresh directory to create for the binary cache.
+    /// The binary cache that [`prepare`](super::prepare) checked.
     pub release_dir: PathBuf,
     /// Destination `GranaryFS` volume.
     pub volume: VolumeName,
@@ -352,8 +366,21 @@ pub struct PublishConfig {
 }
 
 impl PublishConfig {
-    /// The arguments that every `gran publish` call for this release shares.
-    /// `release` is the absolute path of the checked release directory.
+    fn has_authority(&self) -> bool {
+        matches!(self.mode, PublishMode::Authority(_))
+    }
+
+    /// Only an authority keeps the record that settles a doubt.
+    fn doubt(&self) -> &'static str {
+        if self.has_authority() {
+            DOUBT
+        } else {
+            UNKNOWN_LANDING
+        }
+    }
+
+    /// The arguments that every `gran publish` call for this release has.
+    /// `release` is the absolute path of the binary cache.
     fn publish_args(&self, release: &Path) -> Vec<OsString> {
         let mut args = vec![
             "publish".into(),
@@ -363,15 +390,33 @@ impl PublishConfig {
         ];
         self.mode.append_to(&mut args);
         // The legacy server route takes only the key of the seed.
-        if matches!(self.mode, PublishMode::Authority(_)) {
+        if self.has_authority() {
             for key in &self.publisher_keys.trusted {
                 args.extend(["--publisher-key".into(), key.as_str().into()]);
             }
         }
         args.extend(["--key-seed".into(), self.key_seed.as_os_str().into()]);
         self.connection.append_to(&mut args);
+        args.push("--json".into());
+        self.replace.append_to(&mut args);
         args
     }
+}
+
+/// How gran ends a diagnostic that asks for `--recover`. A change of these words
+/// makes a repeat stop with a doubt.
+const RECOVERY_REQUEST: &str = "; explicit recovery required";
+
+/// Which call of a run this is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Call {
+    /// No earlier call started `gran publish` for this run.
+    First,
+    /// An earlier call can have published the release.
+    Repeat {
+        /// The publication that an earlier report named.
+        publication_id: Option<[u8; 16]>,
+    },
 }
 
 /// What the landed report says beside the receipt's coordinates.
@@ -398,32 +443,31 @@ impl LandedRelease {
     }
 }
 
-/// Publishes a fresh, uncompressed Nix binary cache. Preflight uses
-/// `stage_root` to restage and hash-check the store objects. While it holds
-/// the GC roots, this publisher runs `nix copy` to create a separate cache
-/// and verifies that cache against the plan with [`check_release`] before
-/// publishing it.
+/// Publishes a checked, uncompressed Nix binary cache with `gran publish`.
+///
+/// A repeat uses the same store, where `gran` finds the publication of the first
+/// call, and reports or continues it. If an earlier report named it, the repeat
+/// asks for exactly this one. Otherwise it makes the same call again.
 ///
 /// The receipt records the landed sequence and the publisher's locally
 /// computed root ID. The pinned mount verifier checks both after publication.
 #[derive(Debug)]
-pub struct GranPublisher<'a, N, G> {
-    nix: &'a mut N,
+pub struct GranPublisher<'a, G> {
     gran: &'a mut G,
     config: &'a PublishConfig,
-    landed_release: Option<LandedRelease>,
     publish_stdout: Option<Vec<u8>>,
+    /// The publication that a call with `--recover` named.
+    recovered: Option<[u8; 16]>,
 }
 
-impl<'a, N: NixHost, G: GranHost> GranPublisher<'a, N, G> {
-    /// Use a qualified Nix host and the supplied gran command boundary.
-    pub fn new(nix: &'a mut N, gran: &'a mut G, config: &'a PublishConfig) -> Self {
+impl<'a, G: GranHost> GranPublisher<'a, G> {
+    /// Use the supplied gran command boundary.
+    pub fn new(gran: &'a mut G, config: &'a PublishConfig) -> Self {
         Self {
-            nix,
             gran,
             config,
-            landed_release: None,
             publish_stdout: None,
+            recovered: None,
         }
     }
 
@@ -435,65 +479,96 @@ impl<'a, N: NixHost, G: GranHost> GranPublisher<'a, N, G> {
         self.publish_stdout.as_deref()
     }
 
-    /// Return the checked cache and manifest root of the latest attempt, if gran
-    /// gave a valid landed report and exit status 0. A publication can land
-    /// without a report that this tool can use.
+    /// The publication of this release, as gran named it first. The answer to
+    /// `--recover` can be lost or name another one, and does not change it.
+    ///
+    /// A refusal before gran chose a route can name a record that does not fit
+    /// this release. It is not the publication of this release.
     #[must_use]
-    pub fn into_landed_release(self) -> Option<LandedRelease> {
-        self.landed_release
+    pub fn publication_id(&self) -> Option<[u8; 16]> {
+        if self.recovered.is_some() {
+            return self.recovered;
+        }
+        let report = read_report(self.publish_stdout()?).ok()?;
+        let refused = field(&report, "outcome") == Some(&Json::s("refused"));
+        publication_id(&report).filter(|_| {
+            names_this_volume(&report, self.config) && (!refused || chose_authority(&report))
+        })
     }
-}
 
-impl<N: NixHost, G: GranHost> ClosurePublisher for GranPublisher<'_, N, G> {
-    fn publish(
+    /// Publish the binary cache of `plan`, or finish the publication of an
+    /// earlier call.
+    ///
+    /// # Errors
+    /// Nothing was published, or the landing is not known. The message says
+    /// which, and what to do next.
+    pub fn publish(
         &mut self,
-        _stage_root: &Path,
         plan: &ClosurePlan,
-    ) -> Result<PublicationReceipt, String> {
-        self.landed_release = None;
+        call: Call,
+    ) -> Result<(PublicationReceipt, LandedRelease), String> {
         self.publish_stdout = None;
+        self.recovered = None;
         let config = self.config;
         config.mode.check_replace(config.replace)?;
-        validate_key_seed(&config.key_seed)?;
-        if config.trusted_public_keys.is_empty() {
-            return Err("expected one or more trusted Nix public keys".into());
-        }
-        TrustedPublicKey::validate_set(&config.trusted_public_keys)?;
-        let release = std::path::absolute(&config.release_dir)
-            .map_err(|e| format!("resolve release path: {e}"))?;
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&release)
-            .map_err(|e| format!("create fresh release directory: {e}"))?;
-        let mut args = vec![
-            "copy".into(),
-            "--to".into(),
-            file_cache_url(&release).into(),
-        ];
-        args.extend(
-            plan.roots()
-                .iter()
-                .map(|root| OsString::from(root.store_path())),
-        );
-        succeed(self.nix, "nix copy to release", Program::Nix, &args).map_err(|e| e.to_string())?;
-
-        // Local cache initialization may create empty directories for
-        // auxiliary Nix data. Retain the exact release layout.
-        finish_nix_copy(&release, plan)?;
-        self.nix.check_stop().map_err(|e| e.to_string())?;
-        let report = check_release(&release, plan, &config.trusted_public_keys)
-            .map_err(|e| e.to_string())?;
-        let call = PublishCall {
-            config,
-            gran: self.gran.executable().to_owned(),
-            args: config.publish_args(&release),
+        let failed = |error: String| match call {
+            Call::First => error,
+            Call::Repeat { .. } => format!(
+                "{error}. An earlier call may have published this release. Put back what \
+                 changed, then repeat the same command"
+            ),
         };
-        let mut args = call.args.clone();
-        args.push("--json".into());
-        config.replace.append_to(&mut args);
+        let release = std::path::absolute(&config.release_dir)
+            .map_err(|e| failed(format!("resolve release path: {e}")))?;
+        let checked = check_release(&release, plan, &config.trusted_public_keys)
+            .map_err(|e| failed(e.to_string()))?;
         // Minimize the interval between checking the sidecar and running gran.
-        check_seed_public_key(&config.key_seed, config.publisher_keys.signing())?;
-        let result = self.gran.read_stdout(&args, |stdout| {
+        validate_key_seed(&config.key_seed)
+            .and_then(|()| check_seed_public_key(&config.key_seed, config.publisher_keys.signing()))
+            .map_err(failed)?;
+        // Gran also compares `--expect-root` with a record that `--recover` names.
+        let args = config.publish_args(&release);
+        let landing = if let Call::Repeat {
+            publication_id: Some(id),
+        } = call
+        {
+            // Naming the publication keeps gran from beginning another one.
+            self.recover(args, id)
+        } else {
+            let landing = self.call_gran(&args, call);
+            match self.waits_for_recovery() {
+                Some(id) => self.recover(args, id),
+                None => landing,
+            }
+        };
+        let landing = landing?;
+        // The landed report supplies `completion.seq` and the publisher's
+        // locally computed `completion.id`. The verifier later compares these
+        // and the manifest root with the pinned mount's startup report.
+        let receipt = PublicationReceipt {
+            descriptor: plan.descriptor_id(),
+            volume: config.volume.as_str().into(),
+            seq: landing.seq,
+            root: landing.root,
+        };
+        let release = LandedRelease {
+            publication: landing.publication,
+            checked,
+        };
+        Ok((receipt, release))
+    }
+
+    /// Finish or report the publication `id`, and no other.
+    fn recover(&mut self, mut args: Vec<OsString>, id: [u8; 16]) -> Result<Landing, String> {
+        self.recovered = Some(id);
+        args.extend(["--recover".into(), hex(&id).into()]);
+        let publication_id = Some(id);
+        self.call_gran(&args, Call::Repeat { publication_id })
+    }
+
+    /// Run `gran publish` once and read its report.
+    fn call_gran(&mut self, args: &[OsString], call: Call) -> Result<Landing, String> {
+        let result = self.gran.read_stdout(args, |stdout| {
             let bytes = self
                 .publish_stdout
                 .insert(Vec::with_capacity(PUBLISH_REPORT_LIMIT + 1));
@@ -505,31 +580,57 @@ impl<N: NixHost, G: GranHost> ClosurePublisher for GranPublisher<'_, N, G> {
             io::copy(stdout, &mut io::sink())?;
             Ok(())
         });
-        let stdout = self.publish_stdout().unwrap_or_default();
-        let landing = match result {
-            Ok(StreamOutput { status, stderr, .. }) => parse_report(stdout, status, &stderr, &call),
+        match result {
+            Ok(StreamOutput { status, stderr, .. }) => parse_report(
+                self.publish_stdout().unwrap_or_default(),
+                status,
+                &stderr,
+                self.config,
+                call,
+            ),
             Err(error) => {
+                let unpublished =
+                    matches!(error, StreamError::NotStarted(_)) && call == Call::First;
                 let mut message = format!("run gran publish: {error}");
-                if matches!(error, StreamError::Lost(_)) {
-                    // The report can be complete, but nothing confirms it.
-                    call.add_next_step(&mut message, read_report(stdout).ok().as_ref(), false);
+                if !unpublished {
+                    message.push_str(". ");
+                    message.push_str(self.config.doubt());
                 }
                 Err(message)
             }
-        }?;
-        self.landed_release = Some(LandedRelease {
-            publication: landing.publication,
-            checked: report,
-        });
-        // The landed report supplies `completion.seq` and the publisher's
-        // locally computed `completion.id`. The verifier later compares these
-        // and the manifest root with the pinned mount's startup report.
-        Ok(PublicationReceipt {
-            descriptor: plan.descriptor_id(),
-            volume: config.volume.as_str().into(),
-            seq: landing.seq,
-            root: landing.root,
-        })
+        }
+    }
+
+    /// The publication for which gran asks for `--recover`.
+    ///
+    /// Gran was stopped while it read what had landed. It then changes nothing
+    /// until the caller names the publication: it is unresolved, and the
+    /// diagnostic ends with this request. Every other report stands.
+    fn waits_for_recovery(&self) -> Option<[u8; 16]> {
+        let report = read_report(self.publish_stdout()?).ok()?;
+        let asks = matches!(
+            field(&report, "diagnostic"),
+            Some(Json::Str(text)) if text.ends_with(RECOVERY_REQUEST)
+        );
+        let id = publication_id(&report)?;
+        (self.config.has_authority()
+            && asks
+            && field(&report, "outcome") == Some(&Json::s("unresolved"))
+            && names_this_volume(&report, self.config))
+        .then_some(id)
+    }
+}
+
+impl Call {
+    /// Whether a report about `reported` can belong to this run.
+    fn accepts(self, reported: Option<[u8; 16]>) -> bool {
+        match self {
+            Self::First
+            | Self::Repeat {
+                publication_id: None,
+            } => true,
+            Self::Repeat { publication_id } => publication_id == reported,
+        }
     }
 }
 
@@ -612,84 +713,47 @@ struct Landing {
     publication: Publication,
 }
 
-/// A `gran publish` call of this run, for the messages after it.
-struct PublishCall<'a> {
-    config: &'a PublishConfig,
-    /// The executable.
-    gran: PathBuf,
-    /// What [`PublishConfig::publish_args`] gave for this call.
-    args: Vec<OsString>,
-}
+/// What a failure says when the release may have landed.
+const DOUBT: &str = "The release may have landed. Keep the output directory, and repeat the same \
+                     command to find out: it never publishes a second version";
 
-impl PublishCall<'_> {
-    /// Add to a failure what is known about the landing and what to do next.
-    ///
-    /// Only the authority route keeps the record that this rests on. A failure
-    /// of the legacy server route stays as it is.
-    fn add_next_step(&self, message: &mut String, report: Option<&Json>, unpublished: bool) {
-        if !matches!(self.config.mode, PublishMode::Authority(_)) {
-            return;
-        }
-        message.push_str(". ");
-        message.push_str(&match report {
-            Some(report) if unpublished => next_attempt(report, self.config),
-            _ => self.recovery(report),
-        });
-    }
+/// What a failure says when nothing can show whether the release landed.
+pub const UNKNOWN_LANDING: &str = "The release may have landed, and nothing here can show whether \
+                                   it did. Look at the newest version of the volume before you \
+                                   publish again with a new --output-dir. If that is another \
+                                   version, this release can still have landed before it, and a \
+                                   new run can then publish it a second time";
 
-    /// The next step after a publication that may have landed: the command that
-    /// reports or continues it. With `--recover`, gran never begins another one.
-    fn recovery(&self, report: Option<&Json>) -> String {
-        let Some(id) = report
-            .filter(|report| names_this_volume(report, self.config))
-            .and_then(publication_id)
-        else {
-            return unknown_landing(self.config);
-        };
-        let id = hex(&id);
-        let mut args = self.args.clone();
-        args.extend(["--recover".into(), id.as_str().into()]);
-        let options = "--publish-mode, --client-cert, --client-key, --credential-context, \
-                       --key-seed, every --publisher-key, --endpoint and every --pin";
-        let command = shell_command(&self.gran, &args).map_or_else(
-            || {
-                format!(
-                    "run the gran of this run as `gran publish OUT/store OUT/release {} \
-                     --recover {id}`, where OUT is the full path of the output directory, without \
-                     links and without `..`. Add {options} with the \
-                     values of this run. The whole command cannot be shown on one line. ",
-                    self.config.volume.as_str()
-                )
-            },
-            |command| format!("run:\n  {command}\n"),
-        );
-        format!(
-            "The release may have landed. Keep the output directory. To find out, {command}This \
-             reports or continues publication {id} and never begins another one"
-        )
-    }
-}
+/// What a repeat says first when gran refused because of a finished publication
+/// in the store of this run.
+const FINISHED_BUT_REFUSED: &str = "The store of this run has a finished publication. Keep the \
+                                    output directory. If you can correct the cause of the refusal, \
+                                    repeat the same command after that";
 
-/// Read the landing from a finished `gran publish`.
+/// Read the landing from a finished `gran publish`. A failure also says what is
+/// known about the landing and what to do next.
 fn parse_report(
     stdout: &[u8],
     status: Option<i32>,
     stderr: &[u8],
-    call: &PublishCall<'_>,
+    config: &PublishConfig,
+    call: Call,
 ) -> Result<Landing, String> {
     let report = read_report(stdout);
     let unpublished = report
         .as_ref()
-        .is_ok_and(|report| unpublished(report, status, call.config));
+        .is_ok_and(|report| unpublished(report, status, config, call));
     let landing = report
         .as_ref()
         .map_err(|&error| error.to_owned())
-        .and_then(|report| landed_coordinates(report, unpublished, call.config))
+        .and_then(|report| landed_coordinates(report, unpublished, config))
         .and_then(|landing| {
-            if status == Some(0) {
-                Ok(landing)
-            } else {
+            if status != Some(0) {
                 Err("landed report with unsuccessful exit".into())
+            } else if !call.accepts(landing.publication.id) {
+                Err("the report names another publication than the first call".into())
+            } else {
+                Ok(landing)
             }
         });
     landing.map_err(|error| {
@@ -697,7 +761,20 @@ fn parse_report(
             "gran publish: {error} ({})",
             command_failure(status, stderr)
         );
-        call.add_next_step(&mut message, report.ok().as_ref(), unpublished);
+        message.push_str(". ");
+        match report {
+            Ok(report) if unpublished => message.push_str(&next_attempt(&report, config)),
+            Ok(report) if finished(&report, status, config, call) => {
+                message.push_str(FINISHED_BUT_REFUSED);
+                message.push_str(". ");
+                message.push_str(UNKNOWN_LANDING);
+            }
+            // Gran has no live record of it, so a repeat finds out nothing.
+            Ok(report) if archived(&report, status, config, call) => {
+                message.push_str(UNKNOWN_LANDING);
+            }
+            _ => message.push_str(config.doubt()),
+        }
         message
     })
 }
@@ -708,13 +785,62 @@ fn names_this_volume(report: &Json, config: &PublishConfig) -> bool {
         && field(report, "volume") == Some(&Json::s(config.volume.as_str()))
 }
 
+/// Whether gran chose the route to the authority. Before that, it knows only
+/// its options and the record in its store.
+fn chose_authority(report: &Json) -> bool {
+    field(report, "route") == Some(&Json::s("authority"))
+}
+
+/// Whether gran refused because it has no live record of this publication.
+fn archived(report: &Json, status: Option<i32>, config: &PublishConfig, call: Call) -> bool {
+    config.has_authority()
+        && names_this_volume(report, config)
+        && field(report, "outcome") == Some(&Json::s("refused"))
+        && status == Some(4)
+        && field(report, "retention") == Some(&Json::s("archive"))
+        && call.accepts(publication_id(report))
+}
+
+/// Whether gran asked the server for the status of the volume before anything
+/// else. It asks only if its store has no publication of the volume for the same
+/// server and credential context, also not a finished one. Both stay the same in
+/// a run.
+fn asked_status(report: &Json) -> bool {
+    matches!(field(report, "routing_evidence"), Some(Json::Obj(_)))
+}
+
+/// Whether gran refused beside a finished publication in its store. Gran does
+/// not name such a publication, because an ordinary call does not select it.
+fn finished(report: &Json, status: Option<i32>, config: &PublishConfig, call: Call) -> bool {
+    let unknown_id = Call::Repeat {
+        publication_id: None,
+    };
+    config.has_authority()
+        && call == unknown_id
+        && names_this_volume(report, config)
+        && field(report, "outcome") == Some(&Json::s("refused"))
+        && status == Some(4)
+        && chose_authority(report)
+        && field(report, "retention") == Some(&Json::s("none"))
+        && field(report, "routing_evidence") == Some(&Json::Null)
+}
+
 /// Whether gran reported that this publication did not land and cannot land.
 ///
 /// Gran reports a doubt whenever a request of the publication may have been
 /// decided. Only the authority route keeps the record this rests on, and the
 /// store of a run holds no other publication. Everything that this version
 /// does not know counts as a doubt.
-fn unpublished(report: &Json, status: Option<i32>, config: &PublishConfig) -> bool {
+///
+/// After an earlier call, gran must have read that record: an error before it,
+/// such as a store that another gran still uses, says nothing about the
+/// landing. Gran also refuses before it read the record, or because the record
+/// does not fit the call. It chooses the route only after both checks. Then it
+/// found no record, a live one that did not land, or a finished one, which
+/// [`finished`] tells from no record. No record proves nothing if an earlier
+/// report named the publication, because then there was one. A publication in
+/// the archive or one that gran cannot read may still land.
+fn unpublished(report: &Json, status: Option<i32>, config: &PublishConfig, call: Call) -> bool {
     let Some(Json::Str(outcome)) = field(report, "outcome") else {
         return false;
     };
@@ -727,13 +853,28 @@ fn unpublished(report: &Json, status: Option<i32>, config: &PublishConfig) -> bo
         "backend-error" => (6, this_volume),
         _ => return false,
     };
-    // A refusal can come before gran chose a route.
-    let route = field(report, "route");
-    matches!(config.mode, PublishMode::Authority(_))
+    // Gran can refuse, or fail on this machine, before it chose a route.
+    let chose_route = chose_authority(report);
+    let retention = field(report, "retention");
+    let live = retention == Some(&Json::s("live"));
+    let ends_the_doubt = match call {
+        Call::First => true,
+        Call::Repeat { publication_id } => match outcome.as_str() {
+            "refused" => {
+                let none = retention == Some(&Json::s("none")) && asked_status(report);
+                chose_route && (live || none && publication_id.is_none())
+            }
+            "backend-error" => chose_route && live,
+            _ => live,
+        },
+    };
+    config.has_authority()
+        && ends_the_doubt
+        && call.accepts(publication_id(report))
         && status == Some(exit)
         && field(report, "schema_version") == Some(&Json::UInt(1))
         && field(report, "volume") == Some(&volume)
-        && (route == Some(&Json::s("authority")) || route == Some(&Json::Null))
+        && (chose_route || field(report, "route") == Some(&Json::Null))
         && field(report, "uncertain") == Some(&Json::Bool(false))
 }
 
@@ -756,6 +897,12 @@ fn server_answer(report: &Json) -> Option<&Json> {
 
 /// The next step after a publication that did not land.
 fn next_attempt(report: &Json, config: &PublishConfig) -> String {
+    let refused_with = field(report, "response").and_then(|response| field(response, "token"));
+    if refused_with.is_none_or(|token| *token == Json::Null)
+        && field(report, "outcome") != Some(&Json::s("refused"))
+    {
+        return "Correct the cause, then repeat the same command".into();
+    }
     let cause = match server_answer(report) {
         Some(Json::Str(token)) if token == "publish-work-limit" => {
             "The release needs more work than the authority accepts for one publication. Publish \
@@ -777,20 +924,10 @@ fn next_attempt(report: &Json, config: &PublishConfig) -> String {
     )
 }
 
-/// The next step if nothing names the publication. A command that could
-/// publish would be wrong here.
-fn unknown_landing(config: &PublishConfig) -> String {
-    format!(
-        "The release may have landed. Keep the output directory. Look at the store {} and at \
-         publish.stdout first, and do not publish this release again before you know whether it \
-         landed",
-        config.store_dir.display()
-    )
-}
-
 /// Render a command for a POSIX shell, or `None` if a word cannot be shown on
 /// one line.
-fn shell_command(program: &Path, args: &[OsString]) -> Option<String> {
+#[must_use]
+pub fn shell_command(program: &Path, args: &[OsString]) -> Option<String> {
     let words: Option<Vec<String>> = std::iter::once(program.as_os_str())
         .chain(args.iter().map(OsString::as_os_str))
         .map(|word| {

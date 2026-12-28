@@ -1,18 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-use std::cell::Cell;
 use std::collections::VecDeque;
 use std::time::Duration;
 
 use super::*;
-use crate::nix_release::preflight::CommandOutput;
-use crate::nix_release::release::DESCRIPTOR_FILE;
-use crate::nix_release::store_path::StoreBasename;
 pub(super) use crate::nix_release::tests::PUBLISHER;
 use crate::nix_release::tests::{
-    NARINFO, PUBLICATION_ID, Scratch, authority_report, closure, fake_nix_copy, matching_seed,
-    publication_report, run_bounded, trusted_public_key, unlanded_report, write_release,
+    NARINFO, PUBLICATION_ID, Scratch, authority_report, closure, matching_seed, publication_report,
+    run_bounded, trusted_public_key, unlanded_report, write_release,
 };
 
 pub(super) const ROOT: &str =
@@ -21,36 +17,44 @@ pub(super) const ROOT: &str =
 pub(super) const MANIFEST: &str =
     "blake3:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 
-struct Nix {
-    release: PathBuf,
-    valid: bool,
+/// One answer of a scripted gran.
+struct Reply {
+    stdout: Vec<u8>,
+    status: Option<i32>,
+    /// Returned in place of the exit status, after stdout was read.
+    failure: Option<StreamError>,
 }
 
-impl NixHost for Nix {
-    fn run(&mut self, program: Program, args: &[OsString]) -> io::Result<CommandOutput> {
-        fake_nix_copy(&self.release, program, args);
-        if !self.valid {
-            fs::remove_file(self.release.join(NARINFO)).unwrap();
-        }
-        Ok(output(Vec::new(), 0))
+fn reply(stdout: impl Into<Vec<u8>>, status: impl Into<Option<i32>>) -> Reply {
+    Reply {
+        stdout: stdout.into(),
+        status: status.into(),
+        failure: None,
     }
+}
 
-    fn restage(&mut self, _: &StoreBasename, _: &Path) -> io::Result<u64> {
-        panic!("publisher does not restage")
-    }
-
-    fn remove_root(&mut self, _: &Path) -> io::Result<()> {
-        panic!("publisher does not remove roots")
+fn failure(stdout: impl Into<Vec<u8>>, failure: StreamError) -> Reply {
+    Reply {
+        stdout: stdout.into(),
+        status: None,
+        failure: Some(failure),
     }
 }
 
 #[derive(Default)]
 struct Gran {
     calls: Vec<Vec<OsString>>,
-    replies: VecDeque<CommandOutput>,
+    replies: VecDeque<Reply>,
     stdout_consumed: Vec<usize>,
-    /// Returned after the reply to the call, or in its place if there is none.
-    failure: Option<StreamError>,
+}
+
+impl Gran {
+    fn new<const N: usize>(replies: [Reply; N]) -> Self {
+        Self {
+            replies: replies.into(),
+            ..Self::default()
+        }
+    }
 }
 
 impl GranHost for Gran {
@@ -59,38 +63,22 @@ impl GranHost for Gran {
         args: &[OsString],
         read: impl FnOnce(&mut dyn io::Read) -> io::Result<T>,
     ) -> Result<StreamOutput<T>, StreamError> {
-        let failure = self.failure.take();
-        if self.replies.is_empty()
-            && let Some(error) = failure
-        {
-            return Err(error);
-        }
         self.calls.push(args.to_vec());
-        let output = self.replies.pop_front().unwrap();
-        let mut stdout = output.stdout.as_slice();
-        let value = read(&mut stdout);
-        if let Some(error) = failure {
+        let reply = self.replies.pop_front().unwrap();
+        if let Some(error @ StreamError::NotStarted(_)) = reply.failure {
             return Err(error);
         }
-        self.stdout_consumed
-            .push(output.stdout.len() - stdout.len());
-        Ok(StreamOutput {
-            status: output.status,
-            stderr: output.stderr,
-            value: value.map_err(StreamError::Lost)?,
-        })
-    }
-
-    fn executable(&self) -> &Path {
-        Path::new("/tools/gran")
-    }
-}
-
-fn output(stdout: Vec<u8>, status: i32) -> CommandOutput {
-    CommandOutput {
-        status: Some(status),
-        stdout,
-        stderr: Vec::new(),
+        let mut stdout = reply.stdout.as_slice();
+        let value = read(&mut stdout);
+        self.stdout_consumed.push(reply.stdout.len() - stdout.len());
+        match reply.failure {
+            Some(error) => Err(error),
+            None => Ok(StreamOutput {
+                status: reply.status,
+                stderr: Vec::new(),
+                value: value.map_err(StreamError::Lost)?,
+            }),
+        }
     }
 }
 
@@ -108,6 +96,15 @@ fn connection_refusals_name_granaryfs() {
         Connection::new(String::new(), vec!["sha256/pin".into()]).unwrap_err(),
         "a GranaryFS endpoint is required"
     );
+    for endpoint in [
+        "https://user:secret@localhost:8443",
+        "http://user@localhost/",
+    ] {
+        assert_eq!(
+            Connection::new(endpoint.into(), vec!["sha256/pin".into()]).unwrap_err(),
+            "--endpoint must not have a user name or a password"
+        );
+    }
     assert_eq!(
         Connection::new("https://localhost:8443".into(), vec![]).unwrap_err(),
         "at least one nonblank GranaryFS TLS pin is required"
@@ -154,21 +151,10 @@ fn validated_release_publishes_with_the_expected_key_and_records_landed_coordina
     let mut config = config(&dir.0);
     config.release_dir = dir.0.join("release #?%+");
     let plan = closure();
-    let mut gran = Gran {
-        replies: [output(
-            format!("preparing\n{}", report("landed")).into_bytes(),
-            0,
-        )]
-        .into(),
-        ..Gran::default()
-    };
-    let mut nix = Nix {
-        release: config.release_dir.clone(),
-        valid: true,
-    };
-    let mut publisher = GranPublisher::new(&mut nix, &mut gran, &config);
-    let receipt = publisher.publish(Path::new("stage"), &plan).unwrap();
-    let landed = publisher.into_landed_release().unwrap();
+    let mut gran = Gran::new([reply(format!("preparing\n{}", report("landed")), 0)]);
+    new_release(&config.release_dir, &plan);
+    let mut publisher = GranPublisher::new(&mut gran, &config);
+    let (receipt, landed) = publisher.publish(&plan, Call::First).unwrap();
     assert_eq!(landed.publication().manifest_root.to_string(), MANIFEST);
     assert_eq!(receipt.root.to_string(), ROOT);
     assert_eq!(receipt.descriptor, plan.descriptor_id());
@@ -211,12 +197,18 @@ fn authority_config(base: &Path) -> PublishConfig {
     }
 }
 
-fn call(config: &PublishConfig) -> PublishCall<'_> {
-    PublishCall {
-        config,
-        gran: "/tools/gran".into(),
-        args: config.publish_args(&config.release_dir),
+/// Publishes the release of `config` with this gran.
+fn publish_with(
+    config: &PublishConfig,
+    gran: &mut Gran,
+    call: Call,
+) -> Result<PublicationReceipt, String> {
+    if !config.release_dir.exists() {
+        new_release(&config.release_dir, &closure());
     }
+    GranPublisher::new(gran, config)
+        .publish(&closure(), call)
+        .map(|(receipt, _)| receipt)
 }
 
 /// Publishes with a gran that prints `stdout` and exits with `status`.
@@ -225,21 +217,8 @@ fn publish_reply(
     stdout: String,
     status: Option<i32>,
 ) -> (Result<PublicationReceipt, String>, Vec<Vec<OsString>>) {
-    let mut nix = Nix {
-        release: std::path::absolute(&config.release_dir).unwrap(),
-        valid: true,
-    };
-    let mut gran = Gran {
-        replies: [CommandOutput {
-            status,
-            stdout: stdout.into_bytes(),
-            stderr: Vec::new(),
-        }]
-        .into(),
-        ..Gran::default()
-    };
-    let result =
-        GranPublisher::new(&mut nix, &mut gran, config).publish(Path::new("stage"), &closure());
+    let mut gran = Gran::new([reply(stdout, status)]);
+    let result = publish_with(config, &mut gran, Call::First);
     (result, gran.calls)
 }
 
@@ -366,14 +345,17 @@ fn authority_landing_must_name_one_valid_publication() {
             error.contains("missing or invalid publication_id"),
             "{field}: {error}"
         );
-        assert!(error.contains("The release may have landed"), "{error}");
-        assert!(!error.contains("--recover"), "{error}");
+        assert!(error.contains(DOUBT), "{error}");
     }
 }
 
 #[test]
 fn authority_refusals_name_the_answer_and_say_that_nothing_was_published() {
-    let trusted = format!("Check that the authority trusts {PUBLISHER} for this volume");
+    let trusted = format!(
+        "Check that the authority trusts {PUBLISHER} for this volume, then start again with a new \
+         --output-dir"
+    );
+    let repeat = "Correct the cause, then repeat the same command";
     let moved = "test-volume has moved on to seq=8";
     let unenrolled = "publication failed at a remote store call (PUT bin: status 403)";
     let status_refused = "checked status refuses the selected publication route";
@@ -384,7 +366,7 @@ fn authority_refusals_name_the_answer_and_say_that_nothing_was_published() {
             Some((413, "publish-work-limit")),
             None,
             "server_answer=\"publish-work-limit\"",
-            "Publish a smaller closure",
+            "Publish a smaller closure, then start again with a new --output-dir",
         ),
         (
             "refused",
@@ -400,7 +382,7 @@ fn authority_refusals_name_the_answer_and_say_that_nothing_was_published() {
             Some((403, "not-enrolled")),
             None,
             "server_answer=\"not-enrolled\"",
-            "Enroll the client certificate at the authority",
+            "Enroll the client certificate at the authority, then start again",
         ),
         (
             "refused",
@@ -408,7 +390,16 @@ fn authority_refusals_name_the_answer_and_say_that_nothing_was_published() {
             Some((404, "unknown-volume")),
             Some(status_refused),
             "server_answer=\"unknown-volume\"",
-            "Correct the cause",
+            "Correct the cause, then start again with a new --output-dir",
+        ),
+        // Nothing was asked of the server but its status, so the run continues.
+        (
+            "backend-error",
+            6,
+            Some((500, "internal")),
+            Some(status_refused),
+            "server_answer=\"internal\"",
+            repeat,
         ),
         (
             "backend-error",
@@ -416,17 +407,17 @@ fn authority_refusals_name_the_answer_and_say_that_nothing_was_published() {
             None,
             Some(unenrolled),
             unenrolled,
-            "Correct the cause",
+            repeat,
         ),
-        ("refused", 4, None, Some(moved), moved, "Correct the cause"),
         (
-            "local-error",
-            1,
+            "refused",
+            4,
             None,
-            Some("bad key"),
-            "bad key",
-            "Correct the cause",
+            Some(moved),
+            moved,
+            "build the release on that version and name it with --expect-root",
         ),
+        ("local-error", 1, None, Some("bad key"), "bad key", repeat),
     ] {
         let dir = Scratch::new();
         let config = authority_config(&dir.0);
@@ -443,8 +434,7 @@ fn authority_refusals_name_the_answer_and_say_that_nothing_was_published() {
             &format!("outcome=\"{outcome}\""),
             &format!("(exit {exit}: )"),
             "gran publish: nothing was published:",
-            &format!("{step}, then start again with a new --output-dir"),
-            "--expect-root",
+            step,
         ] {
             assert!(error.contains(part), "{part}: {error}");
         }
@@ -511,8 +501,7 @@ fn assert_unpublished(name: &str, stdout: String, status: Option<i32>, unpublish
     let error = publish_reply(&config, stdout, status).0.unwrap_err();
     for (text, expected) in [
         ("nothing was published", unpublished),
-        ("start again with a new --output-dir", unpublished),
-        ("The release may have landed. Keep the output", !unpublished),
+        (DOUBT, !unpublished),
     ] {
         assert_eq!(error.contains(text), expected, "{name}: {text}: {error}");
     }
@@ -588,172 +577,465 @@ fn every_other_report_leaves_a_doubt() {
 
 /// The unresolved report of a publication with the ID `id`.
 fn unresolved(id: &str) -> String {
-    unlanded_report("test-volume", "unresolved", None, Some("probe"), true).replace(
+    let report = unlanded_report("test-volume", "unresolved", None, Some("probe"), true);
+    with_id(&report, id)
+}
+
+/// A gran that was stopped while it read what had landed.
+fn asks_for_recovery() -> String {
+    unresolved(PUBLICATION_ID).replace("probe", "probe interrupted; explicit recovery required")
+}
+
+fn landed() -> String {
+    authority_report("test-volume", 7, ROOT, MANIFEST, ROOT)
+}
+
+const OTHER_ID: &str = "00000000000000000000000000000000";
+
+const REPEAT: Call = Call::Repeat {
+    publication_id: None,
+};
+
+/// A repeat after an earlier report named the publication.
+fn known() -> Call {
+    Call::Repeat {
+        publication_id: parse_hex(PUBLICATION_ID).ok(),
+    }
+}
+
+/// `report` about the publication `id`.
+fn with_id(report: &str, id: &str) -> String {
+    report.replace(PUBLICATION_ID, id).replace(
         "\"publication_id\":null",
         &format!("\"publication_id\":\"{id}\""),
     )
 }
 
 #[test]
-fn a_doubt_about_a_named_publication_gives_the_command_that_recovers_it() {
+fn a_repeat_makes_the_same_call() {
     let dir = Scratch::new();
-    let mut config = authority_config(&dir.0);
-    config.key_seed = dir.0.join("it's a seed");
-    fs::write(&config.key_seed, []).unwrap();
-    fs::write(dir.0.join("it's a seed.pub"), [0xaa_u8; 32]).unwrap();
-    let error = publish_reply(&config, unresolved(PUBLICATION_ID), Some(5))
-        .0
-        .unwrap_err();
-    let base = dir.0.display();
-    let command = format!(
-        "\n  '/tools/gran' 'publish' '{base}/store' '{base}/release' 'test-volume' \
-         '--publish-mode' 'authority' '--client-cert' '{base}/client.crt' \
-         '--client-key' '{base}/client.key' '--credential-context' 'team' \
-         '--publisher-key' '{OTHER_PUBLISHER}' '--publisher-key' '{PUBLISHER}' \
-         '--key-seed' '{base}/it'\\''s a seed' '--endpoint' 'https://localhost:8443' \
-         '--pin' 'sha256/pin' '--recover' '{PUBLICATION_ID}'\n"
-    );
-    assert!(error.contains(&command), "{error}\n{command}");
-    assert!(!error.contains("--expect-root"), "{error}");
+    let config = authority_config(&dir.0);
+    let mut gran = Gran::new([reply(landed(), 0), reply(landed(), 0)]);
+    let first = publish_with(&config, &mut gran, Call::First).unwrap();
+    assert_eq!(publish_with(&config, &mut gran, REPEAT), Ok(first));
+    assert_eq!(gran.calls[0], gran.calls[1]);
 }
 
 #[test]
-fn a_command_that_does_not_fit_on_one_line_is_not_printed() {
-    let dir = Scratch::new();
-    let mut config = authority_config(&dir.0);
-    config.store_dir = dir.0.join("a\nstore");
-    let error = publish_reply(&config, unresolved(PUBLICATION_ID), Some(5))
-        .0
-        .unwrap_err();
-    let step = format!(
-        "run the gran of this run as `gran publish OUT/store OUT/release test-volume --recover \
-         {PUBLICATION_ID}`, where OUT is the full path of the output directory, without links \
-         and without `..`. Add "
-    );
-    assert!(error.contains(&step), "{error}");
-    // Every option of the call that the form leaves out is named, and one name
-    // does not count for a longer one.
-    let named: Vec<&str> = error
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+fn gran_asks_for_a_recovery_in_three_known_sentences() {
+    // Its report has no field for this. A changed sentence must fail here, and
+    // the ignored test with a real gran shows what each of them leads to.
+    let source = include_str!("../../../../granary-client/src/recovery/coordinator.rs");
+    let asks: Vec<_> = source
+        .lines()
+        .filter(|line| line.contains("explicit recovery"))
+        .filter_map(|line| line.split('"').nth(1))
         .collect();
-    let options = config.publish_args(Path::new("release"));
-    let options = options.iter().filter_map(|arg| arg.to_str());
-    for option in options.filter(|arg| arg.starts_with("--")) {
-        assert!(named.contains(&option), "{option}: {error}");
-    }
-    let known = format!(
-        "The whole command cannot be shown on one line. This reports or continues publication \
-         {PUBLICATION_ID}"
+    assert_eq!(
+        asks,
+        [
+            "probe interrupted; explicit recovery required",
+            "probe unresolved; explicit recovery required",
+            "loaded rebase; explicit recovery required",
+        ]
     );
-    assert!(error.contains(&known), "{error}");
-    assert!(!error.contains("/tools/gran"), "{error}");
+    assert!(asks.iter().all(|text| text.ends_with(RECOVERY_REQUEST)));
 }
 
 #[test]
-fn a_doubt_without_a_publication_prints_no_command() {
-    for stdout in [
-        unlanded_report("test-volume", "unresolved", None, None, true),
-        unresolved("not an id"),
-        unresolved(PUBLICATION_ID).replace("test-volume", "other"),
-        unresolved(PUBLICATION_ID).replace("version\":1", "version\":2"),
-        "no report".into(),
+fn an_interrupted_probe_is_recovered_once_by_its_id() {
+    let still_open = unresolved(PUBLICATION_ID);
+    for (answer, status, lands) in [
+        (landed(), 0, true),
+        (still_open, 5, false),
+        // Gran asks again only if the second call was stopped too.
+        (asks_for_recovery(), 5, false),
+        // The first ID stands, whatever the second report says.
+        (landed().replace(PUBLICATION_ID, OTHER_ID), 0, false),
+        (String::new(), 5, false),
     ] {
         let dir = Scratch::new();
         let config = authority_config(&dir.0);
-        let error = publish_reply(&config, stdout, Some(5)).0.unwrap_err();
-        assert_unknown_landing(&error, &config);
+        let mut gran = Gran::new([reply(asks_for_recovery(), 5), reply(answer, status)]);
+        new_release(&config.release_dir, &closure());
+        let mut publisher = GranPublisher::new(&mut gran, &config);
+        let result = publisher.publish(&closure(), REPEAT);
+        assert_eq!(publisher.publication_id(), parse_hex(PUBLICATION_ID).ok());
+        match result {
+            Ok((receipt, _)) => assert!(lands && receipt.seq == 7),
+            Err(error) => assert!(!lands && error.contains(DOUBT), "{error}"),
+        }
+        let [ordinary, recovery] = gran.calls.try_into().unwrap();
+        assert!(ordinary.ends_with(&["--expect-root".into(), ROOT.into()]));
+        let (shared, recover) = recovery.split_at(ordinary.len());
+        assert_eq!(shared, ordinary);
+        assert_eq!(recover, ["--recover", PUBLICATION_ID]);
     }
 }
 
-#[track_caller]
-fn assert_unknown_landing(error: &str, config: &PublishConfig) {
-    let store = config.store_dir.display();
+#[test]
+fn only_an_interrupted_probe_of_this_run_leads_to_a_recovery() {
+    for (name, report, call) in [
+        ("open", unresolved(PUBLICATION_ID), REPEAT),
+        (
+            "other outcome",
+            asks_for_recovery().replace("unresolved", "pending"),
+            REPEAT,
+        ),
+        (
+            "other volume",
+            asks_for_recovery().replace("test-volume", "other"),
+            REPEAT,
+        ),
+        (
+            "other schema",
+            asks_for_recovery().replace("version\":1", "version\":2"),
+            REPEAT,
+        ),
+        (
+            "no ID",
+            asks_for_recovery().replace(PUBLICATION_ID, "no ID"),
+            REPEAT,
+        ),
+        (
+            "other publication",
+            asks_for_recovery().replace(PUBLICATION_ID, OTHER_ID),
+            known(),
+        ),
+    ] {
+        let dir = Scratch::new();
+        let config = authority_config(&dir.0);
+        let mut gran = Gran::new([reply(report, 5)]);
+        let error = publish_with(&config, &mut gran, call).unwrap_err();
+        assert!(error.contains(DOUBT), "{name}: {error}");
+        assert_eq!(gran.calls.len(), 1, "{name}");
+    }
+}
+
+#[test]
+fn a_stop_before_the_recovery_leaves_the_doubt() {
+    let dir = Scratch::new();
+    let config = authority_config(&dir.0);
+    let stop = StreamError::NotStarted(io::Error::other("stop requested"));
+    let mut gran = Gran::new([reply(asks_for_recovery(), 5), failure("", stop)]);
+    let error = publish_with(&config, &mut gran, Call::First).unwrap_err();
+    assert_eq!(error, format!("run gran publish: stop requested. {DOUBT}"));
+}
+
+#[test]
+fn a_repeat_must_find_the_publication_of_the_first_call() {
+    let known = known();
+    let other = Call::Repeat {
+        publication_id: Some([7; 16]),
+    };
+    let dir = Scratch::new();
+    let config = authority_config(&dir.0);
+    let publish = |stdout, status: i32, call| {
+        publish_with(&config, &mut Gran::new([reply(stdout, status)]), call)
+    };
+    publish(landed(), 0, known).unwrap();
+    let error = publish(landed(), 0, other).unwrap_err();
     assert!(
-        error.contains(&format!(
-            "The release may have landed. Keep the output directory. Look at the store {store} \
-             and at publish.stdout first"
-        )),
+        error.contains("names another publication than the first call"),
         "{error}"
     );
-    for command in ["/tools/gran", "--recover", "start again"] {
-        assert!(!error.contains(command), "{command}: {error}");
+    assert!(error.contains(DOUBT), "{error}");
+    // An earlier call had a record, so a gran without one proves nothing.
+    for report in [refusal(), with_id(&refusal(), PUBLICATION_ID)] {
+        let error = publish(report, 4, known).unwrap_err();
+        assert!(error.contains(DOUBT), "{error}");
     }
 }
 
-/// Publishes with a gran that prints `stdout`, if any, and then fails.
-fn publish_failure(config: &PublishConfig, stdout: Option<String>, failure: StreamError) -> String {
-    let mut nix = Nix {
-        release: config.release_dir.clone(),
-        valid: true,
-    };
-    let mut gran = Gran {
-        replies: stdout
-            .map(|stdout| output(stdout.into_bytes(), 0))
-            .into_iter()
-            .collect(),
-        failure: Some(failure),
-        ..Gran::default()
-    };
-    GranPublisher::new(&mut nix, &mut gran, config)
-        .publish(Path::new("stage"), &closure())
-        .unwrap_err()
+#[test]
+fn only_a_report_that_read_the_record_ends_the_doubt_on_a_repeat() {
+    let empty = "test-volume is not empty. Its newest version is seq=1. Nothing was published.";
+    let archived = "abandoned or missing publication; explicit new acknowledgement required";
+    let no_match = "no matching live publication; archived IDs cannot be resumed";
+    let moved = "has moved on to seq=8";
+    let selection = "retained publication prevents the requested selection";
+    let local_work = "this store has unfinished work of a mount or recovery; stop any mount using it before \
+         running recovery.";
+    let other_start = format!(
+        "this store holds publication {PUBLICATION_ID}, which was started on an empty volume, not \
+         on the version in --expect-root. The source was not read."
+    );
+    let other_start = &*other_start;
+    let (route, no_route) = ("\"authority\"", "null");
+    for (outcome, route, retention, uncertain, diagnostic, unpublished) in [
+        // The refusals of gran that a repeat can meet.
+        ("refused", route, "none", false, empty, true),
+        ("refused", route, "live", false, "invalid-candidate", true),
+        ("refused", route, "live", false, moved, true),
+        ("refused", route, "live", true, moved, false),
+        ("refused", no_route, "live", true, selection, false),
+        ("refused", no_route, "unknown", true, selection, false),
+        ("refused", route, "unknown", false, selection, false),
+        ("refused", no_route, "archive", false, archived, false),
+        ("refused", no_route, "archive", false, no_match, false),
+        ("refused", route, "archive", false, archived, false),
+        ("refused", route, "later", false, "another word", false),
+        // These come before gran knows the record, or because of another call.
+        ("refused", no_route, "none", false, local_work, false),
+        ("refused", no_route, "live", false, other_start, false),
+        // An error can also come before gran read the record.
+        (
+            "local-error",
+            no_route,
+            "none",
+            false,
+            "store is in use",
+            false,
+        ),
+        ("local-error", no_route, "live", false, "bad key file", true),
+        (
+            "local-error",
+            no_route,
+            "unknown",
+            true,
+            "bad record",
+            false,
+        ),
+        ("backend-error", route, "none", false, "no answer", false),
+        ("backend-error", route, "live", false, "status 403", true),
+        ("backend-error", no_route, "live", false, "no route", false),
+        ("backend-error", route, "live", true, "status 500", false),
+    ] {
+        let status = match outcome {
+            "refused" => 4,
+            "local-error" => 1,
+            _ => 6,
+        };
+        let report = unlanded_report("test-volume", outcome, None, Some(diagnostic), uncertain)
+            .replace("\"none\"", &format!("{retention:?}"))
+            .replace("\"authority\"", route);
+        // Only these refusals name a publication.
+        let (report, call) = if diagnostic == other_start {
+            (with_id(&report, PUBLICATION_ID), REPEAT)
+        } else if diagnostic == no_match {
+            (with_id(&report, PUBLICATION_ID), known())
+        } else {
+            (report, REPEAT)
+        };
+        let error = error_of_a_repeat(report, status, call);
+        // Without a live record a repeat would find out nothing.
+        let archived = retention == "archive";
+        let doubt = !unpublished && !archived;
+        for (text, expected) in [
+            ("nothing was published:", unpublished),
+            (DOUBT, doubt),
+            (UNKNOWN_LANDING, archived),
+        ] {
+            let name = format!("{outcome} {retention} {diagnostic}");
+            assert_eq!(error.contains(text), expected, "{name}: {error}");
+        }
+    }
+    let unnamed = refusal().replace("\"retention\":\"none\",", "");
+    for (report, status) in [(unnamed, 4), (usage_error(), 2)] {
+        let error = error_of_a_repeat(report, status, REPEAT);
+        assert!(error.contains(DOUBT), "{error}");
+    }
 }
 
-fn lost() -> StreamError {
-    StreamError::Lost(io::Error::other("lost pipe"))
+/// Gran does not name a finished publication in the store when it refuses an
+/// ordinary call. It only leaves out the question about the status.
+#[test]
+fn a_refusal_beside_a_finished_publication_does_not_deny_the_landing() {
+    let evidence = "\"routing_evidence\":{\"status\":200,\"token\":null,\"kind\":\"observed\"}";
+    let refused = |diagnostic| {
+        unlanded_report("test-volume", "refused", None, Some(diagnostic), false)
+            .replace(evidence, "\"routing_evidence\":null")
+    };
+    for diagnostic in [
+        "the newest version does not have a trusted publisher signature",
+        "the server does not show the saved publication or a later version",
+        "the signing key differs from the saved publication",
+    ] {
+        let error = error_of_a_repeat(refused(diagnostic), 4, REPEAT);
+        assert!(error.contains(diagnostic), "{error}");
+        assert!(
+            error.ends_with(&format!(". {FINISHED_BUT_REFUSED}. {UNKNOWN_LANDING}")),
+            "{error}"
+        );
+        assert!(
+            !error.to_lowercase().contains("nothing was published"),
+            "{error}"
+        );
+    }
+    // Without the explicit null, nobody knows what the store has.
+    for (null, other) in [
+        ("\"routing_evidence\":null,", ""),
+        (
+            "\"routing_evidence\":null",
+            "\"routing_evidence\":\"observed\"",
+        ),
+    ] {
+        let report = refused("no such field").replace(null, other);
+        let error = error_of_a_repeat(report, 4, REPEAT);
+        assert!(error.ends_with(DOUBT), "{error}");
+        assert!(!error.contains(FINISHED_BUT_REFUSED), "{error}");
+    }
+    // An earlier report named the publication, so this gran has lost its record.
+    let error = error_of_a_repeat(refused("not known here"), 4, known());
+    assert!(error.ends_with(DOUBT), "{error}");
+}
+
+fn error_of_a_repeat(report: String, status: i32, call: Call) -> String {
+    let dir = Scratch::new();
+    let config = authority_config(&dir.0);
+    publish_with(&config, &mut Gran::new([reply(report, status)]), call).unwrap_err()
+}
+
+#[test]
+fn an_archived_publication_is_only_one_of_this_run() {
+    let archived = refusal()
+        .replace("\"none\"", "\"archive\"")
+        .replace("\"authority\"", "null");
+    let named = with_id(&archived, PUBLICATION_ID);
+    for (name, report, status, call, unknown) in [
+        ("not named", archived.clone(), 4, REPEAT, true),
+        ("the known one", named.clone(), 4, known(), true),
+        ("not named, but known", archived, 4, known(), false),
+        ("another ID", with_id(&named, OTHER_ID), 4, known(), false),
+        ("another status", named.clone(), 5, known(), false),
+        (
+            "another outcome",
+            named.replace("refused", "unresolved"),
+            4,
+            known(),
+            false,
+        ),
+        (
+            "another volume",
+            named.replace("test-volume", "other"),
+            4,
+            known(),
+            false,
+        ),
+        (
+            "another schema",
+            named.replace("version\":1", "version\":2"),
+            4,
+            known(),
+            false,
+        ),
+    ] {
+        let error = error_of_a_repeat(report, status, call);
+        for (text, expected) in [(UNKNOWN_LANDING, unknown), (DOUBT, !unknown)] {
+            assert_eq!(error.contains(text), expected, "{name}: {error}");
+        }
+    }
+}
+
+#[test]
+fn a_known_publication_is_named_in_the_only_call() {
+    let known = known();
+    for (answer, status) in [(landed(), 0), (asks_for_recovery(), 5)] {
+        let dir = Scratch::new();
+        let config = authority_config(&dir.0);
+        let mut gran = Gran::new([reply(answer, status)]);
+        assert_eq!(publish_with(&config, &mut gran, known).is_ok(), status == 0);
+        let [call] = gran.calls.try_into().unwrap();
+        assert!(
+            call.ends_with(
+                &["--expect-root", ROOT, "--recover", PUBLICATION_ID].map(OsString::from)
+            )
+        );
+    }
 }
 
 #[test]
 fn a_lost_gran_may_have_published_and_one_that_never_started_did_not() {
-    let landed = authority_report("test-volume", 7, ROOT, MANIFEST, ROOT);
-    let cut_off = landed[..landed.len() - 9].to_owned();
-    for stdout in [None, Some(String::new()), Some(cut_off)] {
+    let lost = || StreamError::Lost(io::Error::other("lost pipe"));
+    let not_started = || StreamError::NotStarted(io::Error::other("no such file"));
+    let doubt = format!("run gran publish: lost pipe. {DOUBT}");
+    for (reply, call, expected) in [
+        (failure("", lost()), Call::First, doubt.clone()),
+        // The report is complete, but no exit status confirms it.
+        (failure(landed(), lost()), Call::First, doubt.clone()),
+        (failure(refusal(), lost()), Call::First, doubt),
+        (
+            failure("", not_started()),
+            Call::First,
+            "run gran publish: no such file".into(),
+        ),
+        (
+            failure("", not_started()),
+            REPEAT,
+            format!("run gran publish: no such file. {DOUBT}"),
+        ),
+    ] {
         let dir = Scratch::new();
         let config = authority_config(&dir.0);
-        assert_unknown_landing(&publish_failure(&config, stdout, lost()), &config);
+        assert_eq!(
+            publish_with(&config, &mut Gran::new([reply]), call),
+            Err(expected)
+        );
     }
     let dir = Scratch::new();
-    let not_started = StreamError::NotStarted(io::Error::other("no such file"));
+    let mut gran = Gran::new([failure(landed(), lost())]);
     assert_eq!(
-        publish_failure(&authority_config(&dir.0), None, not_started),
-        "run gran publish: no such file"
+        publish_with(&config(&dir.0), &mut gran, Call::First),
+        Err(format!("run gran publish: lost pipe. {UNKNOWN_LANDING}"))
     );
 }
 
 #[test]
-fn a_lost_gran_whose_report_names_the_publication_can_be_recovered() {
-    for report in [
-        authority_report("test-volume", 7, ROOT, MANIFEST, ROOT),
-        unresolved(PUBLICATION_ID),
-        // Without an exit code, even a refusal leaves a doubt.
-        unresolved(PUBLICATION_ID)
-            .replace("unresolved", "refused")
-            .replace("true", "false"),
+fn the_publication_of_a_report_is_known_also_without_an_exit_status() {
+    let lost = StreamError::Lost(io::Error::other("lost pipe"));
+    for (reply, known) in [
+        (failure(landed(), lost), true),
+        (reply(unresolved(PUBLICATION_ID), 5), true),
+        (
+            reply(
+                unresolved(PUBLICATION_ID).replace("test-volume", "other"),
+                5,
+            ),
+            false,
+        ),
+        (
+            reply(
+                unresolved(PUBLICATION_ID).replace("version\":1", "version\":2"),
+                5,
+            ),
+            false,
+        ),
+        (reply(refusal(), 4), false),
+        (reply(with_id(&refusal(), PUBLICATION_ID), 4), true),
+        // Gran refused before it chose a route: the record is of another start.
+        (
+            reply(
+                with_id(&refusal(), PUBLICATION_ID).replace("\"authority\"", "null"),
+                4,
+            ),
+            false,
+        ),
     ] {
         let dir = Scratch::new();
         let config = authority_config(&dir.0);
-        let error = publish_failure(&config, Some(report), lost());
-        assert!(
-            error.starts_with("run gran publish: lost pipe. The release may have landed."),
-            "{error}"
-        );
-        assert!(
-            error.contains(&format!("'--recover' '{PUBLICATION_ID}'\n")),
-            "{error}"
+        new_release(&config.release_dir, &closure());
+        let mut gran = Gran::new([reply]);
+        let mut publisher = GranPublisher::new(&mut gran, &config);
+        publisher.publish(&closure(), Call::First).unwrap_err();
+        assert_eq!(
+            publisher.publication_id(),
+            parse_hex(PUBLICATION_ID).ok().filter(|_| known)
         );
     }
 }
 
 #[test]
-fn the_legacy_route_adds_no_next_step() {
-    let dir = Scratch::new();
-    let landed = authority_report("test-volume", 7, ROOT, MANIFEST, ROOT);
-    let error = publish_failure(&config(&dir.0), Some(landed), lost());
-    assert_eq!(error, "run gran publish: lost pipe");
+fn a_shown_command_fits_on_one_line_and_quotes_its_words() {
+    let shown = |word: &str| shell_command(Path::new("gran"), &[word.into()]);
+    assert_eq!(shown("a b").unwrap(), "'gran' 'a b'");
+    assert_eq!(shown("it's").unwrap(), r"'gran' 'it'\''s'");
+    for word in ["a\nb", "a\u{2028}b", "a\u{7f}"] {
+        assert_eq!(shown(word), None);
+    }
 }
 
 #[test]
-fn gran_and_the_printed_command_get_the_absolute_release_path() {
+fn gran_gets_the_absolute_release_path() {
     let current = std::env::current_dir().unwrap();
     let dir = Scratch::new();
     let up: PathBuf = current.components().skip(1).map(|_| "..").collect();
@@ -763,15 +1045,11 @@ fn gran_and_the_printed_command_get_the_absolute_release_path() {
         ..authority_config(&dir.0)
     };
     assert!(config.release_dir.is_relative());
-    let (result, calls) = publish_reply(&config, unresolved(PUBLICATION_ID), Some(5));
+    let (result, calls) = publish_reply(&config, landed(), Some(0));
+    result.unwrap();
     let release = std::path::absolute(&config.release_dir).unwrap();
     assert!(release.is_absolute());
     assert_eq!(calls[0][2], release);
-    let error = result.unwrap_err();
-    assert!(
-        error.contains(&format!(" '{}' 'test-volume' ", release.display())),
-        "{error}"
-    );
 }
 
 #[test]
@@ -786,165 +1064,54 @@ fn a_gran_process_tells_a_failed_start_from_a_failed_read() {
 }
 
 #[test]
-fn a_release_path_through_a_parent_component_is_still_published() {
-    let dir = Scratch::new();
-    let mut config = config(&dir.0);
-    fs::create_dir(dir.0.join("sub")).unwrap();
-    config.release_dir = dir.0.join("sub/../release");
-    let plan = closure();
-    let mut gran = Gran {
-        replies: [output(report("landed").into_bytes(), 0)].into(),
-        ..Gran::default()
-    };
-    let mut nix = Nix {
-        release: config.release_dir.clone(),
-        valid: true,
-    };
-    let mut publisher = GranPublisher::new(&mut nix, &mut gran, &config);
-    let receipt = publisher.publish(Path::new("stage"), &plan).unwrap();
-    assert_eq!(receipt.descriptor, plan.descriptor_id());
-    assert_eq!(
-        fs::read(dir.0.join("release").join(DESCRIPTOR_FILE)).unwrap(),
-        plan.descriptor_bytes()
-    );
-    assert_eq!(gran.calls.len(), 1);
-    assert_eq!(gran.calls[0][2], OsString::from(config.release_dir));
-}
-
-#[test]
-fn an_authority_and_the_newest_version_are_refused_before_nix_and_gran() {
+fn an_authority_and_the_newest_version_are_refused_before_gran() {
     let dir = Scratch::new();
     let config = PublishConfig {
         replace: Replace::Newest,
         ..authority_config(&dir.0)
     };
-    let mut nix = NoNix;
     let mut gran = Gran::default();
-    let error = GranPublisher::new(&mut nix, &mut gran, &config)
-        .publish(Path::new("stage"), &closure())
-        .unwrap_err();
     assert_eq!(
-        error,
+        publish_with(&config, &mut gran, Call::First).unwrap_err(),
         "--replace is not available with --publish-mode authority. Give --expect-root with the \
          root in report.json of the release that this one was built on"
     );
     assert!(gran.calls.is_empty());
-    assert!(!config.release_dir.exists());
 }
 
-/// A Nix client that must not be called.
-struct NoNix;
-
-impl NixHost for NoNix {
-    fn run(&mut self, program: Program, args: &[OsString]) -> io::Result<CommandOutput> {
-        panic!("{program:?} was called: {args:?}")
-    }
-
-    fn restage(&mut self, object: &StoreBasename, _: &Path) -> io::Result<u64> {
-        panic!("{object:?} was restaged")
-    }
-
-    fn remove_root(&mut self, link: &Path) -> io::Result<()> {
-        panic!("{} was removed", link.display())
+#[test]
+fn a_release_that_changed_never_reaches_gran() {
+    for call in [Call::First, REPEAT] {
+        let dir = Scratch::new();
+        let config = authority_config(&dir.0);
+        new_release(&config.release_dir, &closure());
+        fs::remove_file(config.release_dir.join(NARINFO)).unwrap();
+        let mut gran = Gran::default();
+        let error = publish_with(&config, &mut gran, call).unwrap_err();
+        assert!(error.contains("missing file"), "{error}");
+        assert_eq!(
+            error.contains("An earlier call may have published this release"),
+            call == REPEAT,
+            "{error}"
+        );
+        assert!(gran.calls.is_empty());
     }
 }
 
 #[test]
-fn failed_release_never_calls_gran() {
-    let dir = Scratch::new();
-    let config = config(&dir.0);
-    let mut gran = Gran::default();
-    let mut nix = Nix {
-        release: config.release_dir.clone(),
-        valid: false,
-    };
-    let error = GranPublisher::new(&mut nix, &mut gran, &config)
-        .publish(Path::new("stage"), &closure())
-        .unwrap_err();
-    assert!(error.contains("missing file"), "{error}");
-    assert!(gran.calls.is_empty());
-}
-
-#[test]
-fn stop_at_cache_cleanup_prevents_release_validation() {
-    let dir = Scratch::new();
-    let config = config(&dir.0);
-    let plan = closure();
-    let mut gran = Gran::default();
-    let mut nix = StopAtCleanup {
-        host: Nix {
-            release: config.release_dir.clone(),
-            valid: false,
-        },
-        stopped: Cell::new(false),
-    };
-    let error = GranPublisher::new(&mut nix, &mut gran, &config)
-        .publish(Path::new("stage"), &plan)
-        .unwrap_err();
-    assert!(!config.release_dir.join("realisations").exists());
-    assert_eq!(
-        fs::read(config.release_dir.join(DESCRIPTOR_FILE)).unwrap(),
-        plan.descriptor_bytes()
-    );
-    assert_eq!(error, "stop requested");
-    assert!(gran.calls.is_empty());
-}
-
-struct StopAtCleanup {
-    host: Nix,
-    stopped: Cell<bool>,
-}
-
-impl NixHost for StopAtCleanup {
-    fn check_stop(&self) -> io::Result<()> {
-        if self.stopped.get() {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "stop requested"));
-        }
-        // The post-copy check has sampled the stop state. Record a stop as
-        // control passes from that check to local cache cleanup.
-        if self.host.release.join("realisations").is_dir() {
-            self.stopped.set(true);
-        }
-        Ok(())
-    }
-
-    fn run(&mut self, program: Program, args: &[OsString]) -> io::Result<CommandOutput> {
-        self.host.run(program, args)
-    }
-
-    fn restage(&mut self, object: &StoreBasename, dest: &Path) -> io::Result<u64> {
-        self.host.restage(object, dest)
-    }
-
-    fn remove_root(&mut self, link: &Path) -> io::Result<()> {
-        self.host.remove_root(link)
-    }
-}
-
-#[test]
-fn refuses_missing_and_nonregular_seeds_before_running_commands() {
+fn missing_and_nonregular_seeds_never_reach_gran() {
     let dir = Scratch::new();
     let mut config = config(&dir.0);
     let symlink = dir.0.join("linked-seed");
     std::os::unix::fs::symlink(&config.key_seed, &symlink).unwrap();
     for seed in [dir.0.join("missing-seed"), dir.0.clone(), symlink] {
         config.key_seed = seed;
-        let mut nix = Nix {
-            release: config.release_dir.clone(),
-            valid: true,
-        };
-        let mut gran = Gran {
-            replies: [output(report("landed").into_bytes(), 0)].into(),
-            ..Gran::default()
-        };
-        let error = GranPublisher::new(&mut nix, &mut gran, &config)
-            .publish(Path::new("stage"), &closure())
-            .unwrap_err();
+        let mut gran = Gran::default();
+        let error = publish_with(&config, &mut gran, Call::First).unwrap_err();
         assert!(
             error.contains("--key-seed must name an existing regular file"),
             "{error}"
         );
-        assert!(!config.release_dir.exists());
         assert!(gran.calls.is_empty());
     }
 }
@@ -953,20 +1120,12 @@ fn refuses_missing_and_nonregular_seeds_before_running_commands() {
 fn oversized_publish_report_is_streamed_and_refused() {
     let dir = Scratch::new();
     let config = config(&dir.0);
-    let mut nix = Nix {
-        release: config.release_dir.clone(),
-        valid: true,
-    };
+    new_release(&config.release_dir, &closure());
     let mut stdout = report("landed").into_bytes();
     stdout.resize(2 << 20, b' ');
-    let mut gran = Gran {
-        replies: [output(stdout, 7)].into(),
-        ..Gran::default()
-    };
-    let mut publisher = GranPublisher::new(&mut nix, &mut gran, &config);
-    let error = publisher
-        .publish(Path::new("stage"), &closure())
-        .unwrap_err();
+    let mut gran = Gran::new([reply(stdout, 7)]);
+    let mut publisher = GranPublisher::new(&mut gran, &config);
+    let error = publisher.publish(&closure(), Call::First).unwrap_err();
     assert!(
         error.contains("report output too large (exit 7:"),
         "{error}"
@@ -1005,17 +1164,8 @@ fn refuses_non_landed_double_and_malformed_reports() {
     ] {
         let dir = Scratch::new();
         let config = config(&dir.0);
-        let mut nix = Nix {
-            release: config.release_dir.clone(),
-            valid: true,
-        };
-        let mut gran = Gran {
-            replies: [output(text.into_bytes(), 0)].into(),
-            ..Gran::default()
-        };
-        let error = GranPublisher::new(&mut nix, &mut gran, &config)
-            .publish(Path::new("stage"), &closure())
-            .unwrap_err();
+        let mut gran = Gran::new([reply(text, 0)]);
+        let error = publish_with(&config, &mut gran, Call::First).unwrap_err();
         assert!(error.contains(reason), "{error:?}");
         assert_eq!(gran.calls.len(), 1);
     }
@@ -1033,8 +1183,11 @@ fn refused_publish_keeps_status_stderr_and_outcome_details() {
             .to_vec(),
     ] {
         let has_report = !stdout.is_empty();
-        let result = parse_report(&stdout, Some(7), &stderr, &call(&config)).unwrap_err();
-        assert!(result.ends_with(&format!(" (exit 7: {kept})")), "{result}");
+        let result = parse_report(&stdout, Some(7), &stderr, &config, Call::First).unwrap_err();
+        assert!(
+            result.ends_with(&format!(" (exit 7: {kept}). {UNKNOWN_LANDING}")),
+            "{result}"
+        );
         if has_report {
             assert!(result.contains("outcome=\"unresolved\""), "{result}");
             assert!(result.contains("diagnostic=\"connection lost\""), "{result}");
@@ -1052,12 +1205,12 @@ fn a_non_landed_outcome_is_never_reported_as_not_landed() {
         br#"{"schema_version":1,"outcome":"backend-error","diagnostic":"commit started","uncertain":true}"#,
         br#"{"schema_version":1,"outcome":"refused","diagnostic":"archived publication may still land","uncertain":false}"#,
     ] {
-        let error = parse_report(report, Some(0), b"", &call(&config)).unwrap_err();
+        let error = parse_report(report, Some(0), b"", &config, Call::First).unwrap_err();
         assert!(
             error.starts_with("gran publish: publication landing not confirmed"),
             "{error}"
         );
-        assert!(!error.contains("did not land"), "{error}");
+        assert!(error.ends_with(UNKNOWN_LANDING), "{error}");
     }
 }
 
@@ -1091,6 +1244,12 @@ exit 7"#;
         command_failure(status, &stderr),
         format!("exit 7: cause: {kept}")
     );
+}
+
+/// Makes the checked binary cache of `plan` in the new directory `dir`.
+fn new_release(dir: &Path, plan: &ClosurePlan) {
+    fs::create_dir(dir).unwrap();
+    checked_release(dir, plan);
 }
 
 #[track_caller]

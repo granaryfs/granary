@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use granary_artifact_distribution::nix_release::release::DESCRIPTOR_FILE;
 use granary_bench::nix_closure::path_info::{Entry, NarHash, ObjectInfo};
 use granary_bench::nix_closure::plan::plan;
-use granary_bench::nix_closure::preflight::{CommandOutput, Program};
+use granary_bench::nix_closure::preflight::{self, CommandOutput, Program};
 use granary_core::hash::GrainId;
 use nix::sys::signal::{Signal, raise};
 
@@ -20,9 +21,10 @@ use signing_seed::PUBLISHER;
 
 pub(super) const ROOT: &str = "/nix/store/00000000000000000000000000000000-root";
 mod run;
+pub(super) use run::repeat::pass_kill_point;
 pub(super) use run::{
     PUBLISH_EXIT_BY_SIGNAL, PUBLISH_EXIT_NONZERO, ReleaseFixture, assert_stopped_publish,
-    interrupted_publish, interrupted_publish_leak_suffix, unsuccessful_publish_error,
+    interrupted_publish, unsuccessful_publish_error,
 };
 
 const NIX_PUBLIC_KEY: &str = "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=";
@@ -30,7 +32,17 @@ const WITHHOLD_RECEIPT: &str = "publication must withhold its receipt";
 const ENDPOINT: &str = "https://localhost:8443";
 const PINS: [&str; 2] = ["sha256/abc", "sha256/def"];
 
+/// The arguments of a release without an authority.
 pub(super) fn flags() -> Vec<OsString> {
+    let mut args = common_flags();
+    args.extend(LEGACY.map(OsString::from));
+    args
+}
+
+const LEGACY: [&str; 2] = ["--publish-mode", "legacy-server"];
+
+/// The arguments that both routes need.
+fn common_flags() -> Vec<OsString> {
     [
         "--nix-bin",
         "/tools/nix",
@@ -78,8 +90,8 @@ fn cli_requires_explicit_values_and_accepts_repeated_flags() {
         (vec!["--volume", "second"], "duplicate --volume"),
         (vec!["--root"], "--root needs a value"),
         (
-            vec!["--publish-mode", "auto"],
-            "--publish-mode needs authority or legacy-server",
+            vec!["--publish-mode", "authority"],
+            "duplicate --publish-mode",
         ),
         (vec!["--writer-dir", "/writer"], "unknown release option"),
         (
@@ -146,13 +158,13 @@ const WRITER: [&str; 8] = [
 
 /// The common arguments followed by `extra`.
 fn flags_with(extra: &[&str]) -> Vec<OsString> {
-    let mut args = flags();
+    let mut args = common_flags();
     args.extend(extra.iter().map(OsString::from));
     args
 }
 
 #[test]
-fn cli_selects_the_route_and_keeps_todays_default() {
+fn cli_selects_the_route_and_defaults_to_the_authority() {
     let writer = || {
         PublishMode::Authority(AuthorityWriter {
             client_cert: "/keys/client.crt".into(),
@@ -162,12 +174,8 @@ fn cli_selects_the_route_and_keeps_todays_default() {
     };
     let two_keys = [&WRITER[..], &["--publisher-key", NEXT_PUBLISHER]].concat();
     for (extra, mode, keys) in [
-        (&[][..], PublishMode::LegacyServer, &[PUBLISHER][..]),
-        (
-            &["--publish-mode", "legacy-server"],
-            PublishMode::LegacyServer,
-            &[PUBLISHER],
-        ),
+        (&LEGACY[..], PublishMode::LegacyServer, &[PUBLISHER][..]),
+        (&WRITER[2..], writer(), &[PUBLISHER]),
         (&WRITER, writer(), &[PUBLISHER]),
         (&two_keys, writer(), &[PUBLISHER, NEXT_PUBLISHER]),
     ] {
@@ -190,10 +198,15 @@ fn cli_refuses_an_incomplete_writer_and_options_of_the_other_route() {
         writer.drain(missing..missing + 2);
         assert_eq!(
             Args::parse(flags_with(&writer)).unwrap_err(),
-            format!("{name} is required with --publish-mode authority. Nothing was published")
+            format!(
+                "{name} is required with --publish-mode authority, the default. Nothing was \
+                 published. Give this option, or --publish-mode legacy-server for a server \
+                 without an authority"
+            )
         );
+        let legacy = [&LEGACY[..], &WRITER[missing..missing + 2]].concat();
         assert_eq!(
-            Args::parse(flags_with(&WRITER[missing..missing + 2])).unwrap_err(),
+            Args::parse(flags_with(&legacy)).unwrap_err(),
             format!("{name} needs --publish-mode authority")
         );
     }
@@ -203,8 +216,12 @@ fn cli_refuses_an_incomplete_writer_and_options_of_the_other_route() {
             "--replace is not available with --publish-mode authority. Give --expect-root",
         ),
         (
-            vec!["--publisher-key", NEXT_PUBLISHER],
+            [&LEGACY[..], &["--publisher-key", NEXT_PUBLISHER]].concat(),
             "more than one --publisher-key needs --publish-mode authority",
+        ),
+        (
+            vec!["--publish-mode", "auto"],
+            "--publish-mode needs authority or legacy-server",
         ),
         (
             vec!["--publisher-key", "ed25519:00"],
@@ -264,10 +281,9 @@ fn cli_requires_an_existing_regular_seed_before_preflight() {
         *raw.get_mut(1).unwrap() = missing.as_os_str().into();
         *raw.get_mut(3).unwrap() = missing.as_os_str().into();
         *raw.get_mut(7).unwrap() = seed.as_os_str().into();
-        *raw.last_mut().unwrap() = output.as_os_str().into();
-        let error = Args::parse(raw)
-            .and_then(|args| run(args, &Interrupts::default(), native_hosts))
-            .unwrap_err();
+        let mut args = Args::parse(raw).unwrap();
+        args.output_dir.clone_from(&output);
+        let error = run(args, &Interrupts::default(), native_hosts).unwrap_err();
         (error, output.exists())
     });
     for (error, output_exists) in failures {
@@ -285,9 +301,8 @@ fn cli_refuses_an_unpinned_nix_client_before_creating_output() {
 
     let dir = Scratch::new();
     let scratch = dir.0.canonicalize().unwrap();
-    let seed = scratch.join("seed");
+    let seed = signing_seed::matching_seed(&scratch);
     let output = scratch.join("output");
-    fs::File::create(&seed).unwrap();
     for client in ["nix", "nix-store"] {
         fs::OpenOptions::new()
             .write(true)
@@ -302,10 +317,9 @@ fn cli_refuses_an_unpinned_nix_client_before_creating_output() {
     let mut raw = flags();
     *raw.get_mut(1).unwrap() = scratch.as_os_str().into();
     *raw.get_mut(7).unwrap() = seed.as_os_str().into();
-    *raw.last_mut().unwrap() = output.as_os_str().into();
-    let error = Args::parse(raw)
-        .and_then(|args| run(args, &Interrupts::default(), native_hosts))
-        .unwrap_err();
+    let mut args = Args::parse(raw).unwrap();
+    args.output_dir.clone_from(&output);
+    let error = run(args, &Interrupts::default(), native_hosts).unwrap_err();
     assert_eq!(
         error,
         format!(
@@ -316,7 +330,13 @@ fn cli_refuses_an_unpinned_nix_client_before_creating_output() {
     assert_absent(&output);
 }
 
-pub(super) fn landing() -> Published {
+/// A closure and the version it landed as.
+pub(super) struct Landing {
+    plan: ClosurePlan,
+    pub(super) receipt: PublicationReceipt,
+}
+
+pub(super) fn landing() -> Landing {
     let name = StoreBasename::from_store_path(ROOT).unwrap();
     let plan = plan(
         std::slice::from_ref(&name),
@@ -336,25 +356,17 @@ pub(super) fn landing() -> Published {
         seq: 3,
         root: GrainId::of(b"signed root"),
     };
-    Published {
-        plan,
-        staged: Vec::new(),
-        receipt,
-    }
+    Landing { plan, receipt }
 }
 
 #[test]
-fn report_has_receipt_fields_and_cleanup_details() {
-    let Published { plan, receipt, .. } = landing();
-    let leaks = vec![LeakedRoot {
-        link: PathBuf::from("/scratch/link"),
-        why: "permission denied".into(),
-    }];
+fn report_has_receipt_fields_and_no_leaked_root() {
+    let Landing { plan, receipt } = landing();
     let publication = Publication {
         manifest_root: GrainId::of(b"manifest root"),
         id: Some([0xab; 16]),
     };
-    let json = report_json(&plan, &receipt, publication, PUBLISHER, &leaks);
+    let json = report_json(&plan, &receipt, publication, PUBLISHER);
     assert_eq!(
         json.get("manifest_root"),
         Some(&Json::s(publication.manifest_root.to_string()))
@@ -362,13 +374,7 @@ fn report_has_receipt_fields_and_cleanup_details() {
     assert_eq!(json.get("publication_id"), Some(&Json::s("ab".repeat(16))));
     assert_eq!(json.get("object_count"), Some(&Json::UInt(1)));
     assert_eq!(json.get("total_nar_bytes"), Some(&Json::UInt(42)));
-    assert_eq!(
-        json.get("leaked_roots")
-            .and_then(Json::items)
-            .unwrap()
-            .len(),
-        1
-    );
+    assert_eq!(json.get("leaked_roots"), Some(&Json::Arr(Vec::new())));
     let fields = json.get("receipt_fields").unwrap();
     assert_eq!(fields.get("volume"), Some(&Json::s("release")));
     assert_eq!(fields.get("sequence"), Some(&Json::UInt(3)));
@@ -391,6 +397,11 @@ fn cli_refuses_different_public_keys_with_the_same_signer_name() {
     assert!(error.contains("cache.nixos.org-1"), "{error}");
 }
 
+/// Opens a run folder and returns its path.
+fn open_folder(path: &Path) -> Result<PathBuf, String> {
+    RunFolder::open(path).map(|folder| folder.path().to_owned())
+}
+
 #[test]
 fn output_ancestors_others_can_rename_are_refused() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -401,7 +412,7 @@ fn output_ancestors_others_can_rename_are_refused() {
     let open = base.join("open");
     fs::create_dir(&open).unwrap();
     fs::set_permissions(&open, fs::Permissions::from_mode(0o777)).unwrap();
-    let error = create_protected_output(&open.join("out")).unwrap_err();
+    let error = open_folder(&open.join("out")).unwrap_err();
     assert!(
         error.contains("not writable by others unless sticky"),
         "{error}"
@@ -413,7 +424,7 @@ fn output_ancestors_others_can_rename_are_refused() {
 
     // A sticky world-writable directory, like /tmp, is accepted.
     fs::set_permissions(&open, fs::Permissions::from_mode(0o1777)).unwrap();
-    let sticky = create_protected_output(&open.join("out")).unwrap();
+    let sticky = open_folder(&open.join("out")).unwrap();
     assert_eq!(sticky, open.join("out"));
 
     // A symlink in the argument resolves to the canonical directory.
@@ -421,12 +432,22 @@ fn output_ancestors_others_can_rename_are_refused() {
     fs::create_dir(&private).unwrap();
     fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
     std::os::unix::fs::symlink(&private, base.join("link")).unwrap();
-    let resolved = create_protected_output(&base.join("link").join("out")).unwrap();
+    let resolved = open_folder(&base.join("link").join("out")).unwrap();
     assert_eq!(resolved, private.join("out"));
 }
 
+/// An output directory and what to do with it.
+type AtStopCheck = (PathBuf, fn(PathBuf));
+
 thread_local! {
     static FAIL_SYNC_AT: std::cell::Cell<Option<PathBuf>> = const { std::cell::Cell::new(None) };
+    /// This many syncs at that path succeed before the one that fails.
+    static SYNCS_BEFORE_FAILURE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Read once in place of the mounts of this process.
+    pub(super) static MOUNT_TABLE: std::cell::Cell<Option<Vec<u8>>> = const { std::cell::Cell::new(None) };
+    /// Called once for this output directory at the last stop check before the
+    /// state says `publishing`.
+    pub(super) static AT_LAST_STOP_CHECK: std::cell::Cell<Option<AtStopCheck>> = const { std::cell::Cell::new(None) };
     static STOP_AT_VALIDATION: std::cell::Cell<Option<PathBuf>> = const { std::cell::Cell::new(None) };
     static STOP_AT_RENAME: std::cell::Cell<Option<StopAtRename>> = const { std::cell::Cell::new(None) };
     pub(super) static STOP_AFTER_RECEIPT_CLAIM: std::cell::Cell<Option<Signal>> = const { std::cell::Cell::new(None) };
@@ -434,8 +455,14 @@ thread_local! {
 
 /// Fails the next sync at the selected receipt or directory path.
 pub(super) fn before_receipt_sync(path: &Path) -> io::Result<()> {
+    pass_kill_point();
     let selected = FAIL_SYNC_AT.take();
     if selected.as_deref() == Some(path) {
+        if let Some(rest) = SYNCS_BEFORE_FAILURE.get().checked_sub(1) {
+            SYNCS_BEFORE_FAILURE.set(rest);
+            FAIL_SYNC_AT.set(selected);
+            return Ok(());
+        }
         return Err(io::Error::other("injected sync failure"));
     }
     FAIL_SYNC_AT.set(selected);
@@ -448,7 +475,7 @@ fn sync_failure_for_output_parent_is_reported_after_creation() {
     let parent = dir.0.canonicalize().unwrap();
     let out = parent.join("out");
     FAIL_SYNC_AT.set(Some(parent));
-    let result = create_protected_output(&out);
+    let result = open_folder(&out);
     assert!(
         matches!(result, Err(ref error) if error.contains("injected sync failure")),
         "{result:?}"
@@ -463,12 +490,12 @@ fn sync_failure_for_receipt_bytes_prevents_the_completion_claim() {
     let landed = landing();
     let interrupts = Interrupts::default();
     FAIL_SYNC_AT.set(Some(temp.clone()));
-    let result = write_test_receipt(&dir.0, &landed, &[], &interrupts, || Ok(None));
+    let result = write_test_receipt(&dir.0, &landed, &interrupts, || Ok(None));
     assert!(
         matches!(result, Err(ref error) if error.contains("report write failed: injected sync failure")),
         "{result:?}"
     );
-    assert_receipt(&temp, &landed, &[]);
+    assert_receipt(&temp, &landed);
     assert_absent(&dir.0.join("report.json"));
     assert!(
         interrupts.claim_completion(),
@@ -481,13 +508,13 @@ fn sync_failure_for_receipt_directory_is_reported_after_rename() {
     let dir = Scratch::new();
     let landed = landing();
     FAIL_SYNC_AT.set(Some(dir.0.clone()));
-    let result = write_test_receipt(&dir.0, &landed, &[], &Interrupts::default(), || Ok(None));
+    let result = write_test_receipt(&dir.0, &landed, &Interrupts::default(), || Ok(None));
     assert!(
         matches!(result, Err(ref error) if error.contains("report write failed: injected sync failure")),
         "{result:?}"
     );
     assert_absent(&dir.0.join(TEMP_RECEIPT_FILE));
-    assert_receipt(&dir.0.join("report.json"), &landed, &[]);
+    assert_receipt(&dir.0.join("report.json"), &landed);
 }
 
 enum StopAtRename {
@@ -496,14 +523,24 @@ enum StopAtRename {
 }
 
 pub(super) fn nix_stop_checked(interrupts: &Interrupts) {
+    if let Some((out, act)) = AT_LAST_STOP_CHECK.take() {
+        // `path-info.json` is the last file before that check.
+        if out.join("path-info.json").exists() {
+            act(out);
+        } else {
+            AT_LAST_STOP_CHECK.set(Some((out, act)));
+        }
+    }
     STOP_AT_VALIDATION.with(|slot| {
-        let descriptor = slot.take();
-        if descriptor.as_deref().is_some_and(Path::is_file) {
-            // The publisher sampled its last Nix stop check. Let it finish
-            // validation before the gran host gets the next stop check.
+        let out = slot.take();
+        let copied = |out: &PathBuf| run::attempt(out).join("release").join(DESCRIPTOR_FILE);
+        if out.as_ref().is_some_and(|out| copied(out).is_file()) {
+            // The publisher sampled its last stop check of the preparation. Let
+            // it finish validation. The check just before the state says
+            // `publishing` comes next and gets the stop.
             interrupts.record_stop(nix::libc::SIGTERM);
         } else {
-            slot.set(descriptor);
+            slot.set(out);
         }
     });
 }
@@ -530,47 +567,37 @@ pub(super) fn receipt_claimed(temp: &Path) {
 fn stop_before_verification_withholds_receipt_without_starting_mount() {
     let interrupts = Interrupts::default();
     interrupts.record_stop(nix::libc::SIGINT);
-    let error = interrupted_receipt_error(&interrupts, &[], WITHHOLD_RECEIPT);
+    let error = interrupted_receipt_error(&interrupts, WITHHOLD_RECEIPT);
     assert_eq!(error, format!("{}: stop requested", expected_landing()));
 }
 
 #[test]
 fn stop_during_verification_finishes_it_and_withholds_receipt() {
-    for (leaked, suffix) in leak_cases() {
-        let dir = Scratch::new();
-        let temp = dir.0.join("report.json.tmp");
-        fs::create_dir(&temp).unwrap();
-        let interrupts = Interrupts::default();
-        let error = write_test_receipt(&dir.0, &landing(), &leaked, &interrupts, || {
-            interrupts.record_stop(nix::libc::SIGTERM);
-            Ok(None)
-        })
-        .expect_err(WITHHOLD_RECEIPT);
-        assert_eq!(
-            error,
-            format!("{}: stop requested{suffix}", expected_landing())
-        );
-        assert_absent(&dir.0.join("report.json"));
-        assert!(temp.is_dir());
-    }
+    let dir = Scratch::new();
+    let temp = dir.0.join("report.json.tmp");
+    fs::create_dir(&temp).unwrap();
+    let interrupts = Interrupts::default();
+    let error = write_test_receipt(&dir.0, &landing(), &interrupts, || {
+        interrupts.record_stop(nix::libc::SIGTERM);
+        Ok(None)
+    })
+    .expect_err(WITHHOLD_RECEIPT);
+    assert_eq!(error, format!("{}: stop requested", expected_landing()));
+    assert_absent(&dir.0.join("report.json"));
+    assert!(temp.is_dir());
 }
 
 #[test]
 fn stop_after_receipt_write_wins_against_the_rename() {
-    for (leaked, suffix) in leak_cases() {
-        let interrupts = Interrupts::default();
-        STOP_AT_RENAME.set(Some(StopAtRename::Prepared));
-        let error = refused_receipt(&interrupts, &leaked, WITHHOLD_RECEIPT, || Ok(None));
-        assert!(
-            STOP_AT_RENAME.take().is_none(),
-            "receipt stop hook did not fire"
-        );
-        assert_eq!(interrupts.signal(), nix::libc::SIGTERM);
-        assert_eq!(
-            error,
-            format!("{}: stop requested{suffix}", expected_landing())
-        );
-    }
+    let interrupts = Interrupts::default();
+    STOP_AT_RENAME.set(Some(StopAtRename::Prepared));
+    let error = refused_receipt(&interrupts, WITHHOLD_RECEIPT, || Ok(None));
+    assert!(
+        STOP_AT_RENAME.take().is_none(),
+        "receipt stop hook did not fire"
+    );
+    assert_eq!(interrupts.signal(), nix::libc::SIGTERM);
+    assert_eq!(error, format!("{}: stop requested", expected_landing()));
 }
 
 #[test]
@@ -580,7 +607,7 @@ fn stopped_receipt_reports_temp_cleanup_failure() {
     let interrupts = Interrupts::default();
     STOP_AT_RENAME.set(Some(StopAtRename::BlockCleanup));
 
-    let error = write_test_receipt(&dir.0, &landing(), &[], &interrupts, || Ok(None))
+    let error = write_test_receipt(&dir.0, &landing(), &interrupts, || Ok(None))
         .expect_err(WITHHOLD_RECEIPT);
 
     assert_eq!(interrupts.signal(), nix::libc::SIGTERM);
@@ -598,126 +625,71 @@ fn stopped_receipt_reports_temp_cleanup_failure() {
 
 #[test]
 fn verification_failure_withholds_receipt() {
-    for (leaked, suffix) in leak_cases() {
-        let error = refused_receipt(&Interrupts::default(), &leaked, WITHHOLD_RECEIPT, || {
-            Err("mounted tree mismatch".into())
-        });
-        assert_eq!(
-            error,
-            format!(
-                "{} but mounted verification failed: mounted tree mismatch{suffix}",
-                expected_landing()
-            )
-        );
-    }
+    let error = refused_receipt(&Interrupts::default(), WITHHOLD_RECEIPT, || {
+        Err("mounted tree mismatch".into())
+    });
+    assert_eq!(
+        error,
+        format!(
+            "{} but mounted verification failed: mounted tree mismatch",
+            expected_landing()
+        )
+    );
 }
 
 #[test]
 fn verification_cleanup_failure_withholds_receipt() {
-    for (leaked, suffix) in leak_cases() {
-        let error = refused_receipt(&Interrupts::default(), &leaked, WITHHOLD_RECEIPT, || {
-            Ok(Some("could not remove verification directory".into()))
-        });
-        assert_eq!(
-            error,
-            format!(
-                "{} and was verified on a pinned mount, but cleanup failed: could not remove verification directory{suffix}",
-                expected_landing()
-            )
-        );
-    }
+    let error = refused_receipt(&Interrupts::default(), WITHHOLD_RECEIPT, || {
+        Ok(Some("could not remove verification directory".into()))
+    });
+    assert_eq!(
+        error,
+        format!(
+            "{} and was verified on a pinned mount, but cleanup failed: could not remove verification directory",
+            expected_landing()
+        )
+    );
 }
 
 #[test]
-fn receipt_temp_write_failure_reports_the_landing_and_leaks() {
-    for (leaked, suffix) in leak_cases() {
-        let dir = Scratch::new();
-        let out = dir.0.join("missing-output");
-        let error = write_test_receipt(&out, &landing(), &leaked, &Interrupts::default(), || {
-            Ok(None)
-        })
-        .unwrap_err();
-        let cause = io::Error::from_raw_os_error(nix::libc::ENOENT);
-        assert_eq!(
-            error,
-            format!(
-                "{} but report write failed: {cause}{suffix}",
-                expected_landing()
-            )
-        );
-        assert_no_receipt(&out);
-    }
+fn receipt_temp_write_failure_reports_the_landing() {
+    let dir = Scratch::new();
+    let out = dir.0.join("missing-output");
+    let error =
+        write_test_receipt(&out, &landing(), &Interrupts::default(), || Ok(None)).unwrap_err();
+    let cause = io::Error::from_raw_os_error(nix::libc::ENOENT);
+    assert_eq!(
+        error,
+        format!("{} but report write failed: {cause}", expected_landing())
+    );
+    assert_no_receipt(&out);
 }
 
 #[test]
 fn receipt_rename_failure_leaves_only_the_prepared_receipt_file() {
-    for (leaked, suffix) in leak_cases() {
-        let dir = Scratch::new();
-        let blocked = dir.0.join("report.json");
-        fs::create_dir(&blocked).unwrap();
-        let landed = landing();
-        let error = write_test_receipt(&dir.0, &landed, &leaked, &Interrupts::default(), || {
-            Ok(None)
-        })
-        .unwrap_err();
-        let cause = io::Error::from_raw_os_error(nix::libc::EISDIR);
-        assert_eq!(
-            error,
-            format!(
-                "{} but report write failed: {cause}{suffix}",
-                expected_landing()
-            )
-        );
-        assert!(blocked.is_dir());
-        assert_receipt(&dir.0.join("report.json.tmp"), &landed, &leaked);
-    }
+    let dir = Scratch::new();
+    let blocked = dir.0.join("report.json");
+    fs::create_dir(&blocked).unwrap();
+    let landed = landing();
+    let error =
+        write_test_receipt(&dir.0, &landed, &Interrupts::default(), || Ok(None)).unwrap_err();
+    let cause = io::Error::from_raw_os_error(nix::libc::EISDIR);
+    assert_eq!(
+        error,
+        format!("{} but report write failed: {cause}", expected_landing())
+    );
+    assert!(blocked.is_dir());
+    assert_receipt(&dir.0.join("report.json.tmp"), &landed);
 }
 
 #[test]
-fn receipt_records_the_landing_and_leaks_after_successful_verification() {
-    for (leaked, suffix) in leak_cases() {
-        let dir = Scratch::new();
-        let landed = landing();
-        let result = write_test_receipt(&dir.0, &landed, &leaked, &Interrupts::default(), || {
-            Ok(None)
-        });
-        if leaked.is_empty() {
-            assert_eq!(result, Ok(()));
-        } else {
-            assert_eq!(
-                result,
-                Err(format!(
-                    "{} and was verified on a pinned mount, but cleanup failed{suffix}",
-                    expected_landing()
-                ))
-            );
-        }
-        assert_receipt(&dir.0.join("report.json"), &landed, &leaked);
-        assert_absent(&dir.0.join("report.json.tmp"));
-    }
-}
-
-fn leak_cases() -> [(Vec<LeakedRoot>, &'static str); 2] {
-    [
-        (Vec::new(), ""),
-        (
-            vec![
-                LeakedRoot {
-                    link: "/scratch/roots/a.gc".into(),
-                    why: "permission denied".into(),
-                },
-                LeakedRoot {
-                    link: "/scratch/roots/b.gc".into(),
-                    why: "read-only file system".into(),
-                },
-            ],
-            concat!(
-                ". 2 leaked GC root link(s) or directories: [",
-                "LeakedRoot { link: \"/scratch/roots/a.gc\", why: \"permission denied\" }, ",
-                "LeakedRoot { link: \"/scratch/roots/b.gc\", why: \"read-only file system\" }]"
-            ),
-        ),
-    ]
+fn receipt_records_the_landing_after_successful_verification() {
+    let dir = Scratch::new();
+    let landed = landing();
+    let result = write_test_receipt(&dir.0, &landed, &Interrupts::default(), || Ok(None));
+    assert_eq!(result, Ok(()));
+    assert_receipt(&dir.0.join("report.json"), &landed);
+    assert_absent(&dir.0.join("report.json.tmp"));
 }
 
 pub(super) fn expected_landing() -> String {
@@ -725,21 +697,14 @@ pub(super) fn expected_landing() -> String {
 }
 
 #[track_caller]
-pub(super) fn assert_receipt(path: &Path, landed: &Published, leaked: &[LeakedRoot]) {
+pub(super) fn assert_receipt(path: &Path, landed: &Landing) {
     let bytes = fs::read(path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
     let report: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(report["object_count"], 1);
     assert_eq!(report["total_nar_bytes"], 42);
     assert_eq!(report["seq"], landed.receipt.seq);
     assert_receipt_fields(&report, &landed.receipt, PUBLISHER, &scripted_manifest());
-    let entries = report["leaked_roots"].as_array().unwrap();
-    assert_eq!(entries.len(), leaked.len());
-    for (entry, leak) in entries.iter().zip(leaked) {
-        assert_eq!(
-            entry,
-            &serde_json::json!({ "link": leak.link, "why": leak.why })
-        );
-    }
+    assert_eq!(report["leaked_roots"], serde_json::json!([]));
 }
 
 #[track_caller]
@@ -784,76 +749,40 @@ pub(super) fn assert_no_receipt(out: &Path) {
 }
 
 #[track_caller]
-pub(super) fn interrupted_receipt_error(
-    interrupts: &Interrupts,
-    leaked_roots: &[LeakedRoot],
-    message: &str,
-) -> String {
-    refused_receipt(interrupts, leaked_roots, message, || {
-        panic!("mount started after stop")
-    })
+pub(super) fn interrupted_receipt_error(interrupts: &Interrupts, message: &str) -> String {
+    refused_receipt(interrupts, message, || panic!("mount started after stop"))
 }
 
 #[track_caller]
 fn refused_receipt(
     interrupts: &Interrupts,
-    leaked_roots: &[LeakedRoot],
     message: &str,
     verify: impl FnOnce() -> Result<Option<String>, String>,
 ) -> String {
     let dir = Scratch::new();
-    let error = write_test_receipt(&dir.0, &landing(), leaked_roots, interrupts, verify)
-        .expect_err(message);
+    let error = write_test_receipt(&dir.0, &landing(), interrupts, verify).expect_err(message);
     assert_no_receipt(&dir.0);
     error
 }
 
 pub(super) fn write_test_receipt(
     out: &Path,
-    landed: &Published,
-    leaked_roots: &[LeakedRoot],
+    landed: &Landing,
     interrupts: &Interrupts,
     verify: impl FnOnce() -> Result<Option<String>, String>,
 ) -> Result<(), String> {
     verify_and_write_receipt(
         out,
-        landed,
+        &landed.plan,
+        &landed.receipt,
         Publication {
             manifest_root: GrainId::of(b"manifest root"),
             id: None,
         },
         PUBLISHER,
-        leaked_roots,
         interrupts,
         verify,
     )
-}
-
-#[test]
-fn interrupted_landing_names_every_leftover_root() {
-    let dir = Scratch::new();
-    let leaks_to_report: Vec<_> = (0..granary_bench::nix_closure::MAX_DIAGNOSTICS + 2)
-        .map(|index| {
-            let link = dir.0.join(format!("link-{index}.gc"));
-            fs::create_dir(&link).unwrap();
-            let error = preflight::remove_root_link(&link).unwrap_err();
-            LeakedRoot {
-                link,
-                why: error.to_string(),
-            }
-        })
-        .collect();
-    let interrupts = Interrupts::default();
-    interrupts.record_stop(nix::libc::SIGTERM);
-    let diagnostic = interrupted_receipt_error(&interrupts, &leaks_to_report, WITHHOLD_RECEIPT);
-    assert_eq!(
-        diagnostic,
-        format!(
-            "{}: stop requested. {} leaked GC root link(s) or directories: {leaks_to_report:?}",
-            expected_landing(),
-            leaks_to_report.len()
-        )
-    );
 }
 
 #[derive(Default)]
@@ -974,10 +903,6 @@ impl GranHost for StopBeforeSpawn<'_> {
     ) -> Result<StreamOutput<T>, StreamError> {
         self.0.record_stop(nix::libc::SIGTERM);
         GranProcess::new("/bin/sh".into()).read_stdout(args, read)
-    }
-
-    fn executable(&self) -> &Path {
-        Path::new("/bin/sh")
     }
 }
 

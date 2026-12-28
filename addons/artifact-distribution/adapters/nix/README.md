@@ -26,12 +26,12 @@ profile switch or an in-place upgrade cannot change the client during a run.
 
 ### Publish through a publication authority
 
-A publication authority checks who writes. You need a client certificate that is
-[enrolled](../../../../docs/operating-enrollment.md) at the authority, and a signing
-seed whose public key the authority trusts for the volume.
+This is the default. A publication authority checks who writes. You need a client
+certificate that is [enrolled](../../../../docs/operating-enrollment.md) at the
+authority, and a signing seed whose public key the authority trusts for the volume.
 
 ```sh
-granary-artifact-nix-release --publish-mode authority \
+granary-artifact-nix-release \
     --nix-bin /nix/store/HASH-nix-2.34.6/bin --gran /usr/bin/gran \
     --volume tools --endpoint https://granary.example.org:8443 --pin sha256/PIN \
     --client-cert /keys/client.crt --client-key /keys/client.key --credential-context team \
@@ -48,32 +48,73 @@ the version that the release replaces, and the new key belongs to `--key-seed`. 
 receipt and the mount check use the key of `--key-seed`. Follow the order in
 [Using publisher keys during rotation](../../../../docs/client-publication-configuration.md#using-publisher-keys-during-rotation).
 
-**This route is not the default yet, because an interrupted run cannot be repeated.**
-If the tool stops after `gran publish` started, there may be a release without a
-receipt. Keep the output directory in that case: its `store` directory has the only
-record that can finish this publication.
+### If a run stops
 
-When a message says `The release may have landed`, do not start again yet:
+Repeat the same command with the same `--output-dir`. This is right after a stop, a lost
+connection or a power cut, and after a message with `The release may have landed`, unless
+that message says that nothing can show whether it did. The repeat asks the authority about
+this one publication and finishes it. If it cannot find out what landed, for example
+because `store/` is gone, the message says so. It never publishes a second version.
 
-- **If it prints a whole command with `--recover`:** run that command. It reports or
-  continues this one publication and never begins another one.
-- **If it prints `gran publish OUT/store OUT/release VOLUME --recover ID`:** a path or
-  value of this run has a character that cannot be shown on one line. Run the `gran` of
-  this run in this form. `OUT` is the full path of the output directory, without links
-  and without `..`. Add `--publish-mode`, `--client-cert`, `--client-key`,
-  `--credential-context`, `--key-seed`, every `--publisher-key`, `--endpoint` and every
-  `--pin` with the values of this run. Leave out all other options of the release tool.
-- **If it names no publication:** the tool does not know the ID. Look at the `store`
-  directory and at `publish.stdout` in the output directory first. Do not run
-  `gran publish` without `--recover`, because that can begin another publication.
+The output directory has the state of the run:
 
-If you gave the release tool relative paths, run either command in the same folder as
-the tool.
+| File or directory | What it has |
+|---|---|
+| `run.json` | How far the run came, and the values that a repeat must have |
+| `path-info.json`, `release/` | The closure and the checked binary cache |
+| `store/` | The record of `gran` about the publication, removed at the end |
+| `publish.stdout` | The last report of `gran publish` |
+| `report.json` | The receipt. It ends the run |
+| `lock`, `attempt-*` | The lock of a running call, and temporary files that a repeat removes |
+
+- **Before `run.json` says `publishing`** a repeat copies and checks the closure again. If
+  the closure changed, it refuses, and you start again with a new `--output-dir`. The tool
+  writes `publishing` just before it starts `gran publish`.
+- **After that** a repeat does not need Nix or the store paths any more. If an earlier call
+  learned the ID of the publication, the repeat asks `gran` for exactly this one.
+- **After the receipt** a repeat publishes nothing, prints the version and the path of the
+  receipt, and exits 0.
+
+A repeat must have the same closure, volume, server, pins, credential context, keys and
+starting version. If a value differs, the message names it and nothing changes. The order
+of keys and pins does not matter. You can give another client certificate, and move the
+files of the certificate and the seed.
+
+Never delete `store/` or `run.json` while you do not know whether the release landed. If
+`store/` is gone, the tool cannot find out, and it does not begin again. Then look at the
+newest version of the volume. If it is this release, it landed. Another newest version does
+not prove that this release did not land: a later release can have replaced it. A new run
+with a new `--output-dir` can then publish it a second time.
+
+The same is true if a repeat says that the store has a finished publication, but `gran`
+refused. One cause is a later version by a key that this run does not trust. The release has
+most likely landed, but the tool cannot check it and writes no receipt.
+
+Do not move the directory or replace its `lock` during a run. Only one call can work in
+an output directory. A second one stops at once. If a `gran` of an earlier call still
+runs, the repeat says that the store is in use: repeat again when it has ended. If a
+GranaryFS mount of an earlier check is still there, the message gives the `gran umount`
+command for it. A mount that the tool cannot identify is only named.
+
+These promises are tested with calls of this tool that are killed at marked points: at each
+command of Nix except `nix-store --dump` and `--restore`, each write of the state and the
+receipt, each sync of a directory, a scripted check of the mount, and the removal of an
+attempt, of an older release and of the store. There is no such point at the sync of a single
+release file, or at the removal of a GC root or of an empty cache directory of Nix. The
+promises were not tested with a power cut. For that case the tool syncs each file and its
+directory before the next step uses it.
+
+**To replace a server certificate**, give the pins of the old and the new certificate from
+the start of the run, because a repeat must have the same pins.
+
+### If nothing was published
 
 When a message says `nothing was published`, it also gives the reason and what to do.
 The reason can be an answer of the server, or an error on this machine that stopped
 the publication before the server decided, such as a wrong option or a key file that
-others can read. These are the usual ones:
+others can read. After an error on this machine you correct the cause and repeat the same
+command. After an answer of the server you start again with a new `--output-dir`. These are
+the usual ones:
 
 | The message has | What to do |
 |---|---|
@@ -82,8 +123,8 @@ others can read. These are the usual ones:
 | `server_answer="not-enrolled"`, or `status 403` for an upload | Enroll the client certificate, or use one that was not revoked. |
 | `Its newest version is` or `has moved on to` | Build the release on the newest version and name that version with `--expect-root`. |
 
-Each of these can also come with `The release may have landed`. Then follow the list
-above instead.
+Each of these can also come with `The release may have landed`. Then repeat the same
+command first, unless the message says that nothing can show whether it did.
 
 The authority reads at most 1 GiB from its store, and unpacks at most 4 GiB, to decide
 about one publication. This is not a limit on the size of the closure: the store holds
@@ -93,11 +134,17 @@ compressed data, and the checks of folders count too. Issues
 
 ### Publish without an authority
 
-Without `--publish-mode`, or with `--publish-mode legacy-server`, nothing checks who
+With `--publish-mode legacy-server`, nothing checks who
 writes. The server must run without an authority and allow unauthenticated writes, so
 every client that can reach it can write every volume. Use this only on a loopback or
-otherwise trusted network. This route takes one `--publisher-key` and no client
-certificate.
+otherwise trusted network, for a release above the limits of the authority. This route
+takes one `--publisher-key` and no client certificate, and the tool prints a warning.
+
+Without an authority, nothing keeps a record of the publication. If a run stops after the
+submission, or the answer is lost, the tool says that the release may have landed. A
+repeat then publishes nothing and refuses. Look at the newest version of the volume before
+you publish again with a new `--output-dir`. If it is another version, this release can
+still have landed before it.
 
 ### Say which version the release replaces
 
@@ -109,7 +156,7 @@ is not as stated. It needs a gran that has this option; an older one stops with 
 usage error.
 
 Without an authority, you can give `--replace` instead, to replace the newest version
-whatever it holds. With `--publish-mode authority` the tool refuses `--replace`.
+whatever it holds. With an authority the tool refuses `--replace`.
 
 ### What the tool checks
 
@@ -144,20 +191,19 @@ the authority route, one publication ID and the version that this release
 replaced, and leave no doubt. `report.json` has the ID as `publication_id`. It is
 `null` without an authority.
 
-Each run has its own `gran` store, the `store` directory in the output directory.
-The tool makes it, and `gran` keeps a copy of the release there. With an authority,
-`gran` also keeps the record of the publication there. The tool removes the store after
-the verification, the written receipt and the removal of the GC roots. Some errors come
-before the store is made. After a later error it can still be there, also when
-`report.json` is written but a GC root could not be removed.
+Each run has its own `gran` store, the `store` directory in the output directory. The
+tool makes it before the submission, and `gran` keeps a copy of the release there and, with an
+authority, the record of the publication. The tool removes the store after the
+verification and the written receipt.
 
 The first SIGINT or SIGTERM handler to record a stop requests a graceful exit.
 The publisher waits for its current child to exit. A stop recorded before the
 pre-start check prevents `gran publish` from starting. Once that check passes,
 the child can start and run to completion even if a stop is recorded. Mounted
 verification can likewise start and run to completion once its stop check passes.
-The publisher attempts to remove every GC root it created and exits 130 for a
-recorded SIGINT or 143 for a recorded SIGTERM. On interruption, the publisher
+The publisher exits 130 for a recorded SIGINT or 143 for a recorded SIGTERM.
+It holds GC roots during the dry run, the staging and the copy of the closure, and releases
+all of them before `gran publish` starts. If it cannot remove one, it stops there and publishes nothing. On interruption, the publisher
 reports the landed volume, sequence, and root on stderr if `gran publish` exited
 successfully and its report passed validation. A stop that wins the completion
 claim withholds `report.json`. A stop first recorded during final process exit
@@ -171,11 +217,10 @@ other PIDs, it restores that signal's default action and re-raises it, using
 the same exit status if either operation fails. Concurrent handlers can record
 and observe a stop in a different order from delivery. Repeated sends of the
 same signal can coalesce while it is pending.
-Termination can skip GC root cleanup. The publisher can wait
+Termination can skip GC root cleanup. Then the links are in an `attempt-` directory of the
+output directory, and a repeat removes them. The publisher can wait
 indefinitely for a child that does not exit. Cleanup names each root link it
-failed to remove and leaves the enclosing invocation directory in place if
-any link removal fails. If all link removals succeed, cleanup attempts to
-remove the invocation directory and reports that path if directory removal fails.
+failed to remove.
 
 The threat model includes an untrusted or equivocating server, racing or
 crashed writers, accidental concurrent changes to the release directory or

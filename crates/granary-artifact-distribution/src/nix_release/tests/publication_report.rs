@@ -47,6 +47,6 @@ pub(crate) fn unlanded_report(
     );
     let diagnostic = diagnostic.map_or_else(|| "null".to_owned(), |text| format!("\"{text}\""));
     format!(
-        "{{\"schema_version\":1,\"route\":\"authority\",\"volume\":\"{volume}\",\"publication_id\":null,\"outcome\":\"{outcome}\",\"uncertain\":{uncertain},\"routing_evidence\":{{\"status\":200,\"token\":null,\"kind\":\"observed\"}},\"response\":{response},\"diagnostic\":{diagnostic},\"completion\":null}}\n"
+        "{{\"schema_version\":1,\"route\":\"authority\",\"volume\":\"{volume}\",\"publication_id\":null,\"outcome\":\"{outcome}\",\"retention\":\"none\",\"uncertain\":{uncertain},\"routing_evidence\":{{\"status\":200,\"token\":null,\"kind\":\"observed\"}},\"response\":{response},\"diagnostic\":{diagnostic},\"completion\":null}}\n"
     )
 }

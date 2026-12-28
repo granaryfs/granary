@@ -2,10 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Releases through a real publication authority, with a real `gran` and a
-//! real mount. Two things are scripted: Nix, and in the last release a wrapper
-//! that runs the real `gran` and changes its report. The test needs Linux with FUSE, `openssl`
-//! and a temporary directory that only its owner can write, on every level:
-//! `gran` refuses a signing seed below a shared directory such as `/tmp`.
+//! real mount. Nix is scripted. In some releases a wrapper runs the real `gran`:
+//! it is killed before it reports, leaves its `gran` running, or writes down
+//! the calls. One test changes the saved record of a real `gran`, and one
+//! removes it. The tests need Linux
+//! with FUSE, `openssl` and a temporary directory that only its owner can
+//! write, on every level: `gran` refuses a signing seed below a shared
+//! directory such as `/tmp`.
 //! Set `GRANARY_GRAN` and `GRANARY_SERVER` to the two built programs.
 //!
 //! ```sh
@@ -21,6 +24,11 @@ use std::process::{Child, Stdio};
 use aws_lc_rs::digest::{SHA256, digest};
 use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair as _};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+use granary_artifact_distribution::nix_release::gran_publish::{MountHost, verify_mounted_release};
+use granary_core::retained_submission::{self, Phase, Probe, ProbeReason, Role, Submission};
+use nix::sys::signal::kill;
+use nix::unistd::Pid;
 
 use super::*;
 
@@ -195,6 +203,13 @@ impl Venue {
         route: &[&str],
         start: &str,
     ) -> (ReleaseFixture, Result<PublicationReceipt, String>) {
+        let fixture = self.fixture(name, seed);
+        let result = self.call(&fixture, seed, route, start, verify_on_host);
+        (fixture, result)
+    }
+
+    /// Prepares a release in the new directory `name`, signed with `seed`.
+    fn fixture(&self, name: &str, seed: u8) -> ReleaseFixture {
         let dir = self.setup.dir.join(name);
         create_private_dir(&dir).unwrap();
         let mut fixture = ReleaseFixture::new(&dir, "");
@@ -202,8 +217,21 @@ impl Venue {
         fs::write(&fixture.seed, [seed; 32]).unwrap();
         fs::set_permissions(&fixture.seed, fs::Permissions::from_mode(0o600)).unwrap();
         fs::write(fixture.seed.with_extension("pub"), public_key(seed)).unwrap();
+        fixture
+    }
+
+    /// Makes one call of a release. The same call again is a repeat.
+    fn call(
+        &self,
+        fixture: &ReleaseFixture,
+        seed: u8,
+        route: &[&str],
+        start: &str,
+        verify: HostVerifier,
+    ) -> Result<PublicationReceipt, String> {
         let flags = flags_with(&[route, &["--expect-root", start]].concat());
-        let result = Args::parse(flags).and_then(|mut args| {
+        Args::parse(flags).and_then(|mut args| {
+            args.gran.clone_from(&fixture.gran);
             args.connection =
                 Connection::new(self.endpoint.clone(), vec![self.pin.clone()]).unwrap();
             // The signing key comes last, so taking the first key fails.
@@ -218,9 +246,18 @@ impl Venue {
                 writer.client_cert = client.with_extension("crt");
                 writer.client_key = client.with_extension("key");
             }
-            fixture.run_with_verifier(args, &Interrupts::default(), verify_on_host)
-        });
-        (fixture, result)
+            fixture.run_with_verifier(args, &Interrupts::default(), verify)
+        })
+    }
+
+    /// Writes a script in place of gran. `$gran` is the real one.
+    fn wrapper(&self, name: &str, script: &str) -> PathBuf {
+        let path = self.setup.dir.join(name);
+        // The script finds gran beside itself, so no path needs quotes.
+        std::os::unix::fs::symlink(&self.gran, path.with_extension("real")).unwrap();
+        fs::write(&path, format!("#!/bin/sh\ngran=\"$0.real\"\n{script}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        path
     }
 }
 
@@ -234,6 +271,10 @@ impl Drop for Venue {
 const OLD: u8 = 1;
 const NEW: u8 = 2;
 const UNTRUSTED: u8 = 3;
+
+/// Keeps the report of gran beside the wrapper, and is killed before the tool
+/// gets it.
+const LOST_REPORT: &str = "\"$gran\" \"$@\" > \"$0.report\"\nkill -KILL $$";
 
 fn public_key(seed: u8) -> Vec<u8> {
     let pair = Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).unwrap();
@@ -262,7 +303,7 @@ fn assert_release(release: &ReleaseFixture, receipt: &PublicationReceipt, seed: 
 fn real_authority_publishes_with_an_enrolled_writer_and_refuses_every_other() {
     let scratch = Scratch::new();
     let dir = scratch.0.canonicalize().unwrap();
-    let mut venue = Venue::start(
+    let venue = Venue::start(
         &dir,
         &[OLD, NEW].map(publisher).join(","),
         &["team", "former", "shared"],
@@ -277,25 +318,15 @@ fn real_authority_publishes_with_an_enrolled_writer_and_refuses_every_other() {
     let start = first.root.to_string();
 
     venue.setup.enrollment("revoke", &[], "former");
-    // Anyone can read this key, so gran refuses it.
-    let readable = fs::Permissions::from_mode(0o644);
-    fs::set_permissions(dir.join("shared.key"), readable).unwrap();
     for (name, seed, route, start, reason) in [
         (
             "no-certificate",
             OLD,
             &WRITER[..2],
             &*start,
-            "--client-cert is required with --publish-mode authority. Nothing was published",
+            "--client-cert is required with --publish-mode authority, the default. Nothing was",
         ),
         ("revoked", OLD, &former, &start, "status 403"),
-        (
-            "readable-key",
-            OLD,
-            &shared,
-            &start,
-            "client credential key file could not be loaded",
-        ),
         (
             "untrusted-key",
             UNTRUSTED,
@@ -324,50 +355,379 @@ fn real_authority_publishes_with_an_enrolled_writer_and_refuses_every_other() {
 
     // Sequence 2 is still free, and `start` is still the newest version: none
     // of the refused releases moved the head.
-    let (release, second) = venue.release("second", NEW, &team, &start);
-    let second = second.unwrap();
+    // Gran refuses a key that anyone can read. The same run lands after that.
+    let set_mode = |mode| {
+        let mode = fs::Permissions::from_mode(mode);
+        fs::set_permissions(dir.join("shared.key"), mode).unwrap();
+    };
+    set_mode(0o644);
+    let (release, refused) = venue.release("second", NEW, &shared, &start);
+    let error = refused.unwrap_err();
+    for part in [
+        "nothing was published",
+        "client credential key file could not be loaded",
+        "Correct the cause, then repeat the same command",
+    ] {
+        assert!(error.contains(part), "{error}");
+    }
+    assert_no_receipt(&release.out);
+    assert!(release.out.join("store").is_dir());
+    set_mode(0o600);
+    let second = venue
+        .call(&release, NEW, &shared, &start, verify_on_host)
+        .unwrap();
     assert_eq!(second.seq, 2);
     assert_ne!(second.root, first.root);
     assert_release(&release, &second, NEW);
 
-    recover_a_doubtful_landing(&mut venue, &team, &second.root.to_string());
+    let fourth = repeat_a_landing_without_an_answer(&venue, &team, &second.root.to_string());
+    let fifth = repeat_while_gran_still_runs(&venue, &team, &fourth);
+    only_one_of_two_publishers_lands(&venue, &[&team, &shared], &fifth);
 }
 
-/// Lands version 3 with a gran whose report leaves a doubt. The printed
-/// command must report that landing, and publish nothing again.
-fn recover_a_doubtful_landing(venue: &mut Venue, route: &[&str], start: &str) {
-    let doubtful = venue.setup.dir.join("doubtful-gran");
-    // The script finds gran beside itself, so no path needs quotes.
-    std::os::unix::fs::symlink(&venue.gran, venue.setup.dir.join("real-gran")).unwrap();
-    let script = "#!/bin/sh\n\
-         gran=\"${0%/*}/real-gran\"\n\
-         case \" $* \" in *' --recover '*) exec \"$gran\" \"$@\" ;; esac\n\
-         \"$gran\" \"$@\" > \"$0.report\"\n\
-         status=$?\n\
-         sed 's/\"uncertain\":false/\"uncertain\":true/' \"$0.report\"\n\
-         exit $status\n";
-    fs::write(&doubtful, script).unwrap();
-    fs::set_permissions(&doubtful, fs::Permissions::from_mode(0o700)).unwrap();
-    venue.gran.clone_from(&doubtful);
-
-    let (release, third) = venue.release("third", NEW, route, start);
-    let error = third.unwrap_err();
-    eprintln!("doubt: {error}");
-    assert_no_receipt(&release.out);
-    let report = fs::read(doubtful.with_extension("report")).unwrap();
+/// Lands version 3 with a wrapper of gran that is killed after gran ended and
+/// before the tool gets the report, and leaves the mount of the verification
+/// behind. Returns the ID of version 4, which another release publishes in
+/// between.
+fn repeat_a_landing_without_an_answer(venue: &Venue, route: &[&str], start: &str) -> String {
+    let mut release = venue.fixture("no-answer", NEW);
+    release.gran = venue.wrapper("killed-gran", LOST_REPORT);
+    let error = venue
+        .call(&release, NEW, route, start, verify_on_host)
+        .unwrap_err();
+    eprintln!("no answer: {error}");
+    assert!(error.contains("The release may have landed"), "{error}");
+    let report = fs::read(release.gran.with_extension("report")).unwrap();
     let report: serde_json::Value = serde_json::from_slice(&report).unwrap();
     assert_eq!(report["completion"]["seq"], 3);
-    let expected = format!(
-        "published {VOLUME} seq=3 id={} publication={} ",
-        report["completion"]["id"].as_str().unwrap(),
-        report["publication_id"].as_str().unwrap()
-    );
+    assert_no_receipt(&release.out);
+    // Another release replaces this one before the call is repeated.
+    let landed = report["completion"]["id"].as_str().unwrap();
+    let newer = venue.release("newer", NEW, route, landed).1.unwrap();
+    assert_eq!(newer.seq, 4);
+
+    release.gran.clone_from(&venue.gran);
+    let error = venue
+        .call(&release, NEW, route, start, leave_the_mount)
+        .unwrap_err();
+    assert!(error.contains("left the mount"), "{error}");
+    let error = venue
+        .call(&release, NEW, route, start, verify_on_host)
+        .unwrap_err();
+    eprintln!("mounted: {error}");
     let command = error.lines().find(|line| line.starts_with("  '")).unwrap();
-    for _ in 0..2 {
-        let output = Command::new("sh").args(["-c", command]).output().unwrap();
-        assert_eq!(output.status.code(), Some(0), "{output:?}");
-        let answer = String::from_utf8(output.stdout).unwrap();
-        eprintln!("{answer}");
-        assert!(answer.starts_with(&expected), "{answer}");
+    run_tool(Command::new("sh").args(["-c", command]));
+
+    let third = venue
+        .call(&release, NEW, route, start, verify_on_host)
+        .unwrap();
+    assert_eq!(third.seq, 3);
+    assert_eq!(report["completion"]["id"], third.root.to_string().as_str());
+    assert_release(&release, &third, NEW);
+    let written = release.read_report();
+    assert_eq!(written["publication_id"], report["publication_id"]);
+    // The finished run answers without a server.
+    release.gran = "/missing/gran".into();
+    let again = venue.call(&release, NEW, route, start, verify_on_host);
+    assert_eq!(again.as_ref(), Ok(&third));
+    newer.root.to_string()
+}
+
+#[test]
+#[ignore = "needs gran, granary-server, openssl and Linux with FUSE"]
+fn real_authority_recovers_a_publication_that_was_stopped_while_it_looked() {
+    let scratch = Scratch::new();
+    let dir = scratch.0.canonicalize().unwrap();
+    let venue = Venue::start(&dir, &publisher(OLD), &["team"]);
+    let route = [&WRITER[..7], &["team"]].concat();
+    let probe = |seq, reason| Probe {
+        cycle: 1,
+        seq,
+        reason,
+    };
+    // The records that `gran` leaves when it is stopped at these points.
+    let phases: [(&str, &dyn Fn(u64) -> Phase); 3] = [
+        ("probe-interrupted", &|seq| {
+            Phase::ProbeStarted(probe(seq, ProbeReason::Started))
+        }),
+        ("probe-unresolved", &|seq| {
+            Phase::Unresolved(probe(seq, ProbeReason::Interrupted))
+        }),
+        ("rebase", &|_| Phase::Rebase),
+    ];
+    let mut start = String::from("none");
+    for (seq, (name, phase)) in (1..).zip(phases) {
+        let mut release = venue.fixture(name, OLD);
+        release.gran = venue.wrapper(
+            &format!("{name}-gran"),
+            "case $1 in publish) echo \"$*\" >> \"$0.calls\";; esac
+if [ -e \"$0.again\" ]; then exec \"$gran\" \"$@\"; fi
+\"$gran\" \"$@\" > /dev/null 2>&1
+kill -KILL $$",
+        );
+        venue
+            .call(&release, OLD, &route, &start, verify_on_host)
+            .unwrap_err();
+        let id = change_record(&release.out.join("store"), |record| {
+            let candidate = record.candidates.last_mut().unwrap();
+            candidate.role = Role::Active;
+            record.current = Some(candidate.request);
+            record.phase = phase(candidate.seq);
+        });
+        fs::write(release.gran.with_extension("again"), []).unwrap();
+
+        let receipt = venue
+            .call(&release, OLD, &route, &start, verify_on_host)
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+
+        assert_eq!(receipt.seq, seq);
+        assert_release(&release, &receipt, OLD);
+        assert_eq!(release.read_report()["publication_id"], hex(&id));
+        let ordinary = format!("--expect-root {start}");
+        let recovery = format!("{ordinary} --recover {}", hex(&id));
+        assert_eq!(
+            call_options(&release),
+            [&*ordinary, &*ordinary, &*recovery],
+            "{name}"
+        );
+        start = receipt.root.to_string();
     }
+}
+
+#[test]
+#[ignore = "needs gran, granary-server, openssl and Linux with FUSE"]
+fn real_authority_never_publishes_again_for_a_known_publication() {
+    let scratch = Scratch::new();
+    let dir = scratch.0.canonicalize().unwrap();
+    let venue = Venue::start(&dir, &publisher(OLD), &["team"]);
+    let route = [&WRITER[..7], &["team"]].concat();
+    let mut release = venue.fixture("known", OLD);
+    release.gran = venue.wrapper(
+        "known-gran",
+        "echo \"$*\" >> \"$0.calls\"; exec \"$gran\" \"$@\"",
+    );
+    let stopped: HostVerifier = |_, _, _, _, _, _| Err("stopped".into());
+    let landed = |error: String| {
+        let (landed, rest) = error
+            .split_once(" but mounted verification failed")
+            .unwrap();
+        assert!(rest.starts_with(": stopped"), "{error}");
+        landed.to_owned()
+    };
+    let first = venue.call(&release, OLD, &route, "none", stopped);
+    let first = landed(first.unwrap_err());
+    assert!(first.starts_with("landed release seq=1 "), "{first}");
+    let id = release.read_state()["publication_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // The publication is complete, and gran reports it again by its ID.
+    let again = venue.call(&release, OLD, &route, "none", stopped);
+    assert_eq!(landed(again.unwrap_err()), first);
+
+    // The store has its marker, but not the record.
+    fs::remove_dir_all(release.out.join("store/publications")).unwrap();
+    let error = venue
+        .call(&release, OLD, &route, "none", verify_on_host)
+        .unwrap_err();
+    assert!(error.contains(UNKNOWN_LANDING), "{error}");
+    assert_no_receipt(&release.out);
+    let recovery = format!("--expect-root none --recover {id}");
+    assert_eq!(
+        call_options(&release),
+        ["--expect-root none", &recovery, &recovery]
+    );
+
+    // Version 1 is still the newest one.
+    let root = first.rsplit_once("root=").unwrap().1;
+    let next = venue.release("next", OLD, &route, root).1.unwrap();
+    assert_eq!(next.seq, 2);
+}
+
+/// The release lands and its report is lost. Then a release with a key that this
+/// run does not trust replaces it.
+#[test]
+#[ignore = "needs gran, granary-server, openssl and Linux with FUSE"]
+fn real_authority_landing_is_not_denied_after_a_version_by_an_unknown_key() {
+    let scratch = Scratch::new();
+    let dir = scratch.0.canonicalize().unwrap();
+    let venue = Venue::start(&dir, &[OLD, UNTRUSTED].map(publisher).join(","), &["team"]);
+    let route = [&WRITER[..7], &["team"]].concat();
+    let mut release = venue.fixture("replaced", OLD);
+    release.gran = venue.wrapper("lost-gran", LOST_REPORT);
+    venue
+        .call(&release, OLD, &route, "none", verify_on_host)
+        .unwrap_err();
+    let report = fs::read(release.gran.with_extension("report")).unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&report).unwrap();
+    let landed = report["completion"]["id"].as_str().unwrap();
+    let newer = venue.release("newer", UNTRUSTED, &route, landed).1.unwrap();
+    assert_eq!(newer.seq, 2);
+
+    release.gran.clone_from(&venue.gran);
+    let error = venue
+        .call(&release, OLD, &route, "none", verify_on_host)
+        .unwrap_err();
+
+    eprintln!("unknown key: {error}");
+    assert!(
+        error.contains("does not have a trusted publisher signature"),
+        "{error}"
+    );
+    assert!(error.ends_with(UNKNOWN_LANDING), "{error}");
+    assert!(
+        !error.to_lowercase().contains("nothing was published"),
+        "{error}"
+    );
+    assert_no_receipt(&release.out);
+}
+
+/// The options after `--json` in each call that the wrapper recorded.
+fn call_options(release: &ReleaseFixture) -> Vec<String> {
+    let calls = fs::read_to_string(release.gran.with_extension("calls")).unwrap();
+    calls
+        .lines()
+        .map(|line| line.rsplit_once(" --json ").unwrap().1.to_owned())
+        .collect()
+}
+
+/// Changes the one record in a store of `gran`. Returns the publication ID.
+fn change_record(store: &Path, change: impl FnOnce(&mut Submission)) -> [u8; 16] {
+    let mut scopes = fs::read_dir(store.join("publications")).unwrap();
+    let scope = scopes.next().unwrap().unwrap().path();
+    assert!(scopes.next().is_none());
+    let path = scope.join(format!("{VOLUME}.sub"));
+    let mut record = retained_submission::decode(&fs::read(&path).unwrap()).unwrap();
+    change(&mut record);
+    fs::write(&path, retained_submission::encode(&record).unwrap()).unwrap();
+    record.publication_id
+}
+
+/// Starts the mount of the verification and returns while it still serves.
+#[expect(
+    clippy::zombie_processes,
+    reason = "the mount must outlive this call; `gran umount` ends it"
+)]
+fn leave_the_mount(
+    _: &mut GranProcess,
+    scratch: &Path,
+    receipt: &PublicationReceipt,
+    plan: &ClosurePlan,
+    release: &LandedRelease,
+    config: &PublishConfig,
+) -> Result<Option<String>, String> {
+    /// Takes the arguments of the mount and does not start it.
+    struct Arguments(Vec<OsString>);
+
+    impl MountHost for Arguments {
+        type Session<'a> = <GranProcess as MountHost>::Session<'a>;
+
+        fn start(&mut self, args: &[OsString], _: &Path) -> io::Result<Self::Session<'_>> {
+            self.0 = args.to_vec();
+            Err(io::Error::other("only the arguments"))
+        }
+    }
+
+    let mut arguments = Arguments(Vec::new());
+    verify_mounted_release(&mut arguments, scratch, receipt, plan, release, config).unwrap_err();
+    let private = scratch.join("verification");
+    for dir in [&private, &private.join("mount"), &private.join("cache")] {
+        create_private_dir(dir).unwrap();
+    }
+    Command::new(tool("GRANARY_GRAN"))
+        .args(arguments.0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let visible = private.join("mount").join(DESCRIPTOR_FILE);
+    wait_until("the mount is visible", || visible.is_file());
+    Err("left the mount".into())
+}
+
+/// Lands version 5 with a gran that outlives its caller: the server is paused,
+/// so gran still holds the store when the call is repeated.
+fn repeat_while_gran_still_runs(venue: &Venue, route: &[&str], start: &str) -> String {
+    let server = Pid::from_raw(venue.child.id().try_into().unwrap());
+    let mut release = venue.fixture("outlived", NEW);
+    release.gran = venue.wrapper(
+        "outliving-gran",
+        "\"$gran\" \"$@\" > /dev/null 2>&1 &\n\
+         until inode=$(stat -c %i \"$2/lock\" 2>/dev/null) \\\n\
+             && grep -q \":$inode \" /proc/locks; do sleep 0.01; done\n\
+         kill -KILL $$",
+    );
+    kill(server, Signal::SIGSTOP).unwrap();
+    let error = venue
+        .call(&release, NEW, route, start, verify_on_host)
+        .unwrap_err();
+    assert!(error.contains("The release may have landed"), "{error}");
+
+    release.gran.clone_from(&venue.gran);
+    let error = venue
+        .call(&release, NEW, route, start, verify_on_host)
+        .unwrap_err();
+    eprintln!("still running: {error}");
+    assert!(
+        error.contains("store is in use by another gran process"),
+        "{error}"
+    );
+    assert!(error.contains("repeat the same command"), "{error}");
+    assert!(!error.contains("nothing was published"), "{error}");
+
+    kill(server, Signal::SIGCONT).unwrap();
+    let mut result = Err(String::new());
+    wait_until("the first gran ended", || {
+        result = venue.call(&release, NEW, route, start, verify_on_host);
+        !matches!(&result, Err(error) if error.contains("store is in use"))
+    });
+    let fifth = result.unwrap();
+    assert_eq!(fifth.seq, 5);
+    assert_release(&release, &fifth, NEW);
+    fifth.root.to_string()
+}
+
+/// Lands version 6 once, although two writers start from version 5 at once.
+fn only_one_of_two_publishers_lands(venue: &Venue, routes: &[&Vec<&str>; 2], start: &str) {
+    let results = std::thread::scope(|scope| {
+        let race = |index: usize| {
+            scope.spawn(move || {
+                let (release, result) =
+                    venue.release(&format!("race-{index}"), NEW, routes[index], start);
+                if result.is_err() {
+                    assert_no_receipt(&release.out);
+                }
+                result
+            })
+        };
+        [race(0), race(1)].map(|publisher| publisher.join().unwrap())
+    });
+    let (landed, refused): (Vec<_>, Vec<_>) = results.into_iter().partition(Result::is_ok);
+    let [Ok(receipt)] = &landed[..] else {
+        panic!("{landed:?} {refused:?}")
+    };
+    assert_eq!(receipt.seq, 6);
+    let Err(error) = &refused[0] else {
+        unreachable!("the other result is an error")
+    };
+    eprintln!("race: {error}");
+    assert!(error.contains("nothing was published"), "{error}");
+    assert!(
+        error.contains("build the release on that version and name it with --expect-root"),
+        "{error}"
+    );
+}
+
+#[track_caller]
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    for _ in 0..600 {
+        if done() {
+            return;
+        }
+        // Waits without a clock, like the observers of the signal tests.
+        std::thread::park_timeout(Duration::from_millis(50));
+    }
+    panic!("timed out: {what}");
 }

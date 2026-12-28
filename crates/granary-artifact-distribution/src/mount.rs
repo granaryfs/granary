@@ -1,9 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
+use std::ffi::OsString;
 use std::io;
-#[cfg(any(target_os = "linux", test))]
-use std::path::Path;
+use std::os::unix::ffi::OsStringExt as _;
+use std::path::{Path, PathBuf};
 
 /// Identity of a `GranaryFS` FUSE mount in Linux mountinfo.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
@@ -67,7 +68,6 @@ pub fn check_report(
 ///
 /// This crate does not use `granary_fuse::mountinfo_rows_at`: its rows do not hold
 /// the filesystem root.
-#[cfg(any(target_os = "linux", test))]
 fn mount_rows(table: &[u8]) -> io::Result<impl Iterator<Item = &[u8]>> {
     match table.strip_suffix(b"\n") {
         Some(rows) if !rows.is_empty() => Ok(rows.split(|byte| *byte == b'\n')),
@@ -78,13 +78,52 @@ fn mount_rows(table: &[u8]) -> io::Result<impl Iterator<Item = &[u8]>> {
     }
 }
 
-/// Find one `GranaryFS` FUSE mount at the exact path in a Linux mountinfo table.
+/// The newest mount at `path` or below it in a Linux mountinfo table.
 ///
 /// # Errors
-/// The table is empty or its last row is cut off. The path is mounted by
-/// another filesystem, has stacked mounts, or has a malformed mount identity.
-#[cfg(any(target_os = "linux", test))]
-pub(crate) fn mount_at(table: &[u8], path: &Path) -> io::Result<Option<Mount>> {
+/// The table is empty or its last row is cut off.
+pub fn mounted_below(table: &[u8], path: &Path) -> io::Result<Option<PathBuf>> {
+    let escaped = escape(path);
+    let mount = mount_rows(table)?
+        .filter_map(|line| {
+            line.split(|byte| *byte == b' ')
+                .filter(|field| !field.is_empty())
+                .nth(4)
+        })
+        .filter(|point| {
+            point
+                .strip_prefix(escaped.as_slice())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"/"))
+        })
+        .last();
+    Ok(mount.map(unescape))
+}
+
+/// Read a path that mountinfo wrote.
+fn unescape(escaped: &[u8]) -> PathBuf {
+    let mut path = Vec::new();
+    let mut rest = escaped;
+    while let [byte, tail @ ..] = rest {
+        if let [
+            b'\\',
+            a @ b'0'..=b'3',
+            b @ b'0'..=b'7',
+            c @ b'0'..=b'7',
+            tail @ ..,
+        ] = rest
+        {
+            path.push((a - b'0') * 64 + (b - b'0') * 8 + (c - b'0'));
+            rest = tail;
+        } else {
+            path.push(*byte);
+            rest = tail;
+        }
+    }
+    OsString::from_vec(path).into()
+}
+
+/// Write a path as mountinfo does.
+fn escape(path: &Path) -> Vec<u8> {
     let mut escaped = Vec::new();
     for &byte in path.as_os_str().as_encoded_bytes() {
         match byte {
@@ -95,6 +134,16 @@ pub(crate) fn mount_at(table: &[u8], path: &Path) -> io::Result<Option<Mount>> {
             _ => escaped.push(byte),
         }
     }
+    escaped
+}
+
+/// Find one `GranaryFS` FUSE mount at the exact path in a Linux mountinfo table.
+///
+/// # Errors
+/// The table is empty or its last row is cut off. The path is mounted by
+/// another filesystem, has stacked mounts, or has a malformed mount identity.
+pub fn mount_at(table: &[u8], path: &Path) -> io::Result<Option<Mount>> {
+    let escaped = escape(path);
     let mut mounted = None;
     for line in mount_rows(table)? {
         let mut fields = line

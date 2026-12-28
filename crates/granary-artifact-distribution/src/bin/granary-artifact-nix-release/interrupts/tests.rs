@@ -16,7 +16,7 @@ use std::time::Duration;
 use granary_artifact_distribution::nix_release::gran_publish::{
     MountHost, MountSession, MountedEntry, MountedTree, verify_mounted_release,
 };
-use granary_bench::nix_closure::preflight::Program;
+use granary_bench::nix_closure::preflight::{self, Program};
 use nix::sys::pthread::{pthread_kill, pthread_self};
 use nix::sys::signal::{SigSet, Signal, kill, raise};
 use nix::sys::wait::{WaitPidFlag, waitpid};
@@ -25,13 +25,13 @@ use nix::unistd::Pid;
 use super::*;
 use crate::{
     Args, GranHost as _, GranProcess, ProcessHost, PublicationReceipt, Stoppable, StoreBasename,
-    TEMP_RECEIPT_FILE, finish, preflight, stoppable_nix,
+    TEMP_RECEIPT_FILE, finish, stoppable_nix,
     tests::{
         PUBLISH_EXIT_BY_SIGNAL, PUBLISH_EXIT_NONZERO, ROOT, ReleaseFixture,
         STOP_AFTER_RECEIPT_CLAIM, Scratch, assert_absent, assert_no_receipt, assert_receipt,
         assert_stopped_publish, expected_landing, flags, interrupted_publish,
-        interrupted_publish_leak_suffix, interrupted_receipt_error, landing, read_all,
-        unsuccessful_publish_error, write_test_receipt,
+        interrupted_receipt_error, landing, read_all, unsuccessful_publish_error,
+        write_test_receipt,
     },
 };
 
@@ -106,7 +106,7 @@ fn stop_committed_during_completion_claim_withholds_receipt() {
     let interrupts = Interrupts::default();
 
     let (stop, result) = stop_before_state_update(&interrupts, || {
-        write_test_receipt(&dir.0, &landing(), &[], &interrupts, || Ok(None))
+        write_test_receipt(&dir.0, &landing(), &interrupts, || Ok(None))
     });
 
     assert!(matches!(stop, Stop::First));
@@ -180,14 +180,6 @@ fn stop_during_publish_finishes_child_and_withholds_receipt() {
     let (dir, output) = probe_in_scratch(probe_command("term-error"));
     assert_stopped_publish(&dir.0);
     assert_interrupted_landing(&output, 143, "SIGTERM", ": stop requested");
-}
-
-#[test]
-fn stop_during_publish_reports_stage_cleanup_failure() {
-    let (dir, output) = probe_in_scratch(probe_command("term-publish-leak"));
-    assert_stopped_publish(&dir.0);
-    let leak = interrupted_publish_leak_suffix(&dir.0);
-    assert_interrupted_landing(&output, 143, "SIGTERM", &format!(": stop requested{leak}"));
 }
 
 #[test]
@@ -403,7 +395,7 @@ fn late_first_stop_keeps_written_receipt_and_exits_143() {
 fn assert_interrupted_receipt(scenario: &str) {
     let (dir, output) = probe_in_scratch(probe_command(scenario));
     assert_interrupted_landing(&output, 143, "SIGTERM", "");
-    assert_receipt(&dir.0.join("report.json"), &landing(), &[]);
+    assert_receipt(&dir.0.join("report.json"), &landing());
     assert_absent(&dir.0.join(TEMP_RECEIPT_FILE));
 }
 
@@ -640,7 +632,7 @@ fn publisher_signal_subprocess() {
 
 fn run_main_probe(scenario: &str) -> Option<(ExitCode, Signal)> {
     let publish_exit = match scenario {
-        "term-error" | "term-publish-leak" => Some("exit 0"),
+        "term-error" => Some("exit 0"),
         "term-publish-nonzero" => Some(PUBLISH_EXIT_NONZERO),
         "term-publish-signalled" => Some(PUBLISH_EXIT_BY_SIGNAL),
         _ => None,
@@ -651,7 +643,7 @@ fn run_main_probe(scenario: &str) -> Option<(ExitCode, Signal)> {
         // The sender inherits this mask before main_with installs the handlers.
         SigSet::from(signal).thread_block().unwrap();
         let exit = with_publish_stop(&dir, signal, |stop| {
-            interrupted_publish(&dir, stop, publish_exit, scenario == "term-publish-leak")
+            interrupted_publish(&dir, stop, publish_exit)
         });
         return Some((exit, signal));
     }
@@ -684,7 +676,7 @@ fn check_gran_finishes(scenario: &str, gran: &mut Stoppable<'_, GranProcess>) ->
     assert_eq!(output.value, b"finished", "gran must finish writing stdout");
     let result = if scenario.ends_with("-error") {
         let message = "a stop during publication must withhold the receipt";
-        Err(interrupted_receipt_error(gran.interrupts, &[], message))
+        Err(interrupted_receipt_error(gran.interrupts, message))
     } else {
         Ok(landing().receipt)
     };
@@ -810,8 +802,8 @@ impl MainProbe {
 
 fn completed_receipt(dir: &Path, interrupts: &Interrupts) -> PublicationReceipt {
     let landed = landing();
-    write_test_receipt(dir, &landed, &[], interrupts, || Ok(None))
-        .expect("a verified landing with clean roots must succeed");
+    write_test_receipt(dir, &landed, interrupts, || Ok(None))
+        .expect("a verified landing must succeed");
     assert!(dir.join("report.json").is_file());
     assert!(
         !interrupts.claim_completion(),

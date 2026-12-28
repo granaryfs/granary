@@ -21,7 +21,7 @@ mod service_manager;
 pub use access_token::token_digest;
 pub use artifact_path::relative_artifact_path;
 pub use catalog::{Catalog, DATA_LIMIT, Selector, read_bounded, read_one_past, read_optional_json};
-pub use mount::{Mount, check_report};
+pub use mount::{Mount, check_report, mount_at, mounted_below};
 #[cfg(target_os = "linux")]
 pub use mount::{detach_mount, mounted, stop_mount};
 pub use receipt::{Receipt, digest_hex, identifier, unix_time};

@@ -27,8 +27,9 @@
 //! GRANARY_CREDENTIAL_CONTEXT=team \
 //! ```
 //!
-//! The output directory must be fresh and the volume empty. The test leaves the stage, checked
-//! binary cache, and report.json there. The report includes the fields for
+//! The output directory must be fresh and the volume empty. The test leaves the checked
+//! binary cache, the state of the run and report.json there. At the end it
+//! repeats the command, which must publish nothing. The report includes the fields for
 //! the pilot receipt. One pinned mount observes the signed root and manifest
 //! root from the landed report, then compares the exact served tree with the
 //! checked paths and bytes.
@@ -51,10 +52,10 @@ fn native_release_publishes_and_reads_back() {
     let out = var("GRANARY_NIX_RELEASE_OUT");
     let volume = var("GRANARY_VOLUME");
     let key = var("GRANARY_PUBLISHER_KEY");
-    let mut route = Vec::new();
+    let mut route = vec!["--publish-mode".to_owned(), "legacy-server".to_owned()];
     if let Ok(certificate) = std::env::var("GRANARY_CLIENT_CERT") {
-        route.extend(["--publish-mode".into(), "authority".into()]);
-        route.extend(["--client-cert".into(), certificate]);
+        // The authority is the default.
+        route = vec!["--client-cert".into(), certificate];
         for (option, name) in [
             ("--client-key", "GRANARY_CLIENT_KEY"),
             ("--credential-context", "GRANARY_CREDENTIAL_CONTEXT"),
@@ -62,7 +63,8 @@ fn native_release_publishes_and_reads_back() {
             route.extend([option.into(), var(name)]);
         }
     }
-    let result = Command::new(env!("CARGO_BIN_EXE_granary-artifact-nix-release"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_granary-artifact-nix-release"));
+    command
         .args([
             "--nix-bin",
             &var("GRANARY_NIX_BIN"),
@@ -85,9 +87,8 @@ fn native_release_publishes_and_reads_back() {
             "--output-dir",
             &out,
         ])
-        .args(&route)
-        .output()
-        .expect("run granary-artifact-nix-release");
+        .args(&route);
+    let result = command.output().expect("run granary-artifact-nix-release");
     assert!(
         result.status.success(),
         "release failed: {}",
@@ -100,11 +101,22 @@ fn native_release_publishes_and_reads_back() {
     let report = fs::read_to_string(out.join("report.json")).expect("read report");
     let report = Json::parse(&report).expect("parse report");
     assert_eq!(report.get("leaked_roots"), Some(&Json::Arr(Vec::new())));
+    // The GC roots, the staged copy and the store are gone.
+    let mut names: Vec<_> = fs::read_dir(out)
+        .expect("output directory")
+        .map(|entry| entry.expect("entry").file_name())
+        .collect();
+    names.sort();
     assert_eq!(
-        fs::read_dir(out.join("roots"))
-            .expect("roots directory")
-            .count(),
-        0
+        names,
+        [
+            "lock",
+            "path-info.json",
+            "publish.stdout",
+            "release",
+            "report.json",
+            "run.json"
+        ]
     );
     assert_eq!(report.get("descriptor_id"), Some(&Json::s(&evidence)));
     let fields = report.get("receipt_fields").expect("receipt fields");
@@ -115,4 +127,16 @@ fn native_release_publishes_and_reads_back() {
     assert_eq!(fields.get("sequence"), report.get("seq"));
     assert_eq!(fields.get("root"), report.get("root"));
     assert!(matches!(fields.get("root"), Some(Json::Str(root)) if root.parse::<GrainId>().is_ok()));
+
+    let repeat = command.output().expect("repeat the finished run");
+    let stdout = String::from_utf8_lossy(&repeat.stdout);
+    assert!(repeat.status.success(), "{repeat:?}");
+    assert!(
+        stdout.starts_with("This run was finished earlier: landed "),
+        "{stdout}"
+    );
+    assert!(
+        stdout.trim_end().ends_with("Nothing new was published"),
+        "{stdout}"
+    );
 }
