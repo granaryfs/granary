@@ -248,16 +248,60 @@ the first start with a new cache, use `--cache-dir` and `--seq N` with N
 from a trusted release record. Keep `--cache-dir` on later starts, which
 otherwise use the default cache again.
 
-Use `gran umount /gran/example.com/tools` while the serving process is
-running. After a crash the administrator removes the mount by hand.
-Check that the process has ended and that the only row at the mountpoint
-belongs to the mount you intend to remove.
+Use `gran umount /gran/example.com/tools` to stop the mount. The same
+command removes it after its serving process was killed or crashed. It then
+prints `gran umount: detached; shutdown outcome unavailable` and exits
+with 1, because the process can no longer report its result.
+
+A source such as `example.com/tools` is only a label. So `gran mount` gives
+each mount a random number, which the mount table shows as `max_read=`, and
+saves a record of a mount by name in `/run/granary-umount`, or in
+`/run/user/<uid>/granary-umount` for other users. The number lies above every
+read limit of Linux and changes no reads. It has 30 random bits, so two mounts
+with the same number are very unlikely, but not impossible. If the record cannot
+be saved, the mount does not start. After a crash, `gran umount` removes the
+mount only if
+
+- the serving process has ended,
+- the record belongs to exactly this mount, and
+- no file is open in it and no other mount is on top of it or inside it.
+
+Otherwise it unmounts nothing and names the reason. A process that still runs
+but does not answer must be ended first. Run the command as the user who
+mounted, in the same mount namespace. It refuses
+
+- a mount that reached the host from the namespace of a service,
+- a mount of another user, also for root,
+- a mount of a user whose `/run/user/<uid>` was removed at the last logout,
+- a mount whose process was killed in the moment before it saved the record, and
+- a mount of an older `gran`, which has neither the number nor a record.
+
+For these, an administrator removes the mount by hand. Check that the
+process has ended and that the only row at the mountpoint belongs to the
+mount you intend to remove.
 
 ```sh
 findmnt -rn -o SOURCE,FSTYPE,OPTIONS --mountpoint /gran/example.com/tools
 umount -- /gran/example.com/tools
 findmnt -rn -o SOURCE,FSTYPE,OPTIONS --mountpoint /gran/example.com/tools
 ```
+
+These limits remain after a crash:
+
+- Root and the user who mounted could copy the number into another mount on
+  purpose. They can unmount either of them anyway.
+- For users other than root, `fusermount` does the unmount and takes only the
+  path. If another program of that user or root puts an unused mount there in
+  the moment before it runs, that mount is removed. A mount in use stays.
+- For root, `gran umount` makes up to ten `umount2` calls with `MNT_EXPIRE` and
+  checks the mount before each. A mount that already carries an expiry mark is
+  removed if it takes the place in the moment between any of these checks and the
+  next call. The mark can come from another program. It can also come from an
+  earlier call of the same `gran umount`, if that mount was already in this place
+  once before and went away again. A mount in use stays.
+- If `gran umount` says that its expiry mark can still be on the mount, the next
+  call with `MNT_EXPIRE` by any program removes that mount if the mark is still
+  on it and nothing uses it. Any use of the mount takes the mark off.
 
 ## Writable admission
 
@@ -1146,12 +1190,12 @@ reusing its path. For both read-only and writable mounts, the daemon reads
 the mount table before requesting a plain unmount, a lazy detach or each
 GranaryFS helper retry. This also applies when the session has already ended.
 
-- If the original FUSE device is on top at the startup path, the daemon
+- If the original mount is on top at the startup path, the daemon
   attempts the operation.
-- If the device is gone from the table, the daemon skips the operation and
+- If it is gone from the table, the daemon skips the operation and
   waits for the session as usual. It reports any replacement at that path
   and leaves it alone. The session can still end cleanly.
-- If the device is still listed but has moved or is covered by another mount,
+- If it is still listed but has moved or is covered by another mount,
   or the table cannot be read or parsed, the daemon refuses its own unmount.
   The session result is a failure.
 
@@ -1168,12 +1212,20 @@ Do not unmount by that path while another mount covers the original.
 Pause writers until you verify the volume at the intended path. Writes into
 the underlying directory stay there.
 
+The daemon recognizes its mount by the device number and by the random number
+that it gave the mount as `max_read=`. Linux reuses a device number at once,
+so a later mount can have the same one, and almost certainly another random
+number.
+
 There is still a gap between reading the table and resolving the path for
-unmount. If Linux reuses the original device number, a replacement FUSE
-mount at the same path can pass the check. The FUSE library
+unmount. The FUSE library
 (`fuser`) can retry internally on permission failure or unmount during cleanup
 on errors and session exit. Its connection check cannot identify the current
 mount at that path. GranaryFS cannot insert a check inside those operations.
+This includes a start that fails in the FUSE handshake: the library then
+unmounts by path. If a start fails after the handshake, `gran mount` checks that
+its own mount is on top before it asks for the unmount by path. Otherwise it
+leaves the mount and names the commands to check and remove it.
 The macOS build does not mount or unmount FUSE filesystems.
 
 **Unmounting without a signal.** GranaryFS never refuses an operator's
@@ -1200,18 +1252,22 @@ close; it does not cut the daemon's cache close. Handshake and Stop/Accepted eac
 have a separate absolute 2 second deadline. Client timeout, lost connection,
 truncated reply or daemon death before a complete valid Final means **exit 1,
 outcome unknown**, never exit 4 or successful flush. Preserve the named store
-and inspect the daemon's status. There is no retry or second detach after Stop.
+and inspect the daemon's status. For a mount with source `gran` there is no
+retry or second detach after Stop.
 An unknown-cut report says “shutdown stopped; the cut was not recorded”.
 
-Root controlling a different uid's mount performs **detach only; shutdown outcome
-was not requested**. Its 0/1 attests the verified detach only. A non-root foreign
-uid is refused. If an owner's endpoint is absent or refuses connection before
-Stop, verified emergency detach remains possible, but returns **1** even on
-success: **detached; shutdown outcome unavailable**. Credential, custody,
-identity, version and framing refusals never authorize that fallback. Wait at
-the original attachment target in the same mount namespace; moved or renamed
-mounts have no endpoint relocation. Use the daemon's signal or service status
-when a moved mount's shutdown outcome matters.
+For a mount with source `gran`, root controlling a different uid's mount
+performs **detach only; shutdown outcome was not requested**. Its 0/1 attests
+the verified detach only. A non-root foreign uid is refused. If an owner's
+endpoint is absent or refuses connection before Stop, verified emergency detach
+remains possible, but returns **1** even on success: **detached; shutdown
+outcome unavailable**. Credential, custody, identity, version and framing
+refusals never authorize that fallback. This fallback is for mounts with source
+`gran`. A mount by name follows [its own rules](#mount-by-name): any missing
+answer counts, also after Stop, and the lock and the record decide. Wait at the
+original attachment target in the same mount namespace; moved or renamed mounts
+have no endpoint relocation. Use the daemon's signal or service status when a
+moved mount's shutdown outcome matters.
 
 <a id="control-runtime-provisioning"></a>**Control runtime provisioning.** Non-root endpoints live beneath
 `/run/user/<uid>/granary-umount`, with an already-provisioned owner-owned 0700
@@ -1223,7 +1279,9 @@ Non-logind deployments need administrator provisioning of `/run/user/<uid>`.
 The parent must live as long as every daemon: user lingering may be needed.
 Preservation across service stops does not prevent logind removing its parent
 at logout. Never age-clean or recursively remove the shared directory. Each
-daemon removes only its own socket and leaves its lock file. Unexpected
+daemon removes only its own socket and, once its mount is gone, its own
+record. It leaves its lock file. Do not delete that file: it shows whether the
+daemon still runs. Unexpected
 runtime-directory removal leaves connected clients usable but new discovery
 unavailable; no live rebind occurs and cleanup leaves replacements untouched.
 
@@ -2345,8 +2403,9 @@ the path: a table read never blocks, and it is also the only probe that can tell
    the table in "Stopping a writable mount").
 2. Verify: `findmnt -rn -o SOURCE,FSTYPE --mountpoint <mountpoint>`. Empty output
    means it is gone.
-3. For a mount by name, use the [manual recovery above](#mount-by-name) after
-   the serving process has ended. For a mount with source `gran`, verify that
+3. For a mount by name, run `gran umount <mountpoint>` as the user who mounted
+   it. If it refuses, follow [the manual steps](#mount-by-name) that it prints.
+   For a mount with source `gran`, verify that
    any surviving row belongs to the original mount before using
    `sudo gran umount <mountpoint>`. This is a *different*
    process from the one serving the mount: for the owner it requests and waits

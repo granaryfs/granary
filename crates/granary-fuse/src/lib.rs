@@ -76,8 +76,8 @@ pub use options::{
     SessionConfig, session_config, session_config_with_source, writable_session_config,
 };
 pub use session_end::{
-    MountIdentity, MountRow, SessionEnd, SessionEndEvidence, UnmountAction, classify_session_end,
-    fuzz_probe, mountinfo_rows, mountinfo_rows_at,
+    MountIdentity, MountMark, MountRow, SessionEnd, SessionEndEvidence, UnmountAction,
+    classify_session_end, fuzz_probe, mountinfo_rows, mountinfo_rows_at,
 };
 pub use shared::SharedBackend;
 pub use source::{
@@ -86,13 +86,16 @@ pub use source::{
     MountWritability, OverlayCapacity, OverlayChildren, OverlayDirectory, OverlayMetadata,
     OverlayMutation, OverlayNode, SyncCompletion, ViewBoundary, WriteError,
 };
+#[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
+#[doc(hidden)]
+pub use test_support::expire_once;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use test_support::within_wall_bound;
 #[cfg(target_os = "linux")]
 pub use unmount::{
     DetachOutcome, FUSERMOUNT_TIMEOUT, FusermountAttempt, FusermountOutcome, UnmountError,
-    detach_unmount, detach_unmount_with_retry_check,
+    detach_unmount, detach_unmount_with_retry_check, unmount_unused,
 };
 
 // Engine items are imported in the files that need them, under those

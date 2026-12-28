@@ -6,6 +6,8 @@
 //! Scripted readiness for the same framing and service poll loop.
 
 use super::transport::{Listener, Stream};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     collections::VecDeque,
     io,
@@ -145,11 +147,46 @@ impl Listener for ScriptedListener {
     }
 }
 
-pub(super) fn frame(message: &granary_core::mount_control::Message) -> Vec<u8> {
+pub(in crate::attach) fn frame(message: &granary_core::mount_control::Message) -> Vec<u8> {
     let body = granary_core::mount_control::encode(message).unwrap();
     [
         u32::try_from(body.len()).unwrap().to_be_bytes().as_slice(),
         body.as_slice(),
     ]
     .concat()
+}
+
+/// The listener of a real control service. At the break that a test asks for,
+/// `accept` starts to fail for good. The control thread ends then, and nothing
+/// else does.
+#[cfg(target_os = "linux")]
+pub(super) struct BreakableListener {
+    listener: tokio::net::UnixListener,
+    broken: Arc<AtomicBool>,
+}
+#[cfg(target_os = "linux")]
+impl BreakableListener {
+    pub(super) fn new(listener: tokio::net::UnixListener) -> io::Result<Self> {
+        let broken = Arc::new(AtomicBool::new(false));
+        let address: std::os::unix::net::SocketAddr = listener.local_addr()?.into();
+        super::super::tests::on_control_break({
+            let broken = Arc::clone(&broken);
+            move || {
+                broken.store(true, Ordering::SeqCst);
+                // Wakes the control thread.
+                std::os::unix::net::UnixStream::connect_addr(&address).unwrap();
+            }
+        });
+        Ok(Self { listener, broken })
+    }
+}
+#[cfg(target_os = "linux")]
+impl Listener for BreakableListener {
+    type Stream = tokio::net::UnixStream;
+    fn poll_accept(&self, cx: &mut Context<'_>) -> Poll<io::Result<Self::Stream>> {
+        if self.broken.load(Ordering::SeqCst) {
+            return Poll::Ready(Err(io::ErrorKind::InvalidInput.into()));
+        }
+        Listener::poll_accept(&self.listener, cx)
+    }
 }

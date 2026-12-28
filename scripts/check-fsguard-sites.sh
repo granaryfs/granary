@@ -1000,10 +1000,13 @@ EXPECTED_LICENSED_SITES=241
 # folder: 64 + 1 = 65.
 # Two tests of the all-card check create, rename and link entries in their own
 # scratch folders: 65 + 2 = 67.
+# The record of a mount by name in `attach/control/endpoint.rs` replaces and
+# removes its own file beneath the pinned private runtime directory:
+# 67 + 2 = 69.
 # The newest-version tests have one for the entries of their own scratch folder,
 # one for a delayed answer, one for a slow disk or a blocked stderr, and one for
-# measuring the time limit: 67 + 4 = 71.
-EXPECTED_CLI_LICENSED_SITES=71
+# measuring the time limit: 69 + 4 = 73.
+EXPECTED_CLI_LICENSED_SITES=73
 
 # THE LICENSED-SITE SCAN, AS A TABLE — one row per crate, `|`-separated:
 #

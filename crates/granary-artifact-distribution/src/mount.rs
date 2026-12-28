@@ -65,9 +65,6 @@ pub fn check_report(
 ///
 /// The kernel lists at least the root mount and ends every row with a newline.
 /// Any other table is incomplete, so it cannot show that a mount is absent.
-///
-/// This crate does not use `granary_fuse::mountinfo_rows_at`: its rows do not hold
-/// the filesystem root.
 fn mount_rows(table: &[u8]) -> io::Result<impl Iterator<Item = &[u8]>> {
     match table.strip_suffix(b"\n") {
         Some(rows) if !rows.is_empty() => Ok(rows.split(|byte| *byte == b'\n')),

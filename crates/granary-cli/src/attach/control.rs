@@ -23,7 +23,9 @@ mod transport;
 
 pub(super) use client::Failure;
 #[cfg(target_os = "linux")]
-pub(super) use client::umount;
+pub(super) use client::{HANDSHAKE_BOUND, umount};
+#[cfg(target_os = "linux")]
+pub(super) use endpoint::{MountCustody, MountRecordFile};
 pub(super) use service::Control;
 #[cfg(any(test, target_os = "linux"))]
 pub(super) use support::Producer as SupportProducer;
@@ -161,5 +163,7 @@ fn peer_admitted(actual: std::io::Result<u32>, owner: u32, admitted: u32) -> boo
 
 #[cfg(test)]
 mod testkit;
+#[cfg(all(test, target_os = "linux"))]
+pub(super) use testkit::frame as test_frame;
 #[cfg(test)]
 mod tests;

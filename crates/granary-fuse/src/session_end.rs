@@ -20,6 +20,8 @@ use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use granary_core::secure_random::{EntropyUnavailable, SecureRandom};
+
 #[doc(hidden)]
 pub mod fuzz_probe;
 
@@ -137,17 +139,66 @@ pub enum UnmountAction {
     LeaveReplacement,
 }
 
-/// A FUSE mount, identified by its superblock's device number.
+/// A random number that tells one FUSE mount from every other mount.
+///
+/// It is the mount's `max_read` option. The kernel keeps the option with the
+/// superblock, shows it in the mount table until the last mount is gone, and a
+/// remount does not change it. Mount IDs and device numbers are freed with the
+/// mount and used again at once.
+///
+/// `max_read` is an upper limit for one read request. Every mark is far above
+/// the page limit that the kernel applies too, so it changes no reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MountMark(u32);
+
+impl MountMark {
+    /// Every mark lies from here to the largest `i32`. Linux 3.10 and 4.18
+    /// parse `max_read` as a signed number and refuse larger ones.
+    const LOWEST: u32 = 1 << 30;
+
+    /// Draws a fresh mark.
+    ///
+    /// # Errors
+    ///
+    /// [`EntropyUnavailable`] when no randomness could be drawn.
+    pub fn draw(secure: &mut impl SecureRandom) -> Result<Self, EntropyUnavailable> {
+        let mut random = [0; 4];
+        secure.fill(&mut random)?;
+        // The low 30 bits stay random, and the bit above them is set.
+        Ok(Self(
+            (u32::from_ne_bytes(random) % Self::LOWEST) + Self::LOWEST,
+        ))
+    }
+
+    /// The mount option that puts this mark on a new mount.
+    #[must_use]
+    pub fn mount_option(self) -> fuser::MountOption {
+        fuser::MountOption::CUSTOM(format!("max_read={self}"))
+    }
+}
+
+impl std::fmt::Display for MountMark {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// A FUSE mount, identified by its superblock's device number and its
+/// [`MountMark`].
 ///
 /// The anonymous device is fixed for the connection's life and kept across a
 /// `mount --move` or a renamed parent, so [`MountIdentity::listed`] still
 /// answers `true` for a mount that lives on at another path; a path test would
 /// read such a mount as gone. Only `fuse` and `fuse.*` count. A `fuseblk`
 /// superblock carries its block device's number, never an anonymous one.
+/// The device number is used again soon after the mount is gone. The mark tells
+/// such a later mount apart. A mount that showed no mark when it was captured
+/// matches only a row with the same device and no mark.
 /// See [`MountIdentity::check_unmount_target`] for the limit of this identity.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MountIdentity {
     device: (u32, u32),
+    mark: Option<MountMark>,
 }
 
 impl MountIdentity {
@@ -165,18 +216,24 @@ impl MountIdentity {
         Self::capture_in(&read_mountinfo()?, path)
     }
 
-    /// Checks the top mount and the original device in one mountinfo snapshot.
+    /// The mark that the mount table showed for this mount.
+    #[must_use]
+    pub fn mark(&self) -> Option<MountMark> {
+        self.mark
+    }
+
+    /// Checks the top mount and the original mount in one mountinfo snapshot.
     ///
     /// Linux allocates the lowest free anonymous device number, making
-    /// immediate reuse likely. A new FUSE mount reusing that number can
-    /// only cause a false failure in [`Self::listed`], but at the same
-    /// path it can wrongly authorize an unmount here. A subsequent
+    /// immediate reuse likely. If neither mount has a mark, a new FUSE mount
+    /// reusing that number can cause a false failure in [`Self::listed`], and
+    /// at the same path it can wrongly authorize an unmount here. A subsequent
     /// path operation also resolves the path separately from this check.
     ///
     /// # Errors
     ///
-    /// Fails if the table cannot be read or parsed, or the original device
-    /// is still listed but cannot be confirmed on top at `path`.
+    /// Fails if the table cannot be read or parsed, or if this mount is still
+    /// listed but cannot be confirmed on top at `path`.
     pub fn check_unmount_target(&self, path: &Path) -> io::Result<UnmountAction> {
         self.check_unmount_target_in(&read_mountinfo()?, path)
     }
@@ -200,7 +257,7 @@ impl MountIdentity {
     }
 
     /// Whether any mountinfo row, at any path, still carries this mount's
-    /// device with a FUSE filesystem type.
+    /// device and mark with a FUSE filesystem type.
     ///
     /// # Errors
     ///
@@ -244,11 +301,13 @@ impl MountIdentity {
         }
     }
 
-    /// Whether a FUSE row carrying this mount's device is mounted at `path`.
+    /// Whether a FUSE row carrying this mount's device and mark is mounted at
+    /// `path`.
     ///
     /// For an owner that never moves its mount, such as a test fixture on its
-    /// own scratch path: a concurrent mount that took over a freed device
-    /// number sits at its own path, so it cannot answer `true` here.
+    /// own scratch path: a concurrent mount without a mark that took over a
+    /// freed device number sits at its own path, so it cannot answer `true`
+    /// here.
     ///
     /// # Errors
     ///
@@ -290,12 +349,22 @@ impl MountIdentity {
                 format!("the mount at {} is not a FUSE mount", path.display()),
             ));
         }
-        Ok(Self { device: row.device })
+        Ok(Self::of_row(row))
     }
 
-    /// Matches only FUSE rows with the captured device.
-    fn matches_row(&self, row: &MountRow<'_>) -> bool {
-        row.fuse && row.device == self.device
+    /// The identity of the mount that `row` lists.
+    #[must_use]
+    pub fn of_row(row: &MountRow<'_>) -> Self {
+        Self {
+            device: row.device,
+            mark: row.mark(),
+        }
+    }
+
+    /// Matches only FUSE rows with the captured device and mark.
+    #[must_use]
+    pub fn matches_row(&self, row: &MountRow<'_>) -> bool {
+        row.fuse && Self::of_row(row) == *self
     }
 
     /// Checks all layers at the path, including covered mounts.
@@ -305,7 +374,7 @@ impl MountIdentity {
             .any(|row| self.matches_row(row)))
     }
 
-    /// Checks every path in the supplied table for this device.
+    /// Checks every path in the supplied table for this mount.
     fn listed_in(&self, mountinfo: &[u8]) -> io::Result<bool> {
         Ok(mountinfo_rows(mountinfo)?
             .iter()
@@ -313,7 +382,7 @@ impl MountIdentity {
     }
 }
 
-fn read_mountinfo() -> io::Result<Vec<u8>> {
+pub(super) fn read_mountinfo() -> io::Result<Vec<u8>> {
     std::fs::read("/proc/self/mountinfo")
 }
 
@@ -323,10 +392,13 @@ pub struct MountRow<'a> {
     /// Field 1. Linux gives the ID of a mount that ended to a later one, so an
     /// ID alone does not identify a mount across two tables.
     pub mount_id: u32,
-    /// Field 2, the mount this one is attached to.
-    parent_id: u32,
+    /// Field 2, the mount this one is attached to, on top of it or inside it.
+    pub parent_id: u32,
     /// Field 3, `major:minor`.
     pub device: (u32, u32),
+    /// Field 4, the part of the filesystem that is mounted, as kernel-escaped
+    /// bytes. A bind mount of a folder has another root than `/`.
+    pub root: &'a [u8],
     /// Field 5 as the kernel wrote it, its escapes already checked; decoded
     /// only where a path is compared or [`MountRow::mount_point`] is called.
     mount_point: &'a [u8],
@@ -341,6 +413,26 @@ pub struct MountRow<'a> {
 }
 
 impl MountRow<'_> {
+    /// The mark among the superblock options. `None` without a `max_read` or
+    /// with one outside the range of a [`MountMark`].
+    fn mark(&self) -> Option<MountMark> {
+        self.super_options
+            .split(|&b| b == b',')
+            .find_map(|option| option.strip_prefix(b"max_read="))
+            .and_then(decimal)
+            .filter(|number| (MountMark::LOWEST..=i32::MAX.unsigned_abs()).contains(number))
+            .map(MountMark)
+    }
+
+    /// Whether the decoded mount point is exactly `path`'s bytes.
+    ///
+    /// # Errors
+    /// Refuses a mount point that the kernel would not write.
+    pub fn is_at(&self, path: &Path) -> io::Result<bool> {
+        use std::os::unix::ffi::OsStrExt as _;
+        Ok(mountinfo_unescape(self.mount_point)? == path.as_os_str().as_bytes())
+    }
+
     /// The mount point, with the kernel's escapes decoded.
     ///
     /// # Errors
@@ -361,11 +453,9 @@ pub fn mountinfo_rows_at<'a>(mountinfo: &'a [u8], path: &Path) -> io::Result<Vec
 
 /// Selects rows whose decoded mount point is exactly `path`'s bytes.
 fn rows_at<'a>(rows: Vec<MountRow<'a>>, path: &Path) -> io::Result<Vec<MountRow<'a>>> {
-    use std::os::unix::ffi::OsStrExt as _;
-    let wanted = path.as_os_str().as_bytes();
     let mut selected = Vec::new();
     for row in rows {
-        if mountinfo_unescape(row.mount_point)? == wanted {
+        if row.is_at(path)? {
             selected.push(row);
         }
     }
@@ -443,6 +533,7 @@ pub fn mountinfo_rows(mountinfo: &[u8]) -> io::Result<Vec<MountRow<'_>>> {
             Some(&mount_id),
             Some(&parent_id),
             Some(&device),
+            Some(&root),
             Some(&mount_point),
             Some(&fstype),
             Some(&source),
@@ -452,6 +543,7 @@ pub fn mountinfo_rows(mountinfo: &[u8]) -> io::Result<Vec<MountRow<'_>>> {
             fields.first(),
             fields.get(1),
             fields.get(2),
+            fields.get(3),
             fields.get(4),
             separator.and_then(|sep| fields.get(sep + 1)),
             separator.and_then(|sep| fields.get(sep + 2)),
@@ -472,6 +564,7 @@ pub fn mountinfo_rows(mountinfo: &[u8]) -> io::Result<Vec<MountRow<'_>>> {
             mount_id: parse_id(mount_id)?,
             parent_id: parse_id(parent_id)?,
             device: parse_device(device)?,
+            root,
             mount_point,
             filesystem: fstype,
             fuse: fstype == b"fuse" || fstype.starts_with(b"fuse."),

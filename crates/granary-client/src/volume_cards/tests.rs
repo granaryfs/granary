@@ -854,3 +854,32 @@ fn compares_three_hundred_cards_in_several_organizations() {
          xn--bcher-kva.example/volume-99.card"
     );
 }
+
+/// The same number of cards in one folder, as an organization with many volumes has.
+#[test]
+fn compares_three_hundred_cards_in_one_organization() {
+    let machine = Machine::new();
+    for index in 0..300 {
+        let volume = format!("volume-{index}");
+        machine.install(
+            "example.org",
+            &volume,
+            &other_key(card("example.org", &volume)),
+        );
+    }
+    let checked = machine.cards().check().unwrap();
+    assert_eq!(checked.card_count, 301);
+    assert!(checked.refused.is_empty() && checked.ignored.is_empty());
+    assert!(machine.skipped().is_empty());
+
+    machine.install(
+        "example.org",
+        "volume-299",
+        &card("example.org", "volume-299"),
+    );
+    assert_eq!(
+        machine.refusal(),
+        "example.com/tools.card: another organization uses the same publisher key: \
+         example.org/volume-299.card"
+    );
+}

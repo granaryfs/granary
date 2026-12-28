@@ -169,16 +169,12 @@ max-threads = 1
 filter = 'package(granary-client) & test(mounted::indexed::)'
 test-group = "mounted-large-fixtures"
 
-# The CLI's daemon rows each mount a real FUSE filesystem and then read the
-# mount table to tell a clean end from a mount that survived. The daemon
-# identifies its mount by the superblock's device number, which the kernel
-# hands to the next anonymous mount at once, so a sibling row mounting while
-# a daemon ends can read as that daemon's mount still listed: a clean end
-# exits 1. That is the rule's documented safe-direction residual, not a
-# defect, but rows that assert exit 0 cannot mount beside each other. One at
-# a time, the archive takes about 17 s against about 6 s in parallel. CI's
-# fuse job and `scripts/linux-container.sh mount` run this archive on its
-# own; a run that mounts other packages' rows beside it can still collide.
+# The CLI's daemon rows each mount a real FUSE filesystem. The daemon and the
+# rows recognize a mount by its mark, so a sibling's mount that takes over a
+# freed device number does not read as theirs. Several rows create and remove
+# the runtime directory of the same test user, though, and one renames such a
+# directory, so they run one at a time. CI's fuse job and
+# `scripts/linux-container.sh mount` run this archive on its own.
 [test-groups.daemon-mounts]
 max-threads = 1
 

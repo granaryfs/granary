@@ -30,8 +30,9 @@
 //! Inbound names — what `attach` reads back: `TargetRows` (and its `Absent`,
 //! `AllGran` and `Mixed` variants, and `Mixed`'s `any_gran` field, none of
 //! which a lexical seam measure can see), `still_mounted_via_findmnt` and
-//! `refuse_if_already_mounted`, `ControlMount`, `control_mounts` and
-//! `mount_namespace`. Control observation reuses the strict FUSE parser;
+//! `refuse_if_already_mounted`, `ControlMount`, `control_mounts`,
+//! `mount_namespace`, `Place`, `place_of`, `MountRecord`, `mount_record` and
+//! `boot_id`. Control observation reuses the strict FUSE parser;
 //! `umount_control_target` in the parent decides owner wait or root detach.
 //!
 //! **Reach into the parent.** Production uses one parent item,
@@ -59,6 +60,9 @@ pub(super) struct ControlMount {
     pub key: granary_core::mount_control::MountKey,
     pub owner: u32,
     pub configured: bool,
+    /// Finds this mount again after it was moved, and tells it from a later
+    /// one with the same numbers.
+    pub identity: granary_fuse::MountIdentity,
 }
 
 /// Recognizes `GranaryFS` source labels. A label cannot establish mount identity.
@@ -73,7 +77,15 @@ pub(super) fn control_mounts_in(
     path: &Path,
     namespace: (u64, u64),
 ) -> std::io::Result<Vec<ControlMount>> {
-    let rows = granary_fuse::mountinfo_rows_at(bytes, path)?;
+    control_mounts_of(&granary_fuse::mountinfo_rows_at(bytes, path)?, namespace)
+}
+
+/// The owners and sources of the mounts in these rows of one path.
+#[cfg(any(test, target_os = "linux"))]
+fn control_mounts_of(
+    rows: &[granary_fuse::MountRow<'_>],
+    namespace: (u64, u64),
+) -> std::io::Result<Vec<ControlMount>> {
     if rows
         .iter()
         .any(|row| !row.fuse || !is_gran_source(row.source))
@@ -113,6 +125,7 @@ pub(super) fn control_mounts_in(
                 fuse_major: row.device.0,
                 fuse_minor: row.device.1,
             },
+            identity: granary_fuse::MountIdentity::of_row(row),
         });
     }
     Ok(mounts)
@@ -131,12 +144,133 @@ pub(super) fn mount_namespace() -> std::io::Result<(u64, u64)> {
 
 #[cfg(target_os = "linux")]
 pub(super) fn control_mounts(path: &Path) -> std::io::Result<Vec<ControlMount>> {
+    control_mounts_in(&read_mountinfo()?, path, mount_namespace()?)
+}
+
+#[cfg(target_os = "linux")]
+fn read_mountinfo() -> std::io::Result<Vec<u8>> {
     let file = open_regular_read(Path::new("/proc/self/mountinfo"))?;
-    control_mounts_in(
-        &read_bounded(file, MOUNTINFO_MAX_BYTES)?,
-        path,
-        mount_namespace()?,
-    )
+    read_bounded(file, MOUNTINFO_MAX_BYTES)
+}
+
+/// The number that the kernel draws at each boot, as it writes it.
+#[cfg(target_os = "linux")]
+pub(super) fn boot_id() -> std::io::Result<Vec<u8>> {
+    let file = open_regular_read(Path::new("/proc/sys/kernel/random/boot_id"))?;
+    let id = read_bounded(file, 64)?.trim_ascii().to_vec();
+    if id.is_empty() {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    Ok(id)
+}
+
+/// Where a mount is, in one reading of the whole mount table.
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Place {
+    /// At the path that was asked for, on top or covered.
+    Here,
+    /// Only at other paths.
+    Elsewhere,
+    Gone,
+}
+
+/// Looks for the mount at `path` and at every other one.
+#[cfg(any(test, target_os = "linux"))]
+fn place_in(
+    bytes: &[u8],
+    identity: granary_fuse::MountIdentity,
+    path: &Path,
+) -> std::io::Result<Place> {
+    let mut place = Place::Gone;
+    for row in granary_fuse::mountinfo_rows(bytes)? {
+        if identity.matches_row(&row) {
+            if row.is_at(path)? {
+                return Ok(Place::Here);
+            }
+            place = Place::Elsewhere;
+        }
+    }
+    Ok(place)
+}
+
+/// Reads the mount table for [`place_in`].
+#[cfg(target_os = "linux")]
+pub(super) fn place_of(
+    identity: granary_fuse::MountIdentity,
+    path: &Path,
+) -> std::io::Result<Place> {
+    place_in(&read_mountinfo()?, identity, path)
+}
+
+/// What the mount table says about one mount by name, in the form in which its
+/// serving process saves it.
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Debug)]
+pub(super) struct MountRecord {
+    pub mount: ControlMount,
+    /// Compared byte for byte with the saved record and never decoded. The
+    /// path comes last, because it is the only value that can hold a newline.
+    pub text: Vec<u8>,
+}
+
+/// Builds the record of the only mount at `path`. `None` if nothing is mounted
+/// there.
+///
+/// # Errors
+/// Refuses a mount that is not a whole volume mounted by name with a mark, a
+/// second mount at `path`, and a mount that is attached to this one.
+#[cfg(any(test, target_os = "linux"))]
+pub(super) fn mount_record_in(
+    bytes: &[u8],
+    path: &Path,
+    namespace: (u64, u64),
+    boot_id: &[u8],
+) -> std::io::Result<Option<MountRecord>> {
+    let refused = |reason| Err(std::io::Error::other(reason));
+    let mut attached_to = Vec::new();
+    let mut here = Vec::new();
+    for row in granary_fuse::mountinfo_rows(bytes)? {
+        attached_to.push(row.parent_id);
+        if row.is_at(path)? {
+            here.push(row);
+        }
+    }
+    let mounts = control_mounts_of(&here, namespace)?;
+    let (mount, row) = match (mounts.as_slice(), here.as_slice()) {
+        ([], []) => return Ok(None),
+        ([mount], [row]) => (*mount, row),
+        _ => return refused("refusing: more than one mount is at this path"),
+    };
+    if attached_to.contains(&row.mount_id) {
+        return refused("refusing: another mount is on top of this one or inside it");
+    }
+    let Some(mark) = mount.identity.mark() else {
+        return refused("refusing: this mount does not carry the mark of gran mount");
+    };
+    if !mount.configured || row.root != b"/" {
+        return refused("refusing: this is not a whole volume mounted by name");
+    }
+    let mut text = b"granary-mount-v1\nboot=".to_vec();
+    text.extend_from_slice(boot_id);
+    text.extend_from_slice(
+        format!(
+            "\nnamespace={}:{}\nuser={}\nmount={}\ndevice={}:{}\nmark={mark}\nroot=/\nsource=",
+            namespace.0, namespace.1, mount.owner, row.mount_id, row.device.0, row.device.1,
+        )
+        .as_bytes(),
+    );
+    text.extend_from_slice(row.source);
+    text.extend_from_slice(b"\npath=");
+    text.extend_from_slice(path.as_os_str().as_bytes());
+    text.push(b'\n');
+    Ok(Some(MountRecord { mount, text }))
+}
+
+/// Reads the mount table for [`mount_record_in`].
+#[cfg(target_os = "linux")]
+pub(super) fn mount_record(path: &Path, boot_id: &[u8]) -> std::io::Result<Option<MountRecord>> {
+    mount_record_in(&read_mountinfo()?, path, mount_namespace()?, boot_id)
 }
 
 /// Read at most `limit + 1` bytes from `r`, refusing when that many are
@@ -215,13 +349,8 @@ pub(super) fn refuse_if_already_mounted(mountpoint: &Path) -> Result<PathBuf, Mo
         })
     }
     let real = canonical(mountpoint)?;
-    let mountinfo_path = Path::new("/proc/self/mountinfo");
-    let f = open_regular_read(mountinfo_path).map_err(|e| MountPreflightError::Io {
-        path: mountinfo_path.to_owned(),
-        detail: e.to_string(),
-    })?;
-    let bytes = read_bounded(f, MOUNTINFO_MAX_BYTES).map_err(|e| MountPreflightError::Io {
-        path: mountinfo_path.to_owned(),
+    let bytes = read_mountinfo().map_err(|e| MountPreflightError::Io {
+        path: Path::new("/proc/self/mountinfo").to_owned(),
         detail: e.to_string(),
     })?;
     refuse_if_mounted_in(&bytes, &real, mountpoint)?;

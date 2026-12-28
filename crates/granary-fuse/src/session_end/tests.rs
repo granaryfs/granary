@@ -552,6 +552,107 @@ fn mountinfo_rows_refuse_a_malformed_device_field() {
     assert_eq!(cases, 7);
 }
 
+/// [`stacked_row`] of a FUSE mount with these options after its own superblock options.
+fn marked_row(device: &str, mount_point: &[u8], options: &str) -> Vec<u8> {
+    let row = stacked_row((40, 1), device, mount_point, "fuse.gran");
+    let mut row = row.strip_suffix(b"\n").unwrap().to_vec();
+    row.extend_from_slice(options.as_bytes());
+    row.push(b'\n');
+    row
+}
+
+/// The device number is used again at once, so only the mark tells a later
+/// mount from ours.
+#[test]
+fn a_reused_device_with_another_mark_is_not_our_mount() {
+    use super::UnmountAction::{LeaveReplacement, Proceed};
+    let path = Path::new("/mnt/gran");
+    let root = stacked_row((1, 0), "252:1", b"/", "ext4");
+    let table = |options: &str| body(&[root.clone(), marked_row("0:47", b"/mnt/gran", options)]);
+    let ours = ",max_read=1342177311";
+    let mut cases = 0;
+    for (captured, current, same) in [
+        (ours, ours, true),
+        // A remount can add or reorder other options.
+        (ours, ",allow_other,max_read=1342177311,user_id=0", true),
+        (ours, ",max_read=1342177312", false),
+        (ours, "", false),
+        ("", ours, false),
+        // Without a mark on either side the device decides.
+        ("", "", true),
+        ("", ",max_read=131072", true),
+    ] {
+        let identity = MountIdentity::capture_in(&table(captured), path).unwrap();
+        let current_table = table(current);
+        assert_eq!(
+            (
+                identity.listed_in(&current_table).unwrap(),
+                identity.listed_at_in(&current_table, path).unwrap(),
+                identity
+                    .check_unmount_target_in(&current_table, path)
+                    .unwrap(),
+            ),
+            (same, same, if same { Proceed } else { LeaveReplacement }),
+            "captured {captured:?}, now {current:?}: (listed, listed_at, check)"
+        );
+        cases += 1;
+    }
+    assert_eq!(cases, 7);
+}
+
+/// Fills with one byte, or fails.
+struct Scripted(Option<u8>);
+
+impl granary_core::secure_random::SecureRandom for Scripted {
+    fn fill(
+        &mut self,
+        dest: &mut [u8],
+    ) -> Result<(), granary_core::secure_random::EntropyUnavailable> {
+        dest.fill(
+            self.0
+                .ok_or(granary_core::secure_random::EntropyUnavailable)?,
+        );
+        Ok(())
+    }
+}
+
+/// Every mark fits in an `i32`, and the mount table gives it back.
+#[test]
+fn a_mark_survives_the_mount_table() {
+    let mut cases = 0;
+    for (byte, expected) in [
+        (0, "max_read=1073741824"),
+        (0x55, "max_read=1431655765"),
+        (0xff, "max_read=2147483647"),
+    ] {
+        let mark = super::MountMark::draw(&mut Scripted(Some(byte))).unwrap();
+        assert_eq!(
+            mark.mount_option(),
+            fuser::MountOption::CUSTOM(expected.to_owned())
+        );
+        let table = marked_row("0:47", b"/mnt/gran", &format!(",{expected}"));
+        let identity = MountIdentity::capture_in(&table, Path::new("/mnt/gran")).unwrap();
+        assert_eq!(identity.mark(), Some(mark));
+        cases += 1;
+    }
+    assert_eq!(cases, 3);
+    assert!(super::MountMark::draw(&mut Scripted(None)).is_err());
+
+    for unmarked in [
+        "",
+        ",max_read=1073741823",
+        ",max_read=2147483648",
+        ",max_read=4294967296",
+        ",max_read=-1342177311",
+        ",max_read=",
+        ",no_max_read=1342177311",
+    ] {
+        let table = marked_row("0:47", b"/mnt/gran", unmarked);
+        let identity = MountIdentity::capture_in(&table, Path::new("/mnt/gran")).unwrap();
+        assert_eq!(identity.mark(), None, "{unmarked:?}");
+    }
+}
+
 /// One `/proc/self/mountinfo` row in the kernel's format, with the
 /// caller's mount-point field (field 5) spliced in VERBATIM — escaped
 /// or not, exactly as the test wants the parser to see it.

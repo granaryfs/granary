@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
-// @file-disposition-lines: 107
+// @file-disposition-lines: 111
 
 #![cfg(test)]
 
@@ -44,13 +44,17 @@ fn catalog_includes_mount_and_umount_help() {
     let help = super::help_for(&[OsString::from("umount")]).unwrap();
     assert!(help.starts_with("gran umount <mountpoint>"), "{help}");
     assert!(help.contains("Linux only."), "{help}");
+    let words = help.split_whitespace().collect::<Vec<_>>().join(" ");
     for description in [
         "For the mount owner, request shutdown and wait for the result.",
         "A writable mount may publish pending changes during shutdown.",
-        "Root detaches another user's mount without requesting or waiting for shutdown.",
+        "After a crash, the user who mounted <organization>/<volume> removes that mount with the \
+         same command, if gran mount saved its record and nothing uses the mount.",
+        "Root detaches another user's mount with source gran without requesting or waiting for \
+         shutdown, and refuses one of <organization>/<volume>.",
     ] {
         assert!(
-            help.contains(description),
+            words.contains(description),
             "missing {description:?}: {help}"
         );
     }

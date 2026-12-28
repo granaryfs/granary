@@ -666,22 +666,20 @@ fn support_start_reports_a_fixed_fatal_refusal() {
     assert_eq!(cases, 3);
 }
 
+/// The one mount without a name that `owner` has at a path, with this device.
+fn control_mount(owner: u32, device: &str) -> mount_table::ControlMount {
+    let table = format!("3 1 {device} / /mnt rw - fuse.gran gran rw,user_id={owner}\n");
+    let mounts =
+        mount_table::control_mounts_in(table.as_bytes(), Path::new("/mnt"), (1, 2)).unwrap();
+    mounts[0]
+}
+
 #[test]
 fn support_reply_mount_state_must_match_the_requesters_mountinfo() {
     let scratch = MountScratchDir::new();
     let target = scratch.0.join("mount");
-    let key = granary_core::mount_control::MountKey {
-        namespace_dev: 1,
-        namespace_ino: 2,
-        mount_id: 3,
-        fuse_major: 4,
-        fuse_minor: 5,
-    };
-    let row = mount_table::ControlMount {
-        key,
-        owner: 6,
-        configured: false,
-    };
+    let row = control_mount(6, "4:5");
+    let key = row.key;
     let mounted = granary_core::support_trigger::MountState::Mounted {
         mountpoint: (7, 8),
         key,
@@ -795,17 +793,7 @@ fn support_request_resolution_and_mountinfo_failures_use_the_live_contract() {
 
 #[test]
 fn control_mount_capture_keeps_refusal_detail() {
-    let mount = mount_table::ControlMount {
-        key: granary_core::mount_control::MountKey {
-            namespace_dev: 1,
-            namespace_ino: 2,
-            mount_id: 3,
-            fuse_major: 0,
-            fuse_minor: 4,
-        },
-        owner: 5,
-        configured: false,
-    };
+    let mount = control_mount(5, "0:4");
     let mut cases = 0;
     for reason in [
         None,
@@ -869,17 +857,7 @@ fn control_service_errors_are_reported_without_stopping_mount() {
 
 #[test]
 fn control_mount_capture_refuses_ambiguous_rows() {
-    let mount = mount_table::ControlMount {
-        key: granary_core::mount_control::MountKey {
-            namespace_dev: 1,
-            namespace_ino: 2,
-            mount_id: 3,
-            fuse_major: 0,
-            fuse_minor: 4,
-        },
-        owner: 5,
-        configured: false,
-    };
+    let mount = control_mount(5, "0:4");
     let mut cases = 0;
     for (mounts, reason) in [
         (vec![mount], None),
@@ -2877,6 +2855,46 @@ fn table_sessions() -> Vec<fn() -> SessionVerdict> {
             listed: Err(std::io::Error::other("mountinfo")),
         },
     ]
+}
+
+/// The lock of a mount is free only once nothing can serve that mount.
+#[test]
+fn only_a_clean_end_of_the_session_frees_what_the_daemon_holds() {
+    let freed_after = |session: &SessionVerdict| {
+        let held = std::sync::Arc::new(());
+        let seen = std::sync::Arc::downgrade(&held);
+        release_after(ManuallyDrop::new(held), session);
+        seen.upgrade().is_none()
+    };
+    let freed: Vec<bool> = table_sessions()
+        .iter()
+        .map(|session| freed_after(&session()))
+        .collect();
+    let (clean, rest) = freed.split_first().unwrap();
+    assert!(*clean && rest.len() == 10 && !rest.contains(&true));
+
+    // An unmount that was faster is a clean end, though `run` returns an error.
+    // A panic in `run` itself is not, though the mount is gone too.
+    let raced = || Ok(Err(std::io::Error::from_raw_os_error(libc::ECONNABORTED)));
+    let panicked = || std::thread::spawn(|| panic!("run panicked")).join();
+    let mut cases = 0;
+    for (joined, expected) in [
+        (
+            raced as fn() -> std::thread::Result<std::io::Result<()>>,
+            true,
+        ),
+        (panicked, false),
+    ] {
+        let session = session_verdict(false, false, Ok(()), Some(joined()), || Ok(false), || None);
+        assert_eq!(
+            freed_after(&session),
+            expected,
+            "{}",
+            verdict_name(&session)
+        );
+        cases += 1;
+    }
+    assert_eq!(cases, 2);
 }
 
 fn table_caches() -> Vec<Option<Result<(), String>>> {
@@ -6921,6 +6939,8 @@ fn contention_rate_help_belongs_to_writable_opt_in() {
 
 #[cfg(target_os = "linux")]
 mod daemon_linux;
+#[cfg(target_os = "linux")]
+pub(super) use daemon_linux::{before_mount_record, on_control_break};
 
 /// Builds a command that runs this test binary with the signal state that the
 /// four words of `signal_state.py` name.
@@ -9088,4 +9108,22 @@ fn unmount_guidance_quotes_the_mountpoint_in_both_commands() {
         assert!(guidance.contains(command), "{guidance}");
     }
     assert!(guidance.contains("After confirming the serving process has ended"));
+}
+
+#[test]
+fn a_failed_start_names_both_commands_for_a_mount_that_may_be_left() {
+    assert_eq!(
+        left_mount_diagnostic(Path::new("/mnt/a b")),
+        "gran mount: the mount of this failed start may still be there. Check the mount with \
+         `findmnt -rn -o SOURCE,FSTYPE,OPTIONS --mountpoint '/mnt/a b'`. After confirming the \
+         serving process has ended and the only mount there is the one you intend to remove, an \
+         administrator can run `umount -- '/mnt/a b'`"
+    );
+    // A path that no terminal line can hold gets no command to copy.
+    assert_eq!(
+        left_mount_diagnostic(Path::new("/mnt/a\nb")),
+        "gran mount: the mount of this failed start may still be there. Check this mountpoint \
+         with findmnt. After confirming the serving process has ended and the only mount there \
+         is the one you intend to remove, an administrator can remove it with umount"
+    );
 }
