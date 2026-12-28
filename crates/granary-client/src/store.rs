@@ -293,6 +293,7 @@ pub struct Store {
     directory: Arc<File>,
     lock: Arc<LockedFile>,
     history: Arc<HistoryArea>,
+    write_open_pending: bool,
     pub(crate) publication_poisoned: bool,
     pub(crate) publication_temporary: u64,
     /// Every publication facade opened on this store fails its file syncs.
@@ -433,6 +434,20 @@ impl Store {
         Self::open_writer(root, ControlRootOpen::RequireMarker)
     }
 
+    /// Locks a marked store for recovery admission before repairing its write controls.
+    /// Supply the returned store to the recovery command. Direct writes must
+    /// wait for recovery to admit the saved evidence and settle the write controls.
+    ///
+    /// # Errors
+    /// [`StoreError::MissingStore`] for an absent store or marker,
+    /// [`StoreError::Locked`] when another writer holds the lock,
+    /// [`StoreError::Incompatible`] for custody refusal, or [`StoreError::Io`] for I/O failure.
+    pub fn open_existing_for_recovery(root: &Path) -> Result<Self, StoreError> {
+        let root = Self::root_for_open(root)?;
+        let directory = open_control_root(&root, ControlRootOpen::RequireMarker)?;
+        Self::open_for_admission(root, directory, ControlRootOpen::RequireMarker)
+    }
+
     /// Opens a writable mount store whose held root has access bits 0700.
     pub(crate) fn open_for_writable_mount(root: &Path) -> Result<Self, StoreOpenError> {
         let root = Self::root_for_open(root)?;
@@ -445,7 +460,40 @@ impl Store {
         if mode != 0o700 {
             return Err(StoreOpenError::RootMode { path: root, mode });
         }
-        Self::open_at(root, directory, ControlRootOpen::Create).map_err(StoreOpenError::from)
+        Self::open_for_admission(root, directory, ControlRootOpen::Create)
+            .map_err(StoreOpenError::from)
+    }
+
+    /// Takes or creates the lock for evidence admission, deferring repairs and the staging sweep.
+    fn open_for_admission(
+        root: PathBuf,
+        directory: File,
+        mode: ControlRootOpen,
+    ) -> Result<Self, StoreError> {
+        let expected = marker_contents();
+        if read_marker_bounded_at(&directory, &root)?.as_ref() != Some(&expected) {
+            return Self::open_at(root, directory, mode);
+        }
+        let lock = Self::lock_for_write(&root, &directory)?;
+        if read_marker_bounded_at(&directory, &root)?.as_ref() != Some(&expected) {
+            return Err(StoreError::Incompatible {
+                detail: "store marker changed while taking the lock".into(),
+            });
+        }
+        let mut store = Self::locked(root, directory, lock);
+        store.write_open_pending = true;
+        Ok(store)
+    }
+
+    /// Repairs the write controls and sweeps CAS temporaries after admission.
+    pub(crate) fn settle_write_open(&mut self) -> Result<(), StoreError> {
+        if self.write_open_pending {
+            drop(Self::write_directories(&self.root, &self.directory)?);
+            Self::normalize_write_lock(&self.root, &self.lock)?;
+            sweep_established_txn(&self.directory, &self.root)?;
+            self.write_open_pending = false;
+        }
+        Ok(())
     }
 
     /// Prepare the store for writes after applying the root admission policy.
@@ -473,21 +521,9 @@ impl Store {
 
     /// Initializes or opens store contents relative to the checked root descriptor.
     fn open_at(root: PathBuf, directory: File, mode: ControlRootOpen) -> Result<Self, StoreError> {
-        let txn_path = root.join("txn");
-        let txn = create_structural_dir(&directory, OsStr::new("txn"))
-            .map_err(io_err(format!("open {}", txn_path.display())))?;
-        let objects = create_structural_dir(&directory, OsStr::new("objects"))
-            .map_err(io_err(format!("open {}/objects", root.display())))?;
-        let lock_path = root.join("lock");
-        let lock = at::regular_write(&directory, OsStr::new("lock"), &lock_path, false)
-            .map_err(io_err(format!("open {}", lock_path.display())))?;
-        lock_exclusive(&lock)?;
-        let lock = LockedFile::new(lock);
-        // Only the lock holder changes the control file's mode or bytes.
-        lock.file()
-            .set_permissions(fs::Permissions::from_mode(0o600))
-            .and_then(|()| lock.file().set_len(0))
-            .map_err(io_err(format!("normalize {}", lock_path.display())))?;
+        let (txn, objects) = Self::write_directories(&root, &directory)?;
+        let lock = Self::lock_for_write(&root, &directory)?;
+        Self::normalize_write_lock(&root, &lock)?;
         let expected = marker_contents();
         let create = match read_marker_bounded_at(&directory, &root)? {
             Some(found) if found == expected => false,
@@ -537,6 +573,32 @@ impl Store {
             sweep_established_txn(&directory, &root)?;
         }
         Ok(Self::locked(root, directory, lock))
+    }
+
+    /// Opens or creates the two directories used by CAS writes.
+    fn write_directories(root: &Path, directory: &File) -> Result<(File, File), StoreError> {
+        let txn = create_structural_dir(directory, OsStr::new("txn"))
+            .map_err(io_err(format!("open {}/txn", root.display())))?;
+        let objects = create_structural_dir(directory, OsStr::new("objects"))
+            .map_err(io_err(format!("open {}/objects", root.display())))?;
+        Ok((txn, objects))
+    }
+
+    /// Takes the exclusive lock on the store's singly linked lock file.
+    fn lock_for_write(root: &Path, directory: &File) -> Result<LockedFile, StoreError> {
+        let lock_path = root.join("lock");
+        let lock = at::regular_write(directory, OsStr::new("lock"), &lock_path, false)
+            .map_err(io_err(format!("open {}", lock_path.display())))?;
+        lock_exclusive(&lock)?;
+        Ok(LockedFile::new(lock))
+    }
+
+    /// Normalizes the lock file only while holding its exclusive lock.
+    fn normalize_write_lock(root: &Path, lock: &LockedFile) -> Result<(), StoreError> {
+        lock.file()
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .and_then(|()| lock.file().set_len(0))
+            .map_err(io_err(format!("normalize {}", root.join("lock").display())))
     }
 
     /// Take the existing lock and verify the store without a create, repair or sweep.
@@ -671,6 +733,7 @@ impl Store {
         Self {
             root,
             history: Arc::new(HistoryArea::new(&directory, &lock)),
+            write_open_pending: false,
             directory,
             lock,
             publication_poisoned: false,

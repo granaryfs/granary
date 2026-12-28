@@ -506,6 +506,139 @@ fn normalization_chunk(chunk: usize) {
     }
 }
 
+/// A published base can retire its selected cut before normalizing same-tree history.
+#[test]
+fn normalization_retries_after_retiring_the_published_selection_from_mount() {
+    normalization_retries_after_retiring_the_published_selection(false);
+}
+
+#[test]
+fn normalization_retries_after_retiring_the_published_selection_from_recovery() {
+    normalization_retries_after_retiring_the_published_selection(true);
+}
+
+/// Cuts same-base normalization after a published selection is retired.
+fn normalization_retries_after_retiring_the_published_selection(recover: bool) {
+    use granary_core::overlay_ownership::{self, JournalPrefix, Operation, Pending};
+
+    for (point, phase) in [
+        ("intent.selection", "retired"),
+        ("overlay.journal.normalize", "after_sync"),
+        ("overlay.journal.normalize", "after_rename"),
+        ("overlay.journal.normalize", "after_dir_sync"),
+        ("overlay.normalize.retire", "before"),
+        ("recover.release", "prepared"),
+    ] {
+        if !recover && point == "recover.release" {
+            continue;
+        }
+        let stopped = normalization_fixture(false);
+        let mount = input(&stopped.tree, &stopped.paths);
+        let area = overlay_area(&stopped.paths, &mount);
+        let path = area.join("journal");
+        let before = std::fs::read(&path).unwrap();
+        let scan = journal::scan_journal(&before).unwrap();
+        let through_seq = scan.state.next_seq() - 1;
+        let prefix_digest =
+            journal::scan_journal_with_prefix(&before, Some(through_seq), |_, _| {})
+                .unwrap()
+                .1
+                .unwrap();
+        let mut carrier = super::release::carrier(&stopped);
+        let receipt = intent::decode_receipt(&carrier.current).unwrap();
+        assert_eq!(GrainId::of(&carrier.root), scan.header.base_root);
+        let body = intent::encode_register(
+            &receipt.writer,
+            receipt.epoch,
+            &receipt.instance,
+            receipt.generation,
+            &carrier.root,
+        )
+        .unwrap();
+        carrier.pending.retain(|request| request.body != body);
+        carrier.pending.push(Pending {
+            operation: Operation::Register,
+            body,
+            context: vec![],
+            landing: false,
+            journal_prefix: Some(JournalPrefix {
+                through_seq,
+                prefix_digest,
+            }),
+            first: 0,
+            expires: 1,
+            eligible: 0,
+            attempts: 1,
+            terminal: true,
+            answered: false,
+            answer: vec![],
+        });
+        carrier
+            .pending
+            .sort_by_key(|request| (request.operation, request.generation().unwrap()));
+        std::fs::write(
+            area.join("ownership"),
+            overlay_ownership::encode(&carrier).unwrap(),
+        )
+        .unwrap();
+        let faults = crate::FaultControl::default();
+        faults.arm(point, phase, 1, crate::FaultAction::Fail);
+        let result = super::residual::restart_or_recover(&stopped, recover, &faults);
+        assert!(
+            result.is_err() && faults.fired().len() == 1,
+            "{recover} {point}/{phase}: {result:?}"
+        );
+        assert!(!owes_selection_proof(&stopped));
+        if matches!(phase, "retired" | "after_sync") {
+            assert_normalization_suffix(&stopped, &before, &std::fs::read(&path).unwrap(), &scan);
+        } else {
+            let installed = journal::scan_journal(&std::fs::read(&path).unwrap()).unwrap();
+            assert_eq!(installed.header.base_root, scan.header.base_root);
+            assert!(
+                journal::scan_journal_with(&std::fs::read(&path).unwrap(), |_, record| {
+                    assert!(matches!(record, Record::IntentRegistered { .. }));
+                })
+                .is_ok()
+            );
+        }
+        super::residual::restart_or_recover(&stopped, !recover, &crate::FaultControl::default())
+            .unwrap();
+        assert_eq!(
+            super::nesting::restart_and_read(&stopped, b"a").unwrap(),
+            DIRTY
+        );
+        assert_eq!(publications(&stopped), 1);
+    }
+}
+
+/// Checks that the pre-rename journal has only the durable registration appended.
+#[track_caller]
+fn assert_normalization_suffix(
+    stopped: &Stopped,
+    before: &[u8],
+    after: &[u8],
+    scan: &journal::JournalScan,
+) {
+    assert!(after.starts_with(before));
+    let carrier = super::release::carrier(stopped);
+    let receipt = intent::decode_receipt(&carrier.current).unwrap();
+    let mut suffix = Vec::new();
+    let after = journal::scan_journal_with(after, |seq, record| {
+        if seq >= scan.state.next_seq() {
+            suffix.push(record.clone());
+        }
+    })
+    .unwrap();
+    assert_eq!(after.end, journal::JournalEnd::Clean);
+    let registered =
+        (receipt.generation > scan.state.highest_generation()).then(|| Record::IntentRegistered {
+            generation: receipt.generation,
+            prepared_root: GrainId::of(&carrier.root),
+            cause: journal::IntentCause::DirectorySync,
+        });
+    assert!(suffix.into_iter().eq(registered));
+}
+
 #[test]
 fn normalization_and_release_crash_cuts_rederive_completion_1() {
     normalization_chunk(0);

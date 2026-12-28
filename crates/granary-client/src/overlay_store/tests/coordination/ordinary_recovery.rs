@@ -2,6 +2,85 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use granary_core::overlay_ownership as ownership;
+
+/// Uses the selected cut among multiple retained markers and reads the clean journal once.
+#[test]
+fn clean_history_checks_the_selected_marker_in_one_journal_read() {
+    let (scratch, io, mut client, mut authority) = serving();
+    let prepared = root(client.writer_uuid(), 2);
+    let selected = client
+        .prepare_registration(&prepared, vec![], &Tick(10), |_, _| true)
+        .unwrap();
+    client.dispatch(&selected, &Tick(10)).unwrap();
+    assert_eq!(authority.send(&selected).status, 200);
+    let later = client
+        .prepare_registration(&prepared, vec![], &Tick(11), |_, _| true)
+        .unwrap();
+    client.dispatch(&later, &Tick(11)).unwrap();
+    let mut later = client
+        .snapshot()
+        .pending
+        .iter()
+        .find(|request| request.body == later.bytes())
+        .unwrap()
+        .clone();
+    let receipt = authority.row.unwrap();
+    let takeover = client
+        .prepare_succession_from_row(
+            &intent::ReadbackRow {
+                writer: receipt.writer,
+                epoch: receipt.epoch,
+                generation: receipt.generation,
+                root: &authority.root,
+            },
+            &Tick(12),
+            |_, _| true,
+        )
+        .unwrap();
+    exchange(&mut client, &mut authority, &takeover, 12).unwrap();
+    let journal = io.recovered_bytes("journal").unwrap();
+    let scan = codec::scan_journal(&journal).unwrap();
+    let prefix = ownership::JournalPrefix {
+        through_seq: scan.state.next_seq() - 1,
+        prefix_digest: scan.state.prefix_digest(),
+    };
+    let mut wrong = prefix;
+    wrong.prefix_digest[0] ^= 1;
+    later.terminal = true;
+    later.journal_prefix = Some(wrong);
+    drop(client);
+    io.mutate_recovered("ownership", |bytes| {
+        let mut carrier = ownership::decode(bytes).unwrap();
+        carrier.pending.retain(|request| request.body != later.body);
+        let selected = carrier
+            .pending
+            .iter_mut()
+            .find(|request| request.body == selected.bytes())
+            .unwrap();
+        assert!(selected.terminal && !selected.answered);
+        selected.journal_prefix = Some(prefix);
+        carrier.pending.push(later);
+        *bytes = ownership::encode(&carrier).unwrap();
+    });
+    io.crash();
+    let mut client = start(&scratch, &io, 30);
+    assert_eq!(
+        client.snapshot().pending.last().unwrap().journal_prefix,
+        Some(wrong)
+    );
+    let from = io.0.lock().unwrap().trace.len();
+    let result = client.check_clean_selected_history();
+    assert_eq!(result, Ok(Some(scan.header)));
+    assert_eq!(
+        io.0.lock().unwrap().trace[from..]
+            .iter()
+            .filter(|(op, path)| op == "read" && path.ends_with("journal"))
+            .count(),
+        1,
+        "clean admission and the selected digest share one journal read"
+    );
+}
 
 #[test]
 fn accepted_initial_register_from_released_receipt_remains_recoverable() {

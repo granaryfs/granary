@@ -7,6 +7,7 @@ use super::{
     BundleOverlay, BundleRefusal, CoordinationError, OverlayEntry, OverlayError, OverlayIo,
     OverlayReadiness, OverlayStore, OwnershipStatus, Store, WritableStore, refused,
 };
+use crate::overlay_store::ReplaySelection;
 use crate::overlay_store::{
     CaptureToken, CapturedFile, CapturedPart, CapturedRange, OverlayCursor, OverlayDirectoryQuery,
     OverlayPage, OverlayQuery, OverlayQueryEntry, OverlaySummary, RecoveryCommit,
@@ -15,6 +16,15 @@ use crate::overlay_store::{
 use granary_core::hash::GrainId;
 use granary_core::overlay_journal::{Location, Record};
 use granary_core::sheaf::Timestamp;
+
+#[cfg(test)]
+type ReplayClock = Box<dyn FnOnce(tokio::time::Instant) -> tokio::time::Instant>;
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static REPLAY_CLOCK: std::cell::Cell<Option<ReplayClock>>
+        = const { std::cell::Cell::new(None) };
+}
 
 pub struct WritableOverlay<'a, P: OverlayIo> {
     pub(super) overlay: &'a mut OverlayStore<P>,
@@ -658,8 +668,40 @@ impl<P: OverlayIo> WritableStore<P> {
         carry_forward: bool,
     ) -> Result<(), CoordinationError> {
         let permission = self.permission()?;
-        self.open_overlay_local_with(header, base, io, carry_forward, &permission)
+        let prefix = self
+            .unanswered_selected_journal_prefix()
+            .map(ReplaySelection::Local);
+        self.open_overlay_local_with(header, base, io, carry_forward, &permission, (None, prefix))
     }
+
+    /// Replays the journal under the retained owner or released receipt, with a proof deadline.
+    pub(crate) fn open_recovery_overlay(
+        &mut self,
+        header: granary_core::overlay_journal::JournalHeader,
+        view: std::sync::Arc<super::ViewContext>,
+        entries: Vec<OverlayEntry>,
+        io: P,
+        (deadline, selection): (tokio::time::Instant, Option<ReplaySelection>),
+    ) -> Result<(), CoordinationError> {
+        let permission = if self.recovery_released() {
+            self.released_recovery_permission()?
+        } else {
+            self.permission()?
+        };
+        self.open_overlay_local_with(
+            header,
+            entries,
+            io,
+            false,
+            &permission,
+            (Some(deadline), selection),
+        )?;
+        self.bind_mount(view);
+        Ok(())
+    }
+
+    /// Opens over a released receipt without a deadline in the recovery fixture.
+    #[cfg(test)]
     pub(crate) fn open_released_overlay_local(
         &mut self,
         header: granary_core::overlay_journal::JournalHeader,
@@ -667,8 +709,12 @@ impl<P: OverlayIo> WritableStore<P> {
         io: P,
     ) -> Result<(), CoordinationError> {
         let permission = self.released_recovery_permission()?;
-        self.open_overlay_local_with(header, base, io, false, &permission)
+        let prefix = self
+            .unanswered_selected_journal_prefix()
+            .map(ReplaySelection::Local);
+        self.open_overlay_local_with(header, base, io, false, &permission, (None, prefix))
     }
+    /// Opens the overlay with local objects and retains the selected proof from replay.
     fn open_overlay_local_with(
         &mut self,
         header: granary_core::overlay_journal::JournalHeader,
@@ -676,19 +722,35 @@ impl<P: OverlayIo> WritableStore<P> {
         io: P,
         carry_forward: bool,
         permission: &OwnershipStatus,
+        (deadline, selection): (Option<tokio::time::Instant>, Option<ReplaySelection>),
     ) -> Result<(), CoordinationError> {
         self.invalidate_clean_content()?;
+        let mut source = crate::overlay_store::local_content::LocalContent::new(&self.store);
+        if selection.is_some() {
+            source.track_verified_objects();
+        }
+        let now = || {
+            #[cfg(test)]
+            if let (Some(clock), Some(deadline)) = (REPLAY_CLOCK.take(), deadline) {
+                return clock(deadline);
+            }
+            crate::SyncRuntime::now(&crate::TokioSyncRuntime)
+        };
+        if let Some(deadline) = deadline {
+            source.set_replay_deadline(deadline, &now);
+        }
         let result = OverlayStore::open_shared(
             &self.store,
             self.config.clone(),
             header,
             base,
             permission,
-            &mut crate::overlay_store::local_content::LocalContent::new(&self.store),
+            &mut source,
             io,
             self.faults.clone(),
             carry_forward,
             self.cap_retry,
+            selection,
         );
         self.retain_overlay_bundle(result.as_ref().err());
         self.install_overlay(result?);
@@ -701,6 +763,14 @@ impl<P: OverlayIo> WritableStore<P> {
     /// A journal that does not scan or belongs to another writer, which keeps
     /// its temporary, or the area's I/O.
     pub(crate) fn remove_interrupted_journal_temporary(&mut self) -> Result<(), CoordinationError> {
+        if self
+            .carrier
+            .pending
+            .iter()
+            .any(|request| !request.answered && request.journal_prefix.is_some())
+        {
+            return Ok(());
+        }
         let result =
             crate::overlay_store::remove_interrupted_journal_temporary(&mut self.io, &self.area);
         self.retain_overlay_bundle(result.as_ref().err());

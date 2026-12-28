@@ -49,6 +49,17 @@ fn prepare(
     objects: &mut Objects,
     known: &mut BTreeMap<GrainId, FileGrains>,
 ) -> (PendingIntent, Vec<u8>, CaptureCoverageInput) {
+    try_prepare(client, boundary, bytes, objects, known).unwrap()
+}
+
+/// Builds and flushes the fixture projection, then runs real registration preparation.
+fn try_prepare(
+    client: &mut WritableStore<SimIo>,
+    boundary: &SyncBoundary,
+    bytes: &[&[u8]],
+    objects: &mut Objects,
+    known: &mut BTreeMap<GrainId, FileGrains>,
+) -> Result<(PendingIntent, Vec<u8>, CaptureCoverageInput), CoordinationError> {
     assert_eq!(bytes.len(), boundary.files().len());
     let mut payloads = Vec::new();
     let mut selected = Vec::new();
@@ -108,13 +119,376 @@ fn prepare(
     doc.manifest_root = tree.root;
     let root = granary_core::root::encode_root(&doc).unwrap();
     let input = projection.coverage_input(GrainId::of(&root));
+    client.overlay_transaction(|t| t.flush_sync_boundary(boundary))?;
+    let request = client.prepare_sync_registration(
+        &root,
+        boundary.clone(),
+        payloads,
+        &Tick(10),
+        |_, _| true,
+    )?;
+    Ok((request, root, input))
+}
+
+/// Checks the retained seal against the bytes that would survive a crash.
+fn assert_durable_sync_prefix(io: &SimIo, request: &PendingIntent, through_seq: u64) -> [u8; 32] {
+    let carrier =
+        granary_core::overlay_ownership::decode(&io.recovered_bytes("ownership").unwrap()).unwrap();
+    let prefix = carrier
+        .pending
+        .iter()
+        .find(|pending| pending.body == request.bytes())
+        .unwrap()
+        .journal_prefix
+        .unwrap();
+    let journal = codec::scan_journal(&io.recovered_bytes("journal").unwrap()).unwrap();
+    assert_eq!(prefix.through_seq, through_seq);
+    assert_eq!(journal.state.next_seq(), through_seq + 1);
+    assert_eq!(prefix.prefix_digest, journal.state.prefix_digest());
+    prefix.prefix_digest
+}
+
+#[test]
+fn file_sync_retains_the_journal_prefix_across_a_later_rejected_boundary() {
+    let (_scratch, io, mut client, mut authority) = serving();
+    let stage = create_staged_file(&mut client, "selected", b"durable");
+    let unrelated = create_staged_file(&mut client, "unrelated", b"unsynced");
+    let boundary = seal(&mut client, SyncTarget::Stage(stage));
+    let mut objects = Objects::default();
+    let (request, root, input) = prepare(
+        &mut client,
+        &boundary,
+        &[b"durable"],
+        &mut objects,
+        &mut BTreeMap::new(),
+    );
+    let digest = assert_durable_sync_prefix(&io, &request, boundary.through_seq());
+    let unrelated_bytes = io.recovered_bytes(&format!("{unrelated:016x}")).unwrap();
+    assert_ne!(
+        unrelated_bytes.get(codec::STAGING_HEADER_LEN..),
+        Some(b"unsynced".as_slice())
+    );
+    assert_eq!(input.identities.len(), 1);
+    assert_eq!(input.identities[0].stage_id, Some(stage));
+    let raw = io.recovered_bytes("journal").unwrap();
+    let mut named_unrelated = false;
+    codec::scan_journal_with(&raw, |_, record| {
+        named_unrelated |=
+            matches!(record, Record::WriteExtent { stage_id, .. } if *stage_id == unrelated);
+    })
+    .unwrap();
+    assert!(named_unrelated);
+    assert!(
+        complete(&mut client, &mut authority, &request, input, &objects)[0]
+            .result
+            .is_ok()
+    );
+    let before = codec::scan_journal(&io.recovered_bytes("journal").unwrap()).unwrap();
+    let publication = [8; 16];
+    let seq = client
+        .overlay_transaction(|t| {
+            let cut = t.capture_boundary()?;
+            t.record_boundary(cut, GrainId::of(&root), publication)
+        })
+        .unwrap();
+    assert!(seq > boundary.through_seq());
     client
-        .overlay_transaction(|t| t.flush_sync_boundary(boundary))
+        .overlay_transaction(|t| t.replace_rejected(seq, publication))
         .unwrap();
-    let request = client
-        .prepare_sync_registration(&root, boundary.clone(), payloads, &Tick(10), |_, _| true)
-        .unwrap();
-    (request, root, input)
+    let after = codec::scan_journal(&io.recovered_bytes("journal").unwrap()).unwrap();
+    assert_eq!(after.state.next_seq(), before.state.next_seq());
+    assert_eq!(after.state.prefix_digest(), before.state.prefix_digest());
+    // The later FileSynced record also survives. Compare the original cut
+    // using the exact records read from the replacement.
+    let mut prefix = Vec::new();
+    codec::scan_journal_with(&io.recovered_bytes("journal").unwrap(), |seq, record| {
+        if seq <= boundary.through_seq() {
+            prefix.push(record.clone());
+        }
+    })
+    .unwrap();
+    // A different header checksum must not alter the canonical digest either.
+    let header = codec::JournalHeader {
+        writer: [88; 16],
+        ..after.header
+    };
+    let bytes = codec::encode_journal(&header, &prefix).unwrap();
+    assert_eq!(
+        codec::scan_journal(&bytes).unwrap().state.prefix_digest(),
+        digest
+    );
+}
+
+#[test]
+fn file_sync_can_carry_a_previously_flushed_file() {
+    let (_scratch, io, mut client, mut authority) = serving();
+    let first = create_staged_file(&mut client, "first", b"first");
+    let second = create_staged_file(&mut client, "second", b"second");
+    let mut objects = Objects::default();
+    let mut known = BTreeMap::new();
+    let boundary = seal(&mut client, SyncTarget::Stage(first));
+    let (request, _, input) = prepare(
+        &mut client,
+        &boundary,
+        &[b"first"],
+        &mut objects,
+        &mut known,
+    );
+    assert!(
+        complete(&mut client, &mut authority, &request, input, &objects)[0]
+            .result
+            .is_ok()
+    );
+    let boundary = seal(&mut client, SyncTarget::Stage(second));
+    let (_, _, input) = prepare(
+        &mut client,
+        &boundary,
+        &[b"second"],
+        &mut objects,
+        &mut known,
+    );
+    assert!(
+        input
+            .identities
+            .iter()
+            .any(|entry| entry.stage_id == Some(first))
+    );
+    let bytes = io.recovered_bytes(&format!("{first:016x}")).unwrap();
+    assert_eq!(&bytes[codec::STAGING_HEADER_LEN..], b"first");
+}
+
+#[test]
+fn file_sync_dispatch_waits_for_durable_evidence() {
+    let mut cuts = vec![
+        Some(("intent.send", "before", 1, FaultAction::Crash)),
+        Some(("intent.reply", "before", 1, FaultAction::Crash)),
+    ];
+    for seam in [
+        "overlay.stage.sync",
+        "overlay.stage.dir_sync",
+        "overlay.journal.pre_sync",
+    ] {
+        for phase in ["before", "after"] {
+            cuts.push(Some((seam, phase, 1, FaultAction::Crash)));
+        }
+    }
+    for phase in [
+        "build",
+        "partial",
+        "before",
+        "after",
+        "sync",
+        "after_sync",
+        "rename",
+        "after_rename",
+        "dir_sync",
+        "after_dir_sync",
+    ] {
+        cuts.push(Some(("intent.pending", phase, 1, FaultAction::Crash)));
+        cuts.push(Some(("intent.pending", phase, 2, FaultAction::Crash)));
+        cuts.push(Some(("overlay.progress", phase, 1, FaultAction::Crash)));
+    }
+    cuts.push(Some(("overlay.progress", "dir_sync", 1, FaultAction::Fail)));
+    cuts.push(None);
+    for cut in cuts {
+        let (_scratch, io, mut client, mut authority) = serving();
+        let stage = create_staged_file(&mut client, "selected", b"durable");
+        let boundary = seal(&mut client, SyncTarget::Stage(stage));
+        let control = client.fault_control();
+        if let Some((seam, phase, occurrence, action)) = cut {
+            control.arm(seam, phase, occurrence, action);
+        }
+        let sends = authority.sends.len();
+        let result = try_prepare(
+            &mut client,
+            &boundary,
+            &[b"durable"],
+            &mut Objects::default(),
+            &mut BTreeMap::new(),
+        )
+        .and_then(|(request, _, _)| {
+            exchange_with(&mut client, &request, 10, || {
+                assert_durable_sync_prefix(&io, &request, boundary.through_seq());
+                let register =
+                    intent::decode_register(request.bytes(), request.volume(), |_, _| true)
+                        .unwrap();
+                let name = crate::overlay_store::progress::file_name(
+                    &request.scope().digest().unwrap(),
+                    request.volume(),
+                );
+                let progress = crate::overlay_store::progress::OverlayProgress::decode(
+                    &io.recovered_bytes(&name).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(progress.armed, (register.epoch, register.generation));
+                authority.send(&request)
+            })
+        });
+        if cut.is_some() {
+            assert!(result.is_err(), "{cut:?}: {result:?}");
+            assert_eq!(control.fired().len(), 1, "{cut:?}");
+            let sent = usize::from(cut.is_some_and(|(seam, _, _, _)| seam == "intent.reply"));
+            assert_eq!(authority.sends.len(), sends + sent, "{cut:?}");
+        } else {
+            assert!(result.is_ok(), "{result:?}");
+            assert_eq!(authority.sends.len(), sends + 1);
+        }
+    }
+}
+
+#[test]
+fn overlay_progress_keeps_both_maxima() {
+    use crate::overlay_store::progress::{OverlayProgress, advance, file_name};
+
+    let (scratch, mut io, mut client, _) = serving();
+    let name = {
+        let carrier = client.snapshot();
+        file_name(&carrier.scope.digest().unwrap(), &carrier.volume)
+    };
+    let initial = OverlayProgress::decode(&io.recovered_bytes(&name).unwrap()).unwrap();
+    assert_eq!(initial.installed_base_seq, 1);
+    assert!(initial.armed > (0, 0));
+    client.replace_adopted(grain(12), 12, vec![]).unwrap();
+    let installed = OverlayProgress::decode(&io.recovered_bytes(&name).unwrap()).unwrap();
+    assert_eq!(
+        installed,
+        OverlayProgress {
+            installed_base_seq: 12,
+            ..initial
+        }
+    );
+    let high = OverlayProgress {
+        armed: (7, 9),
+        boundary_publication: Some([7; 16]),
+        ..installed
+    };
+    let faults = client.fault_control();
+    advance(high, &mut io, &faults, &scratch.0, &name, false).unwrap();
+    advance(
+        OverlayProgress {
+            armed: (6, u64::MAX),
+            installed_base_seq: 2,
+            ..OverlayProgress::default()
+        },
+        &mut io,
+        &faults,
+        &scratch.0,
+        &name,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        OverlayProgress::decode(&io.recovered_bytes(&name).unwrap()),
+        Some(high)
+    );
+    advance(
+        OverlayProgress {
+            armed: (8, 1),
+            installed_base_seq: 3,
+            ..OverlayProgress::default()
+        },
+        &mut io,
+        &faults,
+        &scratch.0,
+        &name,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        OverlayProgress::decode(&io.recovered_bytes(&name).unwrap()),
+        Some(OverlayProgress {
+            armed: (8, 1),
+            ..high
+        })
+    );
+    let faults = FaultControl::default();
+    faults.arm("overlay.progress", "build", 1, FaultAction::Fail);
+    assert!(
+        advance(
+            OverlayProgress {
+                boundary_publication: Some([8; 16]),
+                ..Default::default()
+            },
+            &mut io,
+            &faults,
+            &scratch.0,
+            &name,
+            false,
+        )
+        .is_err()
+    );
+    assert_eq!(faults.fired()[0].record_index, 12);
+}
+
+#[test]
+fn retry_reuses_the_durable_registration_arm() {
+    let (scratch, io, mut client, _) = serving();
+    let stage = create_staged_file(&mut client, "selected", b"durable");
+    let boundary = seal(&mut client, SyncTarget::Stage(stage));
+    let (request, _, _) = prepare(
+        &mut client,
+        &boundary,
+        &[b"durable"],
+        &mut Objects::default(),
+        &mut BTreeMap::new(),
+    );
+    let control = client.fault_control();
+    control.arm("overlay.progress", "dir_sync", 1, FaultAction::Fail);
+    assert!(client.dispatch(&request, &Tick(10)).is_err());
+    client.dispatch(&request, &Tick(10)).unwrap();
+    let name = crate::overlay_store::progress::file_name(
+        &request.scope().digest().unwrap(),
+        request.volume(),
+    );
+    let progress = io.recovered_bytes(&name).unwrap();
+    let sent = intent::decode_register(request.bytes(), request.volume(), |_, _| true).unwrap();
+    assert_eq!(
+        crate::overlay_store::progress::OverlayProgress::decode(&progress)
+            .unwrap()
+            .armed,
+        (sent.epoch, sent.generation)
+    );
+    let start = io.0.lock().unwrap().trace.len();
+    client.dispatch(&request, &Tick(10)).unwrap();
+    let model = io.0.lock().unwrap();
+    assert!(model.trace[start..].iter().all(|(_, path)| {
+        path != &scratch.0
+            && !path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(&name)
+    }));
+}
+
+#[test]
+fn damaged_overlay_progress_reports_its_path_before_sending() {
+    let (scratch, io, mut client, mut authority) = serving();
+    let stage = create_staged_file(&mut client, "selected", b"durable");
+    let boundary = seal(&mut client, SyncTarget::Stage(stage));
+    let (request, _, _) = prepare(
+        &mut client,
+        &boundary,
+        &[b"durable"],
+        &mut Objects::default(),
+        &mut BTreeMap::new(),
+    );
+    let name = crate::overlay_store::progress::file_name(
+        &request.scope().digest().unwrap(),
+        request.volume(),
+    );
+    let path = scratch.0.join(name);
+    io.mutate(&path, |bytes| bytes.truncate(8));
+    let sends = authority.sends.len();
+    let error = exchange(&mut client, &mut authority, &request, 10).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "overlay I/O: damaged overlay progress at {}",
+            path.display()
+        )
+    );
+    assert_eq!(authority.sends.len(), sends);
 }
 
 fn complete(

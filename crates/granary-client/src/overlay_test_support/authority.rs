@@ -19,7 +19,7 @@ use granary_core::intent::{self, Grant, Receipt, ReceiptState};
 use granary_core::overlay_ownership::Operation;
 use granary_core::retained_submission::Scope;
 use granary_core::root::{Timestamp, VolumeName};
-use granary_core::rootstore::{RootStore, RootStoreError};
+use granary_core::rootstore::{RootStore, RootStoreError, filter_above};
 use granary_store::crypto::{TrustedKeys, check_signatures};
 use object_store::memory::InMemory;
 use std::collections::BTreeMap;
@@ -110,6 +110,15 @@ pub(crate) struct AuthorityState {
     /// The store error a root read at each seq answers; every other seq is
     /// served.
     pub(crate) root_fault: BTreeMap<u64, RootStoreError>,
+    /// Numbered root bodies returned by `probe_root_once` in place of the published record.
+    #[cfg(test)]
+    pub(crate) numbered_root_override: BTreeMap<u64, Vec<u8>>,
+    /// Pauses the numbered recovery probe at the specified sequence.
+    #[cfg(test)]
+    pub(crate) numbered_root_delay: BTreeMap<u64, std::time::Duration>,
+    /// Lists an older head while numbered roots remain available.
+    #[cfg(test)]
+    pub(crate) listed_head_override: Option<u64>,
     /// The store error a head probe answers while set.
     pub(crate) probe_fault: Option<RootStoreError>,
     /// While set, a probe that would make `probes` exceed it waits, uncounted,
@@ -144,6 +153,9 @@ pub(crate) struct AuthorityState {
     pub(crate) publish_delay: Option<std::time::Duration>,
     /// Hold the next publication's reply this long after it reaches the store.
     pub(crate) reply_delay: Option<std::time::Duration>,
+    /// Store a publication and drop its first reply.
+    #[cfg(test)]
+    pub(crate) publish_lost_reply: bool,
     /// How many times the head was probed.
     pub(crate) probes: usize,
     /// How many numbered roots were read.
@@ -153,6 +165,9 @@ pub(crate) struct AuthorityState {
     pub(crate) registrations_served: Option<usize>,
     /// Record one registration, then report its judged Backend outcome.
     pub(crate) backend_registration_once: bool,
+    /// Answer an engine registration with token absence without storing it.
+    #[cfg(test)]
+    pub(crate) engine_register_absent_once: bool,
     /// Move the wall tick this far after every read of it, by any clone of
     /// the clock. The clock then advances with the number of reads, not with
     /// elapsed time: a retry's backoff has passed when the engine checks it
@@ -403,13 +418,16 @@ impl RootStore for Authority {
         }
         remote_handle(&self.mem).get_root(volume, seq).await
     }
+    /// Lists the head through the fixture's probe path.
     async fn max_seq(&self, volume: &str) -> Result<Option<u64>, RootStoreError> {
         self.list_head(async { remote_handle(&self.mem).max_seq(volume).await })
             .await
     }
+    /// Lists the head strictly above the floor, including when a listing override is set.
     async fn max_seq_above(&self, volume: &str, floor: u64) -> Result<Option<u64>, RootStoreError> {
         self.list_head(async { remote_handle(&self.mem).max_seq_above(volume, floor).await })
             .await
+            .map(|head| filter_above(head, floor))
     }
     async fn read_hint(
         &self,
@@ -667,7 +685,7 @@ impl Authority {
         self.range_pause = Some(pause);
         self
     }
-    /// Lists the head subject to the fixture's probe limits and errors.
+    /// Applies probe limits and errors before answering from the fixture or the store.
     #[expect(
         clippy::unwrap_used,
         reason = "the fixture authority state is unpoisoned before a generated head probe"
@@ -687,6 +705,12 @@ impl Authority {
                     state.probes += 1;
                     if let Some(error) = &state.probe_fault {
                         return Err(error.clone());
+                    }
+                    #[cfg(test)]
+                    if self.rule != "no_head"
+                        && let Some(seq) = state.listed_head_override
+                    {
+                        return Ok(Some(seq));
                     }
                     break;
                 }
@@ -1206,6 +1230,10 @@ impl crate::SyncRemote for Authority {
         let mut state = self.state.lock().unwrap();
         state.calls[2] += 1;
         state.sends.push(request.bytes().to_vec());
+        #[cfg(test)]
+        if std::mem::take(&mut state.engine_register_absent_once) {
+            return Ok(self.reply(409, Some("intent-absent"), None, vec![]));
+        }
         if let Some(served) = &mut state.registrations_served {
             if *served == 0 {
                 return Ok(self.reply(503, Some("unavailable"), None, vec![]));
@@ -1384,6 +1412,10 @@ impl AuthorityTransport for Authority {
                 .unwrap();
             self.answer_landing(request)
         };
+        #[cfg(test)]
+        if std::mem::take(&mut self.state.lock().unwrap().publish_lost_reply) {
+            return Err(AuthorityError::Elapsed);
+        }
         let reply_delay = self.state.lock().unwrap().reply_delay.take();
         if let Some(delay) = reply_delay {
             crate::SyncRuntime::sleep(&crate::TokioSyncRuntime, delay).await;
@@ -1430,11 +1462,27 @@ impl AuthorityTransport for Authority {
         volume: &str,
         seq: u64,
     ) -> Result<Option<Vec<u8>>, RootStoreError> {
-        self.state
-            .lock()
-            .unwrap()
-            .unretried_facades
-            .push(self.facade);
+        #[cfg(test)]
+        {
+            let delay = self
+                .state
+                .lock()
+                .unwrap()
+                .numbered_root_delay
+                .get(&seq)
+                .copied();
+            if let Some(delay) = delay {
+                crate::SyncRuntime::sleep(&crate::TokioSyncRuntime, delay).await;
+            }
+        }
+        {
+            let mut state = self.state.lock().unwrap();
+            state.unretried_facades.push(self.facade);
+            #[cfg(test)]
+            if let Some(root) = state.numbered_root_override.get(&seq) {
+                return Ok(Some(root.clone()));
+            }
+        }
         self.get_root(volume, seq).await
     }
 }

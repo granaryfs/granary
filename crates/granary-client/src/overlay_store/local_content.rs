@@ -3,33 +3,65 @@
 
 //! Authenticated ranges from the mediator-owned immutable object store.
 
-use super::verified_range::VerifiedRangeCache;
 use super::{ContentSource, OverlayError, OverlayIo, OverlayStore, OwnershipStatus, Store};
+use super::{error::defer_missing, verified_range::VerifiedRangeCache};
 use crate::store::StoreError;
 use granary_core::encoding::{Cursor, ObjectType, open_envelope};
 use granary_core::hash::GrainId;
 use granary_core::manifest::{self, EntryKind, FileGrains, GrainRef};
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
+
+// Compact proofs have a separate fixed budget. Each entry covers a verified
+// subtree, so repeated references need neither another decode nor another walk.
+const MAX_PROVED_LISTS: usize = 262_144;
+
+#[derive(Default)]
+struct ReadChecks<'a> {
+    missing: Option<GrainId>,
+    verified: Option<VerifiedObjects>,
+    deadline: Option<(tokio::time::Instant, &'a dyn Fn() -> tokio::time::Instant)>,
+}
+
+#[derive(Default)]
+struct VerifiedObjects {
+    ranges: VerifiedRangeCache,
+    list_heights: BTreeMap<(GrainId, u64, u64), u32>,
+}
+
+impl ReadChecks<'_> {
+    /// Checks the deadline before replay work or an authenticated object read.
+    fn check_deadline(&self) -> Result<(), OverlayError> {
+        if self
+            .deadline
+            .is_some_and(|(deadline, now)| now() >= deadline)
+        {
+            return Err(OverlayError::ReplayDeadline);
+        }
+        Ok(())
+    }
+}
 
 pub(crate) struct LocalContent<'a> {
     store: &'a Store,
     payload: Option<(GrainId, u64, Arc<FileGrains>)>,
     memo: Option<&'a mut VerifiedRangeCache>,
     expected_size: Option<u64>,
-    missing: Option<GrainId>,
+    checks: ReadChecks<'a>,
 }
 
 impl<'a> LocalContent<'a> {
+    /// Reads authenticated local objects without a resident range cache.
     pub(crate) fn new(store: &'a Store) -> Self {
         Self {
             store,
             payload: None,
             memo: None,
             expected_size: None,
-            missing: None,
+            checks: ReadChecks::default(),
         }
     }
 
+    /// Reuses authenticated local range reads for one namespace size.
     pub(crate) fn with_cache(
         store: &'a Store,
         memo: &'a mut VerifiedRangeCache,
@@ -40,18 +72,34 @@ impl<'a> LocalContent<'a> {
             payload: None,
             memo: Some(memo),
             expected_size,
-            missing: None,
+            checks: ReadChecks::default(),
         }
     }
 
     pub(crate) const fn missing_id(&self) -> Option<GrainId> {
-        self.missing
+        self.checks.missing
     }
 
+    /// Caches verified lists and grains that fit the range cache for the checkpoint walk.
+    pub(crate) fn track_verified_objects(&mut self) {
+        self.checks.verified = Some(VerifiedObjects::default());
+    }
+
+    /// Bounds verification and admission to replay repair with the caller's clock.
+    pub(crate) fn set_replay_deadline(
+        &mut self,
+        deadline: tokio::time::Instant,
+        now: &'a dyn Fn() -> tokio::time::Instant,
+    ) {
+        self.checks.deadline = Some((deadline, now));
+    }
+
+    /// Loads and decodes the canonical file payload.
     pub(crate) fn payload(
         &mut self,
         content: GrainId,
     ) -> Result<(u64, Arc<FileGrains>), OverlayError> {
+        self.checks.check_deadline()?;
         if let Some((id, size, grains)) = &self.payload
             && *id == content
         {
@@ -66,7 +114,7 @@ impl<'a> LocalContent<'a> {
             self.payload = Some((content, size, Arc::clone(&grains)));
             return Ok((size, grains));
         }
-        let bytes = object(self.store, content, &mut self.missing)?;
+        let bytes = object(self.store, content, &mut self.checks.missing)?;
         #[cfg(test)]
         METADATA_VISITS.with(|cell| {
             let (payloads, lists) = cell.get();
@@ -94,6 +142,21 @@ impl<'a> LocalContent<'a> {
         self.payload = Some((content, *size, Arc::clone(&grains)));
         Ok((*size, grains))
     }
+}
+
+/// Verifies the stored file payload and its exact declared size.
+pub(super) fn verify_content_size(
+    source: &mut LocalContent<'_>,
+    content: GrainId,
+    size: u64,
+) -> Result<(), OverlayError> {
+    let (declared, grains) = source.payload(content)?;
+    if declared != size
+        || (size == 0 && !matches!(grains.as_ref(), FileGrains::Inline(refs) if refs.is_empty()))
+    {
+        return Err(OverlayError::ContentCorrupt);
+    }
+    Ok(())
 }
 
 impl<P: OverlayIo> OverlayStore<P> {
@@ -149,6 +212,52 @@ impl<P: OverlayIo> OverlayStore<P> {
 }
 
 impl ContentSource for LocalContent<'_> {
+    fn check_replay_deadline(&self) -> Result<(), OverlayError> {
+        self.checks.check_deadline()
+    }
+
+    fn begin_replay_repair(&mut self) -> Result<(), OverlayError> {
+        self.check_replay_deadline()?;
+        self.checks.deadline = None;
+        Ok(())
+    }
+
+    /// Verifies a checkpoint and defers absent objects while checking their siblings.
+    fn verify_checkpoint(&mut self, content: GrainId, expected: u64) -> Result<(), OverlayError> {
+        verify_content_size(self, content, expected)?;
+        let (size, grains) = self.payload(content)?;
+        match grains.as_ref() {
+            FileGrains::Inline(refs) => {
+                range_from_refs(
+                    self.store,
+                    &mut self.memo,
+                    &mut self.checks,
+                    refs,
+                    size,
+                    0,
+                    size,
+                    &mut None,
+                )?;
+            }
+            FileGrains::Spill { grain_count, root } => {
+                range_from_list(
+                    self.store,
+                    &mut self.memo,
+                    &mut self.checks,
+                    *root,
+                    u64::from(*grain_count),
+                    size,
+                    0,
+                    size,
+                    1,
+                    &mut None,
+                )?;
+            }
+        }
+        self.checks.check_deadline()
+    }
+
+    /// Reads the exact range while verifying the file payload, list bounds and grains.
     fn read_verified(
         &mut self,
         content: GrainId,
@@ -169,31 +278,32 @@ impl ContentSource for LocalContent<'_> {
             return Err(OverlayError::ContentCorrupt);
         }
         let mut output = Vec::with_capacity(length);
+        let mut destination = Some(&mut output);
         match grains.as_ref() {
             FileGrains::Inline(refs) => {
                 range_from_refs(
                     self.store,
                     &mut self.memo,
-                    &mut self.missing,
+                    &mut self.checks,
                     refs,
                     size,
                     offset,
                     end,
-                    &mut output,
+                    &mut destination,
                 )?;
             }
             FileGrains::Spill { grain_count, root } => {
                 range_from_list(
                     self.store,
                     &mut self.memo,
-                    &mut self.missing,
+                    &mut self.checks,
                     *root,
                     u64::from(*grain_count),
                     size,
                     offset,
                     end,
                     1,
-                    &mut output,
+                    &mut destination,
                 )?;
             }
         }
@@ -258,15 +368,16 @@ pub(crate) fn measure_local_reads<T>(action: impl FnOnce() -> T) -> (T, (usize, 
     clippy::too_many_arguments,
     reason = "one bounded inline range with memoized cache and missing-object tracking"
 )]
+/// Verifies the intersecting grains and copies their requested bytes when a destination exists.
 fn range_from_refs(
     store: &Store,
     memo: &mut Option<&mut VerifiedRangeCache>,
-    missing: &mut Option<GrainId>,
+    checks: &mut ReadChecks<'_>,
     refs: &[GrainRef],
     size: u64,
     offset: u64,
     end: u64,
-    output: &mut Vec<u8>,
+    output: &mut Option<&mut Vec<u8>>,
 ) -> Result<(), OverlayError> {
     let total = refs.iter().try_fold(0u64, |sum, r| {
         sum.checked_add(u64::from(r.unpacked_len))
@@ -276,32 +387,53 @@ fn range_from_refs(
         return Err(OverlayError::ContentCorrupt);
     }
     let mut start = 0u64;
+    let mut missing = false;
     for r in refs {
         let next = start
             .checked_add(u64::from(r.unpacked_len))
             .ok_or(OverlayError::ContentCorrupt)?;
         if start < end && next > offset {
+            checks.check_deadline()?;
             let bytes = if let Some(bytes) = memo
                 .as_deref()
                 .and_then(|memo| memo.grain(r.id, r.unpacked_len))
+                .or_else(|| checks.verified.as_ref()?.ranges.grain(r.id, r.unpacked_len))
             {
                 bytes
             } else {
-                Arc::<[u8]>::from(object(store, r.id, missing)?)
+                let Some(bytes) = defer_missing(
+                    object(store, r.id, &mut checks.missing),
+                    output.is_none().then_some(&mut missing),
+                )?
+                else {
+                    start = next;
+                    continue;
+                };
+                Arc::<[u8]>::from(bytes)
             };
             if bytes.len() as u64 != u64::from(r.unpacked_len) {
                 return Err(OverlayError::ContentCorrupt);
             }
-            let from = usize::try_from(offset.saturating_sub(start))
-                .map_err(|_| OverlayError::ContentCorrupt)?;
-            let to =
-                usize::try_from(end.min(next) - start).map_err(|_| OverlayError::ContentCorrupt)?;
-            output.extend_from_slice(bytes.get(from..to).ok_or(OverlayError::ContentCorrupt)?);
+            if let Some(output) = output.as_deref_mut() {
+                let from = usize::try_from(offset.saturating_sub(start))
+                    .map_err(|_| OverlayError::ContentCorrupt)?;
+                let to = usize::try_from(end.min(next) - start)
+                    .map_err(|_| OverlayError::ContentCorrupt)?;
+                output.extend_from_slice(bytes.get(from..to).ok_or(OverlayError::ContentCorrupt)?);
+            }
+            if let Some(verified) = &mut checks.verified {
+                verified
+                    .ranges
+                    .insert_grain(r.id, r.unpacked_len, Arc::clone(&bytes));
+            }
             if let Some(memo) = memo.as_deref_mut() {
                 memo.insert_grain(r.id, r.unpacked_len, bytes);
             }
         }
         start = next;
+    }
+    if missing {
+        return Err(OverlayError::ContentUnavailable);
     }
     Ok(())
 }
@@ -310,25 +442,44 @@ fn range_from_refs(
     clippy::too_many_arguments,
     reason = "one bounded range with the pinned parent aggregates and tree depth"
 )]
+/// Verifies intersecting children and returns their maximum depth below this node.
 fn range_from_list(
     store: &Store,
     memo: &mut Option<&mut VerifiedRangeCache>,
-    missing: &mut Option<GrainId>,
+    checks: &mut ReadChecks<'_>,
     id: GrainId,
     count: u64,
     size: u64,
     offset: u64,
     end: u64,
     depth: u32,
-    output: &mut Vec<u8>,
-) -> Result<(), OverlayError> {
+    output: &mut Option<&mut Vec<u8>>,
+) -> Result<u32, OverlayError> {
+    checks.check_deadline()?;
     if depth > manifest::DEPTH_MAX {
         return Err(OverlayError::ContentCorrupt);
     }
-    let bytes = if let Some(bytes) = memo.as_deref().and_then(|memo| memo.list(id)) {
+    let full = output.is_none() && offset == 0 && end == size;
+    let key = (id, count, size);
+    if full
+        && let Some(proof) = &checks.verified
+        && let Some(&height) = proof.list_heights.get(&key)
+    {
+        return if depth + height <= manifest::DEPTH_MAX {
+            Ok(height)
+        } else {
+            Err(OverlayError::ContentCorrupt)
+        };
+    }
+    let bytes = if let Some(bytes) = checks
+        .verified
+        .as_ref()
+        .and_then(|verified| verified.ranges.list(id))
+        .or_else(|| memo.as_deref().and_then(|memo| memo.list(id)))
+    {
         bytes
     } else {
-        Arc::<[u8]>::from(object(store, id, missing)?)
+        Arc::<[u8]>::from(object(store, id, &mut checks.missing)?)
     };
     let (kind, cursor) = open_envelope(&bytes).map_err(|_| OverlayError::ContentCorrupt)?;
     #[cfg(test)]
@@ -336,38 +487,26 @@ fn range_from_list(
         let (payloads, lists) = cell.get();
         cell.set((payloads, lists + 1));
     });
-    let result = match kind {
+    let mut height = 0;
+    let mut missing = false;
+    match kind {
         ObjectType::GrainListLeaf => {
             let refs = manifest::decode_grain_list_leaf(cursor)
                 .map_err(|_| OverlayError::ContentCorrupt)?;
             if refs.len() as u64 != count {
                 return Err(OverlayError::ContentCorrupt);
             }
-            range_from_refs(store, memo, missing, &refs, size, offset, end, output)
+            range_from_refs(store, memo, checks, &refs, size, offset, end, output)?;
         }
         ObjectType::GrainListIndex => {
-            let children = manifest::decode_grain_list_index(cursor)
-                .map_err(|_| OverlayError::ContentCorrupt)?;
-            if children
-                .first()
-                .is_none_or(|c| c.cum_ref_count == 0 || c.cum_unpacked_len == 0)
-            {
-                return Err(OverlayError::ContentCorrupt);
-            }
-            if children
-                .last()
-                .map(|c| (c.cum_ref_count, c.cum_unpacked_len))
-                != Some((count, size))
-            {
-                return Err(OverlayError::ContentCorrupt);
-            }
+            let children = decode_list_children(cursor, count, size)?;
             let (mut start, mut previous_count) = (0, 0);
             for child in children {
                 if start < end && child.cum_unpacked_len > offset {
-                    range_from_list(
+                    let child_height = range_from_list(
                         store,
                         memo,
-                        missing,
+                        checks,
                         child.child,
                         child
                             .cum_ref_count
@@ -381,19 +520,54 @@ fn range_from_list(
                         end.min(child.cum_unpacked_len) - start,
                         depth + 1,
                         output,
-                    )?;
+                    );
+                    if let Some(child_height) =
+                        defer_missing(child_height, full.then_some(&mut missing))?
+                    {
+                        height = height.max(child_height + 1);
+                    }
                 }
                 start = child.cum_unpacked_len;
                 previous_count = child.cum_ref_count;
             }
-            Ok(())
         }
-        _ => Err(OverlayError::ContentCorrupt),
-    };
-    if result.is_ok()
-        && let Some(memo) = memo.as_deref_mut()
-    {
+        _ => return Err(OverlayError::ContentCorrupt),
+    }
+    if missing {
+        return Err(OverlayError::ContentUnavailable);
+    }
+    if let Some(verified) = &mut checks.verified {
+        if full {
+            if verified.list_heights.len() >= MAX_PROVED_LISTS {
+                return Err(OverlayError::ProofTableFull);
+            }
+            verified.list_heights.insert(key, height);
+        }
+        verified.ranges.insert_list(id, Arc::clone(&bytes));
+    }
+    if let Some(memo) = memo.as_deref_mut() {
         memo.insert_list(id, bytes);
     }
-    result
+    Ok(height)
+}
+
+/// Decodes an index whose aggregate totals match its parent.
+fn decode_list_children(
+    cursor: Cursor<'_>,
+    count: u64,
+    size: u64,
+) -> Result<Vec<manifest::node::GrainListIndexChild>, OverlayError> {
+    let children =
+        manifest::decode_grain_list_index(cursor).map_err(|_| OverlayError::ContentCorrupt)?;
+    if children
+        .first()
+        .is_none_or(|c| c.cum_ref_count == 0 || c.cum_unpacked_len == 0)
+        || children
+            .last()
+            .map(|c| (c.cum_ref_count, c.cum_unpacked_len))
+            != Some((count, size))
+    {
+        return Err(OverlayError::ContentCorrupt);
+    }
+    Ok(children)
 }

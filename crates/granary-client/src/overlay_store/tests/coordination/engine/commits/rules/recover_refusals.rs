@@ -31,8 +31,20 @@ struct Case {
     record: granary_core::retained_submission::Submission,
 }
 
+/// Drives a sealed one-file commit through the supplied authority answers.
 fn case(runtime: &tokio::runtime::Runtime, plan: &[PublishPlan], reveal: Reveal) -> Case {
     let (fixture, lane) = sealed_boundary(runtime);
+    case_after_drive(runtime, fixture, &lane, plan, reveal)
+}
+
+/// Drives the supplied boundary and reopens its store at the selected authority head.
+fn case_after_drive(
+    runtime: &tokio::runtime::Runtime,
+    fixture: Fixture,
+    lane: &RetainedCommit,
+    plan: &[PublishPlan],
+    reveal: Reveal,
+) -> Case {
     fixture
         .remote
         .publication_plan
@@ -41,7 +53,7 @@ fn case(runtime: &tokio::runtime::Runtime, plan: &[PublishPlan], reveal: Reveal)
         .extend(plan.iter().copied());
     let before = budget::saved(&fixture);
     let first = runtime.block_on(Box::pin(fixture.engine.drive_commit(
-        &lane,
+        lane,
         &mut Entropy(80),
         &mut Delay,
         RecoveryIntent::ExplicitRecovery,
@@ -654,12 +666,12 @@ fn refusal_reports_survive_replacement_boundary_and_landing_cuts() {
                         Ok(crate::RecoveryOutcome::NothingOwed),
                     ) => !blocked && *base_seq == expected_seq,
                     (
-                        Err(crate::RecoveryCommandError::Coordination(CoordinationError::Refused(
-                            "RecoveryJournalBlocked",
-                        ))),
-                        Err(crate::RecoveryCommandError::Coordination(CoordinationError::Refused(
-                            "RecoveryJournalBlocked",
-                        ))),
+                        Err(crate::RecoveryCommandError::JournalBlocked {
+                            reason: "selected-root-not-proved-published",
+                        }),
+                        Err(crate::RecoveryCommandError::JournalBlocked {
+                            reason: "selected-root-not-proved-published",
+                        }),
                     ) => blocked,
                     _ => false,
                 };
@@ -672,26 +684,45 @@ fn refusal_reports_survive_replacement_boundary_and_landing_cuts() {
     }
 }
 
-/// #90 (Sol, round 1): once a run has reported a settled refusal and
-/// finished, a later journal on the refused commit's own base (Sol reached
-/// it by a remount after a recovery that finished on the original base; here
-/// the recovered journal's header is set to that base, then the store
-/// crashes) makes recovery enter `Classify` beside a settled archive that
-/// matches its base. The token was already reported and must not be
-/// reported a second time.
+/// Recovery on the same base must not repeat a settled refusal it already reported.
 #[test]
 fn an_archived_refusal_is_not_reported_again_on_a_later_journal_on_its_base() {
     let runtime = runtime();
-    let case = case(&runtime, &[PublishPlan::InvalidReference], Reveal::Nothing);
+    let fixture = power_loss::prepared_fixture(&runtime);
+    let stage = fixture.create("local", b"sealed");
+    let lane = runtime
+        .block_on(
+            fixture
+                .engine
+                .construct_commit(SyncOptions::default(), &mut Entropy(70)),
+        )
+        .unwrap();
+    // Undo the file after capturing it for the refused commit. Recovery can
+    // finish on the same base because the current namespace is empty.
+    power_loss::unlink(&fixture, "local", stage);
+    persist_content(&fixture);
+    let case = case_after_drive(
+        &runtime,
+        fixture,
+        &lane,
+        &[PublishPlan::InvalidReference],
+        Reveal::Nothing,
+    );
     let first = deliver(&case, &runtime, FaultControl::default(), |reports, _| {
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].refusal.token(), "invalid-reference");
         (1, None)
     });
-    assert!(matches!(
-        first,
-        (Ok(crate::RecoveryOutcome::JournalFinished { .. }), None)
-    ));
+    assert!(
+        matches!(
+            first,
+            (
+                Ok(crate::RecoveryOutcome::JournalFinished { base_seq: 1 }),
+                None
+            )
+        ),
+        "{first:?}"
+    );
     assert_eq!(durable_reports(&case), Some(Vec::new()));
     let archives = case.archives(137);
     assert!(
@@ -700,16 +731,10 @@ fn an_archived_refusal_is_not_reported_again_on_a_later_journal_on_its_base() {
     );
     let initial =
         granary_core::root::decode_root(&archives[0].submission.frozen.initial_root).unwrap();
-    let mut on_base = None;
-    case.io.mutate_recovered("journal", |bytes| {
-        let mut header = granary_core::overlay_journal::scan_journal(bytes)
+    let on_base =
+        granary_core::overlay_journal::scan_journal(&case.io.recovered_bytes("journal").unwrap())
             .unwrap()
             .header;
-        header.base_root = initial.parent.unwrap();
-        header.base_seq = initial.seq - 1;
-        *bytes = header.encode().unwrap();
-        on_base = Some(header);
-    });
     case.io.crash();
     // A mount on that base: ownership, the journal reopened on it, and a
     // registered root that was never published.
@@ -722,12 +747,7 @@ fn an_archived_refusal_is_not_reported_again_on_a_later_journal_on_its_base() {
     )
     .unwrap();
     local
-        .open_overlay(
-            on_base.unwrap(),
-            vec![],
-            &mut Source::default(),
-            case.io.clone(),
-        )
+        .open_overlay(on_base, vec![], &mut Source::default(), case.io.clone())
         .unwrap();
     let mut doc = initial;
     doc.timestamp.secs += 1;
@@ -747,13 +767,16 @@ fn an_archived_refusal_is_not_reported_again_on_a_later_journal_on_its_base() {
     let rerun = deliver(&case, &runtime, FaultControl::default(), |_, _| {
         panic!("acknowledged reports must not reappear on the same journal base")
     });
-    assert!(matches!(
-        rerun,
-        (
-            Ok(crate::RecoveryOutcome::JournalFinished { base_seq: 1 }),
-            None
-        )
-    ));
+    assert!(
+        matches!(
+            rerun,
+            (
+                Ok(crate::RecoveryOutcome::JournalFinished { base_seq: 1 }),
+                None
+            )
+        ),
+        "{rerun:?}"
+    );
 }
 
 /// #90 (Sol, round 2, case (a)): a rerun that resumes an archived boundary
@@ -1018,11 +1041,8 @@ fn report_only_retry_requires_a_present_framed_canonical_journal() {
     let runtime = runtime();
     for (missing, repair) in [(true, false), (false, false), (false, true)] {
         let case = case(&runtime, &[PublishPlan::InvalidReference], Reveal::Nothing);
-        assert!(
-            recover(&case, &runtime, None)
-                .result
-                .starts_with("Ok(JournalFinished")
-        );
+        let first = recover(&case, &runtime, None);
+        assert!(first.result.starts_with("Ok(JournalFinished"), "{first:?}");
         let saved = durable_reports(&case);
         let mut io = case.io.clone();
         if missing {

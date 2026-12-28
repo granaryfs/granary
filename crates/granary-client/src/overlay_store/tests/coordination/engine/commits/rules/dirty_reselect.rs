@@ -134,11 +134,9 @@ fn dirty_reselection_keeps_the_foreign_selection_on_every_retry() {
                 "foreign dirty selection: name={name}, ack={ack:?}, own_ack={own_ack}, cases={cases}"
             );
             assert!(
-                events
-                    .recover()
-                    .iter()
-                    .any(|event| event
-                        == "journal_blocked reason=selected-root-not-proved-published"),
+                events.recover().iter().any(
+                    |event| event == "journal_blocked reason=selected-root-no-matching-request"
+                ),
                 "events: {:?}",
                 events.recover()
             );

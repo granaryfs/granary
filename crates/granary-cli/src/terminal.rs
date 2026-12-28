@@ -84,6 +84,373 @@ pub(crate) fn command_input_remedy(command: &str, input: &str) -> String {
     )
 }
 
+/// Ends a remedy sentence with its guide identifier and escapes control characters.
+pub(crate) fn named_refusal_sentence(sentence: &str, name: &str) -> String {
+    let sentence = sentence.strip_suffix('.').unwrap_or(sentence);
+    one_line(&format!("{sentence} ({name})."))
+}
+
+/// Gives the named sentence and retry decision for a writable mount or recovery refusal.
+pub(crate) fn recovery_remedy(error: &str, reason: Option<&str>) -> Option<(String, bool)> {
+    let name = error
+        .strip_prefix("intent refused: ")
+        .or_else(|| error.strip_prefix("overlay refused: "))
+        .unwrap_or(error);
+    let (sentence, can_retry) = match name {
+        "RecoveryJournalBlocked" | "WritableRecoveryRequired" if reason.is_some() => {
+            journal_blocked_remedy(reason)
+        }
+        "RecoveryJournalBlocked" => journal_blocked_remedy(None),
+        "WritableRecoveryRequired" => (
+            "GranaryFS could not finish checking or publishing saved work and the store keeps your saved files, so check the disk-loss recovery guide before trying recovery.",
+            false,
+        ),
+        "WritableRefusalReportsPending" => (
+            "Some earlier publication refusals still need to be reported and the store keeps your saved files, so run recovery where it can write to standard error.",
+            true,
+        ),
+        "RecoveryLandedUnowned" => (
+            "The store has a landed commit that still needs local recovery but has no confirmed writer ownership, so keep the store, stop other processes using it and inspect the server's writer selection before approving takeover.",
+            false,
+        ),
+        "IntentCarrierBinding" => (
+            "The saved writer settings differ from this call and the store keeps your saved files, so check the endpoint, TLS pins, credential context and volume against the original settings.",
+            false,
+        ),
+        "IntentPendingSignature" => (
+            "A saved request failed verification and the store keeps your saved files, so ask the volume administrator to check the request and publisher keys.",
+            false,
+        ),
+        "IntentSelectionBinding" => (
+            "The saved request and the server's writer selection disagree and the store keeps your saved files, so ask the volume administrator to check the selection.",
+            false,
+        ),
+        "IntentReplayPending" => (
+            "An earlier request still needs to finish and the store keeps your saved files, so try again once the server and store are available.",
+            true,
+        ),
+        "RefusalReportBoundaryBinding" => (
+            "Recovery could not match a saved publication refusal to the changes it describes and the store keeps your saved files, so ask the volume administrator to inspect them.",
+            false,
+        ),
+        "journal fenced" => (
+            "Recovery could not validate the saved record of file changes and the store keeps your saved files, so ask the volume administrator to check them against a matching intact copy.",
+            false,
+        ),
+        "IntentFreshInstanceRequired" => (
+            "Recovery could not take control of the writer and the store keeps your saved files, so retry when the server is reachable.",
+            true,
+        ),
+        "RecoveryConflict" => (
+            "Saved and published changes conflict and the store keeps your saved files, so inspect the conflicting files before trying to resolve them.",
+            false,
+        ),
+        "WritableStoreOlder" => (
+            "The saved files are older than the last work recorded for this store, so keep them and locate the matching newer files before trying recovery.",
+            false,
+        ),
+        "WritableStoreReplaced" => (
+            "GranaryFS stopped because the store directory changed while it was in use, so mount the disk with the original store before retrying.",
+            true,
+        ),
+        _ => publication_remedy(name).or_else(|| writable_start_remedy(name))?,
+    };
+    let label;
+    let name = if let Some(reason) = reason
+        && matches!(name, "RecoveryJournalBlocked" | "WritableRecoveryRequired")
+    {
+        label = format!("{name}: {reason}");
+        &label
+    } else {
+        name
+    };
+    Some((named_refusal_sentence(sentence, name), can_retry))
+}
+
+/// Gives the remedy for a retained or archived publication refusal.
+fn publication_remedy(name: &str) -> Option<(&'static str, bool)> {
+    Some(match name {
+        "SyncCommitUnresolved" | "RecoveryPublicationUnresolved" => (
+            "Recovery could not confirm the outcome of a saved publication and the store keeps your saved files, so try again once the server is reachable.",
+            true,
+        ),
+        "SyncCommitNotRetained" | "RecoveryPublicationMissing" => (
+            "Recovery could not find the record for a saved publication and the store keeps your saved files, so restore the matching record if you have it.",
+            false,
+        ),
+        "SyncCommitRecoveryRequired" => (
+            "GranaryFS cannot safely settle the saved commit state, so keep the store and have the volume administrator inspect the journal and retained publication records.",
+            false,
+        ),
+        "SyncCommitIdentity" => (
+            "The publication identity does not match the saved commit state, so keep the store and have the volume administrator inspect the journal and retained publication records.",
+            false,
+        ),
+        "RecoveryStale" => (
+            "The published history no longer reaches the version the saved work was based on and the store keeps your saved files, so ask the volume administrator to check the volume's history.",
+            false,
+        ),
+        "RecoveryArchivedLanded" => (
+            "An archived publication was found in the published history and the store keeps your saved files, so stop processes using the volume and follow the archived-store instructions in the disk-loss recovery guide.",
+            false,
+        ),
+        "RecoveryArchivedUnresolved" => (
+            "The outcome of an archived publication is still unknown and the store keeps your saved files, so stop processes using the volume and follow the archived-store instructions in the disk-loss recovery guide.",
+            false,
+        ),
+        "RecoveryRemoteIntegrity: archived non-landing contradicted" => (
+            "The published history contradicts a saved publication outcome and the store keeps your saved files, so keep the volume read-only and ask the volume administrator to verify the history.",
+            false,
+        ),
+        "RecoveryUnresolved" => (
+            "The outcome of a saved publication is still unknown, so keep the store and follow the unresolved-publication instructions in the disk-loss recovery guide before approving another send.",
+            false,
+        ),
+        "RecoveryResendUnanswered"
+        | "RecoveryResendNoWrite"
+        | "RecoveryResendPending"
+        | "RecoveryResendInvalidAnswer" => (
+            "Recovery tried sending the saved publication again and its outcome is still unsettled and the store keeps your saved files, so check the publication's outcome before deciding whether to try again.",
+            false,
+        ),
+        name if name == "RecoveryRemoteIntegrity"
+            || name.starts_with("RecoveryRemoteIntegrity: ") =>
+        {
+            (
+                "Recovery could not verify the published history and the store keeps your saved files, so ask the volume administrator to check the history before retrying.",
+                false,
+            )
+        }
+        _ => return None,
+    })
+}
+
+/// Gives the remedy for the start and admission refusals in the mount guide.
+fn writable_start_remedy(name: &str) -> Option<(&'static str, bool)> {
+    Some(match name {
+        "NoTrustMode" | "ConflictingTrustModes" => ("Choose exactly one trust mode.", false),
+        "WritableTrustServerRefused" | "WritableManifestRootRefused" => (
+            "A writable mount requires the matching publisher key, so use it with --root-key.",
+            false,
+        ),
+        "WritableAllowOtherRefused" => (
+            "A writable mount is private to its owner, so remove the sharing option.",
+            false,
+        ),
+        "WritableSeqRefused" => (
+            "A writable mount discovers its own base version, so remove --seq.",
+            true,
+        ),
+        "WritableSigningKeyRequired" => ("Supply the existing seed with --key-seed.", false),
+        "WritableCredentialsRequired" => (
+            "The writable mount needs a client certificate, private key and credential context, so supply all three.",
+            false,
+        ),
+        "WritableStoreRequired" => ("Supply the writable store with --store-dir.", false),
+        "CacheDirRequired" => (
+            "Supply the mount's cache directory with --cache-dir.",
+            false,
+        ),
+        "WritableKeyInputRefused" | "WritableCredentialInputRefused" => (
+            "GranaryFS could not use the signing or client credential files, so check their permissions, contents and locations.",
+            false,
+        ),
+        "WritableKeyMismatch" => (
+            "The signing seed does not match the publisher key, so use the seed for the configured root key.",
+            false,
+        ),
+        "WritableAuthorityRequired"
+        | "WritableVolumeUnserved"
+        | "WritableAuthorityUninitialised" => (
+            "The authority is not ready for this volume, so ask the volume administrator to check that it serves the volume and has initialized its log.",
+            false,
+        ),
+        "WritableAuthorityUnavailable" | "WritableIntentUnavailable" => (
+            "GranaryFS could not reach the authority or get its answer, so restore service before retrying.",
+            true,
+        ),
+        "WritableDiscoveryInvalid" | "WritableIntentDiscoveryInvalid" => (
+            "GranaryFS could not verify the authority's answer, so ask the volume administrator to check the authority and publisher trust.",
+            false,
+        ),
+        "WritableIntentResourcesMissing"
+        | "WritableIntentAccessRefused"
+        | "IntentNotImplemented" => (
+            "GranaryFS could not use the authority's writer service, so ask the volume administrator to check its support and your access.",
+            false,
+        ),
+        "NoHead" => (
+            "The volume has no published version, so ask the publisher to publish one before mounting.",
+            false,
+        ),
+        "StaleHead" => (
+            "The server head is older than this cache allows, so ask the volume administrator to check the published history.",
+            false,
+        ),
+        "CachedRootEquivocation" => (
+            "Published roots disagree for the same version, so ask the volume administrator to check the published history.",
+            false,
+        ),
+        "DegradedCacheRefused" => (
+            "Another writer holds the cache lock, so give this mount its own cache directory.",
+            false,
+        ),
+        "IntentSelectionChanged" => (
+            "The writer selection changed, so inspect the new selection before approving recovery.",
+            false,
+        ),
+        "IntentSelectedWriterMissing" => (
+            "Recovery has no confirmed ownership for the selected writer, so keep the store and inspect the authority's writer selection.",
+            false,
+        ),
+        "IntentRetryDeadline" => (
+            "The writer request did not settle in time, so check the authority before retrying.",
+            true,
+        ),
+        "SyncDeadline" => (
+            "Recovery ran out of time while checking or finishing saved work, so retry with the same store.",
+            true,
+        ),
+        "IntentFenced (ESTALE)" => (
+            "The store no longer holds the writer grant for this mount, so stop the displaced instance and inspect the writer before approving takeover.",
+            false,
+        ),
+        "WritableCacheCloseFailed" => (
+            "GranaryFS could not close the cache after finishing the interrupted mount, so check the cache disk before retrying.",
+            true,
+        ),
+        "WritableFinishLeaked" => (
+            "GranaryFS could not detach the engine after finishing the interrupted mount, so retry and report the error if it recurs.",
+            true,
+        ),
+        _ => return None,
+    })
+}
+
+/// Uses the recorded cause to distinguish a retry from an evidence repair.
+fn journal_blocked_remedy(reason: Option<&str>) -> (&'static str, bool) {
+    match reason {
+        Some("publication-answer") => (
+            "Recovery has no answer for a saved publication attempt, so retry when the server is reachable.",
+            true,
+        ),
+        Some("release") => (
+            "Recovery could not confirm that the writer was released, so retry when the server is reachable.",
+            true,
+        ),
+        Some("selected-root-content-missing") => (
+            "Recovery needs missing file data or journal evidence, which can happen when an unpublished change set a file to the same size, so keep the store and retry after restoring the matching data.",
+            false,
+        ),
+        Some("selected-root-content-damaged") => (
+            "Recovery found staged bytes that disagree with the saved check, so keep the store and ask the volume administrator to inspect it.",
+            false,
+        ),
+        Some("selected-root-damaged") => (
+            "Recovery could not verify the saved evidence, so keep the store and have the volume administrator inspect it.",
+            false,
+        ),
+        Some("selected-root-other-history") => (
+            "The saved request describes a different history from the local journal, so keep the store and inspect the matching evidence.",
+            false,
+        ),
+        Some("selected-root-no-matching-request") => (
+            "The store has no saved request matching the selected version, so keep the store and inspect the writer's saved requests.",
+            false,
+        ),
+        Some("selected-root-no-journal-prefix") => (
+            "The saved request has no record binding it to the local changes, so keep the store and inspect the saved request and journal.",
+            false,
+        ),
+        Some("selected-root-not-proved-published") => (
+            "Recovery could not prove the selected version was published, so keep the store and have the volume administrator check the published history.",
+            false,
+        ),
+        _ => (
+            "Recovery could not finish checking or publishing saved work, so keep the store and check the recovery log and disk-loss recovery guide.",
+            false,
+        ),
+    }
+}
+
+/// Appends a complete retry or the input remedy when the refusal permits a retry.
+fn refusal_diagnostic<'a>(
+    sentence: &str,
+    can_retry: bool,
+    command: &str,
+    notice: Option<&str>,
+    retry: impl FnOnce() -> Result<String, &'a str>,
+) -> String {
+    use std::fmt::Write as _;
+
+    let mut diagnostic = sentence.to_owned();
+    if can_retry {
+        if let Some(notice) = notice {
+            let _ = write!(diagnostic, "\n{notice}");
+        }
+        let next = retry().unwrap_or_else(|input| command_input_remedy(command, input));
+        let _ = write!(diagnostic, "\n{next}");
+    }
+    diagnostic
+}
+
+/// The recovery step after the store could not be read or written.
+const RECOVERY_STORE_IO_REMEDY: &str = "GranaryFS could not read or write the saved work and the store keeps your saved files, so check that its disk is mounted, accessible and has free space before retrying.";
+
+/// Gives the terminal sentence and retry decision, using the startup identifier for damaged evidence when supplied.
+pub(crate) fn coordination_remedy(
+    error: &granary_client::CoordinationError,
+    damage_name: Option<&str>,
+) -> Option<(String, bool)> {
+    use granary_client::{CoordinationError, OverlayError, RecoveryError, SelectedProofError};
+
+    match error {
+        CoordinationError::Overlay(OverlayError::Io(error))
+            if error.kind() != io::ErrorKind::InvalidData =>
+        {
+            Some((RECOVERY_STORE_IO_REMEDY.to_owned(), true))
+        }
+        // The remaining I/O error is invalid saved data, which a retry cannot repair.
+        CoordinationError::Overlay(
+            OverlayError::SelectedProof(SelectedProofError::Damaged)
+            | OverlayError::ContentCorrupt
+            | OverlayError::Io(_),
+        )
+        | CoordinationError::Recovery(RecoveryError::Journal(
+            granary_client::PublicationStoreError {
+                kind: granary_client::PublicationStoreErrorKind::RemoteIntegrity,
+                ..
+            },
+        )) => {
+            let reason = SelectedProofError::Damaged.to_string();
+            let (sentence, can_retry) = journal_blocked_remedy(Some(&reason));
+            let selected = matches!(
+                error,
+                CoordinationError::Overlay(OverlayError::SelectedProof(
+                    SelectedProofError::Damaged
+                ))
+            );
+            let label = match (damage_name, selected) {
+                (Some(name), true) => format!("{name}: {reason}"),
+                (None, true) => reason,
+                (name, false) => name.unwrap_or("WritableRecoveryRequired").to_owned(),
+            };
+            Some((named_refusal_sentence(sentence, &label), can_retry))
+        }
+        CoordinationError::Recovery(RecoveryError::RemoteIntegrity(detail)) => {
+            recovery_remedy(&format!("RecoveryRemoteIntegrity: {detail}"), None)
+        }
+        CoordinationError::Refused(name)
+        | CoordinationError::Overlay(OverlayError::Refused(name))
+        | CoordinationError::Recovery(RecoveryError::Refused(name)) => recovery_remedy(name, None),
+        CoordinationError::Fenced { .. } => recovery_remedy("IntentFenced (ESTALE)", None),
+        CoordinationError::RefusalReportsPending { .. } => {
+            recovery_remedy("WritableRefusalReportsPending", None)
+        }
+        _ => None,
+    }
+}
+
 /// Gives the next step after a journal path-limit refusal, ending with a safe retry.
 pub(crate) fn path_limit_diagnostic(
     error: &impl fmt::Display,
@@ -146,23 +513,53 @@ pub(crate) fn writable_store_diagnostic<'a>(
     if error.name() == "path bounds" {
         return Some(path_limit_diagnostic(error, command, retry(None)));
     }
-    if error.name() == "WritableStoreReplaced" {
-        let mut diagnostic = one_line(&error.to_string());
-        diagnostic.push('.');
-        if let Some(notice) = retry_notice {
-            let _ = write!(diagnostic, "\n{notice}");
+    if let WritableStartError::ReadView(_) = error
+        && error.name() == "WritableReadViewRefused"
+        && let Some((_, cause)) = error.to_string().split_once(": ")
+    {
+        let sentence = named_refusal_sentence(
+            &format!(
+                "GranaryFS could not open the published view ({cause}), so correct the cause before retrying."
+            ),
+            error.name(),
+        );
+        return Some(refusal_diagnostic(
+            &sentence,
+            true,
+            command,
+            retry_notice,
+            || retry(None),
+        ));
+    }
+    let remedy = match error {
+        WritableStartError::Coordination(cause) => coordination_remedy(cause, Some(error.name())),
+        WritableStartError::RefusedBecause { name, reason, .. } => {
+            recovery_remedy(name, Some(reason))
         }
-        diagnostic.push_str("\nMount the disk with the store first.");
-        let next = retry(None).unwrap_or_else(|input| command_input_remedy(command, input));
-        let _ = write!(diagnostic, "\n{next}");
-        return Some(diagnostic);
+        WritableStartError::Refused(..) | WritableStartError::ReadView(_) => {
+            recovery_remedy(error.name(), None)
+        }
+        _ => None,
+    };
+    if let Some((sentence, can_retry)) = remedy {
+        return Some(refusal_diagnostic(
+            &sentence,
+            can_retry,
+            command,
+            retry_notice,
+            || retry(None),
+        ));
     }
     let WritableStartError::WritableStoreScopeDiffers { recorded, .. } = error else {
         return None;
     };
 
-    let mut diagnostic = one_line(&error.to_string());
-    diagnostic.push('.');
+    let description = error.to_string();
+    let mut diagnostic = one_line(description.strip_prefix("WritableStoreScopeDiffers: ")?);
+    if let Some(first) = diagnostic.get_mut(..1) {
+        first.make_ascii_uppercase();
+    }
+    diagnostic = named_refusal_sentence(&diagnostic, error.name());
     let settings = recorded.as_deref().and_then(recorded_scope_settings);
     if let Some((endpoint, pins, context)) = &settings {
         let _ = write!(

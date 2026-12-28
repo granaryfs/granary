@@ -271,7 +271,7 @@ pub(crate) async fn settle_recovery_boundary_with_conflicts<
             &record.scope,
             &volume,
             keys,
-            None,
+            super::preparation::BaseHistory::Numbered(None),
         )
         .await?
         .into_state();

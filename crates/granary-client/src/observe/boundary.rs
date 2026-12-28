@@ -2229,6 +2229,7 @@ fn numeric(name: &str) -> bool {
     ) || diagnostics::numeric(name)
 }
 
+/// Checks whether an event field admits the supplied text value.
 fn domain(meta: &Metadata<'_>, name: &str, text: &str) -> bool {
     if let Some(admitted) = diagnostics::domain(meta, name, text) {
         return admitted;
@@ -2246,16 +2247,20 @@ fn domain(meta: &Metadata<'_>, name: &str, text: &str) -> bool {
             text,
             "none" | "intent-changed" | "intent-superseded" | "intent-absent"
         ),
-        "reason" if meta.name() == "recover.journal_blocked" => matches!(
-            text,
-            "replay"
-                | "publication"
-                | "obligations"
-                | "namespace"
-                | "limit"
-                | "release"
-                | "selected-root-not-proved-published"
-        ),
+        "reason" if meta.name() == "recover.journal_blocked" => {
+            matches!(
+                text,
+                "replay"
+                    | "publication"
+                    | "publication-answer"
+                    | "refusal-report-custody"
+                    | "obligations"
+                    | "namespace"
+                    | "limit"
+                    | "release"
+                    | "selected-root-not-proved-published"
+            ) || crate::writable_store::SelectedProofError::admits(text)
+        }
         "how" if meta.name() == "recover.fence_settled" => {
             matches!(text, "landed" | "released" | "stripped")
         }
@@ -2321,12 +2326,7 @@ fn domain(meta: &Metadata<'_>, name: &str, text: &str) -> bool {
         }
         "op" => text
             .strip_prefix(super::CORRELATION_ID_PREFIX)
-            .is_some_and(|hex| {
-                hex.len() == 16
-                    && hex
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            }),
+            .is_some_and(|hex| crate::cache::is_lower_hex(hex, 16)),
         _ => false,
     }
 }

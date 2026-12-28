@@ -83,6 +83,11 @@ fn stopped_in_the_merge(profile: crate::SyncProfile) -> Stopped {
 fn stopped_after_one_send(unknown: bool) -> Stopped {
     let mut fixture = fixture_with(crate::SyncProfile::DurablePrepared);
     create(fixture.ready.backend_for_test(), "a", DIRTY);
+    stop_after_one_send(fixture, unknown)
+}
+
+/// Stops this fixture with one unanswered or refused publication attempt.
+fn stop_after_one_send(fixture: EngineMount, unknown: bool) -> Stopped {
     let lane = fixture.construct(70).unwrap();
     fixture
         .faults
@@ -196,6 +201,139 @@ fn the_first_start_or_recovery_publishes_after_a_stale_base() {
                 "{case}"
             );
             assert_published_once(&stopped, foreign, &case);
+        }
+    }
+}
+
+/// A stale boundary after an unanswered fsync may be stripped without losing its prefix.
+#[test]
+fn lost_sync_then_stale_base() {
+    for recover in [false, true] {
+        for ending in ["disjoint", "after-archive", "after-strip", "conflict"] {
+            let fixture = super::saved_evidence::lost_sync_answer();
+            let selected = fixture.state.lock().unwrap().root.clone();
+            cut_merge_after_head_advances(&fixture, || {
+                if ending == "conflict" {
+                    publish_head(&fixture.tree, &runtime(), FILE_CONTENT, |source| {
+                        std::fs::write(source.join("saved"), FOREIGN_CONTENT).unwrap();
+                    });
+                } else {
+                    disjoint_head(&fixture.tree, &runtime());
+                }
+            });
+            let stopped = stop(fixture);
+            assert!(crate::sync::terminal_non_landing(&retained(&stopped)));
+            let foreign = head(&stopped, &runtime());
+            let cut = match ending {
+                "after-archive" => Some(("recover.archive", "renamed", 1)),
+                "after-strip" => Some(("overlay.replace.switched", "after", 0)),
+                _ => None,
+            };
+            if let Some((name, phase, open)) = cut {
+                let faults = crate::FaultControl::default();
+                faults.arm(name, phase, 1, crate::FaultAction::Fail);
+                assert!(restart_or_recover(&stopped, !recover, &faults).is_err());
+                assert_eq!(open_boundary_count(&stopped), open);
+            }
+            let result = restart_or_recover(&stopped, recover, &crate::FaultControl::default());
+            if ending == "conflict" {
+                assert!(result.is_err(), "{recover} {result:?}");
+                assert_eq!(head(&stopped, &runtime()), foreign);
+                assert_eq!(stopped.state.lock().unwrap().root, selected);
+            } else {
+                assert!(result.is_ok(), "{recover} {ending} {result:?}");
+                assert_eq!(head(&stopped, &runtime()).1, foreign.1 + 1);
+                let mut ready = restart(&stopped, &Events::default()).unwrap();
+                assert_eq!(read_back(&mut ready, b"saved").unwrap(), DIRTY);
+                assert_eq!(
+                    read_back(&mut ready, b"remote.txt").unwrap(),
+                    FOREIGN_CONTENT
+                );
+                assert_eq!(head(&stopped, &runtime()).1, foreign.1 + 1);
+            }
+        }
+    }
+}
+
+/// Refusal report custody stops both entry points before a new send.
+#[test]
+fn lost_sync_then_reportable_refusal() {
+    for recover in [false, true] {
+        let stopped = stop_after_one_send(super::saved_evidence::lost_sync_answer(), false);
+        save_answer(&stopped, 413, b"publish-work-limit");
+        let before = counted(&stopped);
+        let result = restart_or_recover(&stopped, recover, &crate::FaultControl::default());
+        assert!(
+            result
+                .as_ref()
+                .is_err_and(|error| error.contains("WritableRefusalReportsPending")),
+            "{recover}: {result:?}"
+        );
+        assert!(owes_selection_proof(&stopped));
+        assert_only_ownership_requests(&stopped, before);
+    }
+}
+
+/// A resumed archive settles its boundary with and without a pending selection proof.
+#[test]
+fn lost_sync_resumes_archived_reportable_refusal() {
+    for lost_sync in [false, true] {
+        resumes_archived_reportable_refusal(lost_sync);
+    }
+}
+
+/// Exercises the archive transaction independently of the selection marker.
+fn resumes_archived_reportable_refusal(lost_sync: bool) {
+    for (point, phase) in [
+        ("recover.archive", "synced"),
+        ("refusal.report", "recorded"),
+    ] {
+        let stopped = if lost_sync {
+            stop_after_one_send(super::saved_evidence::lost_sync_answer(), false)
+        } else {
+            stopped_after_one_send(false)
+        };
+        save_answer(&stopped, 413, b"publish-work-limit");
+        let (before, sent) = counted(&stopped);
+        let faults = crate::FaultControl::default();
+        faults.arm(point, phase, 1, crate::FaultAction::Fail);
+        let first = restart_or_recover(&stopped, true, &faults);
+        assert!(first.is_err() && faults.fired().len() == 1, "{first:?}");
+        assert_eq!(open_boundary_count(&stopped), 1, "{point}/{phase}");
+
+        let mut reports = Vec::new();
+        let retry = recover_with_reports(
+            &stopped,
+            super::release::carrier(&stopped).writer,
+            None,
+            130,
+            crate::FaultControl::default(),
+            (&stopped.tree.seed, &trusted(&stopped.tree)),
+            (!lost_sync).then_some(&mut reports),
+        );
+        assert_eq!(retry.is_err(), lost_sync, "{lost_sync}: {retry:?}");
+        assert_eq!(
+            open_boundary_count(&stopped),
+            0,
+            "{point}/{phase}: {retry:?}"
+        );
+        assert_eq!(owes_selection_proof(&stopped), lost_sync);
+        if lost_sync {
+            assert!(matches!(
+                retry,
+                Err(crate::RecoveryCommandError::Coordination(
+                    crate::CoordinationError::RefusalReportsPending { .. }
+                ))
+            ));
+            assert_only_ownership_requests(&stopped, (before, sent));
+        } else {
+            assert_eq!(publications(&stopped), sent + 1);
+            assert!(!registered(&stopped, before).is_empty());
+            assert!(
+                reports.iter().any(|report| report.refusal
+                    == granary_core::overlay_ownership::ReportRefusal::PublishWorkLimit),
+                "{reports:?}"
+            );
         }
     }
 }
@@ -501,12 +639,6 @@ fn refused_with_boundary(stopped: &Stopped) -> (usize, usize) {
     counted(stopped)
 }
 
-/// Whether the stopped mount still owes the proof that its selected root was
-/// published.
-fn owes_selection_proof(stopped: &Stopped) -> bool {
-    super::recovery::local_store(stopped).has_selected_ordinary_recovery_evidence()
-}
-
 /// A recovery proves a selected root behind a refused commit and publishes
 /// mergeable work once. A preceding start refuses without registering or publishing.
 #[test]
@@ -579,7 +711,7 @@ fn an_unpublished_selected_root_behind_a_refused_commit_sends_nothing() {
             let refusal = if recover {
                 "intent refused: RecoveryJournalBlocked"
             } else {
-                "WritableRecoveryRequired"
+                "WritableRecoveryRequired: selected-root-no-journal-prefix"
             };
             assert_eq!(
                 (
@@ -587,7 +719,8 @@ fn an_unpublished_selected_root_behind_a_refused_commit_sends_nothing() {
                     registered(&stopped, before).len(),
                     publications(&stopped),
                     open_boundary_count(&stopped),
-                    owes_selection_proof(&stopped),
+                    super::recovery::local_store(&stopped)
+                        .has_selected_ordinary_recovery_evidence(),
                 ),
                 (Err(refusal), 0, sent, 0, true),
                 "{case}: {result:?}"
@@ -625,12 +758,147 @@ fn a_start_keeps_a_fence_before_a_selected_root() {
             open_boundary_count(&stopped),
             registered(&stopped, before).len(),
             publications(&stopped),
-            owes_selection_proof(&stopped),
+            super::recovery::local_store(&stopped).has_selected_ordinary_recovery_evidence(),
         ),
         (true, Some(true), 1, 0, sent, true),
         "{:?}",
         result.as_ref().err()
     );
+}
+
+/// A durable no-write fence for a later commit is settled before publishing the saved sync.
+#[test]
+fn lost_sync_then_fenced_refused_commit() {
+    for recover_first in [false, true] {
+        let mut fixture = super::saved_evidence::lost_sync_answer();
+        let lane = cut_merge_of(&fixture);
+        fence(&mut fixture, &lane);
+        let stopped = stop(fixture);
+        let attempts = publications(&stopped);
+        let already_published = remote_seq(&stopped.tree, &runtime());
+        if !recover_first {
+            let before = counted(&stopped);
+            let result = restart(&stopped, &Events::default());
+            assert!(matches!(
+                result,
+                Err(WritableStartError::CommitRecoveryRequired { .. })
+            ));
+            assert!(owes_selection_proof(&stopped));
+            assert_only_ownership_requests(&stopped, before);
+        }
+        let result = restart_or_recover(&stopped, true, &crate::FaultControl::default());
+        assert!(result.is_ok(), "{recover_first}: {result:?}");
+        if recover_first {
+            restart_or_recover(&stopped, false, &crate::FaultControl::default()).unwrap();
+        }
+        assert_eq!(remote_seq(&stopped.tree, &runtime()), already_published + 1);
+        assert_eq!(publications(&stopped), attempts + 1);
+        let mut ready = restart(&stopped, &Events::default()).unwrap();
+        assert_eq!(read_back(&mut ready, b"saved").unwrap(), DIRTY);
+    }
+}
+
+/// A damaged cut keeps later boundary evidence even when Publish cannot have landed.
+#[test]
+fn damaged_selection_keeps_unsubmitted_refused_and_fenced_boundaries() {
+    for boundary in ["unsubmitted", "refused", "fenced", "equal-tree"] {
+        for recover in [false, true] {
+            let mut fixture = super::saved_evidence::lost_sync_answer();
+            if boundary == "equal-tree" {
+                publish_head(&fixture.tree, &runtime(), FILE_CONTENT, |source| {
+                    std::fs::write(source.join("saved"), DIRTY).unwrap();
+                });
+                let (_, head) = root_doc(&fixture.tree, &runtime(), fixture.tree.seq + 1);
+                let selected =
+                    granary_core::root::decode_root(&fixture.state.lock().unwrap().root).unwrap();
+                assert_eq!(head.manifest_root, selected.manifest_root);
+                assert_ne!(head.writer_uuid, selected.writer_uuid);
+            }
+            let stopped = match boundary {
+                "unsubmitted" | "equal-tree" => {
+                    fixture.faults.arm(
+                        "sync.commit",
+                        "boundary_recorded",
+                        1,
+                        crate::FaultAction::Fail,
+                    );
+                    assert!(fixture.construct(60).is_err());
+                    assert_eq!(fixture.faults.sync_fired().len(), 1);
+                    stop(fixture)
+                }
+                "fenced" => {
+                    let lane = cut_merge_of(&fixture);
+                    fence(&mut fixture, &lane);
+                    stop(fixture)
+                }
+                _ => {
+                    let stopped = stop_after_one_send(fixture, false);
+                    save_answer(&stopped, 413, b"publish-work-limit");
+                    stopped
+                }
+            };
+            let start = input(&stopped.tree, &stopped.paths);
+            let area = overlay_area(&stopped.paths, &start);
+            let path = area.join("journal");
+            let bytes = std::fs::read(&path).unwrap();
+            let scan = journal::scan_journal(&bytes).unwrap();
+            let prefix = super::release::carrier(&stopped)
+                .pending
+                .iter()
+                .find_map(|request| request.journal_prefix)
+                .unwrap();
+            let end =
+                journal::scan_journal_with_prefix(&bytes, Some(prefix.through_seq), |_, _| {})
+                    .unwrap()
+                    .1;
+            assert_eq!(end, Some(prefix.prefix_digest));
+            assert!(scan.state.next_seq() > prefix.through_seq + 1);
+            // The replacement is fully framed and names the surviving staging files.
+            let (header, mut records) = captured_records(&stopped.paths, &start);
+            let exec = records
+                .iter_mut()
+                .find_map(|record| match record {
+                    Record::Create {
+                        kind: journal::CreateKind::File { exec, .. },
+                        ..
+                    } => Some(exec),
+                    _ => None,
+                })
+                .unwrap();
+            *exec = !*exec;
+            let bytes = journal::encode_journal(&header, &records).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            let before = counted(&stopped);
+            let publication = matches!(boundary, "refused" | "fenced").then(|| retained(&stopped));
+            if recover {
+                let result = recover_stopped(&stopped, crate::FaultControl::default());
+                assert!(
+                    matches!(
+                        result,
+                        Err(crate::RecoveryCommandError::JournalBlocked {
+                            reason: "selected-root-other-history"
+                        })
+                    ),
+                    "{boundary}: {result:?}"
+                );
+            } else {
+                let result = restart(&stopped, &Events::default());
+                assert!(
+                    matches!(result, Err(WritableStartError::RefusedBecause { ref reason, .. })
+                    if reason == "selected-root-other-history"),
+                    "{boundary}: {:?}",
+                    result.err()
+                );
+            }
+            assert_eq!(open_boundary_count(&stopped), 1);
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
+            if let Some(record) = publication {
+                assert_eq!(retained(&stopped), record);
+            }
+            assert!(owes_selection_proof(&stopped));
+            assert_only_ownership_requests(&stopped, before);
+        }
+    }
 }
 
 /// Reads the writer and removes its overlay area. Returns the writer and removed path.

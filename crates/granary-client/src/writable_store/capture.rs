@@ -876,19 +876,24 @@ impl<P: OverlayIo> WritableStore<P> {
         }
         let mut next = self.carrier.clone();
         let retained = next.pending.get(index).ok_or_else(lost)?;
-        let selected = Self::exact_selected_ordinary_register(
-            &next.selected,
-            &next.selected_root,
-            &self.config.volume,
-            retained,
-        ) || (super::takeover_ack(&next.handshake) == Some(true)
-            && Self::selected_ordinary_recovery_evidence(
-                &next.current,
-                &next.root,
-                &next.handshake,
+        let selected = (retained.journal_prefix.is_some()
+            && self
+                .find_retained_selected_registration()
+                .is_ok_and(|selected| selected == retained))
+            || Self::exact_selected_ordinary_register(
+                &next.selected,
+                &next.selected_root,
                 &self.config.volume,
                 retained,
-            ));
+            )
+            || (super::takeover_ack(&next.handshake) == Some(true)
+                && Self::selected_ordinary_recovery_evidence(
+                    &next.current,
+                    &next.root,
+                    &next.handshake,
+                    &self.config.volume,
+                    retained,
+                ));
         if retained.terminal && !selected {
             next.pending.remove(index);
         } else {

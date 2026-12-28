@@ -50,28 +50,36 @@ impl<P: OverlayIo> ReportPass<'_, P> {
         }
     }
 
+    /// Delivers eligible reports and durably acknowledges the accepted prefix.
     fn deliver(
         mut self,
         sink: impl FnOnce(&[RefusalReport], RefusalReportDeliveryLock) -> (usize, Option<&'static str>),
     ) -> Result<Option<&'static str>, &'static str> {
         // An open copy of the original flock would let a detached writer
         // retain authority while the report pass reads a stale carrier.
-        let store =
-            self.binding
-                .map_err(|_| UNAVAILABLE)?
-                .reopen()
-                .map_err(|error| match error {
-                    StoreError::Locked => "report store busy",
-                    _ => UNAVAILABLE,
-                })?;
-        let root = store.publication_root();
+        let binding = self.binding.map_err(|_| UNAVAILABLE)?;
+        let mut store = binding.reopen().map_err(|error| match error {
+            StoreError::Locked => "report store busy",
+            _ => UNAVAILABLE,
+        })?;
+        crate::writable_start::check_store_at_root(&store).map_err(|_| UNAVAILABLE)?;
+        let root = store.publication_root().to_owned();
         let area =
-            area_path(root, &self.config.scope, &self.config.volume).map_err(|_| UNAVAILABLE)?;
+            area_path(&root, &self.config.scope, &self.config.volume).map_err(|_| UNAVAILABLE)?;
         self.io
-            .check_root(root, self.config.euid)
+            .check_root(&root, self.config.euid)
             .map_err(|_| UNAVAILABLE)?;
         crate::overlay_discard::claims::gate_area(&mut self.io, &area).map_err(|_| UNAVAILABLE)?;
         settle_area(&mut self.io, &self.faults, &area).map_err(|_| UNAVAILABLE)?;
+        crate::writable_store::check_saved_progress(
+            &mut store,
+            &mut self.io,
+            &self.config.scope,
+            &self.config.volume,
+            self.config.euid,
+        )
+        .map_err(|_| UNAVAILABLE)?;
+        crate::writable_start::check_store_at_root(&store).map_err(|_| UNAVAILABLE)?;
         let canonical = area.join("ownership");
         let Some(length) = self.io.length(&canonical).map_err(|_| UNAVAILABLE)? else {
             return Ok(None);
@@ -104,7 +112,7 @@ impl<P: OverlayIo> ReportPass<'_, P> {
             return Ok(pending);
         }
 
-        let charged = carrier_charge(&mut self.io, root, &area, &self.config, Some(&unmerged))
+        let charged = carrier_charge(&mut self.io, &root, &area, &self.config, Some(&unmerged))
             .map_err(|_| UNAVAILABLE)?;
         if check_carrier_charge(charged, &self.config).is_err() {
             warn_carrier_refused(

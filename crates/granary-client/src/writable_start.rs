@@ -129,6 +129,10 @@ pub enum WritableStartError {
         /// Decoded, unauthenticated store data for the operator to recognise.
         recorded: Option<Box<Scope>>,
     },
+    /// A later fenced commit must be settled before this writer can finish its saved sync.
+    CommitRecoveryRequired {
+        writer: [u8; 16],
+    },
     ReadView(MountError),
     Coordination(CoordinationError),
 }
@@ -173,7 +177,9 @@ impl WritableStartError {
             Self::Coordination(CoordinationError::RefusalReportsPending { .. }) => {
                 "WritableRefusalReportsPending"
             }
-            Self::Coordination(_) => "WritableRecoveryRequired",
+            Self::CommitRecoveryRequired { .. } | Self::Coordination(_) => {
+                "WritableRecoveryRequired"
+            }
         }
     }
     /// Classifies a writable startup failure for reporting.
@@ -183,6 +189,7 @@ impl WritableStartError {
             Self::Refused(_, class) | Self::RefusedBecause { class, .. } => *class,
             Self::MountpointMissing { .. } => crate::writable_store::refusal_class(self.name()),
             Self::Coordination(error) => coordination_class(error),
+            Self::CommitRecoveryRequired { .. } => FailureClass::Conflict,
             Self::ReadView(
                 MountError::Runtime(_) | MountError::Resolve(crate::ResolveError::Remote(_)),
             ) => FailureClass::Unavailable,
@@ -237,9 +244,12 @@ pub(crate) fn coordination_class(error: &CoordinationError) -> FailureClass {
         CoordinationError::Overlay(
             OverlayError::NoSpace | OverlayError::Refused("OverlayCapacityExhausted"),
         ) => FailureClass::Refused,
-        CoordinationError::Overlay(OverlayError::ContentCorrupt) | CoordinationError::Codec(_) => {
-            FailureClass::Corrupt
-        }
+        CoordinationError::Overlay(
+            OverlayError::ContentCorrupt
+            | OverlayError::SelectedProof(crate::SelectedProofError::Damaged),
+        )
+        | CoordinationError::Recovery(crate::RecoveryError::RemoteIntegrity(_))
+        | CoordinationError::Codec(_) => FailureClass::Corrupt,
         _ => FailureClass::Refused,
     }
 }
@@ -255,6 +265,9 @@ impl std::fmt::Display for WritableStartError {
                 self.name()
             ),
             Self::Coordination(error @ CoordinationError::CommitFenced { .. }) => error.fmt(f),
+            Self::CommitRecoveryRequired { .. } => {
+                f.write_str("a fenced commit needs to be settled before the saved file sync can finish")
+            }
             Self::RefusedBecause { name, reason, .. } => write!(f, "{name}: {reason}"),
             Self::WritableStoreScopeDiffers { path, volume, .. } => {
                 let mut escaped = String::new();
@@ -459,6 +472,15 @@ fn refusal_because(name: &'static str, reason: impl std::fmt::Display) -> Writab
     }
 }
 
+/// Reports why writable startup could not prove the selected history.
+fn selected_history_refusal(
+    error: crate::writable_store::SelectedProofError,
+) -> WritableStartError {
+    let reason = error.reason();
+    observe::recover(observe::RecoverEvent::JournalBlocked(reason));
+    refusal_because("WritableRecoveryRequired", reason)
+}
+
 /// Refuses because the path `root` no longer names the directory of the
 /// opened store.
 fn store_replaced(root: &Path) -> WritableStartError {
@@ -494,6 +516,38 @@ pub(crate) fn check_store_at_root(store: &Store) -> Result<(), WritableStartErro
     } else {
         Err(store_replaced(store.publication_root()))
     }
+}
+
+/// Checks saved progress, then allows the store's deferred write-open repairs.
+///
+/// # Errors
+/// The store was replaced, its progress could not be admitted, or write-open repair failed.
+pub(crate) fn admit_saved_progress(
+    store: &mut Store,
+    io: &mut impl OverlayIo,
+    scope: &Scope,
+    volume: &VolumeName,
+    euid: u32,
+) -> Result<(), WritableStartError> {
+    let result = crate::writable_store::check_saved_progress(store, io, scope, volume, euid);
+    check_store_at_root(store)?;
+    if matches!(
+        result,
+        Err(CoordinationError::Refused("WritableStoreOlder"))
+    ) {
+        let mut path = String::new();
+        crate::local_report::escaped_path(&mut path, store.publication_root());
+        return Err(refusal_because(
+            "WritableStoreOlder",
+            format_args!(
+                "the saved files at {path} are older than this store's last recorded work, so keep them and locate the matching newer store files before trying recovery"
+            ),
+        ));
+    }
+    result?;
+    store
+        .settle_write_open()
+        .map_err(|error| refusal_because("WritableStoreInputRefused", error.unquoted()))
 }
 
 /// Checks that `store` has no local state for `volume` that belongs to another
@@ -2087,7 +2141,7 @@ where
     // The store stays locked from here on, so no other start can create local
     // state for another scope after this check. It precedes every cache change
     // and refuses local state of another scope, alone or beside this scope's.
-    let store = Store::open_for_writable_mount(store_path).map_err(|error| match error {
+    let mut store = Store::open_for_writable_mount(store_path).map_err(|error| match error {
         StoreOpenError::RootMode { path, mode } => WritableStartError::StoreRootMode { path, mode },
         StoreOpenError::Store(error) => {
             refusal_because("WritableStoreInputRefused", error.unquoted())
@@ -2095,6 +2149,7 @@ where
     })?;
     let mut io = io(&store);
     check_store_scope(&store, &mut io, scope, &input.volume)?;
+    admit_saved_progress(&mut store, &mut io, scope, &input.volume, input.euid)?;
     if input.reset_floor {
         let mut cache = Cache::open(cache_path, input.cache_quota, &input.cache_origin)
             .map_err(|error| WritableStartError::ReadView(MountError::Cache(error)))?;
@@ -2140,27 +2195,34 @@ where
     if let Some(metrics) = session.metrics() {
         mediator.set_metrics(metrics.clone());
     }
-    settle_retained(&mut mediator, clock, |mediator, request, landed_replay| {
-        drive_inner(
-            mediator,
-            &remote,
-            runtime,
-            scope,
-            request,
-            &keys,
-            clock,
-            rng,
-            landed_replay,
-            None,
-        )
-    })?;
+    settle_retained(
+        &mut mediator,
+        clock,
+        selected_history_refusal,
+        |mediator, request, landed_replay| {
+            drive_inner(
+                mediator,
+                &remote,
+                runtime,
+                scope,
+                request,
+                &keys,
+                clock,
+                rng,
+                landed_replay,
+                None,
+            )
+        },
+    )?;
     // Dispose old callers before any new succession can replace the selected
     // receipt that identifies their exact retained Register evidence.
     for capture in mediator.reopened_captures()? {
         mediator.fail_reopened_capture(&capture)?;
     }
     let mut fresh_succession = false;
-    if mediator.has_unresolved_ordinary_registration() {
+    if mediator.has_unresolved_ordinary_registration()
+        || (mediator.landed_replay()?.is_some() && mediator.selection_may_need_proof()?)
+    {
         let prepare = |mediator: &mut WritableStore<P>, attempted: Option<u64>| {
             let reply = readback(&remote, runtime, scope, &input.volume, &keys, None)?;
             let observed = scoped_readback(&reply, scope, &input.volume, &keys)?;
@@ -2274,9 +2336,15 @@ where
             None,
         )?;
     }
-    // A journal left holding work is finished on its own base before the
-    // session the mount serves from opens, on the head finishing produced.
-    if let Some(base) = mediator.dirty_journal_base()? {
+    // Replay work or a saved clean cut on the journal's own authenticated base.
+    let finish_base = match mediator.dirty_journal_base()? {
+        Some(base) => Some(base),
+        None => mediator
+            .check_clean_selected_history()
+            .map_err(selected_history_refusal)?
+            .map(|header| (header.base_root, header.base_seq)),
+    };
+    if let Some(base) = finish_base {
         // The phase's own session takes the cache, and the serving session
         // opens on the head finishing produced.
         finish::close_session(session)?;
@@ -2302,7 +2370,9 @@ where
         mediator.check_refusal_report_custody()?;
         session = open_base_session(&remote, input, public, None, cache_path, sink)?;
     }
-    mediator.clear_selected_ordinary_recovery_evidence()?;
+    mediator
+        .check_clean_selected_history()
+        .map_err(selected_history_refusal)?;
     let base_id = GrainId::of(&session.pre.root_bytes);
     let mut prepared = session.pre.doc.clone();
     let base_seq = prepared.seq;
@@ -2329,6 +2399,9 @@ where
     let registered = mediator.snapshot().root.clone();
     if !registered.is_empty() {
         let selected = root::decode_root(&registered).map_err(|_| invalid("IntentPreparedRoot"))?;
+        if mediator.has_unanswered_selected_prefix() {
+            return Err(refusal("WritableRecoveryRequired"));
+        }
         if !same_tree(&selected, &prepared)
             && !registered_root_published(
                 &remote,
@@ -2342,6 +2415,7 @@ where
             return Err(refusal("WritableRecoveryRequired"));
         }
     }
+    mediator.clear_selected_ordinary_recovery_evidence()?;
     let carry_forward = carry_permitted(
         &mediator.retained_requests(),
         mediator.publication_unsettled()?,
@@ -2644,11 +2718,12 @@ fn drive<R: WritableAuthority, P: OverlayIo>(
 /// Settle retained requests before transferring ownership. Resolve Release
 /// eligibility, then retire any expired handshake. Stop if expiry restored
 /// a fence. Otherwise drive exact handshake and Release bytes, checking local
-/// debt before replaying an Acquire, and settle any matched landed refresh.
-/// The drive flag marks that refresh.
+/// debt before replaying an Acquire. Defer a refresh that needs proof until
+/// the finisher can replay the journal. The drive flag marks a landed refresh.
 fn settle_retained<P: OverlayIo>(
     mediator: &mut WritableStore<P>,
     clock: &impl Clock,
+    refuse_history: fn(crate::SelectedProofError) -> WritableStartError,
     mut drive: impl FnMut(&mut WritableStore<P>, &PendingIntent, bool) -> Result<(), WritableStartError>,
 ) -> Result<(), WritableStartError> {
     mediator.settle_expired_release(clock)?;
@@ -2668,12 +2743,29 @@ fn settle_retained<P: OverlayIo>(
         {
             mediator.check_acquisition_debt()?;
         }
+        if request.operation() == Operation::Release {
+            mediator
+                .check_clean_selected_history()
+                .map_err(refuse_history)?;
+            if mediator.selection_may_need_proof()? {
+                shared_finish::check_selected_before_send(false, None, None)?;
+            }
+        }
         drive(mediator, &request, false)?;
         if mediator.snapshot().phase == Phase::Fenced {
             return Ok(());
         }
     }
-    if let Some(replay) = mediator.landed_replay()? {
+    // Defer a refresh that could replace an unanswered selection. A
+    // conditional takeover binds the observed selection before journal replay.
+    if let Some(replay) = mediator.landed_replay()?
+        && shared_finish::check_selected_before_send(
+            !mediator.selection_may_need_proof()?,
+            None,
+            None,
+        )
+        .is_ok()
+    {
         drive(mediator, replay.request(), true)?;
     }
     Ok(())
@@ -2681,8 +2773,8 @@ fn settle_retained<P: OverlayIo>(
 
 /// The prologue of an explicit recovery on a store that holds a carrier: its
 /// retained requests settle as a start settles them, so a crash after an
-/// adoption resumes the same takeover bytes and a matched landed refresh is
-/// answered before any succession. An expired handshake is retired before
+/// adoption resumes the same takeover bytes. A matched landed refresh settles
+/// before succession when the selection needs no proof. An expired handshake is retired before
 /// driving retained requests, and its retained fence stops the drive. A
 /// carrier fenced on entry is left as it is, and a settlement answered by a
 /// displacement of a release or landed refresh leaves its fenced carrier
@@ -2713,9 +2805,15 @@ pub fn recovery_prologue<R: WritableAuthority, P: OverlayIo>(
             None,
         )
     })
+    .map_err(|error| match error {
+        WritableStartError::Coordination(CoordinationError::Overlay(
+            OverlayError::SelectedProof(detail),
+        )) => selected_history_refusal(detail),
+        error => error,
+    })
 }
 
-/// [`recovery_prologue`] over any `drive`.
+/// Settles retained ownership, release and eligible landed refresh requests.
 pub(crate) fn settle_recovery<P: OverlayIo>(
     mediator: &mut WritableStore<P>,
     clock: &impl Clock,
@@ -2728,6 +2826,7 @@ pub(crate) fn settle_recovery<P: OverlayIo>(
     settle_retained(
         mediator,
         clock,
+        |error| CoordinationError::Overlay(OverlayError::SelectedProof(error)).into(),
         |mediator, request, landed_replay| match drive(mediator, request, landed_replay) {
             Err(WritableStartError::Coordination(CoordinationError::Fenced { .. }))
                 if (request.operation() == Operation::Release || landed_replay)

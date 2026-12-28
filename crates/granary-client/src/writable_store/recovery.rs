@@ -11,6 +11,7 @@ use super::{
     is_unstarted_takeover, now, refused, retire_displaced_release,
 };
 use crate::observe::{RecoverEvent, recover};
+use crate::overlay_store::progress;
 use crate::publication_store::{LocalWorkRefusal, PublicationStoreError};
 use granary_core::root::VolumeName;
 use granary_core::{hash::GrainId, retained_submission::Scope};
@@ -242,6 +243,7 @@ fn unstarted_takeover(body: Vec<u8>) -> Pending {
         body,
         context: vec![],
         landing: false,
+        journal_prefix: None,
         first: 0,
         expires: 0,
         eligible: 0,
@@ -250,6 +252,43 @@ fn unstarted_takeover(body: Vec<u8>) -> Pending {
         answered: false,
         answer: vec![],
     }
+}
+
+/// Builds the first carrier and retains consent for the selected disk-loss takeover.
+fn adoption_carrier(s: SelectedRecovery, instance: [u8; 16]) -> Result<Carrier, CoordinationError> {
+    let body = s.takeover(instance)?;
+    let mut carrier = Carrier {
+        scope: s.scope,
+        volume: s.volume,
+        writer: s.receipt.writer,
+        instance,
+        revision: 0,
+        phase: Phase::Handshake,
+        cursor: s.cursor,
+        allocated: s.receipt.generation,
+        // The lost store sent the selected G and the takeover keeps it,
+        // so a later release names it.
+        sent: s.receipt.generation,
+        prepared_register: None,
+        handshake: vec![],
+        grant: vec![],
+        current: vec![],
+        root: vec![],
+        selected: intent::encode_receipt(s.receipt).map_err(|_| refused("IntentSelection"))?,
+        selected_root: s.root,
+        selected_cursor: s.cursor,
+        selection_origin: None,
+        consent: vec![],
+        fence: 0,
+        fence_evidence: vec![],
+        pending: vec![],
+        refusal_reports: None,
+    };
+    carrier.consent = codec::recovery_consent(&carrier, &body)?;
+    // No dispatch is possible until the caller assigns the original retry
+    // horizon with begin_selected_attempt. Zero ticks retain the exact consent.
+    carrier.pending.push(unstarted_takeover(body));
+    Ok(carrier)
 }
 
 /// Finds the publication ID of a saved commit for `writer` whose initial root
@@ -280,6 +319,106 @@ pub(crate) fn find_unpublished_commit_id(
 }
 
 impl<P: OverlayIo> WritableStore<P> {
+    /// Validate a row against this receipt or one exact retained ordinary
+    /// Register. Explicit recovery checks this before persisting new consent.
+    pub(crate) fn ordinary_readback_receipt(
+        &self,
+        row: &intent::ReadbackRow<'_>,
+        mut verify: impl FnMut(&RootDoc, &[u8]) -> bool,
+    ) -> Result<Receipt, CoordinationError> {
+        let current = intent::decode_receipt(&self.carrier.current)
+            .map_err(|_| refused("IntentSnapshotMissing"))?;
+        if row.writer != current.writer || row.epoch != current.epoch {
+            return Err(refused("IntentSelectionBinding"));
+        }
+        let row_doc = granary_core::root::decode_root(row.root)
+            .map_err(|_| refused("IntentPendingSignature"))?;
+        let prefix = granary_core::root::signing_prefix_of(&row_doc)
+            .map_err(|_| refused("IntentPendingSignature"))?;
+        if row_doc.volume != self.config.volume
+            || row_doc.writer_uuid != current.writer
+            || !verify(&row_doc, &prefix)
+        {
+            return Err(refused("IntentPendingSignature"));
+        }
+        let mut matched = matches!(current.state, ReceiptState::Live { .. })
+            && row.generation == current.generation
+            && row.root == self.carrier.root;
+        let mut previous_generation = None;
+        for pending in self.carrier.pending.iter().filter(|pending| {
+            pending.operation == Operation::Register && !pending.terminal && !pending.landing
+        }) {
+            let register = intent::decode_register(&pending.body, &self.config.volume, &mut verify)
+                .map_err(|_| refused("IntentPendingSignature"))?;
+            let doc = granary_core::root::decode_root(register.root)
+                .map_err(|_| refused("IntentPendingSignature"))?;
+            if register.writer != current.writer
+                || register.epoch != current.epoch
+                || register.instance != current.instance
+                || register.generation <= current.generation
+                || doc.writer_uuid != current.writer
+                || previous_generation.is_some_and(|previous| register.generation <= previous)
+            {
+                return Err(refused("IntentSelectionBinding"));
+            }
+            previous_generation = Some(register.generation);
+            if row.generation == register.generation && row.root == register.root {
+                if pending.attempts == 0 {
+                    return Err(refused("IntentSelectionBinding"));
+                }
+                matched = true;
+            }
+        }
+        if !matched {
+            return Err(refused("IntentSelectionBinding"));
+        }
+        Ok(Receipt {
+            writer: current.writer,
+            epoch: current.epoch,
+            instance: current.instance,
+            generation: row.generation,
+            state: ReceiptState::Live {
+                prepared_root_id: row.root_id(),
+            },
+        })
+    }
+
+    /// Binds readback to the exact attempted refresh of a stored landing.
+    pub(super) fn landed_readback_receipt(
+        &mut self,
+        row: &intent::ReadbackRow<'_>,
+        verify: impl FnMut(&granary_core::root::RootDoc, &[u8]) -> bool,
+    ) -> Result<Option<Receipt>, CoordinationError> {
+        let Some(replay) = self.landed_replay()? else {
+            return Ok(None);
+        };
+        let bytes = replay.request().bytes();
+        let sent = intent::decode_register(bytes, &self.config.volume, verify)
+            .map_err(|_| refused("IntentPendingSignature"))?;
+        if (row.writer, row.epoch, row.generation, row.root)
+            != (sent.writer, sent.epoch, sent.generation, sent.root)
+        {
+            return Ok(None);
+        }
+        if !self
+            .carrier
+            .pending
+            .iter()
+            .any(|pending| pending.body == bytes && pending.attempts > 0)
+        {
+            return Err(refused("IntentSelectionBinding"));
+        }
+        Ok(Some(Receipt {
+            writer: sent.writer,
+            epoch: sent.epoch,
+            instance: sent.instance,
+            generation: sent.generation,
+            state: ReceiptState::Live {
+                prepared_root_id: sent.root_id(),
+            },
+        }))
+    }
+
     /// Establish selected W and consent before an acknowledged conditional takeover.
     /// # Errors
     /// Foreign selection, adjacent evidence, entropy, custody or persistence failure.
@@ -301,41 +440,12 @@ impl<P: OverlayIo> WritableStore<P> {
         random
             .fill(&mut config.instance)
             .map_err(|_| refused("IntentEntropyUnavailable"))?;
-        let body = s.takeover(config.instance)?;
-        let mut carrier = Carrier {
-            scope: s.scope,
-            volume: s.volume,
-            writer: s.receipt.writer,
-            instance: config.instance,
-            revision: 0,
-            phase: Phase::Handshake,
-            cursor: s.cursor,
-            allocated: s.receipt.generation,
-            // The lost store sent the selected G and the takeover keeps it,
-            // so a later release names it.
-            sent: s.receipt.generation,
-            handshake: vec![],
-            grant: vec![],
-            current: vec![],
-            root: vec![],
-            selected: intent::encode_receipt(s.receipt).map_err(|_| refused("IntentSelection"))?,
-            selected_root: s.root,
-            selected_cursor: s.cursor,
-            consent: vec![],
-            fence: 0,
-            fence_evidence: vec![],
-            pending: vec![],
-            refusal_reports: None,
-        };
-        carrier.consent = codec::recovery_consent(&carrier, &body)?;
-        // No dispatch is possible until the caller assigns the original retry
-        // horizon with begin_selected_attempt. Zero ticks retain the exact consent.
-        carrier.pending.push(unstarted_takeover(body));
-
+        let mut carrier = adoption_carrier(s, config.instance)?;
+        let scope_digest = config.scope.digest().map_err(|_| refused("IntentScope"))?;
         let area = store
             .publication_root()
             .join("overlay")
-            .join(config.scope.digest().map_err(|_| refused("IntentScope"))?)
+            .join(&scope_digest)
             .join(config.volume.as_str());
         crate::overlay_discard::claims::gate(&mut io, store.publication_root(), &config.volume)?;
         crate::overlay_store::settle_area(&mut io, &faults, &area)?;
@@ -344,6 +454,17 @@ impl<P: OverlayIo> WritableStore<P> {
         {
             return Err(refused("IntentAdoptionBesideEvidence"));
         }
+        // Consent created this carrier after the old area was lost. Remember
+        // which outside watermark it replaces without claiming a remote send.
+        if !store.is_at_root()? {
+            return Err(refused("WritableStoreReplaced"));
+        }
+        let path = store
+            .publication_root()
+            .join(progress::file_name(&scope_digest, &config.volume));
+        carrier.prepared_register = progress::read(&mut io, &path)?
+            .map(|progress| progress.armed)
+            .filter(|armed| *armed != (0, 0));
         let selected = SelectedWriter::acknowledged(&carrier)?;
         let writer = OverlayStore::install_selected_writer(
             &mut store, &config, &mut io, &selected, &faults,
@@ -370,6 +491,7 @@ impl<P: OverlayIo> WritableStore<P> {
             cap_retry: crate::local_report::CapRetry::Recover,
 
             generation_floor: writer.ceiling,
+            durable_armed: (0, 0),
             capture_queue: std::collections::BTreeMap::new(),
             failed_sync_registrations: std::collections::BTreeSet::new(),
             landing_refresh: None,
@@ -431,13 +553,19 @@ impl<P: OverlayIo> WritableStore<P> {
         }
         let body = s.takeover(self.config.instance)?;
         let mut next = self.carrier.clone();
+        next.selection_origin = self.selection_origin(s.receipt, &s.root);
+        let mut selected = s.receipt;
+        if let Some(origin) = next.selection_origin
+            && origin.epoch == selected.epoch
+        {
+            selected.instance = origin.instance;
+        }
         next.phase = Phase::Handshake;
         if next.fence == 1 && next.current.is_empty() {
             next.current.clone_from(&next.selected);
             next.root.clone_from(&next.selected_root);
         }
-        next.selected =
-            intent::encode_receipt(s.receipt).map_err(|_| refused("IntentSelection"))?;
+        next.selected = intent::encode_receipt(selected).map_err(|_| refused("IntentSelection"))?;
         next.selected_root = s.root;
         next.selected_cursor = s.cursor;
         next.cursor = s.cursor;
@@ -752,17 +880,22 @@ impl<P: OverlayIo> WritableStore<P> {
                 return Err(("publication", refused("IntentGenerationExhausted")));
             }
         }
-        let settled = !self
-            .publication_unsettled()
+        let unsettled = self
+            .unsettled_publication_reason()
             .map_err(|error| ("publication", error))?;
         #[cfg(any(test, feature = "overlay-fault-tests"))]
-        let settled = settled
+        let unsettled = if unsettled.is_none()
             && self
                 .faults
                 .point("recover.postcondition", "retained", 0)
-                .is_none();
-        if !settled {
-            return Err(("publication", refused("WritableRecoveryRequired")));
+                .is_some()
+        {
+            Some("publication")
+        } else {
+            unsettled
+        };
+        if let Some(reason) = unsettled {
+            return Err((reason, refused("WritableRecoveryRequired")));
         }
         let obligations = self.check_finish_obligations();
         #[cfg(any(test, feature = "overlay-fault-tests"))]

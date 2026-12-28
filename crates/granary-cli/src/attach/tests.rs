@@ -5834,7 +5834,7 @@ fn writable_scope_rejects_invalid_endpoint_and_pin_capacity() {
     }
 }
 
-/// The attachment refusal keeps its name, gives the cause and stays one line.
+/// The attachment refusal gives the cause on one terminal line.
 #[test]
 fn writable_attach_diagnostic_gives_the_cause() {
     assert_eq!(
@@ -5842,7 +5842,75 @@ fn writable_attach_diagnostic_gives_the_cause() {
             Path::new("/mnt/a\nb"),
             &std::io::Error::other("no fuse device")
         ),
-        r"WritableMountAttachFailed: cannot attach the writable mount at /mnt/a\nb: no fuse device"
+        r"GranaryFS could not attach the writable mount at /mnt/a\nb (no fuse device), so check the FUSE device and mountpoint before retrying (WritableMountAttachFailed)."
+    );
+}
+
+/// The mount prints a retry only when the blocked journal is waiting for an answer.
+#[test]
+fn writable_mount_diagnoses_blocked_journal_and_damaged_content() {
+    use granary_client::{
+        CoordinationError, FailureClass, OverlayError, SelectedProofError, WritableStartError,
+    };
+
+    let words = mount_argv(&["--writable", "--store-dir", "/srv/work's store"]);
+    let args = parse_mount(&words).unwrap();
+    let reason = |reason: &str| WritableStartError::RefusedBecause {
+        name: "WritableRecoveryRequired",
+        class: FailureClass::Refused,
+        reason: reason.to_owned(),
+    };
+    let awaiting = writable_start_diagnostic(&reason("publication-answer"), &args, args.explicit());
+    assert_eq!(
+        awaiting.lines().next(),
+        Some(
+            "Recovery has no answer for a saved publication attempt, so retry when the server is reachable (WritableRecoveryRequired: publication-answer)."
+        )
+    );
+    assert_eq!(
+        crate::terminal::shell_command_args(&awaiting, "mount"),
+        words
+    );
+
+    for (error, label) in [
+        (
+            reason("selected-root-damaged"),
+            "WritableRecoveryRequired: selected-root-damaged",
+        ),
+        (
+            CoordinationError::Overlay(OverlayError::ContentCorrupt).into(),
+            "WritableRecoveryRequired",
+        ),
+        (
+            CoordinationError::Overlay(OverlayError::SelectedProof(SelectedProofError::Damaged))
+                .into(),
+            "WritableRecoveryRequired: selected-root-damaged",
+        ),
+    ] {
+        assert_eq!(
+            writable_start_diagnostic(&error, &args, args.explicit()),
+            format!(
+                "Recovery could not verify the saved evidence, so keep the store and have the volume administrator inspect it ({label})."
+            )
+        );
+    }
+}
+
+/// The refused view gives the cause and the full mount invocation.
+#[test]
+fn refused_read_view_tells_the_operator_how_to_retry() {
+    use granary_client::{MountError, WritableStartError};
+
+    let words = mount_argv(&["--writable", "--store-dir", "/srv/store"]);
+    let args = parse_mount(&words).unwrap();
+    let error = WritableStartError::ReadView(MountError::Runtime("no worker".into()));
+    let diagnostic = writable_start_diagnostic(&error, &args, args.explicit());
+    assert!(diagnostic.starts_with(
+        "GranaryFS could not open the published view (could not build a runtime for this mount: no worker), so correct the cause before retrying (WritableReadViewRefused).\n"
+    ));
+    assert_eq!(
+        crate::terminal::shell_command_args(&diagnostic, "mount"),
+        words
     );
 }
 
@@ -7649,6 +7717,46 @@ fn writable_start_path_limit_ends_with_the_mount_retry() {
     );
 }
 
+/// A writable mount with a version pin can be retried using its other arguments.
+#[test]
+fn writable_seq_refusal_ends_with_the_corrected_mount_retry() {
+    let flags = [
+        "--writable",
+        "--root-key",
+        &root_key_str(),
+        "--store-dir",
+        "/srv/work's store",
+        "--cache-dir",
+        "/srv/cache",
+        "--key-seed",
+        "/keys/signing seed",
+        "--credential-context",
+        "operator",
+        "--client-cert",
+        "/keys/client cert",
+        "--client-key",
+        "/keys/client key",
+    ];
+    let mountpoint = Path::new("/mnt/release's tree");
+    let error = granary_client::WritableStartError::Refused(
+        "WritableSeqRefused",
+        granary_client::FailureClass::Refused,
+    );
+    let seq = ["--seq", "7"];
+    for pinned in [
+        [flags.as_slice(), &seq].concat(),
+        [&seq, flags.as_slice()].concat(),
+    ] {
+        let args = parse_mount(&mount_argv_at(mountpoint, &pinned)).unwrap();
+        let diagnostic = writable_start_diagnostic(&error, &args, args.explicit());
+        assert_eq!(
+            crate::terminal::shell_command_args(&diagnostic, "mount"),
+            mount_argv_at(mountpoint, &flags),
+            "{diagnostic}"
+        );
+    }
+}
+
 /// The writable startup diagnostic carries mount values and names unsafe inputs.
 #[test]
 fn writable_refusal_reports_pending_offers_recovery() {
@@ -7673,10 +7781,19 @@ fn writable_refusal_reports_pending_offers_recovery() {
     let error = WritableStartError::Coordination(CoordinationError::RefusalReportsPending {
         writer: [1; 16],
     });
+    let fenced = WritableStartError::CommitRecoveryRequired { writer: [1; 16] };
+    let fenced_diagnostic = writable_start_diagnostic(&fenced, &args, args.explicit());
+    let reports_diagnostic = writable_start_diagnostic(&error, &args, args.explicit());
+    let (sentence, command) = fenced_diagnostic.split_once('\n').unwrap();
+    assert_eq!(
+        sentence,
+        "A fenced commit needs to be settled before the saved file sync can finish (WritableRecoveryRequired)."
+    );
+    assert_eq!(reports_diagnostic.split_once('\n').unwrap().1, command);
     assert_eq!(
         writable_start_diagnostic(&error, &args, args.explicit()),
         format!(
-            "WritableRefusalReportsPending: publication refusal reports are pending or the publication archive could not be read.\n\
+            "Some earlier publication refusals still need to be reported and the store keeps your saved files, so run recovery where it can write to standard error (WritableRefusalReportsPending).\n\
              gran recover '/srv/writer'\\''s store' 'vol' --writer '01010101010101010101010101010101' \
              --endpoint 'https://h' --pin '{}' --key-seed '/srv/publisher seed' \
              --credential-context 'operator' --client-cert '/srv/client cert' \
@@ -7690,7 +7807,7 @@ fn writable_refusal_reports_pending_offers_recovery() {
     args.construction_workspace_bytes = 2_147_483_649;
     assert_eq!(
         writable_start_diagnostic(&error, &args, args.explicit()),
-        "WritableRefusalReportsPending: publication refusal reports are pending or the publication archive could not be read.\n\
+        "Some earlier publication refusals still need to be reported and the store keeps your saved files, so run recovery where it can write to standard error (WritableRefusalReportsPending).\n\
          Supply --construction-workspace-mib when running gran recover; its value cannot be included in a terminal command."
     );
     args.construction_workspace_bytes = workspace;
@@ -7698,7 +7815,7 @@ fn writable_refusal_reports_pending_offers_recovery() {
     args.key_seed = Some("/srv/private\nseed".into());
     assert_eq!(
         writable_start_diagnostic(&error, &args, args.explicit()),
-        "WritableRefusalReportsPending: publication refusal reports are pending or the publication archive could not be read.\n\
+        "Some earlier publication refusals still need to be reported and the store keeps your saved files, so run recovery where it can write to standard error (WritableRefusalReportsPending).\n\
          Supply --key-seed when running gran recover; its value cannot be included in a terminal command."
     );
 
@@ -7706,7 +7823,7 @@ fn writable_refusal_reports_pending_offers_recovery() {
     args.explicit_mut().endpoint = "https://operator:secret@h".into();
     assert_eq!(
         writable_start_diagnostic(&error, &args, args.explicit()),
-        "WritableRefusalReportsPending: publication refusal reports are pending or the publication archive could not be read.\n\
+        "Some earlier publication refusals still need to be reported and the store keeps your saved files, so run recovery where it can write to standard error (WritableRefusalReportsPending).\n\
          Supply --endpoint when running gran recover; its value cannot be included in a terminal command."
     );
 }
@@ -7886,7 +8003,7 @@ fn writable_store_diagnostics_round_trip_mount() {
     assert_eq!(
         diagnostic.lines().next(),
         Some(
-            "WritableStoreScopeDiffers: the store /srv/work's store has a local state directory for volume vol under another endpoint or credential context."
+            "The store /srv/work's store has a local state directory for volume vol under another endpoint or credential context (WritableStoreScopeDiffers)."
         )
     );
     assert!(
@@ -7986,7 +8103,9 @@ fn writable_store_diagnostics_round_trip_mount() {
     let diagnostic = writable_start_diagnostic(&replaced, &args, args.explicit());
     assert_eq!(
         diagnostic.lines().rev().nth(1),
-        Some("Mount the disk with the store first.")
+        Some(
+            "GranaryFS stopped because the store directory changed while it was in use, so mount the disk with the original store before retrying (WritableStoreReplaced)."
+        )
     );
     let (flags, pasted) = crate::terminal::shell_command(&diagnostic, "mount");
     assert_eq!(
@@ -8010,7 +8129,9 @@ fn writable_store_diagnostics_round_trip_mount() {
         let diagnostic = writable_start_diagnostic(error, &reordered, reordered.explicit());
         let pasted = crate::terminal::shell_command_args(&diagnostic, "mount");
         let retry = parse_mount(&pasted).unwrap();
-        assert_eq!(retry.seq, Some(3));
+        // A writable mount always refuses --seq, so its retry leaves it out.
+        assert_eq!(retry.seq, None);
+        assert!(retry.allow_other);
         assert!(!retry.force && !retry.reset_floor);
     }
 }
@@ -8081,13 +8202,16 @@ fn writable_store_refusals_omit_commands_with_control_characters() {
             "the store directory /srv/st\x1b[2Jore is no longer the one that this command opened"
                 .to_owned(),
     };
-    for (error, path) in [
-        (&scope, "/srv/st\\x0aore\\x0d"),
-        (&replaced, "/srv/st\\u{1b}[2Jore"),
+    for (error, expected) in [
+        (&scope, r"/srv/st\x0aore\x0d"),
+        (
+            &replaced,
+            "GranaryFS stopped because the store directory changed",
+        ),
     ] {
         let diagnostic = writable_start_diagnostic(error, &args, args.explicit());
         assert!(
-            diagnostic.lines().next().unwrap().contains(path),
+            diagnostic.lines().next().unwrap().contains(expected),
             "{diagnostic}"
         );
         assert!(!diagnostic.contains(['\r', '\x1b']));

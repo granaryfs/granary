@@ -317,11 +317,9 @@ struct Resolver<'a, F> {
 }
 impl<F: FnMut(GrainId) -> Result<FileGrains, PublishError>> Resolver<'_, F> {
     /// The manifest entry for one projected child of a directory being rebuilt.
-    /// `parent_at` is where that directory sat in the base, when it was there.
     fn entry(
         &mut self,
         source: &dyn GrainSource,
-        parent_at: Option<&[Name]>,
         child: &crate::OverlayEntry,
         verified_spills: &mut BTreeSet<(GrainId, u64, u32)>,
     ) -> Result<DirEntry, PublishError> {
@@ -346,7 +344,7 @@ impl<F: FnMut(GrainId) -> Result<FileGrains, PublishError>> Resolver<'_, F> {
             OverlayKind::File {
                 content: Some(content),
             } => {
-                if let Some((size, grains)) = self.base_payload(source, parent_at, child, name)? {
+                if let Some((size, grains)) = self.base_payload(source, child)? {
                     if let FileGrains::Spill { grain_count, root } = &grains {
                         self.reuse.insert(*root);
                         verified_spills.insert((*root, size, *grain_count));
@@ -377,24 +375,21 @@ impl<F: FnMut(GrainId) -> Result<FileGrains, PublishError>> Resolver<'_, F> {
             kind,
         })
     }
-    /// The base entry's size and grains when this file is still its base
-    /// payload, at its base parent under its base name; nothing otherwise.
+    /// Reads the original entry's payload when the projected file retains its base content.
     fn base_payload(
         &mut self,
         source: &dyn GrainSource,
-        parent_at: Option<&[Name]>,
         child: &crate::OverlayEntry,
-        name: &Name,
     ) -> Result<Option<(u64, FileGrains)>, PublishError> {
-        let (Some(parent), Some(old)) = (parent_at, self.base_by_inode.get(&child.inode)) else {
+        let Some(old) = self.base_by_inode.get(&child.inode) else {
             return Ok(None);
         };
-        if old.path.split_last() != Some((name, parent))
-            || old.kind != child.kind
-            || old.size != child.size
-        {
+        if old.kind != child.kind || old.size != child.size {
             return Ok(None);
         }
+        let Some((name, parent)) = old.path.split_last() else {
+            return Ok(None);
+        };
         let OverlayKind::File {
             content: Some(content),
         } = &child.kind
@@ -429,16 +424,16 @@ fn manifest_tree(
             reuse: BTreeSet::from([base.manifest_root()]),
         });
     }
-    let mut dirs: BTreeMap<Vec<Name>, (u64, Vec<&crate::OverlayEntry>)> =
-        BTreeMap::from([(Vec::new(), (0, Vec::new()))]);
+    let mut dirs: BTreeMap<Vec<Name>, Vec<&crate::OverlayEntry>> =
+        BTreeMap::from([(Vec::new(), Vec::new())]);
     for entry in projection.entries() {
         if matches!(entry.kind, OverlayKind::Directory) && rebuild.contains(&entry.inode) {
-            dirs.insert(entry.path.clone(), (entry.inode, Vec::new()));
+            dirs.insert(entry.path.clone(), Vec::new());
         }
     }
     for entry in projection.entries() {
         let (_, parent) = entry.path.split_last().ok_or(PublishError::BadPlan)?;
-        if let Some((_, children)) = dirs.get_mut(parent) {
+        if let Some(children) = dirs.get_mut(parent) {
             children.push(entry);
         }
     }
@@ -458,26 +453,11 @@ fn manifest_tree(
     };
     let mut root = None;
     for path in paths {
-        let (identity, children) = dirs.remove(&path).ok_or(PublishError::BadPlan)?;
-        // Where this directory sat in the base, when it is a base directory.
-        let base_path = if identity == 0 {
-            Some(Vec::new())
-        } else {
-            resolver
-                .base_by_inode
-                .get(&identity)
-                .filter(|entry| matches!(entry.kind, OverlayKind::Directory))
-                .map(|entry| entry.path.clone())
-        };
+        let children = dirs.remove(&path).ok_or(PublishError::BadPlan)?;
         let mut entries = Vec::with_capacity(children.len());
         let mut verified_spills = BTreeSet::new();
         for child in children {
-            entries.push(resolver.entry(
-                &*objects,
-                base_path.as_deref(),
-                child,
-                &mut verified_spills,
-            )?);
+            entries.push(resolver.entry(&*objects, child, &mut verified_spills)?);
         }
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         let tree = manifest::build_dir(&entries).map_err(|_| PublishError::BadPlan)?;

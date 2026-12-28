@@ -189,7 +189,7 @@ async fn begin_whole_tree<T: AuthorityTransport, J: PublicationJournal>(
         &scope,
         &volume,
         p.publisher_keys,
-        required_parent,
+        preparation::BaseHistory::Numbered(required_parent),
     )
     .await?;
     let objects = preparation::closure(&mut p, &volume, manifest, None).await?;
@@ -304,7 +304,7 @@ pub async fn begin_exact_publication<T: AuthorityTransport, J: PublicationJourna
         &scope,
         &volume,
         p.publisher_keys,
-        None,
+        preparation::BaseHistory::Numbered(None),
     )
     .await?
     .into_state();
@@ -397,14 +397,15 @@ pub async fn begin_selected_publication<T: AuthorityTransport, J: PublicationJou
         prepared,
         head,
         relation,
+        ..
     } = selected_relation(
         p.transport,
         &mut *p.journal,
         p.publisher_keys,
         &scope,
         &volume,
-        writer,
-        &bytes,
+        (writer, &bytes),
+        SelectionProof::Manifest,
     )
     .await?;
     match relation {
@@ -497,22 +498,35 @@ pub(super) fn subsumed_event(
 
 /// The selected candidate's relation to the verified head.
 #[derive(Debug)]
-pub(super) struct SelectedRelation {
+pub(crate) struct SelectedRelation {
     pub(super) prepared: OwnedCandidate,
     pub(super) head: Option<u64>,
-    pub(super) relation: crate::HeadRelation,
+    pub(crate) relation: crate::HeadRelation,
+    pub(crate) head_bytes: Vec<u8>,
+    pub(crate) parent_bytes: Option<Vec<u8>>,
+}
+
+/// The publication evidence required to classify a saved selection.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum SelectionProof {
+    Manifest,
+    Exact,
+    ExactCached,
 }
 
 /// Classify the selected prepared root without creating a publication. The
 /// head's structure and ancestor roots share the publication path's verification.
-pub(super) async fn selected_relation<T: AuthorityTransport, J: PublicationJournal>(
+/// A clean selection can resume from previously cached, hash-linked roots.
+/// # Cancellation safety
+/// Dropping leaves verified immutable objects available to the next attempt.
+pub(crate) async fn selected_relation<T: AuthorityTransport, J: PublicationJournal>(
     transport: &T,
     journal: &mut J,
     keys: &granary_store::crypto::TrustedKeys,
     scope: &Scope,
     volume: &VolumeName,
-    writer: [u8; 16],
-    bytes: &[u8],
+    (writer, bytes): ([u8; 16], &[u8]),
+    proof: SelectionProof,
 ) -> Result<SelectedRelation, RecoveryError> {
     let doc = granary_core::root::decode_root(bytes)
         .map_err(|_| RecoveryError::Invalid("exact prepared root"))?;
@@ -523,37 +537,54 @@ pub(super) async fn selected_relation<T: AuthorityTransport, J: PublicationJourn
     }
     let prepared = OwnedCandidate::new(volume.as_str(), bytes.to_vec().into())
         .map_err(|_| RecoveryError::Invalid("exact prepared candidate"))?;
-    let state = preparation::verify_base(transport, journal, scope, volume, keys, None)
-        .await?
-        .into_state();
+    let resume_history = matches!(proof, SelectionProof::ExactCached);
+    let (head_bytes, state) = preparation::verify_base(
+        transport,
+        journal,
+        scope,
+        volume,
+        keys,
+        if resume_history {
+            preparation::BaseHistory::Cached
+        } else {
+            preparation::BaseHistory::Numbered(None)
+        },
+    )
+    .await?
+    .into_head();
     let head = state.seq.checked_sub(1);
+    let exact = !matches!(proof, SelectionProof::Manifest);
+    let mut parent_bytes = None;
     let relation = match (state.parent, head) {
-        (Some(head_id), Some(head_seq)) => {
-            let head = transport
-                .probe_root_once(volume.as_str(), head_seq)
-                .await?
-                .ok_or(RecoveryError::RemoteIntegrity("listed head missing"))?;
-            if GrainId::of(&head) != head_id {
-                return Err(RecoveryError::RemoteIntegrity("head changed"));
-            }
-            let manifest = root::decode_root(&head)
-                .map_err(|_| RecoveryError::RemoteIntegrity("untrusted head"))?
-                .manifest_root;
-            preparation::load_structure(transport, journal, &state, manifest).await?;
-            let head = crate::VerifiedBase::attach_validated(
-                head,
-                volume.as_str(),
-                keys,
-                &*journal,
-                state,
+        (Some(head_id), Some(_)) => {
+            let head_doc = root::decode_root(&head_bytes)
+                .map_err(|_| RecoveryError::RemoteIntegrity("untrusted head"))?;
+            preparation::read_structure(
+                transport,
+                journal,
+                &state,
+                head_doc.manifest_root,
+                &mut BTreeMap::new(),
+                None,
+                || Ok(()),
             )
-            .map_err(|_| RecoveryError::RemoteIntegrity("recovery head"))?;
-            for seq in prepared.seq().saturating_sub(1).max(1)..head_seq {
-                if let Some(bytes) = transport.probe_root_once(volume.as_str(), seq).await? {
-                    journal.put_recovered(&GrainId::of(&bytes), &bytes)?;
-                }
+            .await?;
+            let walk =
+                crate::sync::rebase::HeadWalk::new(prepared.id(), &doc, head_doc, head_id, exact);
+            let (relation, parent) = read_selection_ancestors(
+                transport,
+                journal,
+                volume,
+                walk,
+                resume_history,
+                doc.parent,
+            )
+            .await?;
+            if resume_history {
+                parent_bytes =
+                    parent.or_else(|| (doc.parent == Some(head_id)).then(|| head_bytes.clone()));
             }
-            crate::classify_head(&prepared, &head, &*journal, keys)
+            relation
         }
         _ if doc.seq == 1 && doc.parent.is_none() => {
             crate::HeadRelation::NeedsRebase { chain: vec![] }
@@ -568,7 +599,48 @@ pub(super) async fn selected_relation<T: AuthorityTransport, J: PublicationJourn
         prepared,
         head,
         relation,
+        head_bytes,
+        parent_bytes,
     })
+}
+
+/// Classifies the chain below the verified head, retaining the parent when resuming from cache.
+/// # Cancellation safety
+/// Dropping leaves any completed cache writes available on retry.
+async fn read_selection_ancestors<T: AuthorityTransport, J: PublicationJournal>(
+    transport: &T,
+    journal: &mut J,
+    volume: &VolumeName,
+    mut walk: crate::sync::rebase::HeadWalk,
+    resume_history: bool,
+    selected_parent: Option<GrainId>,
+) -> Result<(crate::HeadRelation, Option<Vec<u8>>), RecoveryError> {
+    let mut parent = None;
+    while let Some((seq, expected)) = walk.next_link() {
+        let Some(id) = expected else {
+            return Ok((crate::HeadRelation::Corrupt, None));
+        };
+        let bytes = if resume_history
+            && let Ok(bytes) = journal.get(&id)
+            && walk.advance(&bytes)
+        {
+            tokio::task::yield_now().await;
+            bytes
+        } else {
+            let Some(bytes) = transport.probe_root_once(volume.as_str(), seq).await? else {
+                return Ok((crate::HeadRelation::Corrupt, None));
+            };
+            if !walk.advance(&bytes) {
+                return Err(RecoveryError::RemoteIntegrity("prepared root ancestry"));
+            }
+            preparation::cache_history_root(journal, &id, &bytes)?;
+            bytes
+        };
+        if resume_history && selected_parent == Some(id) {
+            parent = Some(bytes);
+        }
+    }
+    Ok((walk.into_relation(), parent))
 }
 
 /// Continue the exact publication selected by its local handle. Completion is
@@ -1776,7 +1848,7 @@ async fn drive<T: AuthorityTransport, J: PublicationJournal>(
                     &record.scope,
                     &record.volume,
                     p.publisher_keys,
-                    required_parent,
+                    preparation::BaseHistory::Numbered(required_parent),
                 )
                 .await?;
                 if full {

@@ -1131,11 +1131,12 @@ pub(super) fn restart_or_recover(
     faults: &crate::FaultControl,
 ) -> Result<(), String> {
     if explicit {
-        return recover_stopped(stopped, faults.clone()).map_err(|error| error.to_string());
+        recover_stopped(stopped, faults.clone()).map_err(|error| error.to_string())?;
+    } else {
+        restart_with_faults(stopped, faults).map_err(|error| error.to_string())?;
     }
-    restart_with_faults(stopped, faults)
-        .map(|_| ())
-        .map_err(|error| error.to_string())
+    assert_no_pending_cut(stopped);
+    Ok(())
 }
 
 /// Checks that a start and a recovery both refuse with `expected`, send

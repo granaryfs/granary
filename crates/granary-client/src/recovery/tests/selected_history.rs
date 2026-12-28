@@ -103,7 +103,7 @@ impl History {
 /// Publishes the exact candidate after one walk of the history, however long it is.
 #[tokio::test]
 async fn selected_exact_publication_reuses_verified_history() {
-    for (head, expected) in [(1, (4, 11)), (256, (259, 266))] {
+    for (head, expected) in [(1, (3, 11)), (256, (258, 266))] {
         let history = History::new(head, head + 1).await;
         let (result, transport) = history.publish(head, |_| {}).await;
         assert!(
@@ -140,16 +140,16 @@ async fn selected_exact_publication_verifies_changed_heads() {
     forked.insert(HEAD + 1, sign_doc(child, &history.key));
 
     for (case, roots, damage, expected) in [
-        ("advanced", history.roots_through(HEAD + 3), None, (8, 12)),
-        ("forked", forked, None, (9, 13)),
+        ("advanced", history.roots_through(HEAD + 3), None, (7, 12)),
+        ("forked", forked, None, (8, 13)),
         (
             "rolled back",
             history.roots_through(HEAD - 1),
             None,
-            (6, 11),
+            (5, 11),
         ),
-        ("replaced", replaced.clone(), None, (7, 12)),
-        ("replaced with damaged history", replaced, Some(1), (6, 8)),
+        ("replaced", replaced.clone(), None, (6, 12)),
+        ("replaced with damaged history", replaced, Some(1), (5, 8)),
     ] {
         let (result, transport) = history
             .publish(HEAD, |remote| {

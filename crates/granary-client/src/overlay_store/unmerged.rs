@@ -470,9 +470,6 @@ fn journal_facts(bytes: &[u8]) -> Result<JournalFacts, OverlayError> {
                 landed_root,
                 landed_seq,
             } => latest_landing = Some((*boundary_seq, *landed_root, *landed_seq)),
-            Record::RecreateFile { stage_id, .. } => {
-                named.insert(*stage_id);
-            }
             _ => {}
         }
         if let Some(id) = super::replacement::reference(record) {

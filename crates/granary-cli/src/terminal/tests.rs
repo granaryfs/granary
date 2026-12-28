@@ -688,3 +688,236 @@ pub(crate) fn shell_command(
     assert_eq!(args.next().as_deref(), Some(std::ffi::OsStr::new(verb)));
     (flags, args.collect())
 }
+
+/// Named remedies outside the writable mount guide's refusal table.
+const OTHER_NAMED_REFUSALS: &[&str] = &[
+    "IntentCarrierBinding",
+    "IntentPendingSignature",
+    "IntentSelectionBinding",
+    "IntentReplayPending",
+    "RefusalReportBoundaryBinding",
+    "IntentSelectedWriterMissing",
+    "RecoveryArchivedLanded",
+    "RecoveryArchivedUnresolved",
+    "RecoveryUnresolved",
+    "RecoveryRemoteIntegrity",
+    "RecoveryResendUnanswered",
+    "RecoveryResendNoWrite",
+    "RecoveryResendPending",
+    "RecoveryResendInvalidAnswer",
+    "SyncCommitIdentity",
+    "SyncCommitRecoveryRequired",
+    "SyncCommitUnresolved",
+    "SyncCommitNotRetained",
+    "RecoveryPublicationUnresolved",
+    "RecoveryPublicationMissing",
+    "RecoveryStale",
+    "WritableRefusalReportsPending",
+    "journal fenced",
+];
+
+/// Checks that the named remedies print their guide identifiers before any retry.
+#[test]
+fn writable_mount_guide_refusals_have_a_sentence_and_safe_retry() {
+    use std::{io::Read as _, path::Path};
+
+    let mut guide = String::new();
+    granary_client::open_regular_read(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/operating-a-mount.md"),
+    )
+    .unwrap()
+    .read_to_string(&mut guide)
+    .unwrap();
+    let (_, table) = guide.split_once("| Refusal | Remedy |\n").unwrap();
+    let names: Vec<_> = table
+        .lines()
+        .take_while(|line| line.starts_with('|'))
+        .filter_map(|line| line.split('|').nth(1))
+        .flat_map(|cell| cell.split('`').skip(1).step_by(2))
+        .filter(|name| {
+            !matches!(
+                *name,
+                "JournalFinished"
+                    | "WritableStoreScopeDiffers"
+                    | "WritableReadViewRefused"
+                    | "WritableMountAttachFailed"
+                    | "WritableAllowRootRefused"
+            )
+        })
+        .collect();
+    for required in ["NoTrustMode", "WritableStoreOlder", "WritableFinishLeaked"] {
+        assert!(names.contains(&required), "{names:?}");
+    }
+
+    let pin = granary_net::config::render_tls_pin(&[0xab; 32]);
+    let root_key = crate::tests::root_key_str();
+    let mount = format!(
+        "gran mount 'vol' '/mnt/tree' --endpoint 'https://authority' --pin '{pin}' --writable \
+         --store-dir '/srv/store' --cache-dir '/srv/cache' --root-key '{root_key}' --key-seed '/srv/seed' \
+         --credential-context 'operator' --client-cert '/srv/client.cert' --client-key '/srv/client.key'"
+    );
+    let recover = format!(
+        "gran recover '/srv/store' 'vol' --writer '01010101010101010101010101010101' \
+         --endpoint 'https://authority' --pin '{pin}' --key-seed '/srv/seed' \
+         --credential-context 'operator' --client-cert '/srv/client.cert' --client-key '/srv/client.key'"
+    );
+    assert!(crate::attach::parse_mount(&shell_command_args(&mount, "mount")).is_ok());
+    assert!(crate::recover::parse(&shell_command_args(&recover, "recover"), &|_| None).is_ok());
+    for name in names
+        .into_iter()
+        .chain(OTHER_NAMED_REFUSALS.iter().copied())
+    {
+        let repeats = matches!(
+            name,
+            "WritableAuthorityUnavailable"
+                | "WritableIntentUnavailable"
+                | "WritableSeqRefused"
+                | "IntentRetryDeadline"
+                | "WritableStoreReplaced"
+                | "IntentFreshInstanceRequired"
+                | "WritableCacheCloseFailed"
+                | "WritableFinishLeaked"
+                | "IntentReplayPending"
+                | "SyncCommitUnresolved"
+                | "RecoveryPublicationUnresolved"
+                | "WritableRefusalReportsPending"
+        );
+        for prefix in ["", "intent refused: ", "overlay refused: "] {
+            let (sentence, can_retry) = recovery_remedy(&format!("{prefix}{name}"), None)
+                .unwrap_or_else(|| panic!("missing remedy for {prefix}{name}"));
+            assert_eq!(can_retry, repeats, "{name}");
+            assert!(sentence.ends_with('.'), "{name}: {sentence}");
+            for (command, retry) in [("gran mount", &mount), ("gran recover", &recover)] {
+                let diagnostic =
+                    refusal_diagnostic(&sentence, can_retry, command, None, || Ok(retry.clone()));
+                assert!(
+                    diagnostic
+                        .lines()
+                        .next()
+                        .unwrap()
+                        .ends_with(&format!(" ({name}).")),
+                    "{diagnostic}"
+                );
+                assert_eq!(diagnostic.lines().nth(1), repeats.then_some(retry.as_str()));
+                assert_eq!(
+                    diagnostic.lines().last(),
+                    Some(if repeats {
+                        retry.as_str()
+                    } else {
+                        sentence.as_str()
+                    })
+                );
+            }
+        }
+    }
+    let (sentence, can_retry) =
+        recovery_remedy("RecoveryRemoteIntegrity: bad\n\x1b[31m", None).unwrap();
+    assert!(!can_retry);
+    assert!(sentence.ends_with(r" (RecoveryRemoteIntegrity: bad\n\u{1b}[31m)."));
+    assert!(!sentence.chars().any(char::is_control));
+}
+
+/// A blocked journal can be repeated for an uncertain answer or release only.
+#[test]
+fn blocked_journal_remedy_depends_on_the_recorded_reason() {
+    for (reason, words, repeats) in [
+        (Some("publication-answer"), "no answer", true),
+        (Some("release"), "writer was released", true),
+        (
+            Some("selected-root-content-missing"),
+            "set a file to the same size",
+            false,
+        ),
+        (
+            Some("selected-root-content-damaged"),
+            "disagree with the saved check",
+            false,
+        ),
+        (Some("selected-root-damaged"), "could not verify", false),
+        (
+            Some("selected-root-other-history"),
+            "different history",
+            false,
+        ),
+        (
+            Some("selected-root-no-matching-request"),
+            "no saved request",
+            false,
+        ),
+        (
+            Some("selected-root-no-journal-prefix"),
+            "no record binding",
+            false,
+        ),
+        (
+            Some("selected-root-not-proved-published"),
+            "could not prove",
+            false,
+        ),
+        (Some("publication"), "check the recovery log", false),
+        (Some("unexpected\n\x1b"), "check the recovery log", false),
+        (None, "check the recovery log", false),
+    ] {
+        let (sentence, can_retry) =
+            recovery_remedy("intent refused: RecoveryJournalBlocked", reason).unwrap();
+        assert!(sentence.contains(words), "{reason:?}: {sentence}");
+        let label = reason.map_or_else(
+            || "RecoveryJournalBlocked".to_owned(),
+            |reason| format!("RecoveryJournalBlocked: {}", one_line(reason)),
+        );
+        assert!(sentence.ends_with(&format!(" ({label}).")), "{sentence}");
+        assert_eq!(sentence.lines().count(), 1, "{sentence}");
+        assert_eq!(can_retry, repeats, "{reason:?}");
+    }
+}
+
+/// Invalid saved bytes direct the operator to inspect the store instead of retrying.
+#[test]
+fn damaged_saved_work_has_no_disk_io_retry() {
+    use granary_client::{
+        CoordinationError, OverlayError, PublicationStoreError, PublicationStoreErrorKind,
+        RecoveryError, SelectedProofError, WritableStartError,
+    };
+
+    for (error, recover_label, mount_label) in [
+        (
+            CoordinationError::Overlay(OverlayError::Io(io::ErrorKind::InvalidData.into())),
+            "WritableRecoveryRequired",
+            "WritableRecoveryRequired",
+        ),
+        (
+            CoordinationError::Overlay(OverlayError::ContentCorrupt),
+            "WritableRecoveryRequired",
+            "WritableRecoveryRequired",
+        ),
+        (
+            CoordinationError::Overlay(OverlayError::SelectedProof(SelectedProofError::Damaged)),
+            "selected-root-damaged",
+            "WritableRecoveryRequired: selected-root-damaged",
+        ),
+        (
+            CoordinationError::Recovery(RecoveryError::Journal(PublicationStoreError {
+                path: "publication".into(),
+                reason: "invalid publication evidence".into(),
+                kind: PublicationStoreErrorKind::RemoteIntegrity,
+            })),
+            "WritableRecoveryRequired",
+            "WritableRecoveryRequired",
+        ),
+    ] {
+        let (recover, retry) = coordination_remedy(&error, None).unwrap();
+        assert!(!retry);
+        assert!(recover.contains("could not verify the saved evidence"));
+        assert!(
+            recover.ends_with(&format!(" ({recover_label}).")),
+            "{recover}"
+        );
+        let error = WritableStartError::Coordination(error);
+        let mount = writable_store_diagnostic(&error, "gran mount", None, |_| {
+            panic!("damage must not offer a retry")
+        })
+        .unwrap();
+        assert!(mount.contains("could not verify the saved evidence"));
+        assert!(mount.ends_with(&format!(" ({mount_label}).")), "{mount}");
+    }
+}

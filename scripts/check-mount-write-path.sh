@@ -107,8 +107,10 @@ CLIENT_HELPERS = {
     "writable_start/tests.rs": {"degraded_cache_refusal_displays_separate_cache_guidance"},
     "writable_start/finish.rs": {"finish_interrupted_shutdown", "close_session"},
     "writable_start/shared_finish.rs": {"finish_bound_store", "finish_with"},
+    "writable_start/shared_finish/tests.rs": {"landed_refresh_requires_a_whole_tree_covering_the_local_selection"},
     "writable_start/sync.rs": {"attach_sync", "observe_engine_view"},
     "writable_start/sync/tests.rs": {"sync_mount_error_table_rows"},
+    "writable_start/sync/tests/refusal_mappings.rs": set(),
 }
 TESTS = {
     "attach/control/tests.rs",
@@ -442,14 +444,19 @@ def sync_refusal_identifiers():
 
 
 def check_sync_refusals():
+    """Compare the engine refusal sources with the mapping exercised by the test."""
     reasons = sync_refusal_identifiers()
     source = Source(CLIENT_SRC / "writable_start/sync/tests.rs")
     start, end = source.item("sync_mount_error_engine_refusal_identifiers")
-    unique(source.t[start:end], "for (reason, expected) in rows", "sync refusal row iteration")
+    unique(source.t[start:end], "let rows = refusal_mappings::REFUSAL_MAPPINGS;", "sync refusal table binding")
+    unique(source.t[start:end], "for &(reason, expected) in rows", "sync refusal row iteration")
     unique(source.t[start:end], "sync_mount_error(&refused(reason))", "sync refusal mapping assertion")
     unique(source.t[start:end], "sync_mount_error(&CoordinationError::Overlay(OverlayError::Refused(reason)))", "overlay refusal mapping assertion")
-    rows = [source.t[i+1] for i in range(start, end)
-            if source.t[i] == "(" and source.t[i+1].startswith('"') and source.t[i+2] == ","]
+    table = Source(CLIENT_SRC / "writable_start/sync/tests/refusal_mappings.rs")
+    declaration = "const REFUSAL_MAPPINGS: &[(&str, S)] = &["
+    opening = unique(table.t, declaration, "sync refusal table declaration") + len(values(declaration)) - 1
+    rows = [table.t[i+1] for i in range(opening + 1, table.pairs[opening])
+            if table.t[i] == "(" and table.t[i+1].startswith('"') and table.t[i+2] == ","]
     need(len(rows) == len(set(rows)), "duplicate sync refusal table row")
     need(reasons == set(rows),
          f"sync refusal table differs from engine/store sources; missing={sorted(reasons - set(rows))}, extra={sorted(set(rows) - reasons)}")
@@ -508,11 +515,15 @@ def scan():
             need("writable_start/tests.rs" in CLIENT_HELPERS, "start tests missing from common helper inventory")
             need("writable_start/finish.rs" in CLIENT_HELPERS, "finish phase missing from common helper inventory")
             need("writable_start/shared_finish.rs" in CLIENT_HELPERS, "shared finish missing from common helper inventory")
-        elif name in ("writable_start/sync.rs", "signing_input.rs"):
+        elif name in ("writable_start/sync.rs", "writable_start/shared_finish.rs", "signing_input.rs"):
             subject = path.stem
             test_start = unique(source.t, "#[cfg(test)] mod tests;", f"{subject} test boundary")
             need(modules == [test_start + len(values("#[cfg(test)]"))], f"unlisted {subject} helper module")
             need(f"{name[:-3]}/tests.rs" in CLIENT_HELPERS, f"{subject} tests missing from common helper inventory")
+        elif name == "writable_start/sync/tests.rs":
+            table_module = unique(source.t, "mod refusal_mappings;", "sync refusal table module")
+            need(modules == [table_module], "unlisted sync test module")
+            need("writable_start/sync/tests/refusal_mappings.rs" in CLIENT_HELPERS, "sync refusal table missing from common helper inventory")
         else:
             need(not modules, f"unlisted common mount helper module: {name}")
         need(not find_all(source.t, values("#[path")), f"remapped common helper: {name}")
@@ -811,12 +822,15 @@ def self_test(shard=0, shards=1):
         helper.unlink()
         refusal_tests = root / CLIENT_SRC / "writable_start/sync/tests.rs"
         refusal_original = refusal_tests.read_text()
+        refusal_table = root / CLIENT_SRC / "writable_start/sync/tests/refusal_mappings.rs"
+        table_original = refusal_table.read_text()
         row = '("WritableRecoveryRequired", S::Backend(M::Io)),'
-        need(refusal_original.count(row) == 1, "sync refusal row fixture anchor")
-        refusal_tests.write_text(refusal_original.replace(row, "", 1))
+        need(table_original.count(row) == 1, "sync refusal row fixture anchor")
+        refusal_table.write_text(table_original.replace(row, "", 1))
         expect("sync refusal missing row", 2, "sync refusal table differs from engine/store sources; missing=['\"WritableRecoveryRequired\"']")
-        refusal_tests.write_text(refusal_original.replace(row, row + row, 1))
+        refusal_table.write_text(table_original.replace(row, row + row, 1))
         expect("sync refusal duplicate row", 2, "duplicate sync refusal table row")
+        refusal_table.write_text(table_original)
         refusal_tests.write_text(refusal_original.replace("sync_mount_error(&refused(reason))", "unwired(reason)", 1))
         expect("sync refusal assertion wiring", 2, "sync refusal mapping assertion")
         refusal_tests.write_text(refusal_original.replace("sync_mount_error(&CoordinationError::Overlay(OverlayError::Refused(reason)))", "unwired(reason)", 1))

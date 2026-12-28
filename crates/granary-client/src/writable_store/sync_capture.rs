@@ -250,8 +250,9 @@ impl<P: OverlayIo> WritableStore<P> {
     }
 
     /// Admit one registration for every selected file in a shared seal. The
-    /// carrier retains bounded incarnation/cursor/root binding; owned payload
-    /// graphs stay volatile and cap-accounted until explicit completion.
+    /// carrier retains the incarnation, cursor and root binding and the
+    /// journal prefix of a file seal. Payload graphs stay volatile and
+    /// cap-accounted until explicit completion.
     /// # Errors
     /// Missing/foreign/duplicate payloads, stale seal, cap or persistence failure.
     pub fn prepare_sync_registration(
@@ -304,7 +305,13 @@ impl<P: OverlayIo> WritableStore<P> {
             granary_core::hash::GrainId::of(root).to_bytes().as_slice(),
         ]
         .concat();
-        let request = match self.prepare_registration(root, context, clock, verify) {
+        let request = match self.check_sync_admission().and_then(|()| {
+            let source = boundary.journal_prefix().map_or(
+                super::RegistrationSource::Ordinary,
+                super::RegistrationSource::FileSync,
+            );
+            self.prepare_registration_inner(root, context, source, clock, verify)
+        }) {
             Ok(request) => request,
             Err(error) => {
                 let released = self

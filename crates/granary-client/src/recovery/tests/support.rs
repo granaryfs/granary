@@ -257,6 +257,17 @@ impl PublicationJournal for Journal {
         id: &GrainId,
         bytes: &[u8],
     ) -> Result<(), crate::PublicationStoreError> {
+        if self
+            .objects
+            .get(id)
+            .is_some_and(|present| GrainId::of(present) != *id)
+        {
+            return Err(crate::PublicationStoreError {
+                path: "objects".into(),
+                kind: crate::PublicationStoreErrorKind::Corrupt,
+                reason: "corrupt fixture object".into(),
+            });
+        }
         self.objects.insert(*id, bytes.to_vec());
         Ok(())
     }
@@ -716,7 +727,7 @@ pub(super) async fn verify_base(
         &record.scope,
         &record.volume,
         keys,
-        None,
+        preparation::BaseHistory::Numbered(None),
     )
     .await
 }

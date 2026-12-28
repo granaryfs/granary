@@ -50,8 +50,8 @@ pub(super) struct Inputs<'a, R, C> {
 /// on the head the finish produced.
 ///
 /// # Errors
-/// The first step's refusal, the store kept as it left it: see the
-/// operator page's refusal table.
+/// The first refusal stops finishing and keeps the saved work needed for
+/// recovery. A completed settlement or landing install can already be durable.
 pub(super) fn finish_interrupted_shutdown<R, P, C>(
     inputs: Inputs<'_, R, C>,
     base: (GrainId, u64),
@@ -63,7 +63,7 @@ pub(super) fn finish_interrupted_shutdown<R, P, C>(
 ) -> Result<WritableStore<P>, WritableStartError>
 where
     R: WritableAuthority + SyncRemote + AuthorityTransport + Sync + 'static,
-    P: OverlayIo + Send + Sync + 'static,
+    P: OverlayIo + Clone + Send + Sync + 'static,
     C: Clock + Clone + 'static,
 {
     observe::op_begin(OperationKind::Unmount);
@@ -100,10 +100,7 @@ where
     if let Some(delay) = HOOKS.with_borrow(|hooks| hooks.after_open_delay) {
         crate::overlay_test_support::block_for_test(delay);
     }
-    let mut session = match opened {
-        Ok(session) => session,
-        Err(error) => return Err(ended(error, &mediator, started)),
-    };
+    let mut session = opened.map_err(|error| ended(error, &mediator, started))?;
     if let Err(error) = super::check_deadline(Some(deadline)) {
         report(error_outcome(&error), &mediator, started);
         return Err(unavailable("WritableAuthorityUnavailable"));
@@ -112,7 +109,16 @@ where
     if TokioSyncRuntime.now() >= deadline {
         LATE_LOCAL_WORK.set(true);
     }
-    if let Err(error) = replay_interrupted_shutdown(&mut session, input, base, &mut mediator, io) {
+    let keys =
+        granary_store::crypto::TrustedKeys::new([public]).map_err(|_| invalid("SyncBase"))?;
+    if let Err(error) = replay_interrupted_shutdown(
+        &mut session,
+        input,
+        base,
+        &mut mediator,
+        io,
+        (remote, runtime, &keys, deadline),
+    ) {
         return Err(ended(error, &mediator, started));
     }
     let metrics = session
@@ -125,9 +131,11 @@ where
     let send_budget = HOOKS
         .with_borrow(|hooks| hooks.budget)
         .unwrap_or(send_budget);
-    let selection_transport = mediator
-        .has_selected_ordinary_recovery_evidence()
-        .then_some(remote);
+    let has_selection_evidence = mediator.has_selected_ordinary_recovery_evidence();
+    let selection_transport =
+        (has_selection_evidence || mediator.has_recovery_handoff_prefix(base.1)).then_some(remote);
+    let writer = mediator.writer_uuid();
+    let blocked = std::cell::Cell::new(None);
     super::shared_finish::finish_bound_store(
         super::shared_finish::FinishInputs {
             remote: sync_remote,
@@ -142,19 +150,54 @@ where
             refuse: super::shared_finish::finish_refusal,
             may_publish: true,
             selection_transport,
-            automatic_selected_proof: selection_transport.is_some(),
+            local_proof: mediator.verify_local_selected(),
             landing: None,
             after_landing: || {},
-            keys: granary_store::crypto::TrustedKeys::new([public])
-                .map_err(|_| invalid("SyncBase"))?,
+            keys,
         },
         mediator,
         random,
         rng,
-        |outcome, store, _, _| report(outcome, store, started),
+        |outcome, store, _, reason| {
+            blocked
+                .set(matches!(outcome, Outcome::Incomplete(_) | Outcome::Fenced).then_some(reason));
+            report(outcome, store, started);
+        },
         || close_session(session),
     )
-    .map(|(store, _)| store)
+    .and_then(|(store, _)| store.admit_mount_mutations().map_err(Into::into))
+    .map_err(|error| finish_error(error, writer, has_selection_evidence, blocked.get()))
+}
+
+/// Logs the blocking reason and carries it to the mount diagnostic.
+pub(super) fn finish_error(
+    error: WritableStartError,
+    writer: [u8; 16],
+    has_selection_evidence: bool,
+    blocked: Option<&'static str>,
+) -> WritableStartError {
+    if let Some(reason) = blocked {
+        observe::recover(observe::RecoverEvent::JournalBlocked(reason));
+    }
+    match error {
+        WritableStartError::Coordination(CoordinationError::CommitFenced { .. })
+            if has_selection_evidence =>
+        {
+            WritableStartError::CommitRecoveryRequired { writer }
+        }
+        WritableStartError::Coordination(CoordinationError::Refused(
+            "WritableRecoveryRequired",
+        )) if let Some(reason) = blocked
+            && (crate::SelectedProofError::admits(reason)
+                || matches!(
+                    reason,
+                    "selected-root-not-proved-published" | "publication-answer" | "release"
+                )) =>
+        {
+            super::refusal_because("WritableRecoveryRequired", reason)
+        }
+        error => error,
+    }
 }
 
 /// Replay the interrupted journal on the session opened at its exact base and
@@ -165,10 +208,16 @@ fn replay_interrupted_shutdown<R, P>(
     base: (GrainId, u64),
     mediator: &mut WritableStore<P>,
     io: P,
+    proof: (
+        &R,
+        &tokio::runtime::Runtime,
+        &granary_store::crypto::TrustedKeys,
+        tokio::time::Instant,
+    ),
 ) -> Result<(), WritableStartError>
 where
-    R: WritableAuthority,
-    P: OverlayIo,
+    R: WritableAuthority + AuthorityTransport + Sync,
+    P: OverlayIo + Clone + Send + Sync,
 {
     let pin_nodes = session.pre.nodes.clone();
     let snapshot = session
@@ -219,10 +268,28 @@ where
             .map_err(crate::OverlayError::from)
             .map_err(CoordinationError::Overlay)?;
     }
-    mediator.open_overlay_local(header, entries, io, false)?;
-    let view = session_view(session, pin_nodes, pin_files);
-    mediator.bind_mount(Arc::new(view));
-    Ok(())
+    let view = Arc::new(session_view(session, pin_nodes, pin_files));
+    let blocked = std::cell::Cell::new(None);
+    super::shared_finish::replay_boundary(mediator, header, (view, entries), io, proof, |reason| {
+        blocked.set(Some(reason));
+        observe::recover(observe::RecoverEvent::JournalBlocked(reason));
+    })
+    .map_err(|error| match error {
+        WritableStartError::Coordination(CoordinationError::Refused(
+            "WritableRecoveryRequired",
+        )) if let Some(reason) = blocked.get() => {
+            super::refusal_because("WritableRecoveryRequired", reason)
+        }
+        WritableStartError::Coordination(CoordinationError::Recovery(
+            crate::RecoveryError::RemoteIntegrity(_),
+        )) => {
+            observe::recover(observe::RecoverEvent::JournalBlocked(
+                "selected-root-damaged",
+            ));
+            error
+        }
+        error => error,
+    })
 }
 
 /// Report a phase that ended at `error` before its engine ran, and answer it.

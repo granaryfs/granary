@@ -12,6 +12,12 @@ pub enum OverlayError {
     PendingReconciliation,
     ContentUnavailable,
     ContentCorrupt,
+    /// Replay could not prove the unanswered file sync.
+    SelectedProof(crate::SelectedProofError),
+    /// The recovery deadline elapsed before repair began.
+    ReplayDeadline,
+    /// The checkpoint verification table reached its bound.
+    ProofTableFull,
     CaptureCoverageLost,
     #[cfg(any(test, feature = "overlay-fault-tests"))]
     InjectedCrash,
@@ -40,6 +46,9 @@ impl std::fmt::Display for OverlayError {
             Self::PendingReconciliation => f.write_str("overlay pending ownership reconciliation"),
             Self::CaptureCoverageLost => f.write_str("capture coverage lost (EIO)"),
             Self::ContentUnavailable => f.write_str("overlay recovery awaits verified content"),
+            Self::SelectedProof(error) => write!(f, "overlay refused: {error}"),
+            Self::ReplayDeadline => f.write_str("overlay replay deadline elapsed"),
+            Self::ProofTableFull => f.write_str("overlay checkpoint proof table full"),
             Self::ContentCorrupt => f.write_str("overlay content authentication failed"),
             Self::PendingShrink => f.write_str("overlay shrink awaits captured sync"),
             Self::PendingBoundary => {
@@ -119,5 +128,25 @@ impl From<std::io::Error> for OverlayError {
             observe::FailureClass::Io,
         );
         Self::Io(e)
+    }
+}
+
+/// Records absent evidence when the caller can continue checking independent evidence.
+pub(super) fn defer_missing<T>(
+    result: Result<T, OverlayError>,
+    missing: Option<&mut bool>,
+) -> Result<Option<T>, OverlayError> {
+    match (result, missing) {
+        (
+            Err(
+                OverlayError::ContentUnavailable
+                | OverlayError::SelectedProof(crate::SelectedProofError::ContentMissing),
+            ),
+            Some(missing),
+        ) => {
+            *missing = true;
+            Ok(None)
+        }
+        (result, _) => result.map(Some),
     }
 }

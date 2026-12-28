@@ -46,6 +46,7 @@ pub use scan::{
     CommitProgress, EncodeError, Fence, FenceReason, HeaderError, JournalEnd, JournalHeader,
     JournalScan, JournalState, JournalVersion, StageState, StagingDisposition, TornCause,
     ValueError, WriterBindError, encode_journal, encode_record, scan_journal, scan_journal_with,
+    scan_journal_with_prefix,
 };
 pub use unmerged::{UNMERGED_PATH_MAX, UnmergedPath, UnmergedPathError};
 

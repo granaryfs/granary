@@ -466,6 +466,11 @@ impl PublicationStore<'_> {
                 found = ArchiveRecord::merge_alias(found, archive)?;
             }
         }
+        require_settled_archives(
+            found
+                .iter()
+                .map(|archive| (archive.path.as_path(), archive.settled)),
+        )?;
         Ok(found.map(|archive| archive.submission))
     }
 

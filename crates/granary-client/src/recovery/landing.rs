@@ -167,7 +167,13 @@ pub(super) async fn prepare<P: OverlayIo + Send + Sync, T: AuthorityTransport + 
     };
     let (_, base) = journal
         .load_verified_root_state(&volume, seq, parent)
-        .await?;
+        .await
+        .map_err(|error| match error {
+            super::RecoveryError::RemoteIntegrity(
+                "recovery root missing" | "recovery root mismatch",
+            ) => super::RecoveryError::RemoteIntegrity("prepared root ancestry"),
+            error => error,
+        })?;
     // The capture can exceed the workspace in file bytes. Finish each
     // repair before reading the next grain so those bytes never accumulate.
     let mut codec = granary_store::codec::GrainCodec::new()

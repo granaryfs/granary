@@ -20,7 +20,9 @@ use granary_core::intent::{
     self, Ownership, OwnershipMode, Receipt, ReceiptState, Resend, Verdict,
 };
 use granary_core::overlay_journal::JournalHeader;
-use granary_core::overlay_ownership::{self as codec, Carrier, Operation, Pending, Phase};
+use granary_core::overlay_ownership::{
+    self as codec, Carrier, JournalPrefix, Operation, Pending, Phase,
+};
 use granary_core::rng::Rng;
 use granary_core::root::RootDoc;
 use granary_core::secure_random::SecureRandom;
@@ -45,8 +47,14 @@ pub use content::{ImmutableContent, MountViewContext};
 mod overlay;
 pub use overlay::WritableOverlay;
 mod recovery;
+mod saved_evidence;
+#[cfg(test)]
+pub(crate) use overlay::REPLAY_CLOCK;
 pub use recovery::{AcknowledgedRecovery, RecoveryRule, SelectedRecovery};
 pub(crate) use recovery::{check_no_local_work, find_unpublished_commit_id};
+pub use saved_evidence::SelectedProofError;
+pub(crate) use saved_evidence::VerifiedJournalPrefix;
+pub(crate) use saved_evidence::check_saved_progress;
 mod report_custody;
 mod shared;
 #[cfg(test)]
@@ -68,6 +76,14 @@ pub const DEFAULT_MAX_COALESCE_DELAY: Duration = Duration::from_secs(5);
 pub(crate) const CAPACITY_RETRY_DELAY: Duration = Duration::from_mins(10);
 const HORIZON_MILLIS: u64 = 86_400_000;
 pub(crate) const MIN_RETRY_WAIT_MS: u64 = 10;
+
+/// Local provenance retained with a prepared Register.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum RegistrationSource {
+    Ordinary,
+    LandedRefresh,
+    FileSync(JournalPrefix),
+}
 
 /// Cause retained from a checked sync or publication refusal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -369,6 +385,19 @@ fn refused(reason: &'static str) -> CoordinationError {
     observe::op_failed(OperationKind::Session, refusal_class(reason));
     CoordinationError::Refused(reason)
 }
+
+/// Classifies the retained publication's blocking phase without touching the store.
+pub(crate) fn publication_blocked_reason(
+    record: &granary_core::retained_submission::Submission,
+) -> Option<&'static str> {
+    use granary_core::retained_submission::Phase;
+
+    match record.phase {
+        Phase::Complete(_) => None,
+        Phase::AwaitingAnswer { .. } => Some("publication-answer"),
+        _ => Some("publication"),
+    }
+}
 pub(crate) fn clock_millis(time: Timestamp) -> Option<u64> {
     if !time.is_valid() {
         return None;
@@ -479,6 +508,8 @@ pub struct WritableStore<P: OverlayIo> {
     contention: crate::contention::Window,
     // A new process skips the entire previously durable reservation.
     generation_floor: u64,
+    // A covered tuple can skip the barrier after this owner has made it durable.
+    durable_armed: (u64, u64),
     capture_queue: std::collections::BTreeMap<u64, capture::QueuedCapture>,
     failed_sync_registrations: std::collections::BTreeSet<u64>,
     /// The Register currently driven by a landing finish, if any.
@@ -587,6 +618,7 @@ impl<P: OverlayIo> WritableStore<P> {
                 cursor: 0,
                 allocated: 0,
                 sent: 0,
+                prepared_register: None,
                 handshake: vec![],
                 grant: vec![],
                 current: vec![],
@@ -594,6 +626,7 @@ impl<P: OverlayIo> WritableStore<P> {
                 selected: vec![],
                 selected_root: vec![],
                 selected_cursor: 0,
+                selection_origin: None,
                 consent: vec![],
                 fence: 0,
                 fence_evidence: vec![],
@@ -620,6 +653,7 @@ impl<P: OverlayIo> WritableStore<P> {
             metrics: None,
             contention: crate::contention::Window::default(),
             generation_floor: writer.ceiling,
+            durable_armed: (0, 0),
             capture_queue: std::collections::BTreeMap::new(),
             failed_sync_registrations: std::collections::BTreeSet::new(),
             landing_refresh: None,
@@ -748,7 +782,8 @@ impl<P: OverlayIo> WritableStore<P> {
         self.check_publication_admission()?;
         Ok(local(&mut self.store.publications(self.config.euid)?)?)
     }
-    fn publication_read_transaction<R>(
+    /// Observes publication state through a read-only store handle.
+    pub(crate) fn publication_read_transaction<R>(
         &mut self,
         local: impl FnOnce(&mut PublicationStore<'_>) -> Result<R, PublicationStoreError>,
     ) -> Result<R, CoordinationError> {
@@ -1042,7 +1077,7 @@ impl<P: OverlayIo> WritableStore<P> {
         }
         Ok(())
     }
-    /// Close the store to user mutations for good: the write seams, the
+    /// Close the serving mount to user mutations: the write seams, the
     /// mutation pre-check, the adapter's two sync admissions (an fsync's and
     /// a shrink retry's) and a waiting shrink refuse from here on. The
     /// engine's own syncs and records, which the shutdown runs, are not
@@ -1050,7 +1085,18 @@ impl<P: OverlayIo> WritableStore<P> {
     pub(crate) fn close_mutations(&mut self) {
         self.mutations_closed = true;
     }
-    /// Whether a shutdown has closed the store to user mutations.
+    /// Admits user mutations as startup hands a new mount its registered store.
+    pub(crate) fn admit_mount_mutations(mut self) -> Result<Self, CoordinationError> {
+        if self.mutations_closed {
+            self.check_readiness()?;
+            if self.engine_attached || self.has_open_write_handles() {
+                return Err(refused("WritableRecoveryRequired"));
+            }
+            self.mutations_closed = false;
+        }
+        Ok(self)
+    }
+    /// Whether the store is closed to user mutations.
     pub(crate) const fn mutations_closed(&self) -> bool {
         self.mutations_closed
     }
@@ -1067,15 +1113,21 @@ impl<P: OverlayIo> WritableStore<P> {
     pub(crate) fn recovery_stages(&self) -> Option<Vec<overlay_store::RecoveryStageRow>> {
         self.overlay.as_ref()?.recovery_stages()
     }
-    /// Whether the selected publication is retained and not complete. This
-    /// loads the record, which writes it back with the next generation;
-    /// [`PublicationStore::observe_unsettled`] does not write.
+    /// Whether the selected publication is retained and not complete.
+    /// Loading the record writes it back with the next generation.
+    /// `PublicationStore::observe` reads it without writing.
     pub(crate) fn publication_unsettled(&mut self) -> Result<bool, CoordinationError> {
+        Ok(self.unsettled_publication_reason()?.is_some())
+    }
+    /// Reports the reason a publication is still unsettled, if any.
+    /// Like `PublicationStore::load`, this takes a fresh generation barrier.
+    fn unsettled_publication_reason(&mut self) -> Result<Option<&'static str>, CoordinationError> {
         Ok(self
             .store
             .publications(self.config.euid)?
             .load(&self.config.scope, &self.config.volume)?
-            .is_some_and(|record| !record.is_complete()))
+            .as_ref()
+            .and_then(publication_blocked_reason))
     }
     /// Clones the history handle of a healthy store. It needs no commit lane, so the
     /// settlement of a rejected commit can use it too.
@@ -1199,6 +1251,7 @@ impl<P: OverlayIo> WritableStore<P> {
             self.faults.clone(),
             false,
             self.cap_retry,
+            None,
         );
         self.retain_overlay_bundle(result.as_ref().err());
         self.install_overlay(result?);
@@ -1249,13 +1302,14 @@ impl<P: OverlayIo> WritableStore<P> {
             process: self.config.instance,
         }
     }
+    /// Retains a request and its provenance before it can reserve a dispatch attempt.
     fn add(
         &mut self,
         mut next: Carrier,
         operation: Operation,
         body: Vec<u8>,
         context: Vec<u8>,
-        landing: bool,
+        source: RegistrationSource,
         clock: &impl Clock,
     ) -> Result<PendingIntent, CoordinationError> {
         let first = now(clock)?;
@@ -1272,7 +1326,11 @@ impl<P: OverlayIo> WritableStore<P> {
             operation,
             body: body.clone(),
             context,
-            landing,
+            landing: matches!(source, RegistrationSource::LandedRefresh),
+            journal_prefix: match source {
+                RegistrationSource::FileSync(prefix) => Some(prefix),
+                _ => None,
+            },
             first,
             expires,
             eligible: first,
@@ -1359,7 +1417,14 @@ impl<P: OverlayIo> WritableStore<P> {
         next.cursor = cursor;
         next.phase.transition(Phase::Handshake, false)?;
         next.phase = Phase::Handshake;
-        self.add(next, Operation::Ownership, body, vec![], false, clock)
+        self.add(
+            next,
+            Operation::Ownership,
+            body,
+            vec![],
+            RegistrationSource::Ordinary,
+            clock,
+        )
     }
     /// Conditional succession preserves the complete retained snapshot.
     /// # Errors
@@ -1381,199 +1446,19 @@ impl<P: OverlayIo> WritableStore<P> {
         &mut self,
         row: &intent::ReadbackRow<'_>,
         clock: &impl Clock,
-        verify: impl FnMut(&RootDoc, &[u8]) -> bool,
+        mut verify: impl FnMut(&RootDoc, &[u8]) -> bool,
     ) -> Result<PendingIntent, CoordinationError> {
-        let selected = self.ordinary_readback_receipt(row, verify)?;
+        let selected = if self.selection_may_need_proof()?
+            && let Some(receipt) = self.landed_readback_receipt(row, &mut verify)?
+        {
+            receipt
+        } else {
+            self.ordinary_readback_receipt(row, verify)?
+        };
         self.prepare_succession_selected(selected, row.root, clock)
     }
 
-    /// Validate a row against this receipt or one exact retained ordinary
-    /// Register. Explicit recovery checks this before persisting new consent.
-    pub(crate) fn ordinary_readback_receipt(
-        &self,
-        row: &intent::ReadbackRow<'_>,
-        mut verify: impl FnMut(&RootDoc, &[u8]) -> bool,
-    ) -> Result<Receipt, CoordinationError> {
-        let current = intent::decode_receipt(&self.carrier.current)
-            .map_err(|_| refused("IntentSnapshotMissing"))?;
-        if row.writer != current.writer || row.epoch != current.epoch {
-            return Err(refused("IntentSelectionBinding"));
-        }
-        let row_doc = granary_core::root::decode_root(row.root)
-            .map_err(|_| refused("IntentPendingSignature"))?;
-        let prefix = granary_core::root::signing_prefix_of(&row_doc)
-            .map_err(|_| refused("IntentPendingSignature"))?;
-        if row_doc.volume != self.config.volume
-            || row_doc.writer_uuid != current.writer
-            || !verify(&row_doc, &prefix)
-        {
-            return Err(refused("IntentPendingSignature"));
-        }
-        let mut matched = matches!(current.state, ReceiptState::Live { .. })
-            && row.generation == current.generation
-            && row.root == self.carrier.root;
-        let mut previous_generation = None;
-        for pending in self.carrier.pending.iter().filter(|pending| {
-            pending.operation == Operation::Register && !pending.terminal && !pending.landing
-        }) {
-            let register = intent::decode_register(&pending.body, &self.config.volume, &mut verify)
-                .map_err(|_| refused("IntentPendingSignature"))?;
-            let doc = granary_core::root::decode_root(register.root)
-                .map_err(|_| refused("IntentPendingSignature"))?;
-            if register.writer != current.writer
-                || register.epoch != current.epoch
-                || register.instance != current.instance
-                || register.generation <= current.generation
-                || doc.writer_uuid != current.writer
-                || previous_generation.is_some_and(|previous| register.generation <= previous)
-            {
-                return Err(refused("IntentSelectionBinding"));
-            }
-            previous_generation = Some(register.generation);
-            if row.generation == register.generation && row.root == register.root {
-                if pending.attempts == 0 {
-                    return Err(refused("IntentSelectionBinding"));
-                }
-                matched = true;
-            }
-        }
-        if !matched {
-            return Err(refused("IntentSelectionBinding"));
-        }
-        Ok(Receipt {
-            writer: current.writer,
-            epoch: current.epoch,
-            instance: current.instance,
-            generation: row.generation,
-            state: ReceiptState::Live {
-                prepared_root_id: row.root_id(),
-            },
-        })
-    }
-
-    pub(crate) fn has_unresolved_ordinary_registration(&self) -> bool {
-        unresolved_ordinary(&self.carrier)
-    }
-
-    /// A terminal old-epoch Register is retained when its exact unanswered
-    /// generation became the selected root, or an acknowledged newer epoch
-    /// displaced it. It keeps a dirty journal behind publication proof.
-    pub(crate) fn has_selected_ordinary_recovery_evidence(&self) -> bool {
-        self.carrier.pending.iter().any(|pending| {
-            Self::selected_ordinary_recovery_evidence(
-                &self.carrier.current,
-                &self.carrier.root,
-                &self.carrier.handshake,
-                &self.config.volume,
-                pending,
-            )
-        })
-    }
-
-    fn selected_ordinary_recovery_evidence(
-        current: &[u8],
-        root: &[u8],
-        handshake: &[u8],
-        volume: &granary_core::root::VolumeName,
-        pending: &Pending,
-    ) -> bool {
-        if pending.operation != Operation::Register
-            || pending.landing
-            || !pending.terminal
-            || pending.answered
-            || pending.attempts == 0
-        {
-            return false;
-        }
-        let (Ok(current), Ok(register)) = (
-            intent::decode_receipt(current),
-            intent::decode_register(&pending.body, volume, |_, _| true),
-        ) else {
-            return false;
-        };
-        let acknowledged_displacement = takeover_ack(handshake) == Some(true);
-        let selected = match current.state {
-            ReceiptState::Live { prepared_root_id } => {
-                pending.context.is_empty()
-                    || register.generation < current.generation
-                    || (register.generation == current.generation
-                        && prepared_root_id == register.root_id()
-                        && register.root == root)
-                    || register.generation > current.generation
-                    || acknowledged_displacement
-            }
-            ReceiptState::Released => true,
-        };
-        selected && current.writer == register.writer && register.epoch < current.epoch
-    }
-
-    /// Match the exact ordinary Register selected by the most recent
-    /// conditional Takeover. Older proof markers are carried separately.
-    fn exact_selected_ordinary_register(
-        selected: &[u8],
-        selected_root: &[u8],
-        volume: &granary_core::root::VolumeName,
-        pending: &Pending,
-    ) -> bool {
-        if pending.operation != Operation::Register
-            || pending.landing
-            || pending.answered
-            || pending.attempts == 0
-        {
-            return false;
-        }
-        let (Ok(selected), Ok(register)) = (
-            intent::decode_receipt(selected),
-            intent::decode_register(&pending.body, volume, |_, _| true),
-        ) else {
-            return false;
-        };
-        selected.writer == register.writer
-            && selected.epoch == register.epoch
-            && selected.instance == register.instance
-            && selected.generation == register.generation
-            && selected.state
-                == ReceiptState::Live {
-                    prepared_root_id: register.root_id(),
-                }
-            && register.root == selected_root
-    }
-
-    /// Retire the selected Register witness only after the journal is clean.
-    pub(crate) fn clear_selected_ordinary_recovery_evidence(
-        &mut self,
-    ) -> Result<(), CoordinationError> {
-        if self.dirty_journal_base()?.is_some() {
-            return Ok(());
-        }
-        self.retire_proved_ordinary_recovery_evidence()
-    }
-
-    /// Retire the marker once the selection needs no further proof. The
-    /// journal is clean, its authenticated base has the same tree, the
-    /// selection is subsumed or covered by a proved boundary, or the
-    /// authority has accepted a published handoff.
-    pub(crate) fn retire_proved_ordinary_recovery_evidence(
-        &mut self,
-    ) -> Result<(), CoordinationError> {
-        let mut next = self.carrier.clone();
-        let before = next.pending.len();
-        next.pending.retain(|pending| {
-            !pending.context.is_empty()
-                || !Self::selected_ordinary_recovery_evidence(
-                    &self.carrier.current,
-                    &self.carrier.root,
-                    &self.carrier.handshake,
-                    &self.config.volume,
-                    pending,
-                )
-        });
-        if next.pending.len() != before {
-            self.persist(next)?;
-        }
-        Ok(())
-    }
-
+    /// Retains the selected root and its registration identity before takeover.
     fn prepare_succession_selected(
         &mut self,
         selected: Receipt,
@@ -1581,7 +1466,9 @@ impl<P: OverlayIo> WritableStore<P> {
         clock: &impl Clock,
     ) -> Result<PendingIntent, CoordinationError> {
         self.check()?;
-        if self.landed_replay()?.is_some() {
+        // An unanswered file sync can still be selected. Preserve it via
+        // conditional succession and let the journal finisher authorize refresh.
+        if self.landed_replay()?.is_some() && !self.selection_may_need_proof()? {
             return Err(refused("IntentReplayPending"));
         }
         if self
@@ -1606,12 +1493,20 @@ impl<P: OverlayIo> WritableStore<P> {
         let mut next = self.carrier.clone();
         next.phase.transition(Phase::Handshake, false)?;
         next.phase = Phase::Handshake;
+        next.selection_origin = self.selection_origin(selected, root);
         next.selected =
             intent::encode_receipt(selected).map_err(|_| refused("IntentSelectionBinding"))?;
         next.selected_root = root.to_vec();
         next.selected_cursor = next.cursor;
         next.pending.retain(|p| p.operation != Operation::Ownership);
-        self.add(next, Operation::Ownership, body, vec![], false, clock)
+        self.add(
+            next,
+            Operation::Ownership,
+            body,
+            vec![],
+            RegistrationSource::Ordinary,
+            clock,
+        )
     }
     /// Sole generation allocation: ceiling, then exact carrier/request, then dispatch.
     /// # Errors
@@ -1623,22 +1518,21 @@ impl<P: OverlayIo> WritableStore<P> {
         clock: &impl Clock,
         verify: impl FnMut(&RootDoc, &[u8]) -> bool,
     ) -> Result<PendingIntent, CoordinationError> {
-        if !self.sync_admission_open()? {
-            return Err(refused("SyncCommitInFlight"));
-        }
-        self.prepare_registration_inner(root, context, false, clock, verify)
+        self.check_sync_admission()?;
+        self.prepare_registration_inner(root, context, RegistrationSource::Ordinary, clock, verify)
     }
 
+    /// Allocates and retains a Register with its exact preparation provenance.
     pub(crate) fn prepare_registration_inner(
         &mut self,
         root: &[u8],
         context: Vec<u8>,
-        landing: bool,
+        source: RegistrationSource,
         clock: &impl Clock,
         verify: impl FnMut(&RootDoc, &[u8]) -> bool,
     ) -> Result<PendingIntent, CoordinationError> {
         self.check()?;
-        if landing && !context.is_empty() {
+        if matches!(source, RegistrationSource::LandedRefresh) && !context.is_empty() {
             return Err(refused("IntentLandedReplayInvalid"));
         }
         let receipt = intent::decode_receipt(&self.carrier.current)
@@ -1700,7 +1594,12 @@ impl<P: OverlayIo> WritableStore<P> {
         let mut next = self.carrier.clone();
         next.allocated = g;
         next.sent = g;
-        self.add(next, Operation::Register, body, context, landing, clock)
+        next.prepared_register = Some(
+            next.prepared_register
+                .unwrap_or_default()
+                .max((receipt.epoch, g)),
+        );
+        self.add(next, Operation::Register, body, context, source, clock)
     }
     /// Release after final commit/refresh, retaining uncertainty past the deadline.
     /// `bound` is the caller configuration; `enclosing_deadline` is an existing
@@ -1749,7 +1648,14 @@ impl<P: OverlayIo> WritableStore<P> {
         );
         let mut next = self.carrier.clone();
         next.phase = Phase::Releasing;
-        self.add(next, Operation::Release, body, vec![], false, clock)
+        self.add(
+            next,
+            Operation::Release,
+            body,
+            vec![],
+            RegistrationSource::Ordinary,
+            clock,
+        )
     }
     /// Resolve send eligibility at mount or recovery entry, before enumerating
     /// retained requests. An expired Release that may have reached the authority
@@ -1950,7 +1856,7 @@ impl<P: OverlayIo> WritableStore<P> {
     /// without spending an attempt.
     /// # Errors
     /// Fence, stale token, retired send, startup budget, `IntentRetryNotEligible`
-    /// or deadline refusal.
+    /// or deadline refusal, or progress or attempt persistence failure.
     pub fn dispatch(
         &mut self,
         request: &PendingIntent,
@@ -1986,7 +1892,7 @@ impl<P: OverlayIo> WritableStore<P> {
         landed_replay: bool,
     ) -> Result<Option<u64>, CoordinationError> {
         self.check()?;
-        if request.operation == Operation::Register {
+        let register = if request.operation == Operation::Register {
             let sent = intent::decode_register(&request.body, &self.config.volume, |_, _| true)
                 .map_err(|_| refused("IntentRegister"))?;
             let current = intent::decode_receipt(&self.carrier.current)
@@ -1996,7 +1902,10 @@ impl<P: OverlayIo> WritableStore<P> {
             {
                 return Err(refused("IntentRequestRetired"));
             }
-        }
+            Some(sent)
+        } else {
+            None
+        };
         let index = self.locate(request)?;
         let p = self
             .carrier
@@ -2013,9 +1922,7 @@ impl<P: OverlayIo> WritableStore<P> {
         if request.operation != Operation::Ownership {
             let r = intent::decode_receipt(&self.carrier.current)
                 .map_err(|_| refused("IntentOwnershipPending"))?;
-            let (epoch, instance) = if request.operation == Operation::Register {
-                let p = intent::decode_register(&request.body, &self.config.volume, |_, _| true)
-                    .map_err(|_| refused("IntentRegister"))?;
+            let (epoch, instance) = if let Some(p) = &register {
                 (p.epoch, p.instance)
             } else {
                 let p =
@@ -2034,9 +1941,6 @@ impl<P: OverlayIo> WritableStore<P> {
         if time < p.eligible {
             return Ok(Some(p.eligible - time));
         }
-        if startup {
-            self.startup_attempts += 1;
-        }
         let mut next = self.carrier.clone();
         let p = next
             .pending
@@ -2047,9 +1951,37 @@ impl<P: OverlayIo> WritableStore<P> {
             .attempts
             .checked_add(1)
             .ok_or_else(|| refused("IntentAttemptsExhausted"))?;
+        if let Some(sent) = register {
+            let armed = (sent.epoch, sent.generation);
+            if next.prepared_register.unwrap_or_default() < armed {
+                // A legacy carrier can retain a request prepared by an older
+                // client. Establish the local watermark before the outside one.
+                let mut upgraded = self.carrier.clone();
+                upgraded.prepared_register = Some(armed);
+                self.persist(upgraded)?;
+                next.prepared_register = Some(armed);
+            }
+            self.arm_registration(armed)?;
+        }
+        if startup {
+            self.startup_attempts += 1;
+        }
         self.persist(next)?;
         overlay_store::point(&self.faults, "intent.send", "before", self.carrier.sent)?;
         Ok(None)
+    }
+
+    /// Makes a retained Register's epoch and generation durable before dispatch.
+    fn arm_registration(&mut self, armed: (u64, u64)) -> Result<(), CoordinationError> {
+        if armed > self.durable_armed {
+            let progress =
+                self.advance_saved_progress(overlay_store::progress::OverlayProgress {
+                    armed,
+                    ..Default::default()
+                })?;
+            self.durable_armed = progress.armed;
+        }
+        Ok(())
     }
 
     /// Judge exact retained bytes, persist evidence, then permit local reliance.
@@ -2437,6 +2369,15 @@ impl<P: OverlayIo> WritableStore<P> {
                     // A conditional transfer binds the complete selected receipt. Old
                     // registrations remain evidence, but may never send under the new owner.
                     if let Some(acknowledged) = takeover_ack(&request.body) {
+                        let selected = intent::decode_receipt(&next.selected).ok();
+                        let inherited = selected
+                            .zip(next.selection_origin)
+                            .map(|(selected, origin)| Receipt {
+                                epoch: origin.epoch,
+                                instance: origin.instance,
+                                ..selected
+                            })
+                            .and_then(|receipt| intent::encode_receipt(receipt).ok());
                         let displaced_by_acknowledged_epoch = acknowledged
                             && intent::decode_receipt(&next.selected).is_ok_and(|selected| {
                                 intent::decode_receipt(&self.carrier.current)
@@ -2447,7 +2388,7 @@ impl<P: OverlayIo> WritableStore<P> {
                             .iter()
                             .find(|pending| {
                                 Self::exact_selected_ordinary_register(
-                                    &next.selected,
+                                    inherited.as_deref().unwrap_or(&next.selected),
                                     &next.selected_root,
                                     &self.config.volume,
                                     pending,
@@ -2594,6 +2535,18 @@ impl<P: OverlayIo> WritableStore<P> {
             !(p.operation == Operation::Register
                 && p.terminal
                 && p.context.is_empty()
+                && !(p.body == request.body
+                    && p.answered
+                    && p.journal_prefix.is_some()
+                    && p.attempts > 0)
+                && !(p.answered
+                    && p.journal_prefix.is_some()
+                    && Self::exact_selected_ordinary_register(
+                        &next.current,
+                        &next.root,
+                        &self.config.volume,
+                        p,
+                    ))
                 && !prior_selected_ordinary.contains(&p.body)
                 && newly_selected_ordinary.as_ref() != Some(&p.body))
         });
@@ -2997,6 +2950,7 @@ mod round1_tests {
                 body: vec![n],
                 context: vec![],
                 landing: false,
+                journal_prefix: None,
                 first: 0,
                 expires: 1,
                 eligible: 0,

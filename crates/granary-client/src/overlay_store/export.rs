@@ -9,17 +9,13 @@ use super::{
     BUFFER, ContentSource as _, MarkState, OverlayError, Record, StagingHeader, SyncedMark,
     WriterRecord, codec,
     cut_operation::OperationScan,
-    local_content::LocalContent,
+    local_content::{LocalContent, verify_content_size},
     recovery::{HeaderMark, LiveExtentFailure, StageReplay, anchored_extent, classify_header_mark},
     state::{self, Span, Stage, replaced_range},
     usize_bound,
 };
 use codec::{BindCause, CreateKind, DeleteKind, PATH_BYTES_MAX, PATH_DEPTH_MAX, ResidualMode};
-use granary_core::{
-    hash::GrainId,
-    manifest::{FileGrains, Name},
-    overlay_discard::hex,
-};
+use granary_core::{hash::GrainId, manifest::Name, overlay_discard::hex};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
@@ -1586,21 +1582,6 @@ impl Examined<'_> {
             Err(LiveExtentFailure::Mismatch.error())
         }
     }
-}
-
-/// Verify the stored file payload and its exact declared size.
-fn verify_content_size(
-    source: &mut LocalContent<'_>,
-    content: GrainId,
-    size: u64,
-) -> Result<(), OverlayError> {
-    let (declared, grains) = source.payload(content)?;
-    if declared != size
-        || (size == 0 && !matches!(grains.as_ref(), FileGrains::Inline(refs) if refs.is_empty()))
-    {
-        return Err(OverlayError::ContentCorrupt);
-    }
-    Ok(())
 }
 
 /// Check the checkpoint description if replay uses it within the requested length.

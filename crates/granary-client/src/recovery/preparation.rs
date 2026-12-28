@@ -41,11 +41,17 @@ const HISTORY_SAVE_SHARE: u32 = 10;
 pub(super) struct VerifiedBase {
     volume: VolumeName,
     state: RemoteState,
+    head: Vec<u8>,
 }
 
 impl VerifiedBase {
     pub(super) fn into_state(self) -> RemoteState {
         self.state
+    }
+
+    /// Returns the authenticated head bytes and the state derived from them.
+    pub(super) fn into_head(self) -> (Vec<u8>, RemoteState) {
+        (self.head, self.state)
     }
     #[must_use]
     pub(super) fn target_seq(&self) -> u64 {
@@ -57,19 +63,31 @@ impl VerifiedBase {
 #[derive(Debug, Clone, Copy)]
 pub(super) struct RequiredParent(pub(super) Option<GrainId>);
 
+/// Numbered verification may constrain the parent; recovery can resume from cached history.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum BaseHistory {
+    Numbered(Option<RequiredParent>),
+    Cached,
+}
+
 /// Verifies the current publish base and its history. The head's signature
 /// and sheaf are always checked. To resume from an older saved version, the
 /// check matches its root against the saved hash, skips its sheaf and all
 /// earlier versions, and checks the links to the head. If a parent is required,
 /// check it before loading the binmap.
+/// With history caching enabled, keep the validated root bytes for a resumed proof.
 pub(super) async fn verify_base<T: AuthorityTransport, J: PublicationJournal>(
     remote: &T,
     journal: &mut J,
     scope: &Scope,
     volume: &VolumeName,
     keys: &TrustedKeys,
-    required_parent: Option<RequiredParent>,
+    history: BaseHistory,
 ) -> Result<VerifiedBase, RecoveryError> {
+    let (required_parent, cache_history) = match history {
+        BaseHistory::Numbered(parent) => (parent, false),
+        BaseHistory::Cached => (None, true),
+    };
     let Some(seq) = remote.max_seq(volume.as_str()).await? else {
         if root::is_reserved_volume_name(volume) {
             return Err(RecoveryError::Invalid("reserved volume name"));
@@ -80,6 +98,7 @@ pub(super) async fn verify_base<T: AuthorityTransport, J: PublicationJournal>(
         return Ok(VerifiedBase {
             volume: volume.clone(),
             state: RemoteState::empty(),
+            head: Vec::new(),
         });
     };
     let target = granary_core::authority_answer::next_seq(Some(seq)).ok_or(
@@ -101,7 +120,10 @@ pub(super) async fn verify_base<T: AuthorityTransport, J: PublicationJournal>(
         doc,
         commit,
     };
-    verify_history(remote, journal, binding, volume, &version).await?;
+    verify_history(remote, journal, binding, volume, &version, cache_history).await?;
+    if cache_history {
+        cache_history_root(journal, &version.point.root, &head)?;
+    }
     if let Some(RequiredParent(parent)) = required_parent
         && parent != Some(version.point.root)
     {
@@ -119,7 +141,21 @@ pub(super) async fn verify_base<T: AuthorityTransport, J: PublicationJournal>(
     Ok(VerifiedBase {
         volume: volume.clone(),
         state,
+        head,
     })
+}
+
+/// Caches an authenticated history root while preserving a corrupt local copy.
+pub(super) fn cache_history_root(
+    journal: &mut impl PublicationJournal,
+    id: &GrainId,
+    bytes: &[u8],
+) -> Result<(), RecoveryError> {
+    match journal.put_recovered(id, bytes) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind == crate::PublicationStoreErrorKind::Corrupt => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// A root and its sheaf, which agree with each other.
@@ -135,7 +171,7 @@ impl Version {
         remote: &T,
         volume: &VolumeName,
         seq: NonZeroU64,
-    ) -> Result<Self, RecoveryError> {
+    ) -> Result<(Self, Vec<u8>), RecoveryError> {
         let bytes = remote
             .probe_root_once(volume.as_str(), seq.get())
             .await?
@@ -143,14 +179,17 @@ impl Version {
         let doc = root::decode_expected(&bytes, volume.as_str(), seq.get())
             .map_err(|_| RecoveryError::RemoteIntegrity("root ancestry mismatch"))?;
         let commit = read_sheaf(remote, volume, &doc, "ancestor sheaf mismatch").await?;
-        Ok(Self {
-            point: HistoryPoint {
-                seq,
-                root: GrainId::of(&bytes),
+        Ok((
+            Self {
+                point: HistoryPoint {
+                    seq,
+                    root: GrainId::of(&bytes),
+                },
+                doc,
+                commit,
             },
-            doc,
-            commit,
-        })
+            bytes,
+        ))
     }
 
     /// Checks that this version names the root and sheaf of the one below it,
@@ -195,6 +234,7 @@ async fn verify_history<T: AuthorityTransport, J: PublicationJournal>(
     binding: HistoryBinding,
     volume: &VolumeName,
     head: &Version,
+    cache_history: bool,
 ) -> Result<(), RecoveryError> {
     let saved = journal.load_history(binding).await;
     if saved == Some(head.point) {
@@ -202,27 +242,36 @@ async fn verify_history<T: AuthorityTransport, J: PublicationJournal>(
     }
     let mut below = None;
     let mut first = NonZeroU64::MIN;
-    if let Some(point) = saved.filter(|point| point.seq < head.point.seq)
-        && let Some(bytes) = remote
-            .probe_root_once(volume.as_str(), point.seq.get())
-            .await?
-        && let Ok(doc) =
-            root::check_link(Some(point.root), &bytes, volume.as_str(), point.seq.get())
-    {
-        below = Some(Below {
-            root: point.root,
-            sheaf: doc.sheaf_head,
-        });
-        first = point.seq.saturating_add(1);
+    if let Some(point) = saved.filter(|point| point.seq < head.point.seq) {
+        let bytes = if cache_history && let Ok(bytes) = journal.get(&point.root) {
+            Some(bytes)
+        } else {
+            remote
+                .probe_root_once(volume.as_str(), point.seq.get())
+                .await?
+        };
+        if let Some(bytes) = bytes
+            && let Ok(doc) =
+                root::check_link(Some(point.root), &bytes, volume.as_str(), point.seq.get())
+        {
+            below = Some(Below {
+                root: point.root,
+                sheaf: doc.sheaf_head,
+            });
+            first = point.seq.saturating_add(1);
+        }
     }
     // The first version is saved at once: a call that has time for no more
     // still makes progress.
     let mut next_save = None;
     for seq in first.get()..head.point.seq.get() {
         let seq = NonZeroU64::new(seq).ok_or(RecoveryError::Invalid("version 0"))?;
-        let version = Version::read(remote, volume, seq).await?;
+        let (version, bytes) = Version::read(remote, volume, seq).await?;
         version.check_parent(below)?;
         below = Some(version.to_below());
+        if cache_history {
+            cache_history_root(journal, &version.point.root, &bytes)?;
+        }
         let started = journal.now();
         if next_save.is_none_or(|due| started >= due) {
             journal.put_history(binding, version.point).await;
@@ -232,6 +281,9 @@ async fn verify_history<T: AuthorityTransport, J: PublicationJournal>(
                 .saturating_mul(HISTORY_SAVE_SHARE)
                 .max(HISTORY_SAVE_INTERVAL);
             next_save = ended.checked_add(pause);
+        }
+        if cache_history {
+            tokio::task::yield_now().await;
         }
     }
     head.check_parent(below)?;
@@ -525,6 +577,31 @@ pub(super) async fn load_structure<T: granary_core::binstore::BinStore, J: Publi
     state: &RemoteState,
     manifest: GrainId,
 ) -> Result<BTreeMap<GrainId, u32>, RecoveryError> {
+    load_structure_with_payloads(
+        remote,
+        journal,
+        state,
+        manifest,
+        |journal, id, bytes| journal.put_recovered(id, bytes).map_err(Into::into),
+        |_, _, _| Ok(()),
+    )
+    .await
+}
+
+/// Validates the structure before passing its nodes and canonical file payloads to the caller.
+/// # Cancellation safety
+/// Dropping the read leaves the local store unchanged.
+pub(super) async fn load_structure_with_payloads<
+    T: granary_core::binstore::BinStore,
+    J: PublicationJournal,
+>(
+    remote: &T,
+    journal: &mut J,
+    state: &RemoteState,
+    manifest: GrainId,
+    mut node_ready: impl FnMut(&mut J, &GrainId, &[u8]) -> Result<(), RecoveryError>,
+    mut payload_ready: impl FnMut(&mut J, &GrainId, &[u8]) -> Result<(), RecoveryError>,
+) -> Result<BTreeMap<GrainId, u32>, RecoveryError> {
     let mut nodes = BTreeMap::new();
     let grains = read_structure(
         remote,
@@ -540,11 +617,11 @@ pub(super) async fn load_structure<T: granary_core::binstore::BinStore, J: Publi
         for (size, file) in files(&bytes)? {
             let payload = manifest::node::file_payload(size, &file)
                 .map_err(|_| RecoveryError::Invalid("malformed manifest node"))?;
-            recovered(journal)?
-                .payloads
-                .insert(GrainId::of(&payload), file);
+            let id = GrainId::of(&payload);
+            payload_ready(journal, &id, &payload)?;
+            recovered(journal)?.payloads.insert(id, file);
         }
-        journal.put_recovered(&id, &bytes)?;
+        node_ready(journal, &id, &bytes)?;
         recovered(journal)?.verified.insert(id, bytes.len());
     }
     Ok(grains)

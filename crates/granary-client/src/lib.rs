@@ -89,9 +89,9 @@ pub use writable_store::{
     AcknowledgedRecovery, CaptureCompletion, CaptureCompletionWork, CaptureCoverageInput,
     CoordinationError, DEFAULT_MAX_COALESCE_DELAY, DEFAULT_QUIESCE_DELAY, DEFAULT_RESOLUTION_BOUND,
     ImmutableContent, IntentCompletion, MountViewContext, PendingIntent, RecoveryRule,
-    ReopenedCapture, STARTUP_ATTEMPTS, SelectedRecovery, SharedWritableStore, StageMutation,
-    StageProjection, SyncPayloadVerifier, SyncRefusalKind, ValidatedCaptureCompletions,
-    VerifiedSyncPayload, WritableOverlay, WritableStore,
+    ReopenedCapture, STARTUP_ATTEMPTS, SelectedProofError, SelectedRecovery, SharedWritableStore,
+    StageMutation, StageProjection, SyncPayloadVerifier, SyncRefusalKind,
+    ValidatedCaptureCompletions, VerifiedSyncPayload, WritableOverlay, WritableStore,
 };
 pub(crate) mod authority_transport;
 pub(crate) mod publication_store;

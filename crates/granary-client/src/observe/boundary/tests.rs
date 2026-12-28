@@ -62,8 +62,16 @@ fn recovery_cli_and_event_contract_match_observed_completion() {
     let mut cases = 0;
     for reason in [
         "selected-root-not-proved-published",
+        "selected-root-no-matching-request",
+        "selected-root-no-journal-prefix",
+        "selected-root-other-history",
+        "selected-root-content-missing",
+        "selected-root-content-damaged",
+        "selected-root-damaged",
         "replay",
         "publication",
+        "publication-answer",
+        "refusal-report-custody",
         "obligations",
         "namespace",
         "limit",
@@ -98,28 +106,35 @@ fn recovery_cli_and_event_contract_match_observed_completion() {
             &[Some(&"recover.journal_blocked"), Some(&"unknown")],
         );
         send(
+            &RECOVER_BLOCKED_META,
+            &[
+                Some(&"recover.journal_blocked"),
+                Some(&"selected-root-proved-local"),
+            ],
+        );
+        send(
             &RECOVER_FINISHED_META,
             &[Some(&"recover.journal_finished"), Some(&"7")],
         );
     });
     assert_eq!(
         (lines.len(), lines[0].contains("\"base_seq\":7")),
-        (4, true),
+        (5, true),
         "{lines:?}"
     );
-    for (line, refusal) in
-        lines
-            .iter()
-            .skip(1)
-            .zip(["invalid_schema", "invalid_domain", "invalid_scalar"])
-    {
+    for (line, refusal) in lines.iter().skip(1).zip([
+        "invalid_schema",
+        "invalid_domain",
+        "invalid_domain",
+        "invalid_scalar",
+    ]) {
         assert!(
             line.contains(&format!("\"reason\":\"{refusal}\"")),
             "{line}"
         );
         cases += 1;
     }
-    assert_eq!(cases, 10);
+    assert_eq!(cases, 19);
 }
 
 #[test]

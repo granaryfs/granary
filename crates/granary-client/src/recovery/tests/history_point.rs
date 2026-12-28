@@ -77,11 +77,218 @@ impl Volume {
             &record.scope,
             &record.volume,
             &self.keys,
-            None,
+            preparation::BaseHistory::Numbered(None),
         )
         .await
         .map(|base| base.target_seq() - 1)
     }
+}
+
+/// A cache entry with the wrong bytes cannot replace a signed chain link.
+#[tokio::test]
+async fn cached_selection_history_checks_damaged_and_foreign_roots() {
+    let volume = Volume::new(4).await;
+    volume.set_saved(Some(volume.point(4)));
+    let selected = &volume.history.roots[&2];
+    let writer = root::decode_root(selected).unwrap().writer_uuid;
+    let record = record();
+    let mut foreign = root::decode_root(&volume.history.roots[&3]).unwrap();
+    foreign.volume = granary_core::root::VolumeName::new("another-volume".into()).unwrap();
+    let untrusted = SigningKey::from_seed(&[47; 32]).unwrap();
+    for wrong in [
+        b"damaged".to_vec(),
+        sign_doc(foreign, &volume.history.key),
+        sign_doc(
+            root::decode_root(&volume.history.roots[&3]).unwrap(),
+            &untrusted,
+        ),
+    ] {
+        let mut journal = Journal::new(Arc::default());
+        journal.history = Some(volume.saved.clone());
+        journal.objects.insert(volume.point(3).root, wrong);
+        let classify = async |journal: &mut Journal| {
+            coordinator::selected_relation(
+                &volume.transport,
+                journal,
+                &volume.keys,
+                &record.scope,
+                &record.volume,
+                (writer, selected),
+                coordinator::SelectionProof::ExactCached,
+            )
+            .await
+        };
+        let numbered = volume
+            .transport
+            .remote
+            .lock()
+            .unwrap()
+            .roots
+            .remove(&3)
+            .unwrap();
+        let result = classify(&mut journal).await.unwrap();
+        assert!(matches!(result.relation, crate::HeadRelation::Corrupt));
+        volume
+            .transport
+            .remote
+            .lock()
+            .unwrap()
+            .roots
+            .insert(3, numbered);
+        let result = classify(&mut journal).await.unwrap();
+        assert!(matches!(
+            result.relation,
+            crate::HeadRelation::Subsumed { by_seq: 2, .. }
+        ));
+    }
+}
+
+/// Exact head equality settles a selection even if its parent cannot be read.
+#[tokio::test]
+async fn selected_head_needs_no_parent_probe() {
+    let volume = Volume::new(2).await;
+    volume.set_saved(Some(volume.point(2)));
+    let selected = &volume.history.roots[&2];
+    let writer = root::decode_root(selected).unwrap().writer_uuid;
+    let record = record();
+    let mut observed = Vec::new();
+    for parent_present in [true, false] {
+        if !parent_present {
+            volume.transport.remote.lock().unwrap().roots.remove(&1);
+        }
+        let mut journal = Journal::new(Arc::default());
+        journal.history = Some(volume.saved.clone());
+        let before = volume.transport.remote.lock().unwrap().probes;
+        let result = coordinator::selected_relation(
+            &volume.transport,
+            &mut journal,
+            &volume.keys,
+            &record.scope,
+            &record.volume,
+            (writer, selected),
+            coordinator::SelectionProof::ExactCached,
+        )
+        .await
+        .unwrap();
+        observed.push((
+            parent_present,
+            result.relation,
+            volume.transport.remote.lock().unwrap().probes - before,
+        ));
+    }
+    assert_eq!(
+        observed,
+        [true, false].map(|parent_present| (
+            parent_present,
+            crate::HeadRelation::Subsumed {
+                by_seq: 2,
+                by_root: volume.point(2).root
+            },
+            1
+        ))
+    );
+}
+
+/// Resuming a parentless selection reads its cached links all the way to version 1.
+#[tokio::test]
+async fn parentless_selection_reuses_cached_history() {
+    const HEAD: u64 = 128;
+    let volume = Volume::new(HEAD).await;
+    volume.set_saved(Some(volume.point(HEAD)));
+    let selected = &volume.history.roots[&1];
+    let writer = root::decode_root(selected).unwrap().writer_uuid;
+    let record = record();
+    let mut journal = Journal::new(Arc::default());
+    journal.history = Some(volume.saved.clone());
+    journal.objects.extend(
+        volume
+            .history
+            .roots
+            .values()
+            .map(|bytes| (GrainId::of(bytes), bytes.clone())),
+    );
+    let result = coordinator::selected_relation(
+        &volume.transport,
+        &mut journal,
+        &volume.keys,
+        &record.scope,
+        &record.volume,
+        (writer, selected),
+        coordinator::SelectionProof::ExactCached,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        result.relation,
+        crate::HeadRelation::Subsumed {
+            by_seq: 1,
+            by_root: volume.point(1).root
+        }
+    );
+    assert_eq!(volume.transport.remote.lock().unwrap().probes, 1);
+}
+
+/// A history walk stops at an unavailable link even if older numbered roots exist.
+#[tokio::test]
+async fn selection_history_stops_at_the_first_missing_link() {
+    let volume = Volume::new(32).await;
+    volume.set_saved(Some(volume.point(32)));
+    let selected = &volume.history.roots[&2];
+    let writer = root::decode_root(selected).unwrap().writer_uuid;
+    let record = record();
+    let mut journal = Journal::new(Arc::default());
+    journal.history = Some(volume.saved.clone());
+    volume
+        .transport
+        .remote
+        .lock()
+        .unwrap()
+        .roots
+        .remove(&31)
+        .unwrap();
+    let result = coordinator::selected_relation(
+        &volume.transport,
+        &mut journal,
+        &volume.keys,
+        &record.scope,
+        &record.volume,
+        (writer, selected),
+        coordinator::SelectionProof::ExactCached,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(result.relation, crate::HeadRelation::Corrupt));
+    assert_eq!(volume.transport.remote.lock().unwrap().probes, 2);
+}
+
+/// A corrupt local history object does not block a published manifest witness.
+#[tokio::test]
+async fn manifest_selection_uses_verified_history_despite_a_corrupt_cache_entry() {
+    let volume = Volume::new(4).await;
+    volume.set_saved(Some(volume.point(4)));
+    let selected = &volume.history.roots[&3];
+    let writer = root::decode_root(selected).unwrap().writer_uuid;
+    let record = record();
+    let mut journal = Journal::new(Arc::default());
+    journal.history = Some(volume.saved.clone());
+    let parent = volume.point(2).root;
+    journal.objects.insert(parent, b"corrupt".to_vec());
+    let result = coordinator::selected_relation(
+        &volume.transport,
+        &mut journal,
+        &volume.keys,
+        &record.scope,
+        &record.volume,
+        (writer, selected),
+        coordinator::SelectionProof::Manifest,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        result.relation,
+        crate::HeadRelation::Subsumed { by_seq: 4, .. }
+    ));
+    assert_eq!(journal.objects[&parent], b"corrupt");
 }
 
 #[tokio::test]
