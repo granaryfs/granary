@@ -3,7 +3,7 @@
 
 //! Protected Linux rendezvous directories and lifetime socket ownership.
 
-use granary_client::open_directory;
+use granary_client::{open_directory, open_regular_read};
 use granary_core::hash::GrainId;
 use std::{
     fs::{self, File},
@@ -20,6 +20,7 @@ use std::{
         },
     },
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 fn refused(what: &'static str) -> io::Error {
@@ -81,13 +82,18 @@ fn private(file: &File, owner: u32) -> io::Result<()> {
     Ok(())
 }
 
+/// Whether an opened file is regular, has one link, belongs to `owner` and has mode 0600.
+fn is_private_file(file: &File, owner: u32) -> io::Result<bool> {
+    let meta = file.metadata()?;
+    Ok(meta.is_file() && meta.nlink() == 1 && meta.uid() == owner && meta.mode() & 0o7777 == 0o600)
+}
+
+const LOCK_REFUSAL: &str =
+    "refusing: control lock requires a sole regular owner-owned mode 0600 file";
+
 fn claim_lock(lock: File, owner: u32) -> io::Result<File> {
-    let meta = lock.metadata()?;
-    if !meta.is_file() || meta.nlink() != 1 || meta.uid() != owner || meta.mode() & 0o7777 != 0o600
-    {
-        return Err(refused(
-            "refusing: control lock requires a sole regular owner-owned mode 0600 file",
-        ));
+    if !is_private_file(&lock, owner)? {
+        return Err(refused(LOCK_REFUSAL));
     }
     lock.try_lock()
         .map_err(|_| refused("refusing: control endpoint is locked by another daemon"))?;
@@ -108,6 +114,17 @@ fn open_lock(path: &Path, owner: u32) -> io::Result<File> {
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
     claim_lock(lock, owner)
+}
+
+/// Opens an existing file that is private to `owner`, or refuses it with
+/// `refusal`. That also stands in for the text of [`open_regular_read`], which
+/// names the path through `/proc/self/fd`.
+fn open_private(path: &Path, owner: u32, refusal: &'static str) -> io::Result<File> {
+    match open_regular_read(path) {
+        Ok(file) if is_private_file(&file, owner)? => Ok(file),
+        Err(error) if error.kind() != io::ErrorKind::InvalidData => Err(error),
+        Ok(_) | Err(_) => Err(refused(refusal)),
+    }
 }
 
 pub(super) struct Directory {
@@ -156,6 +173,13 @@ impl Directory {
         };
         directory.recheck()?;
         Ok(directory)
+    }
+    fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self {
+            fd: self.fd.try_clone()?,
+            original: self.original.clone(),
+            owner: self.owner,
+        })
     }
     fn recheck(&self) -> io::Result<()> {
         let current = open_directory(&self.original)?;
@@ -233,8 +257,9 @@ pub(super) struct Endpoint {
     name: String,
     inode: (u64, u64),
     listener: Option<UnixListener>,
-    // Dropped last, after listener closure and inode-checked cleanup.
-    _lock: File,
+    // Dropped last, after the socket file is gone. A listener that was taken can
+    // still be open then.
+    lock: File,
 }
 impl Endpoint {
     pub(super) fn bind(owner: u32, namespace: (u64, u64), target: &Path) -> io::Result<Self> {
@@ -293,7 +318,7 @@ impl Endpoint {
             name,
             inode: (meta.dev(), meta.ino()),
             listener: Some(listener),
-            _lock: lock,
+            lock,
         };
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
         endpoint.directory.connect_path(&endpoint.name, owner)?;
@@ -308,11 +333,24 @@ impl Endpoint {
             .take()
             .ok_or_else(|| refused("control listener already taken"))
     }
+    /// The daemon's own hold on the lock, with the record file in the same
+    /// pinned directory.
+    pub(super) fn custody(&self) -> io::Result<MountCustody> {
+        Ok(MountCustody {
+            record: MountRecordFile {
+                directory: self.directory.try_clone()?,
+                stem: self.name.trim_end_matches(".sock").to_owned(),
+            },
+            // One lock with two holders: it is free when both are dropped. The
+            // endpoint is dropped before the daemon's result goes out.
+            _lock: self.lock.try_clone()?,
+        })
+    }
 }
 impl Drop for Endpoint {
     #[expect(
         clippy::disallowed_methods,
-        reason = "close listener before unlinking only the socket inode remembered beneath the pinned directory, under the held lifetime lock; never touch a replacement directory"
+        reason = "unlink only the socket inode remembered beneath the pinned directory, under the held lifetime lock, after closing a listener that was not taken; never touch a replacement directory"
     )]
     fn drop(&mut self) {
         drop(self.listener.take());
@@ -322,6 +360,103 @@ impl Drop for Endpoint {
         }) {
             let _ = fs::remove_file(path);
         }
+    }
+}
+
+/// What a daemon keeps from before its mount as long as that can be served.
+///
+/// The control thread drops its [`Endpoint`] when it fails, and the mount goes
+/// on. So the lock needs a holder of its own: once it is free, `gran umount`
+/// takes the mount for a dead one.
+pub(in crate::attach) struct MountCustody {
+    pub record: MountRecordFile,
+    _lock: File,
+}
+
+/// The file that says which mount at one path belongs to its serving process.
+///
+/// It lies beside the control socket and its lock. The process that holds the
+/// lock is the only one that writes or removes it. The directory stays pinned,
+/// so writing never walks a path that the new mount may cover.
+pub(in crate::attach) struct MountRecordFile {
+    directory: Directory,
+    stem: String,
+}
+impl MountRecordFile {
+    /// Opens the runtime directory of `owner`, which must exist, for the mount at `target`.
+    pub(in crate::attach) fn open_for(
+        owner: u32,
+        namespace: (u64, u64),
+        target: &Path,
+    ) -> io::Result<Self> {
+        Ok(Self {
+            directory: Directory::open(owner, false)?,
+            stem: socket_stem(namespace, target),
+        })
+    }
+    fn path(&self, suffix: &str) -> PathBuf {
+        alias(&self.directory.fd, format!("{}.{suffix}", self.stem))
+    }
+    /// Replaces the record. It appears complete or not at all.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "writes a new nofollow mode 0600 file beneath the pinned private directory, under the lifetime lock that MountCustody holds, and renames it over the record of an earlier mount"
+    )]
+    pub(in crate::attach) fn write(&self, record: &[u8]) -> io::Result<()> {
+        use io::Write as _;
+        let staged = self.path("mount.new");
+        // One left by a process that was killed here.
+        match fs::remove_file(&staged) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => (),
+        }
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&staged)?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.write_all(record)?;
+        fs::rename(&staged, self.path("mount"))
+    }
+    /// Removes the record of a mount that is gone.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "unlinks only this target's record beneath the pinned private directory, under its lock"
+    )]
+    pub(in crate::attach) fn remove(&self) -> io::Result<()> {
+        fs::remove_file(self.path("mount"))
+    }
+    /// Whether the record holds exactly these bytes.
+    ///
+    /// # Errors
+    /// Fails if the record is missing, is not a file that is private to its
+    /// owner, or cannot be read.
+    pub(in crate::attach) fn holds(&self, record: &[u8]) -> io::Result<bool> {
+        use io::Read as _;
+        let file = open_private(
+            &self.path("mount"),
+            self.directory.owner,
+            "the record of the mount is not a sole regular owner-owned mode 0600 file",
+        )?;
+        let mut saved = Vec::new();
+        let limit = u64::try_from(record.len()).unwrap_or(u64::MAX);
+        file.take(limit.saturating_add(1)).read_to_end(&mut saved)?;
+        Ok(saved == record)
+    }
+    /// Takes the lock that the serving process holds as long as the mount can be
+    /// served. `None` if it is still held after `timeout`.
+    pub(in crate::attach) fn lock_within(&self, timeout: Duration) -> io::Result<Option<File>> {
+        let lock = open_private(&self.path("lock"), self.directory.owner, LOCK_REFUSAL)?;
+        let (locked, wait) = std::sync::mpsc::channel();
+        // `File::lock` has no timeout. After one, the thread drops the lock as
+        // soon as it gets it, or ends with this process.
+        std::thread::Builder::new()
+            .name("granary-mount-lock".into())
+            .spawn(move || {
+                let _ = locked.send(lock.lock().map(|()| lock));
+            })?;
+        wait.recv_timeout(timeout).ok().transpose()
     }
 }
 

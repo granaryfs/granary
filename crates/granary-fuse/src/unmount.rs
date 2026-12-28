@@ -70,7 +70,7 @@ const FUSERMOUNT_POLL: Duration = Duration::from_millis(10);
 /// Failure detaching the mount at a target path.
 #[derive(Debug)]
 pub enum UnmountError {
-    /// The caller could not confirm the target before a helper retry.
+    /// The caller could not confirm the target before an attempt.
     TargetCheck(std::io::Error),
     /// The target could not be resolved to an absolute path (this never
     /// touches the filesystem — [`std::path::absolute`] is lexical only —
@@ -126,10 +126,10 @@ pub enum UnmountError {
         /// Every candidate path that was looked for and not found.
         searched: Vec<PathBuf>,
     },
-    /// Every `fusermount` helper that exists on this system was tried and
-    /// none detached the mount. Each attempt is carried separately,
-    /// naming the absolute binary it ran, rather than collapsing to
-    /// whichever failed last.
+    /// No `fusermount` helper on this system confirmed the unmount. Each
+    /// attempt is carried separately, naming the absolute binary it ran,
+    /// rather than collapsing to whichever failed last. The search ends early
+    /// at a helper that did not report how it ended.
     FusermountFallbackFailed {
         /// One entry per helper that was actually run, in the order run.
         attempts: Vec<FusermountAttempt>,
@@ -152,16 +152,24 @@ pub enum UnmountError {
         /// How long it was given to exit, not counting the kill and reap.
         timeout: Duration,
         /// The helpers tried before it, in order, with how each failed: it
-        /// exited reporting failure, could not be started, or could not be
-        /// waited for.
+        /// exited reporting failure or could not be started.
         attempts: Vec<FusermountAttempt>,
         /// `Ok` once the helper was killed and reaped; the error if it
         /// could not be.
         reap: std::io::Result<()>,
     },
+    /// [`unmount_unused`] marked a mount for expiry, removed nothing and cannot
+    /// tell that it took the mark back. The next such call by any program
+    /// removes a marked mount if nothing uses it before.
+    ExpiryMarkLeft {
+        /// Why the mark can still be there.
+        source: std::io::Error,
+        /// Why nothing was removed. `None` if the mount had gone by itself.
+        cause: Option<Box<UnmountError>>,
+    },
 }
 
-/// One `<helper> -u -z -- <target>` run that did not detach the mount.
+/// One helper run that did not confirm the unmount.
 #[derive(Debug)]
 pub struct FusermountAttempt {
     /// The absolute path of the helper binary this attempt ran. Reported
@@ -172,7 +180,8 @@ pub struct FusermountAttempt {
     pub outcome: FusermountOutcome,
 }
 
-/// The ways one `fusermount` helper run can fail before its timeout.
+/// The ways one `fusermount` helper run can end before its timeout without
+/// confirming the unmount.
 #[derive(Debug)]
 pub enum FusermountOutcome {
     /// The binary could not be spawned (it vanished between the
@@ -187,8 +196,20 @@ pub enum FusermountOutcome {
         /// could not be.
         reap: std::io::Result<()>,
     },
-    /// The binary ran and exited reporting failure.
+    /// The binary ran and exited reporting failure, or a signal ended it.
     Failed(ExitStatus),
+}
+
+impl FusermountOutcome {
+    /// Whether the helper can have unmounted the mount without reporting it. It
+    /// could not be waited for, or a signal ended it.
+    fn is_unknown(&self) -> bool {
+        match self {
+            Self::Spawn(_) => false,
+            Self::Wait { .. } => true,
+            Self::Failed(status) => status.code().is_none(),
+        }
+    }
 }
 
 impl fmt::Display for FusermountOutcome {
@@ -217,7 +238,7 @@ impl fmt::Display for UnmountError {
     /// Describes the failed path check, syscall or helper attempt.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            UnmountError::TargetCheck(err) => write!(f, "refusing to retry the detach: {err}"),
+            UnmountError::TargetCheck(err) => write!(f, "could not confirm the target: {err}"),
             UnmountError::AbsolutePath(err) => {
                 write!(f, "could not resolve the target to an absolute path: {err}")
             }
@@ -266,7 +287,7 @@ impl fmt::Display for UnmountError {
                 )
             }
             UnmountError::FusermountFallbackFailed { attempts } => {
-                write!(f, "no fusermount helper detached the mount:")?;
+                write!(f, "no fusermount helper confirmed the unmount:")?;
                 for (index, attempt) in attempts.iter().enumerate() {
                     if index > 0 {
                         write!(f, ";")?;
@@ -295,11 +316,52 @@ impl fmt::Display for UnmountError {
                 }
                 Ok(())
             }
+            UnmountError::ExpiryMarkLeft { source, cause } => {
+                if let Some(cause) = cause {
+                    write!(f, "{cause}. ")?;
+                }
+                write!(
+                    f,
+                    "The expiry mark that this command set can still be on the mount: {source}"
+                )
+            }
         }
     }
 }
 
 impl std::error::Error for UnmountError {}
+
+impl UnmountError {
+    /// Whether an open file or another mount can be the reason. A helper that
+    /// reported a failure does not say why, so that counts too.
+    #[must_use]
+    pub fn may_be_in_use(&self) -> bool {
+        match self {
+            Self::ExpiryMarkLeft { cause, .. } => {
+                cause.as_ref().is_some_and(|cause| cause.may_be_in_use())
+            }
+            Self::Umount2(errno) => matches!(errno, Errno::EBUSY | Errno::EAGAIN),
+            Self::FusermountFallbackFailed { attempts } => attempts.iter().any(|attempt| {
+                matches!(attempt.outcome, FusermountOutcome::Failed(_))
+                    && !attempt.outcome.is_unknown()
+            }),
+            _ => false,
+        }
+    }
+
+    /// Whether the mount can be gone in spite of the error, because a helper
+    /// did not report how it ended.
+    #[must_use]
+    pub fn leaves_result_unknown(&self) -> bool {
+        match self {
+            Self::FusermountTimedOut { .. } => true,
+            Self::FusermountFallbackFailed { attempts } => {
+                attempts.iter().any(|attempt| attempt.outcome.is_unknown())
+            }
+            _ => false,
+        }
+    }
+}
 
 /// Splits `target` into a canonical parent directory and a final
 /// component, and returns the two joined back together — the path
@@ -474,12 +536,12 @@ pub fn detach_unmount(target: &Path) -> Result<(), UnmountError> {
     detach_unmount_with_retry_check(target, || Ok(UnmountAction::Proceed)).map(|_| ())
 }
 
-/// How a checked lazy detach completed.
+/// How a checked unmount completed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DetachOutcome {
     /// The syscall or a helper reported success.
     Detached,
-    /// The original mount disappeared before a helper attempt.
+    /// The original mount disappeared before the attempt.
     AlreadyGone,
 }
 
@@ -506,23 +568,163 @@ pub fn detach_unmount_with_retry_check(
     }
 }
 
-/// Why one helper run did not detach the mount.
+/// How many calls [`unmount_unused`] makes at most. Two are enough unless the
+/// mount is used or replaced between them.
+const EXPIRE_CALLS: u32 = 10;
+
+/// Unmounts the mount at `target` if nothing uses it, and never detaches one
+/// that is in use.
+///
+/// It calls `umount2(target, MNT_EXPIRE | UMOUNT_NOFOLLOW)`, usually twice, with
+/// a fresh `check` before each call. If the mount carries no mark yet, the call
+/// removes nothing: it marks the mount and fails with `EAGAIN`. A call removes
+/// only a mount that carries a mark and was not used since. Each call looks up
+/// the path again. A mount without a mark that takes the place after a `check`
+/// is only marked. An open file or a mount attached to it fails with `EBUSY`.
+///
+/// Without the privilege for `umount2(2)`, `fusermount` runs without `-z`,
+/// with `check` before each helper as in [`detach_unmount_with_retry_check`].
+/// A helper takes only a path, so an unused mount that takes the place between
+/// `check` and the helper is removed.
+///
+/// If this function removes nothing, it takes its own mark back. It can only
+/// reach the mount on top. One that was covered after the first call can keep
+/// it, and the error says so. One that was moved keeps it without a word.
+///
+/// The kernel cannot tell whose mark a mount carries. So this limit holds for
+/// every call, not only for the first: a mount that carries a mark, and that
+/// takes the place between a `check` and the call after it, is removed by that
+/// call if nothing uses it. Some other program can have marked it. So can an
+/// earlier call of this function, if the mount took the place once before, after
+/// an earlier `check`, and went away again.
+///
+/// # Errors
+///
+/// [`UnmountError::TargetCheck`] when `check` fails, [`UnmountError::Umount2`]
+/// with `EBUSY` while the mount is in use, or with `EAGAIN` when it was used
+/// or replaced during every attempt, [`UnmountError::ExpiryMarkLeft`] when the
+/// mark can still be there, and otherwise the errors of
+/// [`detach_unmount`].
+pub fn unmount_unused(
+    target: &Path,
+    check: impl Fn() -> std::io::Result<UnmountAction>,
+) -> Result<DetachOutcome, UnmountError> {
+    unmount_unused_with(FUSERMOUNT_CANDIDATES, target, check)
+}
+
+/// [`unmount_unused`] with the helpers as an argument, for the reason that
+/// [`fusermount_lazy_unmount_with`] gives.
+fn unmount_unused_with(
+    candidates: &[&str],
+    target: &Path,
+    check: impl Fn() -> std::io::Result<UnmountAction>,
+) -> Result<DetachOutcome, UnmountError> {
+    let resolved = resolve_target(target)?;
+    let result = expire_with(
+        &check,
+        || umount2(&resolved, MntFlags::MNT_EXPIRE | MntFlags::UMOUNT_NOFOLLOW),
+        || clear_expiry_mark(&resolved),
+    );
+    match result {
+        Err(UnmountError::Umount2(Errno::EPERM)) => {
+            fusermount_unmount_with(candidates, FUSERMOUNT_TIMEOUT, &["-u"], &resolved, check)
+        }
+        result => result,
+    }
+}
+
+/// Runs the calls of [`unmount_unused`]. Unless the mount was removed, it then
+/// tries to take the mark back, and reports a mark that may still be there.
+fn expire_with(
+    check: impl Fn() -> std::io::Result<UnmountAction>,
+    expire: impl Fn() -> nix::Result<()>,
+    clear: impl FnOnce() -> std::io::Result<()>,
+) -> Result<DetachOutcome, UnmountError> {
+    let marked = std::cell::Cell::new(false);
+    // Whether the call removed the mount. `false` means that it is marked now.
+    let expire = || match expire() {
+        Ok(()) => Ok(true),
+        Err(Errno::EAGAIN) => {
+            marked.set(true);
+            Ok(false)
+        }
+        Err(errno) => Err(UnmountError::Umount2(errno)),
+    };
+    let result = (|| {
+        for _ in 0..EXPIRE_CALLS {
+            if check().map_err(UnmountError::TargetCheck)? != UnmountAction::Proceed {
+                return Ok(DetachOutcome::AlreadyGone);
+            }
+            // The very first call succeeds if the mount carried a mark
+            // already, from an earlier run or another program. `check` has
+            // just accepted the mount, so that is a finished unmount too.
+            if expire()? {
+                return Ok(DetachOutcome::Detached);
+            }
+        }
+        Err(UnmountError::Umount2(Errno::EAGAIN))
+    })();
+    if marked.get()
+        && !matches!(result, Ok(DetachOutcome::Detached))
+        && let Err(source) = clear()
+    {
+        return Err(UnmountError::ExpiryMarkLeft {
+            source,
+            cause: result.err().map(Box::new),
+        });
+    }
+    result
+}
+
+/// Takes the expiry mark off the mount on top at `target`.
+///
+/// # Errors
+///
+/// Fails if that mount cannot be opened, if another one lies below it, which
+/// can be the one that was marked, or if the mount table cannot be read.
+///
+/// A mount that covers a parent folder is not noticed, so the mark can then
+/// stay without an error. It does no harm to a later run of this command, which
+/// checks the mount before its first call.
+///
+/// Any use of a mount does that when it ends. An `O_PATH` descriptor is a use
+/// that sends no request to the filesystem.
+fn clear_expiry_mark(target: &Path) -> std::io::Result<()> {
+    use nix::fcntl::{OFlag, open};
+    open(
+        target,
+        OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        nix::sys::stat::Mode::empty(),
+    )
+    .map(drop)?;
+    let table = crate::session_end::read_mountinfo()?;
+    if crate::mountinfo_rows_at(&table, target)?.len() > 1 {
+        return Err(std::io::Error::other("another mount covers it"));
+    }
+    Ok(())
+}
+
+/// Why one helper run did not confirm the unmount.
 #[derive(Debug)]
 enum HelperStop {
-    /// The helper could not be started or waited for, or exited reporting
-    /// failure.
+    /// The helper could not be started or waited for, exited reporting
+    /// failure, or was ended by a signal.
     Outcome(FusermountOutcome),
     /// The helper was still running when its timeout elapsed; `reap` is
     /// the result of killing and reaping it.
     TimedOut { reap: std::io::Result<()> },
 }
 
-/// Runs `<binary> -u -z -- <target>`, giving it `timeout` to exit, and
-/// reports how it failed to detach the mount.
-fn try_fusermount(binary: &Path, target: &Path, timeout: Duration) -> Result<(), HelperStop> {
+/// Runs `<binary> <flags> -- <target>`, giving it `timeout` to exit, and
+/// reports why it did not confirm the unmount.
+fn try_fusermount(
+    binary: &Path,
+    flags: &[&str],
+    target: &Path,
+    timeout: Duration,
+) -> Result<(), HelperStop> {
     let child = Command::new(binary)
-        .arg("-u")
-        .arg("-z")
+        .args(flags)
         .arg("--")
         .arg(target)
         .spawn()
@@ -639,12 +841,37 @@ fn fusermount_lazy_unmount(
 /// The timeout covers a helper's run, which starts after its check. A
 /// candidate still running after `timeout` ends the search, after an attempt
 /// to kill and reap it: the target is not checked again and no later
-/// candidate is started (see [`UnmountError::FusermountTimedOut`]).
+/// candidate is started (see [`UnmountError::FusermountTimedOut`]). A candidate
+/// that could not be waited for, or that a signal ended, ends it too.
 fn fusermount_lazy_unmount_with(
     candidates: &[&str],
     timeout: Duration,
     target: &Path,
     check: impl Fn() -> std::io::Result<UnmountAction>,
+) -> Result<DetachOutcome, UnmountError> {
+    fusermount_unmount_with(candidates, timeout, &["-u", "-z"], target, check)
+}
+
+/// Runs the helpers as [`fusermount_lazy_unmount_with`] does, with these
+/// `flags`.
+fn fusermount_unmount_with(
+    candidates: &[&str],
+    timeout: Duration,
+    flags: &[&str],
+    target: &Path,
+    check: impl Fn() -> std::io::Result<UnmountAction>,
+) -> Result<DetachOutcome, UnmountError> {
+    try_helpers(candidates, timeout, check, |binary| {
+        try_fusermount(binary, flags, target, timeout)
+    })
+}
+
+/// The search of [`fusermount_lazy_unmount_with`], with `run` for one helper.
+fn try_helpers(
+    candidates: &[&str],
+    timeout: Duration,
+    check: impl Fn() -> std::io::Result<UnmountAction>,
+    run: impl Fn(&Path) -> Result<(), HelperStop>,
 ) -> Result<DetachOutcome, UnmountError> {
     let mut attempts = Vec::new();
     let mut searched = Vec::new();
@@ -657,10 +884,16 @@ fn fusermount_lazy_unmount_with(
         if check().map_err(UnmountError::TargetCheck)? != UnmountAction::Proceed {
             return Ok(DetachOutcome::AlreadyGone);
         }
-        match try_fusermount(&binary, target, timeout) {
+        match run(&binary) {
             Ok(()) => return Ok(DetachOutcome::Detached),
             Err(HelperStop::Outcome(outcome)) => {
+                // One whose end is unknown may have unmounted the mount. The
+                // next check could refuse for that and hide it.
+                let unknown = outcome.is_unknown();
                 attempts.push(FusermountAttempt { binary, outcome });
+                if unknown {
+                    break;
+                }
             }
             Err(HelperStop::TimedOut { reap }) => {
                 return Err(UnmountError::FusermountTimedOut {

@@ -137,6 +137,12 @@ impl<S: Stream> Connection<S> {
     }
 }
 
+/// Serves the connections until the final message has gone out or the state is
+/// closing. `release` runs once, as soon as there is a final message and before
+/// that goes out to any client, also if none is connected. So a client that has
+/// received the message finds free what `release` gives back. It does not run if
+/// the loop ends without a final message.
+///
 /// # Cancellation safety
 /// Dropping the loop closes every subscription. An enqueued stop belongs to
 /// the coordinator and cannot be undone by transport loss.
@@ -150,7 +156,9 @@ pub(super) async fn serve<R: SyncRuntime, L: Listener>(
     coordinator: mpsc::Sender<Exit>,
     owner: u32,
     runtime: &R,
+    release: impl FnOnce(),
 ) -> io::Result<()> {
+    let mut release = Some(release);
     let mut connections: Vec<Connection<L::Stream>> = Vec::new();
     let mut requested = false;
     let mut final_message = None;
@@ -168,6 +176,9 @@ pub(super) async fn serve<R: SyncRuntime, L: Listener>(
         } = &current
             && final_message.is_none()
         {
+            if let Some(release) = release.take() {
+                release();
+            }
             final_deadline = published_at.checked_add(IO_BOUND);
             connections.retain_mut(|connection| {
                 if !connection.subscribed {
@@ -337,13 +348,15 @@ pub(in crate::attach) struct Control {
     hello: Option<Hello>,
 }
 impl Control {
+    /// Starts the control worker and gives the daemon its own hold on the lock,
+    /// which must last as long as the mount can be served.
     #[cfg(target_os = "linux")]
     pub(in crate::attach) fn start(
         owner: u32,
         target: &std::path::Path,
         mode: granary_core::mount_control::Mode,
         coordinator: mpsc::Sender<Exit>,
-    ) -> io::Result<Self> {
+    ) -> io::Result<(Self, super::MountCustody)> {
         use granary_core::secure_random::SecureRandom as _;
         mode.validate().map_err(malformed)?;
         let mut instance = [0; 16];
@@ -355,9 +368,16 @@ impl Control {
             super::super::mount_table::mount_namespace()?,
             target,
         )?;
-        Self::start_with_listener(owner, instance, mode, coordinator, endpoint, |endpoint| {
-            UnixListener::from_std(endpoint.take_listener()?)
-        })
+        let custody = endpoint.custody()?;
+        let control =
+            Self::start_with_listener(owner, instance, mode, coordinator, endpoint, |endpoint| {
+                let listener = endpoint.take_listener()?;
+                let listener = UnixListener::from_std(listener)?;
+                #[cfg(test)]
+                let listener = super::testkit::BreakableListener::new(listener)?;
+                Ok(listener)
+            })?;
+        Ok((control, custody))
     }
     /// Starts the control worker. If readiness fails, requests shutdown and
     /// waits up to `DONE_BOUND` for the worker.
@@ -377,13 +397,16 @@ impl Control {
             .name("granary-control".into())
             .spawn(move || {
                 let guard = DoneGuard::new(done);
-                let mut endpoint = endpoint;
+                let mut endpoint = Some(endpoint);
                 let result = (|| {
                     let runtime = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()?;
                     let result = runtime.block_on(async {
-                        let listener = open_listener(&mut endpoint)?;
+                        let Some(opened) = &mut endpoint else {
+                            return Ok(());
+                        };
+                        let listener = open_listener(opened)?;
                         if matches!(*receive.borrow(), State::Closing) {
                             return Ok(());
                         }
@@ -394,6 +417,7 @@ impl Control {
                             coordinator.clone(),
                             owner,
                             &TokioSyncRuntime,
+                            || drop(endpoint.take()),
                         )
                         .await
                     });

@@ -26,7 +26,7 @@ use nix::sys::wait::waitpid;
 use nix::unistd::{Pid, Uid, setuid};
 
 use super::{FusermountOutcome, UnmountError, detach_unmount, mount_state};
-use crate::{DetachOutcome, UnmountAction};
+use crate::{DetachOutcome, UnmountAction, expire_once};
 
 // This crate cannot be unit-tested on macOS: the whole module is
 // `#[cfg(target_os = "linux")]`. These tests only compile and run
@@ -1460,6 +1460,84 @@ fn a_helper_that_cannot_be_waited_for_is_reported_as_that() {
     );
 }
 
+/// A helper whose end is unknown may have unmounted the mount. The next check
+/// would refuse for that, and the caller would hear only of the refusal.
+#[test]
+fn a_helper_whose_end_is_unknown_ends_the_search() {
+    let unwaited = || FusermountOutcome::Wait {
+        source: std::io::Error::other("lost"),
+        reap: Ok(()),
+    };
+    let killed = || {
+        let status = std::process::Command::new("/bin/sh")
+            .args(["-c", "kill -KILL $$"])
+            .status()
+            .unwrap();
+        FusermountOutcome::Failed(status)
+    };
+    let mut cases = 0;
+    for outcome in [&unwaited as &dyn Fn() -> FusermountOutcome, &killed] {
+        let checks = Cell::new(0);
+        let runs = Cell::new(0);
+        let result = super::try_helpers(
+            &["/bin/sh", "/bin/true"],
+            STUB_TIMEOUT,
+            || {
+                checks.set(checks.get() + 1);
+                if checks.get() == 1 {
+                    Ok(UnmountAction::Proceed)
+                } else {
+                    Err(std::io::Error::other("another mount"))
+                }
+            },
+            |_| {
+                runs.set(runs.get() + 1);
+                Err(super::HelperStop::Outcome(outcome()))
+            },
+        );
+        let error = result.unwrap_err();
+        assert!(
+            error.leaves_result_unknown() && !error.may_be_in_use(),
+            "{error:?}"
+        );
+        assert_eq!((checks.get(), runs.get()), (1, 1));
+        cases += 1;
+    }
+    assert_eq!(cases, 2);
+}
+
+/// The same through the lazy unmount, with a real helper that a signal ends.
+#[test]
+fn a_helper_that_a_signal_ends_stops_the_lazy_fallback() {
+    let dir = scratch_dir("helper-killed");
+    let log = dir.join("invocations.log");
+    let [first, second] = ["fusermount3", "fusermount"].map(|name| dir.join(name));
+    write_stub_helper(&first, "fusermount3", &log, "/bin/sh -c 'kill -KILL $$'");
+    write_stub_helper(&second, "fusermount", &log, "/bin/true");
+    let checks = Cell::new(0);
+    let result = super::fusermount_lazy_unmount_with(
+        &[first.to_str().unwrap(), second.to_str().unwrap()],
+        STUB_TIMEOUT,
+        Path::new("/nonexistent/target"),
+        || {
+            checks.set(checks.get() + 1);
+            Ok(UnmountAction::Proceed)
+        },
+    );
+    let invocations = std::fs::read_to_string(&log).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    let error = result.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "no fusermount helper confirmed the unmount: {} exited with signal: 9 (SIGKILL)",
+            first.display()
+        )
+    );
+    assert!(error.leaves_result_unknown());
+    assert_eq!((checks.get(), invocations.lines().count()), (1, 1));
+}
+
 /// A helper that takes several polls to exit, well inside its timeout,
 /// counts as detached: the timeout cuts only a helper that is still
 /// running when it expires.
@@ -1492,4 +1570,435 @@ fn a_helper_that_succeeds_within_its_timeout_detaches() {
         1,
         "the helper runs exactly once; invocation log: {invocations:?}"
     );
+}
+
+/// Removes a test's mounts and its scratch directory, also after a failed assertion.
+struct MountedScratch(PathBuf);
+
+impl MountedScratch {
+    fn new(label: &str) -> Self {
+        let scratch = Self(scratch_dir(label));
+        std::fs::create_dir(scratch.target()).unwrap();
+        scratch
+    }
+
+    fn target(&self) -> PathBuf {
+        self.0.join("mnt")
+    }
+
+    /// Mounts an empty tmpfs at the target.
+    fn mount(&self) {
+        mount(
+            Some("none"),
+            &self.target(),
+            Some("tmpfs"),
+            MsFlags::empty(),
+            None::<&str>,
+        )
+        .expect("tmpfs for the test fixture");
+    }
+
+    /// The IDs of the mounts at the target.
+    fn mounted(&self) -> Vec<u32> {
+        let table = std::fs::read("/proc/self/mountinfo").unwrap();
+        crate::mountinfo_rows_at(&table, &self.target())
+            .unwrap()
+            .iter()
+            .map(|row| row.mount_id)
+            .collect()
+    }
+}
+
+impl Drop for MountedScratch {
+    fn drop(&mut self) {
+        while super::umount2(&self.target(), super::MntFlags::MNT_DETACH).is_ok() {}
+        if matches!(super::mount_state(&self.target()), Ok(false)) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+/// A mark that is already there makes the first call the unmount, so the check
+/// must come before it.
+#[test]
+fn an_unused_mount_is_removed_with_and_without_an_earlier_mark() {
+    if !require_root("an_unused_mount_is_removed_with_and_without_an_earlier_mark") {
+        return;
+    }
+    let mut cases = 0;
+    for (marked, expected_checks) in [(false, 2), (true, 1)] {
+        let scratch = MountedScratch::new("expire");
+        scratch.mount();
+        if marked {
+            assert_eq!(expire_once(&scratch.target()), Err(super::Errno::EAGAIN));
+        }
+        let checks = std::cell::Cell::new(0);
+        let result = super::unmount_unused(&scratch.target(), || {
+            checks.set(checks.get() + 1);
+            Ok(UnmountAction::Proceed)
+        });
+        assert_eq!(result.unwrap(), DetachOutcome::Detached);
+        assert_eq!(checks.get(), expected_checks, "marked before: {marked}");
+        assert_eq!(scratch.mounted(), []);
+        cases += 1;
+    }
+    assert_eq!(cases, 2);
+}
+
+/// A foreign mount stays, also with a mark that another program set, and a
+/// refusal after the first call leaves no mark behind.
+#[test]
+fn a_refused_check_leaves_the_mount_and_no_new_mark() {
+    if !require_root("a_refused_check_leaves_the_mount_and_no_new_mark") {
+        return;
+    }
+    let mut cases = 0;
+    for (marked, accepted_checks) in [(false, 0), (true, 0), (false, 1)] {
+        let scratch = MountedScratch::new("refuse");
+        scratch.mount();
+        let before = scratch.mounted();
+        if marked {
+            assert_eq!(expire_once(&scratch.target()), Err(super::Errno::EAGAIN));
+        }
+        let checks = std::cell::Cell::new(0);
+        let result = super::unmount_unused(&scratch.target(), || {
+            if checks.replace(checks.get() + 1) < accepted_checks {
+                Ok(UnmountAction::Proceed)
+            } else {
+                Err(std::io::Error::other("another mount"))
+            }
+        });
+        assert!(
+            matches!(result, Err(UnmountError::TargetCheck(_))),
+            "{result:?}"
+        );
+        assert_eq!(scratch.mounted(), before);
+        if !marked {
+            assert_eq!(
+                expire_once(&scratch.target()),
+                Err(super::Errno::EAGAIN),
+                "the refused run left its mark after {accepted_checks} accepted checks"
+            );
+        }
+        cases += 1;
+    }
+    assert_eq!(cases, 3);
+}
+
+/// Another mount on top between the two calls is never removed, nor is ours.
+/// The error says that ours can have kept its mark. It has not if the other one
+/// was mounted here, because `mount` uses ours to find the path. It has if
+/// another mount namespace passed it on.
+#[test]
+fn a_mount_that_takes_the_place_between_the_calls_stays() {
+    if !require_root("a_mount_that_takes_the_place_between_the_calls_stays") {
+        return;
+    }
+    let mut cases = 0;
+    for passed_on in [false, true] {
+        let scratch = MountedScratch::new("replace");
+        let _shared = passed_on.then(|| SharedFolder::new(&scratch.0));
+        std::fs::create_dir_all(scratch.target()).unwrap();
+        scratch.mount();
+        let checks = std::cell::Cell::new(0);
+        // The check answers from before the change, as if it came just after it.
+        let result = super::unmount_unused(&scratch.target(), || {
+            match checks.replace(checks.get() + 1) {
+                0 => Ok(UnmountAction::Proceed),
+                1 if passed_on => {
+                    let status = std::process::Command::new("unshare")
+                        .args(["--mount", "--propagation", "unchanged"])
+                        .args(["mount", "-t", "tmpfs", "none"])
+                        .arg(scratch.target())
+                        .status()?;
+                    assert!(status.success(), "{status}");
+                    Ok(UnmountAction::Proceed)
+                }
+                1 => {
+                    scratch.mount();
+                    Ok(UnmountAction::Proceed)
+                }
+                _ => Err(std::io::Error::other("another mount")),
+            }
+        });
+        let Err(UnmountError::ExpiryMarkLeft { source, cause }) = result else {
+            panic!("{result:?}");
+        };
+        assert_eq!(source.to_string(), "another mount covers it");
+        assert!(matches!(
+            cause.as_deref(),
+            Some(UnmountError::TargetCheck(_))
+        ));
+        assert_eq!(scratch.mounted().len(), 2);
+        assert_eq!(expire_once(&scratch.target()), Err(super::Errno::EAGAIN));
+        super::umount2(&scratch.target(), super::MntFlags::UMOUNT_NOFOLLOW).unwrap();
+        assert_eq!(scratch.mounted().len(), 1);
+        // The lower mount has kept its mark only if the other one was passed on.
+        let kept = if passed_on {
+            Ok(())
+        } else {
+            Err(super::Errno::EAGAIN)
+        };
+        assert_eq!(expire_once(&scratch.target()), kept);
+        cases += 1;
+    }
+    assert_eq!(cases, 2);
+}
+
+/// A folder mounted on itself, which passes the mounts inside on to and from
+/// the copies in other mount namespaces, and to no other mount of the machine.
+struct SharedFolder(PathBuf);
+
+impl SharedFolder {
+    fn new(folder: &Path) -> Self {
+        let none = None::<&str>;
+        mount(Some(folder), folder, none, MsFlags::MS_BIND, none).unwrap();
+        let shared = Self(folder.to_owned());
+        for propagation in [MsFlags::MS_PRIVATE, MsFlags::MS_SHARED] {
+            mount(none, folder, none, propagation, none).unwrap();
+        }
+        shared
+    }
+}
+
+impl Drop for SharedFolder {
+    fn drop(&mut self) {
+        let _ = super::umount2(&self.0, super::MntFlags::MNT_DETACH);
+    }
+}
+
+/// An open file and a mount inside both refuse the unmount and leave no mark.
+#[test]
+fn a_mount_in_use_stays_and_keeps_no_mark() {
+    if !require_root("a_mount_in_use_stays_and_keeps_no_mark") {
+        return;
+    }
+    let mut cases = 0;
+    for nested in [false, true] {
+        let scratch = MountedScratch::new("busy-expire");
+        scratch.mount();
+        let inside = scratch.target().join("inside");
+        std::fs::create_dir(&inside).unwrap();
+        let before = scratch.mounted();
+        let used = std::cell::RefCell::new(None);
+        // In use only from the second check on, so that the mark is there.
+        let result = super::unmount_unused(&scratch.target(), || {
+            if used.borrow().is_none() {
+                used.replace(Some(None));
+            } else if nested {
+                mount(
+                    Some("none"),
+                    &inside,
+                    Some("tmpfs"),
+                    MsFlags::empty(),
+                    None::<&str>,
+                )?;
+            } else {
+                used.replace(Some(Some(std::fs::File::open(&inside)?)));
+            }
+            Ok(UnmountAction::Proceed)
+        });
+        assert!(
+            matches!(&result, Err(error @ UnmountError::Umount2(super::Errno::EBUSY)) if error.may_be_in_use()),
+            "{result:?}"
+        );
+        assert_eq!(scratch.mounted(), before);
+        drop(used);
+        if nested {
+            super::umount2(&inside, super::MntFlags::UMOUNT_NOFOLLOW).unwrap();
+        }
+        assert_eq!(expire_once(&scratch.target()), Err(super::Errno::EAGAIN));
+        cases += 1;
+    }
+    assert_eq!(cases, 2);
+}
+
+/// Every use between two calls costs one, and the calls end.
+#[test]
+fn the_calls_end_when_the_mount_is_always_in_use() {
+    let calls = std::cell::Cell::new(0);
+    let cleared = std::cell::Cell::new(0);
+    let result = super::expire_with(
+        || Ok(UnmountAction::Proceed),
+        || {
+            calls.set(calls.get() + 1);
+            Err(super::Errno::EAGAIN)
+        },
+        || {
+            cleared.set(cleared.get() + 1);
+            Ok(())
+        },
+    );
+    assert!(
+        matches!(&result, Err(error @ UnmountError::Umount2(super::Errno::EAGAIN)) if error.may_be_in_use()),
+        "{result:?}"
+    );
+    assert_eq!((calls.get(), cleared.get()), (super::EXPIRE_CALLS, 1));
+
+    // Without the privilege nothing was marked, so nothing is taken back.
+    let result = super::expire_with(
+        || Ok(UnmountAction::Proceed),
+        || Err(super::Errno::EPERM),
+        || {
+            cleared.set(cleared.get() + 1);
+            Ok(())
+        },
+    );
+    assert!(
+        matches!(&result, Err(error @ UnmountError::Umount2(super::Errno::EPERM)) if !error.may_be_in_use()),
+        "{result:?}"
+    );
+    assert_eq!(cleared.get(), 1);
+}
+
+/// The mark is taken back, or the caller hears that it was not, whatever the
+/// check says after the first call.
+#[test]
+fn a_mark_that_stays_is_reported() {
+    let run = |second: fn() -> std::io::Result<UnmountAction>, clear: std::io::Result<()>| {
+        let checks = std::cell::Cell::new(0);
+        super::expire_with(
+            || match checks.replace(checks.get() + 1) {
+                0 => Ok(UnmountAction::Proceed),
+                _ => second(),
+            },
+            || Err(super::Errno::EAGAIN),
+            || clear,
+        )
+    };
+    let refused = || Err(std::io::Error::other("another mount"));
+    let left = "The expiry mark that this command set can still be on the mount: covered";
+    let mut cases = 0;
+    for (second, cleared, not_cleared) in [
+        (
+            refused as fn() -> std::io::Result<UnmountAction>,
+            Err("could not confirm the target: another mount".to_owned()),
+            format!("could not confirm the target: another mount. {left}"),
+        ),
+        (
+            || Ok(UnmountAction::AlreadyGone),
+            Ok(DetachOutcome::AlreadyGone),
+            left.to_owned(),
+        ),
+        (
+            || Ok(UnmountAction::LeaveReplacement),
+            Ok(DetachOutcome::AlreadyGone),
+            left.to_owned(),
+        ),
+    ] {
+        assert_eq!(
+            run(second, Ok(())).map_err(|error| error.to_string()),
+            cleared
+        );
+        let error = run(second, Err(std::io::Error::other("covered"))).unwrap_err();
+        assert_eq!(error.to_string(), not_cleared);
+        assert!(!error.may_be_in_use() && !error.leaves_result_unknown());
+        cases += 1;
+    }
+    assert_eq!(cases, 3);
+}
+
+/// The check can say after the first call that the mount is gone or replaced.
+/// That call may have marked the mount that is there now.
+#[test]
+fn a_mount_that_took_the_place_early_keeps_no_mark() {
+    if !require_root("a_mount_that_took_the_place_early_keeps_no_mark") {
+        return;
+    }
+    let mut cases = 0;
+    for later in [UnmountAction::AlreadyGone, UnmountAction::LeaveReplacement] {
+        let scratch = MountedScratch::new("early");
+        scratch.mount();
+        let before = scratch.mounted();
+        let checks = std::cell::Cell::new(0);
+        let result = super::unmount_unused(&scratch.target(), || {
+            Ok(if checks.replace(checks.get() + 1) == 0 {
+                UnmountAction::Proceed
+            } else {
+                later
+            })
+        });
+        assert_eq!(result.unwrap(), DetachOutcome::AlreadyGone);
+        assert_eq!((checks.get(), scratch.mounted()), (2, before));
+        assert_eq!(expire_once(&scratch.target()), Err(super::Errno::EAGAIN));
+        cases += 1;
+    }
+    assert_eq!(cases, 2);
+}
+
+/// The documented limit: the kernel does not say whose mark a mount carries.
+/// So a mount that another program marked is removed if it takes the place
+/// after a check, before a later call too. One in use stays.
+#[test]
+fn a_mount_marked_by_others_is_removed_if_it_takes_the_place_unused() {
+    if !require_root("a_mount_marked_by_others_is_removed_if_it_takes_the_place_unused") {
+        return;
+    }
+    let mut cases = 0;
+    for (replaced_after, in_use) in [(1, false), (2, false), (2, true)] {
+        let scratch = MountedScratch::new("marked");
+        scratch.mount();
+        let checks = std::cell::Cell::new(0);
+        let used = std::cell::RefCell::new(None);
+        let result = super::unmount_unused(&scratch.target(), || {
+            checks.set(checks.get() + 1);
+            if checks.get() == replaced_after {
+                super::umount2(&scratch.target(), super::MntFlags::empty()).unwrap();
+                scratch.mount();
+                assert_eq!(expire_once(&scratch.target()), Err(super::Errno::EAGAIN));
+                if in_use {
+                    used.replace(Some(std::fs::File::open(scratch.target()).unwrap()));
+                }
+            }
+            Ok(UnmountAction::Proceed)
+        });
+        if in_use {
+            assert!(
+                matches!(result, Err(UnmountError::Umount2(super::Errno::EBUSY))),
+                "{result:?}"
+            );
+        } else {
+            assert_eq!(result.unwrap(), DetachOutcome::Detached);
+        }
+        assert_eq!(checks.get(), replaced_after);
+        assert_eq!(scratch.mounted().len(), usize::from(in_use));
+        cases += 1;
+    }
+    assert_eq!(cases, 3);
+}
+
+/// An ordinary user's helper must not detach what is in use. Each function
+/// chooses the flags itself.
+#[test]
+fn the_helper_gets_z_only_for_a_lazy_unmount() {
+    // The kernel refuses `umount2` to an ordinary user, so the helper runs. The
+    // rest of this process stays without privilege, see the start of this file.
+    if Uid::effective().is_root() {
+        setuid(Uid::from_raw(65534)).expect("drop to an unprivileged uid");
+    }
+    let scratch = scratch_dir("helper-flags");
+    let log = scratch.join("log");
+    let helper = scratch.join("fusermount3");
+    std::fs::write(
+        &helper,
+        format!("#!/bin/sh\nprintf '%s ' \"$@\" > '{}'\n", log.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let target = scratch.join("mnt");
+    std::fs::create_dir(&target).unwrap();
+    let candidates = [helper.to_str().unwrap()];
+    let proceed = || Ok(UnmountAction::Proceed);
+    super::unmount_unused_with(&candidates, &target, proceed).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap(),
+        format!("-u -- {} ", target.display())
+    );
+    super::fusermount_lazy_unmount_with(&candidates, super::FUSERMOUNT_TIMEOUT, &target, proceed)
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap(),
+        format!("-u -z -- {} ", target.display())
+    );
+    let _ = std::fs::remove_dir_all(&scratch);
 }

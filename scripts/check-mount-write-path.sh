@@ -11,6 +11,7 @@
 #   command.rs and command/completion.rs: help, version and completion;
 #   command/addon.rs: the add-on dispatch, which execs only an installed sibling;
 #   attach.rs: parsing, admission, preflight, session, daemon and shutdown;
+#   attach/dead_mount.rs: removal of a mount by name whose process has ended;
 #   attach/control/support.rs: bounded support-producer lifecycle and framing;
 #   attach/mount_table.rs: mount preflight and shutdown verification;
 #   attach/stop_signals.rs: what a stop signal does before and during a mount;
@@ -85,7 +86,7 @@ PRODUCTION = {
     "attach/control/service.rs",
     "attach/control/support.rs",
     "attach/control/transport.rs",
-    "attach/metrics_export.rs", "attach/stop_signals.rs",
+    "attach/dead_mount.rs", "attach/metrics_export.rs", "attach/stop_signals.rs",
     "command.rs", "command/addon.rs", "command/completion.rs", "command/explore.rs",
     "command/explore/details.rs", "command/explore/revision.rs",
     "command/explore/revision/preview.rs", "command/explore/revision/reader.rs",
@@ -120,7 +121,7 @@ TESTS = {
     "attach/control/service/tests.rs",
     "attach/control/support/tests.rs",
     "attach/control/transport/tests.rs",
-    "attach/metrics_export/tests.rs",
+    "attach/dead_mount/tests.rs", "attach/metrics_export/tests.rs",
     "attach/stop_signals/tests.rs", "attach/stop_signals/tests/process.rs",
 
     "tests.rs", "attach/tests.rs", "support_bundle/tests.rs",
@@ -160,6 +161,7 @@ REQUIRED = {
     "attach/control/service.rs": {"serve", "Control::start", "Control::finish"},
     "attach/control/support.rs": {"answer", "request", "serve", "Support::start"},
     "attach/control/transport.rs": {"allocate_body"},
+    "attach/dead_mount.rs": {"remove"},
     "attach/stop_signals.rs": {"watch", "arm", "arm_with_helper_timeout", "set_helper_wait", "now", "HelperWait::start", "follow", "act", "end", "lock_route", "read_status", "mask_of", "holds"},
     "attach/metrics_export.rs": {"Options::prepare", "read_configuration", "start_with", "start", "record_event"},
     "command.rs": {"request", "answer", "invalid_top_level", "help_for", "write_information"},

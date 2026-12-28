@@ -14,7 +14,8 @@ use std::{io, time::Duration};
 #[cfg(target_os = "linux")]
 use tokio::net::UnixStream;
 
-const HANDSHAKE_BOUND: Duration = Duration::from_secs(2);
+/// How long the serving process may take for one answer.
+pub(in crate::attach) const HANDSHAKE_BOUND: Duration = Duration::from_secs(2);
 const REPORT_ALLOWANCE: Duration = Duration::from_millis(35_500);
 
 fn final_wait(hello: &Hello) -> Duration {
@@ -59,8 +60,10 @@ fn status(hello: &Hello, message: &Message) -> io::Result<(MountOutcome, String)
 }
 
 /// # Cancellation safety
-/// The caller closes this stream on error or cancellation. Partial Stop and
-/// lost Accepted never authorize reconnect, detach or another stop request.
+/// The caller closes this stream on error or cancellation. After a partial
+/// Stop or a lost Accepted, nothing connects again or sends another stop
+/// request. A mount by name may still be removed then, but only once the
+/// daemon has let go of its lock.
 pub(super) async fn exchange<R: SyncRuntime, S: Stream>(
     mut stream: S,
     key: MountKey,

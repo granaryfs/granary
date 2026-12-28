@@ -931,7 +931,10 @@ fn control_mount_observation_preserves_raw_identity() {
                     mount_id: 8,
                     fuse_major: 0,
                     fuse_minor: 42
-                }
+                },
+                identity: granary_fuse::MountIdentity::of_row(
+                    &granary_fuse::mountinfo_rows(&bytes).unwrap()[0]
+                ),
             }]
         );
         assert!(
@@ -1010,4 +1013,148 @@ fn a_configured_source_is_observed_but_never_detached_without_a_reply() {
             Some(TargetRows::Mixed { any_gran: false })
         );
     }
+}
+
+/// The one mount that the record tests start from.
+const RECORDED: &str =
+    "8 1 0:42 / /mnt/a\\040b rw - fuse example.com/tools ro,user_id=1000,max_read=1342177311\n";
+
+fn recorded(table: &str) -> std::io::Result<Option<MountRecord>> {
+    mount_record_in(table.as_bytes(), Path::new("/mnt/a b"), (4, 77), b"b00t")
+}
+
+/// The saved form is read by a later `gran umount`, so its bytes are fixed.
+#[test]
+fn a_mount_record_holds_everything_that_tells_the_mount_apart() {
+    let record = recorded(RECORDED).unwrap().unwrap();
+    // As the first look at the path describes it.
+    assert_eq!(
+        [record.mount].as_slice(),
+        control_mounts_in(RECORDED.as_bytes(), Path::new("/mnt/a b"), (4, 77)).unwrap()
+    );
+    assert_eq!(
+        String::from_utf8(record.text).unwrap(),
+        "granary-mount-v1\nboot=b00t\nnamespace=4:77\nuser=1000\nmount=8\ndevice=0:42\n\
+         mark=1342177311\nroot=/\nsource=example.com/tools\npath=/mnt/a b\n"
+    );
+    let text = |table: &str, path: &str, namespace, boot: &[u8]| {
+        mount_record_in(table.as_bytes(), Path::new(path), namespace, boot)
+            .unwrap()
+            .unwrap()
+            .text
+    };
+    let saved = text(RECORDED, "/mnt/a b", (4, 77), b"b00t");
+    let mut others = vec![
+        text(RECORDED, "/mnt/a b", (4, 78), b"b00t"),
+        text(RECORDED, "/mnt/a b", (5, 77), b"b00t"),
+        text(RECORDED, "/mnt/a b", (4, 77), b"next"),
+        text(
+            &RECORDED.replace("a\\040b", "ab"),
+            "/mnt/ab",
+            (4, 77),
+            b"b00t",
+        ),
+    ];
+    for (now, then) in [
+        ("8 1 ", "9 1 "),
+        ("0:42", "0:43"),
+        ("user_id=1000", "user_id=0"),
+        ("1342177311", "1342177312"),
+        ("example.com/tools", "example.com/docs"),
+    ] {
+        let table = RECORDED.replace(now, then);
+        assert_ne!(table, RECORDED);
+        others.push(text(&table, "/mnt/a b", (4, 77), b"b00t"));
+    }
+    assert_eq!(others.len(), 9);
+    assert!(others.iter().all(|other| *other != saved));
+    // A remount changes other options and keeps the record.
+    let remounted = RECORDED
+        .replace(" rw - ", " ro,noatime - ")
+        .replace("ro,user_id", "rw,user_id");
+    assert_eq!(text(&remounted, "/mnt/a b", (4, 77), b"b00t"), saved);
+}
+
+#[test]
+fn a_mount_record_needs_one_whole_marked_mount_by_name() {
+    assert!(
+        recorded("1 0 8:1 / / rw - ext4 /dev/sda rw\n")
+            .unwrap()
+            .is_none()
+    );
+    let mut cases = 0;
+    for (table, reason) in [
+        (
+            RECORDED.repeat(2),
+            "refusing: more than one mount is at this path",
+        ),
+        (
+            format!("{RECORDED}9 8 0:43 / /mnt/a\\040b/inside rw - tmpfs tmpfs rw\n"),
+            "refusing: another mount is on top of this one or inside it",
+        ),
+        (
+            format!("{RECORDED}9 8 0:43 / /mnt/a\\040b rw - tmpfs tmpfs rw\n"),
+            "refusing: the target carries a mount that is not GranaryFS's",
+        ),
+        (
+            "9 1 0:43 / /mnt/a\\040b rw - tmpfs tmpfs rw\n".to_owned(),
+            "refusing: the target carries a mount that is not GranaryFS's",
+        ),
+        (
+            RECORDED.replace(",max_read=1342177311", ""),
+            "refusing: this mount does not carry the mark of gran mount",
+        ),
+        (
+            RECORDED.replace("example.com/tools", "gran"),
+            "refusing: this is not a whole volume mounted by name",
+        ),
+        (
+            RECORDED.replace("0:42 / ", "0:42 /folder "),
+            "refusing: this is not a whole volume mounted by name",
+        ),
+        (
+            RECORDED.replace("fuse", "tmpfs"),
+            "refusing: the target carries a mount that is not GranaryFS's",
+        ),
+    ] {
+        assert_eq!(recorded(&table).unwrap_err().to_string(), reason, "{table}");
+        cases += 1;
+    }
+    assert_eq!(cases, 8);
+    // Beside this mount, and below its path but not attached to it.
+    for other in ["/mnt/other", "/mnt/a\\040b/inside"] {
+        let table = format!("{RECORDED}9 1 0:43 / {other} rw - tmpfs tmpfs rw\n");
+        assert!(recorded(&table).unwrap().is_some(), "{other}");
+    }
+}
+
+/// Covered at its path counts as there. Another mount with the same device, or
+/// the same path, does not count at all.
+#[test]
+fn a_mount_is_looked_for_at_its_path_first_and_then_at_every_other() {
+    let path = Path::new("/mnt/a b");
+    let ours = recorded(RECORDED).unwrap().unwrap().mount.identity;
+    let copy = RECORDED
+        .replace("8 1 ", "9 1 ")
+        .replace("/mnt/a\\040b", "/copy");
+    let covering = "10 8 0:43 / /mnt/a\\040b rw - tmpfs tmpfs rw\n";
+    let mut cases = 0;
+    for (table, expected) in [
+        (RECORDED.to_owned(), Place::Here),
+        (format!("{RECORDED}{covering}"), Place::Here),
+        (format!("{copy}{RECORDED}"), Place::Here),
+        (copy, Place::Elsewhere),
+        (covering.to_owned(), Place::Gone),
+        (RECORDED.replace("1342177311", "1342177312"), Place::Gone),
+        (RECORDED.replace("- fuse ", "- tmpfs "), Place::Gone),
+    ] {
+        assert_eq!(
+            place_in(table.as_bytes(), ours, path).unwrap(),
+            expected,
+            "{table}"
+        );
+        cases += 1;
+    }
+    assert_eq!(cases, 7);
+    assert!(place_in(b"", ours, path).is_err());
 }

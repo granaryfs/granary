@@ -69,7 +69,7 @@ async fn control_transient_accept_errors_retry() {
             polls: std::cell::Cell::new(0),
         };
         let (send, receive) = mpsc::channel();
-        let mut service = pin!(serve(&listener, state, send, 0, &TokioSyncRuntime));
+        let mut service = pin!(serve(&listener, state, send, 0, &TokioSyncRuntime, || ()));
         let first = poll_fn(|cx| Poll::Ready(service.as_mut().poll(cx))).await;
         assert!(
             matches!(first, Poll::Pending),
@@ -200,7 +200,7 @@ async fn control_final_interrupts_accept_backoff() {
     };
     let (publish, state) = watch::channel(State::Serving(hello()));
     let (send, receive) = mpsc::channel();
-    let mut service = pin!(serve(&listener, state, send, 0, &TokioSyncRuntime));
+    let mut service = pin!(serve(&listener, state, send, 0, &TokioSyncRuntime, || ()));
     let before = poll_fn(|cx| Poll::Ready(service.as_mut().poll(cx))).await;
     assert!(matches!(before, Poll::Pending), "backoff result={before:?}");
     let now = TokioSyncRuntime.now();
@@ -223,6 +223,60 @@ async fn control_final_interrupts_accept_backoff() {
     );
 }
 
+/// The client goes on as soon as it has the final message, so everything else is
+/// given back before that.
+#[tokio::test]
+async fn control_releases_before_the_final_message() {
+    use super::super::testkit::frame;
+    let stop = Message::Stop {
+        instance: hello().instance,
+        key: hello().key,
+    };
+    let mut cases = 0;
+    for last in [
+        State::Final {
+            message: final_message(),
+            published_at: TokioSyncRuntime.now(),
+        },
+        State::Closing,
+    ] {
+        let is_final = matches!(last, State::Final { .. });
+        let (publish, state) = watch::channel(State::Serving(hello()));
+        let (stream, script) = ScriptedStream::new(frame(&stop));
+        let listener = FaultListener {
+            arrivals: std::sync::Mutex::new(VecDeque::from([Ok(stream)])),
+            polls: std::cell::Cell::new(0),
+        };
+        let (send, _receive) = mpsc::channel();
+        let sent_before = std::cell::RefCell::new(None);
+        let mut service = pin!(serve(&listener, state, send, 0, &TokioSyncRuntime, || {
+            *sent_before.borrow_mut() = Some(script.lock().unwrap().output.clone());
+        }));
+        let asked = [
+            frame(&Message::Hello(hello())),
+            frame(&Message::Accepted(hello().instance)),
+        ]
+        .concat();
+        for _ in 0..10 {
+            let turn = poll_fn(|cx| Poll::Ready(service.as_mut().poll(cx))).await;
+            assert!(matches!(turn, Poll::Pending), "{turn:?}");
+        }
+        assert_eq!(script.lock().unwrap().output, asked, "Hello and Accepted");
+        assert_eq!(*sent_before.borrow(), None);
+        publish.send_replace(last);
+        service.await.unwrap();
+        assert_eq!(*sent_before.borrow(), is_final.then(|| asked.clone()));
+        let answer = if is_final {
+            frame(&final_message())
+        } else {
+            Vec::new()
+        };
+        assert_eq!(script.lock().unwrap().output, [asked, answer].concat());
+        cases += 1;
+    }
+    assert_eq!(cases, 2);
+}
+
 #[tokio::test]
 async fn control_idle_final_wakes() {
     let mut cases = 0;
@@ -239,7 +293,7 @@ async fn control_idle_final_wakes() {
         }
         let task = TokioSyncRuntime.spawn(async move {
             let guard = DoneGuard::new(done);
-            serve(&listener, state, coordinator, 0, &TokioSyncRuntime)
+            serve(&listener, state, coordinator, 0, &TokioSyncRuntime, || ())
                 .await
                 .unwrap();
             guard.send();
@@ -262,7 +316,7 @@ async fn control_idle_final_wakes() {
     let (publish, state) = watch::channel(State::Serving(hello()));
     let (coordinator, _receive) = mpsc::channel();
     drop(publish);
-    let result = serve(&listener, state, coordinator, 0, &TokioSyncRuntime).await;
+    let result = serve(&listener, state, coordinator, 0, &TokioSyncRuntime, || ()).await;
     assert_eq!(result.unwrap_err().to_string(), "control publisher lost");
     assert_eq!(cases, 2);
 }
@@ -288,7 +342,7 @@ async fn control_publication_between_check_and_park() {
     let actual = TokioSyncRuntime
         .timeout_at(
             TokioSyncRuntime.now() + IO_BOUND,
-            serve(&listener, state, send, 0, &TokioSyncRuntime),
+            serve(&listener, state, send, 0, &TokioSyncRuntime, || ()),
         )
         .await;
     assert!(
@@ -336,7 +390,7 @@ async fn control_accept_fairness() {
         publish: std::sync::Mutex::new(Some(publish.clone())),
     };
     let (send, _receive) = mpsc::channel();
-    let actual = serve(&listener, state, send, 0, &TokioSyncRuntime).await;
+    let actual = serve(&listener, state, send, 0, &TokioSyncRuntime, || ()).await;
     assert_eq!(
         (
             actual.is_ok(),
@@ -364,7 +418,7 @@ async fn control_partial_stop_has_no_effect() {
         let (publish, state) = watch::channel(State::Serving(hello()));
         let (send, receive) = mpsc::channel();
         let task = TokioSyncRuntime
-            .spawn(async move { serve(&listener, state, send, 0, &TokioSyncRuntime).await });
+            .spawn(async move { serve(&listener, state, send, 0, &TokioSyncRuntime, || ()).await });
         for _ in 0..16 {
             tokio::task::yield_now().await;
         }
@@ -477,7 +531,7 @@ async fn control_successful_enqueue_racing_final() {
     let listener = ScriptedListener::default();
     listener.streams.lock().unwrap().push_back(stream);
     let (send, receive) = mpsc::channel();
-    serve(&listener, state, send, 0, &TokioSyncRuntime)
+    serve(&listener, state, send, 0, &TokioSyncRuntime, || ())
         .await
         .unwrap();
     assert_eq!(
@@ -524,7 +578,7 @@ async fn control_drop_closes_starting_and_serving() {
             hello: None,
         };
         let (send, _receive) = mpsc::channel();
-        let mut service = pin!(serve(&listener, receive, send, 0, &TokioSyncRuntime));
+        let mut service = pin!(serve(&listener, receive, send, 0, &TokioSyncRuntime, || ()));
         let before = poll_fn(|cx| Poll::Ready(service.as_mut().poll(cx))).await;
         assert!(matches!(before, Poll::Pending), "live service={before:?}");
         assert!(listener.polls.get() > 0, "listener never polled");
@@ -563,7 +617,7 @@ async fn control_partial_peers_cannot_hold_final() {
     let (publish, state) = watch::channel(State::Serving(hello()));
     let (send, receive) = mpsc::channel();
     let task = TokioSyncRuntime
-        .spawn(async move { serve(&listener, state, send, 0, &TokioSyncRuntime).await });
+        .spawn(async move { serve(&listener, state, send, 0, &TokioSyncRuntime, || ()).await });
     for _ in 0..32 {
         tokio::task::yield_now().await;
     }
@@ -622,7 +676,7 @@ async fn control_two_umounts_one_sequence() {
     let (publish, state) = watch::channel(State::Serving(hello()));
     let (send, receive) = mpsc::channel();
     let task = TokioSyncRuntime
-        .spawn(async move { serve(&listener, state, send, 0, &TokioSyncRuntime).await });
+        .spawn(async move { serve(&listener, state, send, 0, &TokioSyncRuntime, || ()).await });
     for _ in 0..16 {
         tokio::task::yield_now().await;
     }

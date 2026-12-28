@@ -18,7 +18,8 @@ use std::path::Path;
 /// to `A`, although the kernel would write `A` literally.
 ///
 /// # Panics
-/// If an accepted row's mount point cannot decode or differs from the query.
+/// If an accepted row's mount point cannot decode or differs from the query, or
+/// its mark is not in its options.
 pub fn mountinfo_body_probe(data: &[u8]) {
     let mut parts = data.splitn(2, |&byte| byte == 0);
     let wanted = parts.next().unwrap_or_default();
@@ -31,6 +32,15 @@ pub fn mountinfo_body_probe(data: &[u8]) {
                 Some(wanted),
                 "selected mount point must decode to the query bytes"
             );
+            if let Some(mark) = row.mark() {
+                let shown = format!("{mark}");
+                assert!(
+                    row.super_options
+                        .windows(shown.len())
+                        .any(|part| part == shown.as_bytes()),
+                    "a mark must be a number that the options show"
+                );
+            }
         }
     }
 }

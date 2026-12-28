@@ -39,6 +39,18 @@ pub fn within_wall_bound<T: Send + 'static>(
     }
 }
 
+/// Makes one expiry call of [`crate::unmount_unused`] from outside.
+///
+/// # Errors
+///
+/// `EAGAIN` says that the mount carried no expiry mark before and carries one
+/// now. `Ok` says that it did, and that it is unmounted.
+#[cfg(target_os = "linux")]
+pub fn expire_once(target: &std::path::Path) -> nix::Result<()> {
+    use nix::mount::{MntFlags, umount2};
+    umount2(target, MntFlags::MNT_EXPIRE | MntFlags::UMOUNT_NOFOLLOW)
+}
+
 /// Receives the worker's result and joins the worker, or hands the worker
 /// back if nothing arrives within `bound`.
 #[track_caller]

@@ -67,7 +67,7 @@ fn daemon_linux_support_arms_from_a_prepared_endpoint_without_reopening_its_runt
         name: "prepared-support.sock".to_owned(),
         inode: (meta.dev(), meta.ino()),
         listener: Some(listener),
-        _lock: lock,
+        lock,
     };
     // The endpoint's runtime path does not exist, as when a forced mount covers
     // it: arming succeeds only if it never reopens or walks that path.
@@ -320,8 +320,9 @@ async fn daemon_linux_control_runtime_directory_loss() {
     let listener = tokio::net::UnixListener::from_std(endpoint.take_listener().unwrap()).unwrap();
     let (publish, state) = tokio::sync::watch::channel(service::State::Serving(hello()));
     let (send, receive) = std::sync::mpsc::channel();
-    let task = TokioSyncRuntime
-        .spawn(async move { service::serve(&listener, state, send, 0, &TokioSyncRuntime).await });
+    let task = TokioSyncRuntime.spawn(async move {
+        service::serve(&listener, state, send, 0, &TokioSyncRuntime, || ()).await
+    });
     let (path, _) = endpoint.directory.connect_path(&endpoint.name, 0).unwrap();
     let mut stream = tokio::net::UnixStream::connect(path).await.unwrap();
     let mut reader = Reader::default();
@@ -573,8 +574,9 @@ async fn daemon_linux_control_linux_peer_credentials() {
     fs::set_permissions(&public, fs::Permissions::from_mode(0o666)).unwrap();
     let (publish, state) = tokio::sync::watch::channel(service::State::Serving(hello()));
     let (send, receive) = std::sync::mpsc::channel();
-    let task = TokioSyncRuntime
-        .spawn(async move { service::serve(&listener, state, send, 0, &TokioSyncRuntime).await });
+    let task = TokioSyncRuntime.spawn(async move {
+        service::serve(&listener, state, send, 0, &TokioSyncRuntime, || ()).await
+    });
     let mut rejected = peer_child("rejected", &public, 65534);
     assert!(
         TokioSyncRuntime
@@ -659,4 +661,158 @@ async fn daemon_linux_control_linux_peer_credentials() {
             .await
             .unwrap()
     );
+}
+
+/// A runtime directory of the test's own, with the record file of one target.
+#[cfg(target_os = "linux")]
+fn record_fixture(namespace: (u64, u64)) -> (crate::tests::ScratchDir, u32, MountRecordFile) {
+    let scratch = crate::tests::ScratchDir::new();
+    let owner = crate::admission::process_credentials().euid;
+    fs::set_permissions(&scratch.0, fs::Permissions::from_mode(0o700)).unwrap();
+    let file = record_file(&scratch.0, owner, namespace);
+    (scratch, owner, file)
+}
+
+#[cfg(target_os = "linux")]
+fn record_file(directory: &Path, owner: u32, namespace: (u64, u64)) -> MountRecordFile {
+    MountRecordFile {
+        directory: Directory {
+            fd: open_directory(directory).unwrap(),
+            original: directory.to_owned(),
+            owner,
+        },
+        stem: socket_stem(namespace, Path::new("/mnt")),
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_mount_record_is_replaced_whole_and_compared_byte_for_byte() {
+    let (scratch, owner, file) = record_fixture((1, 2));
+    assert_eq!(
+        file.holds(b"one").unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    file.write(b"one").unwrap();
+    assert!(file.holds(b"one").unwrap());
+    let stem = socket_name((1, 2), Path::new("/mnt")).replace(".sock", "");
+    let saved = scratch.0.join(format!("{stem}.mount"));
+    assert_eq!(fs::metadata(&saved).unwrap().mode() & 0o7777, 0o600);
+    // What a process that was killed while writing leaves behind.
+    fs::write(scratch.0.join(format!("{stem}.mount.new")), b"half").unwrap();
+    file.write(b"two").unwrap();
+    assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 1);
+    for other in [&b"one"[..], b"tw", b"two2", b""] {
+        assert!(!file.holds(other).unwrap(), "{other:?}");
+    }
+    assert!(file.holds(b"two").unwrap());
+    // A service in its own namespace writes beside the host's record.
+    let service = record_file(&scratch.0, owner, (1, 3));
+    service.write(b"service").unwrap();
+    assert!(file.holds(b"two").unwrap());
+    service.remove().unwrap();
+    file.remove().unwrap();
+    assert_eq!(fs::read_dir(&scratch.0).unwrap().count(), 0);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_unprotected_mount_record_is_no_evidence() {
+    let (scratch, _, file) = record_fixture((1, 2));
+    file.write(b"record").unwrap();
+    let saved = file.path("mount");
+    let aside = scratch.0.join("aside");
+    let refused = |what: &str| {
+        let error = file.holds(b"record").unwrap_err();
+        assert!(
+            error.to_string().contains("mode 0600") || error.raw_os_error() == Some(libc::ELOOP),
+            "{what}: {error}"
+        );
+    };
+    fs::set_permissions(&saved, fs::Permissions::from_mode(0o644)).unwrap();
+    refused("readable by others");
+    fs::set_permissions(&saved, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(file.holds(b"record").unwrap());
+    fs::hard_link(&saved, &aside).unwrap();
+    refused("a second link");
+    fs::remove_file(&saved).unwrap();
+    std::os::unix::fs::symlink(&aside, &saved).unwrap();
+    refused("a symbolic link");
+    fs::remove_file(&saved).unwrap();
+    fs::create_dir(&saved).unwrap();
+    refused("a directory");
+    let wrong_owner = record_file(&scratch.0, file.directory.owner.wrapping_add(1), (1, 2));
+    fs::remove_dir(&saved).unwrap();
+    file.write(b"record").unwrap();
+    assert_eq!(
+        wrong_owner.holds(b"record").unwrap_err().to_string(),
+        "the record of the mount is not a sole regular owner-owned mode 0600 file"
+    );
+}
+
+/// The lock outlives the serving process, so it alone shows whether that has ended.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_lock_shows_whether_the_serving_process_has_ended() {
+    let (_scratch, owner, file) = record_fixture((1, 2));
+    let short = Duration::from_millis(50);
+    assert_eq!(
+        file.lock_within(short).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    let serving = open_lock(&file.path("lock"), owner).unwrap();
+    assert!(file.lock_within(short).unwrap().is_none());
+    drop(serving);
+    assert!(
+        fs::exists(file.path("lock")).unwrap(),
+        "without the file, two processes could each hold a lock of this name"
+    );
+    let held = file.lock_within(short).unwrap().unwrap();
+    assert!(file.lock_within(short).unwrap().is_none());
+    // One that ends while `gran umount` waits.
+    let releaser = std::thread::spawn(move || {
+        crate::tests::pause(short);
+        drop(held);
+    });
+    assert!(file.lock_within(Duration::from_secs(30)).unwrap().is_some());
+    releaser.join().unwrap();
+    let lock = file.path("lock");
+    let refuses = |what: &str| {
+        assert_eq!(
+            file.lock_within(short).unwrap_err().to_string(),
+            "refusing: control lock requires a sole regular owner-owned mode 0600 file",
+            "{what}"
+        );
+    };
+    fs::set_permissions(&lock, fs::Permissions::from_mode(0o644)).unwrap();
+    refuses("readable by others");
+    fs::remove_file(&lock).unwrap();
+    fs::create_dir(&lock).unwrap();
+    refuses("a directory");
+}
+
+/// The control thread drops its endpoint when it fails, and the mount goes on.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_daemon_keeps_the_lock_and_the_directory_of_a_dropped_endpoint() {
+    let (_scratch, owner, file) = record_fixture((1, 2));
+    let short = Duration::from_millis(50);
+    // Without a socket, whose path would limit the length of `TMPDIR`.
+    let endpoint = Endpoint {
+        directory: file.directory.try_clone().unwrap(),
+        name: socket_name((1, 2), Path::new("/mnt")),
+        inode: (0, 0),
+        listener: None,
+        lock: open_lock(&file.path("lock"), owner).unwrap(),
+    };
+    let custody = endpoint.custody().unwrap();
+    drop(endpoint);
+    assert!(file.lock_within(short).unwrap().is_none());
+    custody.record.write(b"record").unwrap();
+    assert!(
+        file.holds(b"record").unwrap(),
+        "both name the same file in the same directory"
+    );
+    drop(custody);
+    assert!(file.lock_within(short).unwrap().is_some());
 }

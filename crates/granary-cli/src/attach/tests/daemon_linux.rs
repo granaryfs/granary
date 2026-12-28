@@ -839,27 +839,62 @@ fn daemon_linux_real_signals_stop_the_engine_and_unmount() {
     assert_eq!(cases, 5);
 }
 
-/// The lock and the socket that the daemon behind `target` keeps for `gran
-/// umount`, removed at the end of a row, which must be after the daemon's:
-/// declare a variable before the daemon's, a field after it.
-struct ControlFiles([PathBuf; 2]);
+/// The lock, the socket and the record that the daemon behind `target` keeps
+/// for `gran umount`, and the lock of its support service. They are removed at
+/// the end of a row, which must be after the daemon's: declare a variable before
+/// the daemon's, a field after it.
+struct ControlFiles([PathBuf; 3], PathBuf);
 
 impl ControlFiles {
     /// `target` is the resolved path, from which the daemon derives the names.
     /// The directory can hold the files of other mounts.
     fn new(target: &Path, owner: u32) -> Self {
-        let namespace = mount_table::mount_namespace().unwrap();
-        Self(["lock", "sock"].map(|suffix| control_file(target, owner, namespace, suffix)))
+        Self::in_namespace(target, owner, mount_table::mount_namespace().unwrap())
+    }
+
+    fn in_namespace(target: &Path, owner: u32, namespace: (u64, u64)) -> Self {
+        Self(
+            ["lock", "sock", "mount"].map(|suffix| control_file(target, owner, namespace, suffix)),
+            control::support_fixture_path(owner, namespace, target).with_extension("lock"),
+        )
     }
 }
 
 impl Drop for ControlFiles {
     fn drop(&mut self) {
-        for file in &self.0 {
+        for file in self.0.iter().chain([&self.1]) {
             let _ = std::fs::remove_file(file);
         }
     }
 }
+
+/// Creates the file named in the environment and waits for one more beside it,
+/// so that a test can act on a daemon that has made its mount and has not saved
+/// the record yet.
+pub(in crate::attach) fn before_mount_record() {
+    let Some(reached) = std::env::var_os(RECORD_BARRIER).map(PathBuf::from) else {
+        return;
+    };
+    std::fs::write(&reached, b"").unwrap();
+    while !reached.with_extension("go").try_exists().unwrap() {
+        pause(std::time::Duration::from_millis(5));
+    }
+}
+const RECORD_BARRIER: &str = "GRANARY_TEST_RECORD_BARRIER";
+
+/// Runs `then` when the file that the environment names appears. Never, if it
+/// names none.
+pub(in crate::attach) fn on_control_break(then: impl FnOnce() + Send + 'static) {
+    if let Some(breaks) = std::env::var_os(CONTROL_BREAKS).map(PathBuf::from) {
+        std::thread::spawn(move || {
+            while !breaks.try_exists().unwrap() {
+                pause(std::time::Duration::from_millis(5));
+            }
+            then();
+        });
+    }
+}
+const CONTROL_BREAKS: &str = "GRANARY_TEST_CONTROL_BREAKS";
 
 /// In place of `fusermount3`: runs the real one and passes its descriptor on.
 /// It writes down which stop signals are blocked in it. At `$HELPER_STEP` it
@@ -2445,10 +2480,6 @@ fn daemon_linux_umount_busy_descriptor() {
 /// Exercise command routing on a real mount. The engine is a fake here;
 /// this row makes no claim about authority dispatch or writable commits.
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one finite matrix covers endpoint locking, absent reporting, moved targets and mixed mounts"
-)]
 fn daemon_linux_umount_identity_and_fallback() {
     if !require_root("daemon_linux_umount_identity_and_fallback") {
         return;
@@ -2529,14 +2560,7 @@ fn daemon_linux_umount_identity_and_fallback() {
     cases += 1;
 
     let daemon = Daemon::start(committed(), false, std::time::Duration::ZERO, None);
-    assert!(
-        std::process::Command::new("mount")
-            .args(["-t", "tmpfs", "gran"])
-            .arg(&daemon.mountpoint)
-            .status()
-            .unwrap()
-            .success()
-    );
+    mount_tmpfs("gran", &daemon.mountpoint);
     assert_eq!(
         (
             cmd_umount_linux(&daemon.mountpoint, 0),
@@ -2550,13 +2574,7 @@ fn daemon_linux_umount_identity_and_fallback() {
         ),
         (MountOutcome::RuntimeFailure, 0, 2)
     );
-    assert!(
-        std::process::Command::new("umount")
-            .arg(&daemon.mountpoint)
-            .status()
-            .unwrap()
-            .success()
-    );
+    run_mount_tool("umount", &[daemon.mountpoint.as_os_str()]);
     daemon.signal();
     assert_eq!(daemon.exited(), MountOutcome::Clean);
     cases += 1;
@@ -2765,6 +2783,138 @@ fn daemon_linux_namespace_copy_outlives_the_unmount_and_exits_three() {
     );
 }
 
+/// A mark in every mount, also in a writable one and without a name, lets its
+/// daemon tell it from a later one that got the same device number. Only a
+/// mount by name saves a record.
+#[test]
+fn daemon_linux_every_mount_carries_its_own_mark() {
+    if !require_root("daemon_linux_every_mount_carries_its_own_mark") {
+        return;
+    }
+    let read_only = || Daemon::start(committed(), false, std::time::Duration::ZERO, None);
+    let starts: &[&dyn Fn() -> Daemon] = &[
+        &read_only,
+        &read_only,
+        #[cfg(feature = "overlay-fault-tests")]
+        &|| {
+            Daemon::start_engine(
+                granary_client::SyncProfile::DurablePrepared,
+                std::time::Duration::from_secs(5),
+            )
+        },
+    ];
+    let mut marks = Vec::new();
+    for start in starts {
+        // Dropped after the daemon, which can still write its files.
+        let files;
+        let daemon = start();
+        files = ControlFiles::new(&daemon.mountpoint, 0);
+        let [lock, _, record] = &files.0;
+        assert!(!record.exists());
+        let lock = std::fs::File::open(lock).unwrap();
+        assert!(lock.try_lock().is_err());
+        let identity = granary_fuse::MountIdentity::capture(&daemon.mountpoint).unwrap();
+        daemon.signal();
+        assert_eq!(daemon.exited(), MountOutcome::Clean);
+        lock.try_lock()
+            .expect("a new mount can follow a clean end at once");
+        marks.push(identity.mark().unwrap().to_string());
+    }
+    marks.sort_unstable();
+    marks.dedup();
+    assert_eq!(marks.len(), starts.len());
+}
+
+/// A daemon can stop waiting for a session that is still in use. That session
+/// serves on, so the lock stays held to the end of the process.
+#[test]
+fn daemon_linux_the_lock_outlasts_a_session_that_was_not_joined() {
+    if !require_root("daemon_linux_the_lock_outlasts_a_session_that_was_not_joined") {
+        return;
+    }
+    let files;
+    let ReadDaemon {
+        daemon, endings, ..
+    } = Daemon::start_read_only(None);
+    files = ControlFiles::new(&daemon.mountpoint, 0);
+    let lock = std::fs::File::open(&files.0[0]).unwrap();
+    let in_use = daemon.open_root();
+    daemon.signal();
+    assert_eq!(daemon.exited(), MountOutcome::CacheCloseFailed);
+    assert!(lock.try_lock().is_err());
+    assert!(endings.lock().unwrap().is_empty(), "the session serves on");
+    drop(in_use);
+    let started = std::time::Instant::now();
+    while endings.lock().unwrap().is_empty() {
+        assert!(started.elapsed() < HANG, "the session did not end");
+        pause(std::time::Duration::from_millis(5));
+    }
+    // The session thread ends just after its filesystem is closed.
+    let ended = std::time::Instant::now();
+    while ended.elapsed() < std::time::Duration::from_millis(200) {
+        assert!(lock.try_lock().is_err(), "the end of the session freed it");
+        pause(std::time::Duration::from_millis(5));
+    }
+}
+
+/// `gran umount` returns when it hears the result, and a `gran mount` can follow
+/// at once, as far as the two locks go. It needs both, and binds its own socket.
+/// With a writable mount, the old process still holds the local store until it ends.
+#[test]
+fn daemon_linux_the_locks_are_free_when_the_result_arrives() {
+    use granary_core::mount_control::Message;
+    use std::io::Write as _;
+    if !require_root("daemon_linux_the_locks_are_free_when_the_result_arrives") {
+        return;
+    }
+    // Several, because a hold that is given back too late can still win one race.
+    for round in 0..10 {
+        let files;
+        let daemon =
+            Daemon::start_with_support(committed(), false, std::time::Duration::ZERO, None, true);
+        files = ControlFiles::new(&daemon.mountpoint, 0);
+        let [lock, socket, _] = &files.0;
+        let (_, support) = daemon.support_endpoint();
+        let locks =
+            [lock, &support.with_extension("lock")].map(|path| std::fs::File::open(path).unwrap());
+        assert!(locks.iter().all(|lock| lock.try_lock().is_err()));
+        let mut stream = std::os::unix::net::UnixStream::connect(socket).unwrap();
+        stream.set_read_timeout(Some(HANG)).unwrap();
+        let Message::Hello(hello) = receive_message(&mut stream) else {
+            panic!("expected Hello");
+        };
+        let stop = Message::Stop {
+            instance: hello.instance,
+            key: hello.key,
+        };
+        stream.write_all(&control::test_frame(&stop)).unwrap();
+        assert_eq!(
+            receive_message(&mut stream),
+            Message::Accepted(hello.instance)
+        );
+        let last = receive_message(&mut stream);
+        let free = locks.map(|lock| lock.try_lock().is_ok());
+        let unbound = !socket.exists();
+        assert!(matches!(last, Message::Final { .. }), "{last:?}");
+        assert_eq!((free, unbound), ([true, true], true), "round {round}");
+        assert_eq!(daemon.exited(), MountOutcome::Clean);
+    }
+}
+
+/// Reads one whole message of the control protocol.
+#[track_caller]
+fn receive_message(
+    stream: &mut std::os::unix::net::UnixStream,
+) -> granary_core::mount_control::Message {
+    use granary_core::mount_control::{decode, frame_length};
+    use std::io::Read as _;
+    let mut prefix = [0; 4];
+    stream.read_exact(&mut prefix).unwrap();
+    let mut body = vec![0; frame_length(prefix).unwrap()];
+    stream.read_exact(&mut body).unwrap();
+    decode(&body).unwrap()
+}
+
 /// Twenty mounts, each closing twenty handles and then taking a signal:
 /// every one exits 0, a teardown race included.
 #[test]
@@ -2784,10 +2934,10 @@ fn daemon_linux_closing_handles_before_a_signal_never_exits_one() {
     assert_eq!(outcomes, vec![MountOutcome::Clean; 20]);
 }
 
-/// Runs the regular mount startup with the card tree owned by the test.
+/// Runs the regular mount startup with the card tree owned by root.
 #[cfg(not(feature = "conformance-breakage"))]
 #[test]
-#[ignore = "child of the two tests that mount by name"]
+#[ignore = "child of the tests that mount by name"]
 fn daemon_linux_mount_by_name_child() {
     stop_signals::watch().unwrap();
     let base = PathBuf::from(std::env::var_os("GRANARY_TEST_CONFIGURED_ROOT").unwrap());
@@ -2804,16 +2954,19 @@ fn daemon_linux_mount_by_name_child() {
         let pair = std::env::var_os("GRANARY_TEST_CONFIGURED_NAME").unwrap();
         let mountpoint = std::env::var_os("GRANARY_TEST_CONFIGURED_TARGET").unwrap();
         let cache = base.join("cache").join(&pair);
-        parse_mount(&[
+        let mut args = vec![
             pair,
             mountpoint,
             osstr("--cache-dir"),
             cache.into(),
-            osstr("--allow-other"),
             osstr("--seq"),
             std::env::var_os("GRANARY_TEST_CONFIGURED_SEQ").unwrap(),
-        ])
-        .unwrap()
+        ];
+        // fusermount refuses it to other users unless the machine allows it.
+        if process_credentials().euid == 0 {
+            args.push(osstr("--allow-other"));
+        }
+        parse_mount(&args).unwrap()
     };
     assert_eq!(
         mount_attempt(
@@ -2829,47 +2982,103 @@ fn daemon_linux_mount_by_name_child() {
     );
 }
 
-/// Starts a card mount and waits for its live control socket.
+/// Starts a card mount in a new directory and waits until it is ready.
 #[cfg(not(feature = "conformance-breakage"))]
 fn start_configured_mount(base: &Path, volume: &str, seq: u64) -> MountedChild {
     let target = base.join(volume);
     std::fs::create_dir(&target).unwrap();
-    let child = OwnedChild(
-        test_command()
-            .args([
-                "--ignored",
-                "--exact",
-                "attach::tests::daemon_linux::daemon_linux_mount_by_name_child",
-                "--nocapture",
-            ])
-            .env("GRANARY_TEST_CONFIGURED_ROOT", base)
-            .env(
-                "GRANARY_TEST_CONFIGURED_NAME",
-                format!("example.com/{volume}"),
-            )
-            .env("GRANARY_TEST_CONFIGURED_TARGET", &target)
-            .env("GRANARY_TEST_CONFIGURED_SEQ", seq.to_string())
-            .spawn()
-            .unwrap(),
-    );
+    spawn_configured_mount(configured_mount_command(base, volume, seq), target, 0)
+}
+
+/// The command that mounts the card of `volume` at the directory of that name.
+#[cfg(not(feature = "conformance-breakage"))]
+fn configured_mount_command(base: &Path, volume: &str, seq: u64) -> std::process::Command {
+    let mut command = test_command();
+    command
+        .args([
+            "--ignored",
+            "--exact",
+            "attach::tests::daemon_linux::daemon_linux_mount_by_name_child",
+            "--nocapture",
+        ])
+        .env("GRANARY_TEST_CONFIGURED_ROOT", base)
+        .env(
+            "GRANARY_TEST_CONFIGURED_NAME",
+            format!("example.com/{volume}"),
+        )
+        .env("GRANARY_TEST_CONFIGURED_TARGET", base.join(volume))
+        .env("GRANARY_TEST_CONFIGURED_SEQ", seq.to_string());
+    command
+}
+
+/// Runs a mount command and waits until its mount at `target` is ready.
+#[cfg(not(feature = "conformance-breakage"))]
+fn spawn_configured_mount(
+    mut command: std::process::Command,
+    target: PathBuf,
+    owner: u32,
+) -> MountedChild {
     let mut mounted = MountedChild {
-        child: Some(child),
+        child: Some(OwnedChild(command.spawn().unwrap())),
         target,
     };
-    wait_configured_mount_ready(&mut mounted);
+    wait_configured_mount_ready(&mut mounted, owner);
     mounted
 }
 
-/// Waits for the control socket of a real mount by name.
+/// Whether the control service at `socket` greets a client of `owner`, as it does
+/// once it serves its mount. It admits no other user, not even root.
 #[cfg(not(feature = "conformance-breakage"))]
-fn wait_configured_mount_ready(mounted: &mut MountedChild) {
-    for _ in 0..3000 {
+fn greets(owner: u32, socket: &Path) -> bool {
+    let mut command = test_command();
+    command
+        .args([
+            "--ignored",
+            "--exact",
+            "attach::tests::daemon_linux::daemon_linux_control_hello_child",
+        ])
+        .uid(owner)
+        .gid(owner)
+        .env("GRANARY_TEST_CONTROL_SOCKET", socket)
+        .output()
+        .unwrap()
+        .status
+        .success()
+}
+
+/// Connects to a control service and expects its Hello.
+#[cfg(not(feature = "conformance-breakage"))]
+#[test]
+#[ignore = "child of the tests that mount by name"]
+fn daemon_linux_control_hello_child() {
+    let socket = std::env::var_os("GRANARY_TEST_CONTROL_SOCKET").unwrap();
+    let mut stream = std::os::unix::net::UnixStream::connect(socket).unwrap();
+    stream.set_read_timeout(Some(HANG)).unwrap();
+    let first = receive_message(&mut stream);
+    assert!(
+        matches!(first, granary_core::mount_control::Message::Hello(_)),
+        "{first:?}"
+    );
+}
+
+/// Waits until a real mount by name of `owner` has its control socket and its
+/// record, and its control service serves it.
+#[cfg(not(feature = "conformance-breakage"))]
+fn wait_configured_mount_ready(mounted: &mut MountedChild, owner: u32) {
+    let started = std::time::Instant::now();
+    while started.elapsed() < HANG {
         let rows = mount_table::control_mounts(&mounted.target).unwrap();
         if let [row] = rows.as_slice() {
             assert!(row.configured);
-            assert_eq!(row.owner, 0);
-            let socket = control_fixture_path(&mounted.target, *row, "sock");
-            if socket.exists() {
+            assert_eq!(row.owner, owner);
+            let [socket, record] =
+                ["sock", "mount"].map(|suffix| control_fixture_path(&mounted.target, *row, suffix));
+            // Not one that an earlier mount at this path has left.
+            let mark = format!("\nmark={}\n", row.identity.mark().unwrap());
+            if socket.exists()
+                && std::fs::read_to_string(record).is_ok_and(|record| record.contains(&mark))
+                && greets(owner, &socket)
+            {
                 return;
             }
         }
@@ -2880,7 +3089,7 @@ fn wait_configured_mount_ready(mounted: &mut MountedChild) {
         );
         pause(std::time::Duration::from_millis(10));
     }
-    panic!("mount by name did not publish its control socket within 30 s");
+    panic!("mount by name did not publish its socket and record and serve it within {HANG:?}");
 }
 
 /// Publishes a small tree and serves both volumes on a single loopback peer.
@@ -2956,7 +3165,7 @@ fn configured_mount_peer(
 /// Runs `gran umount` in a process whose standard error the parent reads.
 #[cfg(not(feature = "conformance-breakage"))]
 #[test]
-#[ignore = "child of the test that mounts by name"]
+#[ignore = "child of the tests that mount by name"]
 fn daemon_linux_umount_by_name_child() {
     let target = PathBuf::from(std::env::var_os("GRANARY_TEST_CONFIGURED_TARGET").unwrap());
     assert_eq!(
@@ -2965,38 +3174,107 @@ fn daemon_linux_umount_by_name_child() {
     );
 }
 
-/// Checks that a refused `gran umount` ends with the commands to check and remove the mount.
+/// Runs `gran umount`, checks that it ends with exit code 1, and returns what it
+/// prints.
 #[cfg(not(feature = "conformance-breakage"))]
 #[track_caller]
-fn assert_unmount_guidance(target: &Path) {
-    let output = test_command()
-        .args([
-            "--ignored",
-            "--exact",
-            "attach::tests::daemon_linux::daemon_linux_umount_by_name_child",
-            "--nocapture",
-        ])
-        .env("GRANARY_TEST_CONFIGURED_TARGET", target)
-        .output()
-        .unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
+fn umount_ending_with_1(change: impl FnOnce(&mut std::process::Command)) -> String {
+    let mut command = test_command();
+    command.args([
+        "--ignored",
+        "--exact",
+        "attach::tests::daemon_linux::daemon_linux_umount_by_name_child",
+        "--nocapture",
+    ]);
+    change(&mut command);
+    let output = command.output().unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(output.status.success(), "{stderr}");
+    stderr
+}
+
+/// The command that unmounts `target` as this user, for [`umount_ending_with_1`].
+#[cfg(not(feature = "conformance-breakage"))]
+fn umount_as(owner: u32, target: &Path) -> impl FnOnce(&mut std::process::Command) {
+    move |command| {
+        command
+            .uid(owner)
+            .gid(owner)
+            .env("GRANARY_TEST_CONFIGURED_TARGET", target);
+    }
+}
+
+/// Checks that `gran umount` by `owner` refuses for this reason, gives the
+/// command to check the mount, and changes nothing at the path.
+#[cfg(not(feature = "conformance-breakage"))]
+#[track_caller]
+fn assert_refused(owner: u32, target: &Path, reason: &str) -> String {
+    let before = rows_at(target);
+    let stderr = umount_ending_with_1(umount_as(owner, target));
+    assert!(stderr.contains(reason), "expected {reason:?}: {stderr}");
+    assert!(stderr.contains(&inspect_mounts(target)), "{stderr}");
+    assert_eq!(rows_at(target), before);
+    stderr
+}
+
+/// [`assert_refused`] for a mount by name, which also names the command to
+/// remove it.
+#[cfg(not(feature = "conformance-breakage"))]
+#[track_caller]
+fn assert_umount_refuses(owner: u32, target: &Path, reason: &str) -> String {
+    let stderr = assert_refused(owner, target, reason);
     assert!(
         stderr.contains(&configured_unmount_guidance(target)),
         "{stderr}"
+    );
+    stderr
+}
+
+/// The mount ID, the kind and the source of every mount at `path`.
+#[cfg(not(feature = "conformance-breakage"))]
+fn rows_at(path: &Path) -> Vec<(u32, bool, Vec<u8>)> {
+    let table = std::fs::read("/proc/self/mountinfo").unwrap();
+    granary_fuse::mountinfo_rows_at(&table, path)
+        .unwrap()
+        .into_iter()
+        .map(|row| (row.mount_id, row.fuse, row.source.to_vec()))
+        .collect()
+}
+
+/// Runs `mount` or `umount` with these arguments.
+#[track_caller]
+fn run_mount_tool(tool: &str, args: &[&OsStr]) {
+    assert!(
+        std::process::Command::new(tool)
+            .args(args)
+            .status()
+            .unwrap()
+            .success(),
+        "{tool} {args:?}"
+    );
+}
+
+/// Mounts an empty tmpfs that shows `source` in the mount table.
+#[track_caller]
+fn mount_tmpfs(source: &str, target: &Path) {
+    let [kind, source] = ["tmpfs", source].map(OsStr::new);
+    run_mount_tool(
+        "mount",
+        &[OsStr::new("-t"), kind, source, target.as_os_str()],
     );
 }
 
 /// Exercises real FUSE mounts against two signed volumes on a private test machine.
 #[cfg(not(feature = "conformance-breakage"))]
 #[test]
-#[ignore = "requires root, /dev/fuse, mount and an isolated Linux test mount namespace"]
 #[expect(
     clippy::too_many_lines,
     reason = "one mount lifecycle exercises admission, serving, stacked mounts, cache reuse and a crash"
 )]
 fn daemon_linux_mount_by_name() {
-    assert!(require_root("daemon_linux_mount_by_name"));
+    if !require_root("daemon_linux_mount_by_name") {
+        return;
+    }
     let scratch = MountScratchDir::new();
     let runtime = http_fixture::loopback_runtime();
     let replay = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -3007,33 +3285,15 @@ fn daemon_linux_mount_by_name() {
         child: None,
         target: other.clone(),
     };
-    assert!(
-        std::process::Command::new("mount")
-            .args(["-t", "tmpfs", "example.com/tools"])
-            .arg(&other)
-            .status()
-            .unwrap()
-            .success()
-    );
+    mount_tmpfs("example.com/tools", &other);
     assert_eq!(cmd_umount_linux(&other, 0), MountOutcome::RuntimeFailure);
     assert!(mount_table::control_mounts(&other).is_err());
-    assert!(
-        std::process::Command::new("umount")
-            .arg(&other)
-            .status()
-            .unwrap()
-            .success()
-    );
+    run_mount_tool("umount", &[other.as_os_str()]);
+    let [tools_files, _docs_files] =
+        ["tools", "docs"].map(|volume| ControlFiles::new(&scratch.0.join(volume), 0));
     let mut tools = start_configured_mount(&scratch.0, "tools", 2);
     let mut docs = start_configured_mount(&scratch.0, "docs", 1);
-    let rows = |path: &Path| {
-        let table = std::fs::read("/proc/self/mountinfo").unwrap();
-        granary_fuse::mountinfo_rows_at(&table, path)
-            .unwrap()
-            .into_iter()
-            .map(|row| (row.mount_id, row.fuse, row.source.to_vec()))
-            .collect::<Vec<_>>()
-    };
+    let rows = rows_at;
     assert!(
         matches!(rows(&tools.target).as_slice(), [(_, true, source)] if source == b"example.com/tools")
     );
@@ -3100,33 +3360,20 @@ fn daemon_linux_mount_by_name() {
     let busy = attempt(&attempt_target);
     assert!(busy.contains("after that process has ended") && busy.contains("--seq, followed by"));
 
-    for (options, expected_fuse) in [
-        (&["-t", "tmpfs", "example.com/tools"][..], false),
-        (&["--bind"][..], true),
-    ] {
-        let mut command = std::process::Command::new("mount");
-        command.args(options);
+    for expected_fuse in [false, true] {
         if expected_fuse {
-            command.arg(&tools.target);
+            let tools = tools.target.as_os_str();
+            run_mount_tool("mount", &[OsStr::new("--bind"), tools, tools]);
+        } else {
+            mount_tmpfs("example.com/tools", &tools.target);
         }
-        assert!(command.arg(&tools.target).status().unwrap().success());
-        let before = rows(&tools.target);
-        assert_eq!(before.len(), 2);
-        assert_eq!(
-            cmd_umount_linux(&tools.target, 0),
-            MountOutcome::RuntimeFailure
-        );
+        assert_eq!(rows(&tools.target).len(), 2);
         if expected_fuse {
-            assert_unmount_guidance(&tools.target);
+            assert_umount_refuses(0, &tools.target, "exactly one GranaryFS mount row");
+        } else {
+            assert_refused(0, &tools.target, "a mount that is not GranaryFS's");
         }
-        assert_eq!(rows(&tools.target), before);
-        assert!(
-            std::process::Command::new("umount")
-                .arg(&tools.target)
-                .status()
-                .unwrap()
-                .success()
-        );
+        run_mount_tool("umount", &[tools.target.as_os_str()]);
     }
     assert_eq!(
         cmd_umount(&tools.target, &mut std::io::sink()),
@@ -3134,6 +3381,11 @@ fn daemon_linux_mount_by_name() {
     );
     assert!(tools.child.as_mut().unwrap().wait().success());
     assert!(rows(&tools.target).is_empty());
+    let [lock, _, record] = &tools_files.0;
+    assert!(
+        lock.exists() && !record.exists(),
+        "an ordinary stop keeps the lock file and removes the record"
+    );
     replay.store(true, Ordering::SeqCst);
     let stale = attempt(&tools.target);
     assert!(stale.contains("Mount refused sequence 1"));
@@ -3141,33 +3393,767 @@ fn daemon_linux_mount_by_name() {
     assert!(rows(&tools.target).is_empty());
     assert!(server.accepts() > 0);
 
-    let child = docs.child.as_mut().unwrap();
-    child.0.kill().unwrap();
-    assert!(!child.wait().success());
-    let dead = rows(&docs.target);
-    assert_eq!(dead.len(), 1);
+    kill_server(&mut docs);
     assert_eq!(
         cmd_umount_linux(&docs.target, 0),
-        MountOutcome::RuntimeFailure
+        MountOutcome::RuntimeFailure,
+        "the shutdown outcome is unknown"
     );
-    assert_unmount_guidance(&docs.target);
-    assert_eq!(rows(&docs.target), dead);
-    granary_fuse::detach_unmount(&docs.target).unwrap();
     assert!(rows(&docs.target).is_empty());
 
     foreign_stays(&docs.target);
 }
 
+/// Kills the serving process of a mount by name, which stays in the mount table.
+#[cfg(not(feature = "conformance-breakage"))]
+#[track_caller]
+fn kill_server(mounted: &mut MountedChild) {
+    let mut child = mounted.child.take().unwrap();
+    child.0.kill().unwrap();
+    assert!(!child.wait().success());
+    assert_eq!(rows_at(&mounted.target).len(), 1);
+}
+
+/// The error number of [`granary_fuse::expire_once`]. `None` says that it
+/// unmounted the mount.
+#[cfg(not(feature = "conformance-breakage"))]
+fn expire_once(target: &Path) -> Option<i32> {
+    let result = granary_fuse::expire_once(target).map_err(std::io::Error::from);
+    result.err().and_then(|error| error.raw_os_error())
+}
+
+/// Root removes a mount whose server was killed, however its path is written.
+/// Reading the mountpoint itself fails there.
+#[cfg(not(feature = "conformance-breakage"))]
+#[test]
+fn daemon_linux_umount_removes_a_dead_mount_by_name() {
+    if !require_root("daemon_linux_umount_removes_a_dead_mount_by_name") {
+        return;
+    }
+    let scratch = MountScratchDir::new();
+    let runtime = http_fixture::loopback_runtime();
+    let _server = configured_mount_peer(&runtime, &scratch.0, Arc::default());
+    let target = scratch.0.join("docs");
+    std::fs::create_dir(&target).unwrap();
+    std::os::unix::fs::symlink(&scratch.0, scratch.0.join("linked")).unwrap();
+    let files = ControlFiles::new(&target, 0);
+    let [lock, _, record] = &files.0;
+    let mut cases = 0;
+    for (spelled, marked) in [
+        (target.clone(), false),
+        // Marked by something else before: the first call already removes it.
+        (target.clone(), true),
+        (PathBuf::from("docs"), false),
+        (scratch.0.join("docs/"), false),
+        (scratch.0.join("linked/docs"), false),
+    ] {
+        let mut mounted = spawn_configured_mount(
+            configured_mount_command(&scratch.0, "docs", 1),
+            target.clone(),
+            0,
+        );
+        kill_server(&mut mounted);
+        assert!(std::fs::read_dir(&target).is_err(), "the mount is dead");
+        if marked {
+            assert_eq!(expire_once(&target), Some(libc::EAGAIN));
+        }
+        let stderr = umount_ending_with_1(|command| {
+            command
+                .env("GRANARY_TEST_CONFIGURED_TARGET", &spelled)
+                .current_dir(&scratch.0);
+        });
+        assert!(
+            stderr.contains(DETACHED_WITHOUT_OUTCOME),
+            "{}: {stderr}",
+            spelled.display()
+        );
+        assert!(rows_at(&target).is_empty(), "{}", spelled.display());
+        assert!(lock.exists() && !record.exists());
+        cases += 1;
+    }
+    assert_eq!(cases, 5);
+    let stderr = umount_ending_with_1(|command| {
+        command.env("GRANARY_TEST_CONFIGURED_TARGET", &target);
+    });
+    assert!(stderr.contains("refusing"), "{stderr}");
+}
+
+/// Nothing is unmounted while the server lives, without the exact record, or
+/// with anything else in the way.
+#[cfg(not(feature = "conformance-breakage"))]
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one dead mount goes through every refusal, so each shows that the one before changed nothing"
+)]
+fn daemon_linux_umount_leaves_a_mount_that_it_cannot_prove() {
+    const NOT_THE_RECORDED: &str = "this mount is not the one that gran mount recorded here";
+    const NO_RECORD: &str = "gran mount left no usable record for this mount";
+    if !require_root("daemon_linux_umount_leaves_a_mount_that_it_cannot_prove") {
+        return;
+    }
+    let scratch = MountScratchDir::new();
+    let runtime = http_fixture::loopback_runtime();
+    let _server = configured_mount_peer(&runtime, &scratch.0, Arc::default());
+    let files = ControlFiles::new(&scratch.0.join("docs"), 0);
+    let [lock, _, record] = &files.0;
+    let mut mounted = start_configured_mount(&scratch.0, "docs", 1);
+    let target = mounted.target.clone();
+
+    // Stopped but alive: it answers nothing, and its lock says that it lives.
+    let pid = mounted.child.as_ref().unwrap().0.id();
+    send_signal("STOP", pid);
+    let started = std::time::Instant::now();
+    let stderr = assert_umount_refuses(
+        0,
+        &target,
+        "the serving process still runs but does not answer",
+    );
+    let again = shell_word(target.as_os_str()).unwrap();
+    assert!(
+        stderr.contains(&format!("then run `gran umount {again}`\n")),
+        "{stderr}"
+    );
+    assert!(started.elapsed() < HANG);
+
+    send_signal("CONT", pid);
+    let in_use = std::fs::File::open(target.join("release")).unwrap();
+    kill_server(&mut mounted);
+    let stderr = assert_umount_refuses(
+        0,
+        &target,
+        "An open file or another mount can be in the way",
+    );
+    // The command went as far as the call that the open file refuses, and one
+    // more such call is refused too.
+    assert!(stderr.contains("umount2 failed: EBUSY"), "{stderr}");
+    assert_eq!(expire_once(&target), Some(libc::EBUSY));
+    drop(in_use);
+
+    let saved = std::fs::read(record).unwrap();
+    let text = String::from_utf8(saved.clone()).unwrap();
+    let mark = text
+        .lines()
+        .find_map(|line| line.strip_prefix("mark="))
+        .unwrap();
+    let boot = text.lines().nth(1).unwrap();
+    let mut cases = 0;
+    for changed in [
+        text.replace(mark, "1073741824"),
+        text.replace(boot, "boot=00000000-0000-0000-0000-000000000000"),
+        text.replace("example.com/docs", "example.com/tools"),
+        text.replace("user=0", "user=1"),
+        text.get(..text.len() - 1).unwrap().to_owned(),
+        format!("{text}\n"),
+        String::new(),
+    ] {
+        assert_ne!(changed, text);
+        std::fs::write(record, changed).unwrap();
+        assert_umount_refuses(0, &target, NOT_THE_RECORDED);
+        cases += 1;
+    }
+    assert_eq!(cases, 7);
+    std::fs::write(record, &saved).unwrap();
+
+    std::fs::set_permissions(record, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_umount_refuses(0, &target, NO_RECORD);
+    std::fs::set_permissions(record, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::os::unix::fs::chown(record, Some(1), None).unwrap();
+    assert_umount_refuses(0, &target, NO_RECORD);
+    std::os::unix::fs::chown(record, Some(0), None).unwrap();
+
+    // Without the record as after a kill between the mount and the record.
+    let aside = scratch.0.join("aside");
+    for file in [record, lock] {
+        std::fs::copy(file, &aside).unwrap();
+        std::fs::remove_file(file).unwrap();
+        assert_umount_refuses(0, &target, NO_RECORD);
+        std::os::unix::fs::symlink(&aside, file).unwrap();
+        assert_umount_refuses(0, &target, NO_RECORD);
+        std::fs::remove_file(file).unwrap();
+        std::fs::copy(&aside, file).unwrap();
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let held = std::fs::File::open(lock).unwrap();
+    held.lock().unwrap();
+    assert_umount_refuses(0, &target, "or another gran umount is at work here");
+    drop(held);
+
+    // On top: a GranaryFS source, so that only the number of mounts refuses it.
+    run_mount_tool(
+        "mount",
+        &[OsStr::new("--bind"), target.as_os_str(), target.as_os_str()],
+    );
+    assert_umount_refuses(0, &target, "exactly one GranaryFS mount row");
+    run_mount_tool("umount", &[target.as_os_str()]);
+    mount_tmpfs("tmpfs", &target);
+    assert_refused(0, &target, "a mount that is not GranaryFS's");
+    run_mount_tool("umount", &[target.as_os_str()]);
+
+    // A foreign mount takes the place while the record is still there.
+    run_mount_tool("umount", &[target.as_os_str()]);
+    let mut cases = 0;
+    for (marked, expired) in [(false, false), (true, false), (true, true)] {
+        let mut config = granary_fuse::session_config_with_source(false, "example.com/docs");
+        if marked {
+            let mark = granary_fuse::MountMark::draw(
+                &mut granary_net::secure_random::OsSecureRandom::new(),
+            )
+            .unwrap();
+            config.mount_options.push(mark.mount_option());
+        }
+        let foreign = granary_fuse::spawn_session(
+            empty_mount_snapshot(true, 0).unwrap(),
+            LiveBackend::default(),
+            1,
+            granary_fuse::MountWritability::ReadOnly,
+            &target,
+            &config,
+        )
+        .unwrap();
+        if expired {
+            assert_eq!(expire_once(&target), Some(libc::EAGAIN));
+        }
+        assert_umount_refuses(
+            0,
+            &target,
+            if marked {
+                NOT_THE_RECORDED
+            } else {
+                "this mount does not carry the mark of gran mount"
+            },
+        );
+        assert_eq!(std::fs::read(record).unwrap(), saved);
+        drop(foreign);
+        assert!(rows_at(&target).is_empty());
+        cases += 1;
+    }
+    assert_eq!(cases, 3);
+}
+
+/// Without its record a mount by name does not start, and none stays behind.
+#[cfg(not(feature = "conformance-breakage"))]
+#[test]
+fn daemon_linux_mount_by_name_needs_its_record() {
+    if !require_root("daemon_linux_mount_by_name_needs_its_record") {
+        return;
+    }
+    let scratch = MountScratchDir::new();
+    let runtime = http_fixture::loopback_runtime();
+    let _server = configured_mount_peer(&runtime, &scratch.0, Arc::default());
+    let target = scratch.0.join("docs");
+    std::fs::create_dir(&target).unwrap();
+    let files = ControlFiles::new(&target, 0);
+    let [lock, _, record] = &files.0;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(lock.parent().unwrap())
+        .unwrap();
+    // A directory in place of the file that the record is staged in.
+    let staged = record.with_extension("mount.new");
+    std::fs::create_dir(&staged).unwrap();
+    let output = configured_mount_command(&scratch.0, "docs", 1).output();
+    std::fs::remove_dir(&staged).unwrap();
+    let output = output.unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("gran mount: the record for gran umount cannot be saved: ")
+            && !stderr.contains(&left_mount_diagnostic(&target)),
+        "{stderr}"
+    );
+    assert!(rows_at(&target).is_empty());
+
+    // The lock comes before the mount.
+    let held = std::fs::File::open(lock).unwrap();
+    held.lock().unwrap();
+    let output = configured_mount_command(&scratch.0, "docs", 1)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("control endpoint is locked by another daemon"),
+        "{stderr}"
+    );
+    assert!(rows_at(&target).is_empty() && !record.exists());
+}
+
+/// A user other than root removes their own dead mount through `fusermount`,
+/// and root does not remove it for them.
+#[cfg(not(feature = "conformance-breakage"))]
+#[test]
+fn daemon_linux_umount_removes_a_dead_mount_of_another_user() {
+    // fusermount wants a user name. Every system has one for this ID, and no other test uses it.
+    const OWNER: u32 = 1;
+    if !require_root("daemon_linux_umount_removes_a_dead_mount_of_another_user") {
+        return;
+    }
+    let scratch = MountScratchDir::new();
+    let runtime = http_fixture::loopback_runtime();
+    let _server = configured_mount_peer(&runtime, &scratch.0, Arc::default());
+    std::fs::set_permissions(&scratch.0, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let target = scratch.0.join("docs");
+    for owned in [&target, &scratch.0.join("cache")] {
+        std::fs::create_dir(owned).unwrap();
+        std::os::unix::fs::chown(owned, Some(OWNER), Some(OWNER)).unwrap();
+    }
+    let user_runtime = UserRuntime::new(OWNER);
+    let files = ControlFiles::new(&target, OWNER);
+    let [_, _, record] = &files.0;
+    let start = || {
+        let mut command = configured_mount_command(&scratch.0, "docs", 1);
+        command
+            .uid(OWNER)
+            .gid(OWNER)
+            .env("HOME", scratch.0.join("cache"));
+        spawn_configured_mount(command, target.clone(), OWNER)
+    };
+    let mut mounted = start();
+    let in_use = OwnedChild(
+        std::process::Command::new("sleep")
+            .arg("300")
+            .stdin(std::process::Stdio::null())
+            .uid(OWNER)
+            .gid(OWNER)
+            .current_dir(&target)
+            .spawn()
+            .unwrap(),
+    );
+    kill_server(&mut mounted);
+    assert_umount_refuses(0, &target, "mount belongs to another uid");
+
+    let refused = |reason: &str| {
+        assert_umount_refuses(OWNER, &target, reason);
+    };
+    refused("An open file or another mount can be in the way");
+    drop(in_use);
+
+    // An unused mount on top, which fusermount would remove instead.
+    mount_tmpfs("tmpfs", &target);
+    assert_refused(OWNER, &target, "a mount that is not GranaryFS's");
+    run_mount_tool("umount", &[target.as_os_str()]);
+
+    // The last logout removes the runtime directory of a user.
+    let away = RenamedAway::new(&user_runtime.path);
+    refused("gran mount left no usable record for this mount");
+    away.restore();
+
+    let saved = std::fs::read(record).unwrap();
+    std::fs::write(record, b"").unwrap();
+    refused("this mount is not the one that gran mount recorded here");
+    std::fs::write(record, saved).unwrap();
+
+    let stderr = umount_ending_with_1(umount_as(OWNER, &target));
+    assert!(stderr.contains(DETACHED_WITHOUT_OUTCOME), "{stderr}");
+    assert!(rows_at(&target).is_empty() && !record.exists());
+}
+
+/// Moves a directory aside until [`Self::restore`], or until a failed assertion.
+#[cfg(not(feature = "conformance-breakage"))]
+struct RenamedAway {
+    path: PathBuf,
+    aside: PathBuf,
+}
+#[cfg(not(feature = "conformance-breakage"))]
+impl RenamedAway {
+    fn new(path: &Path) -> Self {
+        let aside = path.with_extension("gone");
+        std::fs::rename(path, &aside).unwrap();
+        Self {
+            path: path.to_owned(),
+            aside,
+        }
+    }
+
+    fn restore(self) {
+        std::fs::rename(&self.aside, &self.path).unwrap();
+    }
+}
+#[cfg(not(feature = "conformance-breakage"))]
+impl Drop for RenamedAway {
+    fn drop(&mut self) {
+        // Nothing is there any more after `restore`.
+        let _ = std::fs::rename(&self.aside, &self.path);
+    }
+}
+
+/// Mounts the new folder `name` of a test on itself with this propagation, so
+/// that mounts inside do not reach the other mounts of the machine.
+#[cfg(not(feature = "conformance-breakage"))]
+fn folder_mount(base: &Path, name: &str, propagation: &str) -> MountedChild {
+    let folder = base.join(name);
+    std::fs::create_dir(&folder).unwrap();
+    let mounted = MountedChild {
+        child: None,
+        target: folder.clone(),
+    };
+    let folder = folder.as_os_str();
+    run_mount_tool("mount", &[OsStr::new("--bind"), folder, folder]);
+    // A bind mount joins the peers of the mount that it comes from.
+    for propagation in ["--make-private", propagation] {
+        run_mount_tool("mount", &[OsStr::new(propagation), folder]);
+    }
+    mounted
+}
+
+/// The record names the namespace of the service, so the host refuses a mount
+/// that only reached it from there.
+#[cfg(not(feature = "conformance-breakage"))]
+#[test]
+fn daemon_linux_umount_leaves_a_dead_mount_of_another_namespace() {
+    if !require_root("daemon_linux_umount_leaves_a_dead_mount_of_another_namespace") {
+        return;
+    }
+    let scratch = MountScratchDir::new();
+    let runtime = http_fixture::loopback_runtime();
+    let _server = configured_mount_peer(&runtime, &scratch.0, Arc::default());
+    // A shared folder of its own passes mounts on between the two namespaces.
+    let shared = folder_mount(&scratch.0, "shared", "--make-shared");
+    let target = shared.target.join("docs");
+    std::fs::create_dir(&target).unwrap();
+    let configured = configured_mount_command(&scratch.0, "docs", 1);
+    let mut command = std::process::Command::new("unshare");
+    command
+        .args(["--mount", "--propagation", "unchanged"])
+        .arg(std::env::current_exe().unwrap())
+        .args(configured.get_args())
+        .envs(
+            configured
+                .get_envs()
+                .filter_map(|(name, value)| Some((name, value?))),
+        )
+        .env("GRANARY_TEST_CONFIGURED_TARGET", &target);
+    // Dropped after the service, which can still write its files.
+    let files;
+    let mut mounted = MountedChild {
+        child: Some(OwnedChild(command.spawn().unwrap())),
+        target: target.clone(),
+    };
+    // `unshare` becomes the serving process after it has entered the namespace.
+    let host = mount_table::mount_namespace().unwrap();
+    let namespace = format!("/proc/{}/ns/mnt", mounted.child.as_ref().unwrap().0.id());
+    let started = std::time::Instant::now();
+    let mut waits = |what: &str| {
+        let status = mounted.child.as_mut().unwrap().0.try_wait().unwrap();
+        assert!(status.is_none(), "the service ended: {status:?}");
+        assert!(started.elapsed() < HANG, "{what}");
+        pause(std::time::Duration::from_millis(10));
+    };
+    let service = loop {
+        let service = std::fs::metadata(&namespace).unwrap();
+        let service = (service.dev(), service.ino());
+        if service != host {
+            break service;
+        }
+        waits("the service entered no namespace");
+    };
+    files = ControlFiles::in_namespace(&target, 0, service);
+    while !files.0[2].exists() {
+        waits("the service saved no record");
+    }
+    kill_server(&mut mounted);
+    assert_umount_refuses(
+        0,
+        &target,
+        "gran mount left no usable record for this mount",
+    );
+    assert!(files.0[2].exists(), "the record of the service stays");
+}
+
+/// The control thread can fail while the mount serves on. Its lock then shows
+/// that the mount is alive.
+#[cfg(not(feature = "conformance-breakage"))]
+#[test]
+fn daemon_linux_umount_leaves_a_mount_that_lost_its_control_thread() {
+    if !require_root("daemon_linux_umount_leaves_a_mount_that_lost_its_control_thread") {
+        return;
+    }
+    let scratch = MountScratchDir::new();
+    let runtime = http_fixture::loopback_runtime();
+    let _server = configured_mount_peer(&runtime, &scratch.0, Arc::default());
+    let target = scratch.0.join("docs");
+    std::fs::create_dir(&target).unwrap();
+    let files = ControlFiles::new(&target, 0);
+    let [lock, socket, record] = &files.0;
+    let breaks = scratch.0.join("breaks");
+    let mut command = configured_mount_command(&scratch.0, "docs", 1);
+    command.env(CONTROL_BREAKS, &breaks);
+    let mut mounted = spawn_configured_mount(command, target.clone(), 0);
+    std::fs::write(&breaks, b"").unwrap();
+    let started = std::time::Instant::now();
+    while socket.exists() {
+        assert!(started.elapsed() < HANG, "the control thread did not end");
+        pause(std::time::Duration::from_millis(10));
+    }
+    assert_umount_refuses(
+        0,
+        &target,
+        "the serving process still runs but does not answer",
+    );
+    assert!(record.exists());
+    assert_eq!(std::fs::read(target.join("release")).unwrap(), b"manual");
+
+    // It still ends with its mount, and removes its record under its own lock.
+    run_mount_tool("umount", &[target.as_os_str()]);
+    let status = mounted.child.take().unwrap().wait();
+    assert!(status.success(), "{status}");
+    assert!(rows_at(&target).is_empty() && !record.exists());
+    assert!(std::fs::File::open(lock).unwrap().try_lock().is_ok());
+}
+
+/// A mount that a second one of the same user has replaced, and one that was
+/// moved, are not the mount that the command found first.
+#[cfg(not(feature = "conformance-breakage"))]
+#[test]
+fn daemon_linux_umount_keeps_to_the_mount_that_it_found_first() {
+    use dead_mount::{Failure, Removal, remove};
+    if !require_root("daemon_linux_umount_keeps_to_the_mount_that_it_found_first") {
+        return;
+    }
+    let scratch = MountScratchDir::new();
+    let runtime = http_fixture::loopback_runtime();
+    let _server = configured_mount_peer(&runtime, &scratch.0, Arc::default());
+    // A mount can only be moved out of a private one.
+    let private = folder_mount(&scratch.0, "private", "--make-private");
+    let [target, moved, copy] = ["docs", "moved", "copy"].map(|name| {
+        let path = private.target.join(name);
+        std::fs::create_dir(&path).unwrap();
+        path
+    });
+    let files = ControlFiles::new(&target, 0);
+    let record = &files.0[2];
+    let start = || {
+        let mut command = configured_mount_command(&scratch.0, "docs", 1);
+        command.env("GRANARY_TEST_CONFIGURED_TARGET", &target);
+        spawn_configured_mount(command, target.clone(), 0)
+    };
+    let seen = || mount_table::control_mounts(&target).unwrap()[0];
+
+    let mut first = start();
+    let first_seen = seen();
+    kill_server(&mut first);
+    run_mount_tool("umount", &[target.as_os_str()]);
+    assert_eq!(remove(&target, &first_seen), Ok(Removal::AlreadyGone));
+    let mut second = start();
+    let second_seen = seen();
+    kill_server(&mut second);
+    let rows = rows_at(&target);
+    assert_eq!(
+        remove(&target, &first_seen),
+        Err(Failure::NothingUnmounted(
+            "refusing: another mount took the place of the one that this command found first"
+                .to_owned()
+        ))
+    );
+    assert_eq!(rows_at(&target), rows);
+
+    let move_mount = |from: &Path, to: &Path| {
+        run_mount_tool(
+            "mount",
+            &[OsStr::new("--move"), from.as_os_str(), to.as_os_str()],
+        );
+    };
+    move_mount(&target, &moved);
+    assert_eq!(
+        remove(&target, &second_seen),
+        Err(Failure::NothingUnmounted(
+            "refusing: the mount was moved and is now at another path".to_owned()
+        ))
+    );
+    assert!(record.exists(), "a moved mount keeps its record");
+    move_mount(&moved, &target);
+
+    // The same mount at a second path keeps its record too.
+    let third = {
+        assert_eq!(remove(&target, &second_seen), Ok(Removal::Detached));
+        assert!(!record.exists() && rows_at(&target).is_empty());
+        let mut third = start();
+        run_mount_tool(
+            "mount",
+            &[OsStr::new("--bind"), target.as_os_str(), copy.as_os_str()],
+        );
+        kill_server(&mut third);
+        third
+    };
+    let stderr = umount_ending_with_1(umount_as(0, &third.target));
+    assert!(
+        stderr.contains(
+            "an unmount at this path succeeded, and the recorded mount is listed at another path"
+        ),
+        "{stderr}"
+    );
+    assert!(rows_at(&target).is_empty() && record.exists());
+    assert_eq!(rows_at(&copy).len(), 1);
+}
+
+/// A real kill between the mount and its record, and a mount that covers a new
+/// one in the same moment.
+#[cfg(not(feature = "conformance-breakage"))]
+#[test]
+fn daemon_linux_a_start_that_ends_before_its_record_leaves_other_mounts_alone() {
+    if !require_root("daemon_linux_a_start_that_ends_before_its_record_leaves_other_mounts_alone") {
+        return;
+    }
+    let scratch = MountScratchDir::new();
+    let runtime = http_fixture::loopback_runtime();
+    let _server = configured_mount_peer(&runtime, &scratch.0, Arc::default());
+    let target = scratch.0.join("docs");
+    std::fs::create_dir(&target).unwrap();
+    let files = ControlFiles::new(&target, 0);
+    let record = &files.0[2];
+    let log = scratch.0.join("log");
+    let start = |name: &str| {
+        let reached = scratch.0.join(name);
+        let mut command = configured_mount_command(&scratch.0, "docs", 1);
+        command
+            .env(RECORD_BARRIER, &reached)
+            .stderr(std::fs::File::create(&log).unwrap());
+        let mut mounted = MountedChild {
+            child: Some(OwnedChild(command.spawn().unwrap())),
+            target: target.clone(),
+        };
+        wait_owner_ready(mounted.child.as_mut().unwrap(), &reached);
+        assert!(rows_at(&target).len() == 1 && !record.exists());
+        (mounted, reached.with_extension("go"))
+    };
+
+    let (mut mounted, _) = start("killed");
+    // Not ready before its record, so it accepts no request to stop.
+    let stderr = assert_umount_refuses(0, &target, "refusing: expected control Hello");
+    assert!(
+        stderr.contains("the serving process still runs but does not answer"),
+        "{stderr}"
+    );
+    kill_server(&mut mounted);
+    assert!(!record.exists());
+    assert_umount_refuses(
+        0,
+        &target,
+        "gran mount left no usable record for this mount",
+    );
+    drop(mounted);
+    assert!(rows_at(&target).is_empty());
+
+    let (mut mounted, go) = start("covered");
+    mount_tmpfs("tmpfs", &target);
+    let covered = rows_at(&target);
+    std::fs::write(go, b"").unwrap();
+    assert!(!mounted.child.take().unwrap().wait().success());
+    let stderr = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        stderr.contains(
+            "gran mount: the record for gran umount cannot be saved: refusing: the target \
+             carries a mount that is not GranaryFS's\n"
+        ) && stderr.contains(&left_mount_diagnostic(&target)),
+        "{stderr}"
+    );
+    assert_eq!(covered.len(), 2);
+    assert_eq!(rows_at(&target), covered, "neither mount was removed");
+    run_mount_tool("umount", &[target.as_os_str()]);
+}
+
+/// A mount inside a dead mount keeps it in place.
+#[cfg(not(feature = "conformance-breakage"))]
+#[test]
+fn daemon_linux_umount_leaves_a_dead_mount_with_a_mount_inside() {
+    if !require_root("daemon_linux_umount_leaves_a_dead_mount_with_a_mount_inside") {
+        return;
+    }
+    let scratch = MountScratchDir::new();
+    let runtime = http_fixture::loopback_runtime();
+    let _server = configured_mount_peer(&runtime, &scratch.0, Arc::default());
+    let _files = ControlFiles::new(&scratch.0.join("docs"), 0);
+    let mut mounted = start_configured_mount(&scratch.0, "docs", 1);
+    let inside = mounted.target.join("release");
+    run_mount_tool(
+        "mount",
+        &[
+            OsStr::new("--bind"),
+            scratch.0.join("source/release").as_os_str(),
+            inside.as_os_str(),
+        ],
+    );
+    kill_server(&mut mounted);
+    assert_umount_refuses(
+        0,
+        &mounted.target,
+        "another mount is on top of this one or inside it",
+    );
+    assert_eq!(rows_at(&inside).len(), 1);
+}
+
+/// The connection to a daemon can end at any point of the exchange. Once its
+/// lock is free, the mount is dead all the same.
+#[cfg(not(feature = "conformance-breakage"))]
+#[test]
+fn daemon_linux_umount_goes_on_after_a_lost_connection() {
+    use granary_core::mount_control::{Hello, Message, Mode};
+    use std::io::Write as _;
+    if !require_root("daemon_linux_umount_goes_on_after_a_lost_connection") {
+        return;
+    }
+    let scratch = MountScratchDir::new();
+    let runtime = http_fixture::loopback_runtime();
+    let _server = configured_mount_peer(&runtime, &scratch.0, Arc::default());
+    let target = scratch.0.join("docs");
+    std::fs::create_dir(&target).unwrap();
+    let files = ControlFiles::new(&target, 0);
+    let [_, socket, record] = &files.0;
+    let mut cases = 0;
+    for asked_to_stop in [false, true] {
+        let mut mounted = spawn_configured_mount(
+            configured_mount_command(&scratch.0, "docs", 1),
+            target.clone(),
+            0,
+        );
+        let key = mount_table::control_mounts(&target).unwrap()[0].key;
+        kill_server(&mut mounted);
+        // In place of the daemon, for the part of the exchange before its end.
+        std::fs::remove_file(socket).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+        std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let daemon = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            if !asked_to_stop {
+                return None;
+            }
+            let hello = Message::Hello(Hello {
+                instance: [7; 16],
+                key,
+                mode: Mode::ReadOnly,
+            });
+            stream.write_all(&control::test_frame(&hello)).unwrap();
+            Some(receive_message(&mut stream))
+        });
+        let stderr = umount_ending_with_1(umount_as(0, &target));
+        assert_eq!(
+            daemon.join().unwrap(),
+            asked_to_stop.then_some(Message::Stop {
+                instance: [7; 16],
+                key
+            })
+        );
+        assert!(stderr.contains(DETACHED_WITHOUT_OUTCOME), "{stderr}");
+        assert!(rows_at(&target).is_empty() && !record.exists());
+        cases += 1;
+    }
+    assert_eq!(cases, 2);
+}
+
 /// Exercises util-linux argument translation with a helper only this test sees in /sbin.
 #[cfg(not(feature = "conformance-breakage"))]
 #[test]
-#[ignore = "requires root, /dev/fuse, util-linux mount and unshare"]
 #[expect(
     clippy::too_many_lines,
     reason = "the same private mount helper must serve both working-directory cases"
 )]
 fn daemon_linux_mount_gran_by_name() {
-    assert!(require_root("daemon_linux_mount_gran_by_name"));
+    if !require_root("daemon_linux_mount_gran_by_name") {
+        return;
+    }
     let test = "attach::tests::daemon_linux::daemon_linux_mount_gran_by_name";
     let helpers = std::env::var_os("GRANARY_TEST_MOUNT_GRAN_PRIVATE");
     let Some(helpers) = helpers else {
@@ -3203,7 +4189,7 @@ exec "$GRANARY_TEST_BINARY" --ignored --exact attach::tests::daemon_linux::daemo
             ])
             .arg(&helpers)
             .arg(&binary)
-            .args(["--ignored", "--exact", test, "--nocapture"])
+            .args(["--exact", test, "--nocapture"])
             .env("GRANARY_TEST_MOUNT_GRAN_PRIVATE", &helpers)
             .env("GRANARY_TEST_BINARY", &binary)
             .status()
@@ -3224,6 +4210,7 @@ exec "$GRANARY_TEST_BINARY" --ignored --exact attach::tests::daemon_linux::daemo
     let _server = configured_mount_peer(&runtime, &scratch.0, Arc::default());
     let target = scratch.0.join("mounted");
     std::fs::create_dir(&target).unwrap();
+    let _files = ControlFiles::new(&target, 0);
     let launch = |dir: &Path, capture: &Path| {
         let mut command = std::process::Command::new("mount");
         command
@@ -3242,11 +4229,7 @@ exec "$GRANARY_TEST_BINARY" --ignored --exact attach::tests::daemon_linux::daemo
         command
     };
     let capture = scratch.0.join("helper-argv");
-    let mut normal = MountedChild {
-        child: Some(OwnedChild(launch(&scratch.0, &capture).spawn().unwrap())),
-        target: target.clone(),
-    };
-    wait_configured_mount_ready(&mut normal);
+    let mut normal = spawn_configured_mount(launch(&scratch.0, &capture), target.clone(), 0);
     assert!(
         std::fs::read(&capture)
             .unwrap()
@@ -3266,6 +4249,17 @@ exec "$GRANARY_TEST_BINARY" --ignored --exact attach::tests::daemon_linux::daemo
     assert_eq!(cmd_umount_linux(&target, 0), MountOutcome::Clean);
     assert!(normal.child.as_mut().unwrap().wait().success());
 
+    // The same evidence after a kill of the helper, which `mount` waits for.
+    let mut killed = spawn_configured_mount(launch(&scratch.0, &capture), target.clone(), 0);
+    let child = killed.child.as_mut().unwrap();
+    let mount = child.0.id();
+    let helper = std::fs::read_to_string(format!("/proc/{mount}/task/{mount}/children")).unwrap();
+    send_signal("KILL", helper.trim().parse().unwrap());
+    assert!(!child.wait().success());
+    assert_eq!(rows_at(&target).len(), 1);
+    assert_eq!(cmd_umount_linux(&target, 0), MountOutcome::RuntimeFailure);
+    assert!(rows_at(&target).is_empty());
+
     let containing = scratch.0.join("containing");
     std::fs::create_dir_all(containing.join("example.com/tools")).unwrap();
     let capture = scratch.0.join("containing-argv");
@@ -3283,7 +4277,7 @@ exec "$GRANARY_TEST_BINARY" --ignored --exact attach::tests::daemon_linux::daemo
     // still mount, while versions that canonicalize it must get the refusal.
     let args = std::fs::read(&capture).unwrap();
     if args.starts_with(b"example.com/tools\0") {
-        wait_configured_mount_ready(&mut from_containing);
+        wait_configured_mount_ready(&mut from_containing, 0);
         assert_eq!(std::fs::read(target.join("release")).unwrap(), b"new tools");
         assert_eq!(cmd_umount_linux(&target, 0), MountOutcome::Clean);
         assert!(from_containing.child.as_mut().unwrap().wait().success());
@@ -3366,12 +4360,15 @@ fn daemon_linux_a_panic_on_any_worker_ends_the_mount() {
         (PanicsOn::First, false),
         (PanicsOn::Later, true),
     ] {
+        let files;
         let ReadDaemon {
             daemon,
             identity,
             notices,
             endings,
         } = Daemon::start_read_only(Some(worker));
+        files = ControlFiles::new(&daemon.mountpoint, 0);
+        let lock = std::fs::File::open(&files.0[0]).unwrap();
         let descriptor = held.then(|| {
             let (opened, root) = std::sync::mpsc::channel();
             let target = daemon.mountpoint.clone();
@@ -3396,6 +4393,8 @@ fn daemon_linux_a_panic_on_any_worker_ends_the_mount() {
         }
         let outcome = daemon.exited();
         let listed = identity.listed().unwrap();
+        // `run` returned at the panic, and other workers could still serve.
+        assert!(lock.try_lock().is_err());
         drop(descriptor);
         for _ in 0..READ_ONLY_WORKERS {
             let read = reads.recv_timeout(HANG).expect("reader did not exit");

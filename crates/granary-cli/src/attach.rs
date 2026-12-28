@@ -23,13 +23,15 @@
 //! `NoPinsRemedy::MountHasNoSecondRoute`.
 //! In the crate root, `cmd_mount_gran` forwards to `cmd_mount_gran_with_support`.
 //! That dispatch writes the `mount.gran` usage diagnostic on parse failure.
-// @file-disposition-lines: 5495
-// @file-disposition: SPLIT — The kernel's mount table is a second subject and lives in attach/mount_table.rs, whose one production reach back into this file is MountPreflightError. WHAT REMAINS THE SUBJECT HERE is the attachment LIFECYCLE — parsing, preflight, attachment, shutdown and detachment, whose ORDERING decides whether an attachment is stranded, an unrelated filesystem is detached, or shutdown is misreported. The mount_table child holds the OBSERVATION and this file holds the POLICY: TargetRows reports what the kernel's rows say, and umount_preflight_verdict and umount_postcheck_verdict decide what that permits, deliberately disagreeing about AllGran. The stop_signals child owns SIGHUP, SIGINT and SIGTERM from the start of the command, says which coordinator gets them, and lets a SIGINT or SIGTERM end a wait for a mount helper that hangs. The control child owns endpoint custody, authenticated wire exchange and bounded result delivery. This file owns control startup, coordinator ordering, outcome classification and command policy. The evidence functions live in the children and their callers, which fix the ordering, stay in this file. check-file-dispositions.sh reads this directive at EVERY size, and the line-count assertion above is the half it can check; the subject sentences here are maintained by hand, because whether they are true is not a machine question.
+// @file-disposition-lines: 5697
+// @file-disposition: SPLIT — The kernel's mount table is a second subject and lives in attach/mount_table.rs, whose one production reach back into this file is MountPreflightError. WHAT REMAINS THE SUBJECT HERE is the attachment LIFECYCLE — parsing, preflight, attachment, shutdown and detachment, whose ORDERING decides whether an attachment is stranded, an unrelated filesystem is detached, or shutdown is misreported. The mount_table child holds the OBSERVATION and this file holds the POLICY: TargetRows reports what the kernel's rows say, and umount_preflight_verdict and umount_postcheck_verdict decide what that permits, deliberately disagreeing about AllGran. The stop_signals child owns SIGHUP, SIGINT and SIGTERM from the start of the command, says which coordinator gets them, and lets a SIGINT or SIGTERM end a wait for a mount helper that hangs. The control child owns endpoint custody, the saved record of a mount by name, authenticated wire exchange and bounded result delivery. The dead_mount child owns the evidence on which gran umount removes a mount by name whose serving process has ended. This file owns control startup, coordinator ordering, outcome classification and command policy. The evidence functions live in the children and their callers, which fix the ordering, stay in this file. check-file-dispositions.sh reads this directive at EVERY size, and the line-count assertion above is the half it can check; the subject sentences here are maintained by hand, because whether they are true is not a machine question.
 
 use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 #[cfg(any(test, all(target_os = "linux", feature = "conformance-breakage")))]
 use std::io::Write;
+#[cfg(any(test, target_os = "linux"))]
+use std::mem::ManuallyDrop;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
@@ -64,6 +66,8 @@ use crate::{
 
 #[cfg(any(test, target_os = "linux"))]
 mod control;
+#[cfg(target_os = "linux")]
+mod dead_mount;
 mod metrics_export;
 mod mount_table;
 #[cfg(target_os = "linux")]
@@ -158,8 +162,10 @@ pub(crate) const MOUNT_HELP: &str = "gran mount <organization>/<volume> [mountpo
      \x20        Other users name a mountpoint and default to granary/<organization>/<volume>\n\
      \x20        under absolute XDG_CACHE_HOME, or under HOME/.cache. Create the mountpoint\n\
      \x20        first. Use findmnt to distinguish mounts by path and user_id= in OPTIONS.\n\
-     \x20        After a crash, an administrator checks that the process has ended and\n\
-     \x20        confirms the mount with\n\
+     \x20        After a crash, gran umount removes the mount if its process has ended, the\n\
+     \x20        record that gran mount saved belongs to it, and nothing uses it. If it\n\
+     \x20        refuses, an administrator checks that the process has ended, confirms the\n\
+     \x20        mount with\n\
      \x20        findmnt -rn -o SOURCE,FSTYPE,OPTIONS --mountpoint /gran/example.com/tools\n\
      \x20        and removes it with umount -- /gran/example.com/tools.\n\
      \x20        A read-only mount keeps its startup publication. --seq N selects N and\n\
@@ -2005,7 +2011,7 @@ fn control_mount_key(
 fn report_control_error(kind: std::io::ErrorKind, fatal: bool) {
     if fatal {
         crate::terminal::write_line(format_args!(
-            "gran mount: control service failed ({kind:?}); owner umount falls back to detach with unknown shutdown outcome; the mount and signal path remain available"
+            "gran mount: control service failed ({kind:?}); gran umount can no longer request a shutdown; the mount and signal path remain available"
         ));
     } else {
         crate::terminal::write_line(format_args!(
@@ -2117,6 +2123,19 @@ fn session_verdict(
         _ => report_error(),
     }
     SessionVerdict::Joined(end)
+}
+
+/// Drops `held` if the session ended clean, and otherwise keeps it to the end of
+/// the process: `run` returns at the first worker that panicked or did not start,
+/// and a session that was not joined can still serve.
+#[cfg(any(test, target_os = "linux"))]
+fn release_after<T>(held: ManuallyDrop<T>, session: &SessionVerdict) {
+    if matches!(
+        session,
+        SessionVerdict::Joined(granary_fuse::SessionEnd::Clean)
+    ) {
+        drop(ManuallyDrop::into_inner(held));
+    }
 }
 
 /// Reports any refusal and adds recovery steps only when absence is unconfirmed.
@@ -4273,8 +4292,9 @@ pub(crate) fn cmd_mount(
 /// Ask the owner daemon for its settled shutdown, session and cache result.
 /// For mounts with source `gran`, root crossing uids detaches only, and
 /// a verified pre-Stop absent/refused endpoint permits emergency detach.
-/// Mounts by name require the serving process.
-/// A lost receipt after Stop never authorizes another detach or connection.
+/// For these, a lost receipt after Stop never authorizes another detach or
+/// connection. For a mount by name, `dead_mount::remove` runs after any missing
+/// answer, also after Stop, and decides on the evidence that it checks.
 ///
 /// The caller supplies a nonblocking reporting sink in production; tests inject
 /// a sink to observe set-ID and non-Linux refusals. Credentials are sampled once.
@@ -4642,6 +4662,7 @@ fn cmd_umount_linux(mountpoint: &Path, admitted: u32) -> MountOutcome {
         Ok(mounts) => mounts,
         Err(error) => {
             crate::terminal::write_line(format_args!("gran umount: {error}"));
+            crate::terminal::write_line(format_args!("gran umount: {}", inspect_mounts(&real)));
             return MountOutcome::RuntimeFailure;
         }
     };
@@ -4667,8 +4688,12 @@ fn cmd_umount_linux(mountpoint: &Path, admitted: u32) -> MountOutcome {
         })
     };
     if observed.configured {
+        // No answer can also mean that the process ended during the exchange.
+        // Its lock decides, whatever was sent before.
         return attempt().unwrap_or_else(|_| {
-            crate::terminal::write_line(format_args!("{}", configured_unmount_guidance(&real)));
+            for line in dead_mount_report(&dead_mount::remove(&real, &observed), &real) {
+                crate::terminal::write_line(format_args!("{line}"));
+            }
             MountOutcome::RuntimeFailure
         });
     }
@@ -4679,18 +4704,77 @@ fn cmd_umount_linux(mountpoint: &Path, admitted: u32) -> MountOutcome {
     )
 }
 
-/// Explains how to inspect and remove a mount by name when its owner cannot stop it.
+/// Explains how to inspect and remove a mount by name that `gran umount` left alone.
 #[cfg(any(test, target_os = "linux"))]
 fn configured_unmount_guidance(mountpoint: &Path) -> String {
-    if let Some(path) = shell_word(mountpoint.as_os_str()) {
-        format!(
-            "gran umount: a mount by name requires a verified reply from its serving process. Check it with `findmnt -rn -o SOURCE,FSTYPE,OPTIONS --mountpoint {path}`. After confirming the serving process has ended and the only mount there is the one you intend to remove, an administrator can run `umount -- {path}`"
-        )
-    } else {
-        "gran umount: check this mountpoint with findmnt. After confirming the serving process has ended and the only mount there is the one you intend to remove, an administrator can remove it with umount"
-            .to_owned()
+    format!(
+        "gran umount: nothing was unmounted. {}",
+        manual_unmount(mountpoint)
+    )
+}
+
+/// The two commands with which an administrator checks and removes a mount by name.
+#[cfg(any(test, target_os = "linux"))]
+fn manual_unmount(mountpoint: &Path) -> String {
+    let remove = shell_word(mountpoint.as_os_str()).map_or_else(
+        || "remove it with umount".to_owned(),
+        |path| format!("run `umount -- {path}`"),
+    );
+    format!(
+        "{}. After confirming the serving process has ended and the only mount there is the one you intend to remove, an administrator can {remove}",
+        inspect_mounts(mountpoint)
+    )
+}
+
+/// The command that shows what is mounted at one path.
+#[cfg(any(test, target_os = "linux"))]
+fn inspect_mounts(mountpoint: &Path) -> String {
+    shell_word(mountpoint.as_os_str()).map_or_else(
+        || "Check this mountpoint with findmnt".to_owned(),
+        |path| {
+            format!(
+                "Check the mount with `findmnt -rn -o SOURCE,FSTYPE,OPTIONS --mountpoint {path}`"
+            )
+        },
+    )
+}
+
+/// What `gran umount` prints after it looked for a dead mount by name.
+#[cfg(target_os = "linux")]
+fn dead_mount_report(
+    result: &Result<dead_mount::Removal, dead_mount::Failure>,
+    mountpoint: &Path,
+) -> Vec<String> {
+    use dead_mount::{Failure, Removal};
+    match result {
+        Ok(Removal::Detached) => vec![DETACHED_WITHOUT_OUTCOME.to_owned()],
+        Ok(Removal::DetachedHere) => vec![
+            "gran umount: an unmount at this path succeeded, and the recorded mount is listed at another path; shutdown outcome unavailable".to_owned(),
+        ],
+        Ok(Removal::AlreadyGone) => {
+            vec!["gran umount: the mount is gone; shutdown outcome unavailable".to_owned()]
+        }
+        Err(Failure::NothingUnmounted(reason)) => vec![
+            format!("gran umount: {reason}"),
+            configured_unmount_guidance(mountpoint),
+        ],
+        Err(Failure::ResultUnknown(reason)) => vec![
+            format!("gran umount: {reason}"),
+            format!(
+                "gran umount: it is not known whether the mount was removed. {}",
+                manual_unmount(mountpoint)
+            ),
+        ],
+        Err(Failure::StillThere) => vec![format!(
+            "gran umount: an unmount at this path succeeded, but this mount is still there. Another mount was probably on top of it. {}",
+            manual_unmount(mountpoint)
+        )],
     }
 }
+
+/// Says that the serving process gave no result for a mount that was removed without it.
+#[cfg(any(test, target_os = "linux"))]
+const DETACHED_WITHOUT_OUTCOME: &str = "gran umount: detached; shutdown outcome unavailable";
 
 #[cfg(any(test, target_os = "linux"))]
 fn owner_umount(
@@ -4702,7 +4786,7 @@ fn owner_umount(
         Ok(outcome) => outcome,
         Err(error) if error.absent_before_stop => {
             if detach() == MountOutcome::Clean {
-                report("gran umount: detached; shutdown outcome unavailable");
+                report(DETACHED_WITHOUT_OUTCOME);
             }
             MountOutcome::RuntimeFailure
         }
@@ -5029,15 +5113,22 @@ impl<B: granary_fuse::MountBackend> granary_fuse::MountBackend for DaemonBackend
 #[cfg(target_os = "linux")]
 type DaemonStopping<'a> = (std::sync::Arc<dyn DaemonStop>, &'a Path);
 
-/// Unmounts a session that never entered its serving loop before dropping it.
+/// Unmounts a session that never entered its serving loop before dropping it,
+/// if its mount is on top at its path. `Session` itself unmounts by path only,
+/// also when its handshake fails inside `Session::new`, before this exists.
 #[cfg(target_os = "linux")]
-struct UnmountOnDrop<F: fuser::Filesystem>(Option<fuser::Session<F>>);
+struct UnmountOnDrop<F: fuser::Filesystem> {
+    session: Option<fuser::Session<F>>,
+    /// `None` if the mount could not be found at its path after it was made.
+    identity: Option<granary_fuse::MountIdentity>,
+    target: PathBuf,
+}
 
 #[cfg(target_os = "linux")]
 impl<F: fuser::Filesystem> UnmountOnDrop<F> {
     /// Takes the session with its mount slot intact.
     fn into_inner(mut self) -> Option<fuser::Session<F>> {
-        self.0.take()
+        self.session.take()
     }
 }
 
@@ -5045,7 +5136,16 @@ impl<F: fuser::Filesystem> UnmountOnDrop<F> {
 impl<F: fuser::Filesystem> Drop for UnmountOnDrop<F> {
     /// Gives the unmount its own wait before `Session` runs `destroy`.
     fn drop(&mut self) {
-        if let Some(session) = &mut self.0 {
+        let Some(mut session) = self.session.take() else {
+            return;
+        };
+        let on_top = self.identity.is_some_and(|identity| {
+            matches!(
+                identity.check_unmount_target(&self.target),
+                Ok(UnmountAction::Proceed)
+            )
+        });
+        if on_top {
             // This takes the same mount slot as SessionUnmounter. The session
             // drops with an empty slot, and its cache close has no helper wait.
             let result = {
@@ -5055,8 +5155,52 @@ impl<F: fuser::Filesystem> Drop for UnmountOnDrop<F> {
             if let Err(error) = result {
                 tracing::warn!(target: "fuser::session", "Failed to umount filesystem: {error}");
             }
+        } else {
+            // Its drop would unmount whatever is on top at the path now. The
+            // process ends after this and closes the connection.
+            std::mem::forget(session);
+        }
+        if !matches!(
+            self.identity.map(|identity| identity.listed()),
+            Some(Ok(false))
+        ) {
+            crate::terminal::write_line(format_args!("{}", left_mount_diagnostic(&self.target)));
         }
     }
+}
+
+/// Whether the mount shows the name of a configured volume as its source.
+#[cfg(target_os = "linux")]
+fn is_mount_by_name(config: &fuser::Config) -> bool {
+    !config
+        .mount_options
+        .contains(&fuser::MountOption::FSName("gran".to_owned()))
+}
+
+/// Saves what `gran umount` needs to recognize this mount after a crash.
+///
+/// # Errors
+/// Fails if `mounted` is not the only mount at `target`, or if the record
+/// cannot be written.
+#[cfg(target_os = "linux")]
+fn save_mount_record(
+    file: &control::MountRecordFile,
+    target: &Path,
+    mounted: granary_fuse::MountIdentity,
+) -> std::io::Result<()> {
+    let record = mount_table::mount_record(target, &mount_table::boot_id()?)?
+        .filter(|record| record.mount.identity == mounted)
+        .ok_or_else(|| std::io::Error::other("the mount table does not show this mount"))?;
+    file.write(&record.text)
+}
+
+/// Says that the mount of a failed start may still be there, and how to remove it.
+#[cfg(any(test, target_os = "linux"))]
+fn left_mount_diagnostic(target: &Path) -> String {
+    format!(
+        "gran mount: the mount of this failed start may still be there. {}",
+        manual_unmount(target)
+    )
 }
 
 /// The daemon body proper: build the channel and the adapter, point the
@@ -5233,14 +5377,25 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
     } else {
         None
     };
-    let Some((mut control, target)) = start_control(
+    // A worker can serve on after any unclear end, also after a panic in this
+    // function. So the lock stays held to the end of the process unless
+    // `release_after` frees it.
+    let Some((mut control, custody, target)) = start_control(
         &detach_target,
         |target| {
             control::Control::start(control_owner, target, control_mode, tx.clone())
-                .map(|control| (control, target))
+                .map(|(control, custody)| (control, ManuallyDrop::new(custody), target))
         },
         crate::terminal::write_line,
     ) else {
+        return MountOutcome::RuntimeFailure;
+    };
+    let Ok(mark) =
+        granary_fuse::MountMark::draw(&mut granary_net::secure_random::OsSecureRandom::new())
+    else {
+        crate::terminal::write_line(format_args!(
+            "gran mount: nothing was mounted, because no randomness was available"
+        ));
         return MountOutcome::RuntimeFailure;
     };
     // If the handshake after the mount fails, this call also runs the helper
@@ -5251,6 +5406,9 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
         if writability == granary_fuse::MountWritability::ReadOnly && stop.is_none() {
             config.n_threads = Some(READ_ONLY_WORKERS);
         }
+        // Every mount carries a mark, so the end of the session can tell this
+        // mount from a later one with the same device number.
+        config.mount_options.push(mark.mount_option());
         let _wait = stop_signals::HelperWait::start();
         fuser::Session::new(fs, mountpoint, &config)
     };
@@ -5279,18 +5437,46 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
     // workers return normally, no callback is still fetching. fuser offers
     // no hook for checking the path on its own unmount route.
     let mut unmounter = fuser_session.unmount_callable();
-    let fuser_session = UnmountOnDrop(Some(fuser_session));
     // Captured now, while the mount is fresh at the resolved path and before
     // the session serves, so that the end of the session can ask whether
     // THIS mount is still in the table wherever it has moved since. A failed
     // capture is kept as the error the end of the session will read: a
     // mount whose presence cannot be checked never classifies as gone.
-    let identity = capture_mount_identity(&detach_target);
+    let identity = capture_mount_identity(&detach_target).and_then(|identity| {
+        if identity.mark() == Some(mark) {
+            Ok(identity)
+        } else {
+            Err(std::io::Error::other("another mount is on top of this one"))
+        }
+    });
+    let fuser_session = UnmountOnDrop {
+        session: Some(fuser_session),
+        identity: identity.as_ref().ok().copied(),
+        target: target.to_owned(),
+    };
     let observed = mount_table::control_mounts(target);
     let Some(key) = control_mount_key(observed, control_owner, crate::terminal::write_line) else {
         return MountOutcome::RuntimeFailure;
     };
-    let (_support_service, support_presence) = if let Some(support) = support {
+    // Before the control service reports ready, so a mount that was ready has
+    // its record. A process that is killed before this leaves a mount that
+    // gran umount refuses.
+    let by_name = is_mount_by_name(config);
+    if by_name {
+        #[cfg(test)]
+        tests::before_mount_record();
+        let saved = match &identity {
+            Ok(mounted) => save_mount_record(&custody.record, target, *mounted),
+            Err(error) => Err(std::io::Error::other(error.to_string())),
+        };
+        if let Err(error) = saved {
+            crate::terminal::write_line(format_args!(
+                "gran mount: the record for gran umount cannot be saved: {error}"
+            ));
+            return MountOutcome::RuntimeFailure;
+        }
+    }
+    let (support_service, support_presence) = if let Some(support) = support {
         let Some((mountpoint, roots, endpoint)) = support_proof else {
             crate::terminal::write_line(format_args!("gran mount: support producer unavailable"));
             return MountOutcome::RuntimeFailure;
@@ -5442,7 +5628,7 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
     // `joined` is `None` when the daemon stopped waiting for its session
     // to end: the grace ran out with a descriptor or namespace copy still
     // held, or a signal ended the wait.
-    let connection_identity = identity.as_ref().ok().cloned();
+    let connection_identity = identity.as_ref().ok().copied();
     let final_listing = identity.and_then(|identity| identity.listed());
     let refusal = if coordinated.refused {
         coordinated.unmount.as_ref().err()
@@ -5450,6 +5636,7 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
         None
     };
     let guidance = unmount_guidance(mountpoint, &final_listing, refusal);
+    let gone = matches!(final_listing, Ok(false));
     let session = session_verdict(
         coordinated.refused,
         coordinated.worker_panicked(&worker_panicked),
@@ -5461,6 +5648,21 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
     if let Some(line) = guidance {
         crate::terminal::write_line(format_args!("{line}"));
     }
+    // While the lock is still held. A mount that stays keeps its record, so
+    // that gran umount can remove it later.
+    if gone && by_name {
+        let _ = custody.record.remove();
+    }
+    // Before `gran umount` hears the result: a new mount at this path can
+    // follow at once, and it needs this lock and the one of the support
+    // service. The control thread gives its own hold on this one back just
+    // before it sends the result. A collection that still runs after
+    // `DONE_BOUND` keeps the lock of the support service a little longer.
+    // This holds for the two locks only: with a writable mount, this process
+    // keeps the local store until it ends, and a new mount cannot have it
+    // before that.
+    drop(support_service);
+    release_after(custody, &session);
     // Session classification never adds another detach. fuser may already
     // have removed this mount before its worker reports a failure, exposing
     // another filesystem at the same pathname. The coordinator owns the

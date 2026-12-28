@@ -112,7 +112,11 @@ const PUBLISH_HELP: &str = "gran publish <store-dir> <source-dir> <volume> \
 const UMOUNT_HELP: &str = "gran umount <mountpoint>\n\
          \x20        For the mount owner, request shutdown and wait for the result.\n\
          \x20        A writable mount may publish pending changes during shutdown.\n\
-         \x20        Root detaches another user's mount without requesting or waiting for shutdown.\n\
+         \x20        After a crash, the user who mounted <organization>/<volume> removes that mount\n\
+         \x20        with the same command, if gran mount saved its record and nothing uses the\n\
+         \x20        mount. The exit code is then 1.\n\
+         \x20        Root detaches another user's mount with source gran without requesting or\n\
+         \x20        waiting for shutdown, and refuses one of <organization>/<volume>.\n\
          \x20        Linux only.";
 const SUPPORT_HELP: &str = "gran support-bundle <mountpoint> --output <file>\n\
          gran support-bundle --output <file> --offline \
