@@ -24,7 +24,8 @@ use std::sync::{Mutex, PoisonError};
 use granary_core::rng::SeededRng;
 use granary_core::rootstore::filter_above;
 
-use crate::cache::{Cache, CacheOrigin, HintUpdate, PersistedHint};
+use crate::cache::{HintUpdate, PersistedHint};
+use crate::overlay_test_support::{ScratchDir, fresh_cache};
 
 use super::*;
 
@@ -146,45 +147,6 @@ impl RootStore for FakeRoots {
     async fn max_seq_above(&self, volume: &str, floor: u64) -> Result<Option<u64>, RootStoreError> {
         Ok(filter_above(self.max_seq(volume).await?, floor))
     }
-}
-
-struct ScratchDir(std::path::PathBuf);
-
-impl ScratchDir {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "test module: fixtures use bare fs calls on their own scratch directories; disallowed_methods has no allow-in-tests knob"
-    )]
-    fn new() -> Self {
-        use std::os::unix::fs::DirBuilderExt as _;
-
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "granary-head-test-{}-{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&dir)
-            .unwrap_or_else(|e| panic!("{e}"));
-        Self(dir)
-    }
-}
-
-impl Drop for ScratchDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn fresh_cache(dir: &ScratchDir) -> Cache {
-    let origin = CacheOrigin {
-        endpoint_url: "https://example.invalid/".to_owned(),
-        pin_set_digest: [0x11; 32],
-        root_key_id: None,
-    };
-    Cache::open(&dir.0, 1024 * 1024 * 1024, &origin).unwrap_or_else(|e| panic!("{e}"))
 }
 
 fn vol() -> VolumeName {

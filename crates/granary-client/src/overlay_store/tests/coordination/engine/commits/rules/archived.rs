@@ -3,6 +3,7 @@
 
 use super::super::rebase::signed;
 use super::*;
+use crate::overlay_test_support::{current_thread_runtime, registration_count};
 use granary_core::retained_submission::{
     self as submission, LastResponse, Phase, Probe, ProbeReason,
 };
@@ -130,10 +131,7 @@ fn defer_answer(record: &mut submission::Submission, lost: bool) {
 
 #[test]
 fn live_deferred_nonconflicting_boundary_probes_before_replay() {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let runtime = current_thread_runtime();
     let fixture = boundary(&runtime, false);
     persist_content(&fixture);
     let mut record = budget::saved(&fixture);
@@ -204,10 +202,7 @@ fn live_deferred_nonconflicting_boundary_probes_before_replay() {
 
 #[test]
 fn acknowledged_resend_waits_for_live_deferred_classification() {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let runtime = current_thread_runtime();
     let fixture = boundary(&runtime, false);
     persist_content(&fixture);
     let mut record = budget::saved(&fixture);
@@ -273,10 +268,7 @@ fn acknowledged_resend_waits_for_live_deferred_classification() {
 
 #[test]
 fn live_deferred_non_landing_rederives_proof_after_classification() {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let runtime = current_thread_runtime();
     let fixture = boundary(&runtime, false);
     let head = runtime.block_on(super::super::rebase::foreign_head(&fixture, "remote"));
     persist_content(&fixture);
@@ -358,10 +350,7 @@ fn live_deferred_non_landing_rederives_proof_after_classification() {
     reason = "the archive matrix keeps exact evidence and restart outcomes together"
 )]
 fn archived_landing_refuses_without_changing_evidence() {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let runtime = current_thread_runtime();
     let mut actual = Vec::new();
     let mut expected = Vec::new();
     for fenced in [false, true] {
@@ -427,12 +416,7 @@ fn archived_landing_refuses_without_changing_evidence() {
                         let mut reopened = start(&scratch, &io, 131);
                         let raw = remote.authority.lock().unwrap().sends[sends..].to_vec();
                         let kinds = (
-                            raw.iter()
-                                .filter(|bytes| {
-                                    intent::decode_register(bytes, &record.volume, |_, _| true)
-                                        .is_ok()
-                                })
-                                .count(),
+                            registration_count(&raw, &record.volume),
                             raw.iter()
                                 .filter(|bytes| intent::decode_release(bytes).is_ok())
                                 .count(),
@@ -486,10 +470,7 @@ fn archived_landing_refuses_without_changing_evidence() {
     reason = "the defensive seam pairs both archive provenances with a complete live installation"
 )]
 fn archived_finish_refuses_before_landed_append() {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let runtime = current_thread_runtime();
     let mut actual = Vec::new();
     let mut expected = Vec::new();
     for fenced in [false, true] {
@@ -633,10 +614,7 @@ fn archived_finish_refuses_before_landed_append() {
     reason = "one command row keeps the three archive endings and authority-send proof together"
 )]
 fn recovery_command_stops_at_each_archived_refusal() {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let runtime = current_thread_runtime();
     let mut actual = Vec::new();
     for ending in ["plain-landed", "settled-landed", "unresolved"] {
         let fixture = boundary(&runtime, false);
@@ -714,9 +692,7 @@ fn recovery_command_stops_at_each_archived_refusal() {
         actual.push((
             ending,
             error,
-            raw.iter()
-                .filter(|bytes| intent::decode_register(bytes, &record.volume, |_, _| true).is_ok())
-                .count(),
+            registration_count(&raw, &record.volume),
             raw.iter()
                 .filter(|bytes| intent::decode_release(bytes).is_ok())
                 .count(),
@@ -868,10 +844,7 @@ fn archived_deferred_answer_row_functions_match_matrix() {
     reason = "paired archived/live deferred tuples include empty, foreign and matching history"
 )]
 fn archived_deferred_answer_case(fences: &[bool], endings: &[&str]) {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let runtime = current_thread_runtime();
     let mut actual = Vec::new();
     let mut expected = Vec::new();
     for &fenced in fences {

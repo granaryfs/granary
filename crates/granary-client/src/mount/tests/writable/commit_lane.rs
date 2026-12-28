@@ -296,11 +296,7 @@ impl EngineMount {
     }
     /// The engine mount over `tree`, published under `paths`.
     fn with_tree(paths: Paths, tree: PublishedTree) -> Self {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap();
+        let runtime = multi_thread();
         Self::with_runtime(paths, tree, runtime)
     }
     /// The engine mount over `tree`, its engine driven by `runtime`.

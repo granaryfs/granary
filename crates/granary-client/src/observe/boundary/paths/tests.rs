@@ -3,7 +3,8 @@
 
 use super::*;
 use crate::observe::boundary::{ClientEvent, OperatorDiagnostic, closed_subscriber_with_paths};
-use crate::observe::tests::{Capture, Fixed};
+use crate::observe::tests::Fixed;
+use crate::test_events::Events;
 use crate::{CorrelationId, FailureClass, LocalConflictStatus, LogFormat, OperationKind};
 use std::os::unix::ffi::OsStringExt as _;
 use tracing_subscriber::EnvFilter;
@@ -95,7 +96,7 @@ fn full_paths_are_scoped_before_telemetry_and_never_reused_for_bundle_history() 
     for format in [LogFormat::Text, LogFormat::Json] {
         let mut bundles = Vec::new();
         for policy in [LogPaths::Redacted, LogPaths::Full, LogPaths::Redacted] {
-            let output = Capture::default();
+            let output = Events::default();
             let history = BundleHistory::default();
             let subscriber = closed_subscriber_with_paths(
                 format,
@@ -171,7 +172,7 @@ fn full_paths_are_scoped_before_telemetry_and_never_reused_for_bundle_history() 
             "bundle policy inherited full-path authorization"
         );
     }
-    let output = Capture::default();
+    let output = Events::default();
     let history = BundleHistory::default();
     tracing::subscriber::with_default(
         closed_subscriber_with_paths(
@@ -291,7 +292,7 @@ fn projected_record_bound_refuses_whole_record_before_encoding() {
         PathSlot::Path("from", LogPath::file(Path::new(&path))),
         PathSlot::Path("to", LogPath::file(Path::new(&path))),
     ];
-    let output = Capture::default();
+    let output = Events::default();
     tracing::subscriber::with_default(
         closed_subscriber_with_paths(
             LogFormat::Json,
@@ -314,7 +315,7 @@ fn projected_record_bound_refuses_whole_record_before_encoding() {
 
 #[test]
 fn independent_history_retains_nested_operation_joins_and_approved_updates() {
-    let output = Capture::default();
+    let output = Events::default();
     let history = BundleHistory::default();
     let subscriber = closed_subscriber_with_paths(
         LogFormat::Json,

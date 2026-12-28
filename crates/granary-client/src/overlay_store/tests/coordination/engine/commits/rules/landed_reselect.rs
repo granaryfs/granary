@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::WritableAuthority;
+use crate::overlay_test_support::current_thread_runtime;
 
 /// An exhausted publication whose verified landing is durable, but whose
 /// owner was displaced before registering the landing.
@@ -52,10 +53,7 @@ fn displaced(runtime: &tokio::runtime::Runtime, variant: bool, suffix: bool) -> 
 
 #[test]
 fn landed_reselection_obtains_a_genuine_refresh_and_keeps_the_residual() {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let runtime = current_thread_runtime();
     let mut cases = 0;
     for (variant, projected, suffix) in [
         (false, false, true),
@@ -142,10 +140,7 @@ fn landed_reselection_obtains_a_genuine_refresh_and_keeps_the_residual() {
 
 #[test]
 fn landed_reselection_is_admitted_by_the_store_before_dispatch() {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let runtime = current_thread_runtime();
     let cut = displaced(&runtime, false, true);
     let before = cut.io.recovered_bytes("journal").unwrap();
     let mut local = start(&cut.scratch, &cut.io, 162);
@@ -178,10 +173,7 @@ fn landed_reselection_is_admitted_by_the_store_before_dispatch() {
     reason = "sibling and binmap controls retain the same exact selection across both retries"
 )]
 fn landed_reselection_preserves_a_newer_unsubsumed_selection_on_every_retry() {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let runtime = current_thread_runtime();
     let mut cases = 0;
     for body in [b"new acknowledged bytes".as_slice(), b"sealed"] {
         let cut = displaced(&runtime, false, true);
@@ -274,16 +266,17 @@ fn landed_reselection_preserves_a_newer_unsubsumed_selection_on_every_retry() {
                     prepared_root_id: GrainId::of(&selected)
                 }
             );
+            let later = &authority.sends[attempts..];
+            assert_eq!(
+                crate::overlay_test_support::registration_count(later, &sel.volume),
+                0,
+                "no refresh"
+            );
             assert!(
-                !authority
-                    .sends
+                !later
                     .iter()
-                    .skip(attempts)
-                    .any(
-                        |bytes| intent::decode_register(bytes, &sel.volume, |_, _| true).is_ok()
-                            || intent::decode_release(bytes).is_ok()
-                    ),
-                "no refresh or release"
+                    .any(|bytes| intent::decode_release(bytes).is_ok()),
+                "no release"
             );
             cases += 1;
         }
@@ -293,10 +286,7 @@ fn landed_reselection_preserves_a_newer_unsubsumed_selection_on_every_retry() {
 
 #[test]
 fn landed_reselection_requires_renewed_matching_consent() {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let runtime = current_thread_runtime();
     let mut cases = 0;
     for ending in ["no-ack", "wrong-ack", "absent", "released", "changed"] {
         let cut = displaced(&runtime, false, true);
@@ -355,15 +345,8 @@ fn landed_reselection_requires_renewed_matching_consent() {
 }
 
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "paired receipt and journal-witness cuts keep exact replay and grant assertions together"
-)]
 fn landed_reselection_refresh_recognition_survives_the_grant_and_restart() {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let runtime = current_thread_runtime();
     let mut cases = 0;
     for phase in ["landed_refresh", "before_replace"] {
         let cut = displaced(&runtime, false, true);
@@ -439,18 +422,10 @@ fn landed_reselection_refresh_recognition_survives_the_grant_and_restart() {
             (
                 result.as_ref().map_err(ToString::to_string),
                 local.recovery_rule().unwrap(),
-                cut.remote
-                    .authority
-                    .lock()
-                    .unwrap()
-                    .sends
-                    .iter()
-                    .skip(sends)
-                    .filter(
-                        |bytes| intent::decode_register(bytes, &cut.record.volume, |_, _| true)
-                            .is_ok()
-                    )
-                    .count()
+                crate::overlay_test_support::registration_count(
+                    &cut.remote.authority.lock().unwrap().sends[sends..],
+                    &cut.record.volume
+                )
             ),
             (
                 Ok(&()),
@@ -467,10 +442,7 @@ fn landed_reselection_refresh_recognition_survives_the_grant_and_restart() {
 
 #[test]
 fn landed_reselection_a_displaced_new_refresh_requires_another_acknowledgement() {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let runtime = current_thread_runtime();
     let mut cases = 0;
     for absent in [false, true] {
         let cut = displaced(&runtime, false, true);
@@ -548,10 +520,7 @@ fn landed_reselection_a_displaced_new_refresh_requires_another_acknowledgement()
 
 #[test]
 fn landed_reselection_does_not_refresh_when_selected_chain_reads_fail() {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let runtime = current_thread_runtime();
     let mut cases = 0;
     for fail_read in [false, true] {
         let cut = displaced(&runtime, false, true);
@@ -601,10 +570,7 @@ fn landed_reselection_does_not_refresh_when_selected_chain_reads_fail() {
 
 #[test]
 fn landing_with_an_empty_carrier_root_is_blocked_without_sending() {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let runtime = current_thread_runtime();
     let events = super::super::selected::Events::default();
     let _events = events.guard();
     let fixture = runtime.block_on(cut_at("before_replace", false));
@@ -681,10 +647,7 @@ fn registers(cut: &LandingCut, volume: &granary_core::root::VolumeName) -> usize
 
 #[test]
 fn landed_reselection_refuses_a_corrupt_selected_chain_before_registering() {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let runtime = current_thread_runtime();
     let (cut, volume) = reselected(&runtime);
     // After selection ancestry verifies, landing preparation reads the
     // prepared root's own parent to identify the inherited grains.
@@ -733,10 +696,7 @@ fn landed_reselection_refuses_a_corrupt_selected_chain_before_registering() {
 /// short answers. Case count 2.
 #[test]
 fn explicit_recovery_refuses_a_persistently_short_extent_as_remote_integrity() {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let runtime = current_thread_runtime();
     let mut observed = Vec::new();
     for (case, whole_first) in [("boundary", 0), ("selection proof", 1)] {
         let (cut, volume) = reselected(&runtime);
@@ -793,10 +753,7 @@ fn explicit_recovery_refuses_a_persistently_short_extent_as_remote_integrity() {
 
 #[test]
 fn ordinary_finish_refuses_an_unproved_same_writer_sibling() {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let runtime = current_thread_runtime();
     let fixture = runtime.block_on(Fixture::new());
     fixture.create("local", b"older acknowledged bytes");
     runtime.block_on(authenticate_registration(&fixture));

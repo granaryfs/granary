@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
-use crate::{ProfileStore, overlay_test_support::ScratchDir};
-use granary_net::connection_card::{ProfileName, decode, fixtures::fixture};
+use crate::{ProfileStore, overlay_test_support::ScratchDir, profile_store::alias};
+use granary_net::connection_card::{decode, fixtures::fixture};
 
 #[test]
 fn profile_open_reports_operational_errors_as_io() {
@@ -48,10 +48,6 @@ fn profile_open_preserves_unsafe_target_errors() {
 }
 
 const LEAF: &str = "alias.card";
-
-fn alias() -> ProfileName {
-    ProfileName::parse(b"alias").unwrap()
-}
 
 fn saved_profile() -> (ScratchDir, ProfileDirectory, ProfileStore) {
     let scratch = ScratchDir::new();

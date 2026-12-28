@@ -5,6 +5,7 @@ use super::*;
 use crate::observe::boundary::path_class;
 use crate::observe::boundary::*;
 use crate::observe::tests::Fixed;
+use crate::test_events::Events;
 use std::ffi::OsStr;
 use std::path::Path;
 
@@ -24,7 +25,7 @@ fn every_event_seeded_secret_sweep_checks_projections_outputs_history_and_metric
     let baseline_metrics = metrics.snapshot().unwrap().render_prometheus().unwrap();
     for format in [LogFormat::Json, LogFormat::Text] {
         for policy in [LogPaths::Redacted, LogPaths::Full] {
-            let output = Capture::default();
+            let output = Events::default();
             let history = BundleHistory::default();
             let subscriber = closed_subscriber_with_paths(
                 format,

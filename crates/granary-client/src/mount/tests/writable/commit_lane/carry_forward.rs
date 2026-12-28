@@ -6,17 +6,11 @@
 //! whose content is published is accepted when its tree is not the head's.
 
 use super::*;
+use crate::overlay_test_support::current_thread_runtime as runtime;
 use granary_core::overlay_journal::{self as journal, IntentCause, Location, Parent, Record};
 use granary_core::rootstore::RefusalKind;
 
 const REMOTE_CONTENT: &[u8] = b"a head another writer published\n";
-
-fn runtime() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
-}
 
 /// The overlay journal's bytes, and whether a temporary sits beside it.
 fn journal_files(paths: &Paths, input: &WritableStart<'_>) -> (Vec<u8>, bool) {
@@ -29,10 +23,9 @@ fn journal_files(paths: &Paths, input: &WritableStart<'_>) -> (Vec<u8>, bool) {
 
 /// Every `overlay.recovery` outcome among `events`, in order.
 fn recovery_outcomes(events: &Events) -> Vec<String> {
-    String::from_utf8(events.0.lock().unwrap().clone())
-        .unwrap()
-        .lines()
-        .filter(|line| line.contains("\"event\":\"overlay.recovery\""))
+    events
+        .lines_of("overlay.recovery")
+        .iter()
         .map(|line| {
             let (_, rest) = line.split_once("\"outcome\":\"").unwrap();
             rest.split('"').next().unwrap().to_owned()

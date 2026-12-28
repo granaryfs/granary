@@ -1999,16 +1999,7 @@ async fn a_cached_structure_node_wider_than_the_ceiling_is_refused() {
     let index_id = seed_binmap(&seam, 0, bin_digest, vec![vec![entry]]);
     seed_head(&seam, blob_id, index_id);
 
-    let cache_dir = std::env::temp_dir()
-        .join("granary-resolve-test-a-cached-structure-node-wider-than-the-ceiling");
-    let _ = std::fs::remove_dir_all(&cache_dir);
-    let origin = CacheOrigin {
-        endpoint_url: "https://example.invalid/".to_owned(),
-        pin_set_digest: [0x22_u8; 32],
-        root_key_id: None,
-    };
-    let mut cache =
-        Cache::open(&cache_dir, 1024 * 1024 * 1024, &origin).unwrap_or_else(|e| panic!("{e}"));
+    let mut cache = scratch_cache("a-cached-structure-node-wider-than-the-ceiling");
     cache.insert(&blob_id, &blob);
 
     let outcome = resolve_at(
@@ -2812,15 +2803,7 @@ async fn a_cached_duplicate_within_its_max_still_fails_its_smaller_position() {
     let index_id = seed_binmap(&seam, 0, bin_digest, vec![vec![entry, root_entry]]);
     seed_head(&seam, root_dir_id, index_id);
 
-    let cache_dir = std::env::temp_dir().join("granary-resolve-test-cached-dup-smaller-position");
-    let _ = std::fs::remove_dir_all(&cache_dir);
-    let origin = CacheOrigin {
-        endpoint_url: "https://example.invalid/".to_owned(),
-        pin_set_digest: [0x22_u8; 32],
-        root_key_id: None,
-    };
-    let mut cache =
-        Cache::open(&cache_dir, 1024 * 1024 * 1024, &origin).unwrap_or_else(|e| panic!("{e}"));
+    let mut cache = scratch_cache("cached-dup-smaller-position");
     cache.insert(&id, &payload);
 
     let mut calls: Vec<(GrainId, usize)> = Vec::new();
@@ -3179,16 +3162,7 @@ fn a_cache_hit_never_erodes_the_budget() {
     let index_id = seed_binmap(&seam, 0, bin_digest, vec![entries]);
     seed_head(&seam, root_dir_id, index_id);
 
-    let cache_dir =
-        std::env::temp_dir().join("granary-resolve-test-a-cache-hit-never-erodes-the-budget");
-    let _ = std::fs::remove_dir_all(&cache_dir);
-    let origin = CacheOrigin {
-        endpoint_url: "https://example.invalid/".to_owned(),
-        pin_set_digest: [0x22_u8; 32],
-        root_key_id: None,
-    };
-    let mut cache =
-        Cache::open(&cache_dir, 1024 * 1024 * 1024, &origin).unwrap_or_else(|e| panic!("{e}"));
+    let mut cache = scratch_cache("a-cache-hit-never-erodes-the-budget");
     cache.insert(&hit_id, &hit_payload);
 
     let emitted: RefCell<Vec<GrainId>> = RefCell::new(Vec::new());
@@ -3484,16 +3458,7 @@ async fn duplicates_spanning_a_cold_gap_never_wedge_the_gate() {
     let mut codec = GrainCodec::new().unwrap_or_else(|e| panic!("{e}"));
     let bin_digest = [0x12_u8; DIGEST_LEN];
 
-    let cache_dir = std::env::temp_dir()
-        .join("granary-resolve-test-duplicates-spanning-a-cold-gap-never-wedge-the-gate");
-    let _ = std::fs::remove_dir_all(&cache_dir);
-    let origin = CacheOrigin {
-        endpoint_url: "https://example.invalid/".to_owned(),
-        pin_set_digest: [0x23_u8; 32],
-        root_key_id: None,
-    };
-    let mut cache =
-        Cache::open(&cache_dir, 1024 * 1024 * 1024, &origin).unwrap_or_else(|e| panic!("{e}"));
+    let mut cache = scratch_cache("duplicates-spanning-a-cold-gap-never-wedge-the-gate");
 
     let mut refs: Vec<GrainRef> = Vec::new();
     let mut entries: Vec<ShardEntry> = Vec::new();
@@ -3834,16 +3799,7 @@ async fn a_duplicate_span_past_the_budget_is_refused_upfront() {
     let mut codec = GrainCodec::new().unwrap_or_else(|e| panic!("{e}"));
     let bin_digest = [0x15_u8; DIGEST_LEN];
 
-    let cache_dir = std::env::temp_dir()
-        .join("granary-resolve-test-a-duplicate-span-past-the-budget-is-refused-upfront");
-    let _ = std::fs::remove_dir_all(&cache_dir);
-    let origin = CacheOrigin {
-        endpoint_url: "https://example.invalid/".to_owned(),
-        pin_set_digest: [0x24_u8; 32],
-        root_key_id: None,
-    };
-    let mut cache =
-        Cache::open(&cache_dir, 1024 * 1024 * 1024, &origin).unwrap_or_else(|e| panic!("{e}"));
+    let mut cache = scratch_cache("a-duplicate-span-past-the-budget-is-refused-upfront");
 
     let mut refs: Vec<GrainRef> = Vec::new();
     let mut entries: Vec<ShardEntry> = Vec::new();

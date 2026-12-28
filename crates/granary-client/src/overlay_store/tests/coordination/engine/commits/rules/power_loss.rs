@@ -5,6 +5,7 @@
 //! independently durable staging bytes.
 
 use super::*;
+use crate::overlay_test_support::current_thread_runtime as runtime;
 use granary_core::{
     overlay_discard::Outcome as DiscardOutcome,
     overlay_journal::{self as oj, DeleteKind},
@@ -20,13 +21,6 @@ struct Cut {
     remote: Arc<Remote>,
     content: Arc<Content>,
     writer: [u8; 16],
-}
-
-fn runtime() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
 }
 
 fn fsync(rt: &tokio::runtime::Runtime, f: &Fixture, stage: u64) -> Result<(), CoordinationError> {

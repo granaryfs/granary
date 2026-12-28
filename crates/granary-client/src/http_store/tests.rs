@@ -12,6 +12,8 @@
 //! `#[cfg(test)] mod tests;` — the sibling-directory form.
 
 use super::*;
+use crate::overlay_test_support::unreachable_store;
+use crate::test_events::Events;
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::task::Poll;
@@ -447,8 +449,7 @@ async fn metrics_response_frames_count_partial_and_over_cap_bytes_per_session() 
 
 #[tokio::test]
 async fn metrics_offered_bytes_count_failed_attempts_on_independent_pooled_facades() {
-    let store =
-        HttpStore::new("https://127.0.0.1:1", vec![[1; 32]], &crate::AmbientNetwork).unwrap();
+    let store = unreachable_store();
     let a = crate::metrics::tests::metrics();
     let b = crate::metrics::tests::metrics();
     let first = store.with_metrics(a.clone());
@@ -476,8 +477,7 @@ async fn metrics_offered_bytes_count_failed_attempts_on_independent_pooled_facad
 #[tokio::test]
 async fn head_seam_calls_count_once_per_route_on_each_session_facade() {
     use crate::MountMetrics as _;
-    let store =
-        HttpStore::new("https://127.0.0.1:1", vec![[1; 32]], &crate::AmbientNetwork).unwrap();
+    let store = unreachable_store();
     let a = crate::metrics::tests::metrics();
     let metered = store.with_metrics(a.clone());
     // Each metered head read fails to connect and retries, and still counts once,
@@ -559,8 +559,7 @@ fn head_read_is_counted_while_pending_and_after_cancellation() {
 #[tokio::test]
 async fn http_facade_supplies_the_same_handle_to_cache_and_transport() {
     use crate::MountMetrics as _;
-    let store =
-        HttpStore::new("https://127.0.0.1:1", vec![[1; 32]], &crate::AmbientNetwork).unwrap();
+    let store = unreachable_store();
     let a = crate::metrics::tests::metrics();
     let b = crate::metrics::tests::metrics();
     let first = store.with_metrics(a.clone());
@@ -705,8 +704,7 @@ fn check_base_refuses_an_invalid_or_zero_port() {
 
 #[test]
 fn touching_http_pair_requires_benchmark_opt_in() {
-    let mut store =
-        HttpStore::new("https://127.0.0.1:1", vec![[1; 32]], &crate::AmbientNetwork).unwrap();
+    let mut store = unreachable_store();
     // Force a deterministic transport error after admission without a socket.
     store.base = "http://127.0.0.1:1".to_owned();
     crate::mount::tests::check_touching_http_opt_in(store);
@@ -719,9 +717,7 @@ async fn touching_http_retry_checks_cutoff_at_first_transport_poll() {
 
     for expired in [false, true] {
         let metrics = crate::metrics::tests::metrics();
-        let store = HttpStore::new("https://127.0.0.1:1", vec![[1; 32]], &crate::AmbientNetwork)
-            .unwrap()
-            .with_metrics(metrics.clone());
+        let store = unreachable_store().with_metrics(metrics.clone());
         // The HTTPS-only connector rejects plain HTTP on its first poll,
         // so a late transport poll is observable without opening a socket.
         let req = Request::builder()
@@ -757,7 +753,6 @@ async fn touching_http_retry_checks_cutoff_at_first_transport_poll() {
 #[tokio::test(start_paused = true)]
 async fn touching_http_transport_retry_cannot_start_at_cutoff() {
     use crate::sync::{SyncRuntime as _, TokioSyncRuntime};
-    use tracing_subscriber::prelude::*;
     // Advance when hyper drops the failed request, independently of any diagnostic.
     #[derive(Clone)]
     struct AdvanceOnDrop(Arc<AtomicBool>);
@@ -771,27 +766,11 @@ async fn touching_http_transport_retry_cannot_start_at_cutoff() {
             }
         }
     }
-    struct RecordRetry(Arc<AtomicBool>);
-    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for RecordRetry {
-        fn on_event(
-            &self,
-            event: &tracing::Event<'_>,
-            _: tracing_subscriber::layer::Context<'_, S>,
-        ) {
-            if event.metadata().name() == "client.seam.attempt_retry" {
-                self.0.store(true, Ordering::SeqCst);
-            }
-        }
-    }
-    let retried = Arc::new(AtomicBool::new(false));
-    let _guard = tracing::subscriber::set_default(
-        tracing_subscriber::registry().with(RecordRetry(Arc::clone(&retried))),
-    );
     for expired in [false, true] {
+        let events = Events::default();
+        let _guard = events.guard();
         let metrics = crate::metrics::tests::metrics();
-        let store = HttpStore::new("https://127.0.0.1:1", vec![[1; 32]], &crate::AmbientNetwork)
-            .unwrap()
-            .with_metrics(metrics.clone());
+        let store = unreachable_store().with_metrics(metrics.clone());
         let mut req = Request::builder()
             // Reject plain HTTP on the first poll so paused time cannot
             // advance while waiting for the OS to refuse a connection.
@@ -811,9 +790,18 @@ async fn touching_http_transport_retry_cannot_start_at_cutoff() {
             "{text}"
         );
         assert_eq!(
-            retried.swap(false, Ordering::SeqCst),
-            !expired,
+            events.lines_of("client.seam.attempt_retry").len(),
+            usize::from(!expired),
             "retry diagnostic with expired={expired}"
+        );
+        // A refused retry diagnostic would be missing in the count above. The
+        // sink refuses the trace events of libraries as unregistered.
+        let refused = events.lines_of("log.record_refused");
+        assert!(
+            refused
+                .iter()
+                .all(|line| line.contains("unregistered_callsite")),
+            "{refused:?}"
         );
     }
 }

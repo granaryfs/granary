@@ -542,8 +542,9 @@ fi
 CARGO_CONFIG_ARG="${CARGO_CONFIG_ARGS[0]}"
 
 # check-unsafe-sites.sh shape: a deliberate constant, bumped only with a
-# reason. It describes the tree AS IT IS, per file, so that a moved
-# number can be checked against something other than its own history:
+# reason. The breakdown per file below is the tree at the FIRST count. The
+# steps after it lead to the present number, and files that they mention may
+# have moved or lost their licence since:
 #
 #   main.rs    17   cache.rs   13   fsguard.rs  7   store.rs   6
 #   harvest.rs  3   verify.rs   3   head.rs     2   retry.rs   2
@@ -559,12 +560,9 @@ CARGO_CONFIG_ARG="${CARGO_CONFIG_ARGS[0]}"
 # The other FORTY-SEVEN are individually-audited fn/site-level
 # `#[expect]`s: main.rs 16, cache.rs 12, fsguard.rs 6, store.rs 5,
 # harvest.rs 2, verify.rs 2, retry.rs 1, head.rs 1, fetcher.rs 1,
-# mount.rs 1. Most cover filesystem calls. SEVENTEEN cover a
-# NON-FILESYSTEM row of the same lint, counted by CALL rather than by
-# attribute (one `#[expect]` on a fixture's `fn new()` covers its
-# `create_dir_all` AND its pid, so the two counts are not the same
-# number), and they are enumerated because a reader counting fs calls
-# would otherwise come up short:
+# mount.rs 1. Most cover filesystem calls. Some cover a
+# NON-FILESYSTEM row of the same lint, and they are listed because a reader
+# counting fs calls would otherwise come up short:
 # Cited by NAME rather than by line: a line number in a comment is stale
 # the first time anyone rewrites a reason string above it, and one of
 # these already was.
@@ -572,39 +570,17 @@ CARGO_CONFIG_ARG="${CARGO_CONFIG_ARGS[0]}"
 #     in a transport layer the sim replaces rather than drives;
 #   - main.rs's `WallClock::now`, the crate's one licensed
 #     `SystemTime::now` — the Clock seam's own implementation;
-#   - FOURTEEN `std::process::id` calls. TWO are production:
+#   - the `std::process::id` calls. Two are production:
 #     cache/write.rs's `unique_txn_name` and store.rs's `atomic_write`
 #     (both staging names, where the pid is what stops two processes
 #     colliding); the writer identity reads no pid, being drawn from the
-#     cryptographic-randomness seam. The other TWELVE are test
-#     fixtures, one per test module, each the `ScratchDir::new` that
-#     builds that module's scratch name — `granary-cache-test-`,
-#     `granary-fsguard-test-`, `granary-store-test-`,
-#     `granary-fetcher-test-`, `granary-harvest-test-`,
-#     `granary-head-test-`, `granary-verify-test-`,
-#     `granary-mount-test-` (the mount session's own
-#     harvest-source/store/cache scratch dirs, over the real filesystem
-#     rather than in-memory fakes) — plus main.rs FOUR times:
-#     `granary-client-main-test-` (the test scratch dir),
-#     `granary-client-main-seed-test-` (the seed fixture's directory
-#     under HOME), `granary-nest-check-probe-` (the relative path
-#     whose name must NOT exist) and `granary-mount-preflight-test-`
-#     (the mountpoint pre-flight's own scratch dirs:
-#     missing/plain-file/symlink/non-empty fixtures over the real
-#     filesystem, since the pre-flight checks the real filesystem and
-#     an in-memory fake would not exercise it).
+#     cryptographic-randomness seam. The others are tests, which use the pid
+#     to name something of their own or to look at their own process.
 #     A wholesale FILESYSTEM licence does not justify exempting the
-#     ambient-input rows that share the lint. Every one of the fourteen
-#     is therefore NARROW — on a `fn` or on the `let` itself, never on
-#     the module — which is what the oracle below requires, and what
-#     the claim here is.
-#     WHAT IS NOT CLAIMED is that each states a pid-specific reason.
-#     Nine of the eleven fixtures do. TWO do not: the `granary-head-test-`
-#     and `granary-verify-test-` sites carry only the canonical
-#     wholesale fs reason ("test module: fixtures use bare fs calls on
-#     their own scratch directories"), which does not mention the pid at
-#     all. They are pre-existing and were left untouched: scoped right,
-#     reading as if licensed for something else.
+#     ambient-input rows that share the lint. The oracle below therefore
+#     requires a licence on the `fn`, the `let` or the call in a file that
+#     has a licence for the whole module. It does not see a licence that a
+#     file takes from its parent module, as mount/tests/writable.rs does.
 #
 #     WHAT HOLDS THAT LINE, AND HOW FAR IT REACHES. `--banned-rows` in
 #     scripts/fsguard-scan.py refuses a call written as a PATH
@@ -663,7 +639,7 @@ CARGO_CONFIG_ARG="${CARGO_CONFIG_ARGS[0]}"
 # `refuse_if_nonempty` (`std::fs::read_dir`, no fsguard primitive lists
 # directory entries); and `MountScratchDir::new`'s pid site, the fourth
 # instance of the `std::process::id`-as-scratch-dir-name pattern in this
-# file, enumerated above. The mountpoint pre-flight is filesystem code
+# file at that time. The mountpoint pre-flight is filesystem code
 # by its very nature (the mountpoint exists, is a directory, is
 # not already a mount, and is empty unless `--force`"), which is why it
 # is the one task in this crate the fs-ban binds hardest.
@@ -694,8 +670,7 @@ CARGO_CONFIG_ARG="${CARGO_CONFIG_ARGS[0]}"
 # `mod tests` wholesale exemption (its fixtures touch a real scratch
 # directory, the same shape every other test module's wholesale licence
 # covers); and that module's own `ScratchDir`-style pid site, another
-# instance of the `std::process::id`-as-scratch-dir-name pattern
-# enumerated above.
+# instance of the `std::process::id`-as-scratch-dir-name pattern.
 # One more site joins the pattern: wire_snapshot.rs's
 # `write_body_and_publish` does a best-effort
 # `std::fs::remove_file(&tmp)` on its own failure path, cleaning up the
@@ -960,7 +935,10 @@ CARGO_CONFIG_ARG="${CARGO_CONFIG_ARGS[0]}"
 # reads a symlink in another: 242 + 1 = 243.
 # Harvest listings and link reads now use guarded directory descriptors.
 # The two path-based licences are no longer needed: 243 - 2 = 241.
-EXPECTED_LICENSED_SITES=241
+# The fetcher, head and verify tests use the shared `ScratchDir`. Its three
+# copies held three licences, and the fetcher tests no longer need the one for
+# their whole file: 241 - 4 = 237.
+EXPECTED_LICENSED_SITES=237
 # The CLI licences cover protected input/path comparisons, owned test fixtures,
 # logging setup, control runtime namespace observation, and the endpoint's
 # checked directory creation, lock open and inode-owned cleanup. The recovery

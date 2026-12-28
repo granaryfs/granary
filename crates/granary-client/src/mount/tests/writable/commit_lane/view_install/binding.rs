@@ -6,6 +6,7 @@
 //! or to hold a revocation's sends.
 
 use super::*;
+use crate::overlay_test_support::current_thread_runtime;
 use crate::writable_start::{GateAction, GateOutcome, Projected, ViewGate, send_revocation};
 use granary_fuse::{GranaryFs, SlotBusy, ViewHandle};
 use std::collections::VecDeque;
@@ -135,13 +136,7 @@ struct BoundMount {
 
 impl BoundMount {
     fn new() -> Self {
-        Self::with_runtime(
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build()
-                .unwrap(),
-        )
+        Self::with_runtime(multi_thread())
     }
     fn with_runtime(runtime: tokio::runtime::Runtime) -> Self {
         Self::bound(runtime, granary_fuse::kernel_time)
@@ -494,12 +489,7 @@ fn live_driver_seals_a_first_write_with_its_copy_up() {
 fn install_waits_for_the_adapter_without_holding_the_state_lock() {
     // A current-thread runtime, as production's: a second worker would keep
     // a heartbeat going while the install blocked the first.
-    let fixture = BoundMount::with_runtime(
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap(),
-    );
+    let fixture = BoundMount::with_runtime(current_thread_runtime());
     let lane = fixture.construct(70);
     let ticks = Arc::new(AtomicUsize::new(0));
     let beat = ticks.clone();
@@ -578,14 +568,10 @@ fn revocation_sends_run_after_admission_is_released() {
     tracing::subscriber::with_default(events.subscriber(), || {
         send_revocation(&*fixture.gate, &[1, 2]);
     });
-    let failures = String::from_utf8(events.0.lock().unwrap().clone())
-        .unwrap()
-        .lines()
-        .filter(|line| {
-            line.contains("\"event\":\"op.failed\"")
-                && line.contains("\"kind\":\"view\"")
-                && line.contains("\"class\":\"io\"")
-        })
+    let failures = events
+        .lines_of("op.failed")
+        .iter()
+        .filter(|line| line.contains("\"kind\":\"view\"") && line.contains("\"class\":\"io\""))
         .count();
     assert_eq!(failures, 1);
 }

@@ -41,13 +41,20 @@ impl Events {
         )
     }
 
-    pub(crate) fn lines_of(&self, event: &str) -> Vec<String> {
-        let needle = format!("\"event\":\"{event}\"");
+    /// Returns every line written so far.
+    pub(crate) fn lines(&self) -> Vec<String> {
         String::from_utf8(self.0.lock().unwrap().clone())
             .unwrap()
             .lines()
-            .filter(|line| line.contains(&needle))
             .map(str::to_owned)
             .collect()
+    }
+
+    /// Returns the JSON lines of `event`.
+    pub(crate) fn lines_of(&self, event: &str) -> Vec<String> {
+        let needle = format!("\"event\":\"{event}\"");
+        let mut lines = self.lines();
+        lines.retain(|line| line.contains(&needle));
+        lines
     }
 }

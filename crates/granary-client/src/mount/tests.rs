@@ -37,8 +37,9 @@ use crate::store::Store;
 
 use crate::overlay_test_support::{
     Authority, AuthorityState, Entropy, FILE_CONTENT, Paths, PublishedTree, RangeFault,
-    RangeReadPause, ReleaseAnswer, ScratchDir, Time, input, mounted_operation_tree, origin,
-    remote_handle, runtime_workspace_scratch, stamp, test_process_id, vol, write_operation_source,
+    RangeReadPause, ReleaseAnswer, ScratchDir, Time, current_thread_runtime, input,
+    mounted_operation_tree, origin, remote_handle, runtime_workspace_scratch, stamp,
+    test_process_id, unreachable_store, vol, write_operation_source,
 };
 #[cfg(target_os = "linux")]
 use crate::overlay_test_support::{WritableFixtureCore, writable_fixture_core};
@@ -56,10 +57,6 @@ pub(crate) struct Counts {
     pub(crate) meta: AtomicU64,
     pub(crate) bin: AtomicU64,
     range_cutoffs: std::sync::Mutex<Vec<Option<tokio::time::Instant>>>,
-    /// Head DISCOVERY calls (`read_hint`, `max_seq`, `max_seq_above`),
-    /// kept out of [`Self::total`] for the reason given there. A reader
-    /// that must never discover asserts this stays zero.
-    pub(crate) discovery: AtomicU64,
     hint: AtomicU64,
     max_seq: AtomicU64,
     /// The seq of the most recent `get_root` call.
@@ -106,6 +103,13 @@ impl Counts {
         self.root.load(Ordering::SeqCst)
             + self.meta.load(Ordering::SeqCst)
             + self.bin.load(Ordering::SeqCst)
+    }
+
+    /// Counts the head DISCOVERY calls (`read_hint`, `max_seq`,
+    /// `max_seq_above`), which [`Self::total`] leaves out. A reader that
+    /// must never discover asserts that this stays zero.
+    pub(crate) fn discovery(&self) -> u64 {
+        self.hint.load(Ordering::SeqCst) + self.max_seq.load(Ordering::SeqCst)
     }
 }
 
@@ -187,7 +191,6 @@ impl<R: RootStore> RootStore for CountingRemote<'_, R> {
                 Err(RootStoreError::InvalidVolume { .. })
             ));
         }
-        self.counts.discovery.fetch_add(1, Ordering::SeqCst);
         self.inner.read_hint(volume, cached).await
     }
 
@@ -203,7 +206,6 @@ impl<R: RootStore> RootStore for CountingRemote<'_, R> {
                 Err(RootStoreError::InvalidVolume { .. })
             ));
         }
-        self.counts.discovery.fetch_add(1, Ordering::SeqCst);
         self.inner.max_seq(volume).await
     }
 
@@ -215,7 +217,6 @@ impl<R: RootStore> RootStore for CountingRemote<'_, R> {
                 Err(RootStoreError::InvalidVolume { .. })
             ));
         }
-        self.counts.discovery.fetch_add(1, Ordering::SeqCst);
         self.inner.max_seq_above(volume, floor).await
     }
 }
@@ -958,15 +959,10 @@ fn the_startup_event_reports_the_preamble_before_the_read_phase_reset() {
     let tree = PublishedTree::publish("startup-instrument");
     let clock = crate::InstantClock::default();
     let cache_dir = scratch_cache_dir();
-    let facade =
-        crate::HttpStore::new("https://127.0.0.1:1", vec![[1; 32]], &crate::AmbientNetwork)
-            .unwrap();
+    let facade = unreachable_store();
     let metrics = crate::metrics::tests::metrics();
     let metered = facade.with_metrics(metrics.clone());
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let runtime = current_thread_runtime();
     runtime.block_on(seed_head_requests(&metered));
     assert_m23(&metrics, 1, 2, 3);
     let cold = open_and_observe(
@@ -1582,10 +1578,7 @@ fn a_transport_down_start_is_refused_rather_than_served_from_cache() {
     let tree = PublishedTree::publish("transport-down-start");
     let cache_dir = scratch_cache_dir();
 
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("{e}"));
+    let rt = current_thread_runtime();
     let honest_root_bytes = rt
         .block_on(tree.remote.get_root(tree.volume.as_str(), 1))
         .unwrap_or_else(|e| panic!("{e}"))
@@ -1742,10 +1735,7 @@ fn keyless_trust_server_cache_wire_mismatch_mounts_and_reports_equivocation() {
         seeding.put_root_bytes(&tree.volume, 1, CACHED_GARBAGE);
     }
     let expected_cached_id = GrainId::of(CACHED_GARBAGE);
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("{e}"));
+    let rt = current_thread_runtime();
     let real_root_bytes = rt
         .block_on(remote_handle(&tree.mem).get_root(tree.volume.as_str(), 1))
         .unwrap_or_else(|e| panic!("{e}"))
@@ -2003,10 +1993,7 @@ pub(crate) fn plant_forged_root_at(tree: &PublishedTree, planted_seq: u64) {
         }],
     };
     let bytes = root::encode_root(&forged).unwrap_or_else(|e| panic!("{e:?}"));
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("{e}"));
+    let rt = current_thread_runtime();
     rt.block_on(
         tree.remote
             .put_root(tree.volume.as_str(), planted_seq, bytes),
@@ -2654,10 +2641,7 @@ fn still_compares_a_cached_root_backdated_by_a_year() {
         seeding.put_root_bytes(&tree.volume, 1, CACHED_GARBAGE);
     }
     let expected_cached_id = GrainId::of(CACHED_GARBAGE);
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("{e}"));
+    let rt = current_thread_runtime();
     let real_root_bytes = rt
         .block_on(remote_handle(&tree.mem).get_root(tree.volume.as_str(), 1))
         .unwrap_or_else(|e| panic!("{e}"))
@@ -2850,10 +2834,7 @@ fn the_mount_reports_what_it_pinned_and_that_history_is_unchecked() {
         // `tree.remote` is moved into `open` below, and `pre.root_bytes`
         // is that same wire read, unchanged, per `resolve_root`'s own
         // doc.
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap_or_else(|e| panic!("{e}"));
+        let rt = current_thread_runtime();
         let expected_root_bytes = rt
             .block_on(remote_handle(&tree.mem).get_root(tree.volume.as_str(), 1))
             .unwrap_or_else(|e| panic!("{mode_name}: {e}"))
@@ -3948,13 +3929,6 @@ fn every_write_into_the_open_sink_parameter_is_a_whole_message() {
 }
 
 // ------------------------------------------------ accepting a published root after open
-
-fn current_thread_runtime() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| panic!("{e}"))
-}
 
 /// A successor of the tree's honest head for `volume` at `seq`, signed by
 /// `key`: `parent` names the real head, and the manifest, binmap and sheaf

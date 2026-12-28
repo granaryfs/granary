@@ -348,4 +348,4 @@ fn decode_record(path: &Path, bytes: &[u8]) -> Result<DecodedCard, ProfileStoreE
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-pub(crate) use tests::record;
+pub(crate) use tests::{alias, record};

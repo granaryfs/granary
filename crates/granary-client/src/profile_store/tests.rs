@@ -30,7 +30,8 @@ pub(crate) fn record(line: &[u8]) -> Vec<u8> {
     [b"granary-profile-v1\n", line, b"\n"].concat()
 }
 
-fn alias() -> ProfileName {
+/// Parses the profile name that these tests share.
+pub(crate) fn alias() -> ProfileName {
     ProfileName::parse(b"alias").unwrap()
 }
 
