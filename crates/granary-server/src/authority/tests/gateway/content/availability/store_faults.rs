@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use std::collections::VecDeque;
-use std::fmt::Write as _;
 use std::future::{Future, pending};
 use std::pin::Pin;
 use std::sync::{Mutex, atomic::AtomicU64};
@@ -10,7 +9,7 @@ use std::sync::{Mutex, atomic::AtomicU64};
 use object_store::client::{HttpError, HttpErrorKind, HttpRequest, HttpResponse, HttpService};
 
 use crate::authority::content::intake::{Outcome, run};
-use crate::authority::content::store::tests::s3_fixture;
+use crate::authority::content::store::tests::{root_list_page, s3_fixture};
 use crate::race::{Raced, race};
 
 use super::*;
@@ -92,19 +91,8 @@ impl HttpService for Wire {
             };
             self.record_call(route).await?;
             if list {
-                let next = if page < self.pages {
-                    "<IsTruncated>true</IsTruncated><NextContinuationToken>next</NextContinuationToken>"
-                } else {
-                    "<IsTruncated>false</IsTruncated>"
-                };
                 return Ok(HttpResponse::new(
-                    Bytes::from(format!(
-                        "<ListBucketResult>{next}<Contents><Key>root/{}/{page:020}</Key>\
-                     <LastModified>2026-01-01T00:00:00Z</LastModified><ETag>fixture</ETag>\
-                     <Size>128</Size></Contents></ListBucketResult>",
-                        a().as_str()
-                    ))
-                    .into(),
+                    root_list_page(&a(), [page], page < self.pages).into(),
                 ));
             }
             let Some(bytes) = s3::get_object(&self.backend, key).await.unwrap() else {
@@ -173,8 +161,11 @@ async fn root_transport_failures_and_definitive_damage_have_distinct_http_answer
     run.join_next().await.unwrap().unwrap();
 }
 
+/// Retries the current operation while counting the initial and final scans once each.
 #[tokio::test]
 async fn intake_retries_at_the_current_page_root_and_final_recheck() {
+    use crate::metrics::MetricsMode;
+    use crate::metrics::tests::{new_metrics, sample, sources};
     let backend = Arc::new(InMemory::new());
     let store = granary_store::backend::GranaryStore::new(backend.clone());
     let mut objects = Objects::default();
@@ -192,13 +183,16 @@ async fn intake_retries_at_the_current_page_root_and_final_recheck() {
         (anchor.to_owned(), true),
         ("recheck:2".to_owned(), false),
     ]);
-    let source = s3_fixture(wire.clone()).with_limits(
-        ValidationLimits {
-            wall_time: Duration::from_millis(50),
-            ..ValidationLimits::default()
-        },
-        2,
-    );
+    let metrics = Arc::new(new_metrics(MetricsMode::Authority));
+    let source = s3_fixture(wire.clone())
+        .with_metrics(metrics.clone())
+        .with_limits(
+            ValidationLimits {
+                wall_time: Duration::from_millis(50),
+                ..ValidationLimits::default()
+            },
+            2,
+        );
     let keys = TrustedKeys::new([*publisher().public_key()]).unwrap();
     let outcome = run(&source, Arc::new(FixedClock), a(), keys).await;
     assert!(matches!(outcome, Outcome::Verified(_)), "{outcome:?}");
@@ -208,6 +202,17 @@ async fn intake_retries_at_the_current_page_root_and_final_recheck() {
     assert_eq!((at("list:1"), at("list:2")), (1, 2));
     assert_eq!((at(anchor), at(head)), (2, 2));
     assert_eq!((at("recheck:1"), at("recheck:2")), (1, 2));
+    let text = metrics.snapshot(sources()).render_prometheus().unwrap();
+    for (result, count) in [
+        ("ok", 2),
+        ("missing", 0),
+        ("conflict", 0),
+        ("error", 0),
+        ("cancelled", 0),
+    ] {
+        let series = format!("storage_calls_total{{operation=\"max_seq\",result=\"{result}\"}}");
+        assert_eq!(sample(&text, &series), count, "{series}");
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -282,19 +287,10 @@ impl HttpService for Moving {
                 return self.wire.call(request).await;
             }
             self.wire.record_call(route).await?;
-            let mut body = String::from("<ListBucketResult><IsTruncated>false</IsTruncated>");
-            for seq in 1..=self.head.load(Ordering::Relaxed) {
-                write!(
-                    body,
-                    "<Contents><Key>root/{}/{seq:020}</Key>\
-                     <LastModified>2026-01-01T00:00:00Z</LastModified><ETag>fixture</ETag>\
-                     <Size>128</Size></Contents>",
-                    a().as_str()
-                )
-                .unwrap();
-            }
-            body.push_str("</ListBucketResult>");
-            Ok(HttpResponse::new(Bytes::from(body).into()))
+            let head = self.head.load(Ordering::Relaxed);
+            Ok(HttpResponse::new(
+                root_list_page(&a(), 1..=head, false).into(),
+            ))
         })
     }
 }

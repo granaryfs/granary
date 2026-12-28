@@ -231,8 +231,16 @@ async fn maintenance_schedule(schedule: Schedule) {
     let (shutdown, receiver) = tokio::sync::watch::channel(false);
     let host =
         granary_server::DebugGrantHost::new(&mut SeededSecureRandom::from_key([4; 32])).unwrap();
-    let startup = intent_maintenance(&service, receiver, &host, tests::BOUND_ADDR.into())
-        .with_subscriber(subscriber.clone());
+    let ready_calls = std::cell::Cell::new(0);
+    let mut ready = || ready_calls.set(ready_calls.get() + 1);
+    let startup = intent_maintenance(
+        &service,
+        receiver,
+        &host,
+        tests::BOUND_ADDR.into(),
+        &mut ready,
+    )
+    .with_subscriber(subscriber.clone());
     tokio::pin!(startup);
     let mut tasks = tokio::task::JoinSet::new();
     let skipped = 2 + usize::from(stalled);
@@ -258,6 +266,10 @@ async fn maintenance_schedule(schedule: Schedule) {
         }
     }
     .with_subscriber(subscriber.clone());
+    assert_eq!(
+        ready_calls.get(),
+        usize::from(!matches!(schedule, Schedule::Shutdown))
+    );
     tokio::pin!(maintenance);
     let sequence = reader.snapshot().sequence;
     if matches!(schedule, Schedule::Stalled) {

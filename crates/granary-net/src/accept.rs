@@ -47,7 +47,7 @@ use tokio::time::timeout;
 
 use crate::alpn::Protocol;
 use crate::identity::{ConnectionIdentity, Identified};
-use crate::preface::PrefaceDeadline;
+use crate::preface::{PrefaceDeadline, PrefaceTimeout};
 use crate::shutdown_ack::ShutdownAck;
 
 /// The most connections that may be resident at once.
@@ -358,9 +358,32 @@ impl Listener for tokio::net::TcpListener {
     }
 }
 
+/// An event in the lifetime of an admitted data connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionEvent {
+    /// An accepted stream acquired a resident slot.
+    Admitted,
+    /// A connection task is releasing its resident slot.
+    Closed,
+    /// The TLS handshake timer expired.
+    TlsHandshakeTimeout,
+    /// The HTTP/1 header or HTTP/2 preface timer expired.
+    HeaderOrPrefaceTimeout,
+    /// The hard connection lifetime expired.
+    LifetimeExpired,
+}
+
+/// Receives data connection events synchronously on the serving runtime.
+pub trait ConnectionObserver: std::fmt::Debug + Send + Sync {
+    /// Records an event without blocking the serving task.
+    fn record_connection_event(&self, event: ConnectionEvent);
+}
+
 /// The bounds an operator may vary, defaulting to the named constants above.
 #[derive(Debug, Clone)]
 pub struct AcceptConfig {
+    /// Optional observer shared with the admitted connection tasks.
+    pub observer: Option<Arc<dyn ConnectionObserver>>,
     /// The most connections that may be resident at once.
     ///
     /// **Must be in `1..=Semaphore::MAX_PERMITS`.** This field is not
@@ -419,6 +442,7 @@ pub struct AcceptConfig {
 impl Default for AcceptConfig {
     fn default() -> Self {
         Self {
+            observer: None,
             max_connections: MAX_CONNECTIONS,
             tls_handshake_timeout: TLS_HANDSHAKE_TIMEOUT,
             header_read_timeout: HEADER_READ_TIMEOUT,
@@ -596,10 +620,26 @@ async fn until_shutdown<F: Future>(
     }
 }
 
+/// Owns the admission until the task exits or is dropped.
+struct ConnectionSlot {
+    observer: Option<Arc<dyn ConnectionObserver>>,
+    drain: watch::Receiver<Option<tokio::time::Instant>>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Drop for ConnectionSlot {
+    fn drop(&mut self) {
+        // Publish the departure before releasing the drain receiver and permit.
+        if let Some(observer) = &self.observer {
+            observer.record_connection_event(ConnectionEvent::Closed);
+        }
+    }
+}
+
 /// One admitted connection, from TLS through to the end of its last request.
 ///
-/// `permit` is held for the whole task and released however it ends, which is
-/// what makes the cap a bound on resident connections rather than on accepts.
+/// The permit in `slot` is held for the whole task and bounds resident
+/// connections.
 ///
 /// `drain` is subscribed before the spawn and holds a receiver from that
 /// moment. That is why shutdown is watched here too: a task still handshaking
@@ -609,10 +649,9 @@ async fn connection<IO, S, B>(
     io: IO,
     tls: Arc<rustls::ServerConfig>,
     service: S,
-    drain: watch::Receiver<Option<tokio::time::Instant>>,
+    mut slot: ConnectionSlot,
     mut shutdown: watch::Receiver<bool>,
     config: AcceptConfig,
-    permit: OwnedSemaphorePermit,
 ) where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     S: Service<Request<hyper::body::Incoming>, Response = Response<B>> + Send + 'static,
@@ -622,7 +661,7 @@ async fn connection<IO, S, B>(
     B::Data: Send,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
-    let _permit = permit;
+    let observer = slot.observer.as_deref();
 
     let acceptor = tokio_rustls::TlsAcceptor::from(tls);
     let handshake = timeout(config.tls_handshake_timeout, acceptor.accept(io));
@@ -633,6 +672,9 @@ async fn connection<IO, S, B>(
             return;
         }
         Some(Err(_expired)) => {
+            if let Some(observer) = observer {
+                observer.record_connection_event(ConnectionEvent::TlsHandshakeTimeout);
+            }
             tracing::warn!(
                 timeout = ?config.tls_handshake_timeout,
                 "tls handshake timed out"
@@ -708,11 +750,13 @@ async fn connection<IO, S, B>(
         Protocol::Http1 => {
             expire(
                 config.connection_max_lifetime,
+                observer,
                 drain_watched(
-                    drain,
+                    &mut slot.drain,
                     rotate_after,
                     None,
                     builder.serve_connection(TokioIo::new(stream), service),
+                    observer.map(|observer| (observer, protocol)),
                 ),
             )
             .await;
@@ -723,11 +767,13 @@ async fn connection<IO, S, B>(
             let io = ShutdownAck::new(bounded, Arc::clone(&stop));
             expire(
                 config.connection_max_lifetime,
+                observer,
                 drain_watched(
-                    drain,
+                    &mut slot.drain,
                     rotate_after,
                     Some(&stop),
                     builder.serve_connection(TokioIo::new(io), service),
+                    observer.map(|observer| (observer, protocol)),
                 ),
             )
             .await;
@@ -753,8 +799,15 @@ async fn connection<IO, S, B>(
 ///
 /// [`CONNECTION_MAX_LIFETIME`] carries the reasoning for the value and for why
 /// this clock has to exist at all.
-async fn expire<F: Future<Output = ()>>(lifetime: Duration, served: F) {
+async fn expire<F: Future<Output = ()>>(
+    lifetime: Duration,
+    observer: Option<&dyn ConnectionObserver>,
+    served: F,
+) {
     if timeout(lifetime, served).await.is_err() {
+        if let Some(observer) = observer {
+            observer.record_connection_event(ConnectionEvent::LifetimeExpired);
+        }
         // **`info!`, and the level is the claim: this is the design
         // running, not an anomaly.** A connection still present after its
         // graceful rotation window ends here — so at `warn!` the level that
@@ -773,16 +826,17 @@ async fn expire<F: Future<Output = ()>>(lifetime: Duration, served: F) {
 /// passes a slot for the stop instant, which reaches the read layer after the
 /// graceful shutdown request. A rotating connection still watches for server stop.
 async fn drain_watched<C>(
-    mut drain: watch::Receiver<Option<tokio::time::Instant>>,
+    drain: &mut watch::Receiver<Option<tokio::time::Instant>>,
     rotate_after: Option<Duration>,
     stop: Option<&OnceLock<tokio::time::Instant>>,
     connection: C,
+    observed: Option<(&dyn ConnectionObserver, Protocol)>,
 ) where
     C: GracefulConnection,
-    C::Error: std::fmt::Display,
+    C::Error: std::fmt::Display + Into<Box<dyn std::error::Error + Send + Sync>>,
 {
     let mut connection = std::pin::pin!(connection);
-    let until_rotation = race(&mut drain, connection.as_mut());
+    let until_rotation = race(drain, connection.as_mut());
     let first = match rotate_after {
         Some(after) => match timeout(after, until_rotation).await {
             Ok(result) => Some(result),
@@ -800,11 +854,11 @@ async fn drain_watched<C>(
         result
     } else {
         connection.as_mut().graceful_shutdown();
-        let observed = match first {
-            Some(observed) => observed,
-            None => race(&mut drain, connection.as_mut()).await,
+        let after_drain = match first {
+            Some(raced) => raced,
+            None => race(drain, connection.as_mut()).await,
         };
-        match observed {
+        match after_drain {
             Raced::Ready(result) => result,
             Raced::Shutdown(_) => {
                 if let (Some(stop), Some(started)) = (stop, *drain.borrow()) {
@@ -816,6 +870,39 @@ async fn drain_watched<C>(
     };
     if let Err(error) = result {
         tracing::warn!(%error, "connection ended in error");
+        if let Some((observer, protocol)) = observed
+            && header_or_preface_timeout(protocol, error.into().as_ref())
+        {
+            observer.record_connection_event(ConnectionEvent::HeaderOrPrefaceTimeout);
+        }
+    }
+}
+
+/// Checks whether the selected protocol's header or preface timer ended the connection.
+fn header_or_preface_timeout(
+    protocol: Protocol,
+    error: &(dyn std::error::Error + 'static),
+) -> bool {
+    match protocol {
+        // Hyper's own header timeout has no cause. is_timeout walks causes
+        // for other errors, which can include a caller-supplied I/O error.
+        Protocol::Http1 => error
+            .downcast_ref::<hyper::Error>()
+            .is_some_and(|hyper| error.source().is_none() && hyper.is_timeout()),
+        Protocol::Http2 => {
+            const CHAIN_MAX: usize = 16;
+            std::iter::successors(Some(error), |cause| cause.source())
+                .take(CHAIN_MAX)
+                .any(|cause| {
+                    cause
+                        .downcast_ref::<std::io::Error>()
+                        .and_then(std::io::Error::get_ref)
+                        .and_then(
+                            <dyn std::error::Error + Send + Sync>::downcast_ref::<PrefaceTimeout>,
+                        )
+                        .is_some()
+                })
+        }
     }
 }
 
@@ -949,14 +1036,24 @@ where
             }
         };
 
+        let mut connection_config = config.clone();
+        let observer = connection_config.observer.take();
+        let drain_rx = drain.subscribe();
+        if let Some(observer) = &observer {
+            observer.record_connection_event(ConnectionEvent::Admitted);
+        }
+        let slot = ConnectionSlot {
+            observer,
+            drain: drain_rx,
+            _permit: permit,
+        };
         let task = connection(
             io,
             Arc::clone(&tls),
             service.clone(),
-            drain.subscribe(),
+            slot,
             shutdown.clone(),
-            config.clone(),
-            permit,
+            connection_config,
         );
         #[expect(
             clippy::disallowed_methods,

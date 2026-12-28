@@ -123,12 +123,21 @@ impl<IO> PrefaceDeadline<IO> {
     }
 }
 
-/// The error a peer sees when its preface never arrived.
+/// The local HTTP/2 preface timer expired.
+#[derive(Debug)]
+pub(crate) struct PrefaceTimeout;
+
+impl std::fmt::Display for PrefaceTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the http/2 client connection preface did not arrive in time")
+    }
+}
+
+impl std::error::Error for PrefaceTimeout {}
+
+/// The local I/O error when the HTTP/2 preface deadline expires.
 fn expired() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::TimedOut,
-        "the http/2 client connection preface did not arrive in time",
-    )
+    io::Error::new(io::ErrorKind::TimedOut, PrefaceTimeout)
 }
 
 /// Manual because the inner IO is not required to be `Debug`. It is

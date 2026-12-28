@@ -24,7 +24,7 @@ use granary_core::hash::GrainId;
 use granary_core::identity::WriterIdentity;
 use granary_core::root::{self, RootDoc, VolumeName};
 use granary_core::runmarker::{RunMarker, decode_marker, encode_marker};
-use granary_core::sheaf::Timestamp;
+use granary_core::sheaf::{SheafDoc, Timestamp, decode_sheaf};
 use granary_net::alpn::ALPN_HTTP11;
 use granary_net::secure_random::OsSecureRandom;
 use granary_server::{VerbOptions, mint};
@@ -104,7 +104,7 @@ impl Fixture {
         ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         let ca = ca_params.self_signed(&ca_key).unwrap();
         let issuer = rcgen::Issuer::from_params(&ca_params, &ca_key);
-        let mut server = rcgen::CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
+        let mut server = rcgen::CertificateParams::new(vec![super::tls::HOST.to_owned()]).unwrap();
         server.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
         let server_key = rcgen::KeyPair::generate().unwrap();
         let server_cert = server.signed_by(&server_key, &issuer).unwrap();
@@ -239,6 +239,15 @@ impl Fixture {
         command
     }
 
+    /// Prepares a shipped authority command with dedicated metrics credentials.
+    pub(super) fn metrics_command(&self) -> (Command, SocketAddr, PathBuf) {
+        let (address, cert) =
+            super::metrics_fixture::provision_listener(&self.dir.join("metrics")).unwrap();
+        let mut command = self.command();
+        command.env(super::metrics_fixture::LISTEN, address.to_string());
+        (command, address, cert)
+    }
+
     pub(super) fn plan(&self, command: &mut Command, site: &str, k: u32, fail: bool) {
         command
             .env(
@@ -306,6 +315,8 @@ impl Fixture {
             .await
             .unwrap()
             .unwrap();
+        // The shipped client does the same; without it a request waits for a delayed ACK.
+        tcp.set_nodelay(true).unwrap();
         let stream = timeout(
             WAIT,
             TlsConnector::from(Arc::new(self.client(cred)))
@@ -367,6 +378,13 @@ pub(super) struct Candidate {
 }
 
 impl Candidate {
+    /// Returns the change record that the candidate names.
+    pub(super) async fn sheaf(&self) -> SheafDoc {
+        let doc = root::decode_root(&self.root).unwrap();
+        let bytes = self.store.get_meta(doc.volume.as_str(), &doc.sheaf_head);
+        decode_sheaf(&bytes.await.unwrap()).unwrap()
+    }
+
     /// Copy the prepared closure through the shipped host's upload routes.
     /// Return the request count so request IDs can be attributed after setup.
     pub(super) async fn seed(&self, peer: &mut Peer) -> u64 {

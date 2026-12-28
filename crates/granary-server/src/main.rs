@@ -58,6 +58,7 @@
 
 mod demo;
 mod loopback_identity;
+mod metrics_export;
 /// The integration tests' exclusive scratch guard: `scratch` claims a fresh
 /// directory with `mkdtemp`, and the guard removes only that directory when
 /// dropped, including on unwind. `tests/scratch_guard.rs` tests the guard.
@@ -90,7 +91,8 @@ use granary_net::accept::{AcceptConfig, SHUTDOWN_DEADLINE, serve};
 use granary_net::secure_random::OsSecureRandom;
 use granary_net::tls::{ClientAuth, TlsConfigError, server_tls_config};
 use granary_server::config::ENV_ALLOW_UNAUTHENTICATED_WRITES;
-use granary_server::config::shield::{Shield, ShieldOrigin};
+use granary_server::config::shield::Shield;
+use granary_server::metrics::{MetricsMode, ObservedStore};
 use granary_server::{
     AuthorityParts, EXIT_STARTUP_FAILED, EnrollmentReader, FileLog, GrainService, Pause,
     PrincipalControls, VolumeConfig, WireSnapshotRequest, config, host_boot_id, race,
@@ -301,7 +303,7 @@ fn startup_log_filter(value: Option<&OsStr>) -> Result<EnvFilter, &'static str> 
         .map_err(|_| "malformed RUST_LOG: invalid filter directive")
 }
 
-/// Starts the selected server or runs the requested command.
+/// Starts the configured data service or dispatches a local command.
 #[expect(
     clippy::too_many_lines,
     reason = "composition preserves startup ordering and ownership across the two host branches"
@@ -343,6 +345,8 @@ fn main() {
     let listen = required(LISTEN);
     let cert_path = required(TLS_CERT);
     let key_path = required(TLS_KEY);
+    let metrics_config = config::metrics::from_env(&listen, std::path::Path::new(&key_path))
+        .unwrap_or_else(|reason| startup_failure(&reason));
 
     // PINNED rather than left to tokio's default, and the value is the
     // same one tokio would have picked. The verify permit count is
@@ -434,6 +438,21 @@ fn main() {
         },
     );
 
+    let (mut export, data_addrs) =
+        metrics_config.map_or((None, None), |(endpoint, config, addresses)| {
+            let mode = if authority.is_some() {
+                MetricsMode::Authority
+            } else {
+                shield
+                    .as_ref()
+                    .map_or(MetricsMode::Standalone, Shield::metrics_mode)
+            };
+            let exporter = metrics_export::Export::start(endpoint, config, mode)
+                .unwrap_or_else(|reason| startup_failure(&reason));
+            (Some(exporter), Some(addresses))
+        });
+    let metrics = export.as_ref().map(|export| export.metrics.clone());
+
     // Both store constructors run under the runtime guard because either
     // can select `s3:`, whose HTTP client depends on the reactor. Shielded
     // startup installs the bounded S3 error-body connector.
@@ -456,10 +475,12 @@ fn main() {
     if let Some((config, boot)) = authority {
         // Resolution may block, so finish it on the main thread before the
         // host is polled. Readiness still requires binding only in its callback.
-        let addresses: Vec<_> = listen
-            .to_socket_addrs()
-            .unwrap_or_else(|error| startup_failure(&format!("{LISTEN}={listen:?}: {error}")))
-            .collect();
+        let addresses: Vec<_> = data_addrs.unwrap_or_else(|| {
+            listen
+                .to_socket_addrs()
+                .unwrap_or_else(|error| startup_failure(&format!("{LISTEN}={listen:?}: {error}")))
+                .collect()
+        });
         if addresses.is_empty() {
             startup_failure(&format!("{LISTEN}={listen:?}: no addresses resolved"));
         }
@@ -471,7 +492,10 @@ fn main() {
         // walks finish on a thread of their own before it starts.
         let mut signalled = std::pin::pin!(signalled);
         let opened = {
-            let store = Arc::clone(&store_config.store);
+            let store = ObservedStore::new(
+                GranaryStore::new(Arc::clone(&store_config.store)),
+                metrics.clone(),
+            );
             let deadline = store_config.dispatch_deadline;
             let directory = config.enrollment_dir.clone();
             let accept_unsupported = config.accept_unsupported_filesystem;
@@ -479,18 +503,8 @@ fn main() {
             let worker = std::thread::Builder::new().name("enrollment-readers".to_owned());
             runtime.block_on(run_unless_shutdown(worker, signalled.as_mut(), move || {
                 let reader = EnrollmentReader::open(&directory, accept_unsupported)?;
-                let service = GrainService::with_deadline(
-                    Arc::new(GranaryStore::new(store)),
-                    BASE,
-                    workers,
-                    deadline,
-                )
-                .with_debug_grants(
-                    &grant_host,
-                    &directory,
-                    accept_unsupported,
-                    capture,
-                )?;
+                let service = GrainService::with_deadline(Arc::new(store), BASE, workers, deadline)
+                    .with_debug_grants(&grant_host, &directory, accept_unsupported, capture)?;
                 Ok::<_, granary_server::ReaderStartError>((reader, service))
             }))
         };
@@ -501,7 +515,8 @@ fn main() {
                 config::authority::ENV_ENROLLMENT_DIR,
             )),
             Err(error) => startup_failure(&format!("opening the enrollment readers: {error}")),
-            // No engine or listener exists yet, so there is nothing to drain.
+            // The data listener and engine have yet to start. Process exit
+            // closes the metrics socket if it is already bound.
             // The exit does not wait for a stalled walk.
             Ok(None) => std::process::exit(granary_server::EXIT_DRAINED),
         };
@@ -523,8 +538,14 @@ fn main() {
         let engine_reader = reader.clone();
         let state_dir = config.state_dir.clone();
         let accept_unsupported = config.accept_unsupported_filesystem;
-        let engine_store = GranaryStore::new(Arc::clone(&store_config.store));
-        let admission = store_config.admission;
+        let engine_store = ObservedStore::new(
+            GranaryStore::new(Arc::clone(&store_config.store)),
+            metrics.clone(),
+        );
+        let mut admission = store_config.admission;
+        if let Some(metrics) = metrics {
+            admission = admission.with_metrics(metrics);
+        }
         let budget = SHUTDOWN_DEADLINE;
         let support_path = config.enrollment_dir.join("SUPPORT");
         let support_configuration = granary_server::retain_configuration(
@@ -571,7 +592,7 @@ fn main() {
                 }
             },
             move |handle, mut shutdown| {
-                let service =
+                let mut service =
                     service.with_authority_writes(reader, controls, counters, &config, handle);
                 // The callback is synchronous, already inside block_on's
                 // runtime context. Conversion registers the nonblocking socket.
@@ -592,15 +613,28 @@ fn main() {
                     )
                 });
                 let draining = service.draining();
-                let accept = AcceptConfig {
+                let mut accept = AcceptConfig {
                     shutdown_deadline: budget,
                     ..AcceptConfig::default()
                 };
+                if let Some(export) = &export {
+                    service = export.with_metrics(service, &mut accept);
+                }
                 Ok::<_, std::io::Error>(async move {
                     #[cfg(feature = "crash-points")]
                     granary_server::hold_host_test_worker();
-                    let maintenance =
-                        intent_maintenance(&service, shutdown.clone(), &grant_host, addr).await;
+                    let maintenance = intent_maintenance(
+                        &service,
+                        shutdown.clone(),
+                        &grant_host,
+                        addr,
+                        &mut || {
+                            if let Some(export) = &mut export {
+                                export.ready::<()>(service.wire_bytes(), accept.clone(), None);
+                            }
+                        },
+                    )
+                    .await;
                     let support_shutdown = shutdown.clone();
                     let sampling = async move {
                         if let Some(writer) = support {
@@ -614,6 +648,7 @@ fn main() {
                                 break;
                             }
                         }
+                        drop(export);
                         draining.begin();
                         #[cfg(feature = "crash-points")]
                         granary_server::observe_host_test_forward(
@@ -667,14 +702,18 @@ fn main() {
         capture,
         allow_unauthenticated_writes,
         shield_wire_env,
+        export,
     }
     .run(
-        shield,
-        GranaryStore::new(store_config.store),
+        shield.map(|shield| shield.with_metrics(metrics.is_some())),
+        ObservedStore::new(GranaryStore::new(store_config.store), metrics),
         store_config.dispatch_deadline,
         workers,
         signalled,
-        bind_standalone,
+        |runtime, listen| match data_addrs.as_deref() {
+            Some(addresses) => bind_standalone(runtime, listen, addresses),
+            None => bind_standalone(runtime, listen, listen),
+        },
     );
 }
 
@@ -687,14 +726,17 @@ struct Standalone {
     capture: granary_server::CaptureHandle,
     allow_unauthenticated_writes: bool,
     shield_wire_env: Option<(String, String, String)>,
+    export: Option<metrics_export::Export>,
 }
 
+/// Binds the data endpoint and obtains the address for the readiness event.
 fn bind_standalone(
     runtime: &tokio::runtime::Runtime,
     listen: &str,
+    addresses: impl tokio::net::ToSocketAddrs,
 ) -> (tokio::net::TcpListener, std::net::SocketAddr) {
     let listener = runtime
-        .block_on(tokio::net::TcpListener::bind(listen))
+        .block_on(tokio::net::TcpListener::bind(addresses))
         .unwrap_or_else(|error| startup_failure(&format!("{LISTEN}={listen:?}: {error}")));
     let addr = listener.local_addr().unwrap_or_else(|error| {
         startup_failure(&format!("the bound address of {listen:?}: {error}"))
@@ -722,10 +764,11 @@ fn standalone_write_policy<R>(
 }
 
 impl Standalone {
-    fn run<L: granary_net::accept::Listener>(
+    /// Verifies the configured shield, then serves through the selected store.
+    fn run<L: granary_net::accept::Listener, B: BinStore + RootStore + 'static>(
         self,
         shield: Option<Shield>,
-        origin: ShieldOrigin,
+        origin: B,
         deadline: Option<Duration>,
         workers: usize,
         signalled: impl std::future::Future<Output = ()> + Send,
@@ -747,14 +790,19 @@ impl Standalone {
             self.serve(service, signalled, Some(store), bind);
         }
         let service = GrainService::with_deadline(Arc::new(origin), BASE, workers, deadline);
-        self.serve(service, signalled, None, bind);
+        self.serve(service, signalled, None::<Arc<ShieldedStore<B>>>, bind);
     }
 
-    fn serve<R: RootStore + BinStore + 'static, L: granary_net::accept::Listener>(
+    /// Serves a standalone store and retains the shield for shutdown reporting.
+    fn serve<
+        R: RootStore + BinStore + 'static,
+        L: granary_net::accept::Listener,
+        B: Send + Sync + 'static,
+    >(
         self,
         service: GrainService<R>,
         signalled: impl std::future::Future<Output = ()> + Send,
-        shield: Option<Arc<ShieldedStore<ShieldOrigin>>>,
+        shield: Option<Arc<ShieldedStore<B>>>,
         bind: impl FnOnce(&tokio::runtime::Runtime, &str) -> (L, std::net::SocketAddr),
     ) -> ! {
         let service = standalone_write_policy(service, self.allow_unauthenticated_writes);
@@ -765,7 +813,12 @@ impl Standalone {
             wire_snapshot_env()
         };
         let (listener, addr) = bind(&self.runtime, &self.listen);
-        let service = service.with_capture(self.capture);
+        let mut service = service.with_capture(self.capture);
+        let mut accept = AcceptConfig::default();
+        let mut export = self.export;
+        if let Some(export) = &export {
+            service = export.with_metrics(service, &mut accept);
+        }
         let wire_handle = service.wire_bytes();
         let mut signalled = std::pin::pin!(signalled);
         // If the shielded post-bind readiness check observes shutdown, exit
@@ -775,6 +828,9 @@ impl Standalone {
             std::process::exit(granary_server::EXIT_DRAINED);
         }
         self.grant_host.ready(addr);
+        if let Some(export) = &mut export {
+            export.ready(wire_handle.clone(), accept.clone(), shield.clone());
+        }
 
         // Stop writes before the trigger resolves and the accept loop
         // begins its bounded drain.
@@ -785,6 +841,7 @@ impl Standalone {
             } else {
                 signalled.await;
             }
+            drop(export);
             draining.begin();
         };
 
@@ -801,7 +858,7 @@ impl Standalone {
             listener,
             self.tls,
             service,
-            AcceptConfig::default(),
+            accept,
             trigger,
             wire_snapshot,
         )
@@ -853,14 +910,16 @@ const STARTUP_MAINTENANCE_WAIT: Duration = Duration::from_secs(2);
 /// startup pass before starting the timer, so passes never overlap.
 ///
 /// # Cancellation safety
-/// Dropping this future, or the one it returns, abandons the pass. Dropping the reply cannot
-/// cancel a mutation the worker has taken.
-async fn intent_maintenance<R>(
-    service: &GrainService<R>,
+/// Dropping either future abandons its unfinished pass. A worker can still
+/// complete a mutation it has accepted. Dropping the startup future while
+/// it is pending also skips its readiness callback.
+async fn intent_maintenance<'a, R>(
+    service: &'a GrainService<R>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
     grant_host: &granary_server::DebugGrantHost,
     addr: std::net::SocketAddr,
-) -> impl std::future::Future<Output = ()> {
+    ready: &mut dyn FnMut(),
+) -> impl std::future::Future<Output = ()> + use<'a, R> {
     // Only the wait expires: the same pass is polled on beside serving. A
     // closed shutdown channel skips readiness too, as `forward` treats it as
     // shutdown.
@@ -878,6 +937,7 @@ async fn intent_maintenance<R>(
             pending = Some(first);
         }
         grant_host.ready(addr);
+        ready();
     }
     async move {
         if let Some(first) = pending {

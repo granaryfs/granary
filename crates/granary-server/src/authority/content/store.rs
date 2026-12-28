@@ -26,6 +26,9 @@ use super::{
     PublicationValidator, Result, ValidationAttempt, ValidationError, ValidationLimits,
     ValidationObject, ValidationRead, ValidationReadError,
 };
+use crate::metrics::{
+    ServerMetrics, StorageOperation, StorageResult, observe_storage_call, storage_result,
+};
 
 mod connector;
 
@@ -40,6 +43,7 @@ const PAGE_MAX_BYTES: u64 = 8 * 1024 * 1024;
 pub struct Admission {
     pub(super) backend: Backend,
     validator: PublicationValidator,
+    metrics: Option<Arc<ServerMetrics>>,
     #[cfg(test)]
     pub(in crate::authority) intake_gate: Option<Arc<super::intake::Gate>>,
     #[cfg(test)]
@@ -72,11 +76,24 @@ impl Admission {
         Self {
             backend,
             validator: PublicationValidator::default(),
+            metrics: None,
             #[cfg(test)]
             intake_gate: None,
             #[cfg(test)]
             bin_gate: None,
         }
+    }
+
+    /// Shares the validator and authority workers' server recorder.
+    #[must_use]
+    pub fn with_metrics(mut self, metrics: Arc<ServerMetrics>) -> Self {
+        self.metrics = Some(metrics);
+        self
+    }
+
+    /// Borrows the optional recorder shared by authority workers.
+    pub(in crate::authority) fn metrics(&self) -> Option<&ServerMetrics> {
+        self.metrics.as_deref()
     }
 
     /// Set the shared work limits and the number of simultaneous attempts.
@@ -165,9 +182,14 @@ impl ValidationRead for Admission {
             gate.entered.add_permits(1);
             gate.release.acquire().await.unwrap().forget();
         }
+        let metrics = self.metrics();
         let bytes = match &self.backend {
-            Backend::S3(store) => fetch(GranaryStore::new(store.clone()), object, cap).await,
-            Backend::Memory(store) => fetch(GranaryStore::new(store.clone()), object, cap).await,
+            Backend::S3(store) => {
+                fetch(GranaryStore::new(store.clone()), object, cap, metrics).await
+            }
+            Backend::Memory(store) => {
+                fetch(GranaryStore::new(store.clone()), object, cap, metrics).await
+            }
             Backend::Unavailable => return Err(ValidationReadError::Unavailable),
             #[cfg(test)]
             Backend::ChainFixture => return Err(ValidationReadError::Unavailable),
@@ -186,26 +208,51 @@ impl ValidationRead for Admission {
     }
 }
 
+/// Reads one object from the validator's selected backend.
+///
+/// # Cancellation safety
+/// Dropping the future abandons the partial response. A drop after the first
+/// poll records cancellation when metrics are enabled.
 async fn fetch(
     store: GranaryStore<impl ObjectStore>,
     object: ValidationObject<'_>,
     cap: u64,
+    metrics: Option<&ServerMetrics>,
 ) -> std::result::Result<Vec<u8>, RootStoreError> {
-    match object {
-        ValidationObject::Root(volume, seq) => {
-            store.get_root_bounded(volume.as_str(), seq, cap).await
-        }
-        ValidationObject::Meta(volume, id) => {
-            store.get_meta_bounded(volume.as_str(), &id, cap).await
-        }
-        ValidationObject::Bin(digest) => store.get_bin_bounded(&digest, cap).await,
-        ValidationObject::BinRange(digest, offset, len) => {
-            store.get_bin_range(&digest, offset, len).await
-        }
-    }
+    let operation = || match object {
+        ValidationObject::Root(..) => StorageOperation::GetRoot,
+        ValidationObject::Meta(..) => StorageOperation::GetMeta,
+        ValidationObject::Bin(..) => StorageOperation::GetBin,
+        ValidationObject::BinRange(..) => StorageOperation::GetBinRange,
+    };
+    observe_storage_call(
+        metrics,
+        operation,
+        async {
+            match object {
+                ValidationObject::Root(volume, seq) => {
+                    store.get_root_bounded(volume.as_str(), seq, cap).await
+                }
+                ValidationObject::Meta(volume, id) => {
+                    store.get_meta_bounded(volume.as_str(), &id, cap).await
+                }
+                ValidationObject::Bin(digest) => store.get_bin_bounded(&digest, cap).await,
+                ValidationObject::BinRange(digest, offset, len) => {
+                    store.get_bin_range(&digest, offset, len).await
+                }
+            }
+        },
+        storage_result,
+    )
+    .await
 }
 
-/// A rule-6 listing has no usable maximum until the listing ends.
+/// Returns the greatest listed root sequence above `floor`, if any.
+/// Records one observation for the entire rule-6 scan, including retries.
+///
+/// # Cancellation safety
+/// A drop abandons the listing, can leave `attempt` partially charged and
+/// records cancellation after the first poll when metrics are enabled.
 pub(crate) async fn max_seq(
     source: &Admission,
     attempt: &mut ValidationAttempt,
@@ -214,43 +261,66 @@ pub(crate) async fn max_seq(
 ) -> Result<Option<u64>> {
     let prefix = Path::from(format!("root/{}", volume.as_str()));
     let offset = floor.map(|seq| format!("{prefix}/{}", format_hint_body(seq)));
-    let mut head = None;
+    let classify = |result: &Result<Option<u64>>| match result {
+        Ok(Some(_)) => StorageResult::Ok,
+        Ok(None) => StorageResult::Missing,
+        Err(_) => StorageResult::Error,
+    };
+    let operation = || StorageOperation::MaxSeq;
+    let metrics = source.metrics();
     match &source.backend {
         Backend::S3(store) => {
             let raw_prefix = format!("{prefix}/");
-            scan_pages(attempt, &prefix, floor, offset, |options| {
+            let scan = scan_pages(attempt, &prefix, floor, offset, |options| {
                 store.list_paginated(Some(&raw_prefix), options)
-            })
-            .await
+            });
+            observe_storage_call(metrics, operation, scan, classify).await
         }
         Backend::Memory(store) => {
-            attempt.prepare_page(0).await?;
-            attempt.list_page()?;
-            let mut stream = match offset {
-                Some(offset) => store.list_with_offset(Some(&prefix), &Path::from(offset)),
-                None => store.list(Some(&prefix)),
-            };
-            loop {
-                attempt.prepare_entry().await?;
-                let Some(meta) = attempt
-                    .request(poll_fn(|cx| stream.as_mut().poll_next(cx)))
-                    .await?
-                else {
-                    break;
-                };
-                attempt.steps(1)?;
-                consider(
-                    &prefix,
-                    floor,
-                    &mut head,
-                    &meta.map_err(|_| ValidationError::Unavailable)?,
-                );
-            }
-            Ok(head)
+            observe_storage_call(
+                metrics,
+                operation,
+                max_listed_seq(store, attempt, &prefix, floor, offset),
+                classify,
+            )
+            .await
         }
         Backend::Unavailable => Err(ValidationError::Unavailable),
         #[cfg(test)]
         Backend::ChainFixture => Err(ValidationError::Unavailable),
+    }
+}
+
+/// Finds the maximum sequence in a bounded, non-paginated listing.
+async fn max_listed_seq(
+    store: &InMemory,
+    attempt: &mut ValidationAttempt,
+    prefix: &Path,
+    floor: Option<u64>,
+    offset: Option<String>,
+) -> Result<Option<u64>> {
+    attempt.prepare_page(0).await?;
+    attempt.list_page()?;
+    let mut stream = match offset {
+        Some(offset) => store.list_with_offset(Some(prefix), &Path::from(offset)),
+        None => store.list(Some(prefix)),
+    };
+    let mut head = None;
+    loop {
+        attempt.prepare_entry().await?;
+        let Some(meta) = attempt
+            .request(poll_fn(|cx| stream.as_mut().poll_next(cx)))
+            .await?
+        else {
+            return Ok(head);
+        };
+        attempt.steps(1)?;
+        consider(
+            prefix,
+            floor,
+            &mut head,
+            &meta.map_err(|_| ValidationError::Unavailable)?,
+        );
     }
 }
 

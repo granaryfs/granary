@@ -18,6 +18,7 @@ mod conformance;
 pub(in crate::authority::tests) mod content;
 mod debug_grant;
 mod fixture;
+mod metrics;
 mod read_budget;
 mod readback;
 mod status;
@@ -1414,11 +1415,17 @@ async fn product_maintenance_enrolls_evicts_and_preserves_h_after_explicit_initi
     reason = "One provisioned service proves saturation, dispatch, refusal and resource recovery"
 )]
 async fn round1_intent_readback_respects_shared_read_count_and_enrollment_failure() {
+    use crate::metrics::{
+        Limit, MetricsMode,
+        tests::{assert_limits, new_metrics},
+    };
     use std::future::{Future, poll_fn};
     use std::task::Poll;
     // Poll the real driver only when explicitly allowed. Mailbox capacity then
     // distinguishes dispatch from merely waiting for a read permit.
-    let (fx, driver) = Fx::new(true, &[], &[]).await;
+    let (mut fx, driver) = Fx::new(true, &[], &[]).await;
+    let metrics = Arc::new(new_metrics(MetricsMode::Authority));
+    fx.service = fx.service.with_metrics(metrics.clone());
     let mut driver = std::pin::pin!(driver.run());
     let provisioning = async {
         fx.handle.initialise(&a()).await.unwrap();
@@ -1609,6 +1616,13 @@ async fn round1_intent_readback_respects_shared_read_count_and_enrollment_failur
     })
     .await;
     assert_eq!((end, stopped), (RunEnd::Stopped, RunEnd::Stopped));
+    assert_limits(
+        &metrics,
+        &[
+            (Limit::IntentLookupPermit, 1),
+            (Limit::ReadResponseBudget, 1),
+        ],
+    );
 }
 
 #[tokio::test]

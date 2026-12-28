@@ -23,7 +23,7 @@
 //! library target inside this crate migrates nothing.
 //!
 //! **The surface below is CURATED, not `pub mod wire;`.** Apart from
-//! [`config`], [`race`] and [`refusals`], the modules stay `pub(crate)`;
+//! [`config`], [`metrics`], [`race`] and [`refusals`], the modules stay `pub(crate)`;
 //! only the items named in the `pub use` block escape,
 //! so what a caller outside this crate may depend on is decided here in
 //! one place rather than by whichever item happened to need `pub` for a
@@ -148,6 +148,8 @@ pub(crate) mod host;
 mod json_string;
 pub(crate) mod lifecycle;
 pub(crate) mod measurement;
+/// The server composition root's recorder and Prometheus catalogue.
+pub mod metrics;
 pub(crate) mod policy;
 pub(crate) mod principal;
 pub(crate) mod protected_dir;
@@ -158,6 +160,13 @@ pub(crate) mod sink;
 pub(crate) mod support;
 pub(crate) mod wire;
 pub(crate) mod wire_snapshot;
+
+#[cfg(test)]
+#[path = "../tests/process/output.rs"]
+mod output;
+#[cfg(test)]
+#[path = "../tests/process/mod.rs"]
+mod process;
 
 // A module of the lib rather than a `tests/` target, and the reason is
 // the curated surface above: an integration test is a separate crate and

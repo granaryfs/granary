@@ -46,6 +46,7 @@
 //! The standalone origin shield's configuration is in [`shield`].
 
 pub mod authority;
+pub mod metrics;
 pub mod shield;
 
 use std::ffi::{OsStr, OsString};

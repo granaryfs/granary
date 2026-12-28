@@ -154,6 +154,8 @@ async fn host_log_has_no_pipes_and_survives_failure() {
 async fn dispatch_loss_requires_a_dispatched_submission_and_reply_timeout() {
     use crate::authority::tests::{submission, vol};
     use crate::authority::{Answer, AuthorityHandle, HandleInner, Shared, worker::Request};
+    use crate::metrics::MetricsMode;
+    use crate::metrics::tests::{new_metrics, sample, sources};
     use std::collections::BTreeMap;
     use std::future::Future as _;
     use std::pin::pin;
@@ -207,11 +209,13 @@ async fn dispatch_loss_requires_a_dispatched_submission_and_reply_timeout() {
             }),
         };
         let (drain, mut draining) = watch::channel(schedule == "already-draining");
+        let metrics = new_metrics(MetricsMode::Authority);
         let wait = crate::adapter::publication_reply(
             &handle,
             submission(&vol("vol-a"), 1, b"candidate"),
             &mut draining,
             Some(Duration::from_millis(1)),
+            Some(&metrics),
         );
         let mut wait = pin!(wait);
         if schedule.ends_with("-draining") && schedule != "already-draining" {
@@ -224,7 +228,28 @@ async fn dispatch_loss_requires_a_dispatched_submission_and_reply_timeout() {
             );
             drain.send(true).unwrap();
         }
-        let answer = wait.await;
+        let (answer, expired) = wait.await;
+        assert_eq!(expired, schedule.ends_with("-timeout"), "{schedule}");
+        let text = metrics.snapshot(sources()).render_prometheus().unwrap();
+        let expected = if schedule == "unconfigured" {
+            "unconfigured"
+        } else {
+            "indeterminate"
+        };
+        for label in [
+            "landed",
+            "refused",
+            "pending",
+            "unconfigured",
+            "indeterminate",
+        ] {
+            let series = format!("publication_submissions_total{{result=\"{label}\"}}");
+            assert_eq!(
+                sample(&text, &series),
+                u64::from(label == expected),
+                "{schedule}: {series}"
+            );
+        }
         let notes = std::fs::read_to_string(&pipe).unwrap();
         let post_count = notes
             .lines()

@@ -28,7 +28,7 @@ use std::collections::BTreeMap;
 use std::convert::Infallible as CodecError;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll, Waker};
 
@@ -261,6 +261,16 @@ struct Counters {
     rejected_fills: AtomicU64,
     evictions: AtomicU64,
     fills: AtomicU64,
+    occupancy: Option<Occupancy>,
+}
+
+/// Mirrors occupancy under the lock that owns each set of entries.
+#[derive(Debug, Default)]
+struct Occupancy {
+    active_fills: AtomicUsize,
+    active_waiters: AtomicUsize,
+    resident_entries: AtomicUsize,
+    resident_bytes: AtomicU64,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -615,14 +625,17 @@ impl Table {
         Some(bytes)
     }
 
+    /// Removes one retained entry and publishes the new occupancy.
     fn evict(&mut self, tick: u64, victim: Key, counters: &Counters) {
         self.lru.remove(&tick);
         self.retained.remove(&victim);
         self.resident = self.resident.saturating_sub(u64::from(victim.len));
         counters.evictions.fetch_add(1, Ordering::Relaxed);
+        self.record_resident(counters);
         self.debug_assert_index_invariant();
     }
 
+    /// Retains a completed extent within the byte and entry caps.
     fn retain(&mut self, cfg: ShieldConfig, key: Key, bytes: &Arc<Checked>, counters: &Counters) {
         let size = u64::from(key.len);
         if size > cfg.retain_max_bytes || cfg.retain_max_entries == 0 {
@@ -646,7 +659,29 @@ impl Table {
             },
         );
         self.resident = self.resident.saturating_add(size);
+        self.record_resident(counters);
         self.debug_assert_index_invariant();
+    }
+
+    /// Publishes retained occupancy while the table is locked.
+    fn record_resident(&self, counters: &Counters) {
+        if let Some(occupancy) = &counters.occupancy {
+            occupancy
+                .resident_entries
+                .store(self.retained.len(), Ordering::Relaxed);
+            occupancy
+                .resident_bytes
+                .store(self.resident, Ordering::Relaxed);
+        }
+    }
+
+    /// Publishes the number of registered fills while the table is locked.
+    fn record_active_fills(&self, counters: &Counters) {
+        if let Some(occupancy) = &counters.occupancy {
+            occupancy
+                .active_fills
+                .store(self.fills.len(), Ordering::Relaxed);
+        }
     }
 }
 
@@ -658,6 +693,7 @@ pub struct ShieldBuilder<B> {
     config: ShieldConfig,
     ceiling: Option<u64>,
     delivery_pin_cap: u64,
+    metrics: bool,
 }
 
 impl<B> ShieldBuilder<B> {
@@ -685,12 +721,20 @@ impl<B> ShieldBuilder<B> {
         self
     }
 
+    /// Enables lock-free occupancy sampling for metrics when requested.
+    #[must_use]
+    pub fn metrics(mut self, enabled: bool) -> Self {
+        self.metrics = enabled;
+        self
+    }
+
     /// Build a shield that checks only the exact response length.
     #[must_use]
     pub fn build(self) -> ShieldedStore<B> {
         self.finish(None)
     }
 
+    /// Constructs empty serving state with the selected verification and caps.
     fn finish(self, verification: Option<Verification>) -> ShieldedStore<B> {
         ShieldedStore {
             inner: self.inner,
@@ -707,7 +751,10 @@ impl<B> ShieldBuilder<B> {
             }),
             verification,
             table: Mutex::new(Table::default()),
-            counters: Counters::default(),
+            counters: Counters {
+                occupancy: self.metrics.then(Occupancy::default),
+                ..Counters::default()
+            },
         }
     }
 }
@@ -739,10 +786,10 @@ pub struct ShieldedStore<B> {
     counters: Counters,
 }
 
-enum Plan {
+enum Plan<'a> {
     Hit(Arc<Checked>),
     Bypass,
-    Wait(Waiting),
+    Wait(Waiting<'a>),
     Lead(Arc<Mutex<Fill>>, Option<Charge>),
 }
 
@@ -761,6 +808,7 @@ impl<B> ShieldedStore<B> {
             config,
             ceiling: None,
             delivery_pin_cap: 0,
+            metrics: false,
         }
     }
 
@@ -812,6 +860,38 @@ impl<B> ShieldedStore<B> {
     #[must_use]
     pub fn stats(&self) -> ShieldStats {
         let table = lock(&self.table);
+        self.snapshot_stats(
+            table.fills.len(),
+            table
+                .fills
+                .values()
+                .fold(0usize, |n, f| n.saturating_add(lock(f).wakers.len())),
+            table.retained.len(),
+            table.resident,
+        )
+    }
+
+    /// Samples counters and gauges without locks if metrics were enabled.
+    /// Concurrent changes can straddle the sample, including fill settlement.
+    #[must_use]
+    pub fn metrics_stats(&self) -> Option<ShieldStats> {
+        let occupancy = self.counters.occupancy.as_ref()?;
+        Some(self.snapshot_stats(
+            occupancy.active_fills.load(Ordering::Relaxed),
+            occupancy.active_waiters.load(Ordering::Relaxed),
+            occupancy.resident_entries.load(Ordering::Relaxed),
+            occupancy.resident_bytes.load(Ordering::Relaxed),
+        ))
+    }
+
+    /// Copies counters and budget gauges with the caller's occupancy sample.
+    fn snapshot_stats(
+        &self,
+        active_fills: usize,
+        active_waiters: usize,
+        resident_entries: usize,
+        resident_bytes: u64,
+    ) -> ShieldStats {
         let c = &self.counters;
         let fill_reservation_denied = c.fill_reservation_denied.load(Ordering::Relaxed);
         let decode_scratch_denied = c.decode_scratch_denied.load(Ordering::Relaxed);
@@ -820,13 +900,10 @@ impl<B> ShieldedStore<B> {
             origin_reads: c.origin_reads.load(Ordering::Relaxed),
             hits: c.hits.load(Ordering::Relaxed),
             collapsed: c.collapsed.load(Ordering::Relaxed),
-            active_fills: table.fills.len(),
-            active_waiters: table
-                .fills
-                .values()
-                .fold(0usize, |n, f| n.saturating_add(lock(f).wakers.len())),
-            resident_bytes: table.resident,
-            resident_entries: table.retained.len(),
+            active_fills,
+            active_waiters,
+            resident_bytes,
+            resident_entries,
             charged_bytes: self
                 .budget
                 .as_ref()
@@ -856,7 +933,8 @@ impl<B> ShieldedStore<B> {
         }
     }
 
-    fn plan(&self, key: Key, check: Option<&FrameCheck>) -> Plan {
+    /// Selects the read path and reserves a waiter or fill slot when needed.
+    fn plan(&self, key: Key, check: Option<&FrameCheck>) -> Plan<'_> {
         let cfg = self.config;
         if cfg.mode == ShieldMode::PassThrough || key.len == 0 || key.len > cfg.max_extent {
             return Plan::Bypass;
@@ -878,8 +956,13 @@ impl<B> ShieldedStore<B> {
             };
             state.next_id = next;
             state.wakers.insert(id, Waker::noop().clone());
+            let active_waiters = self.counters.occupancy.as_ref().map(|o| &o.active_waiters);
+            if let Some(active_waiters) = active_waiters {
+                active_waiters.fetch_add(1, Ordering::Relaxed);
+            }
             return Plan::Wait(Waiting {
                 fill: Arc::clone(fill),
+                active_waiters,
                 id,
             });
         }
@@ -895,6 +978,7 @@ impl<B> ShieldedStore<B> {
         };
         let fill = Arc::new(Mutex::new(Fill::default()));
         table.fills.insert(key, Arc::clone(&fill));
+        table.record_active_fills(&self.counters);
         Plan::Lead(fill, charge)
     }
 
@@ -904,6 +988,7 @@ impl<B> ShieldedStore<B> {
         {
             let mut table = lock(&self.table);
             table.fills.remove(&key);
+            table.record_active_fills(&self.counters);
             if let (ShieldMode::Retain, Outcome::Ready(bytes)) = (self.config.mode, &outcome) {
                 table.retain(self.config, key, bytes, &self.counters);
             }
@@ -911,6 +996,11 @@ impl<B> ShieldedStore<B> {
         let wakers = {
             let mut state = lock(fill);
             state.outcome = Some(outcome);
+            if let Some(occupancy) = &self.counters.occupancy {
+                occupancy
+                    .active_waiters
+                    .fetch_sub(state.wakers.len(), Ordering::Relaxed);
+            }
             std::mem::take(&mut state.wakers)
         };
         for waker in wakers.into_values() {
@@ -945,12 +1035,13 @@ impl<B> Drop for LeadGuard<'_, B> {
 
 /// A request waiting on another request's fill. Dropping it (the
 /// caller's deadline, a departed client) releases its waiter slot.
-struct Waiting {
+struct Waiting<'a> {
     fill: Arc<Mutex<Fill>>,
+    active_waiters: Option<&'a AtomicUsize>,
     id: usize,
 }
 
-impl Future for Waiting {
+impl Future for Waiting<'_> {
     type Output = Outcome;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Outcome> {
@@ -969,9 +1060,18 @@ impl Future for Waiting {
     }
 }
 
-impl Drop for Waiting {
+impl Drop for Waiting<'_> {
     fn drop(&mut self) {
-        let removed = lock(&self.fill).wakers.remove(&self.id);
+        let removed = {
+            let mut state = lock(&self.fill);
+            let removed = state.wakers.remove(&self.id);
+            if removed.is_some()
+                && let Some(active_waiters) = self.active_waiters
+            {
+                active_waiters.fetch_sub(1, Ordering::Relaxed);
+            }
+            removed
+        };
         drop(removed);
     }
 }

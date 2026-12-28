@@ -11,7 +11,7 @@ only if arrivals go unstarted or p99 start lag exceeds the budget.
 Fetchers also set it if the run expires before every client starts an attempt.
 An on-time sweep start can still hit the drain deadline (drain_timed_out).
 
-Three subcommands, standard library only:
+Subcommands, standard library only:
 
 - `delay-proxy` relays TCP to an upstream (the lab's MinIO) and holds
   upstream-to-client chunks and EOF for a fixed delay, which adds that
@@ -26,7 +26,12 @@ Three subcommands, standard library only:
   one `Range` each, in staged steps, and records every scheduled request.
   The sweep stops after any step that misses its drain deadline, has
   even one local resource error (sender_errors), or exceeds the configured
-  p99 or error share threshold.
+  p99 or error share threshold. It writes the results and exits 1 in
+  those cases.
+- `scrape-load` drives the dedicated exporter alongside the data load.
+  It verifies a scrape every 15 seconds by default. The stalled cell
+  sends authorized requests without reading replies and churns TCP at
+  no more than ten attempts per second.
 - `fetchers` starts N emulated clients at once, each with a window of 32.
   A want's first 429 or 503 halves the window to a floor of 4. A refused
   want is re-polled at most twice, after a random 0.25 to 0.5 s and then
@@ -101,9 +106,11 @@ import ipaddress
 import json
 import math
 import os
+from pathlib import Path
 import random
 import re
 import shlex
+import socket
 import ssl
 import sys
 import time
@@ -136,7 +143,7 @@ SENDER_ERRORS = {errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.ENOMEM,
                  errno.EADDRNOTAVAIL, errno.EADDRINUSE, errno.EAGAIN}
 RECORD_FIELDS = ("step", "client", "want", "attempt", "scheduled_s", "start_s",
                  "end_s", "status", "body_bytes", "outcome", "venue", "label", "sent")
-RANDOM_RANGE_DEFAULTS = {"range_bytes": 118_000, "wants": 197, "seed": 1}
+RANDOM_RANGE_DEFAULTS = {"range_bytes": 118_000, "first_byte": 0, "wants": 197, "seed": 1}
 
 Want = namedtuple("Want", "first length sha256")  # sha256 is None for a random range.
 
@@ -383,10 +390,10 @@ async def one_request(conn, path, first, length):
         return 0, conn.body_bytes
 
 
-async def check_readiness(conn, path, length):
+async def check_readiness(conn, path, length, first=0):
     try:
         status, size = await asyncio.wait_for(
-            one_request(conn, path, 0, length), READINESS_TIMEOUT_S)
+            one_request(conn, path, first, length), READINESS_TIMEOUT_S)
     except asyncio.TimeoutError:
         raise SystemExit(f"fleet-loadgen: readiness probe timed out after {READINESS_TIMEOUT_S:g}s")
     if status is None:
@@ -445,13 +452,14 @@ async def record_request(conn, path, first, length, origin, record, deadline=mat
         record["outcome"] = "short_read"
 
 
-def tls_context(cafile):
+def tls_context(cafile, *, option="--cacert"):
+    """Build the HTTP/1.1 client context with the caller's trust option in errors."""
     if not cafile or "\x00" in cafile:
-        raise argparse.ArgumentTypeError("argument --cacert: expected a nonempty path without NUL")
+        raise argparse.ArgumentTypeError(f"argument {option}: expected a nonempty path without NUL")
     try:
         context = ssl.create_default_context(cafile=cafile)
     except OSError as exc:
-        raise argparse.ArgumentTypeError(f"argument --cacert: {exc}") from exc
+        raise argparse.ArgumentTypeError(f"argument {option}: {exc}") from exc
     context.set_alpn_protocols(["http/1.1"])
     return context
 
@@ -462,8 +470,8 @@ def load_target(args):
     return host, port, context, f"/bin/{args.digest}"
 
 
-def offsets(rng, bin_bytes, range_bytes):
-    return rng.randrange(bin_bytes - range_bytes + 1)
+def offsets(rng, bin_bytes, range_bytes, first=0):
+    return rng.randrange(first, bin_bytes - range_bytes + 1)
 
 
 def attempt_outcomes(records):
@@ -518,7 +526,16 @@ class ScheduleFull(Exception):
     """The realized Poisson draw exceeds the in-memory record limit."""
 
 
+def sweep_step_failed(row, args):
+    """Check whether this step crossed a sweep stop threshold."""
+    p99 = row["latency_s"]["p99"]
+    share = (row["shed_503"] + row["other_errors"]) / max(1, row["completed"])
+    return (row["drain_timed_out"] or row["sender_errors"] > 0
+            or (p99 is not None and p99 > args.stop_p99_s) or share > args.stop_error_share)
+
+
 async def sweep(args):
+    """Run timed load steps up to the first failed step and return their records."""
     host, port, context, path = load_target(args)
     rng = random.Random(f"offsets:{args.seed}")
     arrivals = random.Random(args.seed)
@@ -544,13 +561,13 @@ async def sweep(args):
                 return
             conn = free.pop()
             try:
-                await record_request(conn, path, offsets(rng, args.bin_bytes, args.range_bytes),
+                await record_request(conn, path, offsets(rng, args.bin_bytes, args.range_bytes, args.first_byte),
                                      args.range_bytes, origin, rec, origin + deadline_s)
             finally:
                 free.append(conn)
 
     try:
-        await check_readiness(conns[0], path, args.range_bytes)
+        await check_readiness(conns[0], path, args.range_bytes, args.first_byte)
         for index, rate in enumerate(args.rate):
             origin = time.monotonic()
             records = []
@@ -572,10 +589,7 @@ async def sweep(args):
             steps.append(row)
             records_all.extend(records)
             print(json.dumps(row, sort_keys=True), flush=True)
-            p99 = row["latency_s"]["p99"]
-            share = (row["shed_503"] + row["other_errors"]) / max(1, row["completed"])
-            if (timed_out or row["sender_errors"] or (p99 is not None and p99 > args.stop_p99_s)
-                    or share > args.stop_error_share):
+            if sweep_step_failed(row, args):
                 break
             if index + 1 < len(args.rate):
                 await asyncio.sleep(args.rest_s)
@@ -593,7 +607,8 @@ async def sweep(args):
 
 def fetcher_plan(args):
     rng = random.Random(args.seed)
-    firsts = dict.fromkeys(offsets(rng, args.bin_bytes, args.range_bytes) for _ in range(args.wants))
+    firsts = dict.fromkeys(offsets(rng, args.bin_bytes, args.range_bytes, args.first_byte)
+                           for _ in range(args.wants))
     return with_slots([Want(first, args.range_bytes, None) for first in firsts], args.range_bytes)
 
 
@@ -630,7 +645,7 @@ async def fetchers(args, batch=None):
     host, port, context, path = load_target(args)
     probe = Conn(host, port, context)
     try:
-        await check_readiness(probe, path, args.range_bytes)
+        await check_readiness(probe, path, args.range_bytes, args.first_byte)
     finally:
         probe.close()
     await probe.finish_close()
@@ -873,6 +888,96 @@ async def delay_proxy(args):
         await server.serve_forever()
 
 
+async def scrape_load(args):
+    """Verify authentication before stalled load and log each connection result."""
+    host, port = loopback_endpoint(args.endpoint)
+    context = tls_context(str(args.credentials_dir / "tls.crt"), option="--credentials-dir")
+    with (args.credentials_dir / "token").open("rb") as handle:
+        token = handle.read(66).removesuffix(b"\n")
+    if not re.fullmatch(rb"[a-f0-9]{64}", token):
+        raise argparse.ArgumentTypeError("invalid bearer file: expected 64 lowercase hexadecimal digits")
+    authority = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    head = (f"GET /metrics HTTP/1.1\r\nHost: {authority}\r\n"
+            "Connection: close\r\nAuthorization: Bearer ").encode() + token + b"\r\n\r\n"
+    start = time.monotonic()
+    ready = False
+
+    async def repeat(kind, interval):
+        """Attempt one connection at a time, with no catch-up burst."""
+        nonlocal ready
+        attempts = 0
+        failures = 0
+        while (kind == "preflight" and not attempts) or time.monotonic() - start < args.duration_s:
+            began = time.monotonic()
+            writer = None
+            result = "connected"
+            try:
+                async with asyncio.timeout(6):
+                    if kind == "churn":
+                        _, writer = await asyncio.open_connection(host, port)
+                    else:
+                        family = socket.AF_INET6 if ":" in host else socket.AF_INET
+                        with socket.socket(family, socket.SOCK_STREAM) as sock:
+                            sock.setblocking(False)
+                            if kind == "stalled":
+                                sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024)
+                            await asyncio.get_running_loop().sock_connect(sock, (host, port))
+                            reader, writer = await asyncio.open_connection(
+                                sock=sock.dup(), ssl=context, server_hostname=host)
+                        if kind == "stalled":
+                            writer.transport.pause_reading()
+                        writer.write(head)
+                        await writer.drain()
+                        if kind == "stalled":
+                            result = "request_sent_without_reading"
+                        else:
+                            conn = Conn(host, port, context)
+                            conn.reader = reader
+                            status, headers, _ = await conn.read_head(b"")
+                            digits = headers.get("content-length", "")
+                            if (status != 200 or "transfer-encoding" in headers
+                                    or not re.fullmatch("[0-9]+", digits)):
+                                raise ValueError("invalid scrape response")
+                            length = framing_number(digits)
+                            if not 0 < length <= 65_536:
+                                raise ValueError("invalid scrape response")
+                            body = await reader.readexactly(length)
+                            result = ("ok" if b"granary_server_metrics_schema_version 1\n" in body
+                                      else "bad_response")
+                if kind != "preflight" and not ready and result in ("ok", "request_sent_without_reading"):
+                    ready = True
+                    print(json.dumps({"scrape_load": "ready"}), flush=True)
+                if result == "request_sent_without_reading":
+                    print(json.dumps({"scrape_load": "holding"}), flush=True)
+                    remaining = args.duration_s - (time.monotonic() - start)
+                    await asyncio.sleep(max(0, min(5, remaining)))
+            except (OSError, EOFError, asyncio.LimitOverrunError, ValueError) as exc:
+                result = type(exc).__name__
+            finally:
+                if writer is not None:
+                    writer.transport.abort()
+            ended = time.monotonic()
+            print(json.dumps(dict(kind=kind, start_s=began - start, end_s=ended - start,
+                                  result=result)), flush=True)
+            attempts += 1
+            failures += result not in ("ok", "connected", "request_sent_without_reading")
+            if kind == "preflight":
+                break
+            await asyncio.sleep(max(0, min(interval - (ended - began),
+                                          args.duration_s - (ended - start))))
+        return attempts, failures
+
+    if args.stalled:
+        if await repeat("preflight", 0) != (1, 0):
+            return 1
+        start = time.monotonic()
+        churn, *stalls = await asyncio.gather(
+            repeat("churn", 0.1), *(repeat("stalled", 5) for _ in range(3)))
+        return int(churn[0] == churn[1] or all(attempts == failures for attempts, failures in stalls))
+    attempts, failures = await repeat("scrape", 15)
+    return int(not attempts or failures > 0)
+
+
 def write_outputs(args, steps, records):
     status = 0
     if args.json:
@@ -930,7 +1035,35 @@ def nonnegative_seconds(value):
     return seconds
 
 
+def bin_frame(path):
+    """Find the first shareable extent in the seeded bin's v1 index."""
+    with path.open("rb") as handle:
+        head = handle.read(14)
+        count = int.from_bytes(head[10:], "big")
+        size = os.fstat(handle.fileno()).st_size
+        if (len(head) != 14 or head[:10] != b"GRANARY\0\x05\x01"
+                or not 1 <= count <= 65_536 or size > BIN_MAX_BYTES):
+            raise ValueError(f"{path} has an invalid GranaryFS bin header")
+        offset = 14 + 45 * count
+        selected = None
+        for _ in range(count):
+            entry = handle.read(45)
+            start = int.from_bytes(entry[33:41], "big")
+            length = int.from_bytes(entry[41:], "big")
+            if len(entry) != 45 or start != offset or length <= 9 or start + length > size:
+                raise ValueError(f"{path} has an invalid GranaryFS bin index")
+            if selected is None and length <= 118_000:
+                selected = (start, length)
+            offset += length
+        if offset != size:
+            raise ValueError(f"{path} has an invalid GranaryFS bin length")
+        if selected is None:
+            raise ValueError(f"{path} has no frame at or below 118,000 bytes")
+        return selected
+
+
 def main(argv=None):
+    """Run the selected command and return its exit status."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -940,6 +1073,8 @@ def main(argv=None):
         p.add_argument("--digest", required=True)
         p.add_argument("--bin-bytes", type=positive_count, required=True)
         p.add_argument("--range-bytes", type=positive_count, default=118_000)
+        p.add_argument("--first-byte", type=int, default=0,
+                       help="first possible byte offset (default: 0)")
         p.add_argument("--seed", type=int, default=1)
         p.add_argument("--venue", required=True)
         p.add_argument("--backend-delay-s", type=nonnegative_seconds, default=0.0)
@@ -948,7 +1083,7 @@ def main(argv=None):
 
     s = sub.add_parser("sweep", description=(
         "Stop after a drain timeout, any local resource failure (sender_errors > 0), "
-        "or a step above the p99 or error share threshold."))
+        "or a step above the p99 or error share threshold. Write results and exit 1 on these stops."))
     common(s)
     s.add_argument("--rate", type=positive_rate, action=SweepRate, required=True)
     s.add_argument("--duration-s", type=nonnegative_seconds, default=10.0)
@@ -973,9 +1108,31 @@ def main(argv=None):
     d.add_argument("--listen-port", type=int, default=0)
     d.add_argument("--delay-s", type=nonnegative_seconds, required=True)
 
+    m = sub.add_parser("scrape-load", description="Drive the loopback metrics listener during a benchmark.")
+    m.add_argument("--endpoint", default="https://127.0.0.1:9843")
+    m.add_argument("--credentials-dir", type=Path, default=Path("target/tmp/metrics-bench/metrics"))
+    m.add_argument("--duration-s", type=nonnegative_seconds, default=120)
+    m.add_argument("--stalled", action="store_true")
+
+    b = sub.add_parser("bin-frame", description="Print the first benchmark frame's offset and length.")
+    b.add_argument("bin", nargs="?", type=Path, default=Path("target/tmp/metrics-bench/bin"))
+
     args = parser.parse_args(argv)
     if args.command == "delay-proxy":
         asyncio.run(delay_proxy(args))
+        return 0
+    if args.command == "scrape-load":
+        if args.duration_s <= 0:
+            parser.error("argument --duration-s: must be positive")
+        try:
+            return asyncio.run(scrape_load(args))
+        except (OSError, argparse.ArgumentTypeError) as exc:
+            parser.error(str(exc))
+    if args.command == "bin-frame":
+        try:
+            print(*bin_frame(args.bin))
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
         return 0
     if args.bin_bytes > BIN_MAX_BYTES:
         parser.error(f"argument --bin-bytes: maximum {BIN_MAX_BYTES}")
@@ -997,6 +1154,8 @@ def main(argv=None):
         parser.error(f"argument --range-bytes: maximum {DECLARED_MAX_EXTENT}")
     if args.range_bytes > args.bin_bytes:
         parser.error("argument --range-bytes: exceeds --bin-bytes")
+    if not 0 <= args.first_byte <= args.bin_bytes - args.range_bytes:
+        parser.error("argument --first-byte: must leave room for --range-bytes before --bin-bytes")
     if args.json and args.records and same_file(args.json, args.records):
         parser.error("argument --records: names the same file as --json")
     if args.command == "sweep":
@@ -1027,7 +1186,8 @@ def main(argv=None):
             steps, records = asyncio.run(fetchers(args, (plan, slots)))
     except argparse.ArgumentTypeError as exc:
         parser.error(str(exc))
-    return write_outputs(args, steps, records)
+    status = write_outputs(args, steps, records)
+    return status or int(args.command == "sweep" and sweep_step_failed(steps[-1], args))
 
 
 if __name__ == "__main__":

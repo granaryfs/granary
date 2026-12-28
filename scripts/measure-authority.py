@@ -10,6 +10,7 @@ import io
 import datetime
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -580,10 +581,69 @@ def run_logged(command, env, log):
     return result.returncode, output
 
 
+def metrics_rows(args, directory):
+    """Run the mixed workload against one release server across the matrix.
+
+    The test client needs the crash-points feature, which a release build
+    refuses. It is therefore an optimized test build that starts the server
+    built here without that feature.
+    """
+    rows = []
+    logs = args.output.resolve().with_suffix(".logs")
+    logs.mkdir(parents=True, exist_ok=True)
+    build = ["cargo", "build", "--offline", "--locked", "--release",
+             "-p", "granary-server", "--bin", "granary-server"]
+    command = ["cargo", "nextest", "run", "--offline", "--locked",
+               "-p", "granary-server", "--features", "crash-points", "--test", "authority_host",
+               "--run-ignored", "only", "--nocapture", "shipped_authority_metrics_benchmark"]
+    env = dict(os.environ, TMPDIR=str(directory), CARGO_TARGET_DIR=str(ROOT / "target"),
+               CARGO_PROFILE_DEV_OPT_LEVEL="3", CARGO_PROFILE_TEST_OPT_LEVEL="3",
+               GRANARY_MEASURE_SERVER=str(ROOT / "target/release/granary-server"),
+               GRANARY_MEASURE_SECONDS=str(args.seconds))
+    report = dict(row="metrics", build=shlex.join(build), command=shlex.join(command), rows=rows,
+                  revision=read_command(["git", "rev-parse", "HEAD"]),
+                  tree_sha256=tree_digest(), host=platform.node(), kernel=platform.release(),
+                  filesystem=read_command(["findmnt", "-T", str(directory), "-n", "-o", "FSTYPE"]))
+    rc, _ = run_logged(build, env, logs / "build.log")
+    if rc:
+        write_report(args.output, report)
+        return 1
+    binary = ROOT / "target/release/granary-server"
+    with binary.open("rb") as handle:
+        digest = hashlib.file_digest(handle, "sha256").hexdigest()
+    modes = ("off", "unscraped", "active", "stalled")
+    fixed_interval_us = None
+    for round_no in range(3):
+        for mode in modes if round_no % 2 == 0 else reversed(modes):
+            for load in ("saturated", "fixed"):
+                log = logs / f"{round_no}-{mode}-{load}.log"
+                interval = fixed_interval_us if load == "fixed" else 0
+                rc, output = run_logged(command, dict(env, GRANARY_MEASURE_METRICS=mode,
+                                                     GRANARY_MEASURE_INTERVAL_US=str(interval)), log)
+                sha = None
+                if binary.is_file():
+                    with binary.open("rb") as handle:
+                        sha = hashlib.file_digest(handle, "sha256").hexdigest()
+                summaries = [json.loads(line.removeprefix("metrics-benchmark "))
+                             for line in output.splitlines() if line.startswith("metrics-benchmark ")]
+                rate = summaries[0].get("publications_per_s") if len(summaries) == 1 else None
+                valid = (rc == 0 and sha == digest
+                         and isinstance(rate, (float, int)) and math.isfinite(rate) and rate > 0)
+                rows.append(dict(mode=mode, load=load, exit_code=rc, binary_sha256=sha,
+                                 log=str(log), valid=valid, summary=summaries))
+                if not valid:
+                    write_report(args.output, report)
+                    return 1
+                if fixed_interval_us is None:
+                    fixed_interval_us = max(1, round(2_000_000 / rate))
+    write_report(args.output, report)
+    return 0
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--self-test", action="store_true")
-    parser.add_argument("--row", choices=("suite", "cadence", "hostile"), default="suite")
+    parser.add_argument("--row", choices=("suite", "cadence", "hostile", "metrics"), default="suite")
     parser.add_argument("--tuple", help="explicit experimental control tuple")
     parser.add_argument("--seed", type=int, help="coordinator and fixture seed")
     parser.add_argument("--label", choices=("defaults", "positive_control", "demand", "acceptance"))
@@ -608,6 +668,9 @@ def main():
         parser.error("--directory and --output are required")
     if not 1 <= args.samples <= 100 or not 1000 <= args.extra_depth_max <= 100000:
         parser.error("samples must be 1..100; extra-depth-max must be 1000..100000")
+    if args.row == "metrics" and (platform.system() != "Linux" or args.smoke
+                                  or args.skip_wire or args.seconds < 20):
+        parser.error("the metrics row requires Linux sockets, the release profile, and at least 20 seconds")
     if platform.system() != "Linux" and not args.smoke:
         parser.error("acceptance rows require the Linux venue")
     if args.seed is not None and not 0 <= args.seed <= 18446744073709551615:
@@ -623,6 +686,8 @@ def main():
         parser.error("measurement state must be inside this worktree")
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(directory, 0o700)
+    if args.row == "metrics":
+        return metrics_rows(args, directory)
     filesystem = read_command(["findmnt", "-T", str(directory), "-n", "-o", "SOURCE,FSTYPE,OPTIONS"]) \
         if platform.system() == "Linux" else args.filesystem
     if not filesystem:
@@ -781,6 +846,8 @@ def write_report(destination, report):
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_text(json.dumps(report, indent=2) + "\n")
     print(f"Result: {destination}")
+    if report.get("row") == "metrics":
+        return
     print("| Row | Depth/volumes/collection | p50 ms | p99 ms | Result | Revision/tree | Host/kernel | Filesystem | Tuple | Date |")
     print("|---|---|---:|---:|---|---|---|---|---|---|")
     for r in report["rows"] or [report["setup"]]:

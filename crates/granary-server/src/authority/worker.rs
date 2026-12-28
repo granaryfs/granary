@@ -852,7 +852,8 @@ impl Worker {
     /// Commit a record the engine built, as [`Self::commit`]; a record
     /// refused before its append fences the engine
     /// ([`FenceCause::RecordRefused`]): it breaks an invariant the rules
-    /// before it hold, so the engine does not serve past it.
+    /// before it hold, so the engine does not serve past it. Successful
+    /// terminal appends are counted after the commit.
     ///
     /// # Errors
     /// [`Answer::Fenced`], the answer every failure gives.
@@ -865,7 +866,17 @@ impl Worker {
         let refusal = match Record::new(seq, body) {
             Err(e) => RecordRefusal::Unbuildable(e),
             Ok(record) => match self.commit(engine, &record).await {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    if let Some(metrics) = engine
+                        .shared
+                        .admission
+                        .as_ref()
+                        .and_then(|runtime| runtime.config.metrics())
+                    {
+                        metrics.record_publication_decision(record.body());
+                    }
+                    return Ok(());
+                }
                 Err(CommitError::Fenced(_)) => return Err(Answer::Fenced),
                 Err(CommitError::Refused(refusal)) => refusal,
             },

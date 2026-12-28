@@ -84,6 +84,15 @@ mod exit;
 mod http_head;
 #[path = "support/http_request.rs"]
 mod http_request;
+#[path = "fixtures/inspection.rs"]
+mod inspection;
+#[cfg(target_os = "linux")]
+#[path = "process/listener.rs"]
+mod listener;
+#[path = "shipped_store_config/metrics.rs"]
+mod metrics;
+#[path = "fixtures/metrics.rs"]
+mod metrics_fixture;
 #[path = "process/output.rs"]
 mod output;
 mod process;

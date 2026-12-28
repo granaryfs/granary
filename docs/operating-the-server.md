@@ -28,6 +28,8 @@ Shield startup cancellation skips the connection drain and wire snapshot.
 | `GRANARY_LISTEN` | yes | `host:port` to bind; port `0` picks one, and the readiness line reports the bound address |
 | `GRANARY_TLS_CERT` | yes | PEM file holding the certificate chain |
 | `GRANARY_TLS_KEY` | yes | PEM file holding the private key |
+| `GRANARY_METRICS_LISTEN` | no | Unset, empty or `off` disables metrics. `on` binds `127.0.0.1:9843`. An exact `127.0.0.1:PORT` or `[::1]:PORT` with a nonzero port overrides the address. |
+| `GRANARY_METRICS_CREDENTIALS_DIR` | no | Protected directory on ext2/3/4, XFS or Btrfs, defaulting to `metrics` beside `GRANARY_TLS_KEY`. Contains `tls.crt` with the metrics IP SAN, a matching owner-only single-link `tls.key`, and an owner-only single-link `token` of 64 lowercase hexadecimal digits with an optional final newline. Used only when metrics are enabled. |
 | `GRANARY_STORE` | yes | `memory:` (nothing durable) or `s3:` |
 | `GRANARY_STORE_BUCKET` | with `s3:` | the bucket, which must already exist: the server never creates it |
 | `GRANARY_STORE_ENDPOINT` | with `s3:` | the endpoint URL; its scheme (`http://` or `https://`, any case) decides plaintext |
@@ -191,6 +193,289 @@ moments.
 
 Origin reads count calls from the shield, not storage HTTP attempts, which may
 differ because the S3 client has its own retry policy.
+
+## Server metrics
+
+On a supported Linux filesystem, set `GRANARY_METRICS_LISTEN=on` and restart
+the service to serve HTTPS at `127.0.0.1:9843/metrics`. Use an exact
+`127.0.0.1:PORT` or `[::1]:PORT` for another listener. The certificate must
+identify that IP. The directory defaults to `metrics` beside the configured
+data TLS key. A deployment that provisions it elsewhere can set
+`GRANARY_METRICS_CREDENTIALS_DIR`.
+
+Provision the three files once per service identity with the deployment role.
+The following first-install example assumes a `granary` service user and the
+data key at `/etc/granary/tls/tls.key`. The directory is mode 0700, with the
+token and key mode 0600 and the certificate mode 0644. Use the same protected
+filesystem as the data TLS directory. The certificate in this example is the
+dedicated trust anchor for this endpoint. For IPv6 use `IP:::1` in the SAN and
+`[::1]:9843` in the collector target.
+
+```sh
+sudo install -d -m 0700 -o granary -g granary /etc/granary/tls/metrics
+sudo -u granary sh -ec '
+  cd /etc/granary/tls/metrics
+  umask 077
+  test ! -e tls.crt && test ! -e tls.key && test ! -e token || exit 1
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc \
+    -days 90 -subj /CN=granary-metrics -addext subjectAltName=IP:127.0.0.1 \
+    -addext basicConstraints=critical,CA:FALSE -addext extendedKeyUsage=serverAuth \
+    -keyout tls.key -out tls.crt
+  chmod 0644 tls.crt
+  openssl rand -hex 32 > token
+'
+```
+
+The certificate in this example is valid for 90 days. The server does not check
+the dates when it starts, and Prometheus refuses the endpoint once the
+certificate has expired. Replace it before that. Use configuration management to
+rotate the token and TLS pair and update the collector's copies, then restart
+the server to load the new files. Install only
+the certificate and token for collection, as in this example with a local
+`prometheus` service user.
+
+```sh
+sudo install -d -m 0750 -o root -g prometheus /etc/prometheus/granary
+sudo install -m 0644 -o root -g prometheus /etc/granary/tls/metrics/tls.crt /etc/prometheus/granary/tls.crt
+sudo install -m 0600 -o prometheus -g prometheus /etc/granary/tls/metrics/token /etc/prometheus/granary/token
+```
+
+Set `GRANARY_METRICS_LISTEN=on` in the unit's existing environment file (or
+`Environment=GRANARY_METRICS_LISTEN=on` in a systemd drop-in). Run
+`sudo systemctl daemon-reload` after editing the unit or a drop-in, then run
+`sudo systemctl restart granary-server`. Verify the endpoint from the collector
+host with curl 8.3 or later. The bearer comes from a file.
+
+```sh
+sudo -u prometheus curl --fail --silent --show-error --cacert /etc/prometheus/granary/tls.crt --variable bearer@/etc/prometheus/granary/token --expand-header 'Authorization: Bearer {{bearer:trim}}' https://127.0.0.1:9843/metrics
+```
+
+In Prometheus, add this job to `scrape_configs`. Set `granary_mode` from the
+deployment role to `standalone`, `authority` or `shield`. Include a machine
+identity in the `granary_host` label when forwarding data from several
+host-local collectors. The deployment role supplies that label.
+
+```yaml
+- job_name: granary-server
+  scrape_interval: 15s
+  scrape_timeout: 5s
+  scheme: https
+  metrics_path: /metrics
+  tls_config:
+    ca_file: /etc/prometheus/granary/tls.crt
+  authorization:
+    type: Bearer
+    credentials_file: /etc/prometheus/granary/token
+  static_configs:
+    - targets: ['127.0.0.1:9843']
+      labels:
+        granary_mode: standalone
+```
+
+The listener keeps at most four active connections, including handshakes, and
+admits up to 20 sockets per second with a burst of four. It stops accepting
+while full or paced. Excess connections wait in the kernel backlog or fail
+there. Each accepted connection has five seconds for TLS, request and
+response. A local flood can starve legitimate scrapes even when the sender
+cannot authenticate. Ordinary data connections use their own listener and
+limits. CPU and kernel resources are still shared.
+
+A response contains at most 512 samples and 65,536 bytes. A render failure
+refuses the response with HTTP 503. Counters are process-local. Use
+`granary_server_metrics_schema_version` and all four
+`granary_server_metrics_incarnation` words to check compatibility and continuity.
+The rate alerts below suppress a target when any word changes within five
+minutes. Request durations end at reply selection or cancellation, before
+draining response bodies. The classic histogram exports `_bucket` (with
+`le`), `_sum` and `_count`, with finite bounds of 0.001, 0.005, 0.01,
+0.025, 0.05, 0.1, 0.25, 0.5, 1, 5, 10, 30 and 60 seconds.
+
+| Series | Kind | Unit | Labels | Meaning |
+|---|---|---|---|---|
+| `granary_server_metrics_schema_version` | gauge | unitless | — | Server metrics catalogue version. |
+| `granary_server_metrics_incarnation` | gauge | 32-bit word | `word` | Process incarnation as four unsigned 32-bit words. |
+| `granary_server_metrics_listener_up` | gauge | unitless | — | Whether the metrics listener is ready and usable. |
+| `granary_server_metrics_scrapes_total` | counter | count | `result` | TLS-admitted metrics scrapes by terminal result. |
+| `granary_server_requests_total` | counter | count | `operation`, `result` | Data adapter requests by operation and terminal result. |
+| `granary_server_request_duration_seconds` | histogram | seconds | `le`, `operation` | Data adapter time to reply selection or cancellation, in seconds. |
+| `granary_server_transport_body_bytes_total` | counter | bytes | `direction` | Request DATA consumed or response body bytes produced, by direction. |
+| `granary_server_storage_calls_total` | counter | count | `operation`, `result` | Logical storage calls by operation and result. |
+| `granary_server_limit_refusals_total` | counter | count | `limit` | Adapter refusals by the limit that selected the reply. |
+| `granary_server_connections` | gauge | count | — | Resident data connection tasks, including handshakes. |
+| `granary_server_connection_limit` | gauge | count | — | Effective data listener connection cap. |
+| `granary_server_connection_limit_ends_total` | counter | count | `limit` | Data connections ended by a confirmed timeout, by limit. |
+| `granary_server_metrics_overflow` | gauge | unitless | `group` | Whether observations in this group became invalid. |
+| `granary_server_publication_submissions_total` | counter | count | `result` | Authority submission exchanges by observed result. |
+| `granary_server_publication_decisions_total` | counter | count | `result` | New durable terminal publication decisions by result. |
+| `granary_server_shield_configured_bytes` | gauge | bytes | `budget` | Effective shield byte caps by budget, zero for an unused cap. |
+| `granary_server_shield_requests_total` | counter | count | — | Read requests received by the origin shield. |
+| `granary_server_shield_origin_reads_total` | counter | count | — | Origin reads issued by the shield, including bypasses and verification retries. |
+| `granary_server_shield_hits_total` | counter | count | — | Shield read requests served from retained frames. |
+| `granary_server_shield_collapsed_total` | counter | count | — | Shield waiters answered by another request's completed fill. |
+| `granary_server_shield_fills_total` | counter | count | — | Shield fills started. |
+| `granary_server_shield_evictions_total` | counter | count | — | Retained frames evicted by the shield. |
+| `granary_server_shield_delivery_cap_fallback_copies_total` | counter | count | — | Copies made because the shield delivery pin cap would be exceeded. |
+| `granary_server_shield_fill_verifications_total` | counter | count | `result` | Shield fill verifications by result. |
+| `granary_server_shield_budget_bypasses_total` | counter | count | `reason` | Shield budget bypasses by denied reservation. |
+| `granary_server_shield_copied_out_bytes_total` | counter | bytes | — | Bytes copied out of shared shield frames. |
+| `granary_server_shield_native_bytes_total` | counter | bytes | — | Bytes delivered directly from the origin by the shield. |
+| `granary_server_shield_active_fills` | gauge | count | — | Fills currently registered in the shield. |
+| `granary_server_shield_active_waiters` | gauge | count | — | Waiter slots registered on active or settling shield fills. |
+| `granary_server_shield_resident_entries` | gauge | count | — | Exact ranges currently retained in the shield. |
+| `granary_server_shield_resident_bytes` | gauge | bytes | — | Payload bytes currently retained in the shield. |
+| `granary_server_shield_charged_bytes` | gauge | bytes | — | Bytes currently charged against the shield memory ceiling. |
+| `granary_server_shield_delivery_pinned_bytes` | gauge | bytes | — | Shield bytes currently charged to the delivery pin cap. |
+
+Authority mode adds the publication families and the principal, intent and
+publish limit cells. The `pending` counter counts submission replies that
+reported acceptance or an open publication. An unconfigured volume has its
+own result. The decision counter advances at the durable decision boundary. Shield mode adds the
+shield budget and the current shield counters and gauges, sampled directly
+at scrape time. A settling fill can still have registered waiter slots after
+it leaves the active fill table. Standalone without a shield has neither
+mode-specific group. A mode with no producer also omits that group's overflow signal.
+
+The maximum clean scrapes are 417 series and 41,689 bytes in standalone,
+435 and 43,509 in authority, and 440 and 45,985 in shield. Idle counters in
+applicable groups are zero. A missing cell in an applicable group can
+indicate overflow. Check `granary_server_metrics_overflow` and the incarnation
+before treating a missing value as zero. Consult authenticated diagnostics or local
+support for individual volumes or principals.
+
+Set `GRANARY_METRICS_LISTEN=off` in the service environment and run
+`sudo systemctl restart granary-server` to disable the exporter. Remove the
+scrape target and its alert expectations through the same deployment role.
+Unset and empty values also disable it.
+
+### Operator commands
+
+Foreground examples use a shell with the existing data configuration exported.
+The option counts exclude the shell's environment assignment syntax.
+For curl, the counts describe curl itself.
+
+| Task | Before (options / typed values) | After (options / typed values) |
+|---|---|---|
+| Start with the default | `granary-server` (0 / 0) | `granary-server` (0 / 0) |
+| Enable with provisioned files | No exporter | `GRANARY_METRICS_LISTEN=on granary-server` (0 / 1) |
+| Start a second exporter on its own port | No exporter | `GRANARY_METRICS_LISTEN=127.0.0.1:9844 granary-server` (0 / 1) |
+| Select a separately provisioned directory | No exporter | `GRANARY_METRICS_LISTEN=on GRANARY_METRICS_CREDENTIALS_DIR=/etc/granary-metrics granary-server` (0 / 2) |
+| Check a scrape | No scrape target | `sudo -u prometheus curl --fail --silent --show-error --cacert /etc/prometheus/granary/tls.crt --variable bearer@/etc/prometheus/granary/token --expand-header 'Authorization: Bearer {{bearer:trim}}' https://127.0.0.1:9843/metrics` (6 / 4) |
+| Disable for a foreground start | `granary-server` (0 / 0) | `GRANARY_METRICS_LISTEN=off granary-server` (0 / 1) |
+| Apply a service settings change | `sudo systemctl restart granary-server` (0 / 1) | `sudo systemctl restart granary-server` (0 / 1) |
+
+The fleet role provisions the same three files and renders the scrape job
+from the existing service identity and chosen listener, with zero options
+or values typed on each machine.
+
+### Prometheus alerts
+
+Save the following block as `granary-server.rules.yml`, run
+`promtool check rules granary-server.rules.yml`, then include it in
+Prometheus `rule_files`. Adapt the p99 latency limit (0.25 seconds), the
+failed-request share limit (0.05), and the shield origin ratio limit (0.8) to
+the deployment. Request alerts use the last five minutes per operation. An
+idle operation has no latency quantile or failure share. The target-down
+expression must remain true for 30 seconds. The catalogue rule includes
+`granary_host` in its aggregation and matching keys so forwarded targets
+with the same loopback instance stay distinct.
+
+<!-- granary-server alert rules -->
+```yaml
+groups:
+  - name: granary-server
+    interval: 15s
+    rules:
+      - alert: GranaryServerTargetDown
+        expr: up{job="granary-server"} == 0
+        for: 30s
+        annotations:
+          summary: Prometheus has been unable to scrape the exporter for 30 seconds
+      - alert: GranaryServerCatalogueIncomplete
+        expr: |
+          (up{job="granary-server"} == 1)
+          unless on (job, instance, granary_mode, granary_host)
+          (
+            ((count by (job, instance, granary_mode, granary_host)
+                ({__name__=~"granary_server_.+",granary_mode="standalone"}) == 417)
+            or
+            (count by (job, instance, granary_mode, granary_host)
+                ({__name__=~"granary_server_.+",granary_mode="authority"}) == 435)
+            or
+            (count by (job, instance, granary_mode, granary_host)
+                ({__name__=~"granary_server_.+",granary_mode="shield"}) == 440))
+            and on (job, instance, granary_mode, granary_host) (granary_server_metrics_schema_version == 1)
+          )
+        for: 1m
+        annotations:
+          summary: The exporter is reachable but its v1 census differs from the selected mode
+      - alert: GranaryServerMetricsOverflow
+        expr: granary_server_metrics_overflow > 0
+        for: 30s
+        annotations:
+          summary: A group has one or more invalid observations
+      - alert: GranaryServerSlowRequests
+        expr: |
+          histogram_quantile(0.99, rate(granary_server_request_duration_seconds_bucket[5m])) > 0.25
+          and ignoring (operation)
+            (max without (word) (changes(granary_server_metrics_incarnation[5m])) == 0)
+        for: 5m
+        annotations:
+          summary: An operation exceeds the p99 latency limit
+      - alert: GranaryServerFailedRequests
+        expr: |
+          sum without (result) (rate(granary_server_requests_total{result="failed"}[5m]))
+          / sum without (result) (rate(granary_server_requests_total[5m])) > 0.05
+          and ignoring (operation)
+            (max without (word) (changes(granary_server_metrics_incarnation[5m])) == 0)
+        for: 5m
+        annotations:
+          summary: An operation exceeds the failed-request share limit
+      - alert: GranaryServerDataSlotsFull
+        expr: granary_server_connections > 0.90 * granary_server_connection_limit
+        for: 5m
+        annotations:
+          summary: Resident data connections are above 90 percent of the cap
+      - alert: GranaryServerLimitRefusals
+        expr: |
+          rate(granary_server_limit_refusals_total[5m]) > 0
+          and ignoring (limit)
+            (max without (word) (changes(granary_server_metrics_incarnation[5m])) == 0)
+        for: 5m
+        annotations:
+          summary: A data or authority limit is repeatedly refusing work
+      - alert: GranaryServerPublicationStuck
+        expr: |
+          rate(granary_server_publication_submissions_total{result="indeterminate"}[5m]) > 0
+          and ignoring (result)
+            (sum without (result) (rate(granary_server_publication_decisions_total[5m])) == 0)
+          and ignoring (result)
+            (max without (word) (changes(granary_server_metrics_incarnation[5m])) == 0)
+        for: 5m
+        annotations:
+          summary: Authority submissions become indeterminate while durable decisions are flat
+      - alert: GranaryServerShieldOriginPressure
+        expr: |
+          (rate(granary_server_shield_origin_reads_total[5m])
+            > 0.8 * rate(granary_server_shield_requests_total[5m]))
+          and (rate(granary_server_shield_requests_total[5m]) > 0)
+          and (sum without (reason) (rate(granary_server_shield_budget_bypasses_total[5m]))
+            + rate(granary_server_shield_evictions_total[5m]) > 0)
+          and
+            (max without (word) (changes(granary_server_metrics_incarnation[5m])) == 0)
+        for: 5m
+        annotations:
+          summary: Shield origin demand is high during bypasses or evictions
+```
+
+| Alert | First operator step |
+|---|---|
+| Target down | Run `curl --fail --silent --show-error http://127.0.0.1:9090/api/v1/targets` on the collector and inspect the target's last error for bind or reachability, TLS trust or expiry, or bearer failure. |
+| Catalogue incomplete or overflow | Run `promtool query instant http://127.0.0.1:9090 '{__name__=~"granary_server_metrics_.+"}'` and compare schema, incarnation and mode with deployment inventory. Inspect the indicated producer. |
+| Slow and failing | Run `promtool query instant http://127.0.0.1:9090 'rate(granary_server_storage_calls_total{result="error"}[5m])'` on the collector. Check storage and the limit alert before changing limits. The request `failed` cell is the catalogue's terminal failure classification. |
+| Data slots full | Run `sudo ss -ntp` on the server and check established sessions against `promtool query instant http://127.0.0.1:9090 'rate(granary_server_connection_limit_ends_total[5m])'` on the collector. If removing a host from rotation, close its existing client sessions too. |
+| Limit refusals | Run `promtool query instant http://127.0.0.1:9090 'rate(granary_server_limit_refusals_total[5m])'`. Use the `limit` label to check buffer pressure, permit waits or authenticated support data. |
+| Publication stuck | Run `sudo journalctl -u granary-server --since '10 minutes ago'` to check for a fence or replay. Confirm eligible publish traffic and inspect authority status and the open entry with the existing [authority diagnostics](operating-debug-grants.md). Reconcile the candidate before retrying. |
+| Shield origin pressure | Run `promtool query instant http://127.0.0.1:9090 '{__name__=~"granary_server_shield_.*bytes"}'` and compare charged and delivery-pinned bytes against the configured caps and the working set. Verification retries can make the ratio exceed one. |
 
 ## Request logging
 

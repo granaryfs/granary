@@ -11,7 +11,7 @@
 //! of the parent file while it keeps its path and declares
 //! `#[cfg(test)] mod tests;` — the sibling-directory form.
 
-use super::{Listener, drain_watched, expire};
+use super::{Listener, Protocol, drain_watched, expire, header_or_preface_timeout};
 use http_body_util::Empty;
 use hyper::Response;
 use hyper::body::Bytes;
@@ -22,6 +22,31 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tracing::{Event, Level, Metadata, Subscriber, span};
+
+/// An unknown error may return itself from source; classification must finish.
+#[test]
+fn header_timeout_classification_bounds_error_chains() {
+    #[derive(Debug)]
+    struct Cycle(AtomicUsize);
+
+    impl std::fmt::Display for Cycle {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("cyclic test cause")
+        }
+    }
+
+    impl std::error::Error for Cycle {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            assert!(self.0.fetch_add(1, Ordering::Relaxed) < 16);
+            Some(self)
+        }
+    }
+
+    assert!(!header_or_preface_timeout(
+        Protocol::Http2,
+        &Cycle(AtomicUsize::new(0))
+    ));
+}
 
 /// How many events landed at each level.
 #[derive(Debug, Default)]
@@ -87,9 +112,16 @@ async fn the_rotation_timer_reports_when_graceful_shutdown_starts() {
             Ok::<_, std::convert::Infallible>(Response::new(Empty::<Bytes>::new()))
         }),
     );
-    let (_drain, receiver) = tokio::sync::watch::channel(None);
+    let (_drain, mut receiver) = tokio::sync::watch::channel(None);
 
-    drain_watched(receiver, Some(Duration::from_millis(1)), None, connection).await;
+    drain_watched(
+        &mut receiver,
+        Some(Duration::from_millis(1)),
+        None,
+        connection,
+        None,
+    )
+    .await;
 
     assert_eq!(
         (
@@ -122,7 +154,7 @@ async fn a_lifetime_close_is_not_a_warning() {
     let _default = tracing::subscriber::set_default(Counting(Arc::clone(&levels)));
 
     // A connection that never finishes, and a bound it cannot beat.
-    expire(Duration::from_millis(1), pending::<()>()).await;
+    expire(Duration::from_millis(1), None, pending::<()>()).await;
 
     assert_eq!(
         levels.warn.load(Ordering::SeqCst),
@@ -144,7 +176,7 @@ async fn a_lifetime_close_is_not_a_warning() {
     // `expire` that had stopped bounding anything.
     let quiet = Arc::new(Levels::default());
     let _also = tracing::subscriber::set_default(Counting(Arc::clone(&quiet)));
-    expire(Duration::from_mins(1), ready(())).await;
+    expire(Duration::from_mins(1), None, ready(())).await;
     assert_eq!(quiet.info.load(Ordering::SeqCst), 0);
     assert_eq!(quiet.warn.load(Ordering::SeqCst), 0);
 }

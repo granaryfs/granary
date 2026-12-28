@@ -1,0 +1,12 @@
+# SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
+# SPDX-License-Identifier: AGPL-3.0-or-later
+granary_server_limit_refusals_total{limit="principal_submission_rate"} 0
+granary_server_limit_refusals_total{limit="principal_byte_rate"} 0
+granary_server_limit_refusals_total{limit="principal_in_flight"} 0
+granary_server_limit_refusals_total{limit="intent_lookup_permit"} 0
+granary_server_limit_refusals_total{limit="intent_readback_place"} 0
+granary_server_limit_refusals_total{limit="intent_reply_time"} 0
+granary_server_limit_refusals_total{limit="intent_quota"} 0
+granary_server_limit_refusals_total{limit="publish_work"} 0
+granary_server_limit_refusals_total{limit="publish_length"} 0
+granary_server_limit_refusals_total{limit="publish_reply_time"} 0

@@ -3455,3 +3455,292 @@ async fn the_shipped_envelope_advertises_the_stream_limit_on_the_wire() {
     trigger(&server.shutdown, true);
     assert_eq!(server.outcome().await, ShutdownOutcome::Drained);
 }
+
+/// Sends accept-loop events to the test.
+#[derive(Debug)]
+struct ConnectionEvents(mpsc::UnboundedSender<granary_net::accept::ConnectionEvent>);
+
+impl granary_net::accept::ConnectionObserver for ConnectionEvents {
+    fn record_connection_event(&self, event: granary_net::accept::ConnectionEvent) {
+        assert!(self.0.send(event).is_ok());
+    }
+}
+
+/// Exercises failure paths through TLS, HTTP parsing and HTTP/2 keep-alive.
+#[tokio::test(start_paused = true)]
+async fn connection_observer_ignores_non_limit_failures() {
+    use granary_net::accept::ConnectionEvent::{Admitted, Closed};
+    for (name, alpn) in [
+        ("failed handshake", None),
+        ("parse error", Some(ALPN_HTTP11)),
+        ("peer disappears", Some(ALPN_HTTP11)),
+        ("keep-alive expires after preface", Some(ALPN_H2)),
+    ] {
+        let (send, mut events) = mpsc::unbounded_channel();
+        let config = AcceptConfig {
+            observer: Some(Arc::new(ConnectionEvents(send))),
+            h2_keep_alive_interval: Duration::from_millis(80),
+            h2_keep_alive_timeout: Duration::from_millis(80),
+            ..AcceptConfig::default()
+        };
+        let DuplexServer {
+            mut io,
+            pin,
+            shutdown,
+            done,
+        } = start_duplex(config, handlers(UNGATED).service);
+        assert_eq!(
+            timeout(GENEROUS, events.recv()).await.unwrap(),
+            Some(Admitted)
+        );
+        if let Some(alpn) = alpn {
+            let mut tls = tls_handshake(&mut io, client_config(pin, &[alpn]))
+                .await
+                .unwrap();
+            match name {
+                "parse error" => {
+                    tls.write_all(b"GET / invalid\r\n\r\n").await.unwrap();
+                    tls.flush().await.unwrap();
+                    let mut response = Vec::new();
+                    let _ = timeout(GENEROUS, tls.read_to_end(&mut response))
+                        .await
+                        .unwrap();
+                    assert!(response.starts_with(b"HTTP/1.1 400"));
+                }
+                "keep-alive expires after preface" => {
+                    tls.write_all(H2_PREFACE).await.unwrap();
+                    tls.flush().await.unwrap();
+                    let mut response = Vec::new();
+                    let _ = timeout(GENEROUS, tls.read_to_end(&mut response))
+                        .await
+                        .unwrap();
+                    assert!(!response.is_empty(), "server must have sent HTTP/2 frames");
+                }
+                "peer disappears" => {
+                    tls.write_all(b"GET /").await.unwrap();
+                    tls.flush().await.unwrap();
+                }
+                _ => unreachable!(),
+            }
+        }
+        drop(io);
+        assert_eq!(
+            timeout(GENEROUS, events.recv()).await.unwrap(),
+            Some(Closed),
+            "{name}"
+        );
+        trigger(&shutdown, true);
+        assert_eq!(done.await.unwrap().unwrap(), ShutdownOutcome::Drained);
+        assert!(events.try_recv().is_err());
+    }
+}
+
+/// Checks three completed requests share one observed connection on both protocols.
+#[tokio::test]
+async fn connection_observer_counts_a_connection_once_across_requests() {
+    use granary_net::accept::ConnectionEvent::{Admitted, Closed};
+    for alpn in [ALPN_HTTP11, ALPN_H2] {
+        let (send, mut events) = mpsc::unbounded_channel();
+        let config = AcceptConfig {
+            observer: Some(Arc::new(ConnectionEvents(send))),
+            ..AcceptConfig::default()
+        };
+        let handlers = handlers(UNGATED);
+        let DuplexServer {
+            io,
+            pin,
+            shutdown,
+            done,
+        } = start_duplex(config, handlers.service.clone());
+        let mut tls = tls_handshake(io, client_config(pin, &[alpn]))
+            .await
+            .unwrap();
+        assert_eq!(events.try_recv().unwrap(), Admitted);
+        if alpn == ALPN_HTTP11 {
+            for _ in 0..3 {
+                let response = exchange(&mut tls, b"GET / HTTP/1.1\r\nHost: granary.test\r\n\r\n")
+                    .await
+                    .unwrap();
+                assert!(response.starts_with("HTTP/1.1 200"));
+            }
+            drop(tls);
+        } else {
+            let (mut sender, conn) =
+                hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(tls))
+                    .await
+                    .unwrap();
+            let driver = spawn(conn);
+            for _ in 0..3 {
+                let req = Request::get("https://granary.test/")
+                    .body(Empty::<Bytes>::new())
+                    .unwrap();
+                let response = timeout(GENEROUS, sender.send_request(req))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                response.into_body().collect().await.unwrap();
+            }
+            driver.abort();
+            drop(sender);
+        }
+        assert_eq!(handlers.count(), 3);
+        assert_eq!(
+            timeout(GENEROUS, events.recv()).await.unwrap(),
+            Some(Closed)
+        );
+        trigger(&shutdown, true);
+        assert_eq!(done.await.unwrap().unwrap(), ShutdownOutcome::Drained);
+        assert!(events.try_recv().is_err());
+    }
+}
+
+/// Checks that an unwinding task reports departure and frees the sole slot.
+#[tokio::test]
+async fn connection_observer_releases_the_slot_on_task_panic() {
+    use granary_net::accept::ConnectionEvent::{Admitted, Closed};
+    let (send, mut events) = mpsc::unbounded_channel();
+    let config = AcceptConfig {
+        observer: Some(Arc::new(ConnectionEvents(send))),
+        max_connections: 1,
+        ..AcceptConfig::default()
+    };
+    let service = hyper::service::service_fn(|_: Request<Incoming>| async {
+        assert!(std::hint::black_box(false), "connection task panic");
+        Ok::<_, Infallible>(Response::new(Full::new(Bytes::new())))
+    });
+    let (mut io, accepted) = tokio::io::duplex(DUPLEX_BUF);
+    let (probe, mut accepts) = mpsc::unbounded_channel();
+    let listener = ScriptedListener {
+        steps: VecDeque::from([Step::Give(accepted)]),
+        probe,
+        fail_forever: false,
+    };
+    let party = mint();
+    let (shutdown, rx) = watch::channel(false);
+    let done = spawn(serve(
+        listener,
+        production_tls(&party, None),
+        service,
+        rx,
+        config,
+    ));
+    let mut tls = tls_handshake(&mut io, client_config(party.pin(), &[ALPN_HTTP11]))
+        .await
+        .unwrap();
+    tls.write_all(b"GET / HTTP/1.1\r\nHost: granary.test\r\n\r\n")
+        .await
+        .unwrap();
+    tls.flush().await.unwrap();
+    for expected in [Admitted, Closed] {
+        assert_eq!(
+            timeout(GENEROUS, events.recv()).await.unwrap(),
+            Some(expected)
+        );
+    }
+    await_accepts(&mut accepts, 2).await;
+    trigger(&shutdown, true);
+    assert_eq!(done.await.unwrap().unwrap(), ShutdownOutcome::Drained);
+    assert!(events.try_recv().is_err());
+}
+
+/// Unwinding failed admission leaves the observer without a departure event.
+#[tokio::test]
+async fn connection_observer_does_not_close_after_admission_panic() {
+    use granary_net::accept::ConnectionEvent::{self, Admitted};
+    #[derive(Debug)]
+    struct PanickingObserver(ConnectionEvents);
+    impl granary_net::accept::ConnectionObserver for PanickingObserver {
+        fn record_connection_event(&self, event: ConnectionEvent) {
+            assert_ne!(event, Admitted, "admission callback panic");
+            self.0.record_connection_event(event);
+        }
+    }
+    let (send, mut events) = mpsc::unbounded_channel();
+    let config = AcceptConfig {
+        observer: Some(Arc::new(PanickingObserver(ConnectionEvents(send)))),
+        ..AcceptConfig::default()
+    };
+    let server = start_duplex(config, handlers(UNGATED).service);
+    let panic = timeout(GENEROUS, server.done).await.unwrap().unwrap_err();
+    assert!(panic.is_panic());
+    assert!(events.try_recv().is_err());
+}
+
+/// Records each confirmed timeout once and leaves a normal drain unclassified.
+#[tokio::test(start_paused = true)]
+async fn connection_observer_counts_only_confirmed_time_limits_and_drains() {
+    use granary_net::accept::ConnectionEvent::{
+        Admitted, Closed, HeaderOrPrefaceTimeout, LifetimeExpired, TlsHandshakeTimeout,
+    };
+    const SHORT: Duration = Duration::from_millis(80);
+    let mut actual = Vec::new();
+    let mut wanted = Vec::new();
+    for (alpn, expected) in [
+        (None, Some(TlsHandshakeTimeout)),
+        (Some(ALPN_HTTP11), Some(HeaderOrPrefaceTimeout)),
+        (Some(ALPN_H2), Some(HeaderOrPrefaceTimeout)),
+        (Some(ALPN_HTTP11), Some(LifetimeExpired)),
+        (Some(ALPN_HTTP11), None),
+    ] {
+        let (send, mut events) = mpsc::unbounded_channel();
+        let mut config = AcceptConfig {
+            observer: Some(Arc::new(ConnectionEvents(send))),
+            max_connections: 2,
+            ..AcceptConfig::default()
+        };
+        match expected {
+            Some(TlsHandshakeTimeout) => config.tls_handshake_timeout = SHORT,
+            Some(HeaderOrPrefaceTimeout) => config.header_read_timeout = SHORT,
+            Some(LifetimeExpired) => config.connection_max_lifetime = SHORT,
+            _ => {}
+        }
+        let DuplexServer {
+            mut io,
+            pin,
+            shutdown,
+            done,
+        } = start_duplex(config, handlers(UNGATED).service);
+        let mut received = Vec::new();
+        let mut tls = None;
+        if let Some(alpn) = alpn {
+            let mut stream = tls_handshake(&mut io, client_config(pin, &[alpn]))
+                .await
+                .unwrap();
+            if expected.is_some() {
+                // Rustls may report EOF without close_notify. Either result means
+                // the server has ended the transport, independent of its events.
+                assert!(
+                    timeout(GENEROUS, stream.read_to_end(&mut received))
+                        .await
+                        .is_ok()
+                );
+            }
+            tls = Some(stream);
+        } else {
+            assert!(
+                timeout(GENEROUS, io.read_to_end(&mut received))
+                    .await
+                    .is_ok()
+            );
+        }
+        trigger(&shutdown, true);
+        assert_eq!(done.await.unwrap().unwrap(), ShutdownOutcome::Drained);
+        drop(tls);
+        let mut row = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            row.push(event);
+        }
+        actual.push(row);
+        wanted.push(
+            std::iter::once(Admitted)
+                .chain(expected)
+                .chain([Closed])
+                .collect::<Vec<_>>(),
+        );
+    }
+    assert_eq!(
+        actual, wanted,
+        "TLS, HTTP/1 header, HTTP/2 preface, lifetime, drain"
+    );
+}

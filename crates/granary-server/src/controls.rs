@@ -120,6 +120,13 @@ pub struct ControlRefusal {
     pub retry_after: u32,
 }
 
+/// The principal control that refused admission.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum AdmissionRefusal {
+    InFlight,
+    SubmissionRate,
+}
+
 impl std::fmt::Display for ControlRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
@@ -285,6 +292,16 @@ impl PrincipalControls {
         principal: PrincipalId,
         submission: bool,
     ) -> Result<WritePermit, ControlRefusal> {
+        self.admit_with_limit(principal, submission)
+            .map_err(|(refusal, _)| refusal)
+    }
+
+    /// Admits a write or returns the control that selected its refusal.
+    pub(crate) fn admit_with_limit(
+        &self,
+        principal: PrincipalId,
+        submission: bool,
+    ) -> Result<WritePermit, (ControlRefusal, AdmissionRefusal)> {
         let mut states = self.states.lock().unwrap_or_else(PoisonError::into_inner);
         let now = nanos(self.clock.now());
         if !states.contains_key(&principal) {
@@ -314,11 +331,17 @@ impl PrincipalControls {
         if state.in_flight.load(Ordering::Acquire) >= self.config.cap {
             // A completion cannot be predicted; one second is a polling
             // advisory that avoids encouraging a tight retry loop.
-            return Err(ControlRefusal { retry_after: 1 });
+            return Err((
+                ControlRefusal { retry_after: 1 },
+                AdmissionRefusal::InFlight,
+            ));
         }
         if submission {
             if rates.submissions.credit < SECOND {
-                return Err(rates.submissions.delay(SECOND));
+                return Err((
+                    rates.submissions.delay(SECOND),
+                    AdmissionRefusal::SubmissionRate,
+                ));
             }
             rates.submissions.debit(1);
         }

@@ -7,7 +7,6 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use granary_server::config::shield::ShieldOrigin;
 use granary_store::shield::ShieldedStore;
 
 const REPORT_INTERVAL: Duration = Duration::from_secs(10);
@@ -17,9 +16,9 @@ mod tests;
 
 /// # Cancellation safety
 /// Dropping this wrapper cancels the reporting interval and the signal wait.
-pub(super) async fn until_shutdown(
+pub(super) async fn until_shutdown<B: Send + Sync + 'static>(
     shutdown: impl Future<Output = ()>,
-    store: Arc<ShieldedStore<ShieldOrigin>>,
+    store: Arc<ShieldedStore<B>>,
 ) {
     let mut reporting = tokio::task::JoinSet::new();
     #[expect(
