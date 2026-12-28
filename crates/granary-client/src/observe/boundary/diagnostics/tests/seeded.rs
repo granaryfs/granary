@@ -208,7 +208,7 @@ fn every_event_seeded_secret_sweep_checks_projections_outputs_history_and_metric
             for (line, (identity, expected)) in lines.iter().zip(&inventory) {
                 assert!(
                     fixtures::has_identity(line, identity),
-                    "emitted independent identity missing"
+                    "{identity} is missing from its {format:?} record"
                 );
                 if format == LogFormat::Json {
                     let mut keys = crate::observe::tests::top_level_keys(line);
@@ -361,8 +361,15 @@ fn every_event_seeded_secret_sweep_checks_projections_outputs_history_and_metric
 fn identity_matches_only_whole_event_names() {
     for (record, matches) in [
         (r#"{"event":"mount.unmount","trigger":"signal"}"#, true),
-        (r#" INFO event="mount.unmount" trigger="signal""#, true),
+        (
+            r#" INFO granary_client::event event="mount.unmount" trigger="signal""#,
+            true,
+        ),
         (r#"{"event":"client.mount.unmount_failed"}"#, false),
+        (
+            r#" WARN granary_client::event event="client.mount.unmount_failed""#,
+            false,
+        ),
         (r#"{"event":"mount.unmountmount.unmount"}"#, false),
     ] {
         assert_eq!(
@@ -370,5 +377,45 @@ fn identity_matches_only_whole_event_names() {
             matches,
             "{record}"
         );
+    }
+}
+
+#[test]
+fn json_identity_comes_from_the_event_field() {
+    for record in [
+        r#"{"level":"WARN","target":"granary_client::event","event":"client.mount.unmount_failed","message":"mount.unmount"}"#,
+        r#"{"level":"WARN","target":"granary_client::event","event":"client.mount.unmount_failed","path":"mount.unmount"}"#,
+        r#"{"level":"WARN","target":"granary_client::event","message":"\"event\":\"mount.unmount\""}"#,
+    ] {
+        assert!(!fixtures::has_identity(record, "mount.unmount"), "{record}");
+    }
+}
+
+#[test]
+fn text_identity_comes_from_the_event_field() {
+    for record in [
+        r#" WARN granary_client::event event="client.mount.unmount_failed" message="while handling mount.unmount on shutdown""#,
+        r#" WARN granary_client::event message="saw event=\"mount.unmount\"""#,
+        r#" WARN granary_client::event path="mount.unmount""#,
+    ] {
+        assert!(!fixtures::has_identity(record, "mount.unmount"), "{record}");
+    }
+}
+
+#[test]
+fn text_structure_walk_identity_comes_from_the_record_header() {
+    let name = "client.structure.walk";
+    for record in [
+        " INFO granary_client::resolve: structure walk round=7 outcome=need needs=7 hints=7 admits=7 pool_len=7 pool_used=7",
+        r#" INFO op{op="cor-2a2a2a2a2a2a2a2a" kind="rebase" } granary_client::resolve: structure walk round=7 outcome=need needs=7 hints=7 admits=7 pool_len=7 pool_used=7"#,
+    ] {
+        assert!(fixtures::has_identity(record, name), "{record}");
+    }
+    for record in [
+        r#" INFO granary_client::event event="op.end" message="saw granary_client::resolve: structure walk round=7""#,
+        r#"[gran log: cannot rotate the log file <log-file>; continuing in the current file] class="io" path="/tmp/{release} granary_client::resolve: structure walk round=7/log""#,
+        r#"{"level":"INFO","target":"granary_client::event","event":"op.conflict","path":"/saw granary_client::resolve: structure walk round=7"}"#,
+    ] {
+        assert!(!fixtures::has_identity(record, name), "{record}");
     }
 }

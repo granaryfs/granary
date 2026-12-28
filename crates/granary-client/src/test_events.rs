@@ -5,6 +5,8 @@
 
 use std::sync::{Arc, Mutex};
 
+use crate::observability_fixtures::has_identity;
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Events(pub(crate) Arc<Mutex<Vec<u8>>>);
 impl std::io::Write for Events {
@@ -52,9 +54,8 @@ impl Events {
 
     /// Returns the JSON lines of `event`.
     pub(crate) fn lines_of(&self, event: &str) -> Vec<String> {
-        let needle = format!("\"event\":\"{event}\"");
         let mut lines = self.lines();
-        lines.retain(|line| line.contains(&needle));
+        lines.retain(|line| line.starts_with('{') && has_identity(line, event));
         lines
     }
 }

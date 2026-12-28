@@ -1242,7 +1242,7 @@ fn every_event_seeded_sweep_inspects_held_queue_and_each_output_destination() {
                     for (record, (name, fields)) in records.iter().zip(&inventory) {
                         assert!(
                             fixtures::has_identity(record, name),
-                            "every independent event identity must reach queue"
+                            "{name} must reach the {format:?} queue"
                         );
                         assert!(
                             !record.contains("log.record_refused"),
@@ -1404,8 +1404,9 @@ fn every_event_seeded_sweep_inspects_held_queue_and_each_output_destination() {
                     assert!(
                         outputs
                             .iter()
-                            .any(|output| fixtures::has_identity(output, name)),
-                        "every event identity must reach output"
+                            .flat_map(|output| output.lines())
+                            .any(|line| fixtures::has_identity(line, name)),
+                        "{name} must reach the {format:?} output"
                     );
                 }
             }
