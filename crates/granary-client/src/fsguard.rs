@@ -562,44 +562,45 @@ pub fn open_sole_regular_read(path: &Path, what: &str) -> io::Result<File> {
 }
 
 /// Create-or-open `path` as a lock file — write, create, truncate —
-/// with mode 0600 on create and reopen when `private`, or the default create
-/// mode (0666 filtered by umask) and unchanged reopen permissions otherwise —
-/// with the same discipline. `O_NONBLOCK` matters in the OTHER
-/// direction here: an `O_WRONLY` open of a FIFO blocks until a READER
-/// appears, and with `O_NONBLOCK` it fails `ENXIO` immediately
-/// instead. `O_TRUNC` is a no-op on a FIFO, so the `fstat` is what
-/// actually refuses one whose reader happens to be present.
+/// with the same discipline. The umask can still narrow the mode of a new
+/// file, so a step on the open file, after the checks, sets mode 0600 on
+/// create and reopen alike.
+///
+/// `O_NONBLOCK` matters in the OTHER direction here: an `O_WRONLY` open
+/// of a FIFO blocks until a READER appears, and with `O_NONBLOCK` it
+/// fails `ENXIO` immediately instead. `O_TRUNC` is a no-op on a FIFO, so
+/// the `fstat` is what actually refuses one whose reader happens to be
+/// present.
 ///
 /// # Errors
-/// Whatever the open reports, or `InvalidData` when the opened
-/// descriptor is not a regular file.
+/// Whatever the open, the `fstat`, the chmod or the truncation reports, or
+/// `InvalidData` when the opened descriptor is not a sole regular file.
 #[expect(
     clippy::disallowed_methods,
     reason = "the guarded LOCK primitive: deliberately NOT .truncate(true), because O_TRUNC acts at \
               open and would empty a hard-linked victim before any check could refuse it. The \
               file is opened intact, fstatted for regular-and-sole-link, and only then set_len(0). \
-              Private locks use mode 0600 at creation and descriptor chmod on reopen"
+              The umask can narrow the mode at creation; the descriptor chmod after the checks \
+              makes it 0600 on create and reopen"
 )]
-pub(crate) fn create_regular_lock(path: &Path, private: bool) -> io::Result<File> {
+pub(crate) fn create_regular_lock(path: &Path) -> io::Result<File> {
     // NOT `.truncate(true)`: `O_TRUNC` acts at OPEN, so a hard link
     // planted here would be emptied before any check could refuse it.
     // The file is opened intact, judged, and only then truncated.
     let f = OpenOptions::new()
         .write(true)
         .create(true)
-        .mode(if private { 0o600 } else { 0o666 })
+        .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
     let f = refuse_non_sole_regular(f, path, "a writable structural file")?;
-    normalize_regular_lock(&f, private)?;
+    normalize_regular_lock(&f)?;
     Ok(f)
 }
 
-/// Empties a guarded lock descriptor, first setting mode 0600 if private.
-pub(crate) fn normalize_regular_lock(f: &File, private: bool) -> io::Result<()> {
-    if private {
-        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    }
+/// Sets mode 0600 on a guarded lock descriptor, then empties the file.
+pub(crate) fn normalize_regular_lock(f: &File) -> io::Result<()> {
+    f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     f.set_len(0)
 }
 
