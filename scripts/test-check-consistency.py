@@ -3,9 +3,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise the advisory consistency report against small throwaway repositories."""
 
+import io
 import os
 from pathlib import Path
+import re
 import runpy
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -317,13 +320,13 @@ class ManualReview(Fixture):
 
     def test_unreadable_unchanged_files_are_summarised(self):
         self.base = self.commit({f"bad{i}.py": "def broken(:\n" for i in range(7)}, "broken")
-        status, report = self.compare({"src/sum.rs": CHECKSUM.replace("17;", "19;") + SCALE})
-        self.assertEqual(status, 1)
-        self.assertEqual(len(report["manual"]), 1)
-        reason = report["manual"][0]["reason"]
-        self.assertIn("7", reason)
-        self.assertIn("bad0.py", reason)
-        self.assertNotIn("bad6.py", reason)
+        head = self.commit({"docs/guide.md": "# Guide\n"}, "guide only")
+        status, report = self.report(self.base, head)
+        self.assertEqual(status, 0)
+        self.assertEqual(report["manual"], [])
+        result = self.run_check("--base", self.base, "--head", head)
+        self.assertTrue(result.stdout.startswith("Complete without findings.\n"))
+        self.assertEqual(result.stdout.count("Unchanged files the parser could not read: 7"), 1)
 
     def test_a_change_the_parser_cannot_read_is_listed_for_manual_review(self):
         status, report = self.compare({
@@ -334,7 +337,7 @@ class ManualReview(Fixture):
             "assets/blob.bin": b"\x00\xff\x00",
         })
         self.assertEqual(status, 1)
-        listed = {row["path"] for row in report["manual"]}
+        listed = {row["path"] for row in report["gaps"]}
         self.assertEqual(listed, {"src/broken.rs", "src/unbalanced.rs", "tools/broken.py", "config/notes.toml", "assets/blob.bin"})
         self.assertEqual({r["path"] for r in report["paths"]}, listed)
 
@@ -344,6 +347,7 @@ class ManualReview(Fixture):
             "tools/broken.py": "def test_half():\n    assert 1\n",
         })
         self.assertEqual(report["manual"], [])
+        self.assertFalse(report.get("gaps"))
         self.assertEqual(status, 0, report)
 
     def test_a_changed_line_outside_any_item_is_listed_for_manual_review(self):
@@ -372,7 +376,8 @@ class Outcomes(Fixture):
         result = self.run_check("--base", "no-such-revision", "--head", "HEAD")
         self.assertEqual(result.returncode, 2)
         self.assertEqual(result.stdout, "")
-        self.assertIn("could not obtain evidence", result.stderr)
+        self.assertTrue(result.stderr.startswith("DID NOT FINISH: could not obtain evidence"))
+        self.assertRegex(result.stderr, r"No comparison was verified\. Elapsed \d+\.\d+ seconds\.")
 
     def test_the_working_copy_includes_unstaged_and_new_files(self):
         self.write({"src/sum.rs": CHECKSUM + SCALE + DIGEST, "src/extra.rs": DIGEST.replace("digest", "again")})
@@ -484,7 +489,7 @@ class Details(Fixture):
                                     capture_output=True, check=False, env=env)
             self.assertEqual(result.returncode, 1, result.stderr)
             self.assertIn(b"part1", result.stdout)
-            outputs.add(result.stdout)
+            outputs.add(re.sub(rb"in \d+\.\d+ seconds\.", b"in <seconds> seconds.", result.stdout, count=1))
         self.assertEqual(len(outputs), 1, "the report differs between hash seeds")
 
     def test_an_exact_copy_of_a_file_is_labelled_with_its_own_path(self):
@@ -558,7 +563,7 @@ fn refuse_if_already_mounted(path: &str) -> bool {
         self.base = self.commit({"link": ("symlink", "src/sum.rs")}, "link")
         status, report = self.compare({"link": ("symlink", "src/other.rs")})
         self.assertEqual(status, 1)
-        self.assertEqual([r for r in report["manual"] if r["path"] == "link"],
+        self.assertEqual([r for r in report["gaps"] if r["path"] == "link"],
                          [{"path": "link", "reason": "mode 120000 is not a regular file"}])
 
     def test_a_pure_deletion_touches_nothing_on_the_empty_side(self):
@@ -637,14 +642,16 @@ impl<T> Foo for Bar<T> where T: Fn() -> u32 {
     def test_a_path_that_is_not_utf_8_prints_escaped(self):
         # Name an existing blob in the index: macOS cannot create a file with this name.
         blob = self.git("rev-parse", "HEAD:src/sum.rs")
-        self.git("update-index", "--add", "--cacheinfo", b"100644," + blob.encode() + b",bad\xff.txt")
+        for path in (b"bad\x9f.txt", "bad\u009f.txt".encode("utf-8")):
+            self.git("update-index", "--add", "--cacheinfo", b"100644," + blob.encode() + b"," + path)
         self.git("commit", "-q", "-m", "odd name")
         head = self.git("rev-parse", "HEAD")
         result = subprocess.run([sys.executable, "-I", str(CHECK), "-C", str(self.directory),
                                  "--base", self.base, "--head", head],
                                 capture_output=True, check=False, env=scrubbed())
         self.assertEqual((result.returncode, result.stderr), (1, b""))
-        self.assertIn(b"bad\\xff.txt", result.stdout)
+        self.assertIn(b"bad\\x9f.txt", result.stdout)
+        self.assertIn(b"bad\\u009f.txt", result.stdout)
 
     def test_markdown_shell_and_comment_references(self):
         sums = CHECKSUM + SCALE + "\npub fn tune_value(v: u32) -> u32 {\n    v + 1\n}\n\npub fn old_helper() -> u32 {\n    1\n}\n"
@@ -704,7 +711,8 @@ impl<T> Foo for Bar<T> where T: Fn() -> u32 {
         self.git("update-ref", "refs/remotes/origin/main", head)
         self.git("checkout", "-q", "--detach", self.base)
         result = self.run_check("--head", head)
-        self.assertIn(f"{head[:12]}..{head[:12]}: 0 changed paths", result.stdout)
+        self.assertIn(f"Compared {head} with {head}", result.stdout)
+        self.assertIn("0 changed paths", result.stdout)
 
     def test_main_restores_git_variables_on_success_and_failure(self):
         for rev, status in (("HEAD", 0), ("missing", 2)):
@@ -806,6 +814,308 @@ impl<T> Bar<T> where T: for<'a> Fn(&'a u8) {}
         for limit in ("40 tokens", "snake_case", "at most three definitions", "same language", "runpy"):
             with self.subTest(limit=limit):
                 self.assertIn(limit, help_text)
+
+
+class Summary(Fixture):
+    def summary(self, files):
+        """Render the summary from a committed change."""
+        head = self.commit(files, "change")
+        return self.run_check("--base", self.base, "--head", head, "--summary")
+
+    def test_decisions_gaps_checklist_and_inventory_are_in_review_order(self):
+        self.base = self.commit({"untouched.py": "def broken(:\n"}, "parser gap")
+        result = self.summary({
+            "src/sum.rs": CHECKSUM + SCALE + DIGEST,
+            "docs/guide.md": "# Guide\n",
+            "changed.py": "def broken(:\n",
+        })
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertTrue(result.stdout.startswith("Incomplete (2 findings).\n"))
+        labels = ("[strong 100]", "New definitions", "Changed paths without parser coverage",
+                  "Unchanged files the parser could not read: 1", "Reviewer checklist", "<details>")
+        positions = [result.stdout.index(label) for label in labels]
+        self.assertEqual(positions, sorted(positions))
+        self.assertEqual(result.stdout.count("- [ ] "), 12)
+        self.assertIn("Guide", result.stdout.split("<details>", 1)[1])
+        self.assertIn("changed.py", result.stdout.split("Reviewer checklist", 1)[0])
+
+    def test_complete_findings_are_counted_without_coverage_gaps(self):
+        result = self.summary({"src/lonely.rs": "fn orphan() {}\n"})
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertTrue(result.stdout.startswith("Complete with 1 finding.\n"))
+        self.assertNotIn("Changed paths without parser coverage", result.stdout)
+
+    def test_summary_limits_utf8_bytes_and_keeps_findings_and_checklist(self):
+        title = "é" * 1000
+        result = self.summary({"docs/long.md": "".join(f"# {index} {title}\n" for index in range(80)),
+                               "src/lonely.rs": "fn orphan() {}\n"})
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertLessEqual(len(result.stdout.encode()), 128 * 1024)
+        self.assertIn("Inventory shortened", result.stdout)
+        self.assertIn("fn orphan", result.stdout)
+        self.assertEqual(result.stdout.count("- [ ] "), 12)
+        self.assertTrue(result.stdout.endswith("</details>\n"))
+        self.assertIn(title, result.stdout)
+        self.assertNotIn(f"79 {title}", result.stdout)
+        full = self.run_check("--base", self.base, "--head", "HEAD")
+        self.assertIn(f"79 {title}", full.stdout)
+        short = self.summary({"docs/long.md": "# Short\n"})
+        self.assertNotIn("Inventory shortened", short.stdout)
+
+    def test_shortened_summary_command_runs_in_a_pr_branch_checkout(self):
+        self.base = self.commit({
+            "scripts/check-consistency.py": CHECK.read_bytes(),
+            "scripts/ci-changes.py": CHECK.with_name("ci-changes.py").read_bytes(),
+        }, "install checker")
+        self.git("update-ref", "refs/remotes/origin/main", self.base)
+        self.git("switch", "-q", "-c", "proposed")
+        title = "é" * 1000
+        result = self.summary({"docs/long.md": "".join(f"# {index} {title}\n" for index in range(80))})
+        command = re.search(r"\x60(python3 -I scripts/check-consistency\.py[^\x60]*)\x60", result.stdout)
+        self.assertIsNotNone(command, result.stdout[:1000])
+        self.assertEqual(command.group(1), "python3 -I scripts/check-consistency.py")
+        full = subprocess.run(shlex.split(command.group(1)), cwd=self.directory, env=scrubbed(),
+                              capture_output=True, text=True, check=False)
+        self.assertEqual(full.returncode, 0, full.stderr)
+        self.assertIn(f"Compared {self.base} with ", full.stdout)
+        self.assertIn(f"79 {title}", full.stdout)
+
+    def test_summary_keeps_a_report_that_exactly_fits(self):
+        _, report = self.compare({"docs/guide.md": "# X\n"})
+        out = io.StringIO()
+        CONSISTENCY["render"](report, out, 0, summary=True)
+        extra = 128 * 1024 - len(out.getvalue().encode("utf-8"))
+        report["paths"][0]["items"][0]["name"] += "é" * (extra // 2) + "x" * (extra % 2)
+        out = io.StringIO()
+        CONSISTENCY["render"](report, out, 0, summary=True)
+        self.assertNotIn("Inventory shortened", out.getvalue()[:2000])
+        self.assertEqual(len(out.getvalue().encode("utf-8")), 128 * 1024)
+
+    def test_full_report_ends_with_every_unchanged_parser_gap(self):
+        paths = [f"unreadable-{index}.py" for index in range(6)]
+        self.base = self.commit({path: "def broken(:\n" for path in paths}, "parser gaps")
+        result = self.summary({"docs/guide.md": "# Guide\n"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Unchanged files the parser could not read: 6", result.stdout)
+        self.assertNotIn(paths[0], result.stdout)
+        full = self.run_check("--base", self.base)
+        self.assertEqual(full.returncode, 0, full.stderr)
+        self.assertEqual([line.strip() for line in full.stdout.splitlines()[-len(paths):]], paths)
+
+    def assert_inventory_contains_inert_text(self, title):
+        """Check the Markdown context of a heading label carried by the inventory."""
+        result = self.summary({"docs/guide.md": f"# {title}\n"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        _, marker, inventory = result.stdout.partition("\n\n<details>\n")
+        self.assertTrue(marker, result.stdout)
+        self.assertRegex(inventory, r"\A<summary>[^\n]+</summary>\n\n(?: {4}[^\n]*\n)+\n</details>\n\Z")
+        self.assertEqual(sum(title in line for line in inventory.splitlines() if line.startswith("    ")), 1)
+
+    def test_filename_cannot_insert_a_heading(self):
+        result = self.summary({"prefix\n# forged.md": "# Guide\n"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(r"prefix\n# forged.md", result.stdout)
+        self.assertNotIn("\n# forged", result.stdout)
+
+    def test_filename_escapes_distinguish_controls_from_literal_backslashes(self):
+        result = self.summary({"raw\nname.md": "# One\n", r"raw\nname.md": "# Two\n",
+                               "plain.md": "# Three\n"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("\n      A " + r"raw\nname.md" + "\n", result.stdout)
+        self.assertIn("\n      A " + r"raw\\nname.md" + "\n", result.stdout)
+        self.assertIn("\n      A plain.md\n", result.stdout)
+
+    def test_findings_put_untrusted_filenames_inside_a_code_block(self):
+        result = self.summary({"<img src=x>\r\x1b.py": "def broken(:\n"})
+        self.assertIn("\n### Changed paths without parser coverage\n\n"
+                      + "      " + r"<img src=x>\r\x1b.py" + ":", result.stdout)
+        self.assertNotIn("\x1b", result.stdout)
+
+    def test_item_name_cannot_insert_a_link(self):
+        self.assert_inventory_contains_inert_text("[link](https://example.invalid)")
+
+    def test_item_name_cannot_insert_a_picture(self):
+        self.assert_inventory_contains_inert_text("![picture](https://example.invalid)")
+
+    def test_item_name_cannot_insert_html(self):
+        self.assert_inventory_contains_inert_text("<img src=x>")
+
+    def test_item_name_cannot_insert_table_cells(self):
+        self.assert_inventory_contains_inert_text("| fake | cells |")
+
+    def test_item_name_cannot_close_the_code_block(self):
+        self.assert_inventory_contains_inert_text("``` </details>")
+
+
+class CiReport(Fixture):
+    def merge(self, scripts=None, proposed=None):
+        """Build both parents from the fixture base and check out their simulated merge."""
+        self.git("switch", "-q", "-C", "proposed", self.base)
+        head = self.commit(proposed or {"docs/guide.md": "# Guide\n"}, "PR head")
+        self.git("switch", "-q", "-C", "main", self.base)
+        first = self.commit(scripts or {"docs/base.md": "# Base advanced\n"}, "base advanced")
+        self.git("merge", "-q", "--no-ff", "--no-edit", "proposed")
+        return first, head, self.git("rev-parse", "HEAD")
+
+    def run_step(self, head, merge, *, shorten_timeout=False, summary_unwritable=False):
+        """Replay the actual gates report step against the fixture checkout."""
+        workflow = CHECK.parent.parent / ".github/workflows/ci.yml"
+        guard = runpy.run_path(str(CHECK.with_name("check-fork-guard.py")))
+        helpers = runpy.run_path(str(CHECK.with_name("workflow-test-support.py")))
+        _, jobs = helpers["workflow_mappings"](guard, workflow.name, workflow.read_text())
+        steps = guard["job_steps"](jobs["gates"], "expected gates steps")
+        advice = [step for step in steps if step.get("name") == "Publish consistency advice"]
+        self.assertEqual(len(advice), 1, "gates must publish consistency advice")
+        self.assertEqual(steps[0]["with"]["fetch-depth"], "0")
+        self.assertEqual(steps[1]["name"], "check runner workspace permissions")
+        self.assertIs(steps[2], advice[0])
+        self.assertEqual(advice[0]["if"], "github.event_name == 'pull_request'")
+        self.assertEqual(advice[0].get("env", {}).get("PR_HEAD_SHA"), "$" + "{{ github.event.pull_request.head.sha }}")
+        tests = [step for step in steps if step.get("run") == "python3 -I scripts/test-check-consistency.py"]
+        self.assertEqual(len(tests), 1)
+        self.assertTrue({"if", "continue-on-error"}.isdisjoint(tests[0]))
+        command = helpers["literal_run"](advice[0])
+        if shorten_timeout:
+            self.assertIn("timeout=60", command)
+            command = command.replace("timeout=60", "timeout=0.5")
+        with tempfile.TemporaryDirectory() as scratch:
+            summary = Path(scratch) / "summary.md"
+            if summary_unwritable:
+                summary.mkdir()
+            env = dict(scrubbed(), GITHUB_SHA=merge, GITHUB_STEP_SUMMARY=str(summary), RUNNER_TEMP=scratch)
+            if head is not None:
+                env["PR_HEAD_SHA"] = head
+            result = subprocess.run(["bash", "-e", "-c", command], cwd=self.directory,
+                                    capture_output=True, text=True, timeout=10, env=env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return None if summary_unwritable else summary.read_text(encoding="utf-8"), result.stdout
+
+    def test_summary_write_failure_keeps_the_report_in_the_log(self):
+        _, head, merge = self.merge({
+            "scripts/check-consistency.py": CHECK.read_bytes(),
+            "scripts/ci-changes.py": CHECK.with_name("ci-changes.py").read_bytes(),
+        })
+        _, log = self.run_step(head, merge, summary_unwritable=True)
+        self.assertIn("| Complete without findings.", log)
+        self.assertIn("| </details>", log)
+        self.assertEqual(log.count("Could not write the consistency report to the job summary."), 1)
+
+    def test_diagnostic_does_not_discard_completed_reports(self):
+        for expected in ("Complete without findings.", "Complete with 1 finding."):
+            with self.subTest(expected=expected):
+                diagnostic = b'print("SyntaxWarning: <img src=x>\\x1b\\nsecond line", file=sys.stderr)\n    '
+                proposed = {"docs/guide.md": "# Guide\n"} if expected.startswith("Complete without") else {
+                    "src/lonely.rs": "fn orphan() {}\n",
+                }
+                _, head, merge = self.merge({
+                    "scripts/check-consistency.py": CHECK.read_bytes().replace(
+                        b"sys.exit(main())", diagnostic + b"sys.exit(main())"),
+                    "scripts/ci-changes.py": CHECK.with_name("ci-changes.py").read_bytes(),
+                }, proposed=proposed)
+                summary, log = self.run_step(head, merge)
+                self.assertTrue(summary.startswith(expected), summary)
+                note = r"Checker note: SyntaxWarning: <img src=x>\x1b"
+                self.assertIn("\n\n    " + note + "\n", summary)
+                self.assertIn(note, log)
+                self.assertNotIn("second line", summary + log)
+
+    def test_rejects_a_truncated_summary(self):
+        checklist = "\n## Reviewer checklist\n\n- [ ] Review\n"
+        inventory = "\n<details>\n<summary>Inventory: 1 changed paths</summary>\n\n    A docs/guide.md\n"
+        for ending in ("", inventory + "\n</details>\n", checklist + inventory):
+            with self.subTest(ending=ending):
+                body = ("import sys\n"
+                        "print('Complete without findings.\\n')\n"
+                        "print(f'Compared {sys.argv[2]} with {sys.argv[4]} in 0.00 seconds.')\n"
+                        f"print({ending!r}, end='')\n")
+                _, head, merge = self.merge({"scripts/check-consistency.py": body, "scripts/ci-changes.py": ""})
+                summary, _ = self.run_step(head, merge)
+                self.assertIn("DID NOT FINISH: checker produced an invalid summary.", summary)
+
+    def test_compares_the_checked_out_merge_to_its_first_parent_with_base_scripts(self):
+        self.base = self.commit({
+            "scripts/check-consistency.py": CHECK.read_bytes(),
+            "scripts/ci-changes.py": CHECK.with_name("ci-changes.py").read_bytes(),
+        }, "trusted scripts")
+        first, head, merge = self.merge(proposed={
+            "docs/guide.md": "# Guide ##[error]label ::error::label\n",
+            "scripts/check-consistency.py": "raise SystemExit('ran checkout checker')\n",
+            "scripts/ci-changes.py": "raise SystemExit('ran checkout dependency')\n",
+        })
+        summary, log = self.run_step(head, merge)
+        self.assertRegex(summary, rf"Compared {first} with {merge} in \d+\.\d+ seconds")
+        self.assertIn("Guide ##[error]label ::error::label", summary)
+        self.assertNotIn("docs/base.md", summary)
+        self.assertNotIn("ran checkout", log)
+        self.assertNotIn("##[error]", log)
+        self.assertNotIn("::error::", log)
+
+    def test_refuses_an_event_merge_that_is_not_the_checkout(self):
+        first, head, merge = self.merge()
+        self.git("checkout", "-q", "--detach", first)
+        summary, _ = self.run_step(head, merge)
+        self.assertTrue(summary.startswith("DID NOT FINISH:"))
+        self.assertIn("checkout does not match the event merge commit", summary)
+
+    def test_requires_two_parents(self):
+        first, head, merge = self.merge()
+        self.git("checkout", "-q", "--detach", head)
+        summary, _ = self.run_step(head, head)
+        self.assertIn("expected a merge commit with two parents", summary)
+        octopus = self.git("commit-tree", f"{merge}^{{tree}}", "-p", first, "-p", head,
+                           "-p", self.base, "-m", "octopus")
+        self.git("checkout", "-q", "--detach", octopus)
+        summary, _ = self.run_step(head, octopus)
+        self.assertIn("expected a merge commit with two parents", summary)
+
+    def test_requires_the_pr_head_as_the_second_parent(self):
+        first, _, merge = self.merge()
+        summary, _ = self.run_step(first, merge)
+        self.assertIn("second parent does not match the pull request head", summary)
+
+    def test_missing_pr_head_is_advisory(self):
+        _, _, merge = self.merge()
+        summary, _ = self.run_step(None, merge)
+        self.assertIn("DID NOT FINISH:", summary)
+        self.assertIn("PR_HEAD_SHA", summary)
+
+    def test_legacy_checker_explains_unavailable_summary(self):
+        first, head, merge = self.merge({
+            "scripts/check-consistency.py": (
+                "import argparse\nparser = argparse.ArgumentParser()\n"
+                "parser.add_argument('--base')\nparser.add_argument('--head')\nparser.parse_args()\n"
+            ),
+            "scripts/ci-changes.py": "",
+        })
+        summary, _ = self.run_step(head, merge)
+        self.assertTrue(summary.startswith("DID NOT FINISH:"))
+        self.assertIn("first-parent checker does not support CI summaries yet", summary)
+        self.assertIn(first, summary)
+        self.assertIn(merge, summary)
+
+    def test_missing_base_dependency_is_visible(self):
+        _, head, merge = self.merge({"scripts/check-consistency.py": ""})
+        summary, _ = self.run_step(head, merge)
+        self.assertTrue(summary.startswith("DID NOT FINISH:"))
+        self.assertIn("ci-changes.py", summary)
+
+    def test_failed_checker_runs_are_advisory_and_explain_the_reason(self):
+        for body, reason in (
+            ("raise RuntimeError('boom')", "checker produced no summary"),
+            ("raise SystemExit(2)", "checker exited with status 2"),
+            ("import os, signal; os.kill(os.getpid(), signal.SIGTERM)", "checker was terminated by signal 15"),
+            ("", "checker produced no summary"),
+            ("print('unrelated output')", "checker produced an invalid summary"),
+            ("import time; time.sleep(4)", "checker exceeded its time limit"),
+        ):
+            with self.subTest(reason=reason):
+                first, head, merge = self.merge({"scripts/check-consistency.py": body, "scripts/ci-changes.py": ""})
+                summary, log = self.run_step(head, merge, shorten_timeout="time.sleep" in body)
+                self.assertTrue(summary.startswith("DID NOT FINISH:"))
+                self.assertIn(reason, summary)
+                self.assertIn(first, summary)
+                self.assertIn(merge, summary)
+                self.assertIn(reason, log)
 
 
 if __name__ == "__main__":

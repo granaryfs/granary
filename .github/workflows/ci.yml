@@ -524,6 +524,7 @@ jobs:
       # correctly REFUSED rather than certify what it could not read. Proved in
       # a real `git clone --depth 1`: 35 citations reported unverifiable, exit
       # 1, with this flag named in the message.
+      # Consistency advice also needs both parents of the tested PR merge.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false, fetch-depth: 0 }
       - name: check runner workspace permissions
@@ -542,6 +543,107 @@ jobs:
             dir=${dir%/*}
             dir=${dir:-/}
           done
+      - name: Publish consistency advice
+        if: github.event_name == 'pull_request'
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python3 -I - <<'PY'
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+          import sys
+          import tempfile
+          import time
+
+          start = time.monotonic()
+          base = merge = None
+          operation = "Git"
+          reason = None
+          diagnostic = b""
+          # Isolate Git before selecting the parent that supplies both scripts.
+          env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+          env.update(GIT_NO_REPLACE_OBJECTS="1", GIT_GRAFT_FILE=os.devnull,
+                     GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull)
+          try:
+              checkout, *parents = subprocess.check_output(
+                  ["git", "rev-list", "--parents", "-n", "1", "HEAD"], env=env,
+                  stderr=subprocess.DEVNULL, timeout=5).decode("ascii").split()
+              if checkout != os.environ["GITHUB_SHA"]:
+                  raise ValueError("checkout does not match the event merge commit")
+              if len(parents) != 2:
+                  raise ValueError("expected a merge commit with two parents")
+              if parents[1] != os.environ["PR_HEAD_SHA"]:
+                  raise ValueError("second parent does not match the pull request head")
+              base, merge = parents[0], checkout
+
+              # Execute the checker and its sibling from the same trusted tree.
+              with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as scratch:
+                  for name in ("check-consistency.py", "ci-changes.py"):
+                      blob = subprocess.run(["git", "cat-file", "blob", f"{base}:scripts/{name}"],
+                                            env=env, capture_output=True, timeout=5)
+                      if blob.returncode:
+                          raise ValueError(f"first parent cannot supply scripts/{name}")
+                      (Path(scratch) / name).write_bytes(blob.stdout)
+                  with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+                      operation = "checker"
+                      result = subprocess.run([sys.executable, "-I", str(Path(scratch) / "check-consistency.py"),
+                                               "--base", base, "--head", merge, "--summary"], env=env,
+                                              stdout=stdout, stderr=stderr, timeout=60)
+                      stdout.seek(0)
+                      stderr.seek(0)
+                      output = stdout.read(128 * 1024 + 1)
+                      diagnostic = stderr.read(4096)
+              status = result.returncode
+              if status == 2 and b"unrecognized arguments: --summary" in diagnostic:
+                  raise ValueError("first-parent checker does not support CI summaries yet")
+              if status < 0:
+                  raise ValueError(f"checker was terminated by signal {-status}")
+              if status > 1:
+                  raise ValueError(f"checker exited with status {status}")
+              if not output.strip():
+                  raise ValueError("checker produced no summary")
+              contents = output.decode("utf-8")
+              identity = rf"Compared {base} with {merge} in \d+\.\d+ seconds\.\n"
+              heading = r"Complete without findings\." if status == 0 else (
+                  r"(?:Complete with \d+ findings?\.|Incomplete \(\d+ findings?\)\.)")
+              _, _, review = contents.partition("\n## Reviewer checklist\n\n")
+              checklist, _, inventory = review.partition("\n\n<details>\n")
+              if (len(output) > 128 * 1024
+                      or not re.match(heading + r"\n\n" + identity, contents)
+                      or not checklist.startswith("- [ ] ")
+                      or not re.match(r"<summary>Inventory: \d+ changed paths</summary>\n\n", inventory)
+                      or not inventory.endswith("\n\n</details>\n")):
+                  raise ValueError("checker produced an invalid summary")
+          except subprocess.TimeoutExpired:
+              reason = f"{operation} exceeded its time limit"
+          except UnicodeError:
+              reason = "checker produced a summary that was not UTF-8"
+          except ValueError as error:
+              reason = str(error)
+          except KeyError as error:
+              reason = f"missing workflow variable {error}"
+          except (OSError, subprocess.CalledProcessError):
+              reason = "could not read the checkout or run the checker"
+
+          if reason:
+              elapsed = time.monotonic() - start
+              pair = f"Selected {base} and {merge}." if base else "No comparison was verified."
+              contents = f"DID NOT FINISH: {reason}.\n\n{pair} Elapsed {elapsed:.2f} seconds.\n"
+          if diagnostic:
+              first_line = diagnostic.split(b"\n", 1)[0].decode("utf-8", "replace")
+              contents += f"\n    Checker note: {ascii(first_line)[1:-1]}\n"
+
+          for line in contents.splitlines():
+              print("| " + line.replace("##[", r"#\x23[").replace("::", r":\x3a"))
+          try:
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+                  summary.write(contents)
+          except (KeyError, OSError):
+              print("| Could not write the consistency report to the job summary.")
+          PY
+      - run: python3 -I scripts/test-check-consistency.py
       # cache-bin: false is LOAD-BEARING on a persistent self-hosted runner.
       # The post step otherwise prunes ${CARGO_HOME}/bin and deletes rustup
       # itself, leaving cargo/rustc/rustfmt as dangling symlinks — measured

@@ -11,16 +11,20 @@ on it.
 
 Install Rust with rustup, with `rustfmt` and `clippy` for the toolchain pinned
 in [rust-toolchain.toml](rust-toolchain.toml). Install `cargo-nextest` as well.
-From the repository root or a workspace member, run:
+From the repository root, run:
 
 ```sh
-cargo run --quiet --locked --package xtask -- check
+./scripts/check-local.sh
 ```
 
-This checks workspace formatting and Clippy lints, then runs the portable
-`granary-core` and `granary-vfs` test suites. From the root,
-`./scripts/check-local.sh` also checks that the standalone fuzz lint tables
-match the workspace table. This shortcut requires Python 3.11 or newer.
+The shortcut requires Python 3.11 or newer. It checks the standalone fuzz
+lint tables, workspace formatting and Clippy lints, then runs the portable
+`granary-core` and `granary-vfs` test suites. It prints the advisory
+consistency report after Cargo returns.
+
+From the root or a workspace member, `cargo run --quiet --locked --package
+xtask -- check` runs the formatting, Clippy and portable test checks directly.
+
 For the same formatting and lint checks followed by workspace tests and
 documentation tests, run:
 
@@ -58,6 +62,12 @@ Both lengths are advisory.
 
 Check the PR's **Checks** tab after opening it. GitHub may ask the maintainer
 to approve the first workflow run from a fork.
+
+Read the advisory consistency report in the `gates` job summary. The local
+command `python3 -I scripts/check-consistency.py` prints the full report for
+your current change. Record which searches you ran, what they could not see
+and how you covered the gaps. Explain why the nearest existing helper and
+name did or did not fit. See [the report's scope and commands](scripts/README.md#an-advisory-report).
 
 Address any blocking review findings before the PR lands. Changes to product
 behavior, safety guarantees, or the checks that govern merging require

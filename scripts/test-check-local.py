@@ -842,6 +842,26 @@ class ShimTests(ProbeCase):
                          'Cargo.toml [workspace.lints]\n')
         self.assert_calls([], checkout)
 
+    def test_consistency_advice_preserves_the_cargo_status(self):
+        checkout = self.scratch / 'checkout'
+        shortcut = self.stage_fuzz_lint_checkout(checkout)
+        checker = checkout / 'scripts/check-consistency.py'
+        for report_status in (0, 1, 2, 3):
+            checker.write_text(
+                'import sys\nprint("fixture advice")\n'
+                + ('print("DID NOT FINISH: fixture failure.", file=sys.stderr)\n' if report_status == 2 else '')
+                + f'raise SystemExit({report_status})\n', encoding='utf-8',
+            )
+            for cargo_status in (0, 23):
+                with self.subTest(report_status=report_status, cargo_status=cargo_status):
+                    options = {'FAIL_STEP': 'run'} if cargo_status else {}
+                    result = self.invoke([BASH, shortcut], checkout, **options)
+                    self.assertEqual(result.returncode, cargo_status, result.stderr)
+                    self.assertEqual(result.stdout.count('fixture advice'), 1)
+                    self.assertEqual(result.stdout.count('If a consistency report was printed'), int(report_status < 2))
+                    self.assertEqual(result.stderr.count('DID NOT FINISH: fixture failure.'), int(report_status == 2))
+                    self.assertEqual(result.stdout.count('The consistency report could not finish.'), int(report_status > 2))
+
     def test_fuzz_lint_drift_stops_before_cargo(self):
         checkout = self.scratch / 'checkout'
         shortcut = self.stage_fuzz_lint_checkout(checkout)

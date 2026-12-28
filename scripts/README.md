@@ -102,19 +102,42 @@ a comment, which does not count as an invocation.
 ## An advisory report
 
 [`check-consistency.py`](check-consistency.py) (#204) compares a change with its base and lists evidence
-for a review against rules 18-22 of the [coding standards](../docs/coding-standards.md). Run
-`python3 -I scripts/check-consistency.py --base HEAD^ --head HEAD` to review the last commit.
-Omit `--head` to include staged, unstaged and new files. The default base is the merge base of
-`origin/main` and the requested head (or `HEAD`).
+for a review against rules 18–22 of the [coding standards](../docs/coding-standards.md).
+Run `python3 -I scripts/check-consistency.py` from the root to see the full
+report for staged, unstaged and new files. It snapshots the working copy in
+Git objects using a temporary index. The default base is the merge base of
+`origin/main` and the requested head (or `HEAD`). Run
+`python3 -I scripts/check-consistency.py --base HEAD^ --head HEAD` to review the
+last commit. `./scripts/check-local.sh` also prints the report after Cargo
+returns and preserves Cargo’s exit status.
 
-The report lists recognised item changes, likely copies, possible callers, unused helpers and
-references in comments and documents. Check the manual review section for gaps, including
-unchanged files the parser skipped. A clean result can miss small copies and indirect calls.
-Caller counts are name matches and can include unrelated uses. See `--help` for limits by rule.
+The `gates` job publishes advice on every pull request after checkout and the
+workspace permission check. It verifies the checked-out merge and its PR head
+parent, then compares the first parent with that merge. Both executed Python
+files come from the first parent. The publishing step comes from the proposed
+workflow, so a pull request can change how the advice is published. The log
+and summary show the selected commits, the elapsed time, and whether the
+report completed. If an older first-parent checker lacks summary support,
+the publishing step reports that the option is unavailable. If the job
+summary cannot be written, the report is still available in the log.
 
-Exit status is 0 for no findings, 1 for findings including manual review, and 2 if the report
-could not finish. No gate or CI job runs it. Run the [tests](test-check-consistency.py) with
-`python3 -I scripts/test-check-consistency.py`.
+The summary puts findings and changed-path coverage gaps before the reviewer
+checklist and folded item inventory. It counts parser gaps in unchanged files.
+The full local report also lists those paths at the end. The `--summary` form
+limits the checker output to 128 KiB and prioritises review evidence over the
+inventory. If any rows are omitted, it points to the local report. From a clean
+checkout of the pull request branch, the local command uses the checkout's
+checker to compare the branch with its merge base with `origin/main`.
+Copy, caller and reference matches are heuristic. A clean result can miss small
+copies and indirect calls. Caller counts are name matches and can include
+unrelated uses.
+See `--help` for limits by rule.
+
+Once the checker has started, its exit status is 0 for a complete report
+without findings, 1 for findings or changed paths without parser coverage, and
+2 if the report could not finish.
+The checker self-tests run as a separate required CI step. Run the
+[tests](test-check-consistency.py) with `python3 -I scripts/test-check-consistency.py`.
 
 ## Libraries, not scripts
 
