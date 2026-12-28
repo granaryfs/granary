@@ -210,6 +210,15 @@ issue names one. The report joins under criterion (a) once its consumer skew
 behaviour is documented; documenting that skew behaviour is the condition
 for joining.
 
+`gran newest --json` prints one object with its own `schema_version` 1: `volume` and
+exactly one of `newest` and `error`. `newest` is null for an empty volume, and an object
+with `seq` and `id` otherwise. The boolean `name_confirmed` is always beside it. Rules
+for readers: refuse another `schema_version` and any other shape, accept additional
+fields and unknown values of `error.kind`, never take an error for an empty volume, and
+do not rely on a null `newest` without `name_confirmed: true` (`newest_json` and `refusal_json` in
+[`newest.rs`][newest-rs]; documented under [Showing the newest version of a
+volume][newest-guide]). It has the same status as the publication report.
+
 The pinned mount report line (`gran mount: pinned volume=… seq=… root=…`,
 parsed by `check_report` in [`mount.rs`][mount-rs]) is an explicit candidate
 that must gain a version before it can join; it carries none today. The Nix
@@ -677,6 +686,8 @@ No support or stabilization claim is made until the evidence below exists:
 [catalog-rs]: ../crates/granary-artifact-distribution/src/catalog.rs
 [mount-rs]: ../crates/granary-artifact-distribution/src/mount.rs
 [artifact-path-rs]: ../crates/granary-artifact-distribution/src/artifact_path.rs
+[newest-rs]: ../crates/granary-cli/src/command/newest.rs
+[newest-guide]: cli.md#showing-the-newest-version-of-a-volume
 [gran-publish-rs]: ../crates/granary-artifact-distribution/src/nix_release/gran_publish.rs
 [nix-release-rs]: ../crates/granary-artifact-distribution/src/bin/granary-artifact-nix-release/main.rs
 [policy-rs]: ../crates/granary-artifact-distribution/src/bin/granary-artifact-gateway/policy.rs

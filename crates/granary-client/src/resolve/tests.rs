@@ -5015,7 +5015,8 @@ async fn a_whole_tree_resolve_refuses_past_the_path_budget_through_the_entry_poi
 /// [`is_transport_down`]'s axis each one sits on: `OverCap` and `Extent`
 /// are the store answering (never transport-down, same side as
 /// `NotFound`); `Framing` and `NoProgress` are the transport itself
-/// misbehaving (transport-down, same side as `Backend`).
+/// misbehaving (transport-down, same side as `Backend`). `Malformed` names no
+/// head, so it is transport-down too.
 #[test]
 fn is_transport_down_splits_refusedresponse_by_kind() {
     let refused = |kind: RefusalKind| RootStoreError::RefusedResponse {
@@ -5027,6 +5028,7 @@ fn is_transport_down_splits_refusedresponse_by_kind() {
         (RefusalKind::Extent, false),
         (RefusalKind::Framing, true),
         (RefusalKind::NoProgress, true),
+        (RefusalKind::Malformed, true),
     ] {
         assert_eq!(
             is_transport_down(&refused(kind)),

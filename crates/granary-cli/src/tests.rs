@@ -298,6 +298,27 @@ pub(crate) fn install_mount_card(
     )
 }
 
+/// A root of `volume` at `seq`, signed with `key`.
+pub(crate) fn signed_root(volume: VolumeName, key: &SigningKey, seq: u64, stamp: i64) -> Vec<u8> {
+    let doc = granary_core::root::RootDoc {
+        volume,
+        seq,
+        parent: (seq > 1).then(|| GrainId::of(b"fixture parent")),
+        writer_uuid: [3; 16],
+        epoch: 2,
+        timestamp: Timestamp {
+            secs: stamp,
+            nanos: 0,
+        },
+        chunker_spec: granary_core::thresh::CHUNKER_SPEC.to_string(),
+        manifest_root: GrainId::of(&1_i64.to_le_bytes()),
+        binmap_index: GrainId::of(b"index"),
+        sheaf_head: GrainId::of(b"sheaf"),
+        sigs: Vec::new(),
+    };
+    granary_store::testkit::sign_root(doc, key)
+}
+
 /// Returns the `test-scratch` directory inside the running test binary's build directory.
 ///
 /// Cargo places a test binary at `<build directory>/<profile>/deps/<binary>`,

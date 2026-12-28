@@ -32,6 +32,18 @@ use std::sync::atomic::AtomicUsize;
 mod damaged_objects;
 mod syncs;
 
+std::thread_local! {
+    static AFTER_UNMARKED_CHECK: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Runs what a test placed after the check of a directory without a marker.
+pub(super) fn unmarked_root_checked() {
+    if let Some(step) = AFTER_UNMARKED_CHECK.take() {
+        step();
+    }
+}
+
 // ---------------------------------------------------------- fixtures
 
 #[derive(Clone, Default)]
@@ -426,6 +438,118 @@ fn an_unmarked_cache_rechecks_under_lock_before_normalizing_it() {
     );
     assert!(!dir.0.join(MARKER_NAME).exists());
     assert!(!dir.0.join("guard").exists());
+}
+
+/// Reading the saved minimums without opening the cache finds what an open
+/// cache reports, also while that cache holds the lock.
+#[test]
+fn saved_minimums_are_read_without_opening_the_cache() {
+    let scratch = ScratchDir::new();
+    let root = scratch.0.join("cache");
+    let volume = VolumeName::new("vol".to_owned()).unwrap();
+    let inspect = |origin: &CacheOrigin| Cache::inspect_saved_minimums(&root, origin, &volume);
+    assert_eq!(inspect(&origin()).unwrap(), None);
+    assert!(!root.exists());
+
+    // A first open that stopped early has no marker and no minimum.
+    fs::create_dir_all(root.join("anchors")).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(inspect(&origin()).unwrap(), None);
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+
+    let mut cache = open(&root, 1_000_000);
+    let none = SavedMinimums {
+        mount: None,
+        shared: None,
+    };
+    assert_eq!(inspect(&origin()).unwrap(), Some(none));
+    assert_eq!(none.lowest_accepted(), None);
+    for (mount, shared, lowest) in [(3, 5, 5), (9, 5, 9)] {
+        cache.raise_mount_anchor(&volume, mount).unwrap();
+        cache.raise_anchor(&volume, Some(shared), HintUpdate::Unchanged);
+        let expected = SavedMinimums {
+            mount: Some(mount),
+            shared: Some(shared),
+        };
+        assert_eq!(cache.saved_minimums(&volume).unwrap(), expected);
+        assert_eq!(inspect(&origin()).unwrap(), Some(expected));
+        assert_eq!(expected.lowest_accepted(), Some(lowest));
+    }
+    drop(cache);
+
+    let other = CacheOrigin {
+        endpoint_url: "https://other.example".to_owned(),
+        ..origin()
+    };
+    assert!(inspect(&other).unwrap_err().is_marker_mismatch());
+    fs::remove_file(root.join(MARKER_NAME)).unwrap();
+    let error = inspect(&origin()).unwrap_err().to_string();
+    assert!(error.contains("nothing was changed"), "{error}");
+    assert!(!root.join(MARKER_NAME).exists());
+}
+
+/// A first open that finishes while the directory is inspected is not missed.
+#[test]
+fn a_cache_that_appears_during_the_inspection_gives_its_minimum() {
+    let scratch = ScratchDir::new();
+    let root = scratch.0.join("cache");
+    let volume = VolumeName::new("vol".to_owned()).unwrap();
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    let (opened, name) = (root.clone(), volume.clone());
+    AFTER_UNMARKED_CHECK.set(Some(Box::new(move || {
+        open(&opened, 1_000_000)
+            .raise_mount_anchor(&name, 7)
+            .unwrap();
+    })));
+    let found = Cache::inspect_saved_minimums(&root, &origin(), &volume).unwrap();
+    assert_eq!(found.and_then(SavedMinimums::lowest_accepted), Some(7));
+}
+
+/// A damaged record supplies no minimum and an unreadable one is an error, for
+/// an open cache and for a read without opening it.
+#[test]
+fn both_readers_of_the_saved_minimums_treat_records_alike() {
+    let scratch = ScratchDir::new();
+    let root = scratch.0.join("cache");
+    let volume = VolumeName::new("vol".to_owned()).unwrap();
+    let mut cache = open(&root, 1_000_000);
+    cache.raise_mount_anchor(&volume, 7).unwrap();
+    let record = mount_anchor_path(&root, &volume);
+    let mount = |found: Result<SavedMinimums, CacheError>| found.map(|found| found.mount);
+    let inspect =
+        || Cache::inspect_saved_minimums(&root, &origin(), &volume).map(|found| found.unwrap());
+    assert_eq!(mount(inspect()).unwrap(), Some(7));
+    fs::write(&record, b"damaged").unwrap();
+    assert_eq!(mount(inspect()).unwrap(), None);
+    assert_eq!(mount(cache.saved_minimums(&volume)).unwrap(), None);
+
+    // Each record on its own cannot be read.
+    cache.raise_mount_anchor(&volume, 7).unwrap();
+    cache.raise_anchor(&volume, Some(5), HintUpdate::Unchanged);
+    for (mount_private, context) in [
+        (true, "read mount-private floor"),
+        (false, "read shared floor"),
+    ] {
+        for read in [
+            &(|| inspect().unwrap_err()) as &dyn Fn() -> CacheError,
+            &|| cache.saved_minimums(&volume).unwrap_err(),
+        ] {
+            let used = cache.fail_anchor_read(&volume, mount_private);
+            let error = read().to_string();
+            assert!(used(), "{context}");
+            assert!(error.contains(context), "{error}");
+        }
+    }
+
+    // The directory of the records is replaced by a file.
+    fs::remove_dir_all(root.join("anchors")).unwrap();
+    fs::write(root.join("anchors"), b"").unwrap();
+    inspect().unwrap_err();
+    cache.saved_minimums(&volume).unwrap_err();
+    fs::remove_file(root.join("anchors")).unwrap();
+    std::os::unix::fs::symlink(&scratch.0, root.join("anchors")).unwrap();
+    assert!(inspect().unwrap_err().to_string().contains("symlink"));
 }
 
 #[test]

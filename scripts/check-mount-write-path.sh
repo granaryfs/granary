@@ -95,7 +95,7 @@ PRODUCTION = {
 "main.rs", "attach.rs", "attach/mount_table.rs", "admission.rs", "sink.rs", "terminal.rs", "logging.rs", "keys.rs", "path_separation.rs", "publish_config.rs", "cache_size.rs", "signals.rs"}
 # Offline overlay, card and profile commands dispatch before logging setup, outside the mount path.
 OTHER_VERBS = {"overlay_discard.rs", "overlay_discard/reconcile.rs",
-               "command/card.rs", "command/profile.rs",
+               "command/card.rs", "command/newest.rs", "command/profile.rs",
                "publication.rs", "publication_report.rs", "recover.rs", "recover/cut_files.rs",
                "support_bundle.rs"}
 CLIENT_SRC = pathlib.Path("crates/granary-client/src")
@@ -137,7 +137,8 @@ TESTS = {
     "command/explore/tty/tests.rs",
     "command/explore/picker/tests.rs", "command/explore/picker/presentation/tests.rs",
     "command/explore/verify/tests.rs",
-    "command/addon/tests.rs", "command/card/tests.rs", "command/profile/tests.rs",
+    "command/addon/tests.rs", "command/card/tests.rs", "command/newest/tests.rs",
+    "command/profile/tests.rs",
 }
 # These are item identities, never spans. Their bodies belong to other verbs.
 OUTSIDE = {
@@ -564,6 +565,7 @@ def scan():
         "publish": 'Some("publish") => {',
         "recover": 'Some("recover") => match recover::parse(rest, &|name| std::env::var(name).ok()) {',
         "cat": 'Some("cat") => cmd_cat(rest)',
+        "newest": 'Some("newest") => command::newest::invoke(rest, flags)',
         "verify": 'Some("verify") => match parse_verify(rest) {',
         "mount": 'Some("mount") => match parse_mount(rest) {',
         "umount": 'Some("umount") => match parse_umount(rest) {',

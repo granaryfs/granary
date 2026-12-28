@@ -321,7 +321,9 @@ successful publication prints its root id: `id=` on the authority route, the
 should save the root id of the version it started from, and give that id when it
 publishes. It should not ask for the newest id just before it publishes, because
 that id can belong to a version the build has never seen. Use `--replace` only if
-the source is the complete new content, whatever the volume holds.
+the source is the complete new content, whatever the volume holds. To look at the
+newest version without publishing, run
+[`gran newest`](cli.md#showing-the-newest-version-of-a-volume).
 
 ```sh
 gran publish "$STORE" "$SOURCE" "$VOLUME" --expect-root "$ROOT_ID" \

@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
-// @file-disposition-lines: 2490
+// @file-disposition-lines: 2492
 // @file-disposition: SPLIT — DISCHARGED. All three children have landed in the
 // planned order: emission, structure, budget. The file is well under the
 // 3,000-line trigger, so this directive is not OWED — it is kept
@@ -1181,7 +1181,7 @@ fn map_fetch_err(what: &'static str, id: GrainId, e: FetchError) -> ResolveError
 /// treating it as transport-down could silently pin a warm reader to a
 /// stale anchor.
 ///
-/// **`RefusedResponse` splits by [`RefusalKind`], because the four kinds
+/// **`RefusedResponse` splits by [`RefusalKind`], because the kinds
 /// do not sit on one side of the axis.** `OverCap` and `Extent` are the
 /// store answering — an object over a size cap, or a ranged answer that
 /// does not match its own extent, is a fact about what the store SENT,
@@ -1189,6 +1189,8 @@ fn map_fetch_err(what: &'static str, id: GrainId, e: FetchError) -> ResolveError
 /// are a fact about the TRANSPORT itself misbehaving (a second trailer
 /// frame, a flood with no byte of progress), not about anything the
 /// store said, so they degrade exactly like `Backend`/`Elapsed`.
+/// `Malformed` degrades too: a listing that breaks its format names no head,
+/// so there is nothing to compare with the saved one.
 ///
 /// Otherwise, only a store that produced no answer at all degrades: a
 /// wedged peer cut by its own per-seam deadline
@@ -1209,7 +1211,7 @@ pub(crate) fn is_transport_down(e: &RootStoreError) -> bool {
         | RootStoreError::UnexpectedStatus { .. }
         | RootStoreError::Elapsed { .. } => true,
         RootStoreError::RefusedResponse { kind, .. } => match kind {
-            RefusalKind::Framing | RefusalKind::NoProgress => true,
+            RefusalKind::Framing | RefusalKind::NoProgress | RefusalKind::Malformed => true,
             RefusalKind::OverCap | RefusalKind::Extent => false,
         },
         RootStoreError::Unavailable { .. }

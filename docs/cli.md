@@ -175,6 +175,81 @@ Each row prints a `SCALE-ROW` line: an opened tree has an `open` object and a
 refused one a `publish_refused` object with the error. Each row of the first
 tree took 11 to 13 minutes in the first run.
 
+## Showing the newest version of a volume
+
+`gran newest` prints the newest version of a volume and its root ID, without a mount.
+It creates and changes no file or folder, with two exceptions. If you send the logs to
+a file, that file is written, and older log files can be renamed or overwritten: with
+`--log-file`, `GRANARY_LOG_FILE` or a
+[logging configuration](operating-client-observability.md). And the system may update
+access times.
+
+```sh
+gran newest example.com/tools
+gran newest tools --endpoint "$ENDPOINT" --pin "$TLS_PIN" --publisher-key "$PUBLISHER_KEY"
+```
+
+```text
+example.com/tools: newest version 41
+  root: blake3:<64 lowercase hex digits>
+```
+
+The first form takes the server, its TLS pins and the publisher key from the card
+of a [configured volume](operating-a-mount.md), as `gran mount` does. The second
+form takes them from the options. Repeat `--pin` and `--publisher-key` for several
+values. As in `gran publish`, `GRANARY_TLS_PINS` replaces a missing `--pin`. A
+volume with an organization refuses these options.
+
+The ID after `root:` is the value for `--expect-root` of `gran publish` and `gran cat`.
+A build job should not ask for it just before it publishes; see
+[Publishing to a volume that has a version](client-publication-configuration.md#publishing-to-a-volume-that-has-a-version).
+
+With `--json`, the answer is one line on stdout, also for an error and wherever the
+option stands after `newest`. Nothing else goes there. Warnings about cards go to stderr. `gran` sets
+up its logs before the command starts. If that fails, the message goes only to stderr and
+there is no JSON: for a wrong global option, a wrong `GRANARY_LOG_FORMAT`, a wrong logging
+configuration, or a log file that cannot be opened.
+
+```json
+{"schema_version":1,"volume":"example.com/tools","newest":{"seq":41,"id":"blake3:…"},"name_confirmed":true}
+{"schema_version":1,"volume":"example.com/tools","newest":null,"name_confirmed":false}
+{"schema_version":1,"volume":"example.com/tools","error":{"kind":"older-version","message":"…","offered_seq":38,"saved_minimum":41}}
+```
+
+`newest` is `null` for an empty volume. `name_confirmed` is always there beside it. It is
+`false` only if `newest` is `null` and the server has no authority, because such a server
+cannot tell a wrong name from an empty volume. An error has neither field. `volume` is
+the name as you gave it, or `null` if the arguments were wrong.
+
+| Exit | `error.kind` | Meaning |
+| --- | --- | --- |
+| 0 | none | the newest version, or an empty volume |
+| 1 | `settings` | the card is missing or refused, or the saved minimum cannot be read |
+| 1 | `unreachable` | no connection, or no answer within 45 seconds, with the read of the local files |
+| 1 | `unknown-volume` | the authority does not serve this volume |
+| 1 | `untrusted` | the newest version has no valid signature of a trusted key |
+| 1 | `older-version` | the server offers a version below the saved minimum |
+| 1 | `server` | the answer breaks its format, or the server contradicts itself, such as with a listed version that is missing |
+| 2 | `usage` | wrong arguments |
+
+Without `--json`, each refusal ends with the next step, which nearly always has a command
+to run. If the cache belongs to another server address, pin set, publisher key or version
+of `gran`, the message says what to compare, and how to mount the volume with a new cache.
+If a terminal cannot show one of your inputs, a sentence names that input instead of the
+command.
+
+The answer has limits:
+
+- The server names the version. The signature shows that the publisher made it, not that
+  there is no newer one.
+- For a configured volume, the command refuses a version below the saved minimum in the
+  default cache folder of `gran mount`. `offered_seq` is then the offered version, or
+  `null` for an empty volume. A mount of another user, or with another `--cache-dir`, is
+  not compared. A cache that is missing has no minimum, and a damaged record counts as
+  none, as for `gran mount`. The form with options compares nothing.
+- With `name_confirmed: false`, `newest: null` does not prove that the volume exists. The
+  text says to check the name.
+
 ## Checking which publication supplied a file
 
 `gran cat` writes file bytes to stdout. After checking the publication it
