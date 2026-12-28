@@ -935,14 +935,18 @@ pub const EVENT_INVENTORY: &[(&str, &[&str])] = &[
     ),
 ];
 
-/// Returns whether `record` shows the event `name`, by its name or, for the
-/// structure walk, by its text form.
+/// Returns whether one log line belongs to the event `name`.
 #[must_use]
 pub fn has_identity(record: &str, name: &str) -> bool {
-    // `mount.unmount` is also a part of `client.mount.unmount_failed`.
-    let in_name = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '.');
-    record.match_indices(name).any(|(at, _)| {
-        !record[..at].ends_with(in_name) && !record[at + name.len()..].starts_with(in_name)
-    }) || (name == "client.structure.walk"
-        && record.contains("granary_client::resolve: structure walk"))
+    // The encoders escape quotes inside a value, so a message or a path that
+    // mentions an event never contains these exact characters.
+    record.contains(&format!("\"event\":\"{name}\""))
+        || record.contains(&format!(" event=\"{name}\""))
+        // The text form of the structure walk has a header instead of the field.
+        // The first target in a text record is its own: its fields follow it.
+        || (name == "client.structure.walk"
+            && record.starts_with(" INFO ")
+            && record
+                .split_once(" granary_client::")
+                .is_some_and(|(_, rest)| rest.starts_with("resolve: structure walk ")))
 }
