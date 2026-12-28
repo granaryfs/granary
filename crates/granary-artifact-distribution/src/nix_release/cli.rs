@@ -31,6 +31,8 @@ pub struct ReleaseOptions {
     /// Every `--trusted-public-key`, in order, accepted by
     /// [`TrustedPublicKey::validate_set`]. Never empty.
     pub trusted_public_keys: Vec<TrustedPublicKey>,
+    /// Every option as it was given, in order, with its value if it takes one.
+    pub given: Vec<(&'static str, Option<OsString>)>,
     single: BTreeMap<&'static str, OsString>,
     repeated: BTreeMap<&'static str, Vec<String>>,
     switches: BTreeSet<&'static str>,
@@ -49,12 +51,14 @@ impl ReleaseOptions {
         let mut single = BTreeMap::new();
         let mut repeated: BTreeMap<_, Vec<_>> = BTreeMap::new();
         let mut switches = BTreeSet::new();
+        let mut given = Vec::new();
         while let Some(flag) = args.next() {
             let named = |names: &[&'static str]| names.iter().copied().find(|name| flag == *name);
             if let Some(name) = named(accepted.switches) {
                 if !switches.insert(name) {
                     return Err(format!("duplicate {name}"));
                 }
+                given.push((name, None));
                 continue;
             }
             let name = named(&["--root", "--trusted-public-key"])
@@ -65,6 +69,7 @@ impl ReleaseOptions {
                 .next()
                 .filter(|arg| !arg.is_empty() && !arg.as_encoded_bytes().starts_with(b"--"))
                 .ok_or_else(|| format!("{name} needs a value"))?;
+            given.push((name, Some(value.clone())));
             match name {
                 "--trusted-public-key" => trusted_public_keys.push(
                     into_text(name, value)?
@@ -95,6 +100,7 @@ impl ReleaseOptions {
         Ok(Self {
             roots,
             trusted_public_keys,
+            given,
             single,
             repeated,
             switches,

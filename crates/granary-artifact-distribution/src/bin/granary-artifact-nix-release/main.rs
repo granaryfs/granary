@@ -15,8 +15,9 @@ use std::process::ExitCode;
 use granary_artifact_distribution::nix_release::cli::{AcceptedOptions, ReleaseOptions, into_text};
 use granary_artifact_distribution::nix_release::gran_publish::{
     AuthorityWriter, Call, Connection, GranHost, GranProcess, GranPublisher, LandedRelease,
-    Publication, PublishConfig, PublishMode, PublisherKeys, Replace, StreamError, StreamOutput,
-    UNKNOWN_LANDING, check_client_credential, validate_key_seed, validate_publisher_key,
+    NewestError, Publication, PublishConfig, PublishMode, PublisherKeys, Replace, StartAgain,
+    StreamError, StreamOutput, UNKNOWN_LANDING, check_client_credential, validate_key_seed,
+    validate_publisher_key,
 };
 use granary_artifact_distribution::nix_release::narinfo::TrustedPublicKey;
 use granary_artifact_distribution::nix_release::prepare::Workspace;
@@ -38,7 +39,8 @@ mod run_folder;
 
 use interrupts::Interrupts;
 use run_folder::{
-    Identity, PUBLISH_STDOUT_FILE, RECEIPT_FILE, RunFolder, RunState, STATE_FILE, Start, Step,
+    Identity, LEGACY_SERVER, PUBLISH_STDOUT_FILE, RECEIPT_FILE, REPLACE_OPTION, RunFolder,
+    RunState, STATE_FILE, Start, Step,
 };
 
 const USAGE: &str = "\
@@ -53,7 +55,6 @@ A publication authority checks who writes. The client certificate must be
 enrolled there. The context is your own name for this writer. Repeat
 --publisher-key to trust an old and a new key while a signing key is replaced;
 one of them must be the key of --key-seed, and that key signs the release.
---replace is not available on this route.
 --publish-mode legacy-server publishes without an authority: everyone who
 reaches the server can write, so use it only on a loopback or otherwise trusted
 network, for a release above the limits of the authority.
@@ -61,6 +62,10 @@ network, for a release above the limits of the authority.
 The volume must be empty, or say which version this release may replace:
 --expect-root names the version it was built on, --replace replaces the newest
 version whatever it holds. gran makes the check just before it publishes.
+With an authority, --replace asks `gran newest` for that version before Nix runs.
+As soon as the run has saved the version, no repeat asks again. If another
+release lands meanwhile, this one is refused. On an empty volume, --replace
+publishes the first version.
 Repeat --root, --pin and --trusted-public-key as needed. --nix-bin is a directory whose nix and
 nix-store resolve, after following symlinks, into the qualified Nix in the
 Nix store (for example
@@ -118,6 +123,8 @@ struct Args {
     replace: Replace,
     /// The option that chose `replace`, as the user typed it.
     given_start: Option<String>,
+    /// All arguments except `--output-dir` and `--replace`.
+    kept: Vec<OsString>,
     key_seed: PathBuf,
     publisher_keys: Vec<String>,
     connection: Connection,
@@ -129,6 +136,12 @@ struct Args {
 impl Args {
     fn parse(raw: Vec<OsString>) -> Result<Self, String> {
         let mut options = ReleaseOptions::parse(raw, &OPTIONS)?;
+        let kept = std::mem::take(&mut options.given)
+            .into_iter()
+            .filter(|(name, _)| !matches!(*name, "--output-dir" | REPLACE_OPTION))
+            .flat_map(|(name, value)| [Some(name.into()), value])
+            .flatten()
+            .collect();
         let pins = options.take_repeated("--pin");
         let publisher_keys = options.take_repeated("--publisher-key");
         if publisher_keys.is_empty() {
@@ -138,7 +151,7 @@ impl Args {
             validate_publisher_key(key)?;
         }
         let (replace, given_start) = parse_replace(&mut options)?;
-        let mode = parse_mode(&mut options, publisher_keys.len(), replace)?;
+        let mode = parse_mode(&mut options, publisher_keys.len())?;
         let mut need = |name| options.take_required(name);
         let endpoint = into_text("--endpoint", need("--endpoint")?)?;
         let connection = Connection::new(endpoint, pins)?;
@@ -159,6 +172,7 @@ impl Args {
             mode,
             replace,
             given_start,
+            kept,
             key_seed: need("--key-seed")?.into(),
             publisher_keys,
             connection,
@@ -175,7 +189,7 @@ impl Args {
 fn parse_replace(options: &mut ReleaseOptions) -> Result<(Replace, Option<String>), String> {
     match (
         options.take("--expect-root"),
-        options.has_switch("--replace"),
+        options.has_switch(REPLACE_OPTION),
     ) {
         (Some(_), true) => Err("--expect-root conflicts with --replace".into()),
         (Some(root), false) => {
@@ -185,7 +199,7 @@ fn parse_replace(options: &mut ReleaseOptions) -> Result<(Replace, Option<String
                 Some(format!("--expect-root {root}")),
             ))
         }
-        (None, true) => Ok((Replace::Newest, Some("--replace".into()))),
+        (None, true) => Ok((Replace::Newest, Some(REPLACE_OPTION.into()))),
         (None, false) => Ok((Replace::Expected(None), None)),
     }
 }
@@ -196,11 +210,7 @@ const WRITER_OPTIONS: [&str; 3] = ["--client-cert", "--client-key", "--credentia
 /// Parses the route of the release and refuses options that do not belong to
 /// it. Like the starting version, gran would see them only after the whole
 /// closure was copied.
-fn parse_mode(
-    options: &mut ReleaseOptions,
-    publisher_keys: usize,
-    replace: Replace,
-) -> Result<PublishMode, String> {
+fn parse_mode(options: &mut ReleaseOptions, publisher_keys: usize) -> Result<PublishMode, String> {
     let mode = options
         .take("--publish-mode")
         .map(|mode| into_text("--publish-mode", mode))
@@ -222,11 +232,9 @@ fn parse_mode(
                 client_key: need(client_key)?.into(),
                 credential_context: into_text("--credential-context", need(context)?)?,
             };
-            let mode = PublishMode::Authority(writer);
-            mode.check_replace(replace)?;
-            Ok(mode)
+            Ok(PublishMode::Authority(writer))
         }
-        Some("legacy-server") => {
+        Some(LEGACY_SERVER) => {
             for (name, value) in [client_cert, client_key, context] {
                 if value.is_some() {
                     return Err(format!("{name} needs --publish-mode authority"));
@@ -329,7 +337,7 @@ fn run<N: NixHost, F: FnOnce() -> Result<N, String>>(
 fn identity(args: &Args, publisher_keys: &PublisherKeys) -> Identity {
     let (publish_mode, credential_context) = match &args.mode {
         PublishMode::Authority(writer) => ("authority", Some(writer.credential_context.clone())),
-        PublishMode::LegacyServer => ("legacy-server", None),
+        PublishMode::LegacyServer => (LEGACY_SERVER, None),
     };
     Identity {
         roots: args.roots.iter().map(StoreBasename::store_path).collect(),
@@ -347,11 +355,7 @@ fn identity(args: &Args, publisher_keys: &PublisherKeys) -> Identity {
             .collect(),
         start: Start {
             given: args.given_start.clone(),
-            root: match args.replace {
-                Replace::Expected(None) => Some("none".into()),
-                Replace::Expected(Some(root)) => Some(root.to_string()),
-                Replace::Newest => None,
-            },
+            root: args.replace,
         },
     }
 }
@@ -377,7 +381,7 @@ where
     ) -> Result<Option<String>, String>,
 {
     let publisher_keys = PublisherKeys::for_seed(&args.key_seed, args.publisher_keys.clone())?;
-    let identity = identity(&args, &publisher_keys);
+    let mut identity = identity(&args, &publisher_keys);
     // A new run finds a wrong --nix-bin before it makes its directory.
     let mut find_nix = Some(hosts.nix);
     let mut nix = match find_nix.take_if(|_| !args.output_dir.exists()) {
@@ -393,12 +397,18 @@ where
         None => None,
     };
     folder.remove_attempts(&args.gran)?;
-    let config = PublishConfig {
+    let start = saved
+        .as_ref()
+        .map_or(&identity.start, |state| &state.run.start);
+    let mut config = PublishConfig {
         store_dir: out.join("store"),
         release_dir: out.join("release"),
         volume: args.volume,
+        replace: start.root,
+        start_again: (args.mode != PublishMode::LegacyServer && start.with_replace())
+            .then(|| start_again(args.kept, out))
+            .flatten(),
         mode: args.mode,
-        replace: args.replace,
         key_seed: args.key_seed,
         publisher_keys,
         connection: args.connection,
@@ -431,6 +441,10 @@ where
                 nix = Some(find_nix()?);
             }
             let nix = nix.ok_or("no Nix client")?;
+            if config.mode != PublishMode::LegacyServer {
+                config.replace = named_start(&hosts.gran, interrupts, &config)?;
+                identity.start.root = config.replace;
+            }
             let mut nix = stoppable_nix(nix, interrupts);
             let (state, plan) = prepare(
                 &mut nix,
@@ -473,6 +487,46 @@ where
     Ok(receipt)
 }
 
+/// The version that `--replace` stands for with an authority. The run saves it,
+/// so that a repeat publishes on the same version or not at all.
+fn named_start(
+    gran: &GranProcess,
+    interrupts: &Interrupts,
+    config: &PublishConfig,
+) -> Result<Replace, String> {
+    match config.replace {
+        Replace::Newest => interrupts
+            .check_stop()
+            .map_err(not_published)
+            .and_then(|()| {
+                gran.newest_root(&config.volume, &config.connection, &config.publisher_keys)
+                    .map_err(|error| match error {
+                        // The same command would find the same gran.
+                        NewestError::TooOld(_) => {
+                            format!("{error}. Nothing was published. Give --gran a newer one")
+                        }
+                        NewestError::Failed(_) => not_published(error),
+                    })
+            })
+            .map(Replace::Expected),
+        named @ Replace::Expected(_) => Ok(named),
+    }
+}
+
+/// This call with `--replace`, for another output directory.
+fn start_again(mut args: Vec<OsString>, output_dir: &Path) -> Option<StartAgain> {
+    args.push(REPLACE_OPTION.into());
+    Some(StartAgain {
+        program: std::env::args_os().next()?.into(),
+        args,
+        output_dir: output_dir.to_owned(),
+    })
+}
+
+fn not_published(error: impl std::fmt::Display) -> String {
+    format!("{error}. Nothing was published. Repeat the same command when the cause is corrected")
+}
+
 /// Copy and check the closure, and save that `gran publish` can start.
 fn prepare(
     nix: &mut impl NixHost,
@@ -483,13 +537,8 @@ fn prepare(
     gran: &Path,
     config: &PublishConfig,
 ) -> Result<(RunState, ClosurePlan), String> {
-    let again = |error: String| {
-        format!(
-            "{error}. Nothing was published. Repeat the same command when the cause is corrected"
-        )
-    };
     let workspace = Workspace::new(&folder.new_attempt()?);
-    let plan = workspace.plan(nix, roots).map_err(again)?;
+    let plan = workspace.plan(nix, roots).map_err(not_published)?;
     let descriptor_id = plan.descriptor_id();
     let mut state = match saved {
         Some(state) if state.descriptor_id != descriptor_id => {
@@ -508,19 +557,19 @@ fn prepare(
     };
     let path_info = workspace
         .copy(nix, &plan, &config.trusted_public_keys)
-        .map_err(again)?;
+        .map_err(not_published)?;
     folder.take_release(workspace.release(), &config.release_dir)?;
     folder.create_store(&config.store_dir)?;
     folder.save_path_info(&path_info)?;
     // A stop here leaves a run that clearly published nothing.
-    nix.check_stop().map_err(|e| again(e.to_string()))?;
+    nix.check_stop().map_err(not_published)?;
     // The staged copy is not needed any more. If it cannot be removed, a repeat
     // can prepare again, also without an authority.
     folder.remove_attempts(gran)?;
     state.step = Step::Publishing;
     // The new state can be in place also after a failure.
     folder.save(&state).map_err(|error| match config.mode {
-        PublishMode::Authority(_) => again(error),
+        PublishMode::Authority(_) => not_published(error),
         PublishMode::LegacyServer => {
             format!("{error}. Nothing was published. Start again with a new --output-dir")
         }
@@ -587,7 +636,8 @@ fn publish(
     }
     saved.map_err(|e| match &result {
         Ok((receipt, _)) => unfinished(&format!("{}. {e}", landed_summary(receipt)), &config.mode),
-        Err(error) => format!("{error}. {e}"),
+        // The message can end with a command, so nothing may follow on its line.
+        Err(error) => format!("{error}\n{e}"),
     })?;
     result
 }

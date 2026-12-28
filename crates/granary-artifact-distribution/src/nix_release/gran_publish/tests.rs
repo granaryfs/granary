@@ -137,7 +137,7 @@ pub(super) fn config(base: &Path) -> PublishConfig {
         volume: VolumeName::new("test-volume".into()).unwrap(),
         mode: PublishMode::LegacyServer,
         replace: Replace::parse_expected(ROOT).unwrap(),
-
+        start_again: None,
         publisher_keys: PublisherKeys::for_seed(&key_seed, vec![PUBLISHER.into()]).unwrap(),
         key_seed,
         connection: connection(),
@@ -1024,6 +1024,49 @@ fn the_publication_of_a_report_is_known_also_without_an_exit_status() {
     }
 }
 
+/// The release started from an old version, but there is no command that a user
+/// could run.
+#[test]
+fn a_refusal_without_a_command_still_says_how_to_start_again() {
+    let dir = Scratch::new();
+    let taken = dir.0.join("taken");
+    for number in 2..100 {
+        fs::create_dir(dir.0.join(format!("taken-{number}"))).unwrap();
+    }
+    // One more character is too much for a name.
+    let long = dir.0.join("x".repeat(255));
+    let free = dir.0.join("free");
+    let nowhere = dir.0.join("missing/free");
+    let refused = unlanded_report(
+        "test-volume",
+        "refused",
+        Some((409, "stale-base")),
+        None,
+        false,
+    );
+    for (output_dir, arg, shown) in [
+        (&free, "--replace", true),
+        (&free, "two\nlines", false),
+        (&taken, "--replace", false),
+        (&long, "--replace", false),
+        (&nowhere, "--replace", false),
+    ] {
+        let base = Scratch::new();
+        let mut config = authority_config(&base.0);
+        config.start_again = Some(StartAgain {
+            program: "/bin/release".into(),
+            args: vec![arg.into()],
+            output_dir: output_dir.clone(),
+        });
+        let mut gran = Gran::new([reply(refused.clone(), 4)]);
+        let error = publish_with(&config, &mut gran, Call::First).unwrap_err();
+        let sentence = "This release does not start from the newest version. Start again with \
+                        --replace and a new --output-dir";
+        assert_eq!(error.ends_with(sentence), !shown, "{error}");
+        assert_eq!(error.contains("free-2"), shown, "{error}");
+    }
+}
+
 #[test]
 fn a_shown_command_fits_on_one_line_and_quotes_its_words() {
     let shown = |word: &str| shell_command(Path::new("gran"), &[word.into()]);
@@ -1073,8 +1116,7 @@ fn an_authority_and_the_newest_version_are_refused_before_gran() {
     let mut gran = Gran::default();
     assert_eq!(
         publish_with(&config, &mut gran, Call::First).unwrap_err(),
-        "--replace is not available with --publish-mode authority. Give --expect-root with the \
-         root in report.json of the release that this one was built on"
+        "a release through an authority must name the version that it replaces"
     );
     assert!(gran.calls.is_empty());
 }

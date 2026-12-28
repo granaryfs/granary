@@ -296,7 +296,8 @@ impl Venue {
         fixture
     }
 
-    /// Makes one call of a release. The same call again is a repeat.
+    /// Makes one call of a release that starts from `start`, a version or
+    /// `--replace`. The same call again is a repeat.
     fn call(
         &self,
         fixture: &ReleaseFixture,
@@ -305,7 +306,12 @@ impl Venue {
         start: &str,
         verify: HostVerifier,
     ) -> Result<PublicationReceipt, String> {
-        let flags = flags_with(&[route, &["--expect-root", start]].concat());
+        let start = if start == "--replace" {
+            vec![start]
+        } else {
+            vec!["--expect-root", start]
+        };
+        let flags = flags_with(&[route, &start].concat());
         Args::parse(flags).and_then(|mut args| {
             args.gran.clone_from(&fixture.gran);
             args.volume = VolumeName::new(self.volume.to_owned()).unwrap();
@@ -610,6 +616,175 @@ fn real_authority_never_publishes_again_for_a_known_publication() {
     assert_eq!(next.seq, 2);
 }
 
+#[test]
+#[ignore = "needs gran, granary-server, openssl and Linux with FUSE"]
+fn real_authority_replaces_the_newest_version_and_never_an_older_one() {
+    const GRAN: &str = "case $1 in
+newest) echo asked >> \"$0.asked\"
+    if [ -e \"$0.old\" ]; then exec cat \"$0.old\"; fi
+    \"$gran\" \"$@\" > \"$0.answer\"; status=$?
+    cat \"$0.answer\"; exit $status;;
+publish) echo \"$*\" >> \"$0.calls\"
+    if [ -e \"$0.kill\" ]; then
+        rm \"$0.kill\"; \"$gran\" \"$@\" > /dev/null; kill -KILL $$
+    fi;;
+esac
+exec \"$gran\" \"$@\"";
+    let scratch = Scratch::new();
+    let dir = scratch.0.canonicalize().unwrap();
+    let server = Server::start(&dir, &[OLD, NEW], &[TEAM]);
+    let venue = &server.venue;
+    let route = writer(TEAM);
+    let prepare = |name: &str, seed| {
+        let mut release = venue.fixture(name, seed);
+        release.gran = venue.wrapper(&format!("{name}-gran"), GRAN);
+        release
+    };
+    let publish = |name: &str, seed, seq, replaced: &str| {
+        let release = prepare(name, seed);
+        let receipt = venue
+            .call(&release, seed, &route, "--replace", verify_on_host)
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert_eq!(receipt.seq, seq);
+        assert_release(&release, &receipt, seed);
+        assert_eq!(
+            call_options(&release),
+            [format!("--expect-root {replaced}")],
+            "{name}"
+        );
+        (release, receipt.root.to_string())
+    };
+
+    // An empty volume, a version, and a version of the key before.
+    let (_, first) = publish("empty", OLD, 1, "none");
+    let (on_first, second) = publish("second", OLD, 2, &first);
+    let (_, third) = publish("third", NEW, 3, &second);
+
+    // The answer names version 1, because another release landed after it or
+    // because the server is behind. The authority has version 3.
+    let late = prepare("late", NEW);
+    fs::copy(
+        on_first.gran.with_extension("answer"),
+        late.gran.with_extension("old"),
+    )
+    .unwrap();
+    let error = venue
+        .call(&late, NEW, &route, "--replace", verify_on_host)
+        .unwrap_err();
+    eprintln!("late: {error}");
+    for part in [
+        "nothing was published",
+        "seq=3",
+        "This release does not start from the newest version. Start again with this command",
+        "late/out-2",
+    ] {
+        assert!(error.contains(part), "{part}: {error}");
+    }
+    assert_eq!(call_options(&late), [format!("--expect-root {first}")]);
+    assert_no_receipt(&late.out);
+
+    // A release lands, its answer is lost, and another one replaces it.
+    let lost = prepare("lost", NEW);
+    fs::write(lost.gran.with_extension("kill"), []).unwrap();
+    let error = venue
+        .call(&lost, NEW, &route, "--replace", verify_on_host)
+        .unwrap_err();
+    assert!(error.contains("The release may have landed"), "{error}");
+    let newer = venue.release("newer", NEW, &route, "--replace").1.unwrap();
+    assert_eq!(newer.seq, 5);
+
+    let receipt = venue
+        .call(&lost, NEW, &route, "--replace", verify_on_host)
+        .unwrap();
+
+    assert_eq!(receipt.seq, 4);
+    assert_release(&lost, &receipt, NEW);
+    let start = format!("--expect-root {third}");
+    assert_eq!(call_options(&lost), [&*start, &*start]);
+    let asked = fs::read_to_string(lost.gran.with_extension("asked")).unwrap();
+    assert_eq!(asked.lines().count(), 1);
+    // The repeat published nothing on top of the newer version.
+    let (_, sixth) = publish("sixth", NEW, 6, &newer.root.to_string());
+    assert_ne!(sixth, third);
+}
+
+#[test]
+#[ignore = "needs gran, granary-server, openssl and Linux with FUSE"]
+fn real_authority_and_gran_stop_a_release_that_another_one_overtook() {
+    let scratch = Scratch::new();
+    let dir = scratch.0.canonicalize().unwrap();
+    let server = Server::start(&dir, &[OLD, NEW], &[TEAM]);
+    let venue = &server.venue;
+    let route = writer(TEAM);
+    let first = venue.release("first", OLD, &route, "none").1.unwrap();
+    let mut release = venue.fixture("overtaken", OLD);
+    // Gran saves its record after it read the newest version and before it
+    // submits. The marker is there when every thread of gran is stopped. Then the
+    // record shows whether gran has submitted.
+    release.gran = venue.wrapper(
+        "paused-gran",
+        "if [ $1 != publish ]; then exec \"$gran\" \"$@\"; fi
+store=$2
+\"$gran\" \"$@\" & child=$!
+await() {
+    tries=$1 pause=$2 what=$3
+    until $what; do
+        tries=$((tries - 1))
+        if [ $tries -lt 1 ]; then
+            echo \"timed out: $what\" >&2; kill -KILL $child; wait $child; exit 9
+        fi
+        $pause
+    done
+}
+saved() { [ -e \"$store\"/publications/*/release.sub ]; }
+stopped() {
+    for stat in /proc/$child/task/*/stat; do
+        read -r line < \"$stat\" || return 1
+        case $line in *\") T \"*) ;; *) return 1;; esac
+    done
+}
+continued() { [ -e \"$0.continue\" ]; }
+await 2000000 : saved
+kill -STOP $child
+await 500 'sleep 0.02' stopped
+: > \"$0.paused\"
+await 1200 'sleep 0.05' continued
+kill -CONT $child
+wait $child",
+    );
+
+    let error = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let paused = release.gran.with_extension("paused");
+            wait_until("gran is paused", || paused.exists());
+            let (_, record) = saved_record(&release.out.join("store"));
+            let submitted = record.candidates.iter().any(|c| c.evidence.started != 0);
+            assert!(
+                !submitted,
+                "gran submitted before it was stopped: {record:?}"
+            );
+            let newer = venue.release("newer", NEW, &route, "--replace").1;
+            fs::write(release.gran.with_extension("continue"), []).unwrap();
+            assert_eq!(newer.unwrap().seq, 2);
+        });
+        venue
+            .call(&release, OLD, &route, "--replace", verify_on_host)
+            .unwrap_err()
+    });
+
+    eprintln!("overtaken: {error}");
+    let start = release.read_state()["run"]["start"].clone();
+    assert_eq!(start["root"], first.root.to_string());
+    for part in [
+        "nothing was published",
+        "has moved on to seq=2",
+        "This release does not start from the newest version. Start again with this command",
+    ] {
+        assert!(error.contains(part), "{part}: {error}");
+    }
+    assert_no_receipt(&release.out);
+}
+
 /// The release lands and its report is lost. Then a release with a key that this
 /// run does not trust replaces it.
 #[test]
@@ -654,13 +829,21 @@ fn call_options(release: &ReleaseFixture) -> Vec<String> {
         .collect()
 }
 
-/// Changes the one record in a store of `gran`. Returns the publication ID.
-fn change_record(store: &Path, change: impl FnOnce(&mut Submission)) -> [u8; 16] {
+/// The one record in a store of `gran`, and its file.
+#[track_caller]
+fn saved_record(store: &Path) -> (PathBuf, Submission) {
     let mut scopes = fs::read_dir(store.join("publications")).unwrap();
     let scope = scopes.next().unwrap().unwrap().path();
     assert!(scopes.next().is_none());
     let path = scope.join(format!("{VOLUME}.sub"));
-    let mut record = retained_submission::decode(&fs::read(&path).unwrap()).unwrap();
+    let record = retained_submission::decode(&fs::read(&path).unwrap()).unwrap();
+    (path, record)
+}
+
+/// Changes the one record in a store of `gran`. Returns the publication ID.
+#[track_caller]
+fn change_record(store: &Path, change: impl FnOnce(&mut Submission)) -> [u8; 16] {
+    let (path, mut record) = saved_record(store);
     change(&mut record);
     fs::write(&path, retained_submission::encode(&record).unwrap()).unwrap();
     record.publication_id

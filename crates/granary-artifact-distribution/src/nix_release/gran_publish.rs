@@ -33,8 +33,10 @@ use crate::{digest_hex, read_one_past};
 use granary_bench::json::Json;
 
 mod mount;
+mod newest;
 
 pub use mount::{MountHost, MountSession, MountedEntry, MountedTree, verify_mounted_release};
+pub use newest::NewestError;
 
 const PUBLISH_REPORT_LIMIT: usize = 1 << 20;
 
@@ -145,7 +147,8 @@ fn capture_stderr(mut stderr: impl io::Read) -> io::Result<Vec<u8>> {
     Ok(prefix)
 }
 
-/// Explicit endpoint and TLS pins passed through to both gran commands.
+/// Explicit endpoint and TLS pins passed through to every gran command that
+/// connects to a server.
 #[derive(Debug, Clone)]
 pub struct Connection {
     endpoint: String,
@@ -221,15 +224,23 @@ impl Replace {
             .map_err(|_| "--expect-root: expected none or blake3:<64 lowercase hex digits>")
     }
 
+    /// The version as `--expect-root` takes it, or `None` for whichever is the
+    /// newest one. [`Self::parse_expected`] reads it back.
+    #[must_use]
+    pub fn to_expect_root(self) -> Option<String> {
+        match self {
+            Self::Expected(None) => Some("none".into()),
+            Self::Expected(Some(root)) => Some(root.to_string()),
+            Self::Newest => None,
+        }
+    }
+
     /// Append the gran option for this choice. A gran that is too old to make
     /// the check refuses the option instead of replacing a version silently.
     fn append_to(self, args: &mut Vec<OsString>) {
-        match self {
-            Self::Expected(root) => {
-                let root = root.map_or_else(|| "none".into(), |id| id.to_string());
-                args.extend(["--expect-root".into(), root.into()]);
-            }
-            Self::Newest => args.push("--replace".into()),
+        match self.to_expect_root() {
+            Some(root) => args.extend(["--expect-root".into(), root.into()]),
+            None => args.push("--replace".into()),
         }
     }
 }
@@ -256,11 +267,9 @@ impl PublishMode {
     /// The route is the authority, and the version is [`Replace::Newest`].
     pub fn check_replace(&self, replace: Replace) -> Result<(), String> {
         match (self, replace) {
-            (Self::Authority(_), Replace::Newest) => Err(
-                "--replace is not available with --publish-mode authority. Give --expect-root \
-                 with the root in report.json of the release that this one was built on"
-                    .into(),
-            ),
+            (Self::Authority(_), Replace::Newest) => {
+                Err("a release through an authority must name the version that it replaces".into())
+            }
             _ => Ok(()),
         }
     }
@@ -335,10 +344,51 @@ impl PublisherKeys {
         &self.trusted
     }
 
+    /// Append the gran option for each trusted key, in their order.
+    fn append_to(&self, args: &mut Vec<OsString>) {
+        for key in &self.trusted {
+            args.extend(["--publisher-key".into(), key.as_str().into()]);
+        }
+    }
+
     /// The key of the signing seed.
     #[must_use]
     pub fn signing(&self) -> &str {
         &self.signing
+    }
+}
+
+/// The command that starts a release again in a new output directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartAgain {
+    /// The program of this release tool.
+    pub program: PathBuf,
+    /// Its arguments, without `--output-dir`.
+    pub args: Vec<OsString>,
+    /// The absolute output directory of this run.
+    pub output_dir: PathBuf,
+}
+
+impl StartAgain {
+    /// The command with a directory beside this one that does not exist yet.
+    /// `None` if a terminal cannot show it, if this process cannot create a
+    /// directory there, or if no name up to `-99` is free or can be looked up.
+    fn command(&self) -> Option<String> {
+        let name = self.output_dir.file_name()?;
+        if !granary_client::can_create_in(self.output_dir.parent()?) {
+            return None;
+        }
+        let free = (2_u32..100).find_map(|number| {
+            let mut name = name.to_owned();
+            name.push(format!("-{number}"));
+            let next = self.output_dir.with_file_name(name);
+            fs::symlink_metadata(&next)
+                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+                .then_some(next)
+        })?;
+        let mut args = self.args.clone();
+        args.extend(["--output-dir".into(), free.into()]);
+        shell_command(&self.program, &args)
     }
 }
 
@@ -355,6 +405,9 @@ pub struct PublishConfig {
     pub mode: PublishMode,
     /// Which version the release may replace.
     pub replace: Replace,
+    /// For a release that replaces the newest version: how to start again when
+    /// it started from another one.
+    pub start_again: Option<StartAgain>,
     /// Path to the seed file passed directly to gran.
     pub key_seed: PathBuf,
     /// The trusted publisher keys, with the key of the seed among them.
@@ -391,9 +444,7 @@ impl PublishConfig {
         self.mode.append_to(&mut args);
         // The legacy server route takes only the key of the seed.
         if self.has_authority() {
-            for key in &self.publisher_keys.trusted {
-                args.extend(["--publisher-key".into(), key.as_str().into()]);
-            }
+            self.publisher_keys.append_to(&mut args);
         }
         args.extend(["--key-seed".into(), self.key_seed.as_os_str().into()]);
         self.connection.append_to(&mut args);
@@ -895,6 +946,25 @@ fn server_answer(report: &Json) -> Option<&Json> {
     field(answer, "token")
 }
 
+/// Whether the report refuses the release because the newest version is not the
+/// one it started from, mostly because another release landed: by the token of
+/// the authority, or by gran's own words. A change of these words only leaves out
+/// the next command.
+fn starts_from_another_version(report: &Json, config: &PublishConfig) -> bool {
+    let volume = config.volume.as_str();
+    match (server_answer(report), field(report, "diagnostic")) {
+        (Some(token), _) if *token != Json::Null => *token == Json::s("stale-base"),
+        (_, Some(Json::Str(text))) => [
+            // At the start, because the name of another volume can end in this one.
+            format!("{volume} has moved on to seq="),
+            format!("{volume} is not empty. Its newest version is seq="),
+        ]
+        .iter()
+        .any(|words| text.starts_with(words)),
+        _ => false,
+    }
+}
+
 /// The next step after a publication that did not land.
 fn next_attempt(report: &Json, config: &PublishConfig) -> String {
     let refused_with = field(report, "response").and_then(|response| field(response, "token"));
@@ -902,6 +972,23 @@ fn next_attempt(report: &Json, config: &PublishConfig) -> String {
         && field(report, "outcome") != Some(&Json::s("refused"))
     {
         return "Correct the cause, then repeat the same command".into();
+    }
+    if let Some(again) = &config.start_again
+        && starts_from_another_version(report, config)
+    {
+        return again.command().map_or_else(
+            || {
+                "This release does not start from the newest version. Start again with --replace \
+                 and a new --output-dir"
+                    .into()
+            },
+            |command| {
+                format!(
+                    "This release does not start from the newest version. Start again with this \
+                     command, which replaces the version that is the newest one then:\n  {command}"
+                )
+            },
+        );
     }
     let cause = match server_answer(report) {
         Some(Json::Str(token)) if token == "publish-work-limit" => {
@@ -918,9 +1005,13 @@ fn next_attempt(report: &Json, config: &PublishConfig) -> String {
         }
         _ => String::from("Correct the cause"),
     };
+    let start_again = format!("{cause}, then start again with a new --output-dir");
+    if config.start_again.is_some() {
+        return start_again;
+    }
     format!(
-        "{cause}, then start again with a new --output-dir. If the volume has a newer version by \
-         now, build the release on that version and name it with --expect-root"
+        "{start_again}. If the volume has a newer version by now, build the release on that \
+         version and name it with --expect-root"
     )
 }
 
@@ -1042,11 +1133,10 @@ fn publication_id(report: &Json) -> Option<[u8; 16]> {
 /// Check that the landed version replaced the version this release was started
 /// on. A report without that version proves nothing.
 fn check_replaced(completion: &Json, replace: Replace) -> Result<(), String> {
-    let Replace::Expected(start) = replace else {
-        // `PublishMode::check_replace` refuses this before gran starts.
-        return Err("the version this release was started on is not known".into());
-    };
-    let start = start.map_or_else(|| "none".into(), |id| id.to_string());
+    // `PublishMode::check_replace` refuses this before gran starts.
+    let start = replace
+        .to_expect_root()
+        .ok_or("the version this release was started on is not known")?;
     if field(completion, "replaced") == Some(&Json::s(&start)) {
         Ok(())
     } else {

@@ -43,6 +43,8 @@ nix-release = [
     "dep:rustix",
     "nix/signal",
     "nix/user",
+    "tokio/io-util",
+    "tokio/process",
     "tokio/rt-multi-thread",
 ]
 

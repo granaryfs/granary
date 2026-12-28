@@ -39,6 +39,21 @@ fn each_kind_of_option_keeps_its_values() {
     assert_eq!(options.roots, [StoreBasename::parse(NAME).unwrap()]);
     assert_eq!(options.trusted_public_keys, [KEY.parse().unwrap()]);
     assert!(options.has_switch("--write"));
+    let extra = options.given.iter().skip(2);
+    let extra: Vec<_> = extra
+        .map(|(name, value)| (*name, value.as_deref()))
+        .collect();
+    assert_eq!(
+        extra,
+        [
+            ("--pin", Some("b")),
+            ("--dir", Some("/d")),
+            ("--write", None),
+            ("--pin", Some("a")),
+            ("--pin", Some("a")),
+        ]
+        .map(|(name, value)| (name, value.map(std::ffi::OsStr::new)))
+    );
     assert_eq!(options.take_repeated("--pin"), ["b", "a", "a"]);
     assert_eq!(options.take_required("--dir").unwrap(), "/d");
     assert_eq!(

@@ -231,7 +231,15 @@ makes it call `gran publish` again with `--recover` (`waits_for_recovery` in
 client with these words. A typed field in the report must replace them before
 the report joins. A refusal does not name a finished publication in the store
 either: the Nix publisher sees it only because `routing_evidence` is null
-(`finished` in [`gran_publish.rs`][gran-publish-rs]). Decided.
+(`finished` in [`gran_publish.rs`][gran-publish-rs]). With `--replace` and an authority it
+also reads the one JSON line of
+`gran newest --json` (`read_answer` in [`newest.rs`][nix-newest-rs]). Here too it knows
+some words that are not a field. If the error output begins with `gran: unknown command;`,
+with exit status 2 and nothing on standard output, `gran` is older than `gran newest`. If
+the `diagnostic` of a refusal without a server token begins with
+`VOLUME has moved on to seq=` or `VOLUME is not empty. Its newest version is seq=`, the
+release does not start from the newest version. If these words change, only the advice in the message gets less exact.
+Decided.
 
 ## Decided direction
 
@@ -695,6 +703,7 @@ No support or stabilization claim is made until the evidence below exists:
 [newest-rs]: ../crates/granary-cli/src/command/newest.rs
 [newest-guide]: cli.md#showing-the-newest-version-of-a-volume
 [gran-publish-rs]: ../crates/granary-artifact-distribution/src/nix_release/gran_publish.rs
+[nix-newest-rs]: ../crates/granary-artifact-distribution/src/nix_release/gran_publish/newest.rs
 [nix-release-rs]: ../crates/granary-artifact-distribution/src/bin/granary-artifact-nix-release/main.rs
 [policy-rs]: ../crates/granary-artifact-distribution/src/bin/granary-artifact-gateway/policy.rs
 [selector-rs]: ../crates/granary-artifact-distribution/src/bin/granary-artifact-admin/selector.rs

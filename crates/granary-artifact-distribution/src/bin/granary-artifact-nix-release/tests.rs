@@ -212,10 +212,6 @@ fn cli_refuses_an_incomplete_writer_and_options_of_the_other_route() {
     }
     for (extra, reason) in [
         (
-            [&WRITER[..], &["--replace"]].concat(),
-            "--replace is not available with --publish-mode authority. Give --expect-root",
-        ),
-        (
             [&LEGACY[..], &["--publisher-key", NEXT_PUBLISHER]].concat(),
             "more than one --publisher-key needs --publish-mode authority",
         ),
