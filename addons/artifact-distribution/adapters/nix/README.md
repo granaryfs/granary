@@ -77,8 +77,13 @@ The output directory has the state of the run:
 
 A repeat must have the same closure, volume, server, pins, credential context, keys and
 starting version. If a value differs, the message names it and nothing changes. The order
-of keys and pins does not matter. You can give another client certificate, and move the
-files of the certificate and the seed.
+of keys and pins does not matter. You can move the files of the certificate and the seed.
+
+**To replace a client certificate**, follow
+[Rotation](../../../../docs/operating-enrollment.md#rotation): attach the new one to the same
+principal, use it, then revoke the old one. A run can change to the new one between two calls.
+If the old one was already revoked, attach the new one and use it for the next step that the
+message gives: repeat the same command, or start again with a new `--output-dir`.
 
 Never delete `store/` or `run.json` while you do not know whether the release landed. If
 `store/` is gone, the tool cannot find out, and it does not begin again. Then look at the
@@ -104,23 +109,38 @@ release file, or at the removal of a GC root or of an empty cache directory of N
 promises were not tested with a power cut. For that case the tool syncs each file and its
 directory before the next step uses it.
 
-**To replace a server certificate**, give the pins of the old and the new certificate from
-the start of the run, because a repeat must have the same pins.
+**To replace a server certificate**, keep this order:
+
+1. Give the pins of the old and the new certificate to the readers and to every new run.
+2. Finish the runs that began with only the old pin. A repeat must have the same pins, so it
+   cannot add one.
+3. Replace the certificate and restart the server. Its store must survive that, which
+   `memory:` does not.
+4. Finish the runs that have both pins, and remove the old pin last.
+
+Runs for several volumes can work at the same time, each in its own output directory.
 
 ### If nothing was published
 
 When a message says `nothing was published`, it also gives the reason and what to do.
 The reason can be an answer of the server, or an error on this machine that stopped
 the publication before the server decided, such as a wrong option or a key file that
-others can read. After an error on this machine you correct the cause and repeat the same
-command. After an answer of the server you start again with a new `--output-dir`. These are
-the usual ones:
+others can read. The end of the message says how to go on:
+
+- **`repeat the same command`:** correct the cause and use the same `--output-dir`. This is
+  so after most errors on this machine, and when an upload failed, such as with `status 403`.
+- **`start again with a new --output-dir`** or **`give a new --output-dir`:** this run cannot
+  continue, for example because the server or `gran` refused the publication, or because the
+  closure changed after the run began.
+
+These are the usual ones:
 
 | The message has | What to do |
 |---|---|
 | `server_answer="publish-work-limit"` | The release needs more work than the authority accepts for one publication. Publish a smaller closure. |
 | `server_answer="invalid-candidate"` | Check that the authority trusts the publisher key for this volume. |
-| `server_answer="not-enrolled"`, or `status 403` for an upload | Enroll the client certificate, or use one that was not revoked. |
+| `status 403` for an upload | Attach a new client certificate, or use one that was not revoked. Repeat the same command. |
+| `server_answer="not-enrolled"` | Enroll the client certificate. |
 | `Its newest version is` or `has moved on to` | Build the release on the newest version and name that version with `--expect-root`. |
 
 Each of these can also come with `The release may have landed`. Then repeat the same
@@ -131,6 +151,34 @@ about one publication. This is not a limit on the size of the closure: the store
 compressed data, and the checks of folders count too. Issues
 [#413](https://github.com/granaryfs/granary/issues/413) and
 [#414](https://github.com/granaryfs/granary/issues/414) are about this limit.
+
+### What a release costs
+
+These are measurements on one Linux machine with 4 cores, with the server and the tool on
+the same machine and the store of the server in memory. They were made with Nix 2.35.4. The
+qualified version 2.34.6 was not measured. They show the order of magnitude, not a promise.
+
+| Closure | Time | Peak memory of `gran` | Temporary disk | Uploaded |
+|---|---|---|---|---|
+| 96 MiB, 52 paths | 6 s | 89 MiB | 197 MiB | 35 MiB |
+| 784 MiB, 64 paths | 25 s | 336 MiB | 1584 MiB | 251 MiB |
+
+- **Disk:** the peak is before the submission, when the staged closure and the binary cache
+  are both there. After the run the checked binary cache stays in `release/`.
+- **Upload:** "Uploaded" is what was sent. `gran` compresses the data and leaves out what the
+  version that the release starts from already has. It sends every other object, also one that
+  the server has from somewhere else, because it learns that only from the answer. The check
+  on the mount then downloads the release once.
+
+Each run has a new `gran` store, so `gran` reads the history of the volume from version 1.
+That takes about two round trips and less than 1 KiB for each version. A release of a closure
+of 36 MiB took:
+
+| Versions in the volume | On the same machine | With 20 ms for a round trip |
+|---|---|---|
+| 0 | 2 s | 5 s |
+| 300 | 2 s | 17 s |
+| 1000 | 2 s | 47 s |
 
 ### Publish without an authority
 
