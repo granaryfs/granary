@@ -3,10 +3,12 @@
 
 //! Nix binary cache publication and pinned mount verification.
 //!
-//! The [preflight] holds the GC roots while [`gran_publish`] publishes the release.
+//! [`prepare`] needs Nix and holds GC roots while it copies the closure.
+//! [`gran_publish`] needs neither.
 //!
 //! - [`narinfo`]: parsing the cache's per-object metadata.
 //! - [`release`]: checking the generated cache and descriptor against the plan.
+//! - [`prepare`]: copying the closure into a checked cache.
 //! - [`gran_publish`]: publishing the cache and verifying the served tree in one pinned mount.
 //! - [`cli`], [`regular_file`] and [`stoppable_nix`]: argument, input and stop
 //!   handling shared by the publisher and checker executables.
@@ -19,6 +21,7 @@ mod cache_url;
 pub mod cli;
 pub mod gran_publish;
 pub mod narinfo;
+pub mod prepare;
 pub mod regular_file;
 pub mod release;
 pub mod stoppable_nix;

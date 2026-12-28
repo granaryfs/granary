@@ -16,6 +16,7 @@ use super::store_path::StoreBasename;
 mod cache_fixture;
 mod descriptor;
 mod publication_report;
+mod scripted_nix;
 mod signing_seed;
 
 // Register this once here because a binary test also includes its subject.
@@ -23,15 +24,17 @@ mod signing_seed;
 mod cache_url_tests;
 
 pub(super) use crate::scratch::Scratch;
+pub(super) use cache_fixture::NAR_BYTES;
+use cache_fixture::NAR_SRI;
 pub(super) use cache_fixture::{
     KEY, NAME, NAR_HASH, NAR_PATH, NARINFO, fake_nix_copy, narinfo, narinfo_text, populate_cache,
     signed_narinfo, trusted_public_key,
 };
-use cache_fixture::{NAR_BYTES, NAR_SRI};
 pub(super) use descriptor::write_descriptor;
 pub(super) use publication_report::{
     PUBLICATION_ID, authority_report, publication_report, unlanded_report,
 };
+pub(super) use scripted_nix::{NixCase, ScriptedNix, path_info_answer};
 pub(super) use signing_seed::{PUBLISHER, matching_seed};
 
 /// Writes the fixed test cache and the descriptor file of `plan`. The cache does

@@ -86,6 +86,12 @@ impl core::str::FromStr for TrustedPublicKey {
     }
 }
 
+impl core::fmt::Display for TrustedPublicKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}:{}", self.name, STANDARD.encode(self.bytes))
+    }
+}
+
 impl TrustedPublicKey {
     /// Ensure all entries for a signer name identify the same Ed25519 key.
     ///

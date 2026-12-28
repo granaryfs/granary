@@ -492,6 +492,12 @@ Schema v1 always includes these fields; unavailable values are explicit nulls:
 | `cache`, `hint` | `{result,reason}` with written/skipped/failed/not-configured/not-attempted results |
 | `metrics` | invocation response bytes; direct publication counters or null historical publication costs |
 
+`routing_evidence` is the answer about the status of the volume. Without `--new`,
+`gran publish` does not ask for it if the store has a saved publication of the volume
+for the same server and credential context. This is also so for a finished one that the
+call does not select. The Nix release tool relies on it to tell such a refusal from one
+without a saved publication.
+
 The authority receipt's epoch and position identify the log entry.
 Root epoch, manifest and the replaced version are decoded from the actual
 winning root and remain null if decoding fails. Exact root/answer bytes, private material and raw

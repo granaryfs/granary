@@ -74,8 +74,12 @@ fn an_empty_or_cut_off_mount_table_is_an_error() {
     let last = table.find("101").unwrap();
     let cut_off = (last + 1..table.len()).map(|end| &table[..end]);
     for table in cut_off.chain(["", "\n"]) {
-        let error = mount_at(table.as_bytes(), at).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{table:?}");
-        assert_eq!(error.to_string(), "empty or incomplete mount table");
+        for error in [
+            mount_at(table.as_bytes(), at).unwrap_err(),
+            mounted_below(table.as_bytes(), at).unwrap_err(),
+        ] {
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{table:?}");
+            assert_eq!(error.to_string(), "empty or incomplete mount table");
+        }
     }
 }

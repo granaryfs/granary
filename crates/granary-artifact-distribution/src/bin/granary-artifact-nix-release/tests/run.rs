@@ -16,7 +16,6 @@ use super::{
     *,
 };
 use crate::interrupts::tests::with_marker_observer;
-use granary_artifact_distribution::nix_release::release::DESCRIPTOR_FILE;
 
 #[path = "../../../nix_release/tests/cache_fixture.rs"]
 mod cache_fixture;
@@ -29,12 +28,15 @@ mod scripted_nix;
 
 #[cfg(target_os = "linux")]
 mod authority;
+pub(super) mod repeat;
 
 use cache_fixture::{NAME, NAR_BYTES, fake_nix_copy, trusted_public_key};
 use cache_url::file_cache_url;
 use scripted_nix::{NixCase, ScriptedNix, path_info_answer};
 
 const ROOT_CLEANUP_ERROR: &str = "scripted root removal failure";
+const NOT_PUBLISHED: &str =
+    ". Nothing was published. Repeat the same command when the cause is corrected";
 const PATH_INFO_ERROR: &str = "scripted path-info failure";
 const OUTPUT_NAME: &str = "out";
 const VERIFICATION_MARKER: &str = "verified";
@@ -43,24 +45,25 @@ pub(crate) const PUBLISH_EXIT_NONZERO: &str = "exit 7";
 pub(crate) const PUBLISH_EXIT_BY_SIGNAL: &str = "kill -KILL \"$$\"";
 
 #[test]
-fn run_refuses_existing_output_before_preflight() {
+fn run_refuses_a_directory_that_is_not_a_run_before_preflight() {
     let dir = Scratch::new();
     let fixture = ReleaseFixture::new(&dir.0, "exit 0");
-    fs::create_dir(&fixture.out).unwrap();
-    let cause = io::Error::from_raw_os_error(nix::libc::EEXIST);
+    create_private_dir(&fixture.out).unwrap();
+    fs::write(fixture.out.join("report.json"), "{}").unwrap();
 
     let result = fixture.run(&Interrupts::default(), || Ok(None));
 
-    assert_eq!(
-        result,
-        Err(format!("create fresh output directory: {cause}"))
+    let error = result.unwrap_err();
+    assert!(
+        error.contains("has \"report.json\", but no run.json"),
+        "{error}"
     );
-    assert_absent(&fixture.out.join("roots"));
+    assert!(error.ends_with("Give a new --output-dir"), "{error}");
     assert_eq!(fixture.nix_version_runs.get(), 0);
 }
 
 #[test]
-fn run_propagates_preflight_directory_creation_failure() {
+fn run_propagates_a_failure_to_use_the_output_directory() {
     let dir = Scratch::new();
     let mut fixture = ReleaseFixture::new(&dir.0, "exit 0");
     let mut parent = fixture.out.parent().unwrap().to_path_buf();
@@ -76,10 +79,7 @@ fn run_propagates_preflight_directory_creation_failure() {
     let result = fixture.run(&Interrupts::default(), || Ok(None));
 
     assert!(fixture.out.is_dir(), "{result:?}");
-    assert_eq!(
-        result,
-        Err(format!("create preflight directories: {cause}"))
-    );
+    assert_eq!(result, Err(format!("open lock: {cause}")));
 }
 
 #[test]
@@ -107,7 +107,7 @@ fn run_reaches_preflight_under_umask_0002() {
 fn run_honors_stop_before_each_preflight_phase() {
     for (stop_after_dry_run, expected) in [
         (false, "dry run: nix --version: stop requested"),
-        (true, "nix --version: stop requested"),
+        (true, "stage: nix --version: stop requested"),
     ] {
         let dir = Scratch::new();
         let mut fixture = ReleaseFixture::new(&dir.0, "exit 0");
@@ -124,22 +124,23 @@ fn run_honors_stop_before_each_preflight_phase() {
             usize::from(stop_after_dry_run),
             "nix --version started in the stopped phase"
         );
-        assert_eq!(result, Err(expected.into()));
+        assert_eq!(result, Err(format!("{expected}{NOT_PUBLISHED}")));
         assert!(
-            fs::read_dir(fixture.out.join("stage"))
+            fs::read_dir(attempt(&fixture.out).join("stage"))
                 .unwrap()
                 .next()
                 .is_none()
         );
         assert_absent(&fixture.out.join("release"));
         assert_no_receipt(&fixture.out);
+        assert_absent(&fixture.gran.with_extension("args"));
     }
 }
 
 #[test]
 fn run_refuses_dry_run_root_leaks_with_or_without_a_preflight_error() {
     for (fail_dry_run, expected) in [
-        (false, "dry-run cleanup failed".into()),
+        (false, "dry run: GC root cleanup failed".into()),
         (
             true,
             format!("dry run: path-info: could not run: {PATH_INFO_ERROR}"),
@@ -153,7 +154,10 @@ fn run_refuses_dry_run_root_leaks_with_or_without_a_preflight_error() {
         let result = fixture.run(&Interrupts::default(), || Ok(None));
 
         let link = only_gc_root(&fixture.out);
-        assert_eq!(result, Err(format!("{expected}{}", leak_suffix(&link))));
+        assert_eq!(
+            result,
+            Err(format!("{expected}{}{NOT_PUBLISHED}", leak_suffix(&link)))
+        );
         assert_absent(&fixture.out.join("release"));
         assert_no_receipt(&fixture.out);
     }
@@ -161,37 +165,29 @@ fn run_refuses_dry_run_root_leaks_with_or_without_a_preflight_error() {
 
 #[test]
 fn run_retains_publish_stdout_after_nonzero_exit() {
-    assert_unsuccessful_publish(PUBLISH_EXIT_NONZERO, "exit 7", Some(PreflightPhase::Stage));
+    assert_unsuccessful_publish(PUBLISH_EXIT_NONZERO, "exit 7");
 }
 
 #[test]
 fn run_retains_publish_stdout_after_signal_exit() {
-    assert_unsuccessful_publish(PUBLISH_EXIT_BY_SIGNAL, "ended by a signal", None);
+    assert_unsuccessful_publish(PUBLISH_EXIT_BY_SIGNAL, "ended by a signal");
 }
 
-pub(crate) fn interrupted_publish(dir: &Path, stop: &str, exit: &str, leak: bool) -> ExitCode {
-    let mut fixture = ReleaseFixture::new(
+pub(crate) fn interrupted_publish(dir: &Path, stop: &str, exit: &str) -> ExitCode {
+    let fixture = ReleaseFixture::new(
         dir,
         &format!(
-            r#"require_root() {{
-                   test -L "${{0%/*}}/{OUTPUT_NAME}/roots/"*/{NAME} || {{
-                       printf 'GC root missing %s\n' "$1" >&2
-                       exit 1
-                   }}
-               }}
-               require_root 'before SIGTERM'
+            r#"for attempt in "${{0%/*}}/{OUTPUT_NAME}/attempt-"*; do
+                   test ! -e "$attempt" || exit 1
+               done
                {stop}
-               require_root 'after the SIGTERM handler returned'
                exec 1>&- 2>&-
                : > "$0.pipes-closed" || exit 1
                wait_for_marker "$0.may-exit"
-               require_root 'after both output pipes closed'
                : > "$0.finished" || exit 1
-               require_root 'at the completion marker'
                {exit}"#
         ),
     );
-    fixture.leak = leak.then_some(PreflightPhase::Stage);
     let verify: HostVerifier = |_, out, _, _, _, _| {
         fs::write(out.join(VERIFICATION_MARKER), []).unwrap();
         Ok(None)
@@ -205,7 +201,6 @@ pub(crate) fn interrupted_publish(dir: &Path, stop: &str, exit: &str, leak: bool
                 Err(RecvTimeoutError::Timeout),
                 "publisher returned on pipe EOF before gran exited"
             );
-            only_gc_root(&fixture.out);
             fs::write(fixture.gran.with_extension("may-exit"), []).unwrap();
         },
         || main_with(flags(), |args| Ok(fixture.hosts(args, None, verify))),
@@ -219,19 +214,7 @@ pub(crate) fn interrupted_publish(dir: &Path, stop: &str, exit: &str, leak: bool
         fs::read(fixture.out.join("publish.stdout")).unwrap(),
         fixture.stdout.as_bytes()
     );
-    if !leak {
-        assert_eq!(fs::read_dir(fixture.out.join("roots")).unwrap().count(), 0);
-    }
     status
-}
-
-pub(crate) fn interrupted_publish_leak_suffix(dir: &Path) -> String {
-    let link = only_gc_root(&dir.canonicalize().unwrap().join(OUTPUT_NAME));
-    assert_eq!(
-        fs::read_link(&link).unwrap(),
-        Path::new(&StoreBasename::parse(NAME).unwrap().store_path())
-    );
-    leak_suffix(&link)
 }
 
 #[track_caller]
@@ -242,24 +225,15 @@ pub(crate) fn assert_stopped_publish(dir: &Path) {
 }
 
 #[track_caller]
-fn assert_unsuccessful_publish(exit: &str, status: &str, leak: Option<PreflightPhase>) {
+fn assert_unsuccessful_publish(exit: &str, status: &str) {
     let dir = Scratch::new();
-    let mut fixture = ReleaseFixture::new(&dir.0, exit);
-    fixture.leak = leak;
+    let fixture = ReleaseFixture::new(&dir.0, exit);
     let error = fixture
         .run(&Interrupts::default(), || {
             panic!("mount started after unsuccessful publish")
         })
         .unwrap_err();
-    let suffix = if leak.is_some() {
-        leak_suffix(&only_gc_root(&fixture.out))
-    } else {
-        String::new()
-    };
-    assert_eq!(
-        error,
-        format!("{}{suffix}", unsuccessful_publish_error(status))
-    );
+    assert_eq!(error, unsuccessful_publish_error(status));
     assert_eq!(
         fs::read(fixture.out.join("publish.stdout")).unwrap(),
         fixture.stdout.as_bytes()
@@ -268,14 +242,13 @@ fn assert_unsuccessful_publish(exit: &str, status: &str, leak: Option<PreflightP
 }
 
 pub(crate) fn unsuccessful_publish_error(status: &str) -> String {
-    format!("publish: gran publish: landed report with unsuccessful exit ({status}: )")
+    format!("gran publish: landed report with unsuccessful exit ({status}: ). {UNKNOWN_LANDING}")
 }
 
 #[test]
-fn run_propagates_stdout_write_failure_with_landing_and_leaks() {
+fn run_propagates_stdout_write_failure_with_landing() {
     let dir = Scratch::new();
-    let mut fixture = ReleaseFixture::new(&dir.0, "mkdir \"${0%/*}/out/publish.stdout\"");
-    fixture.leak = Some(PreflightPhase::Stage);
+    let fixture = ReleaseFixture::new(&dir.0, "mkdir \"${0%/*}/out/publish.stdout\"");
     let verified = std::cell::Cell::new(false);
 
     let result = fixture.run(&Interrupts::default(), || {
@@ -283,14 +256,12 @@ fn run_propagates_stdout_write_failure_with_landing_and_leaks() {
         Ok(None)
     });
 
-    let link = only_gc_root(&fixture.out);
     let cause = io::Error::from_raw_os_error(nix::libc::EISDIR);
     assert_eq!(
         result,
         Err(format!(
-            "{}. Writing publish.stdout failed: {cause}{}",
-            expected_landing(),
-            leak_suffix(&link)
+            "{}. save publish.stdout: {cause}",
+            expected_landing()
         ))
     );
     assert!(!verified.get());
@@ -314,7 +285,7 @@ fn run_verifies_and_returns_the_published_receipt() {
             &Interrupts::default(),
             |_, out, receipt, plan, release, config| {
                 verified.set(true);
-                assert_eq!(out, fixture.out);
+                assert_eq!(out, attempt(&fixture.out));
                 assert_eq!(*receipt, fixture.expected_receipt());
                 assert_eq!(plan.roots(), [StoreBasename::parse(NAME).unwrap()]);
                 assert_eq!(
@@ -336,7 +307,11 @@ fn run_verifies_and_returns_the_published_receipt() {
         .unwrap();
 
     assert!(verified.get());
-    assert_eq!(fixture.nix_version_runs.get(), 2, "both preflights ran");
+    assert_eq!(
+        fixture.nix_version_runs.get(),
+        3,
+        "both preflights and the copy checked the client"
+    );
     assert_eq!(receipt, fixture.expected_receipt());
     let actual_args = fs::read(fixture.gran.with_extension("args")).unwrap();
     let expected_args: [&OsStr; 16] = [
@@ -380,13 +355,17 @@ fn authority_args() -> Args {
     args
 }
 
+/// The landed report of the authority for version 3 of `authority_args`.
+fn landed_report() -> String {
+    let root = GrainId::of(b"signed root").to_string();
+    let manifest = GrainId::of(b"manifest root").to_string();
+    authority_report("release", 3, &root, &manifest, "none")
+}
+
 #[test]
 fn authority_release_writes_a_receipt_for_the_signing_key_and_removes_its_store() {
     let dir = Scratch::new();
-    let root = GrainId::of(b"signed root").to_string();
-    let manifest = GrainId::of(b"manifest root").to_string();
-    let report = authority_report("release", 3, &root, &manifest, "none");
-    let fixture = ReleaseFixture::with_report(&dir.0, &report, FILL_STORE);
+    let fixture = ReleaseFixture::with_report(&dir.0, &landed_report(), FILL_STORE);
     let store = fixture.out.join("store");
 
     let receipt = fixture
@@ -499,6 +478,7 @@ fn a_store_that_cannot_be_removed_is_named_after_the_receipt() {
 
     let result = fixture.run(&Interrupts::default(), || {
         fs::remove_dir_all(&store).unwrap();
+        fs::write(&store, []).unwrap();
         Ok(None)
     });
 
@@ -533,7 +513,7 @@ fn run_stop_at_release_validation_prevents_publication() {
     let dir = Scratch::new();
     let fixture = ReleaseFixture::new(&dir.0, "exit 0");
     let interrupts = Interrupts::default();
-    STOP_AT_VALIDATION.set(Some(fixture.out.join("release").join(DESCRIPTOR_FILE)));
+    STOP_AT_VALIDATION.set(Some(fixture.out.clone()));
 
     let result = fixture.run(&interrupts, || panic!("mount started after stop"));
 
@@ -541,55 +521,37 @@ fn run_stop_at_release_validation_prevents_publication() {
     assert_absent(&fixture.out.join("publish.stdout"));
     assert_eq!(
         result.unwrap_err(),
-        "publish: run gran publish: stop requested"
+        format!("stop requested{NOT_PUBLISHED}")
     );
+    assert_eq!(fixture.read_state()["step"], "preparing");
     assert_no_receipt(&fixture.out);
 }
 
 #[test]
-fn run_reports_leaked_roots_in_error_and_receipt() {
+fn run_with_a_leaked_root_publishes_nothing_until_a_repeat_releases_it() {
     let dir = Scratch::new();
     let mut fixture = ReleaseFixture::new(&dir.0, "exit 0");
     fixture.leak = Some(PreflightPhase::Stage);
+
     let error = fixture
-        .run(&Interrupts::default(), || Ok(None))
+        .run(&Interrupts::default(), || panic!("mount started"))
         .unwrap_err();
 
     let link = only_gc_root(&fixture.out);
-
     assert_eq!(
         error,
         format!(
-            "{} and was verified on a pinned mount, but cleanup failed{}",
-            expected_landing(),
+            "stage: GC root cleanup failed{}{NOT_PUBLISHED}",
             leak_suffix(&link)
         )
     );
-    let report = fixture.read_report();
-    assert_eq!(
-        report["leaked_roots"],
-        serde_json::json!([{ "link": link, "why": ROOT_CLEANUP_ERROR }])
-    );
-}
+    assert_absent(&fixture.gran.with_extension("args"));
+    assert_eq!(fixture.read_state()["step"], "preparing");
 
-#[test]
-fn missing_release_check_reports_leaked_roots() {
-    let link = PathBuf::from("roots").join(NAME);
-    let leaked = LeakedRoot {
-        link: link.clone(),
-        why: ROOT_CLEANUP_ERROR.into(),
-    };
-
-    let result = require_landed_release(None, &landing().receipt, &[leaked]);
-
-    assert_eq!(
-        result.err().unwrap(),
-        format!(
-            "{} but release check is missing{}",
-            expected_landing(),
-            leak_suffix(&link)
-        )
-    );
+    fixture.leak = None;
+    let receipt = fixture.run(&Interrupts::default(), || Ok(None)).unwrap();
+    assert_eq!(receipt, fixture.expected_receipt());
+    assert_absent(&link);
 }
 
 #[test]
@@ -664,23 +626,27 @@ impl ReleaseFixture {
     /// A gran that prints `report`, then runs the shell commands in `finish`.
     fn with_report(base: &Path, report: &str, finish: &str) -> Self {
         let base = base.canonicalize().unwrap();
-        let seed = matching_seed(&base);
-        let stdout = format!("preparing\n{report}");
-        let gran = base.join("gran");
+        matching_seed(&base);
+        let fixture = Self::at(&base, report);
+        let Self { gran, stdout, .. } = &fixture;
         fs::write(
-            &gran,
+            gran,
             format!(
                 "#!/bin/sh\nprintf '%s\\0' \"$@\" > \"$0.args\"\nprintf '%s' '{stdout}'\n{finish}\n"
             ),
         )
         .unwrap();
-        fs::set_permissions(&gran, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(gran, fs::Permissions::from_mode(0o700)).unwrap();
+        fixture
+    }
 
+    /// The fixture that `with_report` left in `base`, a canonical path.
+    fn at(base: &Path, report: &str) -> Self {
         Self {
             out: base.join(OUTPUT_NAME),
-            seed,
-            gran,
-            stdout,
+            seed: base.join("seed"),
+            gran: base.join("gran"),
+            stdout: format!("preparing\n{report}"),
             leak: None,
             fail_dry_run: false,
             stop_after_dry_run: false,
@@ -721,28 +687,35 @@ impl ReleaseFixture {
         run_with(args, hosts, interrupts)
     }
 
+    /// Names the files and the closure of this fixture.
+    fn fill(&self, args: &mut Args) {
+        args.key_seed.clone_from(&self.seed);
+        args.output_dir.clone_from(&self.out);
+        args.roots = vec![StoreBasename::parse(NAME).unwrap()];
+        args.trusted_public_keys = vec![trusted_public_key()];
+    }
+
     fn hosts<'a, V>(
         &'a self,
         args: &mut Args,
         stop_after_dry_run: Option<&'a Interrupts>,
         verify: V,
-    ) -> Hosts<ScriptedNix<PublisherCase<'a>>, V> {
-        args.key_seed.clone_from(&self.seed);
-        args.output_dir.clone_from(&self.out);
-        args.roots = vec![StoreBasename::parse(NAME).unwrap()];
-        args.trusted_public_keys = vec![trusted_public_key()];
+    ) -> Hosts<impl FnOnce() -> Result<ScriptedNix<PublisherCase<'a>>, String> + use<'a, V>, V>
+    {
+        self.fill(args);
+        let nix = ScriptedNix::new(
+            &args.roots,
+            path_info_answer(&[(NAME, &[NAME])]),
+            PublisherCase {
+                out: &self.out,
+                leak: self.leak,
+                fail_dry_run: self.fail_dry_run,
+                stop_after_dry_run,
+                nix_version_runs: &self.nix_version_runs,
+            },
+        );
         Hosts {
-            nix: ScriptedNix::new(
-                &args.roots,
-                path_info_answer(&[(NAME, &[NAME])]),
-                PublisherCase {
-                    release: self.out.join("release"),
-                    leak: self.leak,
-                    fail_dry_run: self.fail_dry_run,
-                    stop_after_dry_run,
-                    nix_version_runs: &self.nix_version_runs,
-                },
-            ),
+            nix: move || Ok(nix),
             gran: GranProcess::new(self.gran.clone()),
             verify,
         }
@@ -750,6 +723,10 @@ impl ReleaseFixture {
 
     fn read_report(&self) -> serde_json::Value {
         serde_json::from_slice(&fs::read(self.out.join("report.json")).unwrap()).unwrap()
+    }
+
+    fn read_state(&self) -> serde_json::Value {
+        serde_json::from_slice(&fs::read(self.out.join("run.json")).unwrap()).unwrap()
     }
 
     #[track_caller]
@@ -774,9 +751,25 @@ impl ReleaseFixture {
     }
 }
 
+/// The one directory in which a call prepares or verifies.
+pub(super) fn attempt(out: &Path) -> PathBuf {
+    let mut attempts = fs::read_dir(out)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .as_bytes()
+                .starts_with(b"attempt-")
+        });
+    let attempt = attempts.next().expect("no attempt directory");
+    assert_eq!(attempts.next(), None);
+    attempt
+}
+
 #[track_caller]
 fn only_gc_root(out: &Path) -> PathBuf {
-    let mut scopes = fs::read_dir(out.join("roots")).unwrap();
+    let mut scopes = fs::read_dir(attempt(out).join("roots")).unwrap();
     let link = scopes.next().unwrap().unwrap().path().join(NAME);
     assert!(scopes.next().is_none());
     assert!(link.is_symlink());
@@ -785,7 +778,7 @@ fn only_gc_root(out: &Path) -> PathBuf {
 
 #[derive(Clone)]
 struct PublisherCase<'a> {
-    release: PathBuf,
+    out: &'a Path,
     leak: Option<PreflightPhase>,
     fail_dry_run: bool,
     stop_after_dry_run: Option<&'a Interrupts>,
@@ -794,6 +787,7 @@ struct PublisherCase<'a> {
 
 impl NixCase for PublisherCase<'_> {
     fn during(&mut self, program: Program, step: &str) -> io::Result<()> {
+        pass_kill_point();
         if program == Program::Nix && step == "--version" {
             self.nix_version_runs.set(self.nix_version_runs.get() + 1);
         }
@@ -804,17 +798,17 @@ impl NixCase for PublisherCase<'_> {
     }
 
     fn other(&mut self, program: Program, args: &[OsString]) {
-        fake_nix_copy(&self.release, program, args);
+        fake_nix_copy(&attempt(self.out).join("release"), program, args);
     }
 
     fn restage(&mut self, object: &StoreBasename, dest: &Path) -> io::Result<()> {
         assert_eq!(object.as_str(), NAME);
-        assert_eq!(dest, self.release.with_file_name("stage").join(NAME));
+        assert_eq!(dest, attempt(self.out).join("stage").join(NAME));
         fs::write(dest, NAR_BYTES)
     }
 
     fn remove_root(&mut self, link: &Path) -> io::Result<()> {
-        let phase = if self.release.is_dir() {
+        let phase = if attempt(self.out).join("stage").join(NAME).exists() {
             PreflightPhase::Stage
         } else {
             PreflightPhase::DryRun

@@ -29,7 +29,7 @@ crates/granary-artifact-distribution/
     managed_view.rs  Checks of the published state of a systemd-managed view
     service_manager.rs  Readiness notification to systemd
     nix_release.rs   Optional Nix binary cache adapter
-    nix_release/     Narinfo checks, release validation, publishing and pinned mount verification
+    nix_release/     Narinfo checks, preparation, release validation, publishing and pinned mount verification
     bin/
       granary-artifact-gateway/
         main.rs      Serving process and startup
@@ -45,6 +45,8 @@ crates/granary-artifact-distribution/
       granary-artifact-nix-release/
         main.rs      Publish and verify a Nix release
         interrupts.rs  Stop requests, signal escape, and receipt completion
+        run_folder.rs  The output directory and the saved state of a run
+        receipt.rs   Reading the receipt of a finished run again
       granary-artifact-nix-check/
         main.rs      Run the publisher's closure planning and cache checks without publishing
   tests/             Receipt, catalog lock, credential digest and native Nix closure integration tests

@@ -442,7 +442,12 @@ pub mod argv {
     }
 }
 
-fn with_roots<H: NixHost, T>(
+/// Steps 2 and 6 around `body`: hold `roots` as GC roots while it runs.
+///
+/// Before `body`, the client is checked, and Nix must list every root that
+/// was added. `roots_dir` follows the [`dry_run`] contract.
+#[must_use]
+pub fn with_roots<H: NixHost, T>(
     host: &mut H,
     roots_dir: &Path,
     roots: &[StoreBasename],

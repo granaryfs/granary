@@ -125,15 +125,14 @@ rules. Today no product tool authors a receipt, only the lab scripts
 (`prepare_release` in [`artifact-gateway-lab.py`][gateway-lab];
 [`artifact-native-clients-lab.py`][clients-lab]).
 
-**Prerequisite.** The Nix publisher must first move to authority mode with
-an enrolled client certificate (`--client-cert`, `--client-key`,
-`--credential-context`; `PUBLISH_HELP` in [`command.rs`][command-rs]). It accepts
-`--publish-mode authority` with these options, but its default is still
-`--publish-mode legacy-server`, which authenticates no writer and is for
+**Prerequisite.** The Nix publisher uses authority mode with an enrolled
+client certificate by default (`--client-cert`, `--client-key`,
+`--credential-context`; `PUBLISH_HELP` in [`command.rs`][command-rs]). It still
+accepts `--publish-mode legacy-server`, which authenticates no writer and is for
 trusted networks only ([The boot variables][boot-variables]). The publisher
 still requires and passes TLS server pins, checked against the server's SPKI
 (`Connection::new` in [`gran_publish.rs`][gran-publish-rs];
-`verify_server_cert` in [`pin.rs`][pin-rs]). The move makes the publishing
+`verify_server_cert` in [`pin.rs`][pin-rs]). This makes the publishing
 boundary authenticated end to end, and later gates the retirement of the
 legacy-server mode.
 
@@ -225,7 +224,14 @@ that must gain a version before it can join; it carries none today. The Nix
 publisher already parses the publication report and writes its own
 `report.json` with a `receipt_fields` object (`landed_coordinates` in
 [`gran_publish.rs`][gran-publish-rs]; `report_json` in
-[`main.rs`][nix-release-rs]). Decided.
+[`main.rs`][nix-release-rs]). It also depends on words that are not a field: an
+`unresolved` report whose `diagnostic` ends with `; explicit recovery required`
+makes it call `gran publish` again with `--recover` (`waits_for_recovery` in
+[`gran_publish.rs`][gran-publish-rs]). A test compares the sentences of the
+client with these words. A typed field in the report must replace them before
+the report joins. A refusal does not name a finished publication in the store
+either: the Nix publisher sees it only because `routing_evidence` is null
+(`finished` in [`gran_publish.rs`][gran-publish-rs]). Decided.
 
 ## Decided direction
 
