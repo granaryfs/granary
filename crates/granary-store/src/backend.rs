@@ -44,6 +44,8 @@
 //! why this boundary enforces the rule itself rather than assuming a
 //! caller already did.
 
+pub mod conditions;
+
 use granary_core::binfmt::{BIN_MAX_BYTES, FRAME_COMP_MAX};
 use granary_core::binstore::BinStore;
 use granary_core::hash::{DIGEST_LEN, GrainId};

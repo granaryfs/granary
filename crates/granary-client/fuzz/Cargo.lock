@@ -540,6 +540,7 @@ dependencies = [
  "granary-core",
  "object_store",
  "reqwest",
+ "tokio",
  "zstd",
 ]
 
