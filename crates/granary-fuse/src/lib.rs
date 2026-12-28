@@ -77,7 +77,7 @@ pub use options::{
 };
 pub use session_end::{
     MountIdentity, MountRow, SessionEnd, SessionEndEvidence, UnmountAction, classify_session_end,
-    fuzz_probe, mountinfo_rows_at,
+    fuzz_probe, mountinfo_rows, mountinfo_rows_at,
 };
 pub use shared::SharedBackend;
 pub use source::{

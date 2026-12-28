@@ -10,7 +10,10 @@
 //! while it keeps its path and declares `#[cfg(test)]
 //! mod tests;` — the sibling-directory form.
 
-use super::{MountIdentity, SessionEnd, SessionEndEvidence, classify_session_end, mountinfo_lists};
+use super::{
+    MountIdentity, SessionEnd, SessionEndEvidence, classify_session_end, mountinfo_lists,
+    mountinfo_rows,
+};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -708,4 +711,21 @@ fn mount_state_refuses_an_incomplete_row() {
             String::from_utf8_lossy(shape)
         );
     }
+}
+
+/// The paths of a complete table are decoded. A torn table is refused.
+#[test]
+fn the_paths_of_all_mounts_are_decoded_and_a_torn_table_is_refused() {
+    let table = b"25 1 0:20 / / rw - ext4 disk rw\n48 25 0:31 / /a\\040b ro - fuse.gran gran ro\n";
+    let rows = mountinfo_rows(table).unwrap();
+    let paths = rows
+        .iter()
+        .map(|row| (row.mount_id, row.mount_point().unwrap()));
+    assert_eq!(
+        paths.collect::<Vec<_>>(),
+        [(25, "/".into()), (48, "/a b".into())]
+    );
+    let torn = &table[..table.len() - 20];
+    let error = mountinfo_rows(torn).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
 }

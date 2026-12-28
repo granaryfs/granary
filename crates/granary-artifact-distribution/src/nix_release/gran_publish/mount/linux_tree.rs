@@ -114,7 +114,9 @@ fn entry_kind(stat: &FileStat) -> io::Result<SFlag> {
     }
 }
 
-fn mount_id(fd: &OwnedFd) -> io::Result<u64> {
+/// The ID of the mount that holds `fd`. Linux can give it out again when that
+/// mount is gone.
+pub(super) fn mount_id(fd: &OwnedFd) -> io::Result<u64> {
     let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.as_raw_fd()))?;
     info.lines()
         .find_map(|line| line.strip_prefix("mnt_id:"))

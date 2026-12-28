@@ -7,7 +7,6 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use crate::mount::mount_id_present;
 use crate::{mounted, stop_mount};
 use tokio::io::{AsyncBufReadExt as _, BufReader, Lines};
 use tokio::process::{Child, ChildStderr, Command};
@@ -16,6 +15,7 @@ use tokio::time::timeout;
 
 use super::super::GranProcess;
 use super::linux_tree::LinuxTree;
+use super::own_mount::{self, OwnMount};
 use super::{MountHost, MountSession, require_mount_absent};
 
 const STARTUP: Duration = Duration::from_mins(1);
@@ -64,7 +64,7 @@ impl MountHost for GranProcess {
             child,
             lines,
             started: Instant::now(),
-            mount_id: None,
+            own_mount: None,
         })
     }
 }
@@ -76,7 +76,7 @@ pub struct ProcessMount {
     child: Child,
     lines: Option<Lines<BufReader<ChildStderr>>>,
     started: Instant,
-    mount_id: Option<u64>,
+    own_mount: Option<OwnMount>,
 }
 
 impl ProcessMount {
@@ -90,9 +90,10 @@ impl ProcessMount {
         }
     }
 
-    fn confirm_unmounted(mountpoint: &Path, mount_id: Option<u64>) -> io::Result<()> {
+    fn confirm_unmounted(mountpoint: &Path, own: Option<&OwnMount>) -> io::Result<()> {
+        // It can be at another path, for example after a parent was renamed.
         require_mount_absent(mounted(mountpoint), || {
-            Ok(mount_id.map(mount_id_present).transpose()?.unwrap_or(false))
+            own.map_or(Ok(false), OwnMount::is_present)
         })
     }
 }
@@ -131,7 +132,7 @@ impl MountSession for ProcessMount {
                 )));
             }
             if let Some(mount) = mounted(mountpoint)? {
-                self.mount_id = Some(mount.id);
+                self.own_mount = Some(OwnMount::new(mount.clone(), mountpoint));
                 return Ok(LinuxTree {
                     mountpoint: mountpoint.to_path_buf(),
                     mount,
@@ -192,8 +193,8 @@ impl MountSession for ProcessMount {
                     return Err(error);
                 }
             };
-            Self::confirm_unmounted(mountpoint, self.mount_id)?;
-            if self.mount_id.is_some() && (already_exited?.is_some() || !status.success()) {
+            Self::confirm_unmounted(mountpoint, self.own_mount.as_ref())?;
+            if self.own_mount.is_some() && (already_exited?.is_some() || !status.success()) {
                 return Err(io::Error::other(format!(
                     "verification mount exited unexpectedly: {status}"
                 )));
@@ -203,20 +204,8 @@ impl MountSession for ProcessMount {
     }
 
     fn detach(&mut self, mountpoint: &Path) -> io::Result<()> {
-        // Before readiness, the fresh private mountpoint is the only identity available.
-        if let Some(mount) = mounted(mountpoint)? {
-            if self.mount_id.is_some_and(|id| id != mount.id) {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "refusing to detach a replaced mount",
-                ));
-            }
-            // granary-fuse's detach falls back to `fusermount3 -u -z` when
-            // `umount2` is refused with EPERM, so an unprivileged publisher
-            // can also detach a `fuse.gran` mount its crashed child left.
-            granary_fuse::detach_unmount(mountpoint).map_err(io::Error::other)?;
-        }
-        Self::confirm_unmounted(mountpoint, self.mount_id)
+        own_mount::detach(self.own_mount.as_ref(), mountpoint)?;
+        Self::confirm_unmounted(mountpoint, self.own_mount.as_ref())
     }
 }
 

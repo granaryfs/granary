@@ -20,6 +20,8 @@ use crate::nix_release::preflight::PublicationReceipt;
 #[cfg(target_os = "linux")]
 mod linux_tree;
 #[cfg(target_os = "linux")]
+mod own_mount;
+#[cfg(target_os = "linux")]
 mod process;
 mod walk;
 
@@ -33,9 +35,9 @@ const WALK_TOTAL: Duration = Duration::from_mins(15);
 #[cfg(any(target_os = "linux", test))]
 fn require_mount_absent(
     at_path: io::Result<Option<crate::Mount>>,
-    tracked_id_present: impl FnOnce() -> io::Result<bool>,
+    present_elsewhere: impl FnOnce() -> io::Result<bool>,
 ) -> io::Result<()> {
-    if at_path?.is_some() || tracked_id_present()? {
+    if at_path?.is_some() || present_elsewhere()? {
         return Err(io::Error::other("GranaryFS FUSE mount is still present"));
     }
     Ok(())
