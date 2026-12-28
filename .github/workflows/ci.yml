@@ -230,10 +230,18 @@ jobs:
         if: ${{ !cancelled() && steps.workspace-guard.outcome == 'success' }}
         timeout-minutes: 25
       # release profile kept deliberately: CI's only release-profile compile
-      # (exercises overflow-checks = true)
-      - run: cargo build --release --target x86_64-unknown-linux-musl -p granary-cli -p granary-client -p granary-server
+      # (exercises overflow-checks = true). The script builds granary-cli,
+      # granary-client and granary-server, packs gran with the client files and
+      # checks the archive. Making two builds and comparing them is run by hand
+      # (packaging/check-reproducible-client-archive.sh).
+      - name: build the static programs and the client archive
+        id: client-archive
         if: ${{ !cancelled() && steps.workspace-guard.outcome == 'success' }}
         timeout-minutes: 25
+        run: |
+          mkdir "$RUNNER_TEMP/client-archive"
+          cd "$RUNNER_TEMP/client-archive"
+          sh "$GITHUB_WORKSPACE/packaging/build-client-archive.sh"
       - name: assert static
         if: ${{ !cancelled() && steps.workspace-guard.outcome == 'success' }}
         timeout-minutes: 25
@@ -244,6 +252,15 @@ jobs:
           file target/x86_64-unknown-linux-musl/release/granary-server | grep -Eq "statically linked|static-pie linked"
         # NOTE: the server binary carries granary-net (rustls + aws-lc-rs),
         # so this step is the static-link exercise of aws-lc-on-musl.
+      # For the runs on machines with older kernels, which CI does not have.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() && steps.client-archive.outcome == 'success' }}
+        timeout-minutes: 5
+        with:
+          name: granary-client-x86_64-linux
+          path: ${{ runner.temp }}/client-archive/
+          if-no-files-found: error
+          retention-days: 7
   # Two legs, because the single nextest run set the time to green. Leg 1
   # also runs the xtask contract and metrics rows; leg 2 the licence gate
   # and doctests.
@@ -645,6 +662,7 @@ jobs:
       # runner is the private exporter cannot protect a public contributor's pull request.
       - run: python3 -I scripts/check-citations.py --output
       - run: python3 -I packaging/test-descriptions.py -v
+      - run: python3 -I packaging/test-client-archive.py -v
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with: { tool: "cargo-deny@0.20.2,cargo-shear@1.13.3" }
       - run: cargo deny check

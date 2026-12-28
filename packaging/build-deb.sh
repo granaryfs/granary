@@ -16,6 +16,8 @@ dpkg --validate-version "$version"
 output_dir=$(pwd -P)
 source_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
 cd "$source_dir"
+# shellcheck source=reproducible.sh
+. "$source_dir/packaging/reproducible.sh"
 
 arch=$(dpkg --print-architecture)
 rustc_version=$(rustc -vV)
@@ -28,85 +30,7 @@ case "$arch:$rust_host" in
         ;;
 esac
 
-# Rebuilding a commit must give the same bytes, so the package carries the
-# commit time rather than the build time. A caller may supply its own
-# SOURCE_DATE_EPOCH, as https://reproducible-builds.org/specs/source-date-epoch/
-# describes.
-if [ -z "${SOURCE_DATE_EPOCH:-}" ]; then
-    SOURCE_DATE_EPOCH=$(git -C "$source_dir" log -1 --format=%ct) || {
-        printf 'Set SOURCE_DATE_EPOCH when building outside a git checkout.\n' >&2
-        exit 2
-    }
-fi
-case "$SOURCE_DATE_EPOCH" in
-    '' | *[!0-9]*)
-        printf 'SOURCE_DATE_EPOCH must be a whole number of seconds, not %s.\n' "$SOURCE_DATE_EPOCH" >&2
-        exit 2
-        ;;
-esac
-export SOURCE_DATE_EPOCH
-
-# Panic locations name registry sources under CARGO_HOME, standard library
-# sources and generated code under the target directory, so map those
-# build-machine paths to fixed names.
-# Caller flags would change the binaries, so the build refuses them.
-if [ -n "${RUSTFLAGS:-}${CARGO_ENCODED_RUSTFLAGS:-}" ]; then
-    printf 'Unset RUSTFLAGS and CARGO_ENCODED_RUSTFLAGS: the package build sets its own compiler flags.\n' >&2
-    exit 2
-fi
-# With the rust-src component installed, rustc names inlined standard library
-# code by its sysroot path, so map that back to the /rustc/<commit> name the
-# standard library is built with. Without it there is nothing to map, and a
-# distribution's rustc may not know its commit.
-rust_src="$(rustc --print sysroot)/lib/rustlib/src/rust"
-rust_commit=
-if [ -d "$rust_src" ]; then
-    rust_commit=$(printf '%s\n' "$rustc_version" | sed -n 's/^commit-hash: //p')
-    case "$rust_commit" in
-        '' | unknown)
-            printf 'Could not read the Rust toolchain commit from rustc -vV.\n' >&2
-            exit 2
-            ;;
-    esac
-fi
-
-# Resolve a directory, relative to the source tree, to its absolute physical
-# path, creating it if needed, so that the compiler flags below name the same
-# paths that cargo and rustc see. This runs after every check above, so a
-# refused build creates nothing.
-physical_dir() {
-    mkdir -p -- "$1" && CDPATH='' cd -- "$1" && pwd -P
-}
-build_dir=$(physical_dir "${CARGO_TARGET_DIR:-target}")
-cargo_home=$(physical_dir "${CARGO_HOME:-${HOME:?}/.cargo}")
-CARGO_HOME=$cargo_home
-export CARGO_HOME
-# rustc applies the last matching prefix, and these directories may nest, as
-# a target directory or Cargo home inside the source tree does. A directory's
-# path is shorter than the path of any directory inside it, so order the rules
-# from the shortest prefix to the longest.
-set -- "$source_dir=/granary" "$cargo_home=/cargo" "$build_dir=/target"
-if [ -n "$rust_commit" ]; then set -- "$rust_src=/rustc/$rust_commit" "$@"; fi
-flag_separator=$(printf '\037')
-CARGO_ENCODED_RUSTFLAGS=$(
-    for rule in "$@"; do
-        prefix=${rule%=*}
-        printf '%s %s\n' "${#prefix}" "$rule"
-    done | sort -n -k 1,1 | sed 's/^[0-9]* /--remap-path-prefix=/' | tr '\n' "$flag_separator"
-)
-CARGO_ENCODED_RUSTFLAGS=${CARGO_ENCODED_RUSTFLAGS%"$flag_separator"}
-# The shell sees only the last command's status in a pipeline, so check that
-# every rule came through whole.
-for rule in "$@"; do
-    case "$flag_separator$CARGO_ENCODED_RUSTFLAGS$flag_separator" in
-        *"$flag_separator--remap-path-prefix=$rule$flag_separator"*) ;;
-        *)
-            printf 'Could not build the compiler flag that maps %s.\n' "$rule" >&2
-            exit 1
-            ;;
-    esac
-done
-export CARGO_ENCODED_RUSTFLAGS
+prepare_reproducible_build "$source_dir" "$rustc_version"
 
 staging=
 archive=

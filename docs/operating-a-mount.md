@@ -1213,7 +1213,7 @@ the original attachment target in the same mount namespace; moved or renamed
 mounts have no endpoint relocation. Use the daemon's signal or service status
 when a moved mount's shutdown outcome matters.
 
-**Control runtime provisioning.** Non-root endpoints live beneath
+<a id="control-runtime-provisioning"></a>**Control runtime provisioning.** Non-root endpoints live beneath
 `/run/user/<uid>/granary-umount`, with an already-provisioned owner-owned 0700
 runtime parent. Root uses `/run/granary-umount`. No environment path or `/tmp`
 fallback is used. Missing or insecure provisioning refuses a new attachment.
@@ -1883,18 +1883,213 @@ waits for the mount today — poll, as above, in the consumer's own `ExecStartPr
 The poll and the read after it can take more than 95 seconds, and systemd stops a
 start after 90 seconds by default, so raise the consumer's `TimeoutStartSec=`.
 
+## Install the static client archive
+
+`granary-client-x86_64-linux.tar.gz` holds a static `gran` for x86_64 Linux. It
+needs no C library or other shared library from the system, so it also starts
+where the Debian package cannot be installed. There is no published archive
+yet. [`packaging/README.md`](../packaging/README.md#build-the-static-client-archive)
+says how to build one.
+
+| File | Use |
+| --- | --- |
+| `gran` | the client |
+| `gran-mount@.service` | [the systemd unit](#the-systemd-unit) |
+| `gran-mount-systemd-219.conf` | [the drop-in for systemd 219](#rhel-7-systemd-219) |
+| `operating-a-mount.md` | this guide |
+| `LICENSE-APACHE` | the license of GranaryFS |
+| `THIRD-PARTY-NOTICES` | the licenses of the packages named in the linker command of `gran` |
+
+The archive does not contain `granary-server`. In the copy of this guide in the
+archive, links to other guides do not work. Those guides are in `docs/` in the
+repository.
+
+### FUSE support
+
+The archive brings no FUSE support. That comes from the system:
+
+- **Every mount** needs a kernel with FUSE and the device `/dev/fuse`. If this
+  command prints nothing, FUSE is not available yet:
+
+  ```sh
+  grep -w fuse /proc/filesystems
+  ```
+
+  Then try `sudo modprobe fuse`. If the module cannot be loaded, the system's
+  administrator must first make FUSE available. No volume can be mounted before
+  that.
+- **A mount by root**, which includes the systemd unit, needs nothing else.
+- **A mount by another user** also needs a FUSE mount helper that belongs to
+  root and has the set-user-ID bit, because the kernel lets only root mount and
+  unmount directly. `gran` looks for `fusermount3` first, from the package
+  `fuse3`, and then for `fusermount`, which older systems have in the package
+  `fuse`. Either one is enough. With neither, `gran mount` ends with
+  `No such file or directory`. The user also needs the private folder
+  `/run/user/<uid>`. See
+  [Control runtime provisioning](#control-runtime-provisioning).
+
+`gran cat`, `gran publish` and other commands that do not mount need no FUSE.
+
+### Which systemd the unit needs
+
+`Type=exec` and the variable `CACHE_DIRECTORY` are new in systemd 240, and
+`CacheDirectory=` and `RuntimeDirectoryPreserve=` in systemd 235. A distribution
+can add them to an older version: the unit also worked in a test with systemd
+239 on Linux 4.18. `systemctl --version` prints the version.
+
+**On RHEL 7**, which has systemd 219, the unit starts only with the drop-in
+`gran-mount-systemd-219.conf`. [RHEL 7 (systemd 219)](#rhel-7-systemd-219) says
+what it does and lists the tested systems.
+
+### Install
+
+Use `install` for these steps, not `cp` or `mv`. On a system that enforces
+SELinux, systemd refuses to start a program with a wrong label. A moved file
+keeps the label of the folder it came from, and `cp` over an existing file
+keeps the label of that file, also a wrong one.
+
+Use either the Debian package or this archive on one system, and remove the
+package first, because both install `/usr/share/doc/granary/LICENSE-APACHE`.
+
+1. Check the download. **Stop here if the check does not print `OK`.**
+
+   ```sh
+   sha256sum -c granary-client-x86_64-linux.tar.gz.sha256
+   ```
+
+2. Unpack it.
+
+   ```sh
+   tar -xzf granary-client-x86_64-linux.tar.gz
+   cd granary-client-x86_64-linux
+   ```
+
+3. Install the program and the documents, and check that the installed program
+   runs.
+
+   ```sh
+   sudo install -m 0755 gran /usr/local/bin/gran
+   sudo install -d -m 0755 /usr/share/doc/granary
+   sudo install -m 0644 operating-a-mount.md LICENSE-APACHE THIRD-PARTY-NOTICES /usr/share/doc/granary/
+   /usr/local/bin/gran --version
+   ```
+
+4. To mount with systemd, install the unit.
+
+   ```sh
+   sudo install -m 0644 gran-mount@.service /etc/systemd/system/gran-mount@.service
+   ```
+
+   Only on systemd 219, also install the drop-in.
+
+   ```sh
+   sudo install -D -m 0644 gran-mount-systemd-219.conf /etc/systemd/system/gran-mount@.service.d/10-systemd-219.conf
+   ```
+
+   Let systemd read them. Skip `restorecon` on a host without SELinux.
+
+   ```sh
+   sudo restorecon -R /etc/systemd/system/gran-mount@.service*
+   sudo systemctl daemon-reload
+   ```
+
+Then configure a volume as [the next section](#the-systemd-unit) describes, or
+mount it by hand.
+
+### Upgrade
+
+A running mount keeps the program it was started with, so stop every mount
+before you replace a file. Read
+[Stopping a writable mount](#stopping-a-writable-mount) before you stop one that
+may hold unpublished work. Keep the old archive in case you want to go back.
+
+1. Note the units that run and every GranaryFS mountpoint. The second command
+   can also list FUSE mounts of other programs. A GranaryFS mount has the type
+   `fuse` or `fuse.gran`, and the source `gran` or a name like
+   `example.com/tools`.
+
+   ```sh
+   systemctl list-units --plain --no-legend 'gran-mount@*'
+   findmnt -rn -o TARGET,SOURCE,FSTYPE -t fuse,fuse.gran
+   ```
+
+2. Stop the units. Stop each mount that was started by hand with
+   `gran umount <mountpoint>`, as the user who started it.
+
+   ```sh
+   sudo systemctl stop 'gran-mount@*'
+   ```
+
+3. Check the whole mount table and the processes.
+
+   ```sh
+   findmnt -rn -o TARGET,SOURCE,FSTYPE
+   pgrep -ax gran
+   ```
+
+   Go on only when the first command prints the table without an error, no line
+   of it is a GranaryFS mount, and the second command prints nothing. A mount can
+   still be listed after its process has ended, also at another path if it was
+   moved. Follow
+   [Recovering a wedged mount](#recovering-a-wedged-mount) for it first.
+4. In an empty folder, follow all steps of [Install](#install) with the new
+   archive. They replace the files and, if you installed the unit, reload
+   systemd.
+5. Start each unit that you noted: `sudo systemctl start gran-mount@<volume>`.
+   Start the other mounts again by hand.
+
+The configuration in `/etc/granary` and the caches stay as they are. To go back,
+repeat the upgrade with the archive you kept.
+
+### Remove
+
+1. Follow steps 1 to 3 of [Upgrade](#upgrade), so that no mount is left. For
+   each unit that starts at boot, also run:
+
+   ```sh
+   sudo systemctl disable gran-mount@<volume>
+   ```
+
+2. If you installed the unit, remove it and let systemd forget it. `rm -f` prints
+   nothing where the drop-in for systemd 219 was not installed.
+
+   ```sh
+   sudo rm /etc/systemd/system/gran-mount@.service
+   sudo rm -f /etc/systemd/system/gran-mount@.service.d/10-systemd-219.conf
+   sudo systemctl daemon-reload
+   ```
+
+3. Remove the program, the documents and their folder. `rmdir` leaves the folder
+   if it holds files of another package.
+
+   ```sh
+   sudo rm /usr/local/bin/gran
+   sudo rm /usr/share/doc/granary/operating-a-mount.md /usr/share/doc/granary/LICENSE-APACHE /usr/share/doc/granary/THIRD-PARTY-NOTICES
+   sudo rmdir /usr/share/doc/granary
+   ```
+
+This leaves your own files: the configuration in `/etc/granary`, your own unit
+drop-ins in `/etc/systemd/system`, the caches in `/var/cache/granary` and the
+stores of writable mounts. A store can hold work that was never published. A
+cache holds the saved minimum versions, which protect against replay of an old
+version. Keep both if you may mount the volume again.
+
 ## The systemd unit
 
 `packaging/gran-mount@.service` is a template: one file serves many volumes, one
 instance per mount. **The instance name IS the volume name**, so the unit, its
 cache and its configuration cannot disagree about which volume they are for.
 
-Install:
+Install. After an installation from the [static client archive](#install-the-static-client-archive),
+step 1 is done, and step 3 only if you installed the unit. The unit does not
+start on every systemd: see
+[Which systemd the unit needs](#which-systemd-the-unit-needs).
 
-1. Put the binary at **`/usr/local/bin/gran`** — and use `install` or `cp`, never
-   `mv` from a temporary directory. On an SELinux-enforcing host systemd will only
-   execute an appropriately labelled file; `/usr/local/bin` is `bin_t` by policy,
-   but a `mv` PRESERVES the source's label and the unit then fails `203/EXEC`.
+1. Put the binary at **`/usr/local/bin/gran`** — and use `install`, never
+   `cp` or `mv`. On an SELinux-enforcing host systemd will only execute an
+   appropriately labelled file; `/usr/local/bin` is `bin_t` by policy, but a `mv`
+   PRESERVES the source's label, a `cp` over an existing file keeps that file's
+   label, also a wrong one, and the unit then fails `203/EXEC`.
    Relocating the binary is a drop-in (`ExecStart=` to clear, then `ExecStart=…`).
 2. Write `/etc/granary/mounts/<volume>.env`. The four lines `stack.sh start`
    emits are already the right shape; add `GRAN_MOUNTPOINT=` and, only if the mount
@@ -2004,7 +2199,9 @@ systemctl enable gran-mount@tools.service
 systemctl start gran-mount@tools.service
 ```
 
-Skip `restorecon` on a host without SELinux.
+Skip `restorecon` on a host without SELinux. If you installed the drop-in from
+the [static client archive](#install-the-static-client-archive), only the last
+two commands are left.
 
 Use the readiness probe above. systemd 219 ignores `Type=exec`, so
 `start` can return 0 even when systemd could not run `gran`.

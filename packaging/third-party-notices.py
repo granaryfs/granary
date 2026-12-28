@@ -1,0 +1,219 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
+# SPDX-License-Identifier: Apache-2.0
+"""Write the third-party notices for the static gran of one build.
+
+  python3 -I packaging/third-party-notices.py BUILD_OUTPUT > THIRD-PARTY-NOTICES
+
+BUILD_OUTPUT is what `cargo build --message-format=json-render-diagnostics`
+printed on standard output with the compiler flag --print=link-args. It holds
+the linker command of gran. The notices list the packages named in that command
+and not what the manifests declare: a declared crate that no code uses is
+absent, and a feature that another package in the same build turns on is
+included.
+
+The license texts come from the sources of each package: the Cargo registry,
+and the rust-src component of the toolchain for the Rust standard library and
+LLVM's libunwind. The toolchain has no license text for the musl C library it
+links, so packaging/ holds one. An input without a known text is refused.
+
+The startup objects in the linker command need no notice: musl's license
+exempts its own, and those from GCC carry the GCC Runtime Library Exception.
+"""
+
+from dataclasses import dataclass
+import json
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+import tomllib
+
+PACKAGING = Path(__file__).resolve().parent
+TARGET = "x86_64-unknown-linux-musl"
+# The musl release that the pinned toolchain links.
+MUSL_VERSION = "1.2.5"
+# A license name without an extension or with a text ending. The two names with
+# other dots in them are those that linked crates use.
+LICENSE_FILE = re.compile(
+    r"((un)?licen[cs]e|copying|copyright|notice)([-_][a-z0-9_-]+|-apache-2\.0_with_llvm-exception|\.bsd-3-clause)?"
+    r"(\.(txt|md))?", re.IGNORECASE)
+# zstd is offered under the BSD license or GPL-2.0. GranaryFS uses it under the
+# BSD license, so the archive does not carry the GPL text.
+UNUSED_TEXTS = {("zstd-sys", "zstd/COPYING")}
+# Crates built from the Rust repository itself. They share its license texts.
+RUST_CRATES = {
+    "alloc", "compiler_builtins", "core", "panic_abort", "panic_unwind", "std", "std_detect", "unwind",
+    "rustc_std_workspace_alloc", "rustc_std_workspace_core", "rustc_std_workspace_std",
+}
+
+
+@dataclass(frozen=True, order=True)
+class Package:
+    """A linked third-party package with its license expression and license texts."""
+
+    name: str
+    version: str
+    license: str
+    texts: tuple[str, ...]
+
+
+def read_text(directory, file, name):
+    """Read a license text of the named package, with Unix line endings and without blank lines at its ends.
+
+    The file is a path below the directory. Refuses an empty text.
+    """
+    text = "\n".join((directory / file).read_text(encoding="utf-8").splitlines()).strip("\n")
+    if not text.strip():
+        raise ValueError(f"{name}: the license text {file} is empty")
+    return text
+
+
+def find_texts(directory, name, skip=()):
+    """Return the license texts below a package's directory, in path order.
+
+    Entries of skip are directories to leave out. Refuses a package without a text.
+    """
+    texts = []
+    for path in sorted(directory.rglob("*")):
+        relative = path.relative_to(directory)
+        if (LICENSE_FILE.fullmatch(path.name) and path.is_file() and relative.parts[0] not in skip
+                and (name, relative.as_posix()) not in UNUSED_TEXTS):
+            texts.append(read_text(directory, relative, name))
+    if not texts:
+        raise ValueError(f"{name}: no license text in {directory}")
+    return tuple(dict.fromkeys(texts))
+
+
+def read_package(directory):
+    """Read a package from the directory of its published sources."""
+    package = tomllib.loads((directory / "Cargo.toml").read_text(encoding="utf-8"))["package"]
+    name = package["name"]
+    if "license" not in package:
+        raise ValueError(f"{name}: its manifest names no license")
+    return Package(name, package["version"], package["license"], find_texts(directory, name))
+
+
+def read_build_output(path):
+    """Return the linker arguments for gran and cargo's messages about the artifacts it built."""
+    commands, artifacts = [], []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        # Cargo starts each of its messages with a brace. The compiler prints
+        # the linker commands between them.
+        if line.startswith("{"):
+            message = json.loads(line)
+            if message["reason"] == "compiler-artifact":
+                artifacts.append(message)
+            continue
+        arguments = shlex.split(line)
+        if "-o" in arguments and re.fullmatch(r"gran-[0-9a-f]{16}", Path(arguments[arguments.index("-o") + 1]).name):
+            commands.append(arguments)
+    if len(commands) != 1:
+        raise ValueError(f"{path}: found {len(commands)} linker commands for gran, expected one")
+    return commands[0], artifacts
+
+
+def read_native_library(name, rustlib):
+    """Read the package behind a system library that the toolchain supplies for the target."""
+    if name == "unwind":
+        directory = rustlib / "src/rust/src/llvm-project/libunwind"
+        return Package("LLVM libunwind", f"(from Rust {rust_version(rustlib)})", "Apache-2.0 WITH LLVM-exception",
+                       find_texts(directory, "LLVM libunwind"))
+    if name == "c":
+        library = rustlib / TARGET / "lib/self-contained/libc.a"
+        if MUSL_VERSION.encode() + b"\0" not in library.read_bytes():
+            raise ValueError(f"{library} is not musl {MUSL_VERSION}: update MUSL_VERSION and packaging/LICENSE-musl-*")
+        return Package("musl", MUSL_VERSION, "MIT", (read_text(PACKAGING, f"LICENSE-musl-{MUSL_VERSION}", "musl"),))
+    raise ValueError(f"gran links the native library {name}, which has no notice")
+
+
+def rust_version(rustlib):
+    """Return the version of the toolchain that owns a lib/rustlib directory."""
+    output = subprocess.run([rustlib.parents[1] / "bin/rustc", "--version"], check=True, capture_output=True, text=True)
+    return output.stdout.split()[1]
+
+
+def read_library_crate(name, rustlib):
+    """Read the package behind a crate of the standard library for the target."""
+    library = rustlib / "src/rust/library"
+    if name in RUST_CRATES:
+        # The Unicode tables in core have their own license, which rust-src lacks.
+        package = "Rust standard library"
+        unicode = read_text(rustlib.parents[1] / "share/doc/rust/licenses", "Unicode-3.0.txt", package)
+        return Package(package, rust_version(rustlib), "(Apache-2.0 OR MIT) AND Unicode-3.0",
+                       (*find_texts(library, package, skip=("vendor",)), unicode))
+    found = [path for path in (library / "vendor").iterdir()
+             if re.fullmatch(re.escape(name).replace("_", "[-_]") + r"-[0-9].*", path.name)]
+    if len(found) != 1:
+        raise ValueError(f"{name}: found {len(found)} sources in {library / 'vendor'}, expected one")
+    return read_package(found[0])
+
+
+def linked_packages(build_output):
+    """Return the third-party packages that the linker command for gran names, sorted."""
+    arguments, artifacts = read_build_output(build_output)
+    built = {filename: message for message in artifacts for filename in message["filenames"]}
+    crates = [Path(argument) for argument in arguments if argument.endswith(".rlib")]
+    toolchain = [crate for crate in crates if crate.parent.parts[-4:] == ("lib", "rustlib", TARGET, "lib")]
+    if not toolchain:
+        raise ValueError("the linker command for gran names no crate of the standard library")
+    rustlib = toolchain[0].parents[2]
+    packages = set()
+    for crate in crates:
+        name = re.fullmatch(r"lib(.+)-[0-9a-f]{16}\.rlib", crate.name)
+        if name is None:
+            raise ValueError(f"{crate}: unreadable crate file name")
+        if crate in toolchain:
+            packages.add(read_library_crate(name[1], rustlib))
+            continue
+        # Cargo reports a package named on its command line by the copy
+        # without a hash that it puts above deps/.
+        message = built.get(str(crate)) or built.get(str(crate.parents[1] / f"lib{name[1]}.rlib"))
+        if message is None:
+            raise ValueError(f"{crate}: cargo reported no package for this crate")
+        # The only path dependencies are the crates of this repository.
+        if not message["package_id"].startswith("path+file://"):
+            packages.add(read_package(Path(message["manifest_path"]).parent))
+    for argument in arguments:
+        if argument.startswith("-l"):
+            packages.add(read_native_library(argument.removeprefix("-l"), rustlib))
+        elif argument.endswith((".a", ".so")):
+            raise ValueError(f"gran links {argument}, which has no notice")
+    return sorted(packages)
+
+
+def format_notices(packages):
+    """Format the package list and each distinct license text once."""
+    numbers = {}
+    listing = []
+    for package in packages:
+        used = [str(numbers.setdefault(text, len(numbers) + 1)) for text in package.texts]
+        listing.append(f"{package.name} {package.version}\n  License: {package.license}\n  Texts: {', '.join(used)}\n")
+    parts = [
+        "Third-party notices for the static gran client\n\n"
+        "The packages below are the packages named in the linker command of gran,\n"
+        "except those of GranaryFS itself, which is under the Apache License 2.0, in\n"
+        "LICENSE-APACHE. Each entry gives the package's license and the numbers of\n"
+        "the license texts that its sources carry. The texts follow the list.\n",
+        *listing,
+    ]
+    parts.extend(f"{'=' * 72}\nText {number}\n{'=' * 72}\n\n{text}\n" for text, number in numbers.items())
+    return "\n".join(parts)
+
+
+def main(arguments):
+    if len(arguments) != 1:
+        print(f"Usage: python3 -I {Path(__file__).name} BUILD_OUTPUT", file=sys.stderr)
+        return 2
+    try:
+        notices = format_notices(linked_packages(Path(arguments[0])))
+    except (OSError, ValueError, KeyError) as error:
+        print(f"Could not write the third-party notices: {error}", file=sys.stderr)
+        return 1
+    sys.stdout.buffer.write(notices.encode())
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

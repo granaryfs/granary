@@ -1,0 +1,523 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
+# SPDX-License-Identifier: Apache-2.0
+
+"""Check the static client archive build, its checker and its third-party notices."""
+
+import gzip
+import io
+import json
+import os
+from pathlib import Path
+import shlex
+import shutil
+import struct
+import subprocess
+import tarfile
+import tempfile
+import time
+import unittest
+from runpy import run_path
+from unittest import mock
+
+PACKAGING = Path(__file__).resolve().parent
+CHECKER = run_path(str(PACKAGING / "check-client-archive.py"))
+NOTICES = CHECKER["NOTICES"]
+DEBIAN = run_path(str(PACKAGING / "test-descriptions.py"))
+TARGET = NOTICES["TARGET"]
+ARCHIVE = "granary-client-x86_64-linux.tar.gz"
+TOP = "granary-client-x86_64-linux"
+HASH = "0123456789abcdef"
+EPOCH = 1700000000
+GNU_TOOLS = DEBIAN["GNU_TOOLS"] and all(DEBIAN["is_gnu"](tool) for tool in ("tar", "install", "mv"))
+NEEDS_GNU_TOOLS = "build-client-archive.sh needs GNU coreutils, find and tar, which this host does not have"
+
+
+def write(path, content):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(content if isinstance(content, bytes) else content.encode())
+    return path
+
+
+def elf_program(machine=62, interpreter=False, library=False):
+    """Return a minimal ELF64 file, for x86-64 unless another machine is given."""
+    count = 1 + interpreter + library
+    start = 64 + 56 * count
+    names = b"\0/lib/ld.so\0libc.so.6\0"
+    # The strings, then DT_STRTAB, DT_STRSZ, DT_NEEDED and DT_NULL.
+    data = names.ljust(32, b"\0") + struct.pack("<8Q", 5, start, 10, len(names), 1, names.index(b"libc"), 0, 0)
+    segments = [(1, 0, start + len(data))]
+    if interpreter:
+        segments.append((3, start + 1, len(b"/lib/ld.so\0")))
+    if library:
+        segments.append((2, start + 32, 64))
+    header = b"\x7fELF\x02\x01\x01".ljust(16, b"\0") + struct.pack(
+        "<HHIQQQIHHHHHH", 3, machine, 1, start, 64, 0, 0, 64, 56, count, 64, 0, 0)
+    table = b"".join(struct.pack("<IIQQQQQQ", kind, 5, offset, offset, offset, size, size, 1)
+                     for kind, offset, size in segments)
+    return header + table + data
+
+
+class Build:
+    """A stand-in toolchain, crate sources and the output of a build that links gran."""
+
+    def __init__(self, scratch):
+        self.scratch = scratch
+        self.deps = scratch / "target" / TARGET / "release/deps"
+        self.sysroot = scratch / "toolchain"
+        self.rustlib = self.sysroot / "lib/rustlib"
+        self.gran = self.deps.parent / "gran"
+        library = self.rustlib / "src/rust/library"
+        write(library / "backtrace/LICENSE-MIT", "Rust MIT text\n")
+        write(library / "vendor/unlinked-1.0.0/LICENSE", "unlinked library text\n")
+        self.add_sources(library / "vendor/rustc-demangle-0.1.27", "rustc-demangle", "0.1.27", "demangle text\n")
+        write(self.rustlib / "src/rust/src/llvm-project/libunwind/LICENSE.TXT", "libunwind text\n")
+        write(self.sysroot / "share/doc/rust/licenses/Unicode-3.0.txt", "Unicode text\n")
+        write(self.rustlib / TARGET / "lib/self-contained/libc.a", b"musl 1.2.5\0")
+        write(self.sysroot / "bin/rustc", "#!/bin/sh\necho 'rustc 1.97.1 (stand-in)'\n").chmod(0o755)
+        self.artifacts = []
+        self.linked = [self.rustlib / TARGET / f"lib/lib{name}-{HASH}.rlib" for name in ("std", "core", "rustc_demangle")]
+        self.native = ["-lunwind", "-lc"]
+        self.add_crate("demo-crate", "1.2.3", "demo text\r\n")
+        self.add_crate("unused", "4.0.0", "unused text\n", linked=False)
+        # Cargo names a package from its command line without the hash.
+        self.add_artifact("granary_client", "path+file:///granary/crates/granary-client#0.0.1", "/granary/Cargo.toml",
+                          self.deps.parent / "libgranary_client.rlib")
+        self.linked.append(self.deps / f"libgranary_client-{HASH}.rlib")
+
+    def add_sources(self, directory, name, version, text):
+        write(directory / "Cargo.toml", f'[package]\nname = "{name}"\nversion = "{version}"\nlicense = "MIT"\n')
+        if text is not None:
+            write(directory / "LICENSE", text)
+
+    def add_artifact(self, name, package_id, manifest, filename):
+        self.artifacts.append({
+            "reason": "compiler-artifact", "package_id": package_id, "manifest_path": str(manifest),
+            "target": {"name": name}, "filenames": [str(filename)], "executable": None,
+        })
+
+    def add_crate(self, name, version, text, linked=True):
+        directory = self.scratch / "cargo-home/registry/src/index" / f"{name}-{version}"
+        self.add_sources(directory, name, version, text)
+        crate = self.deps / f"lib{name.replace('-', '_')}-{HASH}.rlib"
+        self.add_artifact(name.replace("-", "_"), f"registry+index#{name}@{version}", directory / "Cargo.toml", crate)
+        if linked:
+            self.linked.append(crate)
+
+    def link_command(self, program, crates):
+        return shlex.join(["PATH=/bin", "cc", *map(str, crates), *self.native, "-o", str(self.deps / f"{program}-{HASH}")])
+
+    def output(self):
+        """Return what cargo prints: its messages, and a linker command for each program."""
+        gran = {"reason": "compiler-artifact", "package_id": "path+file:///granary/crates/granary-cli#0.0.1",
+                "manifest_path": "/granary/Cargo.toml", "target": {"name": "gran"}, "filenames": [str(self.gran)],
+                "executable": str(self.gran)}
+        server_crate = self.deps / f"libunused-{HASH}.rlib"
+        return "\n".join([
+            *map(json.dumps, self.artifacts),
+            self.link_command("granary_server", [*self.linked, server_crate]),
+            self.link_command("gran", self.linked),
+            json.dumps(gran), json.dumps({"reason": "build-finished", "success": True}), "",
+        ])
+
+    def write_output(self):
+        return write(self.scratch / "build-output", self.output())
+
+
+class ScratchTest(unittest.TestCase):
+    def scratch(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        return Path(directory.name).resolve()
+
+
+class ThirdPartyNoticesTests(ScratchTest):
+    def packages(self, build):
+        return {(package.name, package.version) for package in NOTICES["linked_packages"](build.write_output())}
+
+    def test_notices_list_exactly_what_the_linker_command_for_gran_names(self):
+        self.assertEqual(self.packages(Build(self.scratch())), {
+            ("LLVM libunwind", "(from Rust 1.97.1)"), ("Rust standard library", "1.97.1"), ("demo-crate", "1.2.3"),
+            ("musl", "1.2.5"), ("rustc-demangle", "0.1.27"),
+        })
+
+    def test_each_text_appears_once_under_its_number(self):
+        build = Build(self.scratch())
+        build.add_crate("second", "2.0.0", "demo text\n")
+        notices = NOTICES["format_notices"](NOTICES["linked_packages"](build.write_output()))
+        self.assertEqual(notices.count("demo text"), 1)
+        number = notices.split("demo-crate 1.2.3\n  License: MIT\n  Texts: ")[1].split("\n")[0]
+        self.assertIn(f"second 2.0.0\n  License: MIT\n  Texts: {number}\n", notices)
+        self.assertIn(f"Text {number}\n{'=' * 72}\n\ndemo text\n", notices)
+        self.assertNotIn("\r", notices)
+
+    def test_nested_texts_are_included_and_the_unused_zstd_text_is_not(self):
+        build = Build(self.scratch())
+        build.add_crate("zstd-sys", "2.1.2", "binding text\n")
+        sources = build.scratch / "cargo-home/registry/src/index/zstd-sys-2.1.2/zstd"
+        write(sources / "LICENSE", "zstd BSD text\n")
+        write(sources / "COPYING", "zstd GPL text\n")
+        notices = NOTICES["format_notices"](NOTICES["linked_packages"](build.write_output()))
+        self.assertIn("zstd BSD text", notices)
+        self.assertNotIn("zstd GPL text", notices)
+
+    def test_inputs_without_a_known_notice_are_refused(self):
+        def no_text(build):
+            build.add_crate("bare", "1.0.0", None)
+
+        def only_source_files(build):
+            build.add_crate("bare", "1.0.0", None)
+            sources = build.scratch / "cargo-home/registry/src/index/bare-1.0.0"
+            write(sources / "src/license.rs", "fn main() {}\n")
+            write(sources / "license.html", "<p>\n")
+
+        def empty_text(build):
+            build.add_crate("hollow", "1.0.0", "\r\n \n")
+
+        def empty_unicode_text(build):
+            write(build.rustlib.parents[1] / "share/doc/rust/licenses/Unicode-3.0.txt", "\n")
+
+        def unreported_crate(build):
+            build.linked.append(build.deps / f"libstranger-{HASH}.rlib")
+
+        def unknown_library_crate(build):
+            build.linked.append(build.rustlib / TARGET / f"lib/libstranger-{HASH}.rlib")
+
+        def native_library(build):
+            build.native.append("-lfuse3")
+
+        def static_library(build):
+            build.native.append("/usr/lib/libfuse3.a")
+
+        def other_musl(build):
+            write(build.rustlib / TARGET / "lib/self-contained/libc.a", b"musl 1.2.6\0")
+
+        for change, reason in (
+            (no_text, "bare: no license text"),
+            (only_source_files, "bare: no license text"),
+            (empty_text, "hollow: the license text LICENSE is empty"),
+            (empty_unicode_text, "Rust standard library: the license text Unicode-3.0.txt is empty"),
+            (unreported_crate, "cargo reported no package"),
+            (unknown_library_crate, "stranger: found 0 sources"),
+            (native_library, "native library fuse3"),
+            (static_library, "libfuse3.a, which has no notice"),
+            (other_musl, "is not musl 1.2.5"),
+        ):
+            with self.subTest(change=change.__name__):
+                build = Build(self.scratch())
+                change(build)
+                with self.assertRaisesRegex(ValueError, reason):
+                    self.packages(build)
+
+    def test_an_empty_musl_text_is_refused(self):
+        build = Build(self.scratch())
+        write(build.scratch / "LICENSE-musl-1.2.5", "\n")
+        with (mock.patch.dict(NOTICES["read_native_library"].__globals__, PACKAGING=build.scratch),
+              self.assertRaisesRegex(ValueError, "musl: the license text LICENSE-musl-1.2.5 is empty")):
+            self.packages(build)
+
+    def test_a_build_that_did_not_link_gran_is_refused(self):
+        build = Build(self.scratch())
+        output = write(build.scratch / "build-output", "\n".join(
+            line for line in build.output().splitlines() if f"/gran-{HASH}" not in line))
+        with self.assertRaisesRegex(ValueError, "found 0 linker commands for gran"):
+            NOTICES["linked_packages"](output)
+
+
+@unittest.skipUnless(GNU_TOOLS, NEEDS_GNU_TOOLS)
+class ClientArchiveTests(ScratchTest):
+    def build(self, environment=None, gran=None, source=None, script="build-client-archive.sh", prepare=None,
+              program=None, host="x86_64-unknown-linux-gnu", scratch=None):
+        """Run a real packaging script with stand-ins for cargo and rustc."""
+        build = Build(scratch or self.scratch())
+        if prepare:
+            prepare(build)
+        # The program names a registry crate and a standard library crate.
+        base = write(build.scratch / "gran-base", program or elf_program())
+        gran = gran or ("printf '%s\\n' /cargo/registry/src/index/demo-crate-1.2.3/src/lib.rs "
+                        "/rust/deps/rustc-demangle-0.1.27/src/lib.rs")
+        write(build.scratch / "cargo-output", build.output())
+        # A checker run builds in directories of its own, so the stand-in for
+        # cargo moves the target directory in the output to the one it is given.
+        cargo = f"""test "$1" = build || exit 0
+        printf %s "$CARGO_ENCODED_RUSTFLAGS" > {shlex.quote(str(build.scratch / "rustflags"))}
+        printf '%s ' "$@" > {shlex.quote(str(build.scratch / "cargo-arguments"))}
+        while [ "$1" != --target-dir ]; do shift; done
+        target=$2
+        mkdir -p "$target/{TARGET}/release"
+        {{ cat {shlex.quote(str(base))}; {gran}; }} > "$target/{TARGET}/release/gran"
+        sed "s|{build.scratch}/target/|$target/|g" {shlex.quote(str(build.scratch / "cargo-output"))}"""
+        tools = build.scratch / "bin"
+        for name, command in (("cargo", cargo),
+                              ("rustc", DEBIAN["rustc_stand_in"](build.sysroot).replace("aarch64-unknown-linux-gnu", host))):
+            write(tools / name, f"#!/bin/sh\n{command}\n").chmod(0o755)
+        work = build.scratch / "work"
+        work.mkdir()
+        env = {
+            "PATH": f"{tools}:{os.defpath}", "TMPDIR": str(build.scratch), "SOURCE_DATE_EPOCH": str(EPOCH),
+            "CARGO_TARGET_DIR": str(build.scratch / "target"), "CARGO_HOME": str(build.scratch / "cargo-home"),
+            "RUSTUP_HOME": str(build.scratch / "no-rustup-home"),
+        }
+        env.update(environment or {})
+        result = subprocess.run(["/bin/sh", str((source or PACKAGING.parent) / "packaging" / script)], cwd=work, env=env,
+                                capture_output=True, text=True, timeout=60)
+        return build, work / ARCHIVE, result
+
+    def built(self, **options):
+        build, archive, result = self.build(**options)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return build, archive
+
+    def test_archive_holds_exactly_the_client_files(self):
+        # A new file is added to this list too.
+        expected = [
+            (TOP, True, 0o755),
+            (f"{TOP}/LICENSE-APACHE", False, 0o644),
+            (f"{TOP}/THIRD-PARTY-NOTICES", False, 0o644),
+            (f"{TOP}/gran", False, 0o755),
+            (f"{TOP}/gran-mount-systemd-219.conf", False, 0o644),
+            (f"{TOP}/gran-mount@.service", False, 0o644),
+            (f"{TOP}/operating-a-mount.md", False, 0o644),
+        ]
+
+        def setgid(build):
+            build.scratch.chmod(0o2700)
+
+        # A directory made below a setgid directory inherits the bit.
+        for environment, prepare, epoch in (
+            ({}, None, EPOCH),
+            ({"SOURCE_DATE_EPOCH": "4000000000"}, setgid, 4000000000),
+            ({"TAR_OPTIONS": "--mode=0777"}, None, EPOCH),
+        ):
+            with self.subTest(environment=environment):
+                _, archive = self.built(environment=environment, prepare=prepare)
+                entries = DEBIAN["tar_entries"](gzip.decompress(archive.read_bytes()))
+                self.assertEqual(entries, [(*entry, 0, 0, "root", "root", epoch) for entry in expected])
+                subprocess.run(["sha256sum", "--check", "--quiet", f"{ARCHIVE}.sha256"], cwd=archive.parent, check=True,
+                               timeout=30)
+                self.assertEqual(sorted(path.name for path in archive.parent.iterdir()), [ARCHIVE, f"{ARCHIVE}.sha256"])
+
+    def test_archive_is_dated_at_the_commit_without_an_epoch(self):
+        commit_time = int(subprocess.check_output(
+            ["git", "-C", str(PACKAGING.parent), "log", "-1", "--format=%ct"], text=True, timeout=30))
+        _, archive = self.built(environment={"SOURCE_DATE_EPOCH": ""})
+        self.assertEqual({entry[-1] for entry in DEBIAN["tar_entries"](gzip.decompress(archive.read_bytes()))},
+                         {commit_time})
+
+    def test_gzip_options_of_the_caller_do_not_change_the_archive(self):
+        _, first = self.built()
+        # gzip takes a level or --rsyncable from GZIP. The script's -9 overrides a level.
+        _, second = self.built(environment={"GZIP": "--rsyncable"})
+        self.assertEqual(first.read_bytes(), second.read_bytes())
+
+    def test_rebuild_gives_identical_bytes(self):
+        _, first = self.built()
+        # Let the clock move on so that any build-time date shows up.
+        time.sleep(1.1)
+        _, second = self.built()
+        self.assertEqual(first.read_bytes(), second.read_bytes())
+
+    def test_gran_of_an_earlier_build_is_linked_again(self):
+        # Cargo prints no linker command for a program that is up to date.
+        def earlier_build(build):
+            write(build.deps / f"gran-{HASH}", b"")
+            write(build.deps / f"libdemo_crate-{HASH}.rlib", b"")
+
+        build, _ = self.built(prepare=earlier_build)
+        self.assertEqual([path.name for path in build.deps.iterdir()], [f"libdemo_crate-{HASH}.rlib"])
+
+    def test_cargo_gets_the_static_flag_and_the_ci_packages(self):
+        build, _ = self.built()
+        flags = (build.scratch / "rustflags").read_text(encoding="utf-8").split("\x1f")
+        self.assertEqual(flags[-2:], ["-Ctarget-feature=+crt-static", "--print=link-args"])
+        self.assertEqual(len([flag for flag in flags if flag.startswith("--remap-path-prefix=")]), 4, flags)
+        arguments = (build.scratch / "cargo-arguments").read_text(encoding="utf-8")
+        self.assertIn("-p granary-cli -p granary-client -p granary-server", arguments)
+        self.assertIn(f"--locked --release --target {TARGET} ", arguments)
+
+    def test_other_hosts_and_caller_flags_are_refused(self):
+        for options, reason in (({"host": "aarch64-unknown-linux-gnu"}, "Found aarch64-unknown-linux-gnu"),
+                                ({"environment": {"RUSTFLAGS": "-Ctarget-cpu=native"}}, "Unset RUSTFLAGS")):
+            with self.subTest(options=options):
+                _, archive, result = self.build(**options)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn(reason, result.stderr)
+                self.assertEqual(list(archive.parent.iterdir()), [])
+
+    def test_a_failed_check_leaves_no_archive(self):
+        gran = "printf '%s\\n' /cargo/registry/src/index/stranger-9.0.0/src/lib.rs"
+        _, archive, result = self.build(gran=gran)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("gran contains stranger 9.0.0, which has no notice", result.stderr)
+        self.assertEqual(list(archive.parent.iterdir()), [])
+
+    def repack(self, archive, change):
+        """Rewrite an archive and its checksum after a change to its list of (entry, bytes)."""
+        with tarfile.open(archive, "r:gz") as source:
+            members = [(member, source.extractfile(member).read() if member.isfile() else None) for member in source]
+        change(members)
+        with archive.open("wb") as file, gzip.GzipFile("", "w", fileobj=file, mtime=0) as stream, \
+                tarfile.open(fileobj=stream, mode="w", format=tarfile.USTAR_FORMAT) as target:
+            for member, data in members:
+                target.addfile(member, None if data is None else io.BytesIO(data))
+        self.write_checksum(archive)
+
+    def write_checksum(self, archive):
+        """Write the checksum file that fits the archive."""
+        digest = subprocess.check_output(["sha256sum", ARCHIVE], cwd=archive.parent, timeout=30)
+        write(archive.with_name(f"{ARCHIVE}.sha256"), digest)
+
+    def test_checker_refuses_every_difference(self):
+        def find(members, name):
+            return next(index for index, (member, _) in enumerate(members) if member.name == f"{TOP}/{name}")
+
+        def attribute(name, field, value):
+            return lambda members: setattr(members[find(members, name)][0], field, value)
+
+        def content(name):
+            def change(members):
+                member, data = members[find(members, name)]
+                members[find(members, name)] = (member, data[:-1] + b"X")
+            return change
+
+        def extra(members):
+            member = tarfile.TarInfo(f"{TOP}/granary-server")
+            member.mode, member.uname, member.gname, member.mtime = 0o755, "root", "root", EPOCH
+            members.append((member, b""))
+
+        def link(members):
+            member, _ = members[find(members, "gran")]
+            member.type, member.linkname, member.size = tarfile.SYMTYPE, "/bin/true", 0
+            members[find(members, "gran")] = (member, None)
+
+        cases = {
+            "nothing": (lambda members: None, None),
+            "missing": (lambda members: members.pop(find(members, "gran-mount@.service")),
+                        "missing or different: expected .*gran-mount@.service"),
+            "extra": (extra, "extra or different: found .*granary-server"),
+            "repeated": (lambda members: members.append(members[-1]), "wrong order or repeated"),
+            "server": (lambda members: setattr(members[find(members, "gran")][0], "name", f"{TOP}/granary-server"),
+                       "extra or different: found .*granary-server"),
+            "order": (lambda members: members.reverse(), "wrong order or repeated"),
+            "mode": (attribute("gran", "mode", 0o775), "gran: file, mode 0775"),
+            "owner": (attribute("gran", "uid", 1000), r"\(1000:0\)"),
+            "group name": (attribute("gran", "gname", "wheel"), "owner root:wheel"),
+            "time": (attribute("gran", "mtime", EPOCH + 1), f"time {EPOCH + 1}"),
+            "directory mode": (lambda members: setattr(members[0][0], "mode", 0o700), "directory, mode 0700"),
+            "link": (link, "gran: special"),
+            "other file type": (attribute("gran", "type", tarfile.CONTTYPE), "gran: special"),
+        }
+        cases.update({f"bytes of {name}": (content(name), f"{name}: its bytes differ") for name in CHECKER["FILES"]})
+        build, archive = self.built()
+        good = archive.read_bytes()
+        for case, (change, reason) in cases.items():
+            with self.subTest(case=case):
+                archive.write_bytes(good)
+                self.repack(archive, change)
+                found = CHECKER["problems"](archive, build.write_output(), EPOCH)
+                if reason is None:
+                    self.assertEqual(found, [])
+                else:
+                    self.assertRegex("\n".join(found), reason)
+
+    def test_packed_gran_must_be_a_static_x86_64_program(self):
+        for program, reason in (
+            (elf_program(interpreter=True), "gran needs a dynamic loader"),
+            (elf_program(library=True), "gran needs shared libraries"),
+            (elf_program(machine=183), "gran is not an x86-64 program"),
+            # A program header count of zero.
+            (elf_program()[:56] + bytes(2) + elf_program()[58:], "gran has no program to load"),
+            (b"#!/bin/sh\n", "gran is not a readable 64-bit ELF program"),
+        ):
+            with self.subTest(reason=reason):
+                _, archive, result = self.build(program=program)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(reason, result.stderr)
+                self.assertEqual(list(archive.parent.iterdir()), [])
+
+    def test_checker_refuses_a_gzip_header_with_a_time(self):
+        build, archive = self.built()
+        tar = gzip.decompress(archive.read_bytes())
+        archive.write_bytes(gzip.compress(tar, mtime=EPOCH))
+        self.write_checksum(archive)
+        self.assertEqual(CHECKER["problems"](archive, build.write_output(), EPOCH),
+                         ["the gzip header stores a name or a time"])
+
+    def test_checker_refuses_an_archive_without_its_last_bytes(self):
+        build, archive = self.built()
+        # The tar data is complete. Only the end of the gzip data is missing.
+        archive.write_bytes(archive.read_bytes()[:-4])
+        self.write_checksum(archive)
+        self.assertRegex("\n".join(CHECKER["problems"](archive, build.write_output(), EPOCH)), "^the gzip data is damaged: ")
+
+    def test_crate_paths_do_not_run_into_other_bytes(self):
+        program = (b"/cargo/registry/src/index.crates.io-0123/zstd-sys-2.1.2+zstd.1.5.7/src/lib.rs\0"
+                   b"/cargo/registry/src/\0index/stranger-1.0.0/"
+                   b"/rust/deps/gimli-0.32.3 (deleted)/"
+                   b"/rust/deps/rustc-demangle-0.1.27/src/lib.rs")
+        self.assertEqual(CHECKER["CRATE_PATH"].findall(program), [(b"zstd-sys", b"2.1.2+zstd.1.5.7"), (b"rustc-demangle", b"0.1.27")])
+
+    def test_checker_refuses_a_wrong_checksum(self):
+        build, archive = self.built()
+        write(archive.with_name(f"{ARCHIVE}.sha256"), f"{'0' * 64}  {ARCHIVE}\n")
+        self.assertEqual(CHECKER["problems"](archive, build.write_output(), EPOCH),
+                         [f"{ARCHIVE}.sha256 does not match the archive"])
+
+    def test_checker_refuses_notices_of_another_build(self):
+        build, archive = self.built()
+        build.add_crate("later", "3.0.0", "later text\n")
+        self.assertEqual(CHECKER["problems"](archive, build.write_output(), EPOCH),
+                         ["THIRD-PARTY-NOTICES: its bytes differ from its source"])
+
+    @unittest.skipIf(shutil.which("strings", path=os.defpath) is None, "the checker needs strings")
+    def test_two_builds_must_match_and_name_no_build_path(self):
+        crates = "echo /cargo/registry/src/index/demo-crate-1.2.3/src/lib.rs"
+        keep_checksum = 'mv -fT -- "$staging/$name.tar.gz.sha256" "$output_dir/$name.tar.gz.sha256"'
+        self.assertIn(keep_checksum, (PACKAGING / "build-client-archive.sh").read_text(encoding="utf-8"))
+        for case, gran, dropped, status, reason in (
+            ("same", crates, None, 0, "are byte-identical"),
+            ("different", f"{crates}; date +%N", None, 1, "differ."),
+            # Both builds name the same path, so only the search can find it.
+            ("path", f'{crates}; echo "$CARGO_HOME/file.rs"', None, 1, "names 1 build-machine paths"),
+            ("no checksum files", crates, keep_checksum, 1, f"The second build wrote no {ARCHIVE}.sha256."),
+        ):
+            with self.subTest(case=case):
+                scratch = self.scratch()
+                source = scratch / "granary"
+                for name in ("LICENSE-APACHE", "docs/operating-a-mount.md", "packaging/gran-mount@.service",
+                             "packaging/gran-mount-systemd-219.conf", "packaging/LICENSE-musl-1.2.5",
+                             "packaging/build-client-archive.sh",
+                             "packaging/check-client-archive.py", "packaging/check-reproducible-client-archive.sh",
+                             "packaging/reproducible.sh", "packaging/third-party-notices.py"):
+                    write(source / name, (PACKAGING.parent / name).read_bytes())
+                if dropped:
+                    script = source / "packaging/build-client-archive.sh"
+                    script.write_text(script.read_text(encoding="utf-8").replace(dropped, ":"), encoding="utf-8")
+                DEBIAN["commit_all"](source)
+                _, _, result = self.build(gran=gran, source=source, scratch=scratch,
+                                          script="check-reproducible-client-archive.sh")
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertIn(reason, result.stdout + result.stderr)
+
+    def test_two_checksum_files_must_match(self):
+        source = self.scratch()
+        write(source / "packaging/reproducible.sh", (PACKAGING / "reproducible.sh").read_bytes())
+        write(source / "packaging/build.sh", "echo same > package\n[ $# -eq 0 ] || \"$@\" > package.sha256\n")
+        DEBIAN["commit_all"](source)
+        # Without a command, both builds write no checksum file.
+        for command, status in ((["echo", "same"], 0), (["date", "+%N"], 1), ([], 1)):
+            with self.subTest(command=command):
+                script = """set -eu
+                . "$1/packaging/reproducible.sh"
+                extract_package() { mkdir "$2"; }
+                list_package() { mkdir "$2"; }
+                source_dir=$1; shift
+                check_two_builds "$source_dir" "package package.sha256" build.sh "$@" """
+                result = subprocess.run(["/bin/sh", "-c", script, "sh", str(source), *command], capture_output=True, text=True,
+                                        env={"PATH": os.defpath, "HOME": str(source), "TMPDIR": str(self.scratch())}, timeout=60)
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertEqual("The second build wrote no package.sha256." in result.stderr, not command, result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
