@@ -3368,7 +3368,7 @@ async fn refused_stream_on_a_lying_server_converges_through_the_probe() {
 // stall was not observed.
 //
 // So these three rows are the STANDING REGRESSION GATE for
-// `set_nodelay(true)` in `HttpStore::new`, and they are a gate with a
+// `set_nodelay(true)` in `tcp_connector`, and they are a gate with a
 // demonstrated positive control: on aarch64 Linux, on one commit and
 // one container, all three FAIL with that line removed and PASS with it
 // present. Do not "fix" a future recurrence by weakening the counts

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 use crate::*;
+use hyper::header::CONTENT_RANGE;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -218,6 +219,50 @@ if not sys.platform.startswith("linux"):
     assert row["cpu_ms"] == dict(server=None, client=None, verify=None)
 "#,
     )?;
+    Ok(())
+}
+
+#[test]
+fn each_mode_uses_the_protocol_it_names() -> TestResult {
+    let mut args = parse_args(std::iter::empty())?;
+    args.window = 4;
+    let (bin, index) = build_bin(args.seed, 1)?;
+    let id = GrainId::of(&bin);
+    let store = Arc::new(GranaryStore::new(InMemory::new()));
+    tokio::runtime::Runtime::new()?.block_on(store.put_bin(id.digest(), bin))?;
+    let (tls, pin) = loopback_identity()?;
+    let tls = Arc::new(tls);
+    let order = Arc::new(request_order(&args, 0, index.len())?);
+    let index = Arc::new(index);
+    for (name, version) in [
+        ("h1", "HTTP/1.1"),
+        ("h1-idle1", "HTTP/1.1"),
+        ("h2", "HTTP/2.0"),
+    ] {
+        let proto = Proto::parse(name)?;
+        let rt = Runtimes::new(&args)?;
+        let listener = rt.server.block_on(TcpListener::bind("127.0.0.1:0"))?;
+        let addr = listener.local_addr()?;
+        let served = Served {
+            addr,
+            pin,
+            url: format!("https://{addr}/bin/{}", id.digest_hex()),
+            index: Arc::clone(&index),
+        };
+        let row = serve_and_run(rt, listener, &tls, &store, &args, proto, 0, &served, &order)?;
+        check_row(
+            &row,
+            &format!(
+                r#"
+assert row["proto"] == "{name}"
+assert row["requests"] == {requests} > 0
+assert row["ok"] == row["requests"], row
+assert row["versions"] == {{"{version}": row["requests"]}}, row
+"#,
+                requests = order.len(),
+            ),
+        )?;
+    }
     Ok(())
 }
 
