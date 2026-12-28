@@ -71,17 +71,11 @@ fn an_empty_or_cut_off_mount_table_is_an_error() {
     let table = "102 12 8:0 / /run/another rw - ext4 /dev/sda rw\n\
                  101 12 0:99 / /run/view ro - fuse gran rw\n";
     assert!(mount_at(table.as_bytes(), at).unwrap().is_some());
-    assert!(lists_mount_id(table.as_bytes(), 101).unwrap());
-    assert!(!lists_mount_id(table.as_bytes(), 10).unwrap());
     let last = table.find("101").unwrap();
     let cut_off = (last + 1..table.len()).map(|end| &table[..end]);
     for table in cut_off.chain(["", "\n"]) {
-        for error in [
-            mount_at(table.as_bytes(), at).unwrap_err(),
-            lists_mount_id(table.as_bytes(), 101).unwrap_err(),
-        ] {
-            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{table:?}");
-            assert_eq!(error.to_string(), "empty or incomplete mount table");
-        }
+        let error = mount_at(table.as_bytes(), at).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{table:?}");
+        assert_eq!(error.to_string(), "empty or incomplete mount table");
     }
 }

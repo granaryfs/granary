@@ -16,8 +16,9 @@
 //! The mount table is read from `/proc/self/mountinfo`, never by a `stat` of
 //! the mount point, which would be a request to a possibly stuck daemon.
 
+use std::ffi::OsString;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[doc(hidden)]
 pub mod fuzz_probe;
@@ -319,21 +320,35 @@ fn read_mountinfo() -> io::Result<Vec<u8>> {
 /// One `/proc/self/mountinfo` row, as far as this module reads it.
 #[derive(Debug)]
 pub struct MountRow<'a> {
-    /// Field 1.
+    /// Field 1. Linux gives the ID of a mount that ended to a later one, so an
+    /// ID alone does not identify a mount across two tables.
     pub mount_id: u32,
     /// Field 2, the mount this one is attached to.
     parent_id: u32,
     /// Field 3, `major:minor`.
     pub device: (u32, u32),
     /// Field 5 as the kernel wrote it, its escapes already checked; decoded
-    /// only where a path is compared.
+    /// only where a path is compared or [`MountRow::mount_point`] is called.
     mount_point: &'a [u8],
+    /// The filesystem type after the separator.
+    pub filesystem: &'a [u8],
     /// Whether the filesystem type after the separator is `fuse` or `fuse.*`.
     pub fuse: bool,
     /// Mount source after the separator, as kernel-escaped bytes.
     pub source: &'a [u8],
     /// Superblock options after source.
     pub super_options: &'a [u8],
+}
+
+impl MountRow<'_> {
+    /// The mount point, with the kernel's escapes decoded.
+    ///
+    /// # Errors
+    /// An escape is not well formed.
+    pub fn mount_point(&self) -> io::Result<PathBuf> {
+        use std::os::unix::ffi::OsStringExt as _;
+        mountinfo_unescape(self.mount_point).map(|path| OsString::from_vec(path).into())
+    }
 }
 
 /// Checked rows at exactly the decoded target bytes.
@@ -381,7 +396,10 @@ pub(crate) fn mountinfo_lists(mountinfo: &[u8], path: &Path) -> io::Result<bool>
 /// passed through, whichever line it is on: an `Err` is what keeps a caller
 /// from reading "gone" out of a row it does not understand, and a lenient
 /// decode would be a guess in the direction that declares a live mount gone.
-fn mountinfo_rows(mountinfo: &[u8]) -> io::Result<Vec<MountRow<'_>>> {
+///
+/// # Errors
+/// The body is empty, malformed or torn.
+pub fn mountinfo_rows(mountinfo: &[u8]) -> io::Result<Vec<MountRow<'_>>> {
     let mut rows = Vec::new();
     for line in mountinfo.split_inclusive(|&b| b == b'\n') {
         // The kernel ends every row with a newline, so a last line without
@@ -455,6 +473,7 @@ fn mountinfo_rows(mountinfo: &[u8]) -> io::Result<Vec<MountRow<'_>>> {
             parent_id: parse_id(parent_id)?,
             device: parse_device(device)?,
             mount_point,
+            filesystem: fstype,
             fuse: fstype == b"fuse" || fstype.starts_with(b"fuse."),
             source,
             super_options,

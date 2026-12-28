@@ -65,9 +65,8 @@ pub fn check_report(
 /// The kernel lists at least the root mount and ends every row with a newline.
 /// Any other table is incomplete, so it cannot show that a mount is absent.
 ///
-/// This crate does not use `granary_fuse::mountinfo_rows_at`: its rows hold
-/// neither the filesystem root nor the exact filesystem type, and it cannot
-/// look for a mount ID.
+/// This crate does not use `granary_fuse::mountinfo_rows_at`: its rows do not hold
+/// the filesystem root.
 #[cfg(any(target_os = "linux", test))]
 fn mount_rows(table: &[u8]) -> io::Result<impl Iterator<Item = &[u8]>> {
     match table.strip_suffix(b"\n") {
@@ -165,26 +164,6 @@ pub fn detach_mount(path: &Path, owns: impl FnOnce(&Mount) -> bool) -> io::Resul
         umount2(path, MntFlags::MNT_DETACH).map_err(io::Error::other)?;
     }
     Ok(())
-}
-
-/// Check whether a mount ID is still visible in Linux mountinfo.
-///
-/// # Errors
-/// The mount table cannot be read or is incomplete.
-#[cfg(all(target_os = "linux", feature = "nix-release"))]
-pub(crate) fn mount_id_present(id: u64) -> io::Result<bool> {
-    lists_mount_id(&std::fs::read("/proc/self/mountinfo")?, id)
-}
-
-/// Whether a row of a Linux mountinfo table has this mount ID.
-///
-/// # Errors
-/// The table is empty or its last row is cut off.
-#[cfg(any(all(target_os = "linux", feature = "nix-release"), test))]
-fn lists_mount_id(table: &[u8], id: u64) -> io::Result<bool> {
-    let id = id.to_string();
-    Ok(mount_rows(table)?
-        .any(|line| line.split(|byte| *byte == b' ').next() == Some(id.as_bytes())))
 }
 
 /// Ask a foreground gran mount to unmount via SIGTERM and reap the child.
