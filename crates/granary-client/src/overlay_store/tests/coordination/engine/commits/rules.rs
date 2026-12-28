@@ -2170,9 +2170,9 @@ fn journal_without_boundary(io: &SimIo, keep_changes: bool) {
     });
 }
 
-/// With changes still in the journal, a terminal record is archived before replay.
+/// A failed replay keeps a missing refusal live even with exact consent.
 #[test]
-fn terminal_no_boundary_archives_before_resume() {
+fn terminal_no_boundary_keeps_refusal_when_replay_fails() {
     let runtime = current_thread_runtime();
     let mut cases = 0;
     for terminal in [true, false] {
@@ -2194,18 +2194,19 @@ fn terminal_no_boundary_archives_before_resume() {
         let writer = local.writer_uuid();
         assert_eq!(local.recovery_rule().unwrap(), RecoveryRule::ResumeRecovery);
         drop(local);
-        // The authenticated journal-base read stops finishing before any send.
-        // Terminal evidence must already be archived.
+        // The journal-base read stops finishing before another commit is prepared.
         let probes = remote.probes.load(Ordering::Relaxed);
         remote.failed_probe.store(probes + 1, Ordering::Relaxed);
-        let result = boundary_command(
+        let result = recovery_outcome_with(
             &scratch,
             &io,
             &remote,
             &runtime,
             writer,
-            None,
             FaultControl::default(),
+            |command| {
+                command.acknowledge_missing_commit = terminal.then_some(record.publication_id);
+            },
         );
         let mut reopened = start(&scratch, &io, 136);
         let archived = reopened
@@ -2228,27 +2229,27 @@ fn terminal_no_boundary_archives_before_resume() {
             (
                 Err("remote: store: probe fixture".to_owned()),
                 true,
-                terminal,
-                !terminal,
+                false,
+                true,
                 0
             ),
             "terminal={terminal}: (result, attempted resume, archived, retained, sends)"
         );
         if terminal {
             drop(reopened);
-            let result = boundary_command(
+            let result = recovery_outcome_with(
                 &scratch,
                 &io,
                 &remote,
                 &runtime,
                 writer,
-                None,
                 FaultControl::default(),
+                |command| command.acknowledge_missing_commit = Some(record.publication_id),
             );
             let mut reopened = start(&scratch, &io, 137);
             assert_eq!(
                 (
-                    result.map_err(|error| error.to_string()),
+                    result.map(|_| ()).map_err(|error| error.to_string()),
                     reopened.recovery_rule().unwrap(),
                     reopened.snapshot().phase
                 ),
@@ -2526,27 +2527,39 @@ fn recovery_preserves_record_exhaustion_after_a_refusal() {
     assert_eq!(remote.publication_sends.lock().unwrap().len(), 1);
 }
 
+/// Finishes a consented omission after interruption at each archive cut.
 #[test]
 fn terminal_no_boundary_archive_cuts_reenter_rule_three() {
     let runtime = current_thread_runtime();
     let mut cases = 0;
-    for cut in ["saved", "renamed", "synced"] {
+    for (cut, restore_matching) in [
+        ("saved", true),
+        ("saved", false),
+        ("renamed", true),
+        ("renamed", false),
+        ("synced", true),
+        ("synced", false),
+    ] {
         let fixture = terminal_boundary(&runtime);
         let record = budget::saved(&fixture);
+        let mut matching = Vec::new();
+        fixture
+            .io
+            .mutate_recovered("journal", |bytes| matching.clone_from(bytes));
         journal_without_boundary(&fixture.io, true);
         let (scratch, io, remote, local) = fixture.reload_carrier();
         let writer = local.writer_uuid();
         drop(local);
         let faults = FaultControl::default();
         faults.arm("recover.archive", cut, 1, FaultAction::Fail);
-        let result = boundary_command(
+        let result = recovery_outcome_with(
             &scratch,
             &io,
             &remote,
             &runtime,
             writer,
-            None,
             faults.clone(),
+            |command| command.acknowledge_missing_commit = Some(record.publication_id),
         );
         assert_eq!(
             (result.is_err(), faults.fired().len()),
@@ -2565,31 +2578,49 @@ fn terminal_no_boundary_archive_cuts_reenter_rule_three() {
             })
             .unwrap();
         assert_eq!(
-            (archived, reopened.recovery_rule().unwrap()),
-            (
-                cut != "saved",
-                if cut == "saved" {
-                    RecoveryRule::ResumeRecovery
-                } else {
-                    RecoveryRule::DirtyJournal
-                }
-            ),
-            "{cut}: (archive, restart rule)"
+            archived,
+            cut != "saved",
+            "{cut}: archive after interrupted delivery"
         );
         drop(reopened);
-        let result = boundary_command(
+        if !archived {
+            let retry = recovery_outcome_with(
+                &scratch,
+                &io,
+                &remote,
+                &runtime,
+                writer,
+                FaultControl::default(),
+                |_| (),
+            );
+            assert!(
+                matches!(
+                    retry, Err(crate::RecoveryCommandError::UnpublishedCommit { publication_id, .. })
+                        if publication_id == record.publication_id
+                ),
+                "{retry:?}"
+            );
+        }
+        if restore_matching {
+            io.mutate_recovered("journal", |bytes| *bytes = matching);
+            io.crash();
+        }
+        let result = recovery_outcome_with(
             &scratch,
             &io,
             &remote,
             &runtime,
             writer,
-            None,
             FaultControl::default(),
+            |command| {
+                command.acknowledge_missing_commit =
+                    (!archived && !restore_matching).then_some(record.publication_id);
+            },
         );
         let mut reopened = start(&scratch, &io, 139);
         assert_eq!(
             (
-                result.map_err(|error| error.to_string()),
+                result.map(|_| ()).map_err(|error| error.to_string()),
                 reopened.recovery_rule().unwrap(),
                 reopened.snapshot().phase
             ),
@@ -2598,7 +2629,103 @@ fn terminal_no_boundary_archive_cuts_reenter_rule_three() {
         );
         cases += 1;
     }
-    assert_eq!(cases, 3);
+    assert_eq!(cases, 6);
+}
+
+/// A cut with a synced temporary successor record can finish on the next run.
+#[cfg(feature = "publish-restart-tests")]
+#[test]
+fn missing_commit_successor_first_save_can_restart() {
+    let runtime = current_thread_runtime();
+    let fixture = terminal_boundary(&runtime);
+    let record = budget::saved(&fixture);
+    journal_without_boundary(&fixture.io, true);
+    let (scratch, io, remote, local) = fixture.reload_carrier();
+    let writer = local.writer_uuid();
+    drop(local);
+    let faults = FaultControl::default();
+    faults.arm("sync.commit", "first_save", 1, FaultAction::Fail);
+    let result = recovery_outcome_with(
+        &scratch,
+        &io,
+        &remote,
+        &runtime,
+        writer,
+        faults.clone(),
+        |command| command.acknowledge_missing_commit = Some(record.publication_id),
+    );
+    assert_eq!(faults.fired().len(), 1);
+    assert!(
+        result.as_ref().is_err_and(|error| error
+            .to_string()
+            .contains("restart rendezvous injected failure")),
+        "{result:?}"
+    );
+    assert!(remote.publication_sends.lock().unwrap().is_empty());
+    io.crash();
+    let mut reopened = start(&scratch, &io, 138);
+    assert!(
+        reopened
+            .publication_transaction(|journal| journal.archived(
+                &record.scope.digest().unwrap(),
+                &record.volume,
+                record.publication_id,
+            ))
+            .unwrap()
+    );
+    drop(reopened);
+    recovery_outcome_with(
+        &scratch,
+        &io,
+        &remote,
+        &runtime,
+        writer,
+        FaultControl::default(),
+        |_| (),
+    )
+    .unwrap();
+    let mut installed = start(&scratch, &io, 139);
+    assert_eq!(installed.recovery_rule().unwrap(), RecoveryRule::Nothing);
+    let roots = remote.published.lock().unwrap();
+    let (seq, root) = roots.last_key_value().unwrap();
+    assert_eq!(*seq, 2);
+    assert_eq!(
+        &*remote.publication_sends.lock().unwrap(),
+        std::slice::from_ref(root)
+    );
+    assert_eq!(
+        cut_file(installed.recovery_store(), root, "local"),
+        b"sealed"
+    );
+}
+
+/// A signature failure in the omission preflight releases the construction capture.
+#[tokio::test]
+async fn consent_merge_refuses_a_bad_head_signature_and_releases_capture() {
+    let fixture = Fixture::new().await;
+    fixture.create("local", b"saved");
+    fixture.store.lock().unwrap().acknowledged_missing_commit = Some([70; 16]);
+    let base = fixture.remote.published.lock().unwrap()[&1].clone();
+    let mut damaged = granary_core::root::decode_root(&base).unwrap();
+    damaged.sigs[0].sig[0] ^= 1;
+    let damaged = granary_core::root::encode_root(&damaged).unwrap();
+    fixture.remote.published.lock().unwrap().insert(1, damaged);
+    let result = fixture
+        .engine
+        .construct_commit(SyncOptions::default(), &mut Entropy(80))
+        .await;
+    assert!(matches!(
+        result,
+        Err(CoordinationError::Refused("SyncCommitSignature"))
+    ));
+    assert!(fixture.remote.publication_sends.lock().unwrap().is_empty());
+    fixture.remote.published.lock().unwrap().insert(1, base);
+    fixture.store.lock().unwrap().acknowledged_missing_commit = None;
+    fixture
+        .engine
+        .construct_commit(SyncOptions::default(), &mut Entropy(90))
+        .await
+        .unwrap();
 }
 
 #[test]

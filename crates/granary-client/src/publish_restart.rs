@@ -144,15 +144,19 @@ pub fn initialize() -> io::Result<()> {
     Ok(())
 }
 
-// Unarmed component models can exercise the physical seam with opaque bytes.
-// Decode observation identity only for an armed executable, after persist has
-// already validated and encoded its record.
+/// Decodes publication identity when a physical persistence cut is armed.
+/// An unarmed component model can exercise persistence with opaque bytes.
 pub(crate) fn persistence_record(bytes: &[u8]) -> io::Result<Option<Submission>> {
-    if CONTROL
+    let armed = CONTROL
         .lock()
         .map_err(|_| io::Error::other("rendezvous lock poisoned"))?
-        .is_none()
-    {
+        .is_some();
+    #[cfg(test)]
+    let armed = armed
+        || TEST_FAILURE
+            .get()
+            .is_some_and(|(cut, _)| PHYSICAL_CUTS.contains(&cut));
+    if !armed {
         return Ok(None);
     }
     granary_core::retained_submission::decode(bytes)

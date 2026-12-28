@@ -2216,7 +2216,7 @@ pub(crate) fn journal_condition_with(
     Ok(Some((scan.header, clean)))
 }
 
-/// Scans the journal and checks whether its admitted records add no unpublished work.
+/// Scans the journal and checks whether its records prove there is no work to publish.
 /// The check uses journal records alone. It ignores a torn tail and returns
 /// `None` if the journal is absent. An open boundary or a landed commit also
 /// counts as work: it needs settlement or installation before the rest of the
@@ -2234,15 +2234,30 @@ pub(crate) fn scan_journal_condition(
         // prefix state supplies that size without opening the base tree.
         let mut prefix = JournalState::new(&header);
         let mut unchanged = true;
+        let mut created = BTreeMap::new();
         let scan = codec::scan_journal_with(bytes, |_, record| {
             if unchanged {
-                unchanged = !matches!(record, Record::LandedCommit { .. })
-                    && !dirty_record(record, |id| prefix.stage(id).map(|stage| stage.size))
-                    && prefix.admit(record).is_ok();
+                unchanged = match record {
+                    Record::Create {
+                        at,
+                        kind: codec::CreateKind::File { stage_id, .. },
+                    } => created.insert(*stage_id, at.clone()).is_none(),
+                    Record::Delete {
+                        at,
+                        kind: codec::DeleteKind::File { stage_id: Some(id) },
+                    } => created.remove(id).as_ref() == Some(at),
+                    Record::WriteExtent { stage_id, .. } | Record::Truncate { stage_id, .. }
+                        if created.contains_key(stage_id) =>
+                    {
+                        true
+                    }
+                    Record::LandedCommit { .. } => false,
+                    _ => !dirty_record(record, |id| prefix.stage(id).map(|stage| stage.size)),
+                } && prefix.admit(record).is_ok();
             }
         })
         .ok()?;
-        unchanged &= scan.state.open_boundaries().next().is_none();
+        unchanged &= created.is_empty() && scan.state.open_boundaries().next().is_none();
         Some((scan, unchanged))
     })
 }

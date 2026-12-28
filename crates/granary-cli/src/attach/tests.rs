@@ -9109,6 +9109,58 @@ fn unmount_guidance_quotes_the_mountpoint_in_both_commands() {
     }
     assert!(guidance.contains("After confirming the serving process has ended"));
 }
+/// A writable mount accepts exact consent without carrying it into ordinary retries.
+#[test]
+fn mount_parses_consent_to_omit_a_missing_commit() {
+    use granary_client::WritableStartError;
+
+    let words = mount_argv_at(
+        Path::new("/mnt/work"),
+        &[
+            "--writable",
+            "--acknowledge-missing-commit",
+            "01010101010101010101010101010101",
+        ],
+    );
+    let args = parse_mount(&words).unwrap();
+    assert_eq!(args.acknowledge_missing_commit, Some([1; 16]));
+    let error = WritableStartError::UnpublishedCommit {
+        publication_id: [2; 16],
+        other_changes: true,
+    };
+    let diagnostic = writable_start_diagnostic(&error, &args, args.explicit());
+    let words = crate::terminal::shell_command_args(&diagnostic, "mount");
+    let retry = parse_mount(&words).unwrap();
+    assert_eq!(retry.acknowledge_missing_commit, Some([2; 16]));
+    assert_eq!(retry.explicit().mountpoint, Path::new("/mnt/work"));
+    let clean = WritableStartError::UnpublishedCommit {
+        publication_id: [2; 16],
+        other_changes: false,
+    };
+    let diagnostic = writable_start_diagnostic(&clean, &args, args.explicit());
+    assert!(
+        !diagnostic.contains("--acknowledge-missing-commit"),
+        "{diagnostic}"
+    );
+    let readonly = mount_argv_at(
+        Path::new("/mnt/work"),
+        &[
+            "--acknowledge-missing-commit",
+            "01010101010101010101010101010101",
+        ],
+    );
+    assert!(parse_mount(&readonly).is_err());
+    let invalid = mount_argv_at(
+        Path::new("/mnt/work"),
+        &["--writable", "--acknowledge-missing-commit", "BAD"],
+    );
+    assert_eq!(
+        parse_mount(&invalid).err().as_deref(),
+        Some(
+            "--acknowledge-missing-commit: publication ID must contain exactly 32 lowercase hexadecimal digits"
+        )
+    );
+}
 
 #[test]
 fn a_failed_start_names_both_commands_for_a_mount_that_may_be_left() {

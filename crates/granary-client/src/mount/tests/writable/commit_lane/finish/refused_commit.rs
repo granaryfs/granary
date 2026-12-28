@@ -10,6 +10,8 @@ use super::residual::{restart_or_recover, retained, store_bytes, submission_path
 use super::*;
 use granary_core::retained_submission::{self, Submission};
 
+mod restored_overlay;
+
 /// A mount whose drive was cut in the merge that a saved `stale-base` asks
 /// for: another writer published `remote.txt` while the commit of `a` was on
 /// its way.
@@ -305,7 +307,7 @@ fn resumes_archived_reportable_refusal(lost_sync: bool) {
         let retry = recover_with_reports(
             &stopped,
             super::release::carrier(&stopped).writer,
-            None,
+            (None, None),
             130,
             crate::FaultControl::default(),
             (&stopped.tree.seed, &trusted(&stopped.tree)),
@@ -959,7 +961,7 @@ fn stopped_after_refused_rename() -> Stopped {
 }
 
 /// A rebind left by a landing cannot stand in for a refused rename. Keeping
-/// the rename too lets recovery archive the refusal and replay it.
+/// the matching boundary lets recovery archive the refusal and replay it.
 #[test]
 fn a_refused_rename_beside_a_rebind_only_journal_is_named_and_kept() {
     for keep_rename in [false, true] {
@@ -974,11 +976,12 @@ fn a_refused_rename_beside_a_rebind_only_journal_is_named_and_kept() {
                 ..
             })
         ));
-        let rename = records
-            .iter()
-            .position(|record| matches!(record, Record::Move { .. }))
-            .unwrap();
-        let keep = if keep_rename { rename + 1 } else { 1 };
+        assert!(
+            records
+                .iter()
+                .any(|record| matches!(record, Record::Move { .. }))
+        );
+        let keep = if keep_rename { records.len() } else { 1 };
         super::super::carry_forward::plant_journal(
             &stopped.paths,
             &input,
@@ -988,7 +991,7 @@ fn a_refused_rename_beside_a_rebind_only_journal_is_named_and_kept() {
         let record = retained(&stopped);
         assert_eq!(answer(&record), Some((409, "stale-base".to_owned())));
         assert!(crate::sync::terminal_non_landing(&record));
-        let mut before = store_bytes(&stopped.paths.store);
+        let before = store_bytes(&stopped.paths.store);
         let sends = publications(&stopped);
         let head_before = head(&stopped, &runtime());
         let result = recover_stopped_outcome(&stopped, crate::FaultControl::default(), None);
@@ -1039,14 +1042,8 @@ fn a_refused_rename_beside_a_rebind_only_journal_is_named_and_kept() {
                     .contains(&granary_core::encoding::hex(&record.publication_id))
             );
             assert_eq!(retained(&stopped), record);
-            let mut after = store_bytes(&stopped.paths.store);
-            // The command can record a new owner before checking the refusal.
-            before.remove(&area.join("ownership"));
-            after.remove(&area.join("ownership"));
-            assert!(
-                after == before,
-                "recovery changed store files outside ownership"
-            );
+            let after = store_bytes(&stopped.paths.store);
+            assert!(after == before, "recovery changed store files");
             assert_eq!(publications(&stopped), sends);
             assert_eq!(head(&stopped, &runtime()), head_before);
             let row = stopped.state.lock().unwrap().row.unwrap();

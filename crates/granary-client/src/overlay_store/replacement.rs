@@ -1209,7 +1209,8 @@ impl<P: OverlayIo> OverlayStore<P> {
         self.replace_base(store, ownership, root, seq, entries, Some(proved))
     }
 
-    /// Explicit recovery has proved the replayed tree equals this published base.
+    /// Replaces the base once recovery has proved that the replayed tree leaves
+    /// nothing to publish: it equals this published base or the journal's own.
     pub(crate) fn replace_recovered(
         &mut self,
         store: &mut Store,

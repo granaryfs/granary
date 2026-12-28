@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-use super::residual::{restart_or_recover, retained, store_bytes};
+use super::residual::{restart_or_recover, restore_overlay_files, retained, store_bytes};
 use super::*;
 use crate::OverlayIo as _;
 
@@ -86,13 +86,7 @@ fn both_commands_reject_a_restored_overlay_before_any_send() {
             }
             std::fs::remove_dir_all(&area).unwrap();
             let euid = input(&stopped.tree, &stopped.paths).euid;
-            let mut io = OverlayDisk::new(&stopped.paths.store, euid);
-            io.create_directory(&area).unwrap();
-            io.create_directory(&area.join("staging")).unwrap();
-            for (path, bytes) in saved {
-                io.create(&path).unwrap();
-                io.write_at(&path, 0, &bytes).unwrap();
-            }
+            restore_overlay_files(&stopped.paths.store, &area, euid, saved);
             let temporary = stopped.paths.store.join("txn").join("interrupted-stage");
             std::fs::write(&temporary, b"retained until admission").unwrap();
             let before = store_bytes(&area);

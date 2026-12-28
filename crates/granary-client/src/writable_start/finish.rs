@@ -125,20 +125,21 @@ where
         .metrics()
         .cloned()
         .unwrap_or_else(|| ClientMetrics::new(&mut *random));
-    let sync_remote = session.remote_for_sync();
     let send_budget = crate::sync::commit_send_budget();
     #[cfg(test)]
     let send_budget = HOOKS
         .with_borrow(|hooks| hooks.budget)
         .unwrap_or(send_budget);
     let has_selection_evidence = mediator.has_selected_ordinary_recovery_evidence();
-    let selection_transport =
-        (has_selection_evidence || mediator.has_recovery_handoff_prefix(base.1)).then_some(remote);
+    let selection_transport = (has_selection_evidence
+        || mediator.has_recovery_handoff_prefix(base.1)
+        || mediator.acknowledged_missing_commit.is_some())
+    .then_some(remote);
     let writer = mediator.writer_uuid();
     let blocked = std::cell::Cell::new(None);
     super::shared_finish::finish_bound_store(
         super::shared_finish::FinishInputs {
-            remote: sync_remote,
+            remote: session.remote_for_sync(),
             runtime,
             key,
             spare,

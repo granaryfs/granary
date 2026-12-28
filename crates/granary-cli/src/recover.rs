@@ -33,11 +33,12 @@ use std::{
     process::ExitCode,
 };
 
-pub(crate) const HELP: &str = "gran recover <store-dir> <volume> --writer <32 lowercase hex> --key-seed <file>\n         --endpoint <url> --pin sha256/... --credential-context <name>\n         [--construction-workspace-mib N] [--overlay-cap-bytes N] [--acknowledge-takeover <writer>] [--acknowledge-resend <publication-id>]\n         [--client-cert FILE --client-key FILE] [--publisher-key ed25519:<64 lowercase hex>]\n\
+pub(crate) const HELP: &str = "gran recover <store-dir> <volume> --writer <32 lowercase hex> --key-seed <file>\n         --endpoint <url> --pin sha256/... --credential-context <name>\n         [--construction-workspace-mib N] [--overlay-cap-bytes N] [--acknowledge-takeover <writer>] [--acknowledge-resend <publication-id>]\n         [--acknowledge-missing-commit <publication-id>]\n         [--client-cert FILE --client-key FILE] [--publisher-key ed25519:<64 lowercase hex>]\n\
          \x20        Repeat --publisher-key to trust multiple public keys.\n\
          \x20        Without the flag, trust only the signing key. An explicit set must\n\
          \x20        include that key.\n\
-         \x20        Use the original store after a crash or lost sync reply.";
+         \x20        Use the original store after a crash or lost sync reply.\n\
+         \x20        --acknowledge-missing-commit <publication-id> keeps only the remaining journal work.";
 
 pub(crate) struct RecoverArgs {
     pub(crate) logging: crate::logging::Flags,
@@ -50,6 +51,7 @@ pub(crate) struct RecoverArgs {
     writer: [u8; 16],
     acknowledge_takeover: Option<[u8; 16]>,
     acknowledge_resend: Option<[u8; 16]>,
+    acknowledge_missing_commit: Option<[u8; 16]>,
     endpoint: String,
     pins: Vec<SpkiPin>,
     key_seed: PathBuf,
@@ -71,6 +73,7 @@ pub(crate) fn parse(
     let mut overlay_cap_bytes = None;
     let mut acknowledge_takeover = None;
     let mut acknowledge_resend = None;
+    let mut acknowledge_missing_commit = None;
     let mut endpoint = None;
     let mut pins = None;
     let mut key_seed = None;
@@ -94,17 +97,26 @@ pub(crate) fn parse(
             "--overlay-cap-bytes" => {
                 overlay_cap_bytes = Some(crate::attach::parse_overlay_cap(&utf8(value()?)?)?);
             }
-            "--writer" | "--acknowledge-takeover" | "--acknowledge-resend" => {
+            "--writer"
+            | "--acknowledge-takeover"
+            | "--acknowledge-resend"
+            | "--acknowledge-missing-commit" => {
                 let raw = utf8(value()?)?;
-                let id = crate::publication::parse_id(&raw).map_err(|_| {
-                    format!("{text} must contain exactly 32 lowercase hexadecimal digits")
+                let id = crate::publication::parse_id(&raw).map_err(|error| {
+                    if text == "--acknowledge-missing-commit" {
+                        format!("{text}: {error}")
+                    } else {
+                        format!("{text} must contain exactly 32 lowercase hexadecimal digits")
+                    }
                 })?;
                 if text == "--writer" {
                     writer = Some(id);
                 } else if text == "--acknowledge-takeover" {
                     acknowledge_takeover = Some(id);
-                } else {
+                } else if text == "--acknowledge-resend" {
                     acknowledge_resend = Some(id);
+                } else {
+                    acknowledge_missing_commit = Some(id);
                 }
             }
             "--endpoint" => endpoint = Some(utf8(value()?)?),
@@ -166,6 +178,7 @@ pub(crate) fn parse(
         writer: writer.ok_or("--writer is required")?,
         acknowledge_takeover,
         acknowledge_resend,
+        acknowledge_missing_commit,
         endpoint: endpoint.ok_or("--endpoint is required")?,
         pins,
         key_seed: key_seed.ok_or("--key-seed is required")?,
@@ -325,8 +338,10 @@ impl RecoverArgs {
 
     /// Reminds a caller who gave consent that a printed retry leaves it out.
     fn consent_notice(&self) -> Option<&'static str> {
-        (self.acknowledge_takeover.is_some() || self.acknowledge_resend.is_some())
-            .then_some("If recovery asks for consent, give it again for the new call.")
+        (self.acknowledge_takeover.is_some()
+            || self.acknowledge_resend.is_some()
+            || self.acknowledge_missing_commit.is_some())
+        .then_some("If recovery asks for consent, give it again for the new call.")
     }
 }
 
@@ -539,6 +554,12 @@ impl RecoverRunError {
             return None;
         };
         match error {
+            RecoveryCommandError::Acknowledgement {
+                missing_commit_consent: Some(id),
+                ..
+            } => {
+                return Some(takeover_diagnostic(args, error, *id));
+            }
             RecoveryCommandError::Coordination(
                 CoordinationError::Overlay(OverlayError::PathLimit(_))
                 | CoordinationError::Recovery(RecoveryError::Journal(PublicationStoreError {
@@ -575,17 +596,32 @@ impl RecoverRunError {
             }
             _ => (),
         }
-        if matches!(error, RecoveryCommandError::UnpublishedCommit { .. }) {
-            let refusal = refusal_line(&error.to_string());
-            let next = args
-                .retry_command(&args.logging, args.writer, None)
-                .unwrap_or_else(|input| terminal::command_input_remedy("gran recover", input));
-            return Some(format!(
-                "{refusal}.\n\
-                 Preserve this store. To recover only the registered version, use a new store directory and \
-                 approve writer takeover. To retry recovery of the saved changes, put its overlay directory or mount \
-                 journal back.\n{next}"
-            ));
+        if let RecoveryCommandError::UnpublishedCommit {
+            publication_id,
+            writer_with_other_work,
+            admission_refusal,
+            takeover_consent,
+        } = error
+        {
+            let diagnostic = terminal::unpublished_commit_diagnostic(
+                *publication_id,
+                writer_with_other_work.is_some(),
+                writer_with_other_work.filter(|writer| *writer != args.writer),
+                admission_refusal.as_deref(),
+                "gran recover",
+                args.retry_command(
+                    &args.logging,
+                    writer_with_other_work.unwrap_or(args.writer),
+                    None,
+                )
+                .map(|mut next| {
+                    if let Some(writer) = takeover_consent {
+                        append_recovery_consent(&mut next, "--acknowledge-takeover", *writer);
+                    }
+                    next
+                }),
+            );
+            return Some(format!("gran recover: {diagnostic}"));
         }
         if let RecoveryCommandError::WriterMismatch { volume, writer, .. } = error {
             let mut diagnostic = refusal_line(&error.to_string());
@@ -629,6 +665,36 @@ impl RecoverRunError {
             Self::Message(_) | Self::SigningKeyRefused(_) => None,
         }
     }
+}
+
+/// Renders a takeover request and keeps this call's still-unused omission consent.
+fn takeover_diagnostic(
+    args: &RecoverArgs,
+    error: &RecoveryCommandError,
+    missing_commit_consent: [u8; 16],
+) -> String {
+    let next = args
+        .retry_command(&args.logging, args.writer, None)
+        .map_or_else(
+            |input| terminal::command_input_remedy("gran recover", input),
+            |mut next| {
+                append_recovery_consent(&mut next, "--acknowledge-takeover", args.writer);
+                append_recovery_consent(
+                    &mut next,
+                    "--acknowledge-missing-commit",
+                    missing_commit_consent,
+                );
+                next
+            },
+        );
+    format!("{}.\n{next}", refusal_line(&error.to_string()))
+}
+
+/// Appends an exact writer or publication consent to a recovery command.
+fn append_recovery_consent(command: &mut String, flag: &str, id: [u8; 16]) {
+    use std::fmt::Write as _;
+    let id = terminal::shell_quote(&hex(&id));
+    let _ = write!(command, " {flag} {id}");
 }
 
 impl std::fmt::Display for RecoverRunError {
@@ -722,6 +788,7 @@ fn run(
         writer: args.writer,
         acknowledge_takeover: args.acknowledge_takeover,
         acknowledge_resend: args.acknowledge_resend,
+        acknowledge_missing_commit: args.acknowledge_missing_commit,
         faults: granary_client::FaultControl::default(),
     }
     .run_with_refusal_reports(

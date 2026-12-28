@@ -961,6 +961,7 @@ pub(super) fn recover_with_paused_finish_delays(
         writer: header.writer,
         acknowledge_takeover: None,
         acknowledge_resend: None,
+        acknowledge_missing_commit: None,
         faults: crate::FaultControl::default(),
     }
     .run(

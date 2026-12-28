@@ -1019,6 +1019,7 @@ fn the_operator_document_lists_exactly_the_vocabulary() {
                 "replay",
                 "publication",
                 "publication-answer",
+                "unpublished-commit-missing",
                 "refusal-report-custody",
                 "obligations",
                 "namespace",

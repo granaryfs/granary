@@ -146,6 +146,7 @@ async fn command_with_keys(
         RecoveryCommand {
             construction_workspace_bytes: granary_client::SyncOptions::default().workspace_bytes,
             acknowledge_resend: None,
+            acknowledge_missing_commit: None,
             faults: remote.recovery_faults.clone(),
             local: Some((
                 disk,

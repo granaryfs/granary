@@ -88,6 +88,8 @@ pub struct WritableStart<'a> {
     pub credential_key: Option<&'a Path>,
     pub scope: Option<Scope>,
     pub store: Option<&'a Path>,
+    /// Consent to finish other journal work without this exact refused commit.
+    pub acknowledge_missing_commit: Option<[u8; 16]>,
     pub cache: Option<&'a Path>,
     pub cache_origin: CacheOrigin,
     pub cache_quota: u64,
@@ -133,6 +135,11 @@ pub enum WritableStartError {
     CommitRecoveryRequired {
         writer: [u8; 16],
     },
+    /// A proved refusal whose changes are missing from the mount state.
+    UnpublishedCommit {
+        publication_id: [u8; 16],
+        other_changes: bool,
+    },
     ReadView(MountError),
     Coordination(CoordinationError),
 }
@@ -149,6 +156,7 @@ impl WritableStartError {
                 | CoordinationError::Codec(granary_core::overlay_ownership::Error(name)),
             ) => name,
             Self::MountpointMissing { .. } => "MountpointNotFound",
+            Self::UnpublishedCommit { .. } => "RecoveryUnpublishedCommit",
             Self::Coordination(CoordinationError::Overlay(
                 OverlayError::CutOperationAcrossOwedCommit(_),
             )) => "cut operation across owed commit",
@@ -204,6 +212,7 @@ impl WritableStartError {
             Self::ReadView(MountError::Resolve(_)) => FailureClass::Corrupt,
             Self::ReadView(_)
             | Self::StoreRootMode { .. }
+            | Self::UnpublishedCommit { .. }
             | Self::WritableStoreScopeDiffers { .. } => FailureClass::Refused,
         }
     }
@@ -268,6 +277,12 @@ impl std::fmt::Display for WritableStartError {
             Self::CommitRecoveryRequired { .. } => {
                 f.write_str("a fenced commit needs to be settled before the saved file sync can finish")
             }
+            Self::UnpublishedCommit { publication_id, .. } => write!(
+                f,
+                "{}: the saved commit {} was not published, and no mount journal in this store holds its changes",
+                self.name(),
+                granary_core::encoding::hex(publication_id),
+            ),
             Self::RefusedBecause { name, reason, .. } => write!(f, "{name}: {reason}"),
             Self::WritableStoreScopeDiffers { path, volume, .. } => {
                 let mut escaped = String::new();
@@ -2149,6 +2164,29 @@ where
     })?;
     let mut io = io(&store);
     check_store_scope(&store, &mut io, scope, &input.volume)?;
+    let missing_commit = crate::writable_store::find_unpublished_commit(
+        &mut store,
+        &mut io,
+        scope,
+        &input.volume,
+        input.euid,
+    );
+    check_store_at_root(&store)?;
+    let mut acknowledged_missing_commit = None;
+    if let Some(missing) = missing_commit? {
+        let publication_id = missing.record.publication_id;
+        let other_changes = missing.writer_with_other_work.is_some();
+        if !other_changes || input.acknowledge_missing_commit != Some(publication_id) {
+            observe::recover(observe::RecoverEvent::JournalBlocked(
+                "unpublished-commit-missing",
+            ));
+            return Err(WritableStartError::UnpublishedCommit {
+                publication_id,
+                other_changes,
+            });
+        }
+        acknowledged_missing_commit = Some(publication_id);
+    }
     admit_saved_progress(&mut store, &mut io, scope, &input.volume, input.euid)?;
     if input.reset_floor {
         let mut cache = Cache::open(cache_path, input.cache_quota, &input.cache_origin)
@@ -2181,6 +2219,7 @@ where
         |doc, prefix| verifies(&public, doc, prefix),
     )
     .map_err(|error| name_replaced_store::<WritableStartError>(error, &store_root))?;
+    mediator.acknowledged_missing_commit = acknowledged_missing_commit;
     mediator.check_refusal_report_custody()?;
     // Its bytes would count against the cap of the first saved request.
     mediator.remove_interrupted_journal_temporary()?;

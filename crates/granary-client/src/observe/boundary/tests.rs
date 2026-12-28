@@ -71,6 +71,7 @@ fn recovery_cli_and_event_contract_match_observed_completion() {
         "replay",
         "publication",
         "publication-answer",
+        "unpublished-commit-missing",
         "refusal-report-custody",
         "obligations",
         "namespace",
@@ -134,7 +135,7 @@ fn recovery_cli_and_event_contract_match_observed_completion() {
         );
         cases += 1;
     }
-    assert_eq!(cases, 19);
+    assert_eq!(cases, 20);
 }
 
 #[test]

@@ -809,6 +809,7 @@ pub(crate) fn input<'a>(tree: &PublishedTree, paths: &'a Paths) -> WritableStart
         cache_origin: origin(),
         cache_quota: 268_435_456,
         reset_floor: false,
+        acknowledge_missing_commit: None,
         policy: granary_vfs::AttrPolicy {
             uid: paths.uid,
             gid: paths.gid,

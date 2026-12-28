@@ -28,7 +28,8 @@ pub(crate) struct DirtyWitness {
     /// A distinct selection must be proved at its own registration.
     pub(crate) selection: Option<(u64, WitnessTree)>,
     pub(crate) tree: WitnessTree,
-    pub(crate) event: crate::observe::RecoverEvent,
+    /// The proof to report once installed; absent when no selection was compared.
+    pub(crate) event: Option<crate::observe::RecoverEvent>,
 }
 
 pub(crate) struct WitnessTree {
@@ -294,7 +295,43 @@ impl<'a, P: OverlayIo + Send + Sync, T: AuthorityTransport + Sync> RecoveryJourn
         }
     }
 
-    /// Finds a publication witness for the settled selection on a dirty journal.
+    /// Finds the newest published witness for replay when no selection proof is owed.
+    pub(crate) async fn head_witness(&mut self) -> Result<DirtyWitness, CoordinationError> {
+        let scope = self.store.snapshot().scope.clone();
+        let volume = self.store.snapshot().volume.clone();
+        let selected = GrainId::of(&self.store.snapshot().root);
+        let base = self
+            .store
+            .shutdown_base()
+            .ok_or(CoordinationError::Refused("SyncBase"))?;
+        let (bytes, state) = preparation::verify_base(
+            self.transport,
+            self,
+            &scope,
+            &volume,
+            self.keys,
+            preparation::BaseHistory::Numbered(None),
+        )
+        .await
+        .map_err(CoordinationError::Recovery)?
+        .into_head();
+        let doc = root::decode_root(&bytes).map_err(|_| witness_ancestry())?;
+        let id = GrainId::of(&bytes);
+        if doc.seq < base.1 || (doc.seq == base.1 && id != base.0) {
+            return Err(CoordinationError::Refused("WritableRecoveryRequired"));
+        }
+        self.walk_witness_parents(&volume, doc.parent, doc.seq, base, |_, _| {})
+            .await?;
+        Ok(DirtyWitness {
+            selected,
+            prepared: selected,
+            selection: None,
+            tree: self.witness_tree(bytes, state, false).await?,
+            event: None,
+        })
+    }
+
+    /// Finds a published witness for the selection.
     /// A locally proved Register can lack a journal receipt if its reply was lost.
     pub(crate) async fn dirty_witness(
         &mut self,
@@ -381,7 +418,12 @@ impl<'a, P: OverlayIo + Send + Sync, T: AuthorityTransport + Sync> RecoveryJourn
             prepared: witness_prepared,
             selection,
             tree: self.witness_tree(bytes, state, id == prepared.id()).await?,
-            event: super::coordinator::subsumed_event(witness_prepared, head, seq, id),
+            event: Some(super::coordinator::subsumed_event(
+                witness_prepared,
+                head,
+                seq,
+                id,
+            )),
         }))
     }
 

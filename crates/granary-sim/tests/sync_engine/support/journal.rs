@@ -196,6 +196,7 @@ impl Journal {
             writer: self.writer,
             acknowledge_takeover: acknowledge.then_some(self.writer),
             acknowledge_resend: None,
+            acknowledge_missing_commit: None,
             faults,
         }
         .run(

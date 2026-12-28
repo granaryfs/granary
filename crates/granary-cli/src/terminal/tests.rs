@@ -781,9 +781,12 @@ fn writable_mount_guide_refusals_have_a_sentence_and_safe_retry() {
                 | "SyncCommitUnresolved"
                 | "RecoveryPublicationUnresolved"
                 | "WritableRefusalReportsPending"
+                | "RecoveryUnpublishedCommit"
         );
+        let detail =
+            (name == "RecoveryUnpublishedCommit").then_some("01010101010101010101010101010101");
         for prefix in ["", "intent refused: ", "overlay refused: "] {
-            let (sentence, can_retry) = recovery_remedy(&format!("{prefix}{name}"), None)
+            let (sentence, can_retry) = recovery_remedy(&format!("{prefix}{name}"), detail)
                 .unwrap_or_else(|| panic!("missing remedy for {prefix}{name}"));
             assert_eq!(can_retry, repeats, "{name}");
             assert!(sentence.ends_with('.'), "{name}: {sentence}");
