@@ -31,13 +31,20 @@ enum Fault {
     RejectRecreate,
     EqualEtag,
     MissingPutRevision,
+    MissingCreateAfterAck,
     Healthy,
     AliasRounds,
     LostCreate,
+    LostUncommittedCreate,
+    RefusedFreshCreate,
+    DeniedFreshCreate,
     LostEqualReplace,
     RefusedEqualReplace,
     DeleteReportedMissing,
+    DeleteDeadline,
+    DeleteThenError,
     CreateDeadline,
+    ReplaceDeadline,
     LostCreateAndUnreadable,
     NoDelete,
     AcceptPreDeleteRevision,
@@ -46,12 +53,14 @@ enum Fault {
     RefuseWrites,
     CreateOverlapOnly,
     MissingS3Etag,
-    ForeignCreate,
+    ForeignCreate { over_cap: bool },
     CommitAfterDelete,
     DeleteError,
     EqualRevision,
     CleanupRefill,
     RaceConflict,
+    RaceCommitFirst { replace: bool, retry: bool },
+    RaceCommitLast { replace: bool },
     CommitAndDeny,
     CommitAndConflict,
     EmptyPutEtag,
@@ -59,7 +68,13 @@ enum Fault {
     CommitThenMissing,
     ForeignRace,
     ForeignRaceThenMissing,
-    ForeignConflict,
+    ForeignConflict { over_cap: bool },
+    LostRaceWinner,
+    RaceDeadline,
+    ContradictoryRace,
+    UnreadableRace,
+    SlowRequests,
+    SlowCleanup,
 }
 
 #[derive(Debug)]
@@ -71,6 +86,9 @@ struct FaultStore {
     deleted_setup: AtomicBool,
     replaced: AtomicBool,
     read_count: AtomicUsize,
+    put_count: AtomicUsize,
+    delete_count: AtomicUsize,
+    delete_setup_put_count: AtomicUsize,
     race_read_count: AtomicUsize,
     conflict_create_count: AtomicUsize,
     conflict_replace_count: AtomicUsize,
@@ -89,6 +107,9 @@ impl FaultStore {
             deleted_setup: AtomicBool::new(false),
             replaced: AtomicBool::new(false),
             read_count: AtomicUsize::new(0),
+            put_count: AtomicUsize::new(0),
+            delete_count: AtomicUsize::new(0),
+            delete_setup_put_count: AtomicUsize::new(0),
             race_read_count: AtomicUsize::new(0),
             conflict_create_count: AtomicUsize::new(0),
             conflict_replace_count: AtomicUsize::new(0),
@@ -108,18 +129,30 @@ impl FaultStore {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct ConflictResponse;
+struct ConflictResponse(reqwest::StatusCode);
 
 impl ConflictResponse {
     /// Returns the error from an S3 conditional PUT through an in-process HTTP service.
     async fn put(path: &Path, mode: PutMode) -> object_store::Result<PutResult> {
+        Self(reqwest::StatusCode::CONFLICT)
+            .put_with_status(path, mode, 0)
+            .await
+    }
+
+    /// Sends an S3 conditional PUT to the configured wire response.
+    async fn put_with_status(
+        self,
+        path: &Path,
+        mode: PutMode,
+        max_retries: usize,
+    ) -> object_store::Result<PutResult> {
         AmazonS3Builder::new()
-            .with_http_connector(Self)
+            .with_http_connector(self)
             .with_bucket_name("scratch")
             .with_skip_signature(true)
             .with_conditional_put(S3ConditionalPut::ETagMatch)
             .with_retry(RetryConfig {
-                max_retries: 0,
+                max_retries,
                 ..Default::default()
             })
             .build()
@@ -151,7 +184,7 @@ impl HttpService for ConflictResponse {
                 || request.headers().contains_key("if-none-match")
         );
         let mut response = HttpResponse::new(Vec::new().into());
-        *response.status_mut() = reqwest::StatusCode::CONFLICT;
+        *response.status_mut() = self.0;
         Box::pin(std::future::ready(Ok(response)))
     }
 }
@@ -171,6 +204,10 @@ impl ObjectStore for FaultStore {
         clippy::too_many_lines,
         reason = "keeps the independent PUT fault cases together"
     )]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "drives the paused Tokio clock in tests"
+    )]
     fn put_opts<'a, 'b, 'f>(
         &'a self,
         path: &'b Path,
@@ -183,7 +220,14 @@ impl ObjectStore for FaultStore {
         Self: 'f,
     {
         Box::pin(async move {
+            self.put_count.fetch_add(1, Ordering::Relaxed);
+            if self.fault == Fault::SlowRequests {
+                tokio::time::sleep(Duration::from_secs(4)).await;
+            }
             let name = path.filename().unwrap();
+            if name == "deleted" && opts.mode == PutMode::Create {
+                self.delete_setup_put_count.fetch_add(1, Ordering::Relaxed);
+            }
             let create_race = name.starts_with("create-race-");
             let replace_race = self.fault != Fault::CreateOverlapOnly
                 && name.starts_with("replace-race-")
@@ -216,6 +260,36 @@ impl ObjectStore for FaultStore {
                 source: "fixture replace refusal".into(),
             };
             match (&opts.mode, self.fault, name) {
+                (_, Fault::RaceCommitFirst { replace, retry }, _)
+                    if race && replace == replace_race =>
+                {
+                    let mode = std::mem::replace(&mut opts.mode, PutMode::Overwrite);
+                    self.inner
+                        .put_opts(path, payload.clone(), opts.clone())
+                        .await?;
+                    self.late_commit.notify_one();
+                    let first_answer = Err(response_lost());
+                    if retry {
+                        self.committed.notified().await;
+                        opts.mode = mode;
+                        return self.inner.put_opts(path, payload, opts).await;
+                    }
+                    return first_answer;
+                }
+                (_, Fault::RaceCommitLast { replace }, _) if race && replace == replace_race => {
+                    self.late_commit.notified().await;
+                    opts.mode = PutMode::Overwrite;
+                    let result = self.inner.put_opts(path, payload, opts).await?;
+                    self.committed.notify_one();
+                    return Ok(result);
+                }
+                (PutMode::Create, Fault::MissingCreateAfterAck, "create") => {
+                    return Ok(PutResult {
+                        e_tag: None,
+                        version: None,
+                        extensions: Extensions::default(),
+                    });
+                }
                 (_, Fault::RaceConflict, _) if race && !repeat => {
                     return ConflictResponse::put(path, opts.mode).await;
                 }
@@ -237,17 +311,29 @@ impl ObjectStore for FaultStore {
                         source: "Unable to extract metadata from headers: ETag Header missing from response".into(),
                     });
                 }
-                (PutMode::Create, Fault::ForeignCreate, "create") if exists.is_none() => {
-                    self.inner
-                        .put(path, PutPayload::from_static(&[b'x'; 129]))
-                        .await?;
+                (PutMode::Create, Fault::RefusedFreshCreate, "create") => {
                     return Err(taken());
                 }
-                (PutMode::Create, Fault::ForeignConflict, "create") => {
+                (PutMode::Create, Fault::DeniedFreshCreate, "create") => {
+                    return Err(StoreError::PermissionDenied {
+                        path: path.to_string(),
+                        source: "fixture fresh create denied".into(),
+                    });
+                }
+                (
+                    PutMode::Create,
+                    Fault::ForeignCreate { over_cap } | Fault::ForeignConflict { over_cap },
+                    "create",
+                ) if exists.is_none() => {
+                    let foreign: &'static [u8] = if over_cap { &[b'x'; 129] } else { b"foreign" };
                     self.inner
-                        .put(path, PutPayload::from_static(b"foreign"))
+                        .put(path, PutPayload::from_static(foreign))
                         .await?;
-                    return ConflictResponse::put(path, PutMode::Create).await;
+                    return if matches!(self.fault, Fault::ForeignConflict { .. }) {
+                        ConflictResponse::put(path, PutMode::Create).await
+                    } else {
+                        Err(taken())
+                    };
                 }
                 (PutMode::Create, Fault::CommitThenMissing, "create-race-0")
                     if !self.replaced.swap(true, Ordering::Relaxed) =>
@@ -360,7 +446,14 @@ impl ObjectStore for FaultStore {
                     self.inner.put_opts(path, payload, opts).await?;
                     return Err(response_lost());
                 }
+                (PutMode::Create, Fault::LostUncommittedCreate, "create") => {
+                    return Err(response_lost());
+                }
                 (PutMode::Create, Fault::CreateDeadline, "create") if exists.is_none() => {
+                    self.inner.put_opts(path, payload, opts).await?;
+                    return std::future::pending().await;
+                }
+                (PutMode::Update(_), Fault::ReplaceDeadline, "create") => {
                     self.inner.put_opts(path, payload, opts).await?;
                     return std::future::pending().await;
                 }
@@ -384,8 +477,23 @@ impl ObjectStore for FaultStore {
                 }
                 _ => {}
             }
+            let payload = if race && self.fault == Fault::ContradictoryRace {
+                PutPayload::from_static(b"unexpected bytes")
+            } else {
+                payload
+            };
             let size = payload.content_length();
             let mut result = self.inner.put_opts(path, payload, opts).await?;
+            if race {
+                match self.fault {
+                    Fault::LostRaceWinner => return Err(response_lost()),
+                    Fault::RaceDeadline => return std::future::pending().await,
+                    Fault::SlowCleanup if name == "create-race-64" => {
+                        return std::future::pending().await;
+                    }
+                    _ => {}
+                }
+            }
             if self.fault == Fault::SizeRevision && name == "create" {
                 result.e_tag = Some(size.to_string());
             }
@@ -403,6 +511,10 @@ impl ObjectStore for FaultStore {
     }
 
     // Exposes the selected backend's stale body or revision metadata when requested.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "drives the paused Tokio clock in tests"
+    )]
     fn get_opts<'a, 'b, 'f>(&'a self, path: &'b Path, opts: GetOptions) -> BoxFut<'f, GetResult>
     where
         'a: 'f,
@@ -411,6 +523,33 @@ impl ObjectStore for FaultStore {
     {
         Box::pin(async move {
             self.read_count.fetch_add(1, Ordering::Relaxed);
+            if self.fault == Fault::SlowCleanup {
+                let reads = if path.filename() == Some("create-race-64") {
+                    self.race_read_count.fetch_add(1, Ordering::Relaxed)
+                } else {
+                    self.race_read_count.load(Ordering::Relaxed)
+                };
+                // Delay cleanup reads after the unanswered PUT or after
+                // recreation starts. The recreation check only reads "deleted".
+                if reads >= 2
+                    || (path.filename() != Some("deleted")
+                        && self.delete_setup_put_count.load(Ordering::Relaxed) >= 2)
+                {
+                    tokio::time::sleep(Duration::from_secs(4)).await;
+                }
+            }
+            if self.fault == Fault::RaceDeadline && path.filename() == Some("create-race-0") {
+                self.race_read_count.fetch_add(1, Ordering::Relaxed);
+            }
+            if self.fault == Fault::UnreadableRace
+                && path.filename() == Some("create-race-0")
+                && self.race_read_count.fetch_add(1, Ordering::Relaxed) < 2
+            {
+                return Err(StoreError::Generic {
+                    store: "fixture",
+                    source: "GET https://probe-user:probe-secret@example.invalid/ failed".into(),
+                });
+            }
             if self.fault == Fault::CleanupRefill {
                 match path.filename() {
                     Some("00") => self.late_commit.notified().await,
@@ -485,7 +624,9 @@ impl ObjectStore for FaultStore {
         self.inner.put_multipart_opts(path, opts)
     }
 
+    // Counts calls at the handle boundary even when the fixture refuses to delete.
     fn delete_stream(&self, paths: BoxStream<Path>) -> BoxStream<Path> {
+        let count = self.delete_count.fetch_add(1, Ordering::Relaxed);
         if self.fault == Fault::DeleteError {
             return Box::pin(DeleteReportedMissing(paths));
         }
@@ -493,6 +634,12 @@ impl ObjectStore for FaultStore {
             return paths;
         }
         let deleted = self.inner.delete_stream(paths);
+        if self.fault == Fault::DeleteDeadline && count == 0 {
+            return Box::pin(DeleteThenPending(deleted));
+        }
+        if self.fault == Fault::DeleteThenError {
+            return Box::pin(DeleteThenError(deleted));
+        }
         if self.fault == Fault::DeleteReportedMissing {
             return Box::pin(DeleteReportedMissing(deleted));
         }
@@ -552,6 +699,43 @@ impl futures_core::Stream for DeleteReportedMissing {
     }
 }
 
+/// Performs the DELETE and returns an ordinary store error.
+struct DeleteThenError(BoxStream<Path>);
+
+impl futures_core::Stream for DeleteThenError {
+    type Item = object_store::Result<Path>;
+
+    // Replaces successful deletion results with adapter errors.
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> Poll<Option<Self::Item>> {
+        match self.0.as_mut().poll_next(cx) {
+            Poll::Ready(Some(Ok(_))) => Poll::Ready(Some(Err(StoreError::Generic {
+                store: "fixture",
+                source: "delete response lost".into(),
+            }))),
+            result => result,
+        }
+    }
+}
+
+/// Performs the DELETE and leaves its answer pending.
+struct DeleteThenPending(BoxStream<Path>);
+
+impl futures_core::Stream for DeleteThenPending {
+    type Item = object_store::Result<Path>;
+
+    // Drives the in-memory deletion without yielding its answer.
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> Poll<Option<Self::Item>> {
+        let _ = self.0.as_mut().poll_next(cx);
+        Poll::Pending
+    }
+}
+
 /// Confirms cleanup leaves a previous run's scratch key in place.
 #[tokio::test]
 async fn memory_checks_and_cleans_only_its_own_keys() {
@@ -562,9 +746,10 @@ async fn memory_checks_and_cleans_only_its_own_keys() {
         .put(&leftover, PutPayload::from_static(b"leftover"))
         .await
         .unwrap();
-    let report = check_conditional_writes(&store, &store, &prefix, NonZeroU32::new(3).unwrap())
-        .await
-        .unwrap();
+    let report =
+        check_conditional_writes(&store, &store, &store, &prefix, NonZeroU32::new(3).unwrap())
+            .await
+            .unwrap();
     assert!(!report.equal_bytes_keep_revision);
     assert_eq!(report.own_write_reported_taken_count, 0);
     assert_eq!(report.overlapped_round_count, 6);
@@ -587,6 +772,7 @@ async fn memory_checks_and_cleans_only_its_own_keys() {
 /// Checks the diagnostic for each independently injected fault.
 #[tokio::test]
 async fn names_each_broken_condition() {
+    let prefix = Path::from("tests");
     for (fault, expected, name) in [
         (
             Fault::OverwriteTaken,
@@ -609,6 +795,12 @@ async fn names_each_broken_condition() {
             "create-race-0",
         ),
         (
+            Fault::ContradictoryRace,
+            "racing create read-back differs",
+            "create-race-0",
+        ),
+        (Fault::UnreadableRace, "read failed", "create-race-0"),
+        (
             Fault::AcceptStale,
             "replace accepted an old revision",
             "create",
@@ -625,6 +817,11 @@ async fn names_each_broken_condition() {
         ),
         (Fault::StaleRead, "replace read-back differs", "create"),
         (
+            Fault::MissingCreateAfterAck,
+            "create read-back differs",
+            "create",
+        ),
+        (
             Fault::RejectRecreate,
             "create after delete was refused",
             "deleted",
@@ -632,13 +829,37 @@ async fn names_each_broken_condition() {
     ] {
         let store = FaultStore::new(fault);
         let result =
-            check_conditional_writes(&store, &store, &Path::from("tests"), NonZeroU32::MIN).await;
-        match result {
-            Err(ConditionError::Failed { condition, path }) => {
-                assert_eq!(condition, expected, "{fault:?}");
+            check_conditional_writes(&store, &store, &store, &prefix, NonZeroU32::MIN).await;
+        let error = result.expect_err(expected);
+        let guidance = match &error {
+            ConditionError::Failed { condition, path } => {
+                assert_ne!(fault, Fault::UnreadableRace);
+                assert_eq!(*condition, expected, "{fault:?}");
                 assert_eq!(path.filename(), Some(name), "{fault:?}");
+                "check that the store enforces conditional writes and provides consistent reads"
             }
-            other => panic!("{fault:?}: expected {expected}, got {other:?}"),
+            ConditionError::Store {
+                operation: "read",
+                path,
+                source: StoreError::Generic { .. },
+            } if fault == Fault::UnreadableRace => {
+                assert_eq!(path.filename(), Some(name));
+                "check scratch read permissions and store availability"
+            }
+            _ => panic!("{fault:?}: expected {expected}, got {error:?}"),
+        };
+        let message = error.to_string();
+        assert!(
+            message.contains(expected) && message.contains(guidance),
+            "{message}"
+        );
+        assert!(
+            !message.contains("probe-secret") && !message.contains("https://"),
+            "{message}"
+        );
+        if fault == Fault::ContradictoryRace {
+            assert_eq!(only_object(&store, &prefix).await, b"unexpected bytes");
+            continue;
         }
         let mut keys = store.inner.list(None);
         assert!(
@@ -650,30 +871,35 @@ async fn names_each_broken_condition() {
     }
 }
 
-/// Counts writes where the observed bytes attribute a refused response.
+/// Counts a serial create reported taken when read-back shows its body.
 #[tokio::test]
-async fn counts_own_write_reported_taken_or_stale() {
-    for fault in [Fault::OwnCreateTaken, Fault::OwnReplaceStale] {
-        let store = FaultStore::new(fault);
-        let report = check_conditional_writes(
-            &store,
-            &store,
-            &Path::from("tests"),
-            NonZeroU32::new(2).unwrap(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(report.own_write_reported_taken_count, 1, "{fault:?}");
-    }
+async fn counts_own_write_reported_taken() {
+    let store = FaultStore::new(Fault::OwnCreateTaken);
+    let report = check_conditional_writes(
+        &store,
+        &store,
+        &store,
+        &Path::from("tests"),
+        NonZeroU32::MIN,
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.own_write_reported_taken_count, 1);
 }
 
 /// A new version ID can accompany an unchanged `ETag`.
 #[tokio::test]
 async fn reports_when_equal_bytes_change_the_enforced_version() {
     let store = FaultStore::new(Fault::EqualEtag);
-    let report = check_conditional_writes(&store, &store, &Path::from("tests"), NonZeroU32::MIN)
-        .await
-        .unwrap();
+    let report = check_conditional_writes(
+        &store,
+        &store,
+        &store,
+        &Path::from("tests"),
+        NonZeroU32::MIN,
+    )
+    .await
+    .unwrap();
     assert!(!report.equal_bytes_keep_revision);
 }
 
@@ -681,9 +907,15 @@ async fn reports_when_equal_bytes_change_the_enforced_version() {
 #[tokio::test]
 async fn rejects_revision_supplied_only_by_read_back() {
     let store = FaultStore::new(Fault::MissingPutRevision);
-    let error = check_conditional_writes(&store, &store, &Path::from("tests"), NonZeroU32::MIN)
-        .await
-        .unwrap_err();
+    let error = check_conditional_writes(
+        &store,
+        &store,
+        &store,
+        &Path::from("tests"),
+        NonZeroU32::MIN,
+    )
+    .await
+    .unwrap_err();
     assert!(
         error
             .to_string()
@@ -695,9 +927,15 @@ async fn rejects_revision_supplied_only_by_read_back() {
 #[tokio::test]
 async fn rejects_unobserved_overlap() {
     let store = InMemory::new();
-    let error = check_conditional_writes(&store, &store, &Path::from("tests"), NonZeroU32::MIN)
-        .await
-        .unwrap_err();
+    let error = check_conditional_writes(
+        &store,
+        &store,
+        &store,
+        &Path::from("tests"),
+        NonZeroU32::MIN,
+    )
+    .await
+    .unwrap_err();
     assert!(error.to_string().contains("no racing creates overlapped"));
 }
 
@@ -708,6 +946,7 @@ async fn rejects_aliased_rounds() {
     let error = check_conditional_writes(
         &store,
         &store,
+        &store,
         &Path::from("tests"),
         NonZeroU32::new(2).unwrap(),
     )
@@ -716,31 +955,317 @@ async fn rejects_aliased_rounds() {
     assert!(error.to_string().contains("neither racing create won"));
 }
 
-/// An ambiguous response is settled by the current body and revision.
+/// A lost create answer is reported even when a fresh retry confirms the check.
 #[tokio::test]
 async fn accepts_commits_after_lost_responses() {
-    for fault in [Fault::LostCreate, Fault::CreateDeadline] {
-        let store = FaultStore::new(fault);
-        let report =
-            check_conditional_writes(&store, &store, &Path::from("tests"), NonZeroU32::MIN)
-                .await
-                .unwrap_or_else(|error| panic!("{fault:?}: {error}"));
-        assert!(!report.equal_bytes_keep_revision);
-        assert_eq!(report.may_appear_later.len(), 1);
-        assert_eq!(
-            report.may_appear_later.first().unwrap().filename(),
-            Some("create")
-        );
-    }
+    let store = FaultStore::new(Fault::LostCreate);
+    let report = check_conditional_writes(
+        &store,
+        &store,
+        &store,
+        &Path::from("tests"),
+        NonZeroU32::MIN,
+    )
+    .await
+    .unwrap();
+    assert!(!report.equal_bytes_keep_revision);
+    assert_eq!(report.may_appear_later.len(), 1);
+    assert_eq!(
+        report.may_appear_later.first().unwrap().filename(),
+        Some("create")
+    );
+}
+
+/// A fresh retry cannot qualify an earlier create whose lost answer is still unproved.
+#[tokio::test]
+async fn first_create_requires_evidence_after_a_lost_answer() {
+    let store = FaultStore::new(Fault::LostUncommittedCreate);
+    let prefix = Path::from("tests");
+    let error = check_conditional_writes(&store, &store, &store, &prefix, NonZeroU32::MIN)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("create failed at"));
+    assert_eq!(store.put_count.load(Ordering::Relaxed), 1);
+}
+
+/// A lost winning answer can be proved in both races by the saved body and a refused loser.
+#[tokio::test]
+async fn lost_race_winner_is_proved_by_read_back() {
+    let store = FaultStore::new(Fault::LostRaceWinner);
+    let report = check_conditional_writes(
+        &store,
+        &store,
+        &store,
+        &Path::from("tests"),
+        NonZeroU32::MIN,
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.overlapped_round_count, 2);
+    assert_eq!(report.inconclusive_round_count, 0);
+}
+
+/// A timed-out race cannot qualify the store even if the write reached storage.
+#[tokio::test(start_paused = true)]
+async fn race_deadline_refuses_even_when_the_winner_is_visible() {
+    let store = FaultStore::new(Fault::RaceDeadline);
+    let error = check_conditional_writes(
+        &store,
+        &store,
+        &store,
+        &Path::from("tests"),
+        NonZeroU32::MIN,
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("create timed out at"), "{error}");
+    assert!(
+        error.contains("check store availability and latency"),
+        "{error}"
+    );
+    assert!(store.race_read_count.load(Ordering::Relaxed) >= 2);
+}
+
+/// A timed-out first create cannot be replaced with evidence from a fresh name.
+#[tokio::test(start_paused = true)]
+async fn create_deadline_refuses_even_when_the_object_is_visible() {
+    let store = FaultStore::new(Fault::CreateDeadline);
+    let error = check_conditional_writes(
+        &store,
+        &store,
+        &store,
+        &Path::from("tests"),
+        NonZeroU32::MIN,
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("create timed out at"), "{error}");
+    assert!(
+        error.contains("check store availability and latency"),
+        "{error}"
+    );
+    assert_eq!(store.put_count.load(Ordering::Relaxed), 1);
+}
+
+/// A serial replacement whose request runs out of time cannot qualify the store.
+#[tokio::test(start_paused = true)]
+async fn replace_deadline_refuses_even_when_the_object_is_visible() {
+    let store = FaultStore::new(Fault::ReplaceDeadline);
+    let error = check_conditional_writes(
+        &store,
+        &store,
+        &store,
+        &Path::from("tests"),
+        NonZeroU32::MIN,
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("replace timed out at"), "{error}");
+    assert!(
+        error.contains("check store availability and latency"),
+        "{error}"
+    );
+}
+
+/// A write reported refused cannot be counted as a winner just because its body appeared.
+#[tokio::test]
+async fn race_refusal_must_match_read_back() {
+    let store = FaultStore::new(Fault::OwnReplaceStale);
+    let error = check_conditional_writes(
+        &store,
+        &store,
+        &store,
+        &Path::from("tests"),
+        NonZeroU32::new(2).unwrap(),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("racing replace read-back contradicts a refusal"),
+        "{error}"
+    );
+}
+
+/// Both race handles can write and read the scratch objects without issuing a DELETE.
+#[tokio::test]
+async fn probe_deletes_only_through_cleanup_handle() {
+    let first = FaultStore::new(Fault::NoDelete);
+    let second = FaultStore {
+        inner: first.inner.clone(),
+        race: first.race.clone(),
+        ..FaultStore::new(Fault::NoDelete)
+    };
+    let cleanup = FaultStore {
+        inner: first.inner.clone(),
+        ..FaultStore::new(Fault::Healthy)
+    };
+    let result = check_conditional_writes(
+        &first,
+        &second,
+        &cleanup,
+        &Path::from("tests"),
+        NonZeroU32::MIN,
+    )
+    .await;
+    assert_eq!(first.delete_count.load(Ordering::Relaxed), 0);
+    assert_eq!(second.delete_count.load(Ordering::Relaxed), 0);
+    assert!(cleanup.delete_count.load(Ordering::Relaxed) > 0);
+    assert_eq!(result.unwrap().overlapped_round_count, 2);
+    let mut keys = first.inner.list(None);
+    assert!(poll_fn(|cx| keys.as_mut().poll_next(cx)).await.is_none());
+}
+
+/// Many individually timely writes still stop at the whole-check deadline.
+#[tokio::test(start_paused = true)]
+async fn check_deadline_bounds_slow_requests() {
+    let store = FaultStore::new(Fault::SlowRequests);
+    let error = timeout(
+        Duration::from_secs(121),
+        check_conditional_writes(
+            &store,
+            &store,
+            &store,
+            &Path::from("tests"),
+            NonZeroU32::MAX,
+        ),
+    )
+    .await
+    .expect("the check must stop by its own deadline")
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("conditional-write checks timed out")
+    );
+    assert!(store.put_count.load(Ordering::Relaxed) <= 60);
+    assert!(store.read_count.load(Ordering::Relaxed) <= 120);
+    assert!(store.delete_count.load(Ordering::Relaxed) <= 30);
+}
+
+/// An immediately ready store must still give the check timer a chance to expire.
+#[tokio::test(start_paused = true)]
+async fn check_deadline_runs_with_immediately_ready_requests() {
+    let store = InMemory::new();
+    let prefix = Path::from("tests");
+    let (result, (), overlapped) = poll_pair(
+        Box::pin(check_conditional_writes(
+            &store,
+            &store,
+            &store,
+            &prefix,
+            NonZeroU32::new(1024).unwrap(),
+        )),
+        tokio::time::advance(CHECK_TIMEOUT + Duration::from_secs(1)),
+    )
+    .await;
+    let error = result.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("conditional-write checks timed out"),
+        "{error}"
+    );
+    assert!(overlapped, "the check must yield while the clock advances");
+}
+
+/// A cleanup deadline reports every unverified key and the unanswered PUT.
+#[tokio::test(start_paused = true)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "measures elapsed paused test time"
+)]
+async fn cleanup_deadline_bounds_total_time() {
+    let store = FaultStore::new(Fault::SlowCleanup);
+    let start = tokio::time::Instant::now();
+    let result = timeout(
+        Duration::from_secs(35),
+        check_conditional_writes(
+            &store,
+            &store,
+            &store,
+            &Path::from("tests"),
+            NonZeroU32::new(65).unwrap(),
+        ),
+    )
+    .await
+    .expect("the probe must stop cleanup within its own deadline");
+    assert_eq!(start.elapsed(), Duration::from_secs(20));
+    let Err(ConditionError::Observations {
+        check,
+        prefix,
+        inconclusive_round_count: 1,
+        may_appear_later,
+    }) = result
+    else {
+        panic!("expected a deadline with an unanswered PUT: {result:?}");
+    };
+    let unanswered = prefix.clone().join("create-race-64");
+    assert_eq!(may_appear_later, BTreeSet::from([unanswered.clone()]));
+    let ConditionError::Cleanup {
+        check: Some(check),
+        remaining,
+        ..
+    } = *check
+    else {
+        panic!("expected a cleanup failure: {check:?}");
+    };
+    assert!(matches!(
+        *check,
+        ConditionError::Timeout { operation: "create", path } if path == unanswered
+    ));
+    // Only the first 32 sorted keys have completed their absence checks.
+    let attempted: BTreeSet<_> = ["create", "missing"]
+        .map(|name| prefix.clone().join(name))
+        .into_iter()
+        .chain((0..65).map(|round| prefix.clone().join(format!("create-race-{round}"))))
+        .collect();
+    assert_eq!(remaining, attempted.into_iter().skip(32).collect());
+    assert!(store.delete_count.load(Ordering::Relaxed) <= 2 * CLEANUP_WIDTH);
+}
+
+/// The cleanup timer also applies when the checks succeed.
+#[tokio::test(start_paused = true)]
+async fn cleanup_deadline_after_successful_checks() {
+    let store = FaultStore::new(Fault::SlowCleanup);
+    let result = timeout(
+        Duration::from_secs(35),
+        check_conditional_writes(
+            &store,
+            &store,
+            &store,
+            &Path::from("tests"),
+            NonZeroU32::new(64).unwrap(),
+        ),
+    )
+    .await
+    .expect("the probe must stop cleanup within its own deadline");
+    assert!(
+        matches!(
+            result,
+            Err(ConditionError::Cleanup { check: None, ref remaining, .. }) if !remaining.is_empty()
+        ),
+        "{result:?}"
+    );
+    assert!(store.delete_count.load(Ordering::Relaxed) <= 2 * CLEANUP_WIDTH + 1);
 }
 
 /// Checks ambiguity in the equal-body case separately from a fresh create.
 #[tokio::test]
 async fn accepts_equal_replace_after_lost_response() {
     let store = FaultStore::new(Fault::LostEqualReplace);
-    let report = check_conditional_writes(&store, &store, &Path::from("tests"), NonZeroU32::MIN)
-        .await
-        .unwrap();
+    let report = check_conditional_writes(
+        &store,
+        &store,
+        &store,
+        &Path::from("tests"),
+        NonZeroU32::MIN,
+    )
+    .await
+    .unwrap();
     assert!(!report.equal_bytes_keep_revision);
 }
 
@@ -748,9 +1273,15 @@ async fn accepts_equal_replace_after_lost_response() {
 #[tokio::test]
 async fn rejects_size_based_revision() {
     let store = FaultStore::new(Fault::SizeRevision);
-    let error = check_conditional_writes(&store, &store, &Path::from("tests"), NonZeroU32::MIN)
-        .await
-        .unwrap_err();
+    let error = check_conditional_writes(
+        &store,
+        &store,
+        &store,
+        &Path::from("tests"),
+        NonZeroU32::MIN,
+    )
+    .await
+    .unwrap_err();
     assert!(
         error
             .to_string()
@@ -762,9 +1293,15 @@ async fn rejects_size_based_revision() {
 #[tokio::test]
 async fn rejects_pre_delete_revision() {
     let store = FaultStore::new(Fault::AcceptPreDeleteRevision);
-    let error = check_conditional_writes(&store, &store, &Path::from("tests"), NonZeroU32::MIN)
-        .await
-        .unwrap_err();
+    let error = check_conditional_writes(
+        &store,
+        &store,
+        &store,
+        &Path::from("tests"),
+        NonZeroU32::MIN,
+    )
+    .await
+    .unwrap_err();
     assert!(
         error
             .to_string()
@@ -781,9 +1318,15 @@ async fn rejects_one_sided_visibility() {
         race: first.race.clone(),
         ..FaultStore::new(Fault::Healthy)
     };
-    let error = check_conditional_writes(&first, &second, &Path::from("tests"), NonZeroU32::MIN)
-        .await
-        .unwrap_err();
+    let error = check_conditional_writes(
+        &first,
+        &second,
+        &first,
+        &Path::from("tests"),
+        NonZeroU32::MIN,
+    )
+    .await
+    .unwrap_err();
     assert!(
         error
             .to_string()
@@ -795,10 +1338,16 @@ async fn rejects_one_sided_visibility() {
 #[tokio::test]
 async fn reports_failed_check_and_unremoved_keys() {
     let store = FaultStore::new(Fault::NoDelete);
-    let error = check_conditional_writes(&store, &store, &Path::from("tests"), NonZeroU32::MIN)
-        .await
-        .unwrap_err()
-        .to_string();
+    let error = check_conditional_writes(
+        &store,
+        &store,
+        &store,
+        &Path::from("tests"),
+        NonZeroU32::MIN,
+    )
+    .await
+    .unwrap_err()
+    .to_string();
     assert!(error.contains("deleted name remains visible"));
     for name in [
         "/create",
@@ -815,9 +1364,15 @@ async fn reports_failed_check_and_unremoved_keys() {
 #[tokio::test]
 async fn reports_unknown_equal_write() {
     let store = FaultStore::new(Fault::RefusedEqualReplace);
-    let error = check_conditional_writes(&store, &store, &Path::from("tests"), NonZeroU32::MIN)
-        .await
-        .unwrap_err();
+    let error = check_conditional_writes(
+        &store,
+        &store,
+        &store,
+        &Path::from("tests"),
+        NonZeroU32::MIN,
+    )
+    .await
+    .unwrap_err();
     assert!(
         error
             .to_string()
@@ -829,9 +1384,15 @@ async fn reports_unknown_equal_write() {
 #[tokio::test]
 async fn accepts_delete_reported_missing() {
     let store = FaultStore::new(Fault::DeleteReportedMissing);
-    check_conditional_writes(&store, &store, &Path::from("tests"), NonZeroU32::MIN)
-        .await
-        .unwrap();
+    check_conditional_writes(
+        &store,
+        &store,
+        &store,
+        &Path::from("tests"),
+        NonZeroU32::MIN,
+    )
+    .await
+    .unwrap();
     let mut keys = store.inner.list(None);
     assert!(
         std::future::poll_fn(|cx| keys.as_mut().poll_next(cx))
@@ -845,7 +1406,7 @@ async fn accepts_delete_reported_missing() {
 async fn unreadable_object_stays_and_is_reported() {
     let store = FaultStore::new(Fault::LostCreateAndUnreadable);
     let prefix = Path::from("tests");
-    let error = check_conditional_writes(&store, &store, &prefix, NonZeroU32::MIN)
+    let error = check_conditional_writes(&store, &store, &store, &prefix, NonZeroU32::MIN)
         .await
         .unwrap_err();
     assert!(error.to_string().contains("read failed"));
@@ -870,13 +1431,19 @@ async fn denied_race_loser_is_inconclusive() {
         race: first.race.clone(),
         ..FaultStore::new(Fault::RefuseWrites)
     };
-    let error = check_conditional_writes(&first, &second, &Path::from("tests"), NonZeroU32::MIN)
-        .await
-        .unwrap_err();
+    let error = check_conditional_writes(
+        &first,
+        &second,
+        &first,
+        &Path::from("tests"),
+        NonZeroU32::MIN,
+    )
+    .await
+    .unwrap_err();
     assert!(matches!(
         error,
         ConditionError::Observations {
-            inconclusive_round_count: 2,
+            inconclusive_round_count: 1,
             ..
         }
     ));
@@ -891,35 +1458,131 @@ async fn race_repeats_s3_conflict_for_a_conditional_refusal() {
         race: first.race.clone(),
         ..FaultStore::new(Fault::RaceConflict)
     };
-    let report = check_conditional_writes(&first, &second, &Path::from("tests"), NonZeroU32::MIN)
-        .await
-        .unwrap();
+    let report = check_conditional_writes(
+        &first,
+        &second,
+        &first,
+        &Path::from("tests"),
+        NonZeroU32::MIN,
+    )
+    .await
+    .unwrap();
     assert_eq!(report.overlapped_round_count, 2);
     assert_eq!(report.inconclusive_round_count, 0);
     assert_eq!(second.conflict_create_count.load(Ordering::Relaxed), 2);
     assert_eq!(second.conflict_replace_count.load(Ordering::Relaxed), 2);
 }
 
+/// A hidden retry can report a refusal after both writes committed.
+#[tokio::test]
+async fn hidden_retry_can_mask_two_commits() {
+    for replace in [false, true] {
+        for retry in [true, false] {
+            let first = FaultStore::new(Fault::RaceCommitLast { replace });
+            let second = FaultStore {
+                inner: first.inner.clone(),
+                race: first.race.clone(),
+                late_commit: first.late_commit.clone(),
+                committed: first.committed.clone(),
+                ..FaultStore::new(Fault::RaceCommitFirst { replace, retry })
+            };
+            let result = check_conditional_writes(
+                &first,
+                &second,
+                &first,
+                &Path::from("tests"),
+                NonZeroU32::MIN,
+            )
+            .await;
+            if retry {
+                assert_eq!(result.unwrap().overlapped_round_count, 2);
+                continue;
+            }
+            let Err(ConditionError::Observations {
+                check,
+                inconclusive_round_count: 1,
+                ..
+            }) = result
+            else {
+                panic!("expected refusal of a double commit: {result:?}");
+            };
+            let expected = if replace {
+                "replace-race-0"
+            } else {
+                "create-race-0"
+            };
+            assert!(
+                matches!(
+                    *check,
+                    ConditionError::Store { source: StoreError::Generic { .. }, ref path, .. }
+                        if path.filename() == Some(expected)
+                ),
+                "{check:?}"
+            );
+        }
+    }
+}
+
+/// Disabling retries preserves the S3 wire distinction between conflict and refusal.
+#[tokio::test(start_paused = true)]
+async fn s3_status_mapping_with_and_without_retries() {
+    let path = Path::from("tests/key");
+    for max_retries in [0, 1] {
+        for mode in [
+            PutMode::Create,
+            PutMode::Update(UpdateVersion {
+                e_tag: Some("\"old\"".into()),
+                version: None,
+            }),
+        ] {
+            let conflict = ConflictResponse(reqwest::StatusCode::CONFLICT)
+                .put_with_status(&path, mode.clone(), max_retries)
+                .await
+                .unwrap_err();
+            assert!(is_s3_conflict(&conflict), "{conflict:?}");
+            let refused = ConflictResponse(reqwest::StatusCode::PRECONDITION_FAILED)
+                .put_with_status(&path, mode.clone(), max_retries)
+                .await
+                .unwrap_err();
+            assert!(
+                match mode {
+                    PutMode::Create =>
+                        matches!(refused, StoreError::AlreadyExists { .. })
+                            && !is_s3_conflict(&refused),
+                    _ => matches!(refused, StoreError::Precondition { .. }),
+                },
+                "{refused:?}"
+            );
+        }
+    }
+}
+
 /// Each race kind must produce an overlapping, decisive round.
 #[tokio::test]
 async fn create_overlap_cannot_cover_serial_replaces() {
     let store = FaultStore::new(Fault::CreateOverlapOnly);
-    let error = check_conditional_writes(&store, &store, &Path::from("tests"), NonZeroU32::MIN)
-        .await
-        .unwrap_err();
+    let error = check_conditional_writes(
+        &store,
+        &store,
+        &store,
+        &Path::from("tests"),
+        NonZeroU32::MIN,
+    )
+    .await
+    .unwrap_err();
     assert!(error.to_string().contains("no racing replaces overlapped"));
 }
 
-/// A request can commit after its key was confirmed absent during cleanup.
+/// Refusing the probe still reports a write that can appear after cleanup.
 #[tokio::test]
-async fn reports_late_create_even_when_the_check_passes() {
+async fn reports_late_create_after_refusing_the_check() {
     Box::pin(tokio::task::LocalSet::new().run_until(async {
         let store = FaultStore::new(Fault::CommitAfterDelete);
         let prefix = Path::from("tests");
-        let report = check_conditional_writes(&store, &store, &prefix, NonZeroU32::new(2).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(report.overlapped_round_count, 3);
+        let error =
+            check_conditional_writes(&store, &store, &store, &prefix, NonZeroU32::new(2).unwrap())
+                .await
+                .unwrap_err();
         store.late_commit.notify_one();
         store.committed.notified().await;
         let mut keys = store.inner.list(Some(&prefix));
@@ -929,31 +1592,46 @@ async fn reports_late_create_even_when_the_check_passes() {
             .unwrap()
             .location;
         assert_eq!(key.filename(), Some("create-race-0"));
-        assert_eq!(report.may_appear_later, BTreeSet::from([key]));
-        assert_eq!(report.inconclusive_round_count, 1);
+        assert!(matches!(
+            error,
+            ConditionError::Observations {
+                inconclusive_round_count: 1,
+                may_appear_later,
+                ..
+            } if may_appear_later == BTreeSet::from([key])
+        ));
     }))
     .await;
 }
 
-/// A delayed create can become visible between the race's two reads.
+/// Differing read-back leaves the race unproved even if a late write explains it.
 #[tokio::test]
 async fn late_create_between_reads_is_inconclusive() {
     Box::pin(tokio::task::LocalSet::new().run_until(async {
         let store = FaultStore::new(Fault::CommitBetweenReads);
-        let report = check_conditional_writes(
+        let error = check_conditional_writes(
+            &store,
             &store,
             &store,
             &Path::from("tests"),
             NonZeroU32::new(2).unwrap(),
         )
         .await
-        .unwrap();
-        assert_eq!(report.overlapped_round_count, 3);
-        assert_eq!(report.inconclusive_round_count, 1);
-        assert_eq!(
-            report.may_appear_later,
-            BTreeSet::from([report.scratch_prefix.join("create-race-0")])
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("race read-back differs between handles")
         );
+        assert!(matches!(
+            error,
+            ConditionError::Observations {
+                prefix,
+                inconclusive_round_count: 1,
+                may_appear_later,
+                ..
+            } if may_appear_later == BTreeSet::from([prefix.clone().join("create-race-0")])
+        ));
     }))
     .await;
 }
@@ -968,8 +1646,14 @@ async fn first_create_retries_without_acknowledged_revision() {
         Fault::EmptyPutEtag,
     ] {
         let store = FaultStore::new(fault);
-        let result =
-            check_conditional_writes(&store, &store, &Path::from("tests"), NonZeroU32::MIN).await;
+        let result = check_conditional_writes(
+            &store,
+            &store,
+            &store,
+            &Path::from("tests"),
+            NonZeroU32::MIN,
+        )
+        .await;
         if !matches!(
             result,
             Err(ConditionError::Failed { condition: "write returned no usable revision", ref path })
@@ -979,6 +1663,57 @@ async fn first_create_retries_without_acknowledged_revision() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+/// Refusing a free name fails the probe even when the fallback name would work.
+#[tokio::test]
+async fn refuses_a_fresh_create() {
+    let store = FaultStore::new(Fault::RefusedFreshCreate);
+    let error = check_conditional_writes(
+        &store,
+        &store,
+        &store,
+        &Path::from("tests"),
+        NonZeroU32::MIN,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ConditionError::Failed { condition: "fresh create was refused", ref path }
+                if path.filename() == Some("create")
+        ),
+        "{error:?}"
+    );
+    assert_eq!(store.put_count.load(Ordering::Relaxed), 1);
+}
+
+/// A denied first create keeps its store error and stops before the next name.
+#[tokio::test]
+async fn preserves_first_create_permission_error() {
+    let store = FaultStore::new(Fault::DeniedFreshCreate);
+    let error = check_conditional_writes(
+        &store,
+        &store,
+        &store,
+        &Path::from("tests"),
+        NonZeroU32::MIN,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ConditionError::Store {
+                operation: "create",
+                source: StoreError::PermissionDenied { ref source, .. },
+                ref path,
+            } if path.filename() == Some("create") && source.to_string() == "fixture fresh create denied"
+        ),
+        "{error:?}"
+    );
+    assert_eq!(store.put_count.load(Ordering::Relaxed), 1);
 }
 
 /// The check error displays every key that can still appear after cleanup.
@@ -1001,9 +1736,15 @@ fn observations_name_all_late_keys() {
 #[tokio::test]
 async fn rejects_s3_creates_without_acknowledged_revision() {
     let store = FaultStore::new(Fault::MissingS3Etag);
-    let error = check_conditional_writes(&store, &store, &Path::from("tests"), NonZeroU32::MIN)
-        .await
-        .unwrap_err();
+    let error = check_conditional_writes(
+        &store,
+        &store,
+        &store,
+        &Path::from("tests"),
+        NonZeroU32::MIN,
+    )
+    .await
+    .unwrap_err();
     assert!(
         error
             .to_string()
@@ -1040,29 +1781,39 @@ fn matches_only_shared_revision_fields() {
 /// A refused fresh create cannot claim or delete a foreign object.
 #[tokio::test]
 async fn refused_foreign_create_survives_cleanup() {
-    let store = FaultStore::new(Fault::ForeignCreate);
-    let prefix = Path::from("tests");
-    let result = check_conditional_writes(&store, &store, &prefix, NonZeroU32::MIN).await;
-    assert_eq!(only_object(&store, &prefix).await, [b'x'; 129][..]);
-    result.unwrap();
+    for (over_cap, foreign) in [(false, b"foreign".as_slice()), (true, &[b'x'; 129])] {
+        let store = FaultStore::new(Fault::ForeignCreate { over_cap });
+        let prefix = Path::from("tests");
+        let result =
+            check_conditional_writes(&store, &store, &store, &prefix, NonZeroU32::MIN).await;
+        assert_eq!(only_object(&store, &prefix).await, foreign);
+        result.unwrap();
+    }
 }
 
-/// A refused contender does not claim foreign bytes even if its peer is unsettled.
+/// Foreign bytes cannot prove a winner or become eligible for cleanup.
 #[tokio::test]
-async fn refused_foreign_race_survives_cleanup() {
+async fn foreign_race_refuses_without_removing_the_foreign_object() {
     let store = FaultStore::new(Fault::ForeignRace);
-    let report = check_conditional_writes(
+    let error = check_conditional_writes(
+        &store,
         &store,
         &store,
         &Path::from("tests"),
         NonZeroU32::new(2).unwrap(),
     )
     .await
-    .unwrap();
-    let key = report.scratch_prefix.join("create-race-0");
-    assert_eq!(report.may_appear_later, BTreeSet::from([key.clone()]));
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        ConditionError::Observations {
+            prefix,
+            may_appear_later,
+            ..
+        } if may_appear_later == BTreeSet::from([prefix.clone().join("create-race-0")])
+    ));
     assert_eq!(
-        store.inner.get(&key).await.unwrap().bytes().await.unwrap(),
+        only_object(&store, &Path::from("tests")).await,
         b"foreign"[..]
     );
 }
@@ -1072,7 +1823,7 @@ async fn refused_foreign_race_survives_cleanup() {
 async fn half_visible_foreign_race_survives_cleanup() {
     let store = FaultStore::new(Fault::ForeignRaceThenMissing);
     let prefix = Path::from("tests");
-    let error = check_conditional_writes(&store, &store, &prefix, NonZeroU32::MIN)
+    let error = check_conditional_writes(&store, &store, &store, &prefix, NonZeroU32::MIN)
         .await
         .unwrap_err();
     assert!(
@@ -1086,12 +1837,14 @@ async fn half_visible_foreign_race_survives_cleanup() {
 /// A 409 answer to the first create does not claim the foreign object behind it.
 #[tokio::test]
 async fn conflicting_foreign_create_survives_cleanup() {
-    let store = FaultStore::new(Fault::ForeignConflict);
-    let prefix = Path::from("tests");
-    check_conditional_writes(&store, &store, &prefix, NonZeroU32::MIN)
-        .await
-        .unwrap();
-    assert_eq!(only_object(&store, &prefix).await, b"foreign"[..]);
+    for (over_cap, foreign) in [(false, b"foreign".as_slice()), (true, &[b'x'; 129])] {
+        let store = FaultStore::new(Fault::ForeignConflict { over_cap });
+        let prefix = Path::from("tests");
+        let result =
+            check_conditional_writes(&store, &store, &store, &prefix, NonZeroU32::MIN).await;
+        assert_eq!(only_object(&store, &prefix).await, foreign);
+        result.unwrap();
+    }
 }
 
 /// A create that the earlier read shows cannot be missing from the later one.
@@ -1099,6 +1852,7 @@ async fn conflicting_foreign_create_survives_cleanup() {
 async fn read_that_goes_back_fails_the_race() {
     let store = FaultStore::new(Fault::CommitThenMissing);
     let error = check_conditional_writes(
+        &store,
         &store,
         &store,
         &Path::from("tests"),
@@ -1144,7 +1898,7 @@ async fn cleanup_leaves_objects_of_other_writers() {
     let absent = prefix.clone().join("absent");
     let mut pending = objects.iter().map(|(key, _)| key.clone()).collect();
     BTreeSet::insert(&mut pending, absent);
-    delete_objects(&store, &prefix, &mut pending, Some("run-1/")).await;
+    delete_objects(&store, &store, &prefix, &mut pending, Some("run-1/")).await;
     assert!(pending.is_empty(), "{pending:?}");
     // One read of each key, and one after the only DELETE.
     assert_eq!(store.read_count.load(Ordering::Relaxed), 5);
@@ -1207,7 +1961,7 @@ async fn visible_object_preserves_delete_error() {
         .await
         .unwrap();
     assert!(matches!(
-        delete(&store, &store, &key).await.1,
+        delete(&store, &store, &key, DeletePurpose::Cleanup).await.1,
         Err(ConditionError::Store {
             operation: "delete",
             source: StoreError::NotFound { .. },
@@ -1216,12 +1970,111 @@ async fn visible_object_preserves_delete_error() {
     ));
 }
 
+/// An absent read-back cannot authorize recreation while a DELETE is unsettled.
+#[tokio::test(start_paused = true)]
+async fn delete_deadline_blocks_recreation() {
+    let store = FaultStore::new(Fault::DeleteDeadline);
+    let result = check_conditional_writes(
+        &store,
+        &store,
+        &store,
+        &Path::from("tests"),
+        NonZeroU32::MIN,
+    )
+    .await;
+    assert!(
+        matches!(
+            result,
+            Err(ConditionError::Timeout { operation: "delete", ref path })
+                if path.filename() == Some("deleted")
+        ),
+        "{result:?}"
+    );
+    assert_eq!(store.delete_setup_put_count.load(Ordering::Relaxed), 1);
+}
+
+/// An ordinary DELETE error refuses recreation even when the object is gone.
+#[tokio::test]
+async fn delete_error_blocks_recreation() {
+    let store = FaultStore::new(Fault::DeleteThenError);
+    let result = check_conditional_writes(
+        &store,
+        &store,
+        &store,
+        &Path::from("tests"),
+        NonZeroU32::MIN,
+    )
+    .await;
+    assert_eq!(
+        store.delete_setup_put_count.load(Ordering::Relaxed),
+        1,
+        "{result:?}"
+    );
+    assert!(
+        matches!(
+            result,
+            Err(ConditionError::Store {
+                operation: "delete",
+                source: StoreError::Generic { .. },
+                ref path,
+            }) if path.filename() == Some("deleted")
+        ),
+        "{result:?}"
+    );
+}
+
+/// Recreation returns an ordinary DELETE error without issuing a GET.
+#[tokio::test]
+async fn recreation_skips_read_after_delete_error() {
+    let store = FaultStore::new(Fault::DeleteThenError);
+    let key = Path::from("tests/key");
+    let (_, result) = delete(&store, &store, &key, DeletePurpose::Recreation).await;
+    assert!(
+        matches!(
+            result,
+            Err(ConditionError::Store {
+                operation: "delete",
+                source: StoreError::Generic { .. },
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+    assert_eq!(store.read_count.load(Ordering::Relaxed), 0);
+}
+
+/// Cleanup clears a key when read-back proves absence after an ordinary DELETE error.
+#[tokio::test]
+async fn cleanup_accepts_delete_error_after_absent_read_back() {
+    let store = FaultStore::new(Fault::DeleteThenError);
+    let prefix = Path::from("tests");
+    let key = prefix.clone().join("key");
+    store
+        .inner
+        .put(&key, PutPayload::from_static(b"body"))
+        .await
+        .unwrap();
+    let mut pending = BTreeSet::from([key.clone()]);
+    delete_scratch_objects(&store, &prefix, &mut pending).await;
+    assert!(pending.is_empty(), "{pending:?}");
+    assert!(matches!(
+        store.get(&key).await,
+        Err(StoreError::NotFound { .. })
+    ));
+}
+
 /// A store can acknowledge an equal-body replacement and keep its validator.
 #[tokio::test]
 async fn reports_when_equal_bytes_keep_the_revision() {
     let store = FaultStore::new(Fault::EqualRevision);
-    let report = check_conditional_writes(&store, &store, &Path::from("tests"), NonZeroU32::MIN)
-        .await
-        .unwrap();
+    let report = check_conditional_writes(
+        &store,
+        &store,
+        &store,
+        &Path::from("tests"),
+        NonZeroU32::MIN,
+    )
+    .await
+    .unwrap();
     assert!(report.equal_bytes_keep_revision);
 }

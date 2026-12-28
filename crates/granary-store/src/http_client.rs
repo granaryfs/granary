@@ -25,9 +25,10 @@
 //!
 //! **It reproduces what `object_store`'s crate-private `ClientOptions::client`
 //! applies for the options its callers carry**: the request and connect
-//! timeouts, plain-HTTP permission, HTTP/1-only (`object_store`'s default), its
-//! user agent, and no transparent decompression (object sizes come from
-//! `Content-Length`). **An option it does not reproduce is refused when set**,
+//! timeouts, the idle connection limit per host, plain-HTTP permission,
+//! HTTP/1-only (`object_store`'s default), its user agent, and no transparent
+//! decompression (object sizes come from `Content-Length`).
+//! **An option it does not reproduce is refused when set**,
 //! rather than ignored, so a caller that starts setting one finds out. Values
 //! are compared as `object_store` prints them; a spelling this module does not
 //! recognise (`"0"` for false, `"30 seconds"`) is refused, never guessed. It
@@ -67,7 +68,7 @@ pub(crate) const USER_AGENT: &str = "object_store/0.14.1";
 
 /// Options this connector refuses when they carry anything but their default:
 /// each is applied by `object_store`'s own client and not reproduced here.
-pub(crate) const UNSUPPORTED: [(ClientConfigKey, &str); 14] = [
+pub(crate) const UNSUPPORTED: [(ClientConfigKey, &str); 13] = [
     (ClientConfigKey::AllowInvalidCertificates, "false"),
     (ClientConfigKey::NoSystemCertificates, "false"),
     (ClientConfigKey::Http2Only, "false"),
@@ -78,7 +79,6 @@ pub(crate) const UNSUPPORTED: [(ClientConfigKey, &str); 14] = [
     (ClientConfigKey::ProxyExcludes, ""),
     (ClientConfigKey::ReadTimeout, ""),
     (ClientConfigKey::PoolIdleTimeout, ""),
-    (ClientConfigKey::PoolMaxIdlePerHost, ""),
     (ClientConfigKey::Http2KeepAliveInterval, ""),
     (ClientConfigKey::Http2KeepAliveTimeout, ""),
     (ClientConfigKey::Http2MaxFrameSize, ""),
@@ -133,6 +133,13 @@ pub(crate) fn client(options: &ClientOptions) -> Result<reqwest::Client, String>
     }
     if let Some(text) = options.get_config_value(&ClientConfigKey::ConnectTimeout) {
         builder = builder.connect_timeout(parse_duration(&text)?);
+    }
+    let key = ClientConfigKey::PoolMaxIdlePerHost;
+    if let Some(text) = options.get_config_value(&key) {
+        let max_idle = text
+            .parse::<usize>()
+            .map_err(|_| format!("{key:?} is {text:?}, not a whole number"))?;
+        builder = builder.pool_max_idle_per_host(max_idle);
     }
     builder.build().map_err(|e| e.to_string())
 }

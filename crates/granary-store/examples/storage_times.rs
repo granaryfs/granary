@@ -18,11 +18,11 @@ use granary_store::backend::conditions::{
     ConditionError, ConditionReport, check_conditional_writes, delete_scratch_objects,
 };
 use granary_store::http_client::NoRedirectConnector;
-use object_store::aws::{AmazonS3, AmazonS3Builder, S3ConditionalPut};
+use object_store::aws::{AmazonS3, AmazonS3Builder, AmazonS3ConfigKey, S3ConditionalPut};
 use object_store::path::Path;
 use object_store::{
-    ClientOptions, GetOptions, ObjectStore, ObjectStoreExt, PutMode, PutPayload, RetryConfig,
-    UpdateVersion,
+    ClientConfigKey, ClientOptions, GetOptions, ObjectStore, ObjectStoreExt, PutMode, PutPayload,
+    RetryConfig, UpdateVersion,
 };
 use reqwest::Url;
 use tokio::sync::Mutex;
@@ -299,11 +299,11 @@ fn setting(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|value| !value.is_empty())
 }
 
-/// Builds a path-style S3 client using explicit credentials and refusing redirects.
+/// Configures a path-style S3 client using explicit credentials and refusing redirects.
 fn s3_client(
     options: &Options,
     setting: impl Fn(&str) -> Result<String, VarError>,
-) -> BenchResult<AmazonS3> {
+) -> BenchResult<AmazonS3Builder> {
     let access_key = setting("AWS_ACCESS_KEY_ID")
         .ok()
         .filter(|value| !value.is_empty() && !value.chars().any(char::is_control))
@@ -345,9 +345,7 @@ fn s3_client(
     if let Some(token) = token {
         builder = builder.with_token(token);
     }
-    builder
-        .build()
-        .map_err(|_| "could not build the S3 client for --endpoint, --bucket and --region")
+    Ok(builder)
 }
 
 /// Selects a nearest-rank percentile from an already sorted sample.
@@ -986,17 +984,31 @@ fn report_cleanup(prefix: &Path, keys: &BTreeSet<Path>, json: bool) {
 }
 
 /// Checks the store, times synthetic rows and settles cleanup even when a row fails.
-async fn run(options: &Options) -> Result<(), String> {
+async fn run(options: &Options, builder: AmazonS3Builder) -> Result<(), String> {
     let timing_deadline = now() + RUN_TIMEOUT;
-    let first = s3_client(options, |key| std::env::var(key))?;
-    let second = s3_client(options, |key| std::env::var(key))?;
+    let build = |builder: AmazonS3Builder| -> BenchResult<AmazonS3> {
+        builder
+            .build()
+            .map_err(|_| "could not build the S3 client for --endpoint, --bucket and --region")
+    };
+    let cleanup = build(builder.clone())?;
+    // An adapter retry can hide a committed contender behind a later refusal.
+    // A store can close a connection after it refused a write. The next request on
+    // that connection would fail, so these clients keep no idle connection.
+    let idle_pool = AmazonS3ConfigKey::Client(ClientConfigKey::PoolMaxIdlePerHost);
+    let checked = builder.with_config(idle_pool, "0").with_retry(RetryConfig {
+        max_retries: 0,
+        ..RetryConfig::default()
+    });
+    let first = build(checked.clone())?;
+    let second = build(checked)?;
     let prefix = options.prefix.clone().join(format!(
         "storage-times-{:016x}",
         ProcessRng::new().next_u64()
     ));
     eprintln!("Scratch prefix: {prefix}");
     let rounds = NonZeroU32::new(100).ok_or("the probe needs at least one round")?;
-    let conditions = check_conditional_writes(&first, &second, &prefix, rounds).await;
+    let conditions = check_conditional_writes(&first, &second, &cleanup, &prefix, rounds).await;
     let conditions = match conditions {
         Err(ConditionError::Observations {
             check,
@@ -1019,18 +1031,16 @@ async fn run(options: &Options) -> Result<(), String> {
     };
     let conditions = match conditions {
         Ok(report) => report,
-        Err(ConditionError::Cleanup {
-            check,
-            prefix,
-            remaining,
-        }) => {
-            report_cleanup(&prefix, &remaining, options.json);
-            return Err(check.map_or_else(
-                || "the conditional-write scratch cleanup failed".to_owned(),
-                |error| error.to_string(),
-            ));
+        Err(error) => {
+            if options.json
+                && let ConditionError::Cleanup {
+                    prefix, remaining, ..
+                } = &error
+            {
+                report_cleanup(prefix, remaining, true);
+            }
+            return Err(error.to_string());
         }
-        Err(error) => return Err(error.to_string()),
     };
     if !conditions.may_appear_later.is_empty() {
         eprintln!(
@@ -1048,7 +1058,7 @@ async fn run(options: &Options) -> Result<(), String> {
     let prefix = prefix.join("timing");
     let writes = Arc::new(Mutex::new(ScratchWrites::default()));
     let measurements =
-        measure_all(&first, &prefix, &writes, options.seconds, timing_deadline).await;
+        measure_all(&cleanup, &prefix, &writes, options.seconds, timing_deadline).await;
     let ScratchWrites {
         mut pending,
         may_appear_later,
@@ -1056,7 +1066,7 @@ async fn run(options: &Options) -> Result<(), String> {
     if options.keep {
         eprintln!("Kept timing objects under {prefix}");
     } else {
-        delete_scratch_objects(&first, &prefix, &mut pending).await;
+        delete_scratch_objects(&cleanup, &prefix, &mut pending).await;
         if !pending.is_empty() {
             report_cleanup(&prefix, &pending, options.json);
         }
@@ -1099,13 +1109,19 @@ async fn main() -> ExitCode {
             println!("{HELP}");
             ExitCode::SUCCESS
         }
-        Ok(Some(options)) => match run(&options).await {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("{error}. Run {COMMAND} --help");
-                ExitCode::FAILURE
+        Ok(Some(options)) => {
+            let result = match s3_client(&options, |key| std::env::var(key)) {
+                Ok(builder) => run(&options, builder).await,
+                Err(error) => Err(error.to_owned()),
+            };
+            match result {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("{error}\nRun {COMMAND} --help");
+                    ExitCode::FAILURE
+                }
             }
-        },
+        }
         Err(error) => {
             eprintln!("{error}. Run {COMMAND} --help");
             ExitCode::from(2)
