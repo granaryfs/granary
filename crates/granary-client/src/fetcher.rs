@@ -239,16 +239,18 @@ impl Want {
     /// admission — the RESIDENT size, in both cases, never the
     /// transport-side figure.
     ///
-    /// A `BinRange` charges its caller-declared `unpacked_len` — what it
-    /// will actually occupy once decompressed and held, not `comp_len`
-    /// (a frontier-prefetch structure hint is the one caller that
-    /// declares at least `comp_len`, to cover its buffered response;
-    /// the wire-side figure, which for a highly-compressible grain can
+    /// A `BinRange` charges `unpacked_len`, the size that its caller
+    /// reserves for the grain once decompressed and held, not `comp_len`
+    /// (the wire-side figure, which for a highly-compressible grain can
     /// be orders of magnitude smaller and would let a whole window's
     /// worth admit on a charge that has nothing to do with what ends up
-    /// resident). "Will actually occupy" is ENFORCED, not merely
-    /// declared: a completion whose actual length exceeds this
-    /// figure is refused before it can ever be held — by `finish()`
+    /// resident). For a structure node it can be more than the grain will
+    /// occupy, because no manifest field gives the node's size. A demand
+    /// read, or a hint outside frontier prefetch, declares the ceiling
+    /// [`MANIFEST_NODE_MAX_BYTES`]. A hint of frontier prefetch declares at
+    /// least `comp_len`, to cover its buffered response. The reservation is
+    /// ENFORCED, not merely declared: a completion whose actual length
+    /// exceeds this figure is refused before it can ever be held — by `finish()`
     /// on the wire path and by `deliver_cache_hit` on a cache hit —
     /// so a manifest cannot buy cheap admission by declaring a grain
     /// smaller than its bin's own content decompresses to. A meta

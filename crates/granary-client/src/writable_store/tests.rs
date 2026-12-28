@@ -221,3 +221,79 @@ fn publication_openers_propagate_closure_errors() {
         assert_eq!(error.reason, "closure refusal");
     }
 }
+
+#[test]
+fn landed_publication_errors_preserve_unavailable_and_fail_closed_otherwise() {
+    let error = |kind| PublicationStoreError {
+        path: std::path::PathBuf::from("publication"),
+        reason: "injected".to_owned(),
+        kind,
+    };
+    let unavailable =
+        landed_publication_error(error(crate::PublicationStoreErrorKind::Unavailable));
+    let io = landed_publication_error(error(crate::PublicationStoreErrorKind::Io));
+    let malformed = landed_publication_error(error(crate::PublicationStoreErrorKind::Refused));
+    assert_eq!(
+        (
+            matches!(
+                unavailable,
+                CoordinationError::Publication(PublicationStoreError {
+                    kind: crate::PublicationStoreErrorKind::Unavailable,
+                    ..
+                })
+            ),
+            matches!(
+                &io,
+                CoordinationError::Publication(PublicationStoreError {
+                    kind: crate::PublicationStoreErrorKind::Io,
+                    ..
+                })
+            ),
+            crate::writable_start::coordination_class(&io),
+            malformed.to_string(),
+            3,
+        ),
+        (
+            true,
+            true,
+            FailureClass::Io,
+            "intent refused: IntentLandedReplayInvalid".to_owned(),
+            3,
+        ),
+        "transient publication failure must retain its class while malformed facts fail closed"
+    );
+}
+
+#[test]
+fn coordination_measurement_cleanup_hashes_each_body_once() {
+    let pending: Vec<_> = (0..8)
+        .map(|n| Pending {
+            operation: Operation::Register,
+            body: vec![n],
+            context: vec![],
+            landing: false,
+            journal_prefix: None,
+            first: 0,
+            expires: 1,
+            eligible: 0,
+            attempts: 1,
+            terminal: false,
+            answered: false,
+            answer: vec![],
+        })
+        .collect();
+    let mut measured = (0..16)
+        .map(|n| (granary_core::hash::GrainId::of(&[n]), 1))
+        .collect();
+    let mut hashes = 0;
+    retain_measurements(&pending, &mut measured, |body| {
+        hashes += 1;
+        granary_core::hash::GrainId::of(body)
+    });
+    assert_eq!(hashes, pending.len(), "linear pending-body hashing");
+    assert_eq!(
+        measured.len(),
+        pending.len(),
+        "only live measurement identities"
+    );
+}

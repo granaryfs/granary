@@ -274,10 +274,22 @@ tokio::task_local! {
     static PAIR_CUTOFF: tokio::time::Instant;
 }
 
+/// Returns the cutoff that the innermost enclosing [`pair_timeout`] set for
+/// this read, or `None` outside one.
 pub(crate) fn pair_cutoff() -> Option<tokio::time::Instant> {
     PAIR_CUTOFF.try_with(|end| *end).ok()
 }
 
+/// Runs `work` until `cutoff` and gives every HTTP attempt inside it the
+/// same cutoff, through [`pair_cutoff`]. A call inside another one sets its
+/// own cutoff until it returns.
+///
+/// The cutoff is only checked while `work` is pending: work that finishes in
+/// the poll in which the cutoff passes still returns `Ok`. A caller that
+/// needs a strict limit checks the clock after the call.
+///
+/// # Errors
+/// Returns an error if `cutoff` passes while `work` is pending.
 pub(crate) async fn pair_timeout<T: Send>(
     cutoff: tokio::time::Instant,
     work: impl Future<Output = T> + Send,
