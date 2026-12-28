@@ -18,7 +18,9 @@ use std::io::{self, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
-use granary_artifact_distribution::nix_release::gran_publish::{UNKNOWN_LANDING, shell_command};
+use granary_artifact_distribution::nix_release::gran_publish::{
+    Replace, UNKNOWN_LANDING, shell_command,
+};
 use granary_artifact_distribution::nix_release::regular_file::open_regular;
 use granary_artifact_distribution::{mount_at, mounted_below, read_one_past};
 use granary_bench::nix_closure::path_info::MAX_ANSWER_BYTES;
@@ -48,21 +50,59 @@ pub(super) enum Step {
     Publishing,
 }
 
+pub(super) const REPLACE_OPTION: &str = "--replace";
+pub(super) const LEGACY_SERVER: &str = "legacy-server";
+const DAMAGED_START: &str = "a damaged starting version";
+
 /// The version that a release replaces.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Start {
     /// What the user typed: `--expect-root ID`, `--replace` or nothing.
     pub(super) given: Option<String>,
-    /// The version it stands for: a root ID or `none`. Without an authority,
-    /// `--replace` stands for no version.
-    pub(super) root: Option<String>,
+    /// The version it stands for: a root ID or `none`. `--replace` stands for
+    /// no version until `gran newest` named one, and always without an
+    /// authority.
+    #[serde(serialize_with = "write_start", deserialize_with = "read_start")]
+    pub(super) root: Replace,
 }
 
 impl Start {
-    /// The version as a message shows it.
-    fn version(&self) -> &str {
-        self.root.as_deref().unwrap_or("--replace")
+    /// Whether the call had `--replace`, also after its version is known.
+    pub(super) fn with_replace(&self) -> bool {
+        self.given.as_deref() == Some(REPLACE_OPTION)
+    }
+
+    /// Whether a call with the options of `asked` continues the run of `self`,
+    /// which goes through an authority. A call without an option takes the
+    /// version of the run.
+    fn is_continued_by(&self, asked: &Self) -> bool {
+        match (self.with_replace(), asked.with_replace()) {
+            (true, true) => true,
+            (false, false) if asked.given.is_some() => self.root == asked.root,
+            _ => asked.given.is_none(),
+        }
+    }
+
+    /// The option and the version as a message shows them.
+    fn shown(&self) -> String {
+        match (self.with_replace(), self.root.to_expect_root()) {
+            (true, Some(root)) => format!("{REPLACE_OPTION} of {root}"),
+            (_, root) => root.unwrap_or_else(|| REPLACE_OPTION.into()),
+        }
+    }
+}
+
+fn write_start<S: Serializer>(root: &Replace, out: S) -> Result<S::Ok, S::Error> {
+    root.to_expect_root().serialize(out)
+}
+
+fn read_start<'de, D: Deserializer<'de>>(from: D) -> Result<Replace, D::Error> {
+    match Option::<String>::deserialize(from)? {
+        Some(root) => {
+            Replace::parse_expected(&root).map_err(|_| serde::de::Error::custom(DAMAGED_START))
+        }
+        None => Ok(Replace::Newest),
     }
 }
 
@@ -83,6 +123,22 @@ pub(super) struct Identity {
 }
 
 impl Identity {
+    /// Whether this saved run goes through an authority, but does not say which
+    /// version it replaces. A run saves that version before anything is sent.
+    fn lost_its_start(&self) -> bool {
+        self.publish_mode != LEGACY_SERVER && self.start.root == Replace::Newest
+    }
+
+    /// Whether the run may go on with the starting version of the call `asked`.
+    fn has_start_of(&self, asked: &Self) -> bool {
+        if self.publish_mode == LEGACY_SERVER {
+            // `--replace` stands for no version here. So a repeat without it
+            // must not go on, because it asks for an empty volume.
+            return self.start.root == asked.start.root;
+        }
+        self.start.is_continued_by(&asked.start)
+    }
+
     /// Compare this saved run with the run that a call asks for.
     ///
     /// # Errors
@@ -114,12 +170,15 @@ impl Identity {
                 &self.trusted_public_keys,
                 &asked.trusted_public_keys,
             ),
-            // The same version, typed in another way, is the same start.
-            difference(
-                "starting version (--expect-root or --replace)",
-                self.start.version(),
-                asked.start.version(),
-            ),
+            (!self.has_start_of(asked))
+                .then(|| {
+                    difference(
+                        "starting version (--expect-root or --replace)",
+                        &self.start.shown(),
+                        &asked.start.shown(),
+                    )
+                })
+                .flatten(),
         ]
         .into_iter()
         .flatten()
@@ -297,6 +356,7 @@ impl RunFolder {
         let state = serde_json::from_slice(&bytes)
             .map_err(|e| e.to_string())
             .and_then(|state: RunState| match state.format {
+                FORMAT if state.run.lost_its_start() => Err(DAMAGED_START.into()),
                 FORMAT => Ok(state),
                 other => Err(format!("format {other}")),
             })

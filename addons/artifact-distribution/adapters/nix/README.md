@@ -76,8 +76,10 @@ The output directory has the state of the run:
   receipt, and exits 0.
 
 A repeat must have the same closure, volume, server, pins, credential context, keys and
-starting version. If a value differs, the message names it and nothing changes. The order
-of keys and pins does not matter. You can move the files of the certificate and the seed.
+starting version. If a value differs, the message names it and nothing changes. With an
+authority, a repeat can leave out `--expect-root` and `--replace` once `run.json` has the
+starting version: it then takes that one. The order of keys and pins does not matter. You can move the
+files of the certificate and the seed.
 
 **To replace a client certificate**, follow
 [Rotation](../../../../docs/operating-enrollment.md#rotation): attach the new one to the same
@@ -141,7 +143,7 @@ These are the usual ones:
 | `server_answer="invalid-candidate"` | Check that the authority trusts the publisher key for this volume. |
 | `status 403` for an upload | Attach a new client certificate, or use one that was not revoked. Repeat the same command. |
 | `server_answer="not-enrolled"` | Enroll the client certificate. |
-| `Its newest version is` or `has moved on to` | Build the release on the newest version and name that version with `--expect-root`. |
+| `server_answer="stale-base"`, `Its newest version is` or `has moved on to` | The release does not start from the newest version, mostly because another release landed. Build the release on the newest version and name that version with `--expect-root`. With `--replace` and an authority, run the command in the message if there is one. |
 
 Each of these can also come with `The release may have landed`. Then repeat the same
 command first, unless the message says that nothing can show whether it did.
@@ -203,8 +205,30 @@ on. The tool always tells `gran publish` what to expect, and gran stops if the v
 is not as stated. It needs a gran that has this option; an older one stops with a
 usage error.
 
-Without an authority, you can give `--replace` instead, to replace the newest version
-whatever it holds. With an authority the tool refuses `--replace`.
+Give `--replace` instead to replace the newest version whatever it holds. On an empty
+volume, it publishes the first version. With an authority, the tool then asks
+`gran newest` for the newest version, before Nix runs. It needs a gran that has this
+command, and a server that confirms the name of the volume. The tool saves the version in
+`run.json` when it has planned the closure, long before it calls `gran publish`. If the run
+stops earlier, nothing was sent, and a repeat asks again. That is also so if `gran newest`
+fails: the output directory and its `lock` stay, and you repeat the command with the same
+`--output-dir`. As soon as the version is saved, no repeat asks again: the run works as if
+you had named this version with `--expect-root`. So a repeat cannot replace a release that
+landed after its own.
+
+If another release lands between the question and the publication, this one is refused: by
+`gran publish`, or by the authority if `gran` did not see the other one yet. Nothing is
+published, and the message says how to start again with a new `--output-dir`. It has the
+complete command, unless a value cannot be shown on one line of a terminal, you cannot
+create a directory beside the old one, or no name up to `-99` there is free or can be
+looked up, for example because it gets too long. The same happens if the server names an
+old version: the release starts from it, and is refused because a newer one exists. After
+any other refusal, the message says only what to correct. That is also so if `gran publish`
+finds at its start that the other release was signed with a key that this run does not
+trust. If such a release lands during the publication, the message can also be that this
+one may have landed. Then repeat the same command.
+
+Without an authority, the tool passes `--replace` on to `gran publish` if you gave it.
 
 ### What the tool checks
 

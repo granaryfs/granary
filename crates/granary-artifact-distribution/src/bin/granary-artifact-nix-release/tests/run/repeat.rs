@@ -47,7 +47,7 @@ fn authority_fixture(dir: &Path) -> ReleaseFixture {
     ReleaseFixture::with_report(dir, &landed_report(), LAND_ONCE)
 }
 
-fn lines(fixture: &ReleaseFixture, extension: &str) -> usize {
+pub(super) fn lines(fixture: &ReleaseFixture, extension: &str) -> usize {
     match fs::read_to_string(fixture.gran.with_extension(extension)) {
         Ok(text) => text.lines().count(),
         Err(error) => {
@@ -58,7 +58,10 @@ fn lines(fixture: &ReleaseFixture, extension: &str) -> usize {
 }
 
 /// Makes the call of `args` with a verification that leaves files.
-fn call_with(fixture: &ReleaseFixture, args: Args) -> Result<PublicationReceipt, String> {
+pub(super) fn call_with(
+    fixture: &ReleaseFixture,
+    args: Args,
+) -> Result<PublicationReceipt, String> {
     fixture.run_with_verifier(args, &Interrupts::default(), |_, scratch, _, _, _, _| {
         fs::create_dir(scratch.join("verification")).unwrap();
         pass_kill_point();
@@ -71,7 +74,10 @@ fn call(fixture: &ReleaseFixture) -> Result<PublicationReceipt, String> {
 }
 
 /// A call that must not need Nix, gran or a mount.
-fn idle_call(fixture: &ReleaseFixture, mut args: Args) -> Result<PublicationReceipt, String> {
+pub(super) fn idle_call(
+    fixture: &ReleaseFixture,
+    mut args: Args,
+) -> Result<PublicationReceipt, String> {
     fixture.fill(&mut args);
     idle_run(args)
 }
@@ -125,7 +131,7 @@ fn assert_finished(fixture: &ReleaseFixture, receipt: &PublicationReceipt) {
     );
 }
 
-fn file_names(dir: &Path) -> Vec<String> {
+pub(super) fn file_names(dir: &Path) -> Vec<String> {
     let mut names: Vec<_> = fs::read_dir(dir)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
@@ -137,7 +143,7 @@ fn file_names(dir: &Path) -> Vec<String> {
 /// Makes a call in another process, which is killed at the point `at`.
 /// Returns false if that call ended before it.
 #[track_caller]
-fn killed_at(dir: &Path, at: usize) -> bool {
+pub(super) fn killed_at(dir: &Path, at: usize) -> bool {
     let output = Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -159,7 +165,13 @@ fn call_that_is_killed() {
     let dir = PathBuf::from(std::env::var_os(KILL_DIR).unwrap());
     let fixture = ReleaseFixture::at(&dir.canonicalize().unwrap(), &landed_report());
     KILL_IN.set(Some(std::env::var(KILL_AT).unwrap().parse().unwrap()));
-    call(&fixture).unwrap();
+    // Only the tests of `--replace` leave an answer of `gran newest`.
+    let args = if fixture.gran.with_extension("answer").exists() {
+        replace::replacing_args()
+    } else {
+        authority_args()
+    };
+    call_with(&fixture, args).unwrap();
 }
 
 #[test]

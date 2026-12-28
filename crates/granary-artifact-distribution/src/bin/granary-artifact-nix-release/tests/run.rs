@@ -29,6 +29,7 @@ mod scripted_nix;
 #[cfg(target_os = "linux")]
 mod authority;
 pub(super) mod repeat;
+mod replace;
 
 use cache_fixture::{NAME, NAR_BYTES, fake_nix_copy, trusted_public_key};
 use cache_url::file_cache_url;
