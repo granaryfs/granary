@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
-// @file-disposition-lines: 2855
+// @file-disposition-lines: 2854
 // @file-disposition: SPLIT — cache.rs owns the writer and reader state machines.
 // Its children handle paths, free space, writes, markers, anchors and index
 // loading. This file is under the 3,000-line trigger.
@@ -1042,11 +1042,10 @@ impl WriterState {
         Ok(CompactOutcome::Compacted)
     }
 
-    /// Drop least-recently-used entries until `len` bytes stored under
-    /// `id` fit under the quota. The bytes `id` is already charged for
-    /// count as free, because the write replaces them. `false` means the
-    /// caller must DECLINE its insert: there is nothing left to evict and
-    /// writing anyway would put the cache over quota.
+    /// Drop least-recently-used entries until usage fits the quota.
+    /// An optional replacement adds its new size and credits its current
+    /// charge. Returns false if the usage is still above the quota when the
+    /// index has no entry left to evict.
     ///
     /// **Every iteration makes progress.** `by_seq`'s head is taken,
     /// its leaf unlink attempted, and then the entry is dropped from
@@ -1069,16 +1068,18 @@ impl WriterState {
     ///
     /// The loop terminates because every iteration removes one entry
     /// from `by_seq`, or returns, and `by_seq` is finite.
-    fn evict_to_fit(&mut self, root: &Path, id: &GrainId, len: u64) -> bool {
+    fn evict_to_fit(&mut self, root: &Path, replacement: Option<(&GrainId, u64)>) -> bool {
         loop {
-            // Read again on every pass: the loop can evict `id` itself.
-            let replaced = self.live.get(id).map_or(0, |&(_, size)| u64::from(size));
+            // Read again on every pass: the loop can evict the replaced id.
+            let (replaced, len) = replacement.map_or((0, 0), |(id, len)| {
+                let replaced = self.live.get(id).map_or(0, |&(_, size)| u64::from(size));
+                (replaced, len)
+            });
             let kept_bytes = self.total_bytes.saturating_sub(replaced);
-            if kept_bytes.saturating_add(len) <= self.quota_bytes {
+            if len <= self.quota_bytes && kept_bytes <= self.quota_bytes - len {
                 return true;
             }
-            let Some((lru_seq, lru_id)) = self.by_seq.first_key_value().map(|(&s, &i)| (s, i))
-            else {
+            let Some(lru_id) = self.by_seq.first_key_value().map(|(_, &id)| id) else {
                 crate::observe::OperatorDiagnostic::cache_eviction_found_nothing_left_to_evict_the_insert(self.total_bytes, self.quota_bytes).emit();
                 return false;
             };
@@ -1093,15 +1094,10 @@ impl WriterState {
             // entry is dropped and its bytes refunded unconditionally
             // below, on every one of them.
             unlink_object_leaf(&lru_path, "cache eviction");
-            self.by_seq.remove(&lru_seq);
-            if let Some((_, lru_size)) = self.live.remove(&lru_id) {
-                self.total_bytes = self.total_bytes.saturating_sub(u64::from(lru_size));
-            }
-            self.debug_assert_index_invariant();
             // The evict record follows the unlink, never precedes it. A crash between the
             // two leaves an index entry whose file is gone, which `get`
             // already treats as a clean miss.
-            self.append_journal_record(&Record::Evict { id: lru_id });
+            self.evict_id(&lru_id);
         }
     }
 
@@ -1313,7 +1309,7 @@ impl WriterState {
                 return InsertOutcome::Failed;
             }
         };
-        if !self.evict_to_fit(root, id, len) {
+        if !self.evict_to_fit(root, Some((id, len))) {
             return InsertOutcome::Quota;
         }
 
@@ -1821,11 +1817,7 @@ fn entry_present(path: &Path, context: &'static str) -> Result<bool, CacheError>
     }
 }
 
-/// Builds the writer's [`WriterState`] once the exclusive lock is held
-/// — extracted out of `Cache::open_with_free_space` (clippy's line-count
-/// lint) rather than because it composes from elsewhere; the guard
-/// create, sweep, index load and journal-file-open sequence below is
-/// genuinely one linear procedure, just a long one.
+/// Prepares the cache folder and loads the writer index, under the exclusive lock.
 fn build_writer_state(
     root: &Path,
     quota_bytes: u64,
@@ -2034,8 +2026,9 @@ pub(crate) enum VerifyIndex {
 
 impl Cache {
     /// Open (or create) a cache directory at `root`, bound to `origin`
-    /// and bounded to `quota_bytes`. Writer when the exclusive lock
-    /// succeeds; otherwise read-only-degraded (one typed warning).
+    /// with an indexed byte limit of `quota_bytes`. With the exclusive lock,
+    /// trim indexed objects in least-recently-used order before returning the
+    /// writer. Otherwise open read-only-degraded (one typed warning).
     ///
     /// **`quota_bytes` bounds the INDEX, not every byte under `root` at
     /// every instant.** Staged bytes under `txn/` are extra until rename.
@@ -2164,7 +2157,13 @@ impl Cache {
                 if !marker_present {
                     check_marker(root, &expected_marker, true)?;
                 }
-                let state = build_writer_state(root, quota_bytes, free_space, lock)?;
+                let mut state = build_writer_state(root, quota_bytes, free_space, lock)?;
+                if !state.evict_to_fit(root, None) {
+                    return Err(io_err("trim cache index")(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "cache index has bytes without entries to evict",
+                    )));
+                }
                 Ok(Self {
                     root: root.to_owned(),
                     mode: Mode::Writer(Box::new(state)),

@@ -16,6 +16,11 @@ is required.
 See [Operating a mount](operating-a-mount.md#manifest-prefetch) for read-only
 manifest prefetch and its temporary opt-outs.
 
+`gran mount`, `gran cat`, and `gran publish` accept `--cache-size <size>`.
+The default is 10 GiB. A mount by configured name can use its default cache
+directory. The other forms require `--cache-dir` when setting the size. See
+[Choosing a cache size](operating-a-mount.md#choosing-a-cache-size).
+
 Pass `--quiet` (or `-q`) before the command to hide routine progress from
 text logs on stderr. Use `--color auto|always|never` to style help output and to style
 text logs sent to stderr. Auto uses color on a terminal unless `NO_COLOR` is

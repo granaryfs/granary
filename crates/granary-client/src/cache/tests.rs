@@ -1218,7 +1218,7 @@ fn the_free_space_gate_refuses_and_the_read_still_succeeds() {
         free_bytes: 100, // far below the 1 GiB floor
         capacity_bytes: 1_000_000_000_000,
     }));
-    let mut cache = Cache::open_with_free_space(&dir.0, 1_000_000, &origin(), under_watermark)
+    let mut cache = Cache::open_with_free_space(&dir.0, u64::MAX, &origin(), under_watermark)
         .unwrap_or_else(|e| panic!("{e}"));
     let (id, bytes) = id_of(5);
 
@@ -2425,6 +2425,66 @@ fn writer_totals(cache: &Cache) -> (usize, u64) {
         panic!("expected writer mode");
     };
     (w.live.len(), w.total_bytes)
+}
+
+/// The writer trims before any cache access. A lock contender can still read
+/// every object, and the trim leaves roots and freshness state alone.
+#[test]
+fn opening_with_a_smaller_quota_trims_the_lru_only_in_writer_mode() {
+    let dir = ScratchDir::new();
+    let (old_id, old_bytes) = id_of(1);
+    let (new_id, new_bytes) = id_of(2);
+    let quota = new_bytes.len() as u64;
+    let volume = vol("trim");
+    let hint = PersistedHint {
+        seq: 7,
+        token: "\"trim\"".into(),
+        stamp_secs: 10,
+    };
+    let mut writer = open(&dir.0, quota * 2);
+    writer.insert(&new_id, &new_bytes);
+    writer.insert(&old_id, &old_bytes);
+    assert_eq!(writer.get(&new_id), Some(new_bytes.clone()));
+    writer.put_root_bytes(&volume, 7, b"stored root");
+    writer.raise_anchor(&volume, Some(7), HintUpdate::Replace(hint.clone()));
+    writer.raise_mount_anchor(&volume, 7).unwrap();
+    writer.maintain();
+    let journal = read_index_fixture(&dir.0, "journal");
+
+    let mut reader = open(&dir.0, quota);
+    assert!(reader.is_read_only_degraded());
+    assert_eq!(reader.get(&old_id), Some(old_bytes));
+    assert_eq!(reader.get(&new_id), Some(new_bytes.clone()));
+    reader.close().unwrap();
+    assert_eq!(read_index_fixture(&dir.0, "journal"), journal);
+    assert_eq!(writer_totals(&writer), (2, quota * 2));
+    writer.close().unwrap();
+
+    let mut trimmed = open(&dir.0, quota);
+    assert_eq!(writer_totals(&trimmed), (1, quota));
+    assert!(!object_path(&dir.0, &old_id).exists());
+    assert_eq!(trimmed.get(&new_id), Some(new_bytes));
+    assert_eq!(
+        trimmed.get_root_bytes(&volume, 7).as_deref(),
+        Some(&b"stored root"[..])
+    );
+    let anchor = trimmed.read_anchor(&volume).unwrap().unwrap();
+    assert_eq!((anchor.seq, anchor.hint), (7, Some(hint)));
+    assert_eq!(trimmed.read_mount_anchor(&volume).unwrap(), Some(7));
+    // Lose the buffered eviction as in an unclean stop. The unlinked file
+    // is still absent, and reopening can settle the index again.
+    trimmed.abandon();
+    let reopened = open(&dir.0, quota);
+    assert_eq!(writer_totals(&reopened), (1, quota));
+    reopened.close().unwrap();
+
+    let root = crate::verify::VerifyRoot::open(&dir.0).unwrap();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    assert_eq!(
+        crate::verify::run_verify_root(&root, &mut out, &mut err),
+        0,
+        "{out:?} {err:?}"
+    );
 }
 
 /// How many journal records there are, and how many of them are still in

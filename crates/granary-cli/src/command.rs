@@ -84,7 +84,7 @@ pub(super) fn brief_usage() -> ExitCode {
 const PUBLISH_HELP: &str = "gran publish <store-dir> <source-dir> <volume> \
          --endpoint <url> [--key-seed <file>] \
          [--pin sha256/... | --direct-s3 --bucket <name>] \
-         [--cache-dir <path>] [--publish-mode auto|authority|legacy-server]\n\
+         [--cache-dir <path>] [--cache-size <size>] [--publish-mode auto|authority|legacy-server]\n\
          \x20        [--client-cert FILE --client-key FILE] [--credential-context NAME]\n\
          \x20        [--publisher-key ed25519:<64 lowercase hex>] [--json]\n\
          \x20        [--new | --recover ID | --abandon ID --acknowledge-may-land]\n\
@@ -103,6 +103,8 @@ const PUBLISH_HELP: &str = "gran publish <store-dir> <source-dir> <volume> \
          \x20        Use --new to publish an unchanged tree again or after unsettled abandonment.\n\
          \x20        --recover ID and source '-' only continue or report a saved publication.\n\
          \x20        --key-seed is required except for local abandonment.\n\
+         \x20        --cache-size limits indexed objects in --cache-dir (default 10GiB).\n\
+         \x20        Give whole bytes, MiB or GiB, for example 20GiB.\n\
          \x20        Repeat --publisher-key to trust multiple public keys.\n\
          \x20        This flag requires authority publication, which trusts only the signing\n\
          \x20        key by default. An explicit set must include the signing key.";
@@ -123,6 +125,7 @@ const CAT_OPTIONS: &[(&str, Value)] = &[
     ("--seq", Word),
     ("--expect-root", Word),
     ("--cache-dir", Path),
+    ("--cache-size", Word),
     ("--wire-snapshot", Path),
     ("--wire-run-id", Word),
     ("--wire-role", Word),
@@ -181,6 +184,7 @@ const COMMANDS: &[Command] = &[
             ("--direct-s3", Switch),
             ("--key-seed", Path),
             ("--cache-dir", Path),
+            ("--cache-size", Word),
             ("--client-cert", Path),
             ("--client-key", Path),
             ("--credential-context", Word),
@@ -313,6 +317,7 @@ const COMMANDS: &[Command] = &[
             ("--manifest-root", Word),
             ("--trust-server", Switch),
             ("--cache-dir", Path),
+            ("--cache-size", Word),
             ("--foreground", Switch),
             ("--seq", Word),
             ("--uid", Word),
@@ -737,8 +742,8 @@ fn write_information<T: AsRef<str>>(render: impl FnOnce(bool) -> T) -> ExitCode 
 /// A signature identifies the publisher. The store chooses the head
 /// sequence, so even a valid signature cannot establish freshness.
 pub(super) const CAT_HELP: &str = "gran cat <volume> <path> --endpoint <url> --pin sha256/... \
-     [--root-key ed25519:<64 hex>] [--seq N] [--expect-root blake3:<64 lowercase hex>] [--cache-dir <path>]\n\
-     gran cat <volume>@<profile> <path> [--seq N] [--expect-root blake3:<64 lowercase hex>] [--cache-dir <path>] \
+     [--root-key ed25519:<64 hex>] [--seq N] [--expect-root blake3:<64 lowercase hex>] [--cache-dir <path>] [--cache-size <size>]\n\
+     gran cat <volume>@<profile> <path> [--seq N] [--expect-root blake3:<64 lowercase hex>] [--cache-dir <path>] [--cache-size <size>] \
      [--wire-snapshot <path> --wire-run-id <id> --wire-role <role>]\n\
      \x20        A saved profile supplies the endpoint, TLS pins and mandatory publisher key.\n\
      \x20        Profile reads require a live pinned connection and a valid publisher signature;\n\
@@ -764,6 +769,8 @@ pub(super) const CAT_HELP: &str = "gran cat <volume> <path> --endpoint <url> --p
      \x20        directory accepts one trust configuration. It records the\n\
      \x20        endpoint, a digest of the pin set and, when present, a digest\n\
      \x20        of the publisher key. A different configuration is refused.\n\
+     \x20        --cache-size limits indexed objects in --cache-dir (default 10GiB).\n\
+     \x20        Give whole bytes, MiB or GiB, for example 20GiB.\n\
      \x20        Only bare-volume reads with --root-key can use a cached head\n\
      \x20        when the transport is unreachable. A cached head must resolve.\n\
      \x20        Every object is re-hashed on read. This possibly stale read is\n\

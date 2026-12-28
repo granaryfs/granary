@@ -604,6 +604,78 @@ fn root_key_mode_mounts_and_reads_a_file() {
     );
 }
 
+/// Across fresh sessions, a cache that fits the contents avoids file-content
+/// requests. Every read still succeeds when the quota is smaller than a file.
+#[test]
+fn mount_cache_quota_controls_content_fetches_across_sessions() {
+    use granary_core::manifest::EntryKind;
+    use granary_core::rng::{Rng as _, SeededRng};
+
+    let mut rng = SeededRng::new(418);
+    let contents = ["first", "second", "third"].map(|name| {
+        let bytes: Vec<_> = (0..(128 * 1024 / 8))
+            .flat_map(|_| rng.next_u64().to_le_bytes())
+            .collect();
+        (name, bytes)
+    });
+    let files = contents
+        .each_ref()
+        .map(|(name, bytes)| (*name, bytes.as_slice()));
+    let tree = PublishedTree::publish_with_files("cache-quota", &files);
+
+    for (quota, warm_hits) in [(512 * 1024, true), (256 * 1024, false), (16 * 1024, false)] {
+        let dir = scratch_cache_dir();
+        for warm in [false, true] {
+            let (remote, counts) = CountingRemote::new(&tree.remote);
+            let mut session = MountSession::open(
+                remote,
+                tree.volume.clone(),
+                Some(Box::new(*tree.key.public_key())),
+                None,
+                false,
+                Some(tree.seq),
+                &dir.0,
+                quota,
+                &origin(),
+                MountOptions::default(),
+                &mut Vec::new(),
+            )
+            .unwrap();
+            // Make the read-phase disk budget independent of the test host's free space.
+            session.cache.take().unwrap().close().unwrap();
+            session.cache = Some(
+                Cache::open_with_free_space(&dir.0, quota, &origin(), crate::cache::plenty())
+                    .unwrap(),
+            );
+            let snapshot = session.snapshot(AttrPolicy { uid: 0, gid: 0 }).unwrap();
+            for (name, expected) in &contents {
+                let entry = snapshot
+                    .lookup(&snapshot.manifest_root(), name.as_bytes())
+                    .unwrap();
+                let EntryKind::File { size, grains, .. } = entry.kind else {
+                    panic!("{name} must be a file");
+                };
+                assert_eq!(size, expected.len() as u64);
+                let received = snapshot
+                    .read_at(&mut session, &grains, size, 0, u32::try_from(size).unwrap())
+                    .unwrap();
+                assert_eq!(&received, expected, "{name}, quota {quota}, warm {warm}");
+            }
+            assert_eq!(
+                counts.bin.load(Ordering::SeqCst) == 0,
+                warm && warm_hits,
+                "content range requests with quota {quota}, warm {warm}"
+            );
+            assert!(
+                warm || counts.meta.load(Ordering::SeqCst) > 0,
+                "cold metadata requests"
+            );
+            // The next mount must use the disk cache, with a fresh RAM cache.
+            drop(session);
+        }
+    }
+}
+
 // ------------------------------------------------ startup instrument (#153)
 
 const STARTUP_EVENT: &str = "client.mount.startup_counters";

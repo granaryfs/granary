@@ -4,7 +4,7 @@
 //! Publication selection under one Store lock, checked routing, and winner repair.
 
 use crate::{
-    CacheOnDrop, DEFAULT_CACHE_QUOTA_BYTES, PublishArgs, WallClock,
+    CacheOnDrop, PublishArgs, WallClock,
     admission::{ProcessCredentials, set_id_refusal},
     cache_origin,
     keys::{canonical_seed_paths, load_or_create_key_with_identity},
@@ -113,6 +113,7 @@ const START: &[&str] = &["--expect-root", "--replace"];
 /// The options that the parser refuses beside `--abandon`.
 const OUTPUT: &[&str] = &[
     "--cache-dir",
+    "--cache-size",
     "--wire-snapshot",
     "--wire-run-id",
     "--wire-role",
@@ -270,6 +271,7 @@ impl PublishArgs {
             "--publish-mode",
             // It can belong to another endpoint than the saved one.
             "--cache-dir",
+            "--cache-size",
         ];
         let mut step = if self.configuration.certificate.is_none()
             || self.configuration.key.is_none()
@@ -1225,7 +1227,7 @@ fn open_cache(
         cache.0 = Some(
             Cache::open(
                 dir,
-                DEFAULT_CACHE_QUOTA_BYTES,
+                args.cache_size.bytes(),
                 &cache_origin(
                     &args.endpoint,
                     args.tls_pins.as_deref().unwrap_or(&[]),
