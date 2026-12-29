@@ -17,6 +17,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
@@ -48,14 +49,41 @@ def clear_stale_socket(sock):
     sock.unlink()
 
 
-def run(*args, data=None, ok=True, show_failure_stdout=False):
+def command_failure(step, error):
+    """Describe a fixture subprocess failure with the program name and the stderr tail."""
+    command = error.cmd
+    program = command if isinstance(command, (str, bytes, os.PathLike)) else command[0]
+    if isinstance(error, subprocess.TimeoutExpired):
+        outcome = f"timed out after {error.timeout:g} seconds"
+    else:
+        outcome = f"exited with status {error.returncode}"
+    detail = (error.stderr or b"")[-4096:]
+    if isinstance(detail, bytes):
+        detail = detail.decode(errors="replace")
+    tail = "\n".join(detail.rstrip().splitlines()[-10:])
+    message = f"{step}: {Path(os.fsdecode(program)).name} {outcome}"
+    return RuntimeError(f"{message}\n{tail}" if tail else message)
+
+
+@contextmanager
+def command_step(step):
+    """Give subprocess exits and timeouts the name of the failed fixture step."""
+    try:
+        yield
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+        raise command_failure(step, error) from None
+
+
+def run(*args, data=None, ok=True, show_failure_stdout=False, step="fixture command"):
     """Run a fixture command and optionally show its stdout on an unexpected exit."""
-    result = subprocess.run(args, input=data, capture_output=True, timeout=30)
-    if (result.returncode == 0) != ok:
-        detail = f"{result.stderr!r}"
-        if show_failure_stdout:
-            detail += f"\n{result.stdout.decode(errors='replace').rstrip()}"
-        raise RuntimeError(f"unexpected exit {result.returncode} from {args[0]}: {detail}")
+    with command_step(step):
+        result = subprocess.run(args, input=data, capture_output=True, timeout=30)
+        if (result.returncode == 0) != ok:
+            error = subprocess.CalledProcessError(result.returncode, args, stderr=result.stderr)
+            if show_failure_stdout:
+                stdout = result.stdout.decode(errors="replace").rstrip()
+                raise RuntimeError(f"{command_failure(step, error)}\n{stdout}")
+            raise error
     return result.stdout
 
 
@@ -71,13 +99,35 @@ def own(path, uid, mode):
 
 @contextmanager
 def process(command, log, environment=None):
-    with log.open("wb") as output:
-        child = subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT,
-                                 start_new_session=True, env=environment)
+    """Launch a fixture child in its own session and reap it on context exit."""
+    child = None
+    interrupted = None
+
+    def defer(signum, frame):
+        """Remember the first signal delivered during child startup."""
+        nonlocal interrupted
+        interrupted = interrupted or signum
+
     try:
+        try:
+            with log.open("wb") as output, ExitStack() as handlers:
+                # A blocked signal mask would carry over to the child at exec.
+                if threading.current_thread() is threading.main_thread():
+                    for signum in (signal.SIGINT, signal.SIGTERM):
+                        previous = signal.getsignal(signum)
+                        if previous not in (None, signal.SIG_IGN):
+                            handlers.callback(signal.signal, signum, previous)
+                            signal.signal(signum, defer)
+                child = subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT,
+                                         start_new_session=True, env=environment)
+        finally:
+            if interrupted is not None:
+                if signal.getsignal(interrupted) == signal.SIG_DFL:
+                    raise SystemExit(128 + interrupted)
+                signal.raise_signal(interrupted)
         yield child
     finally:
-        if child.poll() is None:
+        if child is not None and child.poll() is None:
             os.killpg(child.pid, signal.SIGTERM)
             try:
                 child.wait(timeout=5)
@@ -87,12 +137,19 @@ def process(command, log, environment=None):
 
 
 def wait_for(child, condition, log):
-    deadline = time.monotonic() + 15
+    """Wait for fixture readiness or report its exit and recent log output."""
+    timeout = 15
+    deadline = time.monotonic() + timeout
     while time.monotonic() < deadline and child.poll() is None:
         if condition():
             return
         time.sleep(0.025)
-    raise RuntimeError(f"process failed to become ready: {log.read_text()}")
+    detail = log.read_bytes()
+    status = child.poll()
+    error = (subprocess.TimeoutExpired(child.args, timeout, stderr=detail) if status is None
+             else subprocess.CalledProcessError(status, child.args, stderr=detail))
+    with command_step("wait for fixture readiness"):
+        raise error
 
 
 def json_file(path, data, uid, mode):
@@ -422,12 +479,14 @@ def local_port():
 
 
 def tls_keys(work):
+    """Generate a loopback TLS certificate and return its files and SPKI pin."""
     cert, key = work / "cert.pem", work / "key.pem"
     run("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
         "-noenc", "-days", "1", "-subj", "/CN=localhost", "-addext",
-        "subjectAltName=DNS:localhost,IP:127.0.0.1", "-out", cert, "-keyout", key)
-    public = run("openssl", "x509", "-in", cert, "-pubkey", "-noout")
-    spki = run("openssl", "pkey", "-pubin", "-outform", "der", data=public)
+        "subjectAltName=DNS:localhost,IP:127.0.0.1", "-out", cert, "-keyout", key,
+        step="create fixture TLS certificate")
+    public = run("openssl", "x509", "-in", cert, "-pubkey", "-noout", step="read fixture TLS public key")
+    spki = run("openssl", "pkey", "-pubin", "-outform", "der", data=public, step="encode fixture TLS public key")
     return cert, key, "sha256/" + base64.b64encode(hashlib.sha256(spki).digest()).decode()
 
 
@@ -532,16 +591,17 @@ def previous_root(results, sequence):
     return report["completion"]["id"]
 
 
-def publish(args, private, stage, sequence, connection, *, show_failure_stdout=False):
+def publish(args, private, stage, sequence, connection, *, mode="legacy-server",
+            show_failure_stdout=False):
     """Publish STAGE as version SEQUENCE and return its root id.
 
     Writes the report to publish-SEQUENCE.json in the results directory. A caller can
     opt into showing the JSON refusal on stdout when publish exits unsuccessfully.
     """
     stdout = run(args.gran, "publish", private / "writer", stage, "artifact-releases",
-                 "--publish-mode", "legacy-server", "--key-seed", private / "publisher", "--json",
+                 "--publish-mode", mode, "--key-seed", private / "publisher", "--json",
                  "--expect-root", previous_root(args.results, sequence), *connection,
-                 show_failure_stdout=show_failure_stdout)
+                 show_failure_stdout=show_failure_stdout, step="publish fixture")
     report, = [json.loads(line) for line in stdout.splitlines() if line.startswith(b'{"schema_version"')]
     require(report["outcome"] == "landed" and report["completion"]["seq"] == sequence,
             "fixture publication did not land")
@@ -583,8 +643,8 @@ def workers_only():
 def asset_keys(private):
     """Create the Ed25519 key pair that signs the release payloads."""
     key, verifier = private / "asset-key.pem", private / "asset.pub"
-    run("openssl", "genpkey", "-algorithm", "Ed25519", "-out", key)
-    run("openssl", "pkey", "-in", key, "-pubout", "-out", verifier)
+    run("openssl", "genpkey", "-algorithm", "Ed25519", "-out", key, step="generate fixture signing key")
+    run("openssl", "pkey", "-in", key, "-pubout", "-out", verifier, step="read fixture signing public key")
     return key, verifier
 
 
