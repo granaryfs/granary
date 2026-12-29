@@ -5,14 +5,16 @@
 //! The cursor reads fixed-width big-endian integers and bounds-checks each read.
 //! Binary decoders must validate lengths against a cap before allocating.
 
+pub mod record;
+
 /// 8-byte object magic (`GRANARY\0`; renamed from the pre-naming
 /// `ANA\x01` at the v1 envelope freeze). Eight bytes ending in NUL
 /// rather than four: a bare `GRAN` also matches ordinary text.
 pub const MAGIC: [u8; 8] = *b"GRANARY\0";
-/// The version byte every object this crate writes carries.
+/// The version byte used by the v1 envelope.
 pub const VERSION_V1: u8 = 0x01;
 
-/// Fixed prefix every hashed object starts with: [`MAGIC`] + type tag +
+/// Fixed prefix of a v1 hashed object: [`MAGIC`] + type tag +
 /// version byte. New object-size ceilings derive from this rather than
 /// re-literalling `10`; the older fixed-header constants (`binfmt.rs`,
 /// `binmap.rs`, `sheaf.rs`) predate it and still spell the `10` out,
@@ -36,7 +38,7 @@ pub enum ObjectType {
     BinTable = 0x07,
     /// One binmap shard: sorted grain→extent entries (49 B/entry).
     BinmapShard = 0x08,
-    /// Signed volume root (spec §11). The one signed object type.
+    /// Signed volume root (spec §11). The one signed object type in v1.
     Root = 0x09,
     /// Commit record: ops + parent pointer + resulting root (spec §6).
     Sheaf = 0x0A,

@@ -1,0 +1,1718 @@
+// SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
+// SPDX-License-Identifier: Apache-2.0
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::{KEY_ID_LEN, PUBLIC_KEY_LEN, RFC_TEST_1_SEED, SigningKey, hex, key_id, verify};
+use granary_core::encoding::{self, Cursor, DecodeError, record::*};
+use granary_core::enrollment::PrincipalId;
+use granary_core::hash::{GRAIN_ID_BINARY_LEN, GrainId};
+use granary_core::root::{VOLUME_NAME_MAX, VolumeName};
+
+const GOLDEN_BIRTH: &[u8] = include_bytes!("genesis/fixtures/birth.bin");
+const GOLDEN_SLOT: &[u8] = include_bytes!("genesis/fixtures/slot.bin");
+const GOLDEN_COVER: &[u8] = include_bytes!("genesis/fixtures/cover.bin");
+const GOLDEN_CHILDREN: &[u8] = include_bytes!("genesis/fixtures/children.bin");
+
+#[test]
+fn genesis_matches_golden_bytes() {
+    let (pins, key) = fixture_pins();
+    let fixture = build_genesis(&pins, &key).unwrap();
+    assert_eq!(fixture.birth, GOLDEN_BIRTH);
+    assert_eq!(fixture.slots, [GOLDEN_SLOT; 2]);
+    assert_eq!(fixture.covers, [GOLDEN_COVER; 3]);
+    assert_eq!(
+        fixture
+            .children
+            .values()
+            .flatten()
+            .copied()
+            .collect::<Vec<_>>(),
+        GOLDEN_CHILDREN
+    );
+    let decoded = Genesis::from_golden();
+    assert_eq!(
+        verify_genesis(&decoded, &pins),
+        Ok(hash_record(GOLDEN_BIRTH, BIRTH_MAX_BYTES).unwrap())
+    );
+    assert_eq!(
+        verify_genesis(&fixture, &pins),
+        verify_genesis(&decoded, &pins)
+    );
+}
+
+#[test]
+fn genesis_rejects_wrong_birth_and_cover() {
+    let (pins, key) = fixture_pins();
+    let fixture = Genesis::from_golden();
+
+    let mut other = pins.clone();
+    other.instance[0] ^= 1;
+    assert_eq!(verify_genesis(&fixture, &other), Err(GenesisError::Birth));
+    other = pins.clone();
+    other.route[0] = b"otherfs";
+    assert_eq!(verify_genesis(&fixture, &other), Err(GenesisError::Route));
+    other = pins.clone();
+    other.birth = hash_record(GOLDEN_SLOT, SLOT_MAX_BYTES).unwrap();
+    assert_eq!(verify_genesis(&fixture, &other), Err(GenesisError::Pin));
+    other = pins.clone();
+    other.recovery.keys[0].public[0] ^= 1;
+    assert_eq!(
+        verify_genesis(&fixture, &other),
+        Err(GenesisError::Authority)
+    );
+
+    let mut damaged = fixture.clone();
+    damaged.slots[1][101] ^= 1;
+    assert_eq!(verify_genesis(&damaged, &pins), Err(GenesisError::Copies));
+    let mut damaged = fixture.clone();
+    damaged.covers[2][1557] ^= 1;
+    assert_eq!(verify_genesis(&damaged, &pins), Err(GenesisError::Copies));
+
+    let cover = ControlCover::open_envelope(GOLDEN_COVER).unwrap();
+    let mut body = cover.body().to_vec();
+    body[56] = 1; // Cover number.
+    let mut wrong_number = fixture.clone();
+    wrong_number.covers =
+        [(); 3].map(|()| push_signed(RecordKind::Cover, &body, &[(OFFLINE, &key)]));
+    assert_eq!(
+        verify_genesis(&wrong_number, &pins),
+        Err(GenesisError::Cover)
+    );
+
+    other = pins.clone();
+    other.instance[0] ^= 1;
+    let foreign = build_genesis(&other, &key).unwrap();
+    let mut foreign_slot = fixture.clone();
+    let mut body = cover.body()[..139].to_vec();
+    body[66..99].copy_from_slice(
+        &hash_record(&foreign.slots[0], SLOT_MAX_BYTES)
+            .unwrap()
+            .to_bytes(),
+    );
+    push_blob(&mut body, &foreign.slots[0]);
+    foreign_slot.covers =
+        [(); 3].map(|()| push_signed(RecordKind::Cover, &body, &[(OFFLINE, &key)]));
+    assert_eq!(
+        verify_genesis(&foreign_slot, &pins),
+        Err(GenesisError::Slot)
+    );
+}
+
+#[test]
+fn genesis_rejects_wrong_signers() {
+    let (pins, key) = fixture_pins();
+    let fixture = Genesis::from_golden();
+    let cover = ControlCover::open_envelope(GOLDEN_COVER).unwrap();
+
+    let mut damaged = fixture.clone();
+    damaged.covers = std::array::from_fn(|_| {
+        let mut bytes = GOLDEN_COVER.to_vec();
+        bytes[1557] ^= 1;
+        bytes
+    });
+    assert_eq!(
+        verify_genesis(&damaged, &pins),
+        Err(GenesisError::Signature)
+    );
+
+    let mut bad_signature = GOLDEN_BIRTH.to_vec();
+    bad_signature[1167] ^= 1;
+    let mut damaged = fixture;
+    damaged.birth = bad_signature;
+    assert_eq!(
+        verify_genesis(&damaged, &pins),
+        Err(GenesisError::Signature)
+    );
+
+    let second = SigningKey::from_seed(&[0x41; 32]).unwrap();
+    let signer = AuthorityKey {
+        principal: OFFLINE,
+        public: *key.public_key(),
+    };
+    let other = AuthorityKey {
+        principal: WITNESS,
+        public: *second.public_key(),
+    };
+    let two = AuthoritySet {
+        threshold: 2,
+        keys: vec![signer, other],
+    };
+    let verify = |signers: &[(_, &SigningKey)]| {
+        let bytes = push_signed(RecordKind::Cover, cover.body(), signers);
+        let envelope = ControlCover::open_envelope(&bytes).unwrap();
+        verify_signers(&open_signed_record(envelope).unwrap(), &two)
+    };
+    assert_eq!(verify(&[(OFFLINE, &key), (WITNESS, &second)]), Ok(()));
+    assert_eq!(verify(&[(OFFLINE, &key)]), Err(GenesisError::Authority));
+    assert_eq!(
+        verify(&[(OFFLINE, &key), (OFFLINE, &second)]),
+        Err(GenesisError::Authority)
+    );
+    assert_eq!(
+        verify(&[(OFFLINE, &key), (WITNESS, &key)]),
+        Err(GenesisError::Authority)
+    );
+    assert_eq!(
+        verify(&[(OFFLINE, &key), (PUBLISHER, &second)]),
+        Err(GenesisError::Authority)
+    );
+    // Give both descriptors an exact authority entry so uniqueness alone
+    // decides these cases.
+    for (signers, keys) in [
+        (
+            [(OFFLINE, &key), (OFFLINE, &second)],
+            vec![
+                signer,
+                AuthorityKey {
+                    principal: OFFLINE,
+                    ..other
+                },
+            ],
+        ),
+        (
+            [(OFFLINE, &key), (WITNESS, &key)],
+            vec![
+                signer,
+                AuthorityKey {
+                    principal: WITNESS,
+                    ..signer
+                },
+            ],
+        ),
+    ] {
+        let bytes = push_signed(RecordKind::Cover, cover.body(), &signers);
+        let envelope = ControlCover::open_envelope(&bytes).unwrap();
+        assert_eq!(
+            verify_signers(
+                &open_signed_record(envelope).unwrap(),
+                &AuthoritySet { threshold: 2, keys }
+            ),
+            Err(GenesisError::Authority)
+        );
+    }
+
+    let mut damaged = push_signed(
+        RecordKind::Cover,
+        cover.body(),
+        &[(OFFLINE, &key), (WITNESS, &second)],
+    );
+    *damaged.last_mut().unwrap() ^= 1;
+    let envelope = ControlCover::open_envelope(&damaged).unwrap();
+    assert_eq!(
+        verify_signers(&open_signed_record(envelope).unwrap(), &two),
+        Err(GenesisError::Signature)
+    );
+}
+
+#[test]
+fn genesis_checks_cover_signature_before_position() {
+    let (pins, _) = fixture_pins();
+    let mut fixture = Genesis::from_golden();
+    for cover in &mut fixture.covers {
+        cover[19 + 56] = 1; // Cover number in the signed body.
+    }
+    assert_eq!(
+        verify_genesis(&fixture, &pins),
+        Err(GenesisError::Signature)
+    );
+}
+
+/// Checks copy equality and signatures before interpreting the cover body.
+#[test]
+fn genesis_checks_cover_signature_before_body() {
+    let (pins, _) = fixture_pins();
+    let mut fixture = Genesis::from_golden();
+    fixture.covers[0][19 + 57] = 2; // Predecessor flag in the signed body.
+    let mismatched = verify_genesis(&fixture, &pins);
+    for cover in &mut fixture.covers[1..] {
+        cover[19 + 57] = 2;
+    }
+    assert_eq!(
+        (mismatched, verify_genesis(&fixture, &pins)),
+        (Err(GenesisError::Copies), Err(GenesisError::Signature))
+    );
+}
+
+#[test]
+fn genesis_rejects_colliding_copy_names() {
+    let (pins, key) = fixture_pins();
+    for (name, index, route) in [
+        ("two list routes", 3, pins.route[2]),
+        ("slot and successor", 6, b"list/a/0"),
+        ("reading start and successor", 6, b"list/a/1"),
+        ("cover and successor", 6, b"cover/0/c"),
+        ("cover and closing", 5, b"cover/0"),
+        ("closing and successor", 6, b"close/b"),
+        ("repair and successor", 6, b"repair/0/8"),
+    ] {
+        let mut changed = pins.clone();
+        changed.route[index] = route;
+        let fixture = build_genesis(&changed, &key).unwrap();
+        changed.birth = hash_record(&fixture.birth, BIRTH_MAX_BYTES).unwrap();
+        assert_eq!(
+            verify_genesis(&fixture, &changed),
+            Err(GenesisError::Copies),
+            "{name}"
+        );
+    }
+}
+
+/// Accepts a shared byte prefix that ends inside a path component.
+#[test]
+fn genesis_accepts_copy_names_with_shared_component_prefix() {
+    let (mut pins, key) = fixture_pins();
+    pins.route[6] = b"list/ab";
+    let fixture = build_genesis(&pins, &key).unwrap();
+    pins.birth = hash_record(&fixture.birth, BIRTH_MAX_BYTES).unwrap();
+    assert_eq!(verify_genesis(&fixture, &pins), Ok(pins.birth));
+}
+
+#[test]
+fn genesis_builder_refuses_empty_route_value() {
+    let (mut pins, key) = fixture_pins();
+    pins.route[0] = b"";
+    assert!(matches!(
+        build_genesis(&pins, &key),
+        Err(GenesisError::Route)
+    ));
+}
+
+#[test]
+fn signed_genesis_refuses_empty_route_value() {
+    let (mut pins, key) = fixture_pins();
+    let mut children = Genesis::from_golden().children;
+    pins.route[0] = b"";
+    let root = OrderedBlock::put(&mut children, &[2], 0xfd, 0, 1, &[Vec::new()]);
+    let mut present = Vec::new();
+    push_root(&mut present, 0, root);
+    let birth =
+        open_record_envelope(GOLDEN_BIRTH, RecordKind::Birth, 3, 1, BIRTH_MAX_BYTES).unwrap();
+    for (name, empty) in [
+        ("absent root", &[0; 9][..]),
+        ("present root", present.as_slice()),
+    ] {
+        let mut body = birth.body().to_vec();
+        body.splice(84..126, empty.iter().copied());
+        assert_eq!(
+            verify_signed_birth_body(&body, &pins, &key, &children),
+            Err(GenesisError::Route),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn genesis_preserves_cover_version_error() {
+    let (pins, _) = fixture_pins();
+    let mut fixture = Genesis::from_golden();
+    for cover in &mut fixture.covers {
+        cover[9] = 0x7f;
+    }
+    assert_eq!(
+        verify_genesis(&fixture, &pins),
+        Err(GenesisError::Record(RecordDecodeError::UnknownVersion {
+            version: 0x7f
+        }))
+    );
+}
+
+#[test]
+fn slot_reports_zero_ids_as_slot_errors() {
+    let (pins, _) = fixture_pins();
+    for start in [
+        19 + GRAIN_ID_BINARY_LEN,
+        19 + GRAIN_ID_BINARY_LEN + 16 + 8 + 1,
+    ] {
+        let mut slot = GOLDEN_SLOT.to_vec();
+        slot[start..start + 16].fill(0);
+        assert_eq!(
+            ControlSlot::verify(&slot, GOLDEN_BIRTH, pins.birth, pins.incarnation),
+            Err(GenesisError::Slot)
+        );
+    }
+}
+
+#[test]
+fn cover_slots_require_intact_framing() {
+    let (pins, _) = fixture_pins();
+    let fixture = Genesis::from_golden();
+    let birth_hash = hash_record(GOLDEN_BIRTH, BIRTH_MAX_BYTES).unwrap();
+    let mut bytes = GOLDEN_COVER.to_vec();
+    bytes[1557] ^= 1;
+    let cover = ControlCover::open_envelope(&bytes)
+        .and_then(ControlCover::open)
+        .unwrap();
+    let (slots, status) = cover_slots(cover.slots, cover.count);
+    assert_eq!(status, Ok(()));
+    assert_eq!(slots, [GOLDEN_SLOT]);
+    assert_eq!(
+        ControlSlot::verify(slots[0], &fixture.birth, birth_hash, pins.incarnation),
+        Ok(())
+    );
+
+    // Cover hash fields and coordinates carry no authority during extraction.
+    let mut malformed_position = bytes.clone();
+    malformed_position[19] = 0xff;
+    malformed_position[85] = 0xff;
+    malformed_position[68] = 0x80;
+    let cover = ControlCover::open_envelope(&malformed_position)
+        .and_then(ControlCover::open)
+        .unwrap();
+    assert_eq!(
+        cover_slots(cover.slots, cover.count),
+        (vec![GOLDEN_SLOT], Ok(()))
+    );
+
+    for length in [1333_u64, u64::MAX] {
+        bytes[158..166].copy_from_slice(&length.to_be_bytes());
+        let cover = ControlCover::open_envelope(&bytes)
+            .and_then(ControlCover::open)
+            .unwrap();
+        let (slots, status) = cover_slots(cover.slots, cover.count);
+        assert!(slots.is_empty());
+        assert_eq!(status, Err(GenesisError::SlotLength));
+    }
+    bytes[9] = 2;
+    assert!(ControlCover::open_envelope(&bytes).is_err());
+
+    let mut blobs = Vec::new();
+    push_blob(&mut blobs, GOLDEN_SLOT);
+    blobs.extend_from_slice(&u64::MAX.to_be_bytes());
+    push_blob(&mut blobs, GOLDEN_SLOT);
+    let (slots, status) = cover_slots(Cursor::new(&blobs), 3);
+    assert_eq!(slots, [GOLDEN_SLOT]);
+    assert_eq!(status, Err(GenesisError::SlotLength));
+    let (slots, status) = cover_slots(encoding::Cursor::new(&blobs), 2);
+    assert_eq!(slots, [GOLDEN_SLOT]);
+    assert_eq!(status, Err(GenesisError::SlotLength));
+    let (slots, status) = cover_slots(encoding::Cursor::new(&blobs), u64::MAX);
+    assert_eq!(slots, [GOLDEN_SLOT]);
+    assert_eq!(status, Err(GenesisError::SlotLength));
+}
+
+/// Uses blob boundaries for extraction and the declared count for countability.
+#[test]
+fn cover_slots_extract_independently_of_count() {
+    let mut blobs = Vec::new();
+    push_blob(&mut blobs, GOLDEN_SLOT);
+    for count in [0, 2] {
+        let (slots, status) = cover_slots(Cursor::new(&blobs), count);
+        assert_eq!(slots.len(), 1, "declared count {count}");
+        assert_eq!(slots[0], GOLDEN_SLOT);
+        assert_eq!(status, Err(GenesisError::SlotLength));
+    }
+
+    blobs.push(0);
+    assert_eq!(
+        cover_slots(Cursor::new(&blobs), 1),
+        (vec![GOLDEN_SLOT], Err(GenesisError::SlotLength))
+    );
+}
+
+/// Skips a truncated slot whose enclosing blob still has a valid boundary.
+#[test]
+fn cover_extracts_later_slots_after_truncated_envelope() {
+    let mut blobs = Vec::new();
+    push_blob(&mut blobs, &GOLDEN_SLOT[..1331]);
+    push_blob(&mut blobs, GOLDEN_SLOT);
+    assert_eq!(
+        cover_slots(Cursor::new(&blobs), 2),
+        (
+            vec![GOLDEN_SLOT],
+            Err(GenesisError::Record(DecodeError::Truncated.into()))
+        )
+    );
+}
+
+#[test]
+fn cover_extracts_later_slots_after_bad_envelope() {
+    let (pins, key) = fixture_pins();
+    let mut bad = GOLDEN_SLOT.to_vec();
+    bad[0] ^= 1;
+    let mut body = ControlCover::build(GOLDEN_SLOT, pins.birth, pins.incarnation);
+    body.truncate(131); // Everything before the count.
+    push_u64s(&mut body, [2]);
+    push_blob(&mut body, &bad);
+    push_blob(&mut body, GOLDEN_SLOT);
+    let bytes = push_signed(RecordKind::Cover, &body, &[(OFFLINE, &key)]);
+    let cover = ControlCover::open_envelope(&bytes)
+        .and_then(ControlCover::open)
+        .unwrap();
+    let (slots, status) = cover_slots(cover.slots, cover.count);
+    assert_eq!(slots, [GOLDEN_SLOT]);
+    assert_eq!(
+        status,
+        Err(GenesisError::Record(DecodeError::BadMagic.into()))
+    );
+    assert_eq!(
+        ControlSlot::verify(slots[0], GOLDEN_BIRTH, pins.birth, pins.incarnation),
+        Ok(())
+    );
+
+    body.truncate(139 + 8 + bad.len());
+    push_u64s(&mut body, [u64::MAX]);
+    let bytes = push_signed(RecordKind::Cover, &body, &[(OFFLINE, &key)]);
+    let cover = ControlCover::open_envelope(&bytes)
+        .and_then(ControlCover::open)
+        .unwrap();
+    let (slots, status) = cover_slots(cover.slots, cover.count);
+    assert!(slots.is_empty());
+    assert_eq!(
+        status,
+        Err(GenesisError::Record(DecodeError::BadMagic.into()))
+    );
+}
+
+#[test]
+fn cover_extracts_all_slots_over_counting_budget() {
+    // Sixteen exact-fit blobs consume the budget. The next blob is still
+    // independently readable.
+    let mut large = record_envelope(RecordKind::Slot, 3, 65517, SLOT_MAX_BYTES)
+        .unwrap()
+        .to_vec();
+    large.resize(SLOT_MAX_BYTES, 0);
+    let mut blobs = Vec::new();
+    for _ in 0..17 {
+        push_blob(&mut blobs, &large);
+    }
+    let budget = 16 * (8 + SLOT_MAX_BYTES);
+    let (slots, status) = cover_slots(Cursor::new(&blobs[..budget]), 16);
+    assert_eq!(slots.len(), 16);
+    assert_eq!(status, Ok(()));
+    let (slots, status) = cover_slots(encoding::Cursor::new(&blobs), 17);
+    assert_eq!(slots.len(), 17);
+    assert!(slots.iter().all(|slot| *slot == large));
+    assert_eq!(status, Err(GenesisError::SlotBytes));
+}
+
+#[test]
+fn v1_envelope_refuses_test_genesis() {
+    for (kind, bytes) in [
+        (RecordKind::Birth, GOLDEN_BIRTH),
+        (RecordKind::Slot, GOLDEN_SLOT),
+        (RecordKind::Cover, GOLDEN_COVER),
+    ] {
+        assert!(open_record_envelope(bytes, kind, 3, 1, bytes.len()).is_ok());
+        assert!(matches!(
+            encoding::open_envelope(bytes),
+            Err(encoding::DecodeError::UnknownObjectType { .. })
+        ));
+    }
+}
+
+/// Signs a changed birth body and checks the exact received body after its signature.
+fn verify_signed_birth_body(
+    body: &[u8],
+    pins: &GenesisPins,
+    key: &SigningKey,
+    children: &Children,
+) -> Result<(), GenesisError> {
+    let bytes = push_signed(RecordKind::Birth, body, &[(OFFLINE, key)]);
+    let birth = open_record_envelope(&bytes, RecordKind::Birth, 3, 1, BIRTH_MAX_BYTES).unwrap();
+    verify_signers(&open_signed_record(birth).unwrap(), &pins.offline).unwrap();
+    Birth::verify(birth.body(), pins, children)
+}
+
+#[test]
+fn signed_birth_checks_rules_and_extensions() {
+    let (pins, key) = fixture_pins();
+    let mut children = Genesis::from_golden().children;
+    let birth =
+        open_record_envelope(GOLDEN_BIRTH, RecordKind::Birth, 3, 1, BIRTH_MAX_BYTES).unwrap();
+    let mut extensions = Vec::new();
+    push_u64s(&mut extensions, [1]);
+    extensions.extend_from_slice(&[0x7f, 3, 1]); // Unknown read-required extension.
+    push_blob(&mut extensions, b"");
+    let mut present_empty = vec![0]; // Ordinary mode.
+    push_root(&mut present_empty, 0, pins.birth);
+    present_empty.push(0); // Boolean.
+    for (name, rules) in [
+        ("rules boolean 02", b"\0\0\0\0\0\0\0\0\0\0\x02".as_slice()),
+        ("rules mode with absent root", b"\x01\0\0\0\0\0\0\0\0\0\0"),
+        (
+            "ordinary mode with present empty root",
+            present_empty.as_slice(),
+        ),
+    ] {
+        let root = put_child(&mut children, RecordKind::VolumeRules, rules, 63);
+        let mut body = birth.body().to_vec();
+        body[420..453].copy_from_slice(&root.to_bytes());
+        assert_eq!(
+            verify_signed_birth_body(&body, &pins, &key, &children),
+            Err(GenesisError::Rules),
+            "{name}"
+        );
+    }
+    let mut body = birth.body().to_vec();
+    body.truncate(body.len() - 8); // Replace the extension count and sequence.
+    body.extend_from_slice(&extensions);
+    assert_eq!(
+        verify_signed_birth_body(&body, &pins, &key, &children),
+        Err(GenesisError::Birth)
+    );
+}
+
+#[test]
+fn signed_birth_checks_grant_block_and_rows() {
+    let (pins, key) = fixture_pins();
+    let mut children = Genesis::from_golden().children;
+    let birth =
+        open_record_envelope(GOLDEN_BIRTH, RecordKind::Birth, 3, 1, BIRTH_MAX_BYTES).unwrap();
+    let scope = nonce_scope(NONCE);
+    let foreign = nonce_scope([0x31; 16]);
+    let grant = Grant::build(&scope);
+    let mut cases = vec![
+        (
+            "foreign block nonce",
+            foreign,
+            vec![grant.clone()],
+            GenesisError::Block,
+        ),
+        (
+            "foreign row nonce",
+            scope,
+            vec![Grant::build(&foreign)],
+            GenesisError::Grant,
+        ),
+        ("zero-row block", scope, vec![], GenesisError::Block),
+    ];
+    for (name, offset, value) in [
+        ("offline role", 26, 1),
+        ("recovery role", 26, 2),
+        ("landing role", 26, 4),
+        ("path scope", 108, 1),
+    ] {
+        let mut row = grant.clone();
+        row[19 + offset] = value;
+        cases.push((name, scope, vec![row], GenesisError::Grant));
+    }
+    for (name, block_scope, rows, error) in cases {
+        let hash = OrderedBlock::put(
+            &mut children,
+            &block_scope,
+            RecordKind::Grant as u8,
+            0,
+            1,
+            &rows,
+        );
+        let mut body = birth.body().to_vec();
+        body[571..604].copy_from_slice(&hash.to_bytes());
+        assert_eq!(
+            verify_signed_birth_body(&body, &pins, &key, &children),
+            Err(error),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn signed_birth_checks_authority_and_setting_order() {
+    let (pins, key) = fixture_pins();
+    let mut children = Genesis::from_golden().children;
+    let birth =
+        open_record_envelope(GOLDEN_BIRTH, RecordKind::Birth, 3, 1, BIRTH_MAX_BYTES).unwrap();
+    let mut descending = [pins.offline.keys[0], witness()];
+    descending.sort_by_key(|member| std::cmp::Reverse(key_id(&member.public)));
+    for (name, keys) in [
+        ("descending keys", descending),
+        ("duplicate key", [pins.offline.keys[0]; 2]),
+    ] {
+        let mut changed = pins.clone();
+        changed.offline.keys = keys.to_vec();
+        changed.recovery = changed.offline.clone();
+        let mut authority = Vec::new();
+        changed.offline.push(&mut authority);
+        let mut body = birth.body().to_vec();
+        body.splice(455..552, authority);
+        assert_eq!(
+            verify_signed_birth_body(&body, &changed, &key, &children),
+            Err(GenesisError::Authority),
+            "{name}"
+        );
+    }
+
+    let scope = nonce_scope(NONCE);
+    let ordered: Vec<_> = initial_settings()
+        .map(|setting| setting.build(&scope))
+        .collect();
+    let mut descending = ordered.clone();
+    descending.swap(0, 1);
+    let mut duplicate = ordered;
+    duplicate[1] = duplicate[0].clone();
+    for (name, rows) in [
+        ("descending settings", descending),
+        ("duplicate setting", duplicate),
+    ] {
+        let mut root = Vec::new();
+        push_list(&mut root, &mut children, &scope, RecordKind::Setting, &rows);
+        let mut body = birth.body().to_vec();
+        body[849..891].copy_from_slice(&root);
+        assert_eq!(
+            verify_signed_birth_body(&body, &pins, &key, &children),
+            Err(GenesisError::Setting),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn authority_set_verifies_33_and_129_signers() {
+    let signing_keys: Vec<_> = (1..=129)
+        .map(|id| SigningKey::from_seed(&[id; 32]).unwrap())
+        .collect();
+    let signers: Vec<_> = (1..=129)
+        .map(|id| PrincipalId::from_bytes([id; 16]))
+        .zip(&signing_keys)
+        .collect();
+    let body = ControlCover::open_envelope(GOLDEN_COVER).unwrap().body();
+    for threshold in [33, 129] {
+        let signers = &signers[..threshold];
+        let mut keys: Vec<_> = signers
+            .iter()
+            .map(|(principal, key)| AuthorityKey {
+                principal: *principal,
+                public: *key.public_key(),
+            })
+            .collect();
+        keys.sort_by_key(|key| key_id(&key.public));
+        let set = AuthoritySet { threshold, keys };
+        let mut bytes = Vec::new();
+        set.push(&mut bytes);
+        let mut cursor = Cursor::new(&bytes);
+        let decoded = AuthoritySet::take(&mut cursor).unwrap();
+        cursor.finish().unwrap();
+        assert_eq!(decoded, set);
+
+        let cover = push_signed(RecordKind::Cover, body, signers);
+        let envelope = ControlCover::open_envelope(&cover).unwrap();
+        let signed = open_signed_record(envelope).unwrap();
+        assert_eq!(signed.descriptors().len(), threshold);
+        assert_eq!(verify_signers(&signed, &decoded), Ok(()));
+
+        bytes[8..16].copy_from_slice(&u64::MAX.to_be_bytes());
+        assert_eq!(
+            AuthoritySet::take(&mut Cursor::new(&bytes)),
+            Err(GenesisError::Length)
+        );
+    }
+}
+
+const BIRTH_MAX_BYTES: usize = 49_152;
+const SLOT_MAX_BYTES: usize = 65_536;
+const COVER_MAX_BYTES: usize = 1_130_496;
+const ROW_MAX_BYTES: usize = 65_536;
+const OFFLINE: PrincipalId = PrincipalId::from_bytes([0x11; 16]);
+const WITNESS: PrincipalId = PrincipalId::from_bytes([0x12; 16]);
+const PUBLISHER: PrincipalId = PrincipalId::from_bytes([0x13; 16]);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AuthorityKey {
+    principal: PrincipalId,
+    public: [u8; PUBLIC_KEY_LEN],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AuthoritySet {
+    threshold: usize,
+    keys: Vec<AuthorityKey>,
+}
+
+#[derive(Clone)]
+struct GenesisPins {
+    birth: GrainId,
+    instance: [u8; 16],
+    incarnation: [u8; 16],
+    route: [&'static [u8]; 8],
+    offline: AuthoritySet,
+    recovery: AuthoritySet,
+}
+
+#[derive(Clone)]
+struct Genesis {
+    birth: Vec<u8>,
+    // Place zero in list a and list b, in route order.
+    slots: [Vec<u8>; 2],
+    // Cover zero at names a, b and c, in that order.
+    covers: [Vec<u8>; 3],
+    children: BTreeMap<GrainId, Vec<u8>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum GenesisError {
+    Authority,
+    Birth,
+    Block,
+    Copies,
+    Cover,
+    Length,
+    Pin,
+    Route,
+    Signature,
+    Slot,
+    SlotLength,
+    SlotBytes,
+    Record(RecordDecodeError),
+    Encoding,
+    Grant,
+    Rules,
+    Setting,
+}
+
+impl Genesis {
+    /// Loads the independently prepared records into their in-memory roles.
+    fn from_golden() -> Self {
+        let mut children = BTreeMap::new();
+        let mut remainder = GOLDEN_CHILDREN;
+        while !remainder.is_empty() {
+            let body_len = u64::from_be_bytes(remainder[11..19].try_into().unwrap());
+            let (record, rest) = remainder.split_at(19 + usize::try_from(body_len).unwrap());
+            children.insert(hash_record(record, record.len()).unwrap(), record.to_vec());
+            remainder = rest;
+        }
+        Self {
+            birth: GOLDEN_BIRTH.to_vec(),
+            slots: [(); 2].map(|()| GOLDEN_SLOT.to_vec()),
+            covers: [(); 3].map(|()| GOLDEN_COVER.to_vec()),
+            children,
+        }
+    }
+}
+
+/// Pins trust independently of the genesis input.
+fn fixture_pins() -> (GenesisPins, SigningKey) {
+    let key = SigningKey::from_seed(&RFC_TEST_1_SEED).unwrap();
+    let offline = AuthoritySet {
+        threshold: 1,
+        keys: vec![AuthorityKey {
+            principal: OFFLINE,
+            public: hex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"),
+        }],
+    };
+    let pins = GenesisPins {
+        birth: hash_record(GOLDEN_BIRTH, BIRTH_MAX_BYTES).unwrap(),
+        instance: [0x22; 16],
+        incarnation: [0x24; 16],
+        route: [
+            b"labfs",
+            b"lab",
+            b"list/a",
+            b"list/b",
+            b"cover",
+            b"close",
+            b"successor",
+            b"repair",
+        ],
+        recovery: offline.clone(),
+        offline,
+    };
+    (pins, key)
+}
+
+const BLOCK_LEAF_MAX_BYTES: usize = 1_048_758;
+const BLOCK_INNER_MAX_BYTES: usize = 710;
+const VALUE_LEAF_MAX_BYTES: usize = 65_702;
+const COVER_SLOT_BYTES: usize = 1_048_576;
+const BLOCK_FANOUT: usize = 16;
+
+const NONCE: [u8; 16] = [0x21; 16];
+const LINE: [u8; 16] = [0x23; 16];
+const ROUND: [u8; 16] = [0x25; 16];
+const PLACE: [u8; 16] = [0x26; 16];
+const RECEIPT_INCARNATION: [u8; 16] = [0x27; 16];
+const ROLLBACK_DOMAIN: [u8; 16] = [0x28; 16];
+const LABEL: &[u8] = b"lab";
+const RECEIPT_ROUTE: &[u8] = b"receipt";
+const NS_PER_SECOND: u64 = 1_000_000_000;
+const DAY: u64 = 86_400 * NS_PER_SECOND;
+const SETTINGS: [u64; 24] = [
+    30 * NS_PER_SECOND,
+    900 * NS_PER_SECOND,
+    30 * DAY,
+    7 * DAY,
+    30 * DAY,
+    100_000,
+    1_073_741_824,
+    NS_PER_SECOND,
+    256,
+    65_536,
+    300 * NS_PER_SECOND,
+    7 * DAY,
+    7_776_000 * NS_PER_SECOND,
+    4,
+    4,
+    16,
+    2 * NS_PER_SECOND,
+    31_536_000 * NS_PER_SECOND,
+    7 * DAY,
+    3600 * NS_PER_SECOND,
+    30 * DAY,
+    60 * NS_PER_SECOND,
+    14 * DAY,
+    0,
+];
+
+type Children = BTreeMap<GrainId, Vec<u8>>;
+
+impl From<DecodeError> for GenesisError {
+    fn from(_: DecodeError) -> Self {
+        Self::Encoding
+    }
+}
+
+impl From<RecordDecodeError> for GenesisError {
+    fn from(error: RecordDecodeError) -> Self {
+        Self::Record(error)
+    }
+}
+
+/// Builds the supported ordinary fixture from children through signed birth and cover.
+fn build_genesis(pins: &GenesisPins, key: &SigningKey) -> Result<Genesis, GenesisError> {
+    let mut children = Children::new();
+    let body = Birth::build(pins, &mut children)?;
+    let birth = push_signed(RecordKind::Birth, &body, &[(OFFLINE, key)]);
+    let birth_hash = hash_record(&birth, BIRTH_MAX_BYTES).unwrap();
+    let slot = ControlSlot::build(&birth, birth_hash, pins.incarnation);
+    let cover_body = ControlCover::build(&slot, birth_hash, pins.incarnation);
+    let cover = push_signed(RecordKind::Cover, &cover_body, &[(OFFLINE, key)]);
+    Ok(Genesis {
+        birth,
+        slots: [slot.clone(), slot],
+        covers: [cover.clone(), cover.clone(), cover],
+        children,
+    })
+}
+
+/// Checks an ordinary genesis against independent pins and the zero-position copies.
+fn verify_genesis(fixture: &Genesis, pins: &GenesisPins) -> Result<GrainId, GenesisError> {
+    require(
+        fixture.slots[0] == fixture.slots[1]
+            && fixture
+                .covers
+                .iter()
+                .all(|bytes| bytes == &fixture.covers[0]),
+        GenesisError::Copies,
+    )?;
+
+    let birth = open_record_envelope(&fixture.birth, RecordKind::Birth, 3, 1, BIRTH_MAX_BYTES)?;
+    verify_signers(&open_signed_record(birth)?, &pins.offline)?;
+    Birth::verify(birth.body(), pins, &fixture.children)?;
+    let birth_hash = hash_record(&fixture.birth, BIRTH_MAX_BYTES)?;
+    require(birth_hash == pins.birth, GenesisError::Pin)?;
+    let envelope = ControlCover::open_envelope(&fixture.covers[0])?;
+    verify_signers(&open_signed_record(envelope)?, &pins.offline)?;
+    let cover = ControlCover::open(envelope)?;
+    let (slots, countability) = cover_slots(cover.slots, cover.count);
+    countability?;
+    for slot in &slots {
+        ControlSlot::verify(slot, &fixture.birth, birth_hash, pins.incarnation)?;
+    }
+    ControlSlot::verify(
+        &fixture.slots[0],
+        &fixture.birth,
+        birth_hash,
+        pins.incarnation,
+    )?;
+    let slot_hash = hash_record(&fixture.slots[0], SLOT_MAX_BYTES)?;
+    require(
+        slots.as_slice() == [fixture.slots[0].as_slice()]
+            && cover.birth == birth_hash.to_bytes()
+            && cover.incarnation == pins.incarnation
+            && !cover.has_predecessor
+            && cover.coordinates == [0, 0, 0, 0, 1, 1]
+            && cover.slot == slot_hash.to_bytes(),
+        GenesisError::Cover,
+    )?;
+    verify_copy_names(&pins.route)?;
+    Ok(birth_hash)
+}
+
+/// Checks that the six control routes are distinct and never nested.
+fn verify_copy_names(route: &[&[u8]; 8]) -> Result<(), GenesisError> {
+    let [_, _, list_a, list_b, cover, close, successor, repair] = *route;
+    let names = [list_a, list_b, cover, close, successor, repair];
+    for (index, &left) in names.iter().enumerate() {
+        for &right in names.iter().skip(index + 1) {
+            let (shorter, longer) = if left.len() <= right.len() {
+                (left, right)
+            } else {
+                (right, left)
+            };
+            require(
+                !matches!(longer.strip_prefix(shorter), Some([] | [b'/', ..])),
+                GenesisError::Copies,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Requires exactly the pinned threshold of distinct offline principals and keys.
+fn verify_signers(signed: &SignedRecord<'_>, authority: &AuthoritySet) -> Result<(), GenesisError> {
+    require(
+        signed.descriptors().len() == authority.threshold,
+        GenesisError::Authority,
+    )?;
+    let mut principals = BTreeSet::new();
+    let mut keys = BTreeSet::new();
+    for (descriptor, signature) in signed.descriptors().iter().zip(signed.signatures()) {
+        require(
+            descriptor.purpose == 1
+                && principals.insert(descriptor.principal)
+                && keys.insert(descriptor.key_id),
+            GenesisError::Authority,
+        )?;
+        let member = authority
+            .keys
+            .iter()
+            .find(|member| {
+                member.principal == descriptor.principal
+                    && &key_id(&member.public) == descriptor.key_id
+            })
+            .ok_or(GenesisError::Authority)?;
+        verify(&member.public, signed.signed_prefix(), signature)
+            .map_err(|_| GenesisError::Signature)?;
+    }
+    Ok(())
+}
+
+struct Birth;
+
+impl Birth {
+    /// Builds the ordinary birth body after its neutral and nonce-scoped children.
+    fn build(pins: &GenesisPins, children: &mut Children) -> Result<Vec<u8>, GenesisError> {
+        let mut body = Vec::new();
+        push_blob(&mut body, LABEL);
+        body.extend_from_slice(&NONCE);
+        body.extend_from_slice(&pins.instance);
+        push_u64s(&mut body, [0]);
+        body.extend_from_slice(&LINE);
+        body.extend_from_slice(&pins.incarnation);
+        body.push(3);
+        for component in pins.route {
+            push_value(&mut body, children, component)?;
+        }
+        body.extend_from_slice(&VolumeRules::build(children).to_bytes());
+        body.extend_from_slice(&[0, 0]); // Empty folder and absent policy.
+        pins.offline.push(&mut body);
+        body.push(0); // Shared recovery.
+        push_u64s(&mut body, [100]);
+        body.push(0); // No co-approver.
+        let scope = nonce_scope(NONCE);
+        push_list(
+            &mut body,
+            children,
+            &scope,
+            RecordKind::Grant,
+            &[Grant::build(&scope)],
+        );
+        push_u64s(&mut body, [1, 1, 1024]); // The single reserved range.
+        body.extend_from_slice(&[1, 1]); // One witness at the designated place.
+        body.extend_from_slice(&PLACE);
+        push_u64s(&mut body, [1]);
+        body.extend_from_slice(&PLACE);
+        body.extend_from_slice(&RECEIPT_INCARNATION);
+        body.extend_from_slice(&ROLLBACK_DOMAIN);
+        witness().push(&mut body);
+        push_value(&mut body, children, RECEIPT_ROUTE)?;
+        body.extend_from_slice(&ROUND);
+        push_u64s(&mut body, [0]); // No copy IDs.
+        let settings: Vec<_> = initial_settings()
+            .map(|setting| setting.build(&scope))
+            .collect();
+        push_list(&mut body, children, &scope, RecordKind::Setting, &settings);
+        body.extend_from_slice(&profiles());
+        push_u64s(&mut body, [0, 1, 0]); // No features, writer level one, no extensions.
+        Ok(body)
+    }
+
+    /// Checks the body and every referenced ordinary-fixture child.
+    fn verify(bytes: &[u8], pins: &GenesisPins, children: &Children) -> Result<(), GenesisError> {
+        let mut cursor = Cursor::new(bytes);
+        let label = VolumeName::from_bytes(take_blob(&mut cursor, VOLUME_NAME_MAX)?)
+            .map_err(|_| GenesisError::Birth)?;
+        require(label.as_str().as_bytes() == LABEL, GenesisError::Birth)?;
+        let nonce = take_id(&mut cursor, GenesisError::Birth)?;
+        require(
+            take_id(&mut cursor, GenesisError::Birth)? == pins.instance
+                && cursor.u64()? == 0
+                && take_id(&mut cursor, GenesisError::Birth)? == LINE
+                && take_id(&mut cursor, GenesisError::Birth)? == pins.incarnation,
+            GenesisError::Birth,
+        )?;
+        require(cursor.u8()? == 3, GenesisError::Route)?;
+        for component in pins.route {
+            verify_value(&mut cursor, children, component)?;
+        }
+        VolumeRules::verify(take_ref(&mut cursor)?, children)?;
+        require(cursor.take(2)? == [0, 0], GenesisError::Birth)?;
+        let offline = AuthoritySet::take(&mut cursor)?;
+        require(
+            offline == pins.offline && cursor.u8()? == 0 && offline == pins.recovery,
+            GenesisError::Authority,
+        )?;
+        require(
+            cursor.u64()? == 100 && cursor.u8()? == 0,
+            GenesisError::Birth,
+        )?;
+        let scope = nonce_scope(nonce);
+        verify_list(
+            &mut cursor,
+            children,
+            &scope,
+            RecordKind::Grant,
+            1,
+            |_, row| Grant::verify(row, &scope),
+        )?;
+        require(
+            cursor.u64()? == 1 && cursor.u64()? == 1 && cursor.u64()? == 1024,
+            GenesisError::Birth,
+        )?;
+        require(
+            cursor.take(2)? == [1, 1]
+                && take_id(&mut cursor, GenesisError::Birth)? == PLACE
+                && cursor.u64()? == 1
+                && take_id(&mut cursor, GenesisError::Birth)? == PLACE
+                && take_id(&mut cursor, GenesisError::Birth)? == RECEIPT_INCARNATION
+                && take_id(&mut cursor, GenesisError::Birth)? == ROLLBACK_DOMAIN
+                && AuthorityKey::take(&mut cursor)? == witness(),
+            GenesisError::Birth,
+        )?;
+        verify_value(&mut cursor, children, RECEIPT_ROUTE)?;
+        require(
+            take_id(&mut cursor, GenesisError::Birth)? == ROUND && cursor.u64()? == 0,
+            GenesisError::Birth,
+        )?;
+        let settings: Vec<_> = initial_settings().collect();
+        verify_list(
+            &mut cursor,
+            children,
+            &scope,
+            RecordKind::Setting,
+            settings.len(),
+            |index, row| {
+                let expected = settings.get(index).ok_or(GenesisError::Setting)?;
+                Setting::verify(row, &scope, expected)
+            },
+        )?;
+        require(
+            cursor.take(174)? == profiles()
+                && cursor.u64()? == 0
+                && cursor.u64()? == 1
+                && cursor.u64()? == 0,
+            GenesisError::Birth,
+        )?;
+        Ok(cursor.finish()?)
+    }
+}
+
+impl AuthorityKey {
+    /// Writes the enrolled principal and algorithm-tagged public key with its digest.
+    fn push(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(self.principal.as_bytes());
+        out.push(1);
+        out.extend_from_slice(&key_id(&self.public));
+        out.extend_from_slice(&self.public);
+    }
+
+    /// Takes a key entry and checks the algorithm and digest against its exact key bytes.
+    fn take(cursor: &mut Cursor<'_>) -> Result<Self, GenesisError> {
+        let principal = PrincipalId::from_bytes(
+            cursor
+                .take(16)?
+                .try_into()
+                .map_err(|_| GenesisError::Length)?,
+        );
+        require(cursor.u8()? == 1, GenesisError::Authority)?;
+        let id = cursor.take(KEY_ID_LEN)?;
+        let public = cursor
+            .take(PUBLIC_KEY_LEN)?
+            .try_into()
+            .map_err(|_| GenesisError::Length)?;
+        require(id == key_id(&public), GenesisError::Authority)?;
+        Ok(Self { principal, public })
+    }
+}
+
+impl AuthoritySet {
+    /// Writes the threshold and the supplied keys in their existing order.
+    fn push(&self, out: &mut Vec<u8>) {
+        push_u64s(out, [to_u64(self.threshold), to_u64(self.keys.len())]);
+        for key in &self.keys {
+            key.push(out);
+        }
+    }
+
+    /// Takes an authority set after bounding its count by the available bytes.
+    fn take(cursor: &mut Cursor<'_>) -> Result<Self, GenesisError> {
+        let threshold = usize::try_from(cursor.u64()?).map_err(|_| GenesisError::Length)?;
+        let count = usize::try_from(cursor.u64()?).map_err(|_| GenesisError::Length)?;
+        require(
+            count <= cursor.remaining() / (16 + 1 + KEY_ID_LEN + PUBLIC_KEY_LEN),
+            GenesisError::Length,
+        )?;
+        require(threshold > 0 && threshold <= count, GenesisError::Authority)?;
+        let mut keys = Vec::new();
+        keys.try_reserve_exact(count)
+            .map_err(|_| GenesisError::Length)?;
+        let mut previous = None;
+        for _ in 0..count {
+            let key = AuthorityKey::take(cursor)?;
+            let id = key_id(&key.public);
+            // Distinct key IDs make the principal tie-breaker unreachable.
+            require(
+                previous.is_none_or(|previous| previous < id),
+                GenesisError::Authority,
+            )?;
+            previous = Some(id);
+            keys.push(key);
+        }
+        Ok(Self { threshold, keys })
+    }
+}
+
+struct VolumeRules;
+
+impl VolumeRules {
+    /// Stores the neutral ordinary rules object with an absent list and false flag.
+    fn build(children: &mut Children) -> GrainId {
+        put_child(children, RecordKind::VolumeRules, &[0; 11], 30)
+    }
+
+    /// Opens either rules width at the selected hash and checks the ordinary body.
+    fn verify(hash: GrainId, children: &Children) -> Result<(), GenesisError> {
+        let body = open_child(children, hash, RecordKind::VolumeRules, 63)?;
+        require(body == [0; 11], GenesisError::Rules)
+    }
+}
+
+struct Grant;
+
+impl Grant {
+    /// Encodes the first birth grant for the volume publisher.
+    fn build(scope: &[u8]) -> Vec<u8> {
+        let mut body = scope.to_vec();
+        body.push(0);
+        push_u64s(&mut body, [1]);
+        body.push(3);
+        publisher().push(&mut body);
+        body.extend_from_slice(&[0; 4]); // Volume scope and three absent options.
+        push_u64s(&mut body, [0]);
+        encode(RecordKind::Grant, &body, ROW_MAX_BYTES)
+    }
+
+    /// Checks the publisher, nonce, birth index, volume scope and empty rights.
+    fn verify(bytes: &[u8], scope: &[u8]) -> Result<(), GenesisError> {
+        let mut cursor = Cursor::new(
+            open_record_envelope(bytes, RecordKind::Grant, 3, 1, ROW_MAX_BYTES)?.body(),
+        );
+        require(
+            cursor.take(scope.len())? == scope
+                && cursor.u8()? == 0
+                && cursor.u64()? == 1
+                && cursor.u8()? == 3
+                && AuthorityKey::take(&mut cursor)? == publisher()
+                && cursor.take(4)? == [0; 4]
+                && cursor.u64()? == 0,
+            GenesisError::Grant,
+        )?;
+        Ok(cursor.finish()?)
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct Setting {
+    code: u64,
+    value: u64,
+}
+
+impl Setting {
+    /// Encodes one initial setting in birth nonce scope with no predecessor.
+    fn build(&self, scope: &[u8]) -> Vec<u8> {
+        let mut body = scope.to_vec();
+        push_u64s(&mut body, [self.code]);
+        body.push(0);
+        push_u64s(&mut body, [self.value]);
+        encode(RecordKind::Setting, &body, ROW_MAX_BYTES)
+    }
+
+    /// Checks the expected initial setting at this ordinal.
+    fn verify(bytes: &[u8], scope: &[u8], expected: &Self) -> Result<(), GenesisError> {
+        let mut cursor = Cursor::new(
+            open_record_envelope(bytes, RecordKind::Setting, 3, 1, ROW_MAX_BYTES)?.body(),
+        );
+        require(cursor.take(scope.len())? == scope, GenesisError::Setting)?;
+        let code = cursor.u64()?;
+        require(cursor.u8()? == 0, GenesisError::Setting)?;
+        let actual = Self {
+            code,
+            value: cursor.u64()?,
+        };
+        require(&actual == expected, GenesisError::Setting)?;
+        Ok(cursor.finish()?)
+    }
+}
+
+/// Enumerates the exact defaults in code order, skipping reserved code 24.
+fn initial_settings() -> impl Iterator<Item = Setting> {
+    (1..=23)
+        .chain([25])
+        .zip(SETTINGS)
+        .map(|(code, value)| Setting { code, value })
+}
+
+/// Builds the canonical compatibility profiles bytes for the ordinary test environment.
+fn profiles() -> Vec<u8> {
+    let mut body = vec![1, 1, 1];
+    push_u64s(&mut body, [128, 512, 100, 24, 131_072, 1024, 2048, 958, 64]);
+    body.extend_from_slice(&[15, 15, 1]);
+    push_u64s(&mut body, [4, 0, 1, 131_072, 262_144, 2_097_152, 1]);
+    push_u64s(&mut body, [65_536, 65_536, 1_048_576, 65_536, 8_388_608]);
+    body
+}
+
+/// Returns the fixed RFC 8032 test 2 witness identity.
+fn witness() -> AuthorityKey {
+    AuthorityKey {
+        principal: WITNESS,
+        public: hex("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"),
+    }
+}
+
+/// Returns the fixed RFC 8032 test 3 publisher identity.
+fn publisher() -> AuthorityKey {
+    AuthorityKey {
+        principal: PUBLISHER,
+        public: hex("fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025"),
+    }
+}
+
+struct OrderedBlock<'a> {
+    entries: Cursor<'a>,
+    count: u64,
+}
+
+impl<'a> OrderedBlock<'a> {
+    /// Stores a leaf of length-delimited rows or an inner block of counted refs.
+    fn put(
+        children: &mut Children,
+        scope: &[u8],
+        selector: u8,
+        height: u8,
+        total: u64,
+        entries: &[Vec<u8>],
+    ) -> GrainId {
+        let mut body = scope.to_vec();
+        body.extend_from_slice(&[selector, height]);
+        push_u64s(&mut body, [total, to_u64(entries.len())]);
+        for entry in entries {
+            if height == 0 {
+                push_blob(&mut body, entry);
+            } else {
+                body.extend_from_slice(entry);
+            }
+        }
+        put_child(
+            children,
+            RecordKind::OrderedBlock,
+            &body,
+            block_cap(scope, height),
+        )
+    }
+
+    /// Opens an expected block at its typed hash and checks scope and row count.
+    fn open(
+        children: &'a Children,
+        hash: GrainId,
+        scope: &[u8],
+        selector: u8,
+        height: u8,
+        total: u64,
+    ) -> Result<Self, GenesisError> {
+        let body = open_child(
+            children,
+            hash,
+            RecordKind::OrderedBlock,
+            block_cap(scope, height),
+        )?;
+        let mut cursor = Cursor::new(body);
+        require(
+            cursor.take(scope.len())? == scope
+                && cursor.u8()? == selector
+                && cursor.u8()? == height
+                && cursor.u64()? == total,
+            GenesisError::Block,
+        )?;
+        let count = cursor.u64()?;
+        require(
+            (1..=to_u64(BLOCK_FANOUT)).contains(&count) && count <= to_u64(cursor.remaining() / 8),
+            GenesisError::Block,
+        )?;
+        Ok(Self {
+            entries: cursor,
+            count,
+        })
+    }
+}
+
+/// Selects the cap for the fixture's neutral value leaves and nonce-scoped blocks.
+fn block_cap(scope: &[u8], height: u8) -> usize {
+    if scope == [2] {
+        VALUE_LEAF_MAX_BYTES
+    } else if height == 0 {
+        BLOCK_LEAF_MAX_BYTES
+    } else {
+        BLOCK_INNER_MAX_BYTES
+    }
+}
+
+/// Writes a fixture list with a single leaf or a root of ordered leaves.
+fn push_list(
+    out: &mut Vec<u8>,
+    children: &mut Children,
+    scope: &[u8],
+    kind: RecordKind,
+    rows: &[Vec<u8>],
+) {
+    let total = to_u64(rows.len());
+    let root = if rows.len() <= BLOCK_FANOUT {
+        OrderedBlock::put(children, scope, kind as u8, 0, total, rows)
+    } else {
+        let leaves: Vec<_> = rows
+            .chunks(BLOCK_FANOUT)
+            .map(|rows| {
+                let count = to_u64(rows.len());
+                let leaf = OrderedBlock::put(children, scope, kind as u8, 0, count, rows);
+                let mut entry = count.to_be_bytes().to_vec();
+                entry.extend_from_slice(&leaf.to_bytes());
+                entry
+            })
+            .collect();
+        OrderedBlock::put(children, scope, kind as u8, 1, total, &leaves)
+    };
+    push_root(out, total, root);
+}
+
+/// Checks canonical fixture list shape, child totals and each row in order.
+fn verify_list(
+    cursor: &mut Cursor<'_>,
+    children: &Children,
+    scope: &[u8],
+    kind: RecordKind,
+    total: usize,
+    mut check_row: impl FnMut(usize, &[u8]) -> Result<(), GenesisError>,
+) -> Result<(), GenesisError> {
+    require(
+        cursor.u64()? == to_u64(total) && cursor.u8()? == 1,
+        GenesisError::Block,
+    )?;
+    let root_hash = take_ref(cursor)?;
+    let mut next_row = 0_usize;
+    let mut check_leaf = |hash, count| {
+        let mut block = OrderedBlock::open(children, hash, scope, kind as u8, 0, count)?;
+        require(block.count == count, GenesisError::Block)?;
+        for _ in 0..count {
+            check_row(next_row, take_blob(&mut block.entries, ROW_MAX_BYTES)?)?;
+            next_row = next_row.checked_add(1).ok_or(GenesisError::Length)?;
+        }
+        Ok::<_, GenesisError>(block.entries.finish()?)
+    };
+    if total <= BLOCK_FANOUT {
+        return check_leaf(root_hash, to_u64(total));
+    }
+    let mut root = OrderedBlock::open(children, root_hash, scope, kind as u8, 1, to_u64(total))?;
+    require(
+        root.count == to_u64(total.div_ceil(BLOCK_FANOUT)),
+        GenesisError::Block,
+    )?;
+    let mut remaining = to_u64(total);
+    for _ in 0..root.count {
+        let count = root.entries.u64()?;
+        require(
+            count == remaining.min(to_u64(BLOCK_FANOUT)),
+            GenesisError::Block,
+        )?;
+        remaining = remaining.checked_sub(count).ok_or(GenesisError::Length)?;
+        check_leaf(take_ref(&mut root.entries)?, count)?;
+    }
+    require(remaining == 0, GenesisError::Block)?;
+    Ok(root.entries.finish()?)
+}
+
+/// Writes a one-chunk opaque value used by the fixture route.
+fn push_value(out: &mut Vec<u8>, children: &mut Children, raw: &[u8]) -> Result<(), GenesisError> {
+    require(!raw.is_empty(), GenesisError::Route)?;
+    let root = OrderedBlock::put(children, &[2], 0xfd, 0, 1, &[raw.to_vec()]);
+    push_root(out, to_u64(raw.len()), root);
+    Ok(())
+}
+
+/// Resolves the one-chunk route value and compares its bytes with the trusted route.
+fn verify_value(
+    cursor: &mut Cursor<'_>,
+    children: &Children,
+    expected: &[u8],
+) -> Result<(), GenesisError> {
+    require(
+        !expected.is_empty() && cursor.u64()? == to_u64(expected.len()) && cursor.u8()? == 1,
+        GenesisError::Route,
+    )?;
+    let mut block = OrderedBlock::open(children, take_ref(cursor)?, &[2], 0xfd, 0, 1)?;
+    require(
+        block.count == 1 && take_blob(&mut block.entries, 4096)? == expected,
+        GenesisError::Route,
+    )?;
+    Ok(block.entries.finish()?)
+}
+
+/// Writes the supplied total and present root of a list or value.
+fn push_root(out: &mut Vec<u8>, total: u64, root: GrainId) {
+    push_u64s(out, [total]);
+    out.push(1);
+    out.extend_from_slice(&root.to_bytes());
+}
+
+struct ControlSlot;
+
+impl ControlSlot {
+    /// Wraps the exact signed birth in slot zero.
+    fn build(birth: &[u8], birth_hash: GrainId, incarnation: [u8; 16]) -> Vec<u8> {
+        let mut body = birth_hash.to_bytes().to_vec();
+        body.extend_from_slice(&incarnation);
+        push_u64s(&mut body, [0]);
+        body.push(0); // No predecessor.
+        body.extend_from_slice(&incarnation); // Slot zero uses the incarnation as its nonce.
+        push_blob(&mut body, birth);
+        encode(RecordKind::Slot, &body, SLOT_MAX_BYTES)
+    }
+
+    /// Checks slot zero against the already verified exact birth and incarnation.
+    fn verify(
+        slot: &[u8],
+        birth: &[u8],
+        birth_hash: GrainId,
+        incarnation: [u8; 16],
+    ) -> Result<(), GenesisError> {
+        let mut body =
+            Cursor::new(open_record_envelope(slot, RecordKind::Slot, 3, 1, SLOT_MAX_BYTES)?.body());
+        require(
+            take_ref(&mut body)? == birth_hash
+                && take_id(&mut body, GenesisError::Slot)? == incarnation
+                && body.u64()? == 0
+                && body.u8()? == 0
+                && take_id(&mut body, GenesisError::Slot)? == incarnation
+                && take_blob(&mut body, BIRTH_MAX_BYTES)? == birth,
+            GenesisError::Slot,
+        )?;
+        Ok(body.finish()?)
+    }
+}
+
+struct ControlCover<'a> {
+    birth: &'a [u8],
+    incarnation: &'a [u8],
+    has_predecessor: bool,
+    slot: &'a [u8],
+    coordinates: [u64; 6],
+    count: u64,
+    slots: Cursor<'a>,
+}
+
+impl<'a> ControlCover<'a> {
+    /// Builds cover zero's body from its exact slot and birth.
+    fn build(slot: &[u8], birth_hash: GrainId, incarnation: [u8; 16]) -> Vec<u8> {
+        let mut body = birth_hash.to_bytes().to_vec();
+        body.extend_from_slice(&incarnation);
+        push_u64s(&mut body, [0]);
+        body.push(0); // No predecessor.
+        push_u64s(&mut body, [0]);
+        body.extend_from_slice(&hash_record(slot, SLOT_MAX_BYTES).unwrap().to_bytes());
+        push_u64s(&mut body, [0, 0, 1, 1, 1]);
+        push_blob(&mut body, slot);
+        body
+    }
+
+    /// Delimits the bounded cover envelope for reading or signature verification.
+    fn open_envelope(bytes: &'a [u8]) -> Result<RecordEnvelope<'a>, GenesisError> {
+        Ok(open_record_envelope(
+            bytes,
+            RecordKind::Cover,
+            3,
+            1,
+            COVER_MAX_BYTES,
+        )?)
+    }
+
+    /// Parses cover coordinates and locates the slot blobs without checking signatures.
+    fn open(envelope: RecordEnvelope<'a>) -> Result<Self, GenesisError> {
+        let mut slots = Cursor::new(envelope.body());
+        let birth = slots.take(GRAIN_ID_BINARY_LEN)?;
+        let incarnation = slots.take(16)?;
+        let number = slots.u64()?;
+        let has_predecessor = match slots.u8()? {
+            0 => false,
+            1 => {
+                // Delimit the predecessor even if its digest is invalid.
+                slots.take(GRAIN_ID_BINARY_LEN)?;
+                true
+            }
+            _ => return Err(GenesisError::Cover),
+        };
+        let last = slots.u64()?;
+        let slot = slots.take(GRAIN_ID_BINARY_LEN)?;
+        let coordinates = [
+            number,
+            last,
+            slots.u64()?,
+            slots.u64()?,
+            slots.u64()?,
+            slots.u64()?,
+        ];
+        let count = slots.u64()?;
+        Ok(Self {
+            birth,
+            incarnation,
+            has_predecessor,
+            slot,
+            coordinates,
+            count,
+            slots,
+        })
+    }
+}
+
+/// Collects intact framed slots and reports the first reason the cover cannot count.
+///
+/// Extraction follows blob lengths to the end of the body or a bad length.
+/// A mismatched count, bad slot frame or exceeded byte limit prevents counting.
+fn cover_slots(mut cursor: Cursor<'_>, count: u64) -> (Vec<&[u8]>, Result<(), GenesisError>) {
+    let mut slots = Vec::new();
+    let mut first_error = None;
+    let mut total = 0_usize;
+    let mut blobs_found = 0_u64;
+    while cursor.remaining() != 0 {
+        let Ok(slot) = take_blob(&mut cursor, SLOT_MAX_BYTES) else {
+            first_error.get_or_insert(GenesisError::SlotLength);
+            break;
+        };
+        blobs_found = blobs_found.saturating_add(1);
+        total = total.saturating_add(slot.len());
+        if total > COVER_SLOT_BYTES {
+            first_error.get_or_insert(GenesisError::SlotBytes);
+        }
+        match open_record_envelope(slot, RecordKind::Slot, 3, 1, SLOT_MAX_BYTES) {
+            Ok(_) => slots.push(slot),
+            Err(error) => {
+                first_error.get_or_insert(error.into());
+            }
+        }
+    }
+    if blobs_found != count {
+        first_error.get_or_insert(GenesisError::SlotLength);
+    }
+    (slots, first_error.map_or(Ok(()), Err))
+}
+
+/// Encodes a record body with its envelope, ready for a kind-selected trailer.
+fn encode(kind: RecordKind, body: &[u8], cap: usize) -> Vec<u8> {
+    let mut bytes = record_envelope(kind, 3, to_u64(body.len()), cap)
+        .unwrap()
+        .to_vec();
+    bytes.extend_from_slice(body);
+    bytes
+}
+
+/// Encodes a synthetic offline signed record over the prefix through all descriptors.
+fn push_signed(kind: RecordKind, body: &[u8], signers: &[(PrincipalId, &SigningKey)]) -> Vec<u8> {
+    let cap = if kind == RecordKind::Birth {
+        BIRTH_MAX_BYTES
+    } else {
+        COVER_MAX_BYTES
+    };
+    let mut bytes = encode(kind, body, cap);
+    push_u64s(&mut bytes, [to_u64(signers.len())]);
+    let mut signers = signers.to_vec();
+    signers.sort_by_key(|(principal, key)| (*principal, key.key_id()));
+    for (principal, key) in &signers {
+        bytes.push(1);
+        bytes.extend_from_slice(principal.as_bytes());
+        bytes.push(1);
+        bytes.extend_from_slice(&key.key_id());
+        bytes.push(0);
+    }
+    let signatures: Vec<_> = signers.iter().map(|(_, key)| key.sign(&bytes)).collect();
+    bytes.extend_from_slice(signatures.as_flattened());
+    assert!(bytes.len() <= cap);
+    bytes
+}
+
+/// Encodes a child and indexes its exact bytes by digest.
+fn put_child(children: &mut Children, kind: RecordKind, body: &[u8], cap: usize) -> GrainId {
+    let bytes = encode(kind, body, cap);
+    let hash = hash_record(&bytes, cap).unwrap();
+    children.insert(hash, bytes);
+    hash
+}
+
+/// Resolves an in-memory child and checks its expected kind and exact digest.
+fn open_child(
+    children: &Children,
+    hash: GrainId,
+    kind: RecordKind,
+    cap: usize,
+) -> Result<&[u8], GenesisError> {
+    let bytes = children.get(&hash).ok_or(GenesisError::Block)?;
+    let envelope = open_record_envelope(bytes, kind, 3, 1, cap)?;
+    require(hash_record(bytes, cap)? == hash, GenesisError::Block)?;
+    Ok(envelope.body())
+}
+
+/// Writes fixed-width, big-endian unsigned integers.
+fn push_u64s(out: &mut Vec<u8>, values: impl IntoIterator<Item = u64>) {
+    out.extend(values.into_iter().flat_map(u64::to_be_bytes));
+}
+
+/// Converts a fixture size or count to its wire width.
+fn to_u64(value: usize) -> u64 {
+    u64::try_from(value).unwrap()
+}
+
+/// Writes an exact length and its bytes.
+fn push_blob(out: &mut Vec<u8>, bytes: &[u8]) {
+    push_u64s(out, [to_u64(bytes.len())]);
+    out.extend_from_slice(bytes);
+}
+
+/// Borrows a length-delimited field under its applicable cap.
+fn take_blob<'a>(cursor: &mut Cursor<'a>, cap: usize) -> Result<&'a [u8], GenesisError> {
+    let len = usize::try_from(cursor.u64()?).map_err(|_| GenesisError::Length)?;
+    require(len <= cap, GenesisError::Length)?;
+    Ok(cursor.take(len)?)
+}
+
+/// Takes the tagged digest for a reference whose kind is fixed by its field.
+fn take_ref(cursor: &mut Cursor<'_>) -> Result<GrainId, GenesisError> {
+    GrainId::from_bytes(cursor.take(GRAIN_ID_BINARY_LEN)?).map_err(|_| GenesisError::Block)
+}
+
+/// Takes an opaque nonzero ID, using the field's error for zero.
+fn take_id(cursor: &mut Cursor<'_>, error: GenesisError) -> Result<[u8; 16], GenesisError> {
+    let id = cursor
+        .take(16)?
+        .try_into()
+        .map_err(|_| GenesisError::Length)?;
+    require(id != [0; 16], error)?;
+    Ok(id)
+}
+
+/// Encodes mode 01 followed by the exact birth nonce.
+fn nonce_scope(nonce: [u8; 16]) -> [u8; 17] {
+    let mut scope = [1; 17];
+    scope[1..].copy_from_slice(&nonce);
+    scope
+}
+
+/// Refuses a failed fixture check with its field-specific error.
+fn require(condition: bool, error: GenesisError) -> Result<(), GenesisError> {
+    if condition { Ok(()) } else { Err(error) }
+}
