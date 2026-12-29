@@ -644,9 +644,10 @@ fn deny_only_acl_on_seed_ancestor_is_accepted() {
 
 #[cfg(target_vendor = "apple")]
 #[test]
+/// A multiline ancestor path is escaped and gets prose advice that preserves deny entries.
 fn granting_acl_on_seed_ancestor_is_refused_and_named() {
     let dir = SeedScratchDir::new();
-    let ancestor = dir.0.join("granting");
+    let ancestor = dir.0.join("granting\nancestor");
     std::fs::create_dir(&ancestor).unwrap_or_else(|e| panic!("{e}"));
     add_acl_entry(&ancestor, "everyone allow add_file,delete_child");
 
@@ -655,17 +656,23 @@ fn granting_acl_on_seed_ancestor_is_refused_and_named() {
     let err = result
         .err()
         .unwrap_or_else(|| panic!("an ACL entry that grants access must be refused"));
+    let prefix = granary_core::terminal_text::one_line(&dir.0.to_string_lossy());
+    let expected = format!(r"{prefix}/granting\nancestor: an ACL entry grants access");
     assert!(
-        err.contains(&ancestor.display().to_string()) && err.contains("chmod -N"),
-        "the refusal must name the granting ancestor and the recovery command: {err}"
+        err.starts_with(&expected)
+            && !err.contains('\n')
+            && err.ends_with("Remove only the granting ACL entry.")
+            && !err.contains("Run:"),
+        "the refusal must name the ancestor and give prose advice for the granting entry: {err}"
     );
 }
 
 #[cfg(target_vendor = "apple")]
 #[test]
+/// The inspection command quotes the ancestor and the advice preserves its deny entry.
 fn deny_then_allow_acl_on_seed_ancestor_is_refused() {
     let dir = SeedScratchDir::new();
-    let ancestor = dir.0.join("deny-then-allow");
+    let ancestor = dir.0.join("deny's then allow");
     std::fs::create_dir(&ancestor).unwrap_or_else(|e| panic!("{e}"));
     add_acl_entry(&ancestor, "everyone deny delete");
     add_acl_entry(&ancestor, "everyone allow add_file,delete_child");
@@ -675,9 +682,14 @@ fn deny_then_allow_acl_on_seed_ancestor_is_refused() {
     let err = result
         .err()
         .unwrap_or_else(|| panic!("the granting second ACL entry must be refused"));
+    let prefix = crate::terminal::shell_quote(&dir.0.to_string_lossy());
+    let prefix = prefix.strip_suffix('\'').unwrap();
+    let path = format!(r"{prefix}/deny'\''s then allow'");
     assert!(
-        err.contains(&ancestor.display().to_string()),
-        "the refusal must name the ancestor whose second ACL entry grants access: {err}"
+        err.contains(&format!(
+            "Remove only the granting entry by using chmod -a# <index> {path} with its listed index."
+        )) && err.ends_with(&format!("Run: ls -lde {path}")),
+        "the refusal must advise inspecting the ancestor and removing only the granting entry: {err}"
     );
 }
 
@@ -781,17 +793,20 @@ fn walk_failure_for_entry_walk_outcome_propagates_failed_and_absorbs_exhausted()
 
 #[cfg(target_vendor = "apple")]
 #[test]
+/// A granting entry on the seed file still gets the file-specific ACL removal command.
 fn granting_acl_on_seed_file_is_refused_through_held_descriptor() {
     let dir = SeedScratchDir::new();
-    let seed_path = dir.0.join("seed");
+    let seed_path = dir.0.join("signer's seed");
     load_or_create_key(&seed_path, &process_credentials()).unwrap_or_else(|e| panic!("{e}"));
     add_acl_entry(&seed_path, "everyone allow read");
 
     let result = load_or_create_key(&seed_path, &process_credentials());
     clear_acl(&seed_path);
     let err = result.expect_err("a granting ACL on the seed descriptor must be refused");
+    let prefix = crate::terminal::shell_quote(&dir.0.to_string_lossy());
+    let prefix = prefix.strip_suffix('\'').unwrap();
     assert!(
-        err.contains(&seed_path.display().to_string()) && err.contains("chmod -N"),
+        err.ends_with(&format!(r"Run: chmod -N {prefix}/signer'\''s seed'")),
         "the refusal must name the seed and the recovery command: {err}"
     );
 }

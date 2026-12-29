@@ -1906,25 +1906,38 @@ fn trust_ancestor_granting_acl_refuses_with_fix() {
 
 #[cfg(target_vendor = "apple")]
 #[test]
-/// A line break in the ancestor path leaves only prose advice.
+/// Both store refusals escape the ancestor path and give prose ACL advice.
 fn trust_ancestor_granting_acl_refuses_without_shell_word() {
     let scratch = Scratch::new();
     let a = scratch.0.join("store\nancestor");
-    let mut store = Store::open(&a.join("root")).unwrap();
+    let root = a.join("root");
+    let mut store = Store::open(&root).unwrap();
     add_acl(&a, "everyone allow read");
-    let result = store.publications(scratch.uid());
+    let result = store.publications(scratch.uid()).map(drop);
+    drop(store);
+    let existing = Store::open_existing(&root).map(drop);
     clear_acl(&a);
     let err = result.unwrap_err();
     assert_eq!(err.path, a);
-    let reason = err.to_string();
+    let rendered = err.to_string();
+    let opened = existing
+        .expect_err("store open must refuse the ACL")
+        .to_string();
     assert!(
-        reason.contains("Remove only the granting ACL entry."),
-        "{err}"
+        !rendered.contains('\n') && !opened.contains('\n'),
+        "publication refusal: {rendered:?}\nstore open refusal: {opened:?}"
     );
-    assert!(
-        !reason.contains("Run:") && !reason.contains("chmod"),
-        "{err}"
-    );
+    for text in [rendered, opened] {
+        assert!(
+            text.contains(r"/store\nancestor: an ACL entry grants access"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Remove only the granting ACL entry."),
+            "{text}"
+        );
+        assert!(!text.contains("Run:") && !text.contains("chmod"), "{text}");
+    }
 }
 
 #[cfg(target_vendor = "apple")]

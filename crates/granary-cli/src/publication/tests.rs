@@ -990,31 +990,33 @@ async fn a_direct_write_that_loses_the_race_gives_the_next_command() {
     }
 }
 
-/// Harvest refusals retain the store reason and redact mismatched marker contents.
+/// A harvest refusal retains the store reason without exposing marker contents.
 #[test]
 fn direct_error_reports_harvest_store_reason() {
-    let diagnostics = [
-        "objects present with no marker (not a GranaryFS store)",
-        "marker mismatch:\n--- store\nPRIVATE_MARKER_SENTINEL\n--- expected\n",
-    ]
-    .map(|detail| {
-        let error = PublishError::Harvest(granary_client::HarvestError::Store(
+    let dir = Scratch::new();
+    write(
+        &dir.0.join(granary_client::MARKER_NAME),
+        b"granary-store-version 1\nHARVEST_STORE_MARKER_SENTINEL\n",
+    );
+    let mismatch = Store::open(&dir.0).expect_err("the incompatible marker must be refused");
+    for (error, diagnostic) in [
+        (
             StoreError::Incompatible {
-                detail: detail.into(),
+                detail: "objects present with no marker (not a GranaryFS store)".into(),
             },
-        ));
+            "harvest: store: incompatible store: objects present with no marker (not a GranaryFS store)",
+        ),
+        (
+            mismatch,
+            "harvest: store: incompatible store: marker mismatch; use a store compatible with this build",
+        ),
+    ] {
+        let error = PublishError::Harvest(granary_client::HarvestError::Store(error));
         let mut report = InvocationReport::new(None);
         direct_error(&mut report, &error, false);
         assert_eq!(report.outcome, Outcome::LocalError);
-        report.diagnostic.unwrap()
-    });
-    assert_eq!(
-        diagnostics,
-        [
-            "harvest: store: incompatible store: objects present with no marker (not a GranaryFS store)",
-            "harvest: store: incompatible store marker; use a store compatible with this build",
-        ]
-    );
+        assert_eq!(report.diagnostic.as_deref(), Some(diagnostic));
+    }
 }
 
 /// The extra head read must find a verified version at or above the attempted

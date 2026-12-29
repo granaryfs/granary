@@ -332,12 +332,11 @@ fn start_errors_print_the_error_they_hold() {
 /// sentence instead.
 #[test]
 fn start_errors_leave_out_server_text_and_file_content() {
-    use crate::{CacheError, RecoveryError, ResolveError, StoreError};
+    use crate::{CacheError, RecoveryError, ResolveError};
     use granary_core::rootstore::RootStoreError;
     const SECRET: &str = "private-sentinel";
 
     let backend = || RootStoreError::Backend(format!("https://h/?token={SECRET}"));
-    let mismatch = || format!("{}\n--- found\n{SECRET}\n", crate::store::MARKER_MISMATCH);
     let journal = crate::PublicationStoreError {
         path: "journal".into(),
         kind: crate::PublicationStoreErrorKind::Unavailable,
@@ -360,7 +359,7 @@ fn start_errors_leave_out_server_text_and_file_content() {
         ),
         (
             WritableStartError::ReadView(MountError::Cache(CacheError::Incompatible {
-                detail: mismatch(),
+                detail: format!("marker mismatch:\n--- found\n{SECRET}\n"),
             })),
             "its marker is for another endpoint",
         ),
@@ -398,9 +397,4 @@ fn start_errors_leave_out_server_text_and_file_content() {
         assert!(text.contains(expected), "{text}");
         assert!(!text.contains(SECRET) && !text.contains('\n'), "{text}");
     }
-    let store = StoreError::Incompatible { detail: mismatch() };
-    assert_eq!(
-        store.unquoted(),
-        "incompatible store marker; use a store compatible with this build"
-    );
 }

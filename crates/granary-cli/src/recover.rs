@@ -895,7 +895,7 @@ fn local(args: &RecoverArgs, euid: u32) -> Result<Option<(Store, OverlayDisk)>, 
         None if acknowledged => Store::open(&args.store_dir),
         None => return Ok(None),
     }
-    .map_err(|error| error.unquoted())?;
+    .map_err(|error| error.to_string())?;
     let io = OverlayDisk::new(store.publication_root(), euid);
     Ok(Some((store, io)))
 }

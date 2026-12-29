@@ -75,15 +75,16 @@ def close_terminal(pid, fd):
         os.close(fd)
 
 
-def check_view(binary, root, result, *needles):
-    """Open the view on root, start the check with Enter, expect needles,
+def check_view(binary, root, result, *needles, absent=()):
+    """Open the view on root, start the check with Enter, check the refusal or findings,
     leave with Esc, and require exit 0 with the terminal restored."""
     pid, fd = spawn([binary, "explore", "--verify", str(root)])
     try:
         screen = Screen(fd)
         screen.expect(status=b"Ready")
         os.write(fd, b"\r")
-        screen.expect(*needles, status=result)
+        frame = screen.expect(*needles, status=result)
+        assert not any(verify_contains(frame, needle) for needle in absent), frame
         os.write(fd, b"\x1b")
         status, _ = read_until_exit(pid, fd)
         assert status == 0, status
@@ -197,6 +198,18 @@ with tempfile.TemporaryDirectory(prefix="gran-explore-verify-") as scratch:
         harvest(binary, source, store)
         (store / "granary-cache").write_text("granary-cache-version 1\n")
         check_view(binary, store, b"Cannot inspect", b"BOTH a store marker and a cache marker")
+    elif case == "incompatible-marker":
+        store = root / "store"
+        harvest(binary, source, store)
+        sentinel = b"PRIVATE_STORE_MARKER_I598"
+        marker = store / "granary-store"
+        marker.chmod(0o644)
+        marker.write_bytes(b"granary-store-version " + sentinel + b"\n")
+        marker.chmod(0o444)
+        check_view(
+            binary, store, b"Cannot inspect", b"incompatible store: marker mismatch",
+            absent=(sentinel,),
+        )
     elif case == "neither":
         check_view(binary, source, b"Cannot inspect", b"neither a GranaryFS")
     else:

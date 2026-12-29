@@ -38,6 +38,7 @@ pub const MARKER_NAME: &str = "granary-store";
 /// would allocate proportionally to whatever an attacker-writable file
 /// happens to hold.
 const MARKER_MAX_BYTES: u64 = 64 * 1024;
+const MARKER_MISMATCH_DETAIL: &str = "marker mismatch; use a store compatible with this build";
 
 #[derive(Debug)]
 pub enum StoreError {
@@ -77,21 +78,7 @@ impl std::fmt::Display for StoreError {
 
 impl std::error::Error for StoreError {}
 
-/// Opens the detail of a marker mismatch, which goes on to quote the marker file.
-pub(crate) const MARKER_MISMATCH: &str = "marker mismatch:";
-
 impl StoreError {
-    /// The error's text without the marker content a mismatch quotes.
-    #[must_use]
-    pub fn unquoted(&self) -> String {
-        match self {
-            Self::Incompatible { detail } if detail.starts_with(MARKER_MISMATCH) => {
-                "incompatible store marker; use a store compatible with this build".to_owned()
-            }
-            _ => self.to_string(),
-        }
-    }
-
     /// The closed class this error reports under, derived from the error itself.
     pub(crate) fn failure_class(&self) -> crate::FailureClass {
         match self {
@@ -527,11 +514,9 @@ impl Store {
         let expected = marker_contents();
         let create = match read_marker_bounded_at(&directory, &root)? {
             Some(found) if found == expected => false,
-            Some(found) => {
+            Some(_) => {
                 return Err(StoreError::Incompatible {
-                    detail: format!(
-                        "{MARKER_MISMATCH}\n--- store\n{found}--- expected\n{expected}"
-                    ),
+                    detail: MARKER_MISMATCH_DETAIL.to_owned(),
                 });
             }
             None if mode == ControlRootOpen::RequireMarker => {
@@ -779,11 +764,9 @@ impl Store {
         let expected = marker_contents();
         match read_marker_bounded_at(root, display_root)? {
             Some(found) if found == expected => {}
-            Some(found) => {
+            Some(_) => {
                 return Err(StoreError::Incompatible {
-                    detail: format!(
-                        "{MARKER_MISMATCH}\n--- store\n{found}--- expected\n{expected}"
-                    ),
+                    detail: MARKER_MISMATCH_DETAIL.to_owned(),
                 });
             }
             None => {

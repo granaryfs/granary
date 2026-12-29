@@ -37,11 +37,13 @@ use granary_core::hash::{DIGEST_LEN, HashAlgorithm};
 use granary_core::thresh::CHUNKER_SPEC;
 
 use crate::fsguard::{self, MarkerProbe};
-use crate::store::MARKER_MISMATCH;
 
 use super::paths::{hex32, io_err, is_lower_hex, refuse_symlinked_structural_dir};
 use super::write::atomic_write;
 use super::{CacheError, CacheOrigin, MARKER_MAX_BYTES, MARKER_NAME, entry_present};
+
+/// Prefix of the cache mismatch detail before the found and expected marker text.
+pub(super) const MARKER_MISMATCH: &str = "marker mismatch:";
 
 /// Cache marker format version (bump = migration event, same discipline
 /// as `store::STORE_VERSION`).
