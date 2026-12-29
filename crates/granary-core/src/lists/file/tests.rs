@@ -3,6 +3,8 @@
 
 use std::error::Error;
 
+use crate::encoding::record::RecordDecodeError;
+
 use super::*;
 
 const PIECE_Z: &[u8; 20] = b"GRANARY\0\x0f\x03\x07\0\0\0\0\0\0\0\x01z";

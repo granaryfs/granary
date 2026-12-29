@@ -54,7 +54,7 @@ jobs:
       - run: cd crates/granary-core && cargo fuzz run root_decode --target x86_64-unknown-linux-gnu -- -max_total_time=420 -max_len=4096
       - run: cd crates/granary-core && cargo fuzz run sheaf_decode --target x86_64-unknown-linux-gnu -- -max_total_time=420 -max_len=65536
       - run: cd crates/granary-core && cargo fuzz run cacheindex_decode --target x86_64-unknown-linux-gnu -- -max_total_time=420 -max_len=65536
-      - run: cd crates/granary-core && cargo fuzz run list_parts_decode --target x86_64-unknown-linux-gnu -- -max_total_time=420 -max_len=100397
+      - run: cd crates/granary-core && cargo fuzz run list_parts_decode --target x86_64-unknown-linux-gnu -- -max_total_time=420 -max_len=131073
       - run: cd crates/granary-core && cargo fuzz run manifest_walk --target x86_64-unknown-linux-gnu -- -max_total_time=420 -max_len=140000
       - run: cd crates/granary-core && cargo fuzz run authlog_classify --target x86_64-unknown-linux-gnu -- -max_total_time=420 -max_len=1048576
       - run: cd crates/granary-core && cargo fuzz run runmarker_decode --target x86_64-unknown-linux-gnu -- -max_total_time=120 -max_len=256
