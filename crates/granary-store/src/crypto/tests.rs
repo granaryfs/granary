@@ -14,12 +14,17 @@
 
 use super::*;
 
+const RFC_TEST_1_SEED: [u8; 32] = [
+    0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec, 0x2c, 0xc4,
+    0x44, 0x49, 0xc5, 0x69, 0x7b, 0x32, 0x69, 0x19, 0x70, 0x3b, 0xac, 0x03, 0x1c, 0xae, 0x7f, 0x60,
+];
+
 /// RFC 8032 §7.1 TEST 1 — the conformance pin that makes committed
 /// raw seeds portable: aws-lc-rs's seed IS the RFC private key,
 /// and this test keeps that fact load-bearing.
 #[test]
 fn rfc8032_test_vector_1() {
-    let seed: [u8; 32] = hex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60");
+    let seed = RFC_TEST_1_SEED;
     let public: [u8; 32] = hex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
     let key =
         SigningKey::from_seed_and_public_key(&seed, &public).unwrap_or_else(|e| panic!("{e}"));
@@ -49,10 +54,9 @@ fn generate_extract_reconstruct_sign_identically() {
 /// not merely its self-consistency.
 #[test]
 fn from_seed_alone_reproduces_rfc8032_test_vector_1() {
-    let seed: [u8; 32] = hex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60");
     let expected_public: [u8; 32] =
         hex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
-    let key = SigningKey::from_seed(&seed).unwrap_or_else(|e| panic!("{e}"));
+    let key = SigningKey::from_seed(&RFC_TEST_1_SEED).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(key.public_key(), &expected_public);
     let sig = key.sign(b"");
     verify(&expected_public, b"", &sig).unwrap_or_else(|e| panic!("{e}"));
@@ -314,3 +318,5 @@ fn hex<const N: usize>(s: &str) -> [u8; N] {
     }
     out
 }
+
+mod genesis;
