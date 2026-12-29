@@ -762,8 +762,8 @@ recorder. Direct object storage bypasses the facade and reports zero in
 all three fields.
 
 The INFO event `client.mount.read_counters`
-reports the read phase once on shutdown or normal fallback drop. Read-only
-mounts report verified RAM deliveries in `ram_hits` and absent grains in
+reports the read phase once when the drained mount closes or abandons its cache.
+Read-only mounts report verified RAM deliveries in `ram_hits` and absent grains in
 `ram_misses`. RAM hits bypass the fetcher, so they add no disk cache lookup,
 want or origin request. `ram_evictions` counts displaced grains and
 `ram_oversized_bypasses` counts watermark refusals too large to retain.

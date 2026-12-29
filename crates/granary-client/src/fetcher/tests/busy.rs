@@ -291,7 +291,7 @@ async fn one_refused_want_does_not_fail_the_others_of_its_batch() {
         (3, 1)
     );
     // Halved once, then one slot for the served want.
-    assert_eq!(state.window, FETCH_WINDOW / 2 + 1);
+    assert_eq!(state.window(), FETCH_WINDOW / 2 + 1);
 }
 
 #[tokio::test(start_paused = true)]

@@ -24,7 +24,7 @@
 //! `NoPinsRemedy::MountHasNoSecondRoute`.
 //! In the crate root, `cmd_mount_gran` forwards to `cmd_mount_gran_with_support`.
 //! That dispatch writes the `mount.gran` usage diagnostic on parse failure.
-// @file-disposition-lines: 6028
+// @file-disposition-lines: 6041
 // @file-disposition: SPLIT — The kernel's mount table is a second subject and lives in attach/mount_table.rs, whose one production reach back into this file is MountPreflightError. WHAT REMAINS THE SUBJECT HERE is the attachment LIFECYCLE — parsing, preflight, attachment, shutdown and detachment, whose ORDERING decides whether an attachment is stranded, an unrelated filesystem is detached, or shutdown is misreported. The mount_table child holds the OBSERVATION and this file holds the POLICY: TargetRows reports what the kernel's rows say, and umount_preflight_verdict and umount_postcheck_verdict decide what that permits, deliberately disagreeing about AllGran. The stop_signals child owns SIGHUP, SIGINT and SIGTERM from the start of the command, says which coordinator gets them, and lets a SIGINT or SIGTERM end a wait for a mount helper that hangs. The control child owns endpoint custody, the saved record of every mount, authenticated wire exchange and bounded result delivery. The dead_mount child owns the evidence on which gran umount removes a mount by name whose serving process has ended. The boot child owns the directories of a mount that a service starts from its card, and the command that makes them. The status child owns what gran status can find out about the mounts of this machine without touching a mountpoint. This file owns control startup, coordinator ordering, outcome classification and command policy. The evidence functions live in the children and their callers, which fix the ordering, stay in this file. check-file-dispositions.sh reads this directive at EVERY size, and the line-count assertion above is the half it can check; the subject sentences here are maintained by hand, because whether they are true is not a machine question.
 
 use std::borrow::Cow;
@@ -1913,8 +1913,24 @@ enum Exit {
 const SESSION_END_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Bounds the number of callbacks on a supervised read-only session.
-#[cfg(target_os = "linux")]
 const READ_ONLY_WORKERS: usize = 4;
+
+/// Reports whether the touching-range benchmark was requested.
+fn benchmark_touching_pairs() -> bool {
+    std::env::var_os("GRANARY_BENCH_MERGE_EXACT_READS").as_deref()
+        == Some(std::ffi::OsStr::new("1"))
+}
+
+/// Builds the configuration passed to the read-only daemon.
+fn read_only_session_config(
+    allow_other: bool,
+    source: &str,
+    touching_pairs: bool,
+) -> granary_fuse::SessionConfig {
+    let mut config = granary_fuse::session_config_with_source(allow_other, source);
+    config.n_threads = Some(if touching_pairs { 1 } else { READ_ONLY_WORKERS });
+    config
+}
 
 /// How the session thread ended, as far as the daemon could see it.
 #[derive(Debug)]
@@ -3800,13 +3816,18 @@ fn read_only_mount_attempt(
     // Read-only benchmark opt-in. An admitted probe can hold a server read
     // permit long enough to shed exact recovery. Recovery and retries share the
     // cooperative pair deadline, and verified pairs must finish before it.
-    if std::env::var_os("GRANARY_BENCH_MERGE_EXACT_READS").as_deref()
-        == Some(std::ffi::OsStr::new("1"))
-    {
+    let touching_pairs = benchmark_touching_pairs();
+    if touching_pairs {
         session.enable_benchmark_touching_pairs();
     }
+    let source = name.map(ToString::to_string);
+    let config = read_only_session_config(
+        margs.allow_other,
+        source.as_deref().unwrap_or("gran"),
+        touching_pairs,
+    );
     #[cfg(test)]
-    tests::probe_mount_reads(&connection.mountpoint, &mut session);
+    tests::probe_mount_reads(&connection.mountpoint, &mut session, &config);
     // MountSession's retained record means a cached root and the
     // wire root disagreed at open, and the mount proceeded on the WIRE
     // bytes. `open`'s own one-shot sink write already told an operator
@@ -3835,12 +3856,6 @@ fn read_only_mount_attempt(
     // identity/timestamp reads already use, at the CLI edge only.
     let generation = u64::try_from(WallClock.now().secs).unwrap_or(0);
 
-    let source = name.map(ToString::to_string);
-    let config = granary_fuse::session_config_with_source(
-        margs.allow_other,
-        source.as_deref().unwrap_or("gran"),
-    );
-
     #[cfg(target_os = "linux")]
     {
         let export = metrics_export::start(metrics_config, &metrics);
@@ -3868,19 +3883,21 @@ fn read_only_mount_attempt(
             endpoint: connection.endpoint.clone(),
             pinned_seq: margs.seq,
         };
-        // The read-only session sits behind its own lock, so a read
-        // waiting on the network leaves the adapter free for lookups,
-        // attributes and listings on the other workers.
+        // The content handle releases the adapter and cache locks before
+        // downloading so the other workers can serve reads and metadata.
         let (read_stop, stopped) = tokio::sync::watch::channel(false);
-        session.set_read_stop(stopped);
+        if let Err(reason) = session.set_read_stop(stopped) {
+            report(format_args!("gran mount: {reason}"));
+            return Err(MountRefusal::SessionOpen);
+        }
         let status = mount_status(
             connection,
             name,
             Some((cache_dir, margs.cache_size)),
             session.watch(std::sync::Arc::new(WallClock)),
         );
-        Ok(run_fuse_daemon(
-            granary_fuse::SharedBackend::new(session),
+        Ok(run_fuse_daemon::<MountSession<HttpStore>>(
+            session,
             snapshot,
             generation,
             granary_fuse::MountWritability::ReadOnly,
@@ -5710,11 +5727,7 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
     // If the handshake after the mount fails, this call also runs the helper
     // that unmounts, within the same timeout.
     let mounted = {
-        // Only sessions with this coordinator opt into several workers.
         let mut config = config.clone();
-        if writability == granary_fuse::MountWritability::ReadOnly && stop.is_none() {
-            config.n_threads = Some(READ_ONLY_WORKERS);
-        }
         // Every mount carries a mark, so the end of the session can tell this
         // mount from a later one with the same device number.
         config.mount_options.push(mark.mount_option());
@@ -5863,9 +5876,9 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
 
     // Producer 1: the session thread, taking the ORIGINAL `tx`.
     // FACT 1: `run` blocks its calling thread in `thread.join()` at any
-    // `n_threads` (a writable mount's 1, a read-only mount's
-    // `READ_ONLY_WORKERS`), so it needs its own OS thread or nothing below
-    // this point ever runs.
+    // `n_threads` (one for writable mounts and the read-only touching-range
+    // experiment, `READ_ONLY_WORKERS` for ordinary read-only mounts),
+    // so it needs its own OS thread for the coordinator below to run.
     // `tokio::spawn`/`spawn_blocking` are banned workspace-wide;
     // `std::thread::spawn` is not a `tokio` seam.
     //

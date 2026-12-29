@@ -388,8 +388,8 @@ pub(super) fn session_view<R>(
         base_id: GrainId::of(&session.pre.root_bytes),
         base_seq: session.pre.doc.seq,
         base_bytes: session.pre.root_bytes.clone(),
-        bins: std::sync::Arc::from(session.pre.bins.as_slice()),
-        entries: session.pre.entries.clone(),
+        bins: std::sync::Arc::from(session.bins.as_slice()),
+        entries: (*session.entries).clone(),
         pin_files,
         pin_nodes,
     }

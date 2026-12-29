@@ -1230,9 +1230,9 @@ impl WriterState {
         // Three answers:
         //
         //   - a REGULAR FILE is replaced by the staged rename, without
-        //     reading it first. The only production callers are `fetcher`
-        //     and its `touching` module. They insert bytes they have just
-        //     downloaded, after a cache read missed or
+        //     reading it first. The production callers in `fetcher` and
+        //     `mount::content` insert bytes they have just downloaded,
+        //     after a cache read missed or
         //     `definitely_missing` answered yes, so a file still here is
         //     most likely damaged or unreadable. If it is good, this
         //     costs one extra write. A publish inserts no objects: it

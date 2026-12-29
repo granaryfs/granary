@@ -14,7 +14,7 @@ mod mounted;
 mod observed;
 mod queries;
 #[cfg(target_os = "linux")]
-mod session_guard;
+pub(super) mod session_guard;
 use super::*;
 use crate::overlay_test_support::RangeReadPause;
 use crate::writable_start::{WritableAuthority, WritableStart, WritableStartError, start_with};

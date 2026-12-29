@@ -48,7 +48,7 @@ pub(super) const TEST_BOUND: Duration = Duration::from_secs(40);
 /// The abort descriptor is opened while this mount owns its device number:
 /// retaining that descriptor prevents cleanup from touching a recycled number.
 /// If it cannot be pinned, cleanup uses lazy unmount and a bounded join alone.
-pub(super) struct SessionGuard {
+pub(in crate::mount::tests) struct SessionGuard {
     session: Arc<Mutex<Option<BackgroundSession>>>,
     stop: mpsc::Sender<()>,
     result: mpsc::Receiver<io::Result<()>>,
@@ -137,7 +137,8 @@ fn cleanup(
 }
 
 impl SessionGuard {
-    pub(super) fn new(session: BackgroundSession, path: &Path) -> Self {
+    /// Supervises the mounted session with the default test deadline.
+    pub(in crate::mount::tests) fn new(session: BackgroundSession, path: &Path) -> Self {
         Self::with_deadline(session, path, TEST_BOUND)
     }
 
@@ -198,7 +199,8 @@ impl SessionGuard {
         self.stop.clone()
     }
 
-    pub(super) fn finish(&mut self) -> io::Result<()> {
+    /// Requests bounded unmount and returns the supervisor's result.
+    pub(in crate::mount::tests) fn finish(&mut self) -> io::Result<()> {
         let Some(supervisor) = self.supervisor.take() else {
             return Ok(());
         };

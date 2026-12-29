@@ -340,7 +340,8 @@ async fn the_window_never_exceeds_count_or_bytes() {
         "the byte bound (64 MiB / 8 MiB) must bind before the 32-stream window"
     );
     assert_eq!(
-        fetcher.state.window, FETCH_WINDOW,
+        fetcher.state.window(),
+        FETCH_WINDOW,
         "recovery is capped AT the full window — completions past it must not grow it further"
     );
 }
@@ -697,7 +698,7 @@ async fn a_third_unavailable_leaves_the_window_halved() {
     );
     assert_eq!(fetcher.state.counters().origin_sheds, 3);
     assert_eq!(
-        fetcher.state.window,
+        fetcher.state.window(),
         FETCH_WINDOW / 2,
         "halved on the shed and NOT regrown by the completion that surfaced it"
     );
@@ -722,14 +723,14 @@ async fn an_elapsed_want_neither_repolls_nor_touches_the_window() {
     // "grew, capped". From the floor, an Elapsed that wrongly
     // earned the answer's +1 is visible.
     let mut fetch_state = FetchState {
-        window: WINDOW_FLOOR,
+        window: Arc::new(AtomicUsize::new(WINDOW_FLOOR)),
         codec: GrainCodec::new().unwrap_or_else(|e| panic!("{e}")),
         counters: ReadPathCounters::default(),
         metrics: None,
         phase: crate::CachePhase::Startup,
     };
     let mut fetcher = Fetcher::new(&seam, &mut fetch_state);
-    let window_before = fetcher.state.window;
+    let window_before = fetcher.state.window();
     let results = fetcher
         .fetch(
             Some(&mut cache),
@@ -758,7 +759,8 @@ async fn an_elapsed_want_neither_repolls_nor_touches_the_window() {
         "an Elapsed want must surface on the first call without a bounded re-poll"
     );
     assert_eq!(
-        fetcher.state.window, window_before,
+        fetcher.state.window(),
+        window_before,
         "the window must not move on an Elapsed want — a timeout is not the \
          congestion signal (no halving) and not an answer (no +1)"
     );
@@ -779,7 +781,7 @@ async fn a_shed_at_the_floor_recovers_by_one() {
     seam.shed(1);
 
     let mut fetch_state = FetchState {
-        window: WINDOW_FLOOR,
+        window: Arc::new(AtomicUsize::new(WINDOW_FLOOR)),
         codec: GrainCodec::new().unwrap_or_else(|e| panic!("{e}")),
         counters: ReadPathCounters::default(),
         metrics: None,
@@ -806,7 +808,7 @@ async fn a_shed_at_the_floor_recovers_by_one() {
     }
     assert_eq!(seam.bin_call_count(&digest), 2);
     assert_eq!(
-        fetcher.state.window,
+        fetcher.state.window(),
         WINDOW_FLOOR + 1,
         "halving at the floor stays at the floor; the successful completion adds one"
     );
@@ -865,7 +867,7 @@ async fn the_window_survives_a_fresh_fetcher_over_the_same_state() {
             results.get(&id)
         );
         assert_eq!(
-            fetcher_a.state.window,
+            fetcher_a.state.window(),
             FETCH_WINDOW / 2,
             "the shed must halve the window before fetcher A is dropped"
         );
@@ -874,7 +876,7 @@ async fn the_window_survives_a_fresh_fetcher_over_the_same_state() {
 
     let fetcher_b = Fetcher::new(&seam, &mut fetch_state);
     assert_eq!(
-        fetcher_b.state.window,
+        fetcher_b.state.window(),
         FETCH_WINDOW / 2,
         "a fresh Fetcher built over the SAME FetchState must inherit the \
          halved window, not FETCH_WINDOW — this is the exact boundary \
@@ -1040,7 +1042,7 @@ async fn a_fully_shed_batch_compounds_to_the_floor() {
         );
     }
     assert_eq!(
-        fetcher.state.window,
+        fetcher.state.window(),
         WINDOW_FLOOR + 8,
         "eight independent halvings compound to the floor; eight successful \
          completions then recover exactly eight slots"
@@ -1712,7 +1714,8 @@ async fn unavailable_halves_the_window_and_repolls_once() {
     );
     let after_shed = FETCH_WINDOW / 2 + 1;
     assert_eq!(
-        fetcher.state.window, after_shed,
+        fetcher.state.window(),
+        after_shed,
         "halved on the shed, then +1 for the completion that followed"
     );
 
@@ -1739,7 +1742,7 @@ async fn unavailable_halves_the_window_and_repolls_once() {
         .await
         .unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(
-        fetcher.state.window,
+        fetcher.state.window(),
         (after_shed + 5).min(FETCH_WINDOW),
         "recovers by exactly one slot per completed fetch, capped at FETCH_WINDOW"
     );
@@ -2862,8 +2865,6 @@ async fn touching_admission_requires_pair_timeout() {
 #[tokio::test(start_paused = true)]
 async fn touching_expired_probe_never_calls_the_store() {
     use crate::sync::{SyncRuntime as _, TokioSyncRuntime};
-    let scratch = ScratchDir::new();
-    let mut cache = fresh_cache(&scratch);
     let remote = CountingSeam::default();
     let mut state = FetchState::new().unwrap();
     let mut fetcher = Fetcher::new(&remote, &mut state);
@@ -2877,7 +2878,7 @@ async fn touching_expired_probe_never_calls_the_store() {
     let pair = TouchingPair::new(&range(0), &range(50)).unwrap();
     let cutoff = TokioSyncRuntime.now();
     let _ = TokioSyncRuntime
-        .timeout_at(cutoff, fetcher.fetch_touching(&mut cache, pair, cutoff))
+        .timeout_at(cutoff, fetcher.fetch_touching(pair, cutoff))
         .await;
     assert!(remote.bin_calls.lock().unwrap().is_empty());
     assert_eq!(state.counters().origin_requests, 0);

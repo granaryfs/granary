@@ -6,9 +6,9 @@
 use granary_core::binfmt::decode_frame_header;
 
 use super::{
-    Cache, CacheObservation, DIGEST_LEN, Duration, FETCH_INFLIGHT_BYTES, FRAME_COMP_MAX, Fetcher,
-    GRAIN_UNPACKED_MAX, GrainCodec, GrainId, InsertOutcome, Instant, TokioSyncRuntime, Want,
-    observe_response, verify_bin_range_frame,
+    CacheObservation, DIGEST_LEN, Duration, FETCH_INFLIGHT_BYTES, FRAME_COMP_MAX, Fetcher,
+    GRAIN_UNPACKED_MAX, GrainCodec, GrainId, Instant, TokioSyncRuntime, Want, observe_response,
+    verify_bin_range_frame,
 };
 use crate::http_store::{pair_cutoff, pair_timeout};
 use crate::sync::SyncRuntime as _;
@@ -112,7 +112,7 @@ impl Frame {
 }
 
 pub(crate) enum Probe {
-    Verified([Vec<u8>; 2], [InsertOutcome; 2]),
+    Verified([Vec<u8>; 2]),
     Shed,
     Recover,
 }
@@ -137,14 +137,9 @@ impl<R: BinStore> Fetcher<'_, R> {
         self.state.counters.admit(observation);
     }
 
-    /// Only the merged GET spends the probe budget. Verification, cache
-    /// insertion and the caller's congestion delay run in the pair scope.
-    pub(crate) async fn fetch_touching(
-        &mut self,
-        cache: &mut Cache,
-        pair: TouchingPair,
-        cutoff: Instant,
-    ) -> Probe {
+    /// Downloads and verifies the merged pair, leaving insertion to the caller.
+    /// Only the merged GET spends the probe budget.
+    pub(crate) async fn fetch_touching(&mut self, pair: TouchingPair, cutoff: Instant) -> Probe {
         if TokioSyncRuntime.now() >= cutoff {
             return Probe::Recover;
         }
@@ -156,12 +151,7 @@ impl<R: BinStore> Fetcher<'_, R> {
         let Ok(response) = pair_timeout(cutoff, get).await else {
             return Probe::Recover;
         };
-        if observe_response(
-            &response,
-            0,
-            &mut self.state.window,
-            &mut self.state.counters,
-        ) {
+        if observe_response(&response, 0, &self.state.window, &mut self.state.counters) {
             return Probe::Shed;
         }
         let Some(decoded) = response
@@ -170,13 +160,7 @@ impl<R: BinStore> Fetcher<'_, R> {
         else {
             return Probe::Recover;
         };
-        let [first, second] = pair.frames;
-        let [left, right] = &decoded;
-        let inserts = [
-            cache.insert_with_outcome(&first.id, left),
-            cache.insert_with_outcome(&second.id, right),
-        ];
-        Probe::Verified(decoded, inserts)
+        Probe::Verified(decoded)
     }
 }
 

@@ -18,6 +18,7 @@
 )]
 
 use super::*;
+use crate::sync::TokioSyncRuntime;
 use crate::test_events::Events;
 use granary_core::cacheindex::{self, Record};
 use granary_core::hash::DIGEST_LEN;
@@ -43,6 +44,13 @@ use crate::overlay_test_support::{
 };
 #[cfg(target_os = "linux")]
 use crate::overlay_test_support::{WritableFixtureCore, writable_fixture_core};
+
+impl<R> MountSession<R> {
+    /// Opens the local state for fixture setup or assertions.
+    fn lock_content_cache(&self) -> std::sync::MutexGuard<'_, ContentCache> {
+        self.local.as_ref().unwrap().lock().unwrap()
+    }
+}
 
 // -------------------------------------------------- counting remote
 
@@ -675,8 +683,14 @@ fn mount_cache_quota_controls_content_fetches_across_sessions() {
             )
             .unwrap();
             // Make the read-phase disk budget independent of the test host's free space.
-            session.cache.take().unwrap().close().unwrap();
-            session.cache = Some(
+            session
+                .lock_content_cache()
+                .cache
+                .take()
+                .unwrap()
+                .close()
+                .unwrap();
+            session.lock_content_cache().cache = Some(
                 Cache::open_with_free_space(&dir.0, quota, &origin(), crate::cache::plenty())
                     .unwrap(),
             );
@@ -1161,6 +1175,7 @@ fn mount_session_open_compacts_an_already_over_threshold_journal() {
 
     assert_eq!(
         session
+            .lock_content_cache()
             .cache
             .as_ref()
             .unwrap_or_else(|| panic!("session must still hold its cache"))
@@ -4134,9 +4149,12 @@ fn anchor_read_failure_refuses_a_repin_before_caching_the_root() {
     let mut session = open_session(&tree, &dir.0, true, false, false, &mut sink);
     let root = publish_and_read(&tree, &tree.volume, 2, [0xAA; 16]);
     for mount_private in [true, false] {
-        let cache = session.cache.as_mut().unwrap();
-        cache.raise_anchor(&tree.volume, Some(1), crate::cache::HintUpdate::Unchanged);
-        let fired = cache.fail_anchor_read(&tree.volume, mount_private);
+        let fired = {
+            let mut local = session.lock_content_cache();
+            let cache = local.cache.as_mut().unwrap();
+            cache.raise_anchor(&tree.volume, Some(1), crate::cache::HintUpdate::Unchanged);
+            cache.fail_anchor_read(&tree.volume, mount_private)
+        };
         let result = if mount_private {
             session.accept_published(&root, &mut sink)
         } else {
@@ -4148,10 +4166,13 @@ fn anchor_read_failure_refuses_a_repin_before_caching_the_root() {
             "{result:?}"
         );
     }
-    let cache = session.cache.as_mut().unwrap();
-    assert_eq!(cache.read_mount_anchor(&tree.volume).unwrap(), Some(1));
-    cache.raise_mount_anchor(&tree.volume, 3).unwrap();
-    let fired = cache.fail_anchor_read(&tree.volume, false);
+    let fired = {
+        let mut local = session.lock_content_cache();
+        let cache = local.cache.as_mut().unwrap();
+        assert_eq!(cache.read_mount_anchor(&tree.volume).unwrap(), Some(1));
+        cache.raise_mount_anchor(&tree.volume, 3).unwrap();
+        cache.fail_anchor_read(&tree.volume, false)
+    };
     let result = session.accept_published(&root, &mut sink);
     assert!(fired());
     let error = result.expect_err("the private floor already blocks this root");
@@ -4603,10 +4624,10 @@ fn install_pair_bin<R: RootStore + BinStore>(
         .runtime
         .block_on(store.put_bin(&digest, packed.to_vec()))
         .unwrap();
-    let bin_ordinal = u32::try_from(session.pre.bins.len()).unwrap();
-    session.pre.bins.push(digest);
+    let bin_ordinal = u32::try_from(session.bins.len()).unwrap();
+    Arc::make_mut(&mut session.bins).push(digest);
     for entry in index {
-        session.pre.entries.insert(
+        Arc::make_mut(&mut session.entries).insert(
             entry.id,
             ShardEntry {
                 id: entry.id,
@@ -4712,7 +4733,7 @@ fn stopping_a_read_only_mount_cancels_a_pending_grain_fetch() {
         counts.stall_range_ms.store(5_000, Ordering::SeqCst);
         let before = counts.bin.load(Ordering::SeqCst);
         let (stop, stopped) = tokio::sync::watch::channel(false);
-        session.set_read_stop(stopped);
+        session.set_read_stop(stopped).unwrap();
         let requests = Arc::clone(&counts);
         let (started, notify) = session.runtime.block_on(async {
             tokio::time::pause();
@@ -4756,12 +4777,14 @@ fn a_closed_read_stop_refuses_a_retained_grain() {
     let (remote, counts) = CountingRemote::new(&tree.remote);
     let mut session = open_pair_session(remote, &tree, &scratch);
     install_pair_bin(&mut session, &tree.remote, &packed, &index);
-    session
-        .ram
-        .retain_if_refused(first.id, PAIR_BYTES[0], Some(InsertOutcome::Watermark));
+    session.lock_content_cache().ram.retain_if_refused(
+        first.id,
+        PAIR_BYTES[0],
+        Some(InsertOutcome::Watermark),
+    );
     let before = counts.bin.load(Ordering::SeqCst);
     let (stop, stopped) = tokio::sync::watch::channel(false);
-    session.set_read_stop(stopped);
+    session.set_read_stop(stopped).unwrap();
     assert_eq!(
         session.grain(&first.id, first.unpacked_len).unwrap(),
         PAIR_BYTES[0]
@@ -4826,9 +4849,13 @@ fn replace_pair_cache<R>(
         }
     }
 
-    let replaced = session.cache.take().expect("the session has a cache");
+    let replaced = session
+        .lock_content_cache()
+        .cache
+        .take()
+        .expect("the session has a cache");
     replaced.close().unwrap();
-    session.cache = Some(
+    session.lock_content_cache().cache = Some(
         Cache::open_with_free_space(
             &scratch.0,
             1_000_000,
@@ -4869,7 +4896,7 @@ fn exact_merge_preserves_verified_cache_checks_and_bounded_scalar_recovery() {
                 .store(merged_length, Ordering::SeqCst);
         }
         let stall_length =
-            stalled_exact.map(|id| u64::from(session.pre.entries.get(&id).unwrap().comp_len));
+            stalled_exact.map(|id| u64::from(session.entries.get(&id).unwrap().comp_len));
         if let Some(length) = stall_length.or(stall_merge.then_some(merged_length)) {
             counts.stall_range_len.store(length, Ordering::SeqCst);
             session.runtime.block_on(async { tokio::time::pause() });
@@ -4885,9 +4912,23 @@ fn exact_merge_preserves_verified_cache_checks_and_bounded_scalar_recovery() {
         if let Some(stalled) = stalled_exact {
             assert_eq!(result.unwrap(), Err(pair_elapsed()));
             assert_eq!(counts.bin.load(Ordering::SeqCst) - before, expected_calls);
-            assert!(session.cache.as_mut().unwrap().get(&left.id).is_none());
+            assert!(
+                session
+                    .lock_content_cache()
+                    .cache
+                    .as_mut()
+                    .unwrap()
+                    .get(&left.id)
+                    .is_none()
+            );
             assert_eq!(
-                session.cache.as_mut().unwrap().get(&right.id).is_some(),
+                session
+                    .lock_content_cache()
+                    .cache
+                    .as_mut()
+                    .unwrap()
+                    .get(&right.id)
+                    .is_some(),
                 stalled == left.id
             );
             if stalled == left.id {
@@ -4944,6 +4985,7 @@ fn first_exact_crossing_pair_deadline_prevents_second_dispatch_but_scalar_succee
     assert_cache_insert_crossing_deadline(true, 2, false, PAIR_BUDGET);
 }
 
+/// Advances the paused clock at cache admission and checks the read's deadline result.
 #[track_caller]
 fn assert_cache_insert_crossing_deadline(
     corrupt_merge: bool,
@@ -4977,12 +5019,14 @@ fn assert_cache_insert_crossing_deadline(
     let deadline = started + budget;
     let before = counts.bin.load(Ordering::SeqCst);
     let requests = Arc::clone(&counts);
+    let runtime = Arc::clone(&session.runtime);
     let advanced = Cell::new(false);
     replace_pair_cache(&mut session, &scratch, move || {
         if requests.bin.load(Ordering::SeqCst) == before + expected_calls && !advanced.replace(true)
         {
-            // Cache insertion follows fetcher verification and precedes
-            // the mount's final hash and length checks in the same poll.
+            // Scalar cache admission runs after the network future returns.
+            // Enter the paused runtime so the space check can advance its clock.
+            let _entered = runtime.enter();
             let now = TokioSyncRuntime.now();
             assert!(now < deadline, "response must be ready before the cutoff");
             let mut advance = std::pin::pin!(tokio::time::advance(
@@ -5015,7 +5059,8 @@ fn assert_cache_insert_crossing_deadline(
     }
     assert_eq!(counts.bin.load(Ordering::SeqCst) - before, expected_calls);
     assert!(session.runtime.block_on(async { TokioSyncRuntime.now() }) > deadline);
-    let cache = session.cache.as_mut().unwrap();
+    let mut local = session.lock_content_cache();
+    let cache = local.cache.as_mut().unwrap();
     assert_eq!(cache.get(&first.id), Some(left));
     assert_eq!(
         cache.get(&second.id),
@@ -5140,7 +5185,7 @@ fn admitted_stalled_probe_holding_a_permit_can_shed_the_exact_fallback() {
         let mut session = open_pair_session(remote, &tree, &scratch);
         install_pair_bin(&mut session, &tree.remote, &packed, &index);
         session.merge_exact_reads = true;
-        let before = session.fetch_state.counters();
+        let before = session.lock_content_cache().fetch_state.counters();
         let before_wire = counts.bin.load(Ordering::SeqCst);
         let started = session.runtime.block_on(async {
             tokio::time::pause();
@@ -5150,7 +5195,7 @@ fn admitted_stalled_probe_holding_a_permit_can_shed_the_exact_fallback() {
         let result = session.grain_pair(first, second).unwrap();
 
         let elapsed = session.runtime.block_on(async { TokioSyncRuntime.now() }) - started;
-        let after = session.fetch_state.counters();
+        let after = session.lock_content_cache().fetch_state.counters();
         assert_eq!(after.origin_requests - before.origin_requests, 3);
         assert_eq!(after.origin_sheds - before.origin_sheds, 1);
         assert_eq!(counts.bin.load(Ordering::SeqCst) - before_wire, 4);
@@ -5166,8 +5211,9 @@ fn admitted_stalled_probe_holding_a_permit_can_shed_the_exact_fallback() {
 }
 
 fn assert_read_misses<R>(session: &MountSession<R>, misses: u64) {
-    let counters = session.fetch_state.counters();
+    let counters = session.lock_content_cache().fetch_state.counters();
     let report = session
+        .lock_content_cache()
         .fetch_state
         .metrics()
         .unwrap()
@@ -5238,7 +5284,7 @@ fn check_pair_shed(probe: bool, shed_after_ms: u64, expected_calls: u64) {
         merged
     } else {
         counts.corrupt_range_len.store(merged, Ordering::SeqCst);
-        u64::from(session.pre.entries[&first.id].comp_len)
+        u64::from(session.entries[&first.id].comp_len)
     };
     counts.shed_once_len.store(refused, Ordering::SeqCst);
     counts.shed_after_ms.store(shed_after_ms, Ordering::SeqCst);
@@ -5264,17 +5310,17 @@ fn check_pair_shed(probe: bool, shed_after_ms: u64, expected_calls: u64) {
         );
         assert_eq!(result.as_ref().unwrap(), &PAIR_BYTES.map(<[u8]>::to_vec));
     }
-    let counters = session.fetch_state.counters();
+    let counters = session.lock_content_cache().fetch_state.counters();
     assert_eq!(counters.origin_sheds, 1);
     assert_eq!(counters.origin_requests_total(), calls);
     assert_eq!(
-        fetch_counters(&session.fetch_state).origin_requests_total,
+        fetch_counters(&session.lock_content_cache().fetch_state).origin_requests_total,
         calls
     );
     // The first shed halves the full window. Each successful exact
     // response grows it by one. Cancellation earns no growth.
     assert_eq!(
-        session.fetch_state.window(),
+        session.lock_content_cache().fetch_state.window(),
         if expected_calls == 2 { 16 } else { 18 }
     );
     assert_read_misses(&session, 2);
@@ -5301,7 +5347,7 @@ fn touching_cache_observations_cover_success_recovery_failure_and_cancellation()
         let mut session = open_pair_session(remote, &tree, &scratch);
         install_pair_bin(&mut session, &tree.remote, &packed, &index);
         session.merge_exact_reads = true;
-        let first_len = u64::from(session.pre.entries[&first.id].comp_len);
+        let first_len = u64::from(session.entries[&first.id].comp_len);
         if corrupt {
             counts.corrupt_range_len.store(
                 index.iter().map(|e| u64::from(e.comp_len)).sum(),
@@ -5322,7 +5368,8 @@ fn touching_cache_observations_cover_success_recovery_failure_and_cancellation()
         if fail {
             // Only the second frame was corrupt. The failed first exact
             // fetch must leave neither frame from the probe in the cache.
-            let cache = session.cache.as_mut().unwrap();
+            let mut local = session.lock_content_cache();
+            let cache = local.cache.as_mut().unwrap();
             assert!(cache.get(&first.id).is_none());
             assert!(cache.get(&second.id).is_none());
         }
@@ -5367,17 +5414,25 @@ pub(crate) fn check_touching_http_opt_in(http: crate::HttpStore) {
     )
     .unwrap();
     opened.fetch_state.arm_read_phase();
+    let (download_retired, retired) = std::sync::mpsc::sync_channel(1);
     let mut session = MountSession {
         remote: Arc::new(http),
         volume: tree.volume.clone(),
-        cache: Some(cache),
-        ram: crate::mount::ram::RetainedGrains::default(),
+        metrics: opened.fetch_state.metrics().cloned(),
+        local: Some(Arc::new(Mutex::new(ContentCache::new(
+            cache,
+            opened.fetch_state,
+            download_retired,
+        )))),
+        entries: Arc::new(std::mem::take(&mut opened.pre.entries)),
+        bins: Arc::new(std::mem::take(&mut opened.pre.bins)),
         trust,
         verifier,
-        fetch_state: opened.fetch_state,
-        runtime: opened.runtime,
+        runtime: Arc::new(opened.runtime),
         merge_exact_reads: false,
         read_stop: None,
+        teardown_stop: tokio::sync::watch::Sender::new(false),
+        download_retired: Mutex::new(retired),
         pre: opened.pre,
         equivocation: opened.equivocation,
     };
@@ -5386,7 +5441,14 @@ pub(crate) fn check_touching_http_opt_in(http: crate::HttpStore) {
     session.enable_benchmark_touching_pairs();
     // The connector rejects the merged probe and the first exact recovery.
     assert!(matches!(session.grain_pair(left, right), Some(Err(_))));
-    assert_eq!(session.fetch_state.counters().origin_requests_total(), 2);
+    assert_eq!(
+        session
+            .lock_content_cache()
+            .fetch_state
+            .counters()
+            .origin_requests_total(),
+        2
+    );
 }
 
 #[test]
@@ -5423,7 +5485,7 @@ fn touching_read_at_preserves_partial_slices_declines_tail_and_pair_errors() {
                 Ordering::SeqCst,
             );
             counts.fail_range_len.store(
-                u64::from(session.pre.entries[&right.id].comp_len),
+                u64::from(session.entries[&right.id].comp_len),
                 Ordering::SeqCst,
             );
         }
@@ -5442,7 +5504,15 @@ fn touching_read_at_preserves_partial_slices_declines_tail_and_pair_errors() {
         let result = snapshot.read_at(&mut session, &grains, u64::from(size), 3, size - 5);
         if fail {
             assert_eq!(result, Err(ReaderError::GrainUnavailable));
-            assert!(session.cache.as_mut().unwrap().get(&left.id).is_none());
+            assert!(
+                session
+                    .lock_content_cache()
+                    .cache
+                    .as_mut()
+                    .unwrap()
+                    .get(&left.id)
+                    .is_none()
+            );
         } else {
             assert_eq!(result.unwrap(), whole[3..whole.len() - 2]);
         }
@@ -5486,7 +5556,13 @@ fn a_first_mount_does_not_sync_each_object() {
         else {
             panic!("expected a writer cache");
         };
-        session.cache.take().unwrap().close().unwrap();
+        session
+            .lock_content_cache()
+            .cache
+            .take()
+            .unwrap()
+            .close()
+            .unwrap();
         observed.push((stored, fsync_count_for_test() - before));
     }
     let [(few, few_syncs), (many, many_syncs)] = observed[..] else {
@@ -5576,10 +5652,14 @@ fn a_read_without_an_insert_ends_the_failure() {
     let (id, length) = (first.id, first.unpacked_len);
     let read = |session: &mut MountSession<CountingRemote<'_, _>>, with_cache: bool| {
         facts.read_failed(ReadFailureCode::Missing);
-        let mapping = (&session.pre.entries, session.pre.bins.as_slice());
+        let mapping = (session.entries.as_ref(), session.bins.as_slice());
         let want = binmap_want(mapping, &id, length).unwrap();
-        let cache = session.cache.as_mut().filter(|_| with_cache);
-        let fetcher = Fetcher::new(session.remote.as_ref(), &mut session.fetch_state);
+        let mut local = session.lock_content_cache();
+        let ContentCache {
+            cache, fetch_state, ..
+        } = &mut *local;
+        let cache = cache.as_mut().filter(|_| with_cache);
+        let fetcher = Fetcher::new(session.remote.as_ref(), fetch_state);
         fetch_checked_grain(&session.runtime, fetcher, cache, want, &id, length).unwrap();
         facts.read_failure().is_none()
     };
@@ -5591,11 +5671,11 @@ fn a_read_without_an_insert_ends_the_failure() {
         capacity_bytes: 1_000_000_000_000,
     });
     let full = Cache::open_with_free_space(&full.0, 1_000_000, &origin(), no_space).unwrap();
-    let working = session.cache.replace(full);
+    let working = session.lock_content_cache().cache.replace(full);
     for _ in 0..2 {
         assert!(read(&mut session, true), "the cache takes no more");
     }
-    session.cache = working;
+    session.lock_content_cache().cache = working;
     assert!(read(&mut session, true), "the server fills the cache");
     assert!(!read(&mut session, true), "a hit in the cache");
 }

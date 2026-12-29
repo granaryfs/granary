@@ -2449,7 +2449,7 @@ pub(in crate::observe::boundary) fn domain(
         "client.mount.read_counters" => match name {
             "event" => text == meta.name(),
             "message" => text == "mount teardown: read-path counters for the read phase",
-            "via" => matches!(text, "shutdown" | "drop"),
+            "via" => matches!(text, "shutdown" | "drop" | "abandon"),
             _ => false,
         },
         "client.mount.drop_cache_close_failed" => match name {

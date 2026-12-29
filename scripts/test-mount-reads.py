@@ -337,9 +337,12 @@ class MountReadsTest(unittest.TestCase):
             clock.advance(0.25)
 
         with patch.dict(probe.__globals__, {"monotonic": lambda: clock.now, "sleep": clock.advance}):
-            samples = probe(operation, 1.0)
+            result = probe(operation, 0.9)
+        self.assertIsInstance(result, tuple, "probe results omit the pre-release completion count")
+        samples, completed_before_release = result
         self.assertEqual(starts, [0.0, 0.35, 0.70])
         self.assertEqual(len(samples), 3)
+        self.assertEqual(completed_before_release, 2)
 
     def test_thread_peak_samples_until_reads_finish(self):
         peak = self.script["thread_peak"]

@@ -134,12 +134,15 @@ pub enum TeardownCause {
     Shutdown,
     /// The `drop` class.
     Drop,
+    /// The `abandon` class.
+    Abandon,
 }
 impl TeardownCause {
     pub(super) const fn as_str(self) -> &'static str {
         match self {
             Self::Shutdown => "shutdown",
             Self::Drop => "drop",
+            Self::Abandon => "abandon",
         }
     }
 }
