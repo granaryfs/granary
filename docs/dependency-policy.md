@@ -480,7 +480,8 @@ Checklist run and owners retrieved 2026-08-30.
   **+13 packages across the whole closure** (`cfg_aliases`, `fuser`,
   `memoffset`, `nix`, `num_enum`, `num_enum_derive`, `proc-macro-crate`,
   `ref-cast`, `ref-cast-impl`, `toml_datetime`, `toml_edit`,
-  `toml_parser`, `winnow`), 0 removed.
+  `toml_parser`, `winnow`), 0 removed. See [Settings parsing](#settings-parsing-issue-608)
+  for the crates that also ship through the TOML settings reader.
   Rule 4a: `0.18.0` released 2026-07-22 (~5 weeks old at this check);
   licence MIT; `cargo deny check advisories` clean at this pin. crates.io
   owners, verbatim (API, 2026-08-30): sole user `cberner` (Christopher
@@ -598,6 +599,60 @@ Its build script substitutes only the crate's own version numeral into a
 fixed template. External input cannot affect the generated file. Bumping the
 pin reopens the review.
 
+### Settings parsing (issue #608)
+
+**Rule 2 measurement.** With Rust 1.97.1, `cargo tree --locked --workspace
+--all-features --target all -e normal,build,dev` grows from 295 to 297 unique
+packages, including workspace members. The normal-plus-build tree grows
+from 261 to 263. Both the root lock and the client fuzz lock add `toml`
+and `serde_spanned`, raise `toml_parser` from 1.1.3 to 1.1.7 and
+`toml_datetime` from 1.1.1 to 1.1.3, and retain `winnow` at 1.0.4.
+The reverse trees previously led through `toml_edit`, `proc-macro-crate`
+and `num_enum_derive` to `fuser`. The settings path now ships
+`toml_parser`, `toml_datetime` and `winnow` as runtime dependencies.
+`toml_edit` remains a compile-time dependency. Comparing the Cargo metadata
+targets adds zero build scripts and zero procedural macros.
+
+**Rules 1 and 4a.** TOML is a specified grammar with duplicate-name rules
+and source spans. `granary-net` pins `toml =1.2.3` with just `parse` and
+uses the same pinned `toml_parser =1.1.7` to read tokens and grammar events
+before the document is built. This pass checks syntax, bounds path depth
+and counts written headers, arrays, inline tables and key separators. It
+stops counting when the grammar parser reports an error. The direct
+dependency enables no additional features. Both dependencies disable default
+features. The settings path
+enables neither Serde nor TOML formatting. All versions below were
+released within 24 months and were not yanked in the crates.io records.
+The RustSec database snapshot dated 2026-12-28 has no advisory entry, open,
+closed or withdrawn, for `toml`, `toml_parser`, `toml_datetime`,
+`serde_spanned`, `winnow` or `toml_edit`.
+
+| Crate | Version | Published | Licence | If the owners stop |
+| --- | --- | --- | --- | --- |
+| `toml` | 1.2.3+spec-1.1.0 | 2026-11-25 | MIT OR Apache-2.0 | The settings reader can switch to another TOML parser without changing the settings format. |
+| `toml_parser` | 1.1.7+spec-1.1.0 | 2026-11-25 | MIT OR Apache-2.0 | A maintained fork or replacement parser would also need to check structure before building the tree. |
+| `toml_datetime` | 1.1.3+spec-1.1.0 | 2026-11-06 | MIT OR Apache-2.0 | Maintaining its date and time handling would fall to the parser's maintainers or fork. |
+| `serde_spanned` | 1.1.3 | 2026-11-06 | MIT OR Apache-2.0 | A parser fork could maintain the small span wrapper that the reader uses for positions. |
+| `winnow` | 1.0.4 | 2026-07-13 | MIT | The TOML parser would need a maintained fork of its parsing primitives or a port to another library. |
+
+**Rule 4b ownership.** The following crates.io owner response from
+2026-12-29 applies verbatim to each of `toml`, `toml_parser`,
+`toml_datetime` and `serde_spanned`, maintained in the
+[toml-rs/toml repository](https://github.com/toml-rs/toml).
+The published crates and saved registry records contain no separate
+governance document.
+
+```json
+{"users":[{"kind":"user","id":6743,"login":"epage","url":"https://github.com/epage","name":"Ed Page","avatar":"https://avatars.githubusercontent.com/u/60961?v=4","github_username_matches":true},{"kind":"team","id":6908,"login":"github:toml-rs:maintainers","url":"https://github.com/toml-rs","name":"Maintainers","avatar":"https://avatars.githubusercontent.com/u/114176723?v=4"}]}
+```
+
+The response for `winnow` from the same date is below. Its
+[repository](https://github.com/winnow-rs/winnow) is separate.
+
+```json
+{"users":[{"kind":"user","id":6743,"login":"epage","url":"https://github.com/epage","name":"Ed Page","avatar":"https://avatars.githubusercontent.com/u/60961?v=4","github_username_matches":true}]}
+```
+
 ## Applied decisions
 
 - **Rule 4a exception: `chrono` and `humantime` are unmaintained
@@ -631,12 +686,10 @@ pin reopens the review.
   provides the usage text. Neither `lexopt` nor `clap` is a direct CLI dependency.
 - **Server configuration.** The server reads named environment variables.
   See [Operating the server](operating-the-server.md) for the supported
-  settings. Adoption of a TOML configuration parser is deferred. Revisit
-  it at the second server deployment or when a store configuration first
-  needs structured values such as a per-bucket table or a list of records,
-  whichever comes first. Repeat the rule 2 measurement with the current
-  toolchain, including the dependency tree, build scripts, procedural macros
-  and RustSec advisory history.
+  settings. Issue #608 adopts TOML for new settings files because each
+  server volume needs a structured list of publisher keys and the mount
+  and writer settings can use the same format. The shared parser is the
+  first step. Server and command integration follow separately.
 - **`granary-core` holds the hard line**: no proc-macro dependencies, no
   build.rs dependencies, no tokio, no I/O. Hand-rolled error enums with
   manual `Display` (no thiserror in core); derive-free serde only where

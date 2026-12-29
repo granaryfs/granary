@@ -3205,7 +3205,7 @@ CLIENT_TARGET_PATHS_AUDITED="src/lib.rs"
 # audited set.
 CLI_DEPS_AUDITED="fuser granary-client granary-core granary-fuse granary-net granary-store granary-vfs http-body-util hyper libc object_store tokio tracing tracing-subscriber"
 CLI_TARGET_PATHS_AUDITED="src/main.rs"
-CLIENT_FUZZ_TARGET_PATHS_AUDITED="fuzz_targets/access_list_decode.rs fuzz_targets/anchor_decode.rs fuzz_targets/authority_validate.rs fuzz_targets/connection_card_decode.rs fuzz_targets/systemd_instance_decode.rs fuzz_targets/upload_progress_decode.rs"
+CLIENT_FUZZ_TARGET_PATHS_AUDITED="fuzz_targets/access_list_decode.rs fuzz_targets/anchor_decode.rs fuzz_targets/authority_validate.rs fuzz_targets/connection_card_decode.rs fuzz_targets/settings_decode.rs fuzz_targets/systemd_instance_decode.rs fuzz_targets/upload_progress_decode.rs"
 
 # THE SOURCE-CLOSURE AUDIT, AS A TABLE — one row per crate, `|`-separated:
 #

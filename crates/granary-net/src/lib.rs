@@ -35,6 +35,7 @@ pub mod pin;
 mod preface;
 pub mod prometheus;
 pub mod secure_random;
+pub mod settings;
 mod shutdown_ack;
 pub mod tls;
 
