@@ -23,7 +23,13 @@
 //! level under `resolve/`, beside
 //! `emission` and `structure`.
 
-use granary_core::manifest::MANIFEST_NODE_MAX_BYTES;
+use std::collections::BTreeMap;
+
+use granary_core::{
+    binmap::{self, PREFIX_BITS_MAX},
+    hash::{DIGEST_LEN, GRAIN_ID_BINARY_LEN, GrainId},
+    manifest::MANIFEST_NODE_MAX_BYTES,
+};
 use granary_store::bounds::META_MAX_BYTES;
 
 use super::ResolveError;
@@ -172,7 +178,7 @@ impl MetadataBudget {
 
     /// [`fold`](Self::fold) for a structure node: its actual bytes, and
     /// one more retained node.
-    pub(super) fn fold_structure_node(&mut self, actual_bytes: usize) {
+    pub(crate) fn fold_structure_node(&mut self, actual_bytes: usize) {
         self.fold(actual_bytes);
         self.retained_nodes = self.retained_nodes.saturating_add(1);
         #[cfg(test)]
@@ -193,6 +199,53 @@ impl MetadataBudget {
     /// crossing shard is refused.
     pub(super) fn bump_entries(&mut self, n: usize) {
         self.entries_len = self.entries_len.saturating_add(n);
+    }
+}
+
+/// Returns the encoded binmap length for the given shard, bin and entry counts.
+pub(crate) fn encoded_binmap_len(shards: usize, bins: usize, entries: usize) -> usize {
+    let headers = binmap::BINMAP_INDEX_FIXED_HEADER_LEN
+        + GRAIN_ID_BINARY_LEN
+        + binmap::BINMAP_FIXED_HEADER_LEN;
+    headers
+        .saturating_add(
+            shards.saturating_mul(GRAIN_ID_BINARY_LEN + binmap::BINMAP_FIXED_HEADER_LEN),
+        )
+        .saturating_add(bins.saturating_mul(DIGEST_LEN))
+        .saturating_add(entries.saturating_mul(binmap::SHARD_ENTRY_LEN))
+}
+
+/// Estimated reader charges for the binmap and the distinct structure nodes.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MetadataSize {
+    pub(crate) binmap_bytes: u64,
+    pub(crate) structure_bytes: u64,
+}
+
+impl MetadataSize {
+    /// Estimates settled metadata charges without trying to admit any fetches.
+    pub(crate) fn new(bins: usize, entries: usize, nodes: &BTreeMap<GrainId, Vec<u8>>) -> Self {
+        let mut structure = MetadataBudget::default();
+        for node in nodes.values() {
+            structure.fold_structure_node(node.len());
+        }
+        Self::from_structure_budget(bins, entries, &structure)
+    }
+
+    /// Estimates the binmap charge and takes the charge already counted for the structure.
+    pub(crate) fn from_structure_budget(
+        bins: usize,
+        entries: usize,
+        structure: &MetadataBudget,
+    ) -> Self {
+        let mut binmap = MetadataBudget::default();
+        // The maximum v1 width can overcount shard headers and index slots.
+        binmap.fold(encoded_binmap_len(1 << PREFIX_BITS_MAX, bins, entries));
+        binmap.bump_entries(entries);
+        Self {
+            binmap_bytes: binmap.retained_total(),
+            structure_bytes: structure.retained_total(),
+        }
     }
 }
 

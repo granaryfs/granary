@@ -19,6 +19,29 @@
 
 use super::*;
 
+/// Runs the reader's preamble with an explicit starting metadata charge.
+pub(crate) async fn preamble_with_charge<R: BinStore>(
+    remote: &R,
+    root: &crate::sync::PublishedRoot,
+    retained_bytes: usize,
+) -> Result<(Preamble, u64), ResolveError> {
+    let mut fetch_state = FetchState::new().unwrap();
+    let mut fetcher = Fetcher::new(remote, &mut fetch_state);
+    let mut budget = MetadataBudget::default();
+    budget.fold(retained_bytes);
+    let pre = preamble(
+        &mut fetcher,
+        None,
+        root.volume().as_str(),
+        root.bytes().to_vec(),
+        root.doc().clone(),
+        &mut budget,
+        false,
+    )
+    .await?;
+    Ok((pre, budget.retained_total()))
+}
+
 #[cfg(unix)]
 mod prefetch_mount;
 

@@ -11,7 +11,9 @@
 use super::*;
 use crate::SyncRuntime as _;
 use crate::overlay_test_support::path_names;
-use crate::sync::{Adopted, AdoptionCommit, LandedCommit, MountViewHook, Revocation, ViewInstall};
+use crate::sync::{
+    Adopted, AdoptionCommit, LandedCommit, MountViewHook, PostAdmission, ViewInstall,
+};
 use crate::writable_start::{ViewInstallError, adoption_verdict, rebuild_verdict};
 use std::sync::Condvar;
 use std::sync::atomic::AtomicBool;
@@ -368,10 +370,11 @@ struct TestHook {
 }
 
 impl TestHook {
-    fn revocation(&self) -> Revocation {
+    /// Records whether admission was free when the inode effect ran.
+    fn revocation(&self) -> PostAdmission {
         let engine = self.engine.clone();
         let hooked = self.hooked.clone();
-        Revocation::new(move || {
+        PostAdmission::new(move || {
             let free = engine
                 .upgrade()
                 .is_some_and(|engine| engine.admission_free_for_test());
@@ -391,7 +394,7 @@ impl MountViewHook for TestHook {
             let lost = || {
                 (
                     Err(crate::sync::refused("SyncLocalTransactionLost")),
-                    Revocation::none(),
+                    PostAdmission::none(),
                 )
             };
             let hooked = self.hooked.clone();
@@ -406,7 +409,7 @@ impl MountViewHook for TestHook {
             let content = self.content.with_deadline(self.runtime.clone(), deadline);
             let verdict = match rebuild_verdict(&root, &content).await {
                 Ok(verdict) => verdict,
-                Err(error) => return (Err(error), Revocation::none()),
+                Err(error) => return (Err(error), PostAdmission::none()),
             };
             self.hooked
                 .verdicts
@@ -436,14 +439,14 @@ impl MountViewHook for TestHook {
             match installed {
                 Ok(Ok(change)) => {
                     self.hooked.changes.lock().unwrap().push(change);
-                    (Ok(()), Revocation::none())
+                    (Ok(()), PostAdmission::none())
                 }
                 Ok(Err(
                     ViewInstallError::KeptOpen(error) | ViewInstallError::HeadRefused(error),
-                )) => (Err(error), Revocation::none()),
+                )) => (Err(error), PostAdmission::none()),
                 Ok(Err(ViewInstallError::Deferred)) => (
                     Err(crate::sync::refused("SyncLocalTransactionLost")),
-                    Revocation::none(),
+                    PostAdmission::none(),
                 ),
                 Ok(Err(ViewInstallError::Closed(error))) => (Err(error), self.revocation()),
                 Ok(Err(ViewInstallError::ClosedAfterLanding)) => (Ok(()), self.revocation()),
@@ -473,7 +476,7 @@ impl MountViewHook for TestHook {
             let content = self.content.with_deadline(self.runtime.clone(), deadline);
             let verdict = match adoption_verdict(&root, &content).await {
                 Ok(verdict) => verdict,
-                Err(error) => return (Err(error), Revocation::none()),
+                Err(error) => return (Err(error), PostAdmission::none()),
             };
             let (mount, hooked) = (self.mount.upgrade().unwrap(), self.hooked.clone());
             let adopted = self
@@ -489,19 +492,21 @@ impl MountViewHook for TestHook {
             match adopted {
                 Ok(Ok(change)) => {
                     self.hooked.changes.lock().unwrap().push(change);
-                    (Ok(Adopted::Installed), Revocation::none())
+                    (Ok(Adopted::Installed), PostAdmission::none())
                 }
-                Ok(Err(ViewInstallError::Deferred)) => (Ok(Adopted::Deferred), Revocation::none()),
+                Ok(Err(ViewInstallError::Deferred)) => {
+                    (Ok(Adopted::Deferred), PostAdmission::none())
+                }
                 Ok(Err(ViewInstallError::HeadRefused(error))) => {
-                    (Ok(Adopted::Refused { cause: error }), Revocation::none())
+                    (Ok(Adopted::Refused { cause: error }), PostAdmission::none())
                 }
-                Ok(Err(ViewInstallError::KeptOpen(error))) => (Err(error), Revocation::none()),
+                Ok(Err(ViewInstallError::KeptOpen(error))) => (Err(error), PostAdmission::none()),
                 Ok(Err(ViewInstallError::Closed(_) | ViewInstallError::ClosedAfterLanding)) => {
                     (Ok(Adopted::Closed), self.revocation())
                 }
                 Err(_) => (
                     Err(crate::sync::refused("SyncLocalTransactionLost")),
-                    Revocation::none(),
+                    PostAdmission::none(),
                 ),
             }
         })
@@ -511,7 +516,7 @@ impl MountViewHook for TestHook {
         Box::pin(async {
             (
                 Err(crate::sync::refused("ViewAdapterLost")),
-                Revocation::none(),
+                PostAdmission::none(),
             )
         })
     }

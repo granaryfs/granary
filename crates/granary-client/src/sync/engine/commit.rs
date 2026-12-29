@@ -1530,9 +1530,8 @@ where
             let unattended = self
                 .local_install
                 .load(std::sync::atomic::Ordering::Acquire);
-            // The install owns admission, the view switch and the
-            // revocation, so it runs to its end without this caller, which
-            // stops waiting at its deadline.
+            // The install owns admission, the view switch and the callback.
+            // It runs to its end even if the caller stops waiting at its deadline.
             let engine = self.clone();
             let lane = lane.clone();
             let driver = driver::DriverGuard::share(&self.commit_driver, &self.floor_changed);
@@ -1562,7 +1561,7 @@ where
     }
 
     /// Run the hook's install under engine admission, gated or `unattended`,
-    /// then send its revocation once admission is released.
+    /// then run its callback after admission is released.
     #[expect(
         clippy::too_many_arguments,
         reason = "the landing's lane, proof, base and root, its bound and its install mode"
@@ -1587,13 +1586,13 @@ where
         let signed = published.doc().timestamp;
         let commit: super::LandedCommit =
             Box::new(move |pin| engine.install_landed(&lane, proof, landed, Some((pin, signed))));
-        let (result, revocation) = if unattended {
+        let (result, post_admission) = if unattended {
             hook.install_unattended(published, deadline, commit).await
         } else {
             hook.install(published, deadline, commit).await
         };
         drop(admission);
-        revocation.send();
+        post_admission.run();
         result.map_err(|error| self.lane_error(error, publication, &observation))
     }
 
@@ -1651,8 +1650,8 @@ where
     }
 
     /// Run the hook's adoption under engine admission, which excludes every
-    /// path that could open a lane or admit a sync, then send its revocation
-    /// once admission is released.
+    /// path that could open a lane or admit a sync, then run its callback
+    /// after admission is released.
     async fn adopt_owned(
         self: Arc<Self>,
         hook: Arc<dyn super::MountViewHook>,
@@ -1665,7 +1664,7 @@ where
             .await
             .map_err(|_| refused("SyncDeadline"))?;
         let (check, commit, root) = (self.clone(), self.clone(), published.clone());
-        let (result, revocation) = hook
+        let (result, post_admission) = hook
             .adopt(
                 published,
                 deadline,
@@ -1678,7 +1677,7 @@ where
             )
             .await;
         drop(admission);
-        revocation.send();
+        post_admission.run();
         result
     }
 
@@ -1706,9 +1705,9 @@ where
                 .timeout_at(deadline, engine.admission.lock())
                 .await
                 .map_err(|_| refused("SyncDeadline"))?;
-            let (result, revocation) = hook.close(error, deadline).await;
+            let (result, post_admission) = hook.close(error, deadline).await;
             drop(admission);
-            revocation.send();
+            post_admission.run();
             result
         });
         self.runtime

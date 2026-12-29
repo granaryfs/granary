@@ -284,7 +284,7 @@ pub use clock::{InstantClock, MonotonicClock, MonotonicDomain, MonotonicToken};
 pub(crate) use published::PublishedRoot;
 mod engine;
 pub(crate) use engine::{
-    Adopted, AdoptionCommit, Budget, CommitDrive, LandedCommit, MountViewHook, Revocation,
+    Adopted, AdoptionCommit, Budget, CommitDrive, LandedCommit, MountViewHook, PostAdmission,
     RuntimeSeams, ViewInstall, build_landed_entries_charged, commit_send_budget, failure_class,
     head_above_pin, refused, terminal_non_landing, workspace_error,
 };

@@ -24,7 +24,7 @@
 //! `NoPinsRemedy::MountHasNoSecondRoute`.
 //! In the crate root, `cmd_mount_gran` forwards to `cmd_mount_gran_with_support`.
 //! That dispatch writes the `mount.gran` usage diagnostic on parse failure.
-// @file-disposition-lines: 6022
+// @file-disposition-lines: 6027
 // @file-disposition: SPLIT — The kernel's mount table is a second subject and lives in attach/mount_table.rs, whose one production reach back into this file is MountPreflightError. WHAT REMAINS THE SUBJECT HERE is the attachment LIFECYCLE — parsing, preflight, attachment, shutdown and detachment, whose ORDERING decides whether an attachment is stranded, an unrelated filesystem is detached, or shutdown is misreported. The mount_table child holds the OBSERVATION and this file holds the POLICY: TargetRows reports what the kernel's rows say, and umount_preflight_verdict and umount_postcheck_verdict decide what that permits, deliberately disagreeing about AllGran. The stop_signals child owns SIGHUP, SIGINT and SIGTERM from the start of the command, says which coordinator gets them, and lets a SIGINT or SIGTERM end a wait for a mount helper that hangs. The control child owns endpoint custody, the saved record of every mount, authenticated wire exchange and bounded result delivery. The dead_mount child owns the evidence on which gran umount removes a mount by name whose serving process has ended. The boot child owns the directories of a mount that a service starts from its card, and the command that makes them. The status child owns what gran status can find out about the mounts of this machine without touching a mountpoint. This file owns control startup, coordinator ordering, outcome classification and command policy. The evidence functions live in the children and their callers, which fix the ordering, stay in this file. check-file-dispositions.sh reads this directive at EVERY size, and the line-count assertion above is the half it can check; the subject sentences here are maintained by hand, because whether they are true is not a machine question.
 
 use std::borrow::Cow;
@@ -3890,6 +3890,7 @@ fn read_only_mount_attempt(
             margs.breakage,
             &wire,
             None,
+            || {},
             None,
             Some(read_stop),
             support,
@@ -4510,6 +4511,7 @@ fn writable_mount_attempt(
                 )
             });
         // Every later landing installs as the view this daemon serves.
+        let start_report = attachment.backend.reserve_start_report();
         let bind = attachment
             .backend
             .take_view_binding()
@@ -4526,6 +4528,7 @@ fn writable_mount_attempt(
             args.breakage,
             &wire,
             bind,
+            start_report,
             stop,
             None,
             support,
@@ -5536,6 +5539,7 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
     #[cfg(feature = "conformance-breakage")] breakage: Option<granary_fuse::Breakage>,
     wire: &MountWireSnapshot,
     bind: Option<BindView<B>>,
+    start_report: impl FnOnce() + Send + 'static,
     stop: Option<DaemonStopping<'_>>,
     read_stop: Option<tokio::sync::watch::Sender<bool>>,
     support: Option<SupportOwners>,
@@ -5870,6 +5874,7 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
     // coordinator's `rx.recv()` forever.
     let session_thread = std::thread::spawn(move || {
         let _guard = SessionEndedGuard(tx);
+        start_report();
         fuser_session
             .into_inner()
             .map_or(Ok(()), fuser::Session::run)

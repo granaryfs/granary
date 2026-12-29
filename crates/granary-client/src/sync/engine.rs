@@ -583,8 +583,8 @@ impl State {
 /// view. The engine runs each under its admission, inside an operation the
 /// sync runtime owns, so a caller that stops waiting stops nothing. The view
 /// is rebuilt from `root` alone, and `commit` switches the overlay and binds
-/// that view in one mediator acquisition. The returned revocation is sent
-/// once admission is released.
+/// that view in one mediator acquisition. The engine runs the returned
+/// callback after releasing admission.
 pub(crate) trait MountViewHook: Send + Sync {
     fn install(
         &self,
@@ -607,7 +607,7 @@ pub(crate) trait MountViewHook: Send + Sync {
         Box::pin(async {
             (
                 Err(refused("ViewUnattendedUnsupported")),
-                Revocation::none(),
+                PostAdmission::none(),
             )
         })
     }
@@ -628,10 +628,10 @@ pub(crate) trait MountViewHook: Send + Sync {
     fn close(&self, error: CoordinationError, deadline: tokio::time::Instant) -> ViewInstall<'_>;
 }
 
-/// An install's outcome, and the revocation to send once admission is
-/// released.
-pub(crate) type ViewInstall<'a, T = ()> =
-    std::pin::Pin<Box<dyn Future<Output = (Result<T, CoordinationError>, Revocation)> + Send + 'a>>;
+/// An install's outcome and the callback to run after admission is released.
+pub(crate) type ViewInstall<'a, T = ()> = std::pin::Pin<
+    Box<dyn Future<Output = (Result<T, CoordinationError>, PostAdmission)> + Send + 'a>,
+>;
 
 /// How an adoption that ran to a verdict ended. An `Err` beside it is "no
 /// answer yet": it does not prove that the view is unchanged, and the same
@@ -710,18 +710,21 @@ pub(crate) type LandedCommit = Box<
         + Send,
 >;
 
-/// What a closed view sends to revoke what it served, once nothing is held.
-pub(crate) struct Revocation(Option<Box<dyn FnOnce() + Send>>);
-impl Revocation {
+/// Work to run after engine admission is released.
+pub(crate) struct PostAdmission(Option<Box<dyn FnOnce() + Send>>);
+impl PostAdmission {
     pub(crate) fn none() -> Self {
         Self(None)
     }
-    pub(crate) fn new(send: impl FnOnce() + Send + 'static) -> Self {
-        Self(Some(Box::new(send)))
+    /// Stores a one-shot callback for the engine to run after admission.
+    pub(crate) fn new(callback: impl FnOnce() + Send + 'static) -> Self {
+        Self(Some(Box::new(callback)))
     }
-    pub(crate) fn send(self) {
-        if let Some(send) = self.0 {
-            send();
+
+    /// Consumes the carrier and invokes its callback, if present.
+    pub(crate) fn run(self) {
+        if let Some(callback) = self.0 {
+            callback();
         }
     }
 }

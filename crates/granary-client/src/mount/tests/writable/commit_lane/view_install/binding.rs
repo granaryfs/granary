@@ -268,6 +268,14 @@ impl BoundMount {
     fn with_mount<T>(&self, action: impl FnOnce(&mut Mount) -> T) -> Option<T> {
         self.handle.try_install(|mount, _| action(mount)).ok()
     }
+    /// Returns a fresh handle to the production adapter.
+    #[expect(
+        clippy::used_underscore_binding,
+        reason = "the lifetime-holding adapter supplies the independent production view handle"
+    )]
+    fn view_handle(&self) -> ViewHandle<Mount> {
+        self._fs.view_handle()
+    }
     fn view_pending(&self) -> Option<bool> {
         self.with_mount(|mount| mount.view_pending_for_test())
     }
@@ -355,10 +363,6 @@ fn view_events(events: &Events) -> (usize, usize) {
 /// A live loop starts only when the production binding succeeds. Attaching
 /// the engine and the finish path's gate binding leave it parked. Case count 3.
 #[test]
-#[expect(
-    clippy::used_underscore_binding,
-    reason = "the lifetime-holding adapter supplies the independent production view handle"
-)]
 fn live_driver_starts_only_from_the_production_binding() {
     let unbound = BoundMount::unbound_live(multi_thread());
     unbound.0.write_path(b"f.txt", b"unbound", false);
@@ -376,7 +380,7 @@ fn live_driver_starts_only_from_the_production_binding() {
 
     let (production_mount, production_binding) = BoundMount::unbound_live(multi_thread());
     production_binding
-        .bind(production_mount._fs.view_handle(), |mount| mount)
+        .bind(production_mount.view_handle(), |mount| mount)
         .unwrap();
     production_mount.write_path(b"f.txt", b"production", false);
     assert!(
@@ -400,19 +404,13 @@ fn live_driver_starts_only_from_the_production_binding() {
 /// until the driver has sealed: the seal holds the write too, and one commit
 /// publishes it.
 #[test]
-#[expect(
-    clippy::used_underscore_binding,
-    reason = "the lifetime-holding adapter supplies the independent production view handle"
-)]
 fn live_driver_seals_a_first_write_with_its_copy_up() {
     use super::super::shutdown::{journal_records, once_journaled};
     use crate::writable_store::sync_engine::LiveState;
     use granary_core::overlay_journal::Record;
 
     let (mount, binding) = BoundMount::unbound_live(multi_thread());
-    binding
-        .bind(mount._fs.view_handle(), |mount| mount)
-        .unwrap();
+    binding.bind(mount.view_handle(), |mount| mount).unwrap();
     let mediator = mount.mediator();
     let journal = overlay_area(&mount.paths, &input(&mount.tree, &mount.paths)).join("journal");
     let sealed = Arc::new(Mutex::new(None));
@@ -824,7 +822,12 @@ fn a_refused_binding_leaves_the_slot_waker_free() {
             _: tokio::time::Instant,
             _: LandedCommit,
         ) -> ViewInstall<'_> {
-            Box::pin(async { (Err(crate::sync::refused("ViewPending")), Revocation::none()) })
+            Box::pin(async {
+                (
+                    Err(crate::sync::refused("ViewPending")),
+                    PostAdmission::none(),
+                )
+            })
         }
         fn adopt(
             &self,
@@ -832,10 +835,20 @@ fn a_refused_binding_leaves_the_slot_waker_free() {
             _: tokio::time::Instant,
             _: AdoptionCommit,
         ) -> ViewInstall<'_, Adopted> {
-            Box::pin(async { (Err(crate::sync::refused("ViewPending")), Revocation::none()) })
+            Box::pin(async {
+                (
+                    Err(crate::sync::refused("ViewPending")),
+                    PostAdmission::none(),
+                )
+            })
         }
         fn close(&self, _: crate::CoordinationError, _: tokio::time::Instant) -> ViewInstall<'_> {
-            Box::pin(async { (Err(crate::sync::refused("ViewPending")), Revocation::none()) })
+            Box::pin(async {
+                (
+                    Err(crate::sync::refused("ViewPending")),
+                    PostAdmission::none(),
+                )
+            })
         }
     }
     let (fixture, binding) = BoundMount::unbound(multi_thread());
@@ -865,7 +878,12 @@ fn a_binding_onto_a_bound_slot_leaves_the_engine_unhooked() {
             _: tokio::time::Instant,
             _: LandedCommit,
         ) -> ViewInstall<'_> {
-            Box::pin(async { (Err(crate::sync::refused("ViewPending")), Revocation::none()) })
+            Box::pin(async {
+                (
+                    Err(crate::sync::refused("ViewPending")),
+                    PostAdmission::none(),
+                )
+            })
         }
         fn adopt(
             &self,
@@ -873,10 +891,20 @@ fn a_binding_onto_a_bound_slot_leaves_the_engine_unhooked() {
             _: tokio::time::Instant,
             _: AdoptionCommit,
         ) -> ViewInstall<'_, Adopted> {
-            Box::pin(async { (Err(crate::sync::refused("ViewPending")), Revocation::none()) })
+            Box::pin(async {
+                (
+                    Err(crate::sync::refused("ViewPending")),
+                    PostAdmission::none(),
+                )
+            })
         }
         fn close(&self, _: crate::CoordinationError, _: tokio::time::Instant) -> ViewInstall<'_> {
-            Box::pin(async { (Err(crate::sync::refused("ViewPending")), Revocation::none()) })
+            Box::pin(async {
+                (
+                    Err(crate::sync::refused("ViewPending")),
+                    PostAdmission::none(),
+                )
+            })
         }
     }
     let (fixture, binding) = BoundMount::unbound(multi_thread());

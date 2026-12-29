@@ -14,6 +14,98 @@ use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 /// How long a row waits for a detached revocation to reach the kernel.
 const REVOKE_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// A library attachment warns for the initial view or its first qualifying own commit.
+#[test]
+fn writable_linux_view_warns_about_served_metadata() {
+    if !venue("writable_linux_view_warns_about_served_metadata") {
+        return;
+    }
+    let identity = "mount::tests::writable::mounted::sync::view::writable_linux_view_warns_about_served_metadata";
+    if !crate::test_child::in_test_child(identity, |_| {}) {
+        return;
+    }
+    let reports = crate::local_report::local_capture();
+    for route in ["start", "own commit", "failed attachment"] {
+        let paths = Paths::new();
+        let tree = mounted_operation_tree();
+        let (ready, state, _) = attempt(&input(&tree, &paths), &tree, "valid", &Events::default());
+        let mut ready = ready.unwrap();
+        let commit = (route == "own commit").then(|| {
+            let remote = Arc::new(Authority::new(&tree, &state).with_publication());
+            let content = Arc::new(
+                ready
+                    .backend_for_test()
+                    .sync_content(remote.clone())
+                    .unwrap(),
+            );
+            let (runtime, _, engine) = attach_engine(
+                &mut ready,
+                remote,
+                &content,
+                &state,
+                None,
+                MountedRuntime::Accelerated,
+            );
+            let root = read_published(&tree, &tree.volume, tree.seq);
+            let (pre, _) = runtime
+                .block_on(crate::resolve::preamble_with_charge(&tree.remote, &root, 0))
+                .unwrap();
+            let size =
+                crate::resolve::MetadataSize::new(pre.bins.len(), pre.entries.len(), &pre.nodes);
+            let offset = 192 * 1_048_576 - size.binmap_bytes - size.structure_bytes - 1;
+            (runtime, engine, offset)
+        });
+        let offset = commit
+            .as_ref()
+            .map_or(192 * 1_048_576, |(_, _, offset)| *offset);
+        ready
+            .backend_for_test()
+            .set_metadata_offset_for_test(offset);
+        let baseline = reports.len();
+        let attachment = ready.attach();
+        if route == "failed attachment" {
+            std::fs::remove_dir(&paths.mountpoint).unwrap();
+            assert!(attachment.mount(1).is_err());
+            assert!(
+                reports
+                    .since(baseline)
+                    .iter()
+                    .all(|line| !line.contains("uses about"))
+            );
+            continue;
+        }
+        let mut session = SessionGuard::new(attachment.mount(1).unwrap(), &paths.mountpoint);
+        assert_eq!(
+            std::fs::read(paths.mountpoint.join("f.txt")).unwrap(),
+            FILE_CONTENT
+        );
+        let seq = if let Some((runtime, engine, _)) = &commit {
+            assert!(
+                reports
+                    .since(baseline)
+                    .iter()
+                    .all(|line| !line.contains("uses about"))
+            );
+            let file = paths.mountpoint.join("published-by-the-mount");
+            std::fs::write(&file, b"adds new metadata").unwrap();
+            let lane = construct_commit(engine, runtime, 70).unwrap();
+            assert!(landed(&drive_commit(engine, runtime, &lane, 80)));
+            assert_eq!(std::fs::read(file).unwrap(), b"adds new metadata");
+            remote_seq(&tree, runtime)
+        } else {
+            tree.seq
+        };
+        session.finish().unwrap();
+        let warnings: Vec<_> = reports
+            .since(baseline)
+            .into_iter()
+            .filter(|line| line.contains("uses about"))
+            .collect();
+        assert_eq!(warnings.len(), 1, "{route}: {warnings:?}");
+        assert!(warnings[0].contains(&format!("version {seq} uses about")));
+    }
+}
+
 /// Every path under `root` with its inode number and modification time.
 fn identities(root: &Path) -> BTreeMap<std::path::PathBuf, (u64, i64, i64)> {
     let mut found = BTreeMap::new();
