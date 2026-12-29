@@ -852,7 +852,7 @@ fn open_publication_store(args: &PublishArgs, report: &mut InvocationReport) -> 
             None
         }
         Err(error) => {
-            report.fail(Outcome::LocalError, one_line(&error.unquoted()));
+            report.fail(Outcome::LocalError, one_line(&error.to_string()));
             None
         }
     }
@@ -2663,9 +2663,9 @@ fn direct_error(report: &mut InvocationReport, error: &PublishError, commit_star
         PublishError::NotAManifestNode { .. } => {
             remote_state("an object is not a manifest node")
         }
-        PublishError::Harvest(granary_client::HarvestError::Store(error)) => (
+        PublishError::Harvest(granary_client::HarvestError::Store(_)) => (
             Outcome::LocalError,
-            format!("harvest: store: {}", one_line(&error.unquoted())),
+            one_line(&error.to_string()),
         ),
         PublishError::Source(GrainSourceError::Backend(_)) => (
             Outcome::LocalError,

@@ -214,6 +214,7 @@ fn an_open_copy_of_the_lock_descriptor_does_not_keep_the_store_lock_after_drop()
     drop(inherited);
 }
 
+/// A mismatched marker must stay out of the store error even when wrapped by harvest.
 #[test]
 fn marker_tamper_rejected() {
     let dir = ScratchDir::new();
@@ -227,12 +228,23 @@ fn marker_tamper_rejected() {
         .append(true)
         .open(&marker_path)
         .unwrap_or_else(|e| panic!("{e}"));
-    f.write_all(b"X").unwrap_or_else(|e| panic!("{e}"));
+    let sentinel = "PRIVATE_STORE_MARKER_I598";
+    f.write_all(sentinel.as_bytes())
+        .unwrap_or_else(|e| panic!("{e}"));
     drop(f);
     let Err(err) = Store::open(&dir.0) else {
         panic!("tampered marker must be rejected");
     };
     assert!(matches!(err, StoreError::Incompatible { .. }));
+    assert_eq!(err.failure_class(), crate::FailureClass::Refused);
+    let err = crate::HarvestError::Store(err);
+    let shown = err.to_string();
+    assert!(!shown.contains(sentinel), "{shown}");
+    assert!(!format!("{err:?}").contains(sentinel), "{err:?}");
+    assert!(
+        shown.contains("incompatible store: marker mismatch"),
+        "{shown}"
+    );
 }
 
 /// Reject a marker that does not identify a store before changing the store path.

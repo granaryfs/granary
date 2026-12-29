@@ -13,7 +13,7 @@ use std::path::{Component, Path, PathBuf};
 use granary_core::hash::GrainId;
 use granary_core::retained_submission::{self as codec, Scope, Submission};
 use granary_core::root::VolumeName;
-use granary_core::terminal_text::shell_word;
+use granary_core::terminal_text::{one_line, shell_word};
 
 use crate::fsguard::at;
 use crate::store::{Store, StoreError, check_store_marker};
@@ -92,8 +92,10 @@ impl LocalWorkRefusal {
     }
 }
 impl std::fmt::Display for PublicationStoreError {
+    /// Renders the path on one terminal line before the refusal reason.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}: {}", self.path.display(), self.reason)
+        let path = one_line(&self.path.to_string_lossy());
+        write!(f, "{path}: {}", self.reason)
     }
 }
 impl std::error::Error for PublicationStoreError {}
@@ -1354,9 +1356,11 @@ fn check_control_directory(
     Ok(metadata)
 }
 
+/// Builds the store-open refusal with a single-line path prefix.
 fn control_refusal(path: &Path, reason: &str) -> StoreError {
+    let path = one_line(&path.to_string_lossy());
     StoreError::Incompatible {
-        detail: format!("{}: {reason}", path.display()),
+        detail: format!("{path}: {reason}"),
     }
 }
 

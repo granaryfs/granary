@@ -329,7 +329,7 @@ impl CacheError {
     #[must_use]
     pub fn is_marker_mismatch(&self) -> bool {
         matches!(self, Self::Incompatible { detail }
-            if detail.starts_with(crate::store::MARKER_MISMATCH))
+            if detail.starts_with(marker::MARKER_MISMATCH))
     }
 
     /// The error's text without the marker content a mismatch quotes, which

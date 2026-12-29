@@ -32,7 +32,7 @@ use granary_core::manifest::{DirEntry, EntryKind, decode_dir_leaf, validate_dir_
     reason = "the harvest suite uses the command runners in shared test support"
 )]
 mod support;
-use support::{gran_command, gran_to_closed_stdout};
+use support::{assert_refusal, gran_command, gran_to_closed_stdout};
 
 // ------------------------------------------------------------- scratch dir
 
@@ -846,6 +846,33 @@ fn harvest_at_400_levels_of_nesting_returns_a_root_not_a_stack_overflow() {
         "blake3:998fda95335fe245d193e2de84488fb609c2aff2758e31440dba609e5f90d9d3",
         "the manifest a 400-level harvest builds"
     );
+}
+
+/// Harvest and verify refuse a foreign store without showing its marker bytes.
+#[test]
+fn harvest_and_verify_hide_incompatible_store_marker_contents() {
+    let scratch = ScratchDir::new();
+    let source = scratch.0.join("source");
+    let store = scratch.0.join("store");
+    write_basic_tree(&source);
+    let control = run_harvest(&source, &store);
+    assert!(control.success, "{}", control.stderr);
+    let sentinel = "PRIVATE_STORE_MARKER_I598";
+    let marker = store.join(granary_client::MARKER_NAME);
+    fs::set_permissions(&marker, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(&marker, format!("granary-store-version {sentinel}\n")).unwrap();
+    fs::set_permissions(&marker, fs::Permissions::from_mode(0o444)).unwrap();
+
+    let harvest = gran_command()
+        .arg("harvest")
+        .arg(&source)
+        .arg(&store)
+        .output()
+        .unwrap();
+    let verify = gran_command().arg("verify").arg(&store).output().unwrap();
+    let diagnostic = "incompatible store: marker mismatch; use a store compatible with this build";
+    assert_refusal(&harvest, 1, &format!("gran harvest: {diagnostic}"));
+    assert_refusal(&verify, 2, &format!("gran verify: {diagnostic}"));
 }
 
 /// `gran verify ""` names no directory and is refused, even when the

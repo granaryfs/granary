@@ -247,6 +247,12 @@ fn explore_verify_refuses_both_markers_and_neither_as_gran_verify_does() {
     terminal_case(VERIFY, &["neither"]);
 }
 
+/// The Verify view shows a marker refusal without drawing its contents.
+#[test]
+fn explore_verify_hides_incompatible_store_marker_contents() {
+    terminal_case(VERIFY, &["incompatible-marker"]);
+}
+
 #[test]
 fn terminal_wait_rejects_expired_reads_stale_frames_and_status_in_a_path() {
     terminal_case(include_str!("fixtures/explore_screen_checks.py"), &[]);

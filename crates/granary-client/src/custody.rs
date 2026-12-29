@@ -96,7 +96,7 @@ pub mod acl {
     use std::os::unix::ffi::OsStrExt as _;
     use std::path::Path;
 
-    use granary_core::terminal_text::shell_word;
+    use granary_core::terminal_text::{one_line, shell_word};
 
     type Acl = *mut libc::c_void;
     type AclEntry = *mut libc::c_void;
@@ -248,12 +248,12 @@ pub mod acl {
         walk_failure_for_entry_walk_outcome(walk_step_outcome(ret, errno))
     }
 
-    /// Refuse `path` (not followed) if an extended ACL entry grants access
-    /// to it, or if its ACLs cannot be inspected.
+    /// Refuse granting ACLs on a seed ancestor without following its final
+    /// component, advising removal of the granting entry only.
     ///
     /// # Errors
     ///
-    /// The refusal, naming `path`.
+    /// The refusal, naming `path`, if any entry grants access or inspection fails.
     pub fn refuse_granting_acl_at_path(path: &Path) -> Result<(), String> {
         let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
             format!(
@@ -266,7 +266,7 @@ pub mod acl {
             &AclObject::Path(&c_path),
             path,
             "private key material",
-            false,
+            true,
         )
         .map_err(AclRefusal::into_message)
     }
@@ -456,7 +456,7 @@ pub mod acl {
                 };
                 return Err(AclRefusal::Foreign(format!(
                     "{}: an ACL entry grants access; {what} must not carry any ACL ALLOW entry. {remedy}",
-                    shown.display(),
+                    one_line(&shown.to_string_lossy()),
                 )));
             }
             if let Some(error) = free_error {

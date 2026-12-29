@@ -127,10 +127,13 @@ fn publish_redacts_incompatible_store_marker() {
     fs::set_permissions(&store, fs::Permissions::from_mode(0o700)).unwrap();
     let sentinel = "PRIVATE_MARKER_SENTINEL";
     let marker = format!("store/{}", granary_client::MARKER_NAME);
-    home.file(&marker, sentinel.as_bytes());
+    home.file(
+        &marker,
+        format!("granary-store-version {sentinel}\n").as_bytes(),
+    );
     fs::set_permissions(home.0.join(marker), fs::Permissions::from_mode(0o444)).unwrap();
 
-    let diagnostic = "incompatible store marker; use a store compatible with this build";
+    let diagnostic = "incompatible store: marker mismatch; use a store compatible with this build";
     let mut command = publish_with_store(&home, "store");
     let text = command.output().unwrap();
     let json = command.arg("--json").output().unwrap();

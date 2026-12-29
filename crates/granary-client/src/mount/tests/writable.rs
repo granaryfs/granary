@@ -1312,7 +1312,7 @@ fn writable_start_does_not_quote_a_foreign_store_marker() {
     let (result, _, _) = attempt(&input, &tree, "valid", &Events::default());
     assert_eq!(
         result.err().unwrap().to_string(),
-        "WritableStoreInputRefused: incompatible store marker; use a store compatible with this build"
+        "WritableStoreInputRefused: incompatible store: marker mismatch; use a store compatible with this build"
     );
 }
 

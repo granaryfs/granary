@@ -566,7 +566,7 @@ pub(crate) fn admit_saved_progress(
     result?;
     store
         .settle_write_open()
-        .map_err(|error| refusal_because("WritableStoreInputRefused", error.unquoted()))
+        .map_err(|error| refusal_because("WritableStoreInputRefused", error))
 }
 
 /// Checks that `store` has no local state for `volume` that belongs to another
@@ -2182,9 +2182,7 @@ where
     // and refuses local state of another scope, alone or beside this scope's.
     let mut store = Store::open_for_writable_mount(store_path).map_err(|error| match error {
         StoreOpenError::RootMode { path, mode } => WritableStartError::StoreRootMode { path, mode },
-        StoreOpenError::Store(error) => {
-            refusal_because("WritableStoreInputRefused", error.unquoted())
-        }
+        StoreOpenError::Store(error) => refusal_because("WritableStoreInputRefused", error),
     })?;
     let mut io = io(&store);
     check_store_scope(&store, &mut io, scope, &input.volume)?;
