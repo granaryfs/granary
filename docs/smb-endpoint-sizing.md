@@ -30,10 +30,10 @@ holds the mappings for one hash prefix (`crates/granary-core/src/binmap.rs:6-18`
 
 | Bound | Value | Where |
 | --- | --- | --- |
-| FUSE request workers | 4 per read-only Linux CLI mount, 1 per writable mount | `run_fuse_daemon` in `crates/granary-cli/src/attach.rs`, `writable_session_config` in `crates/granary-fuse/src/options.rs` |
+| FUSE request workers | 4 per ordinary read-only Linux CLI mount, 1 per writable mount or touching-range benchmark mount | `read_only_session_config` in `crates/granary-cli/src/attach.rs`, `writable_session_config` in `crates/granary-fuse/src/options.rs` |
 | Grain fetch interface | Synchronous, takes `&mut self` | `crates/granary-vfs/src/source.rs:39-44`, `crates/granary-vfs/src/source.rs:55` |
-| FUSE adapter lock | One gate protects the adapter's inodes, handles and backend slot. The read-only CLI backend has its own mutex. | `GranaryFs::with_inner`, `SharedBackend::new` |
-| Lock duration | With a read-only content handle, the adapter drops its gate before `read_at` and the backend holds its own mutex for each grain or pair. Writable reads and reads without a content handle keep the adapter gate through `read_at`. | `GranaryFs::read_bytes`, `SharedFetch::grain`, `SharedFetch::grain_pair` |
+| FUSE adapter lock | One gate protects the adapter's inodes, handles and backend slot. The session of a read-only CLI mount has its own mutex for the content cache. | `GranaryFs::with_inner`, `MountSession::content` |
+| Lock duration | On ordinary read-only mounts, the adapter drops its gate before `read_at`. The content cache lock covers local cache operations and download bookkeeping. Network waits and verification of downloaded grains run outside that lock. Writable reads and reads in the touching-range experiment keep the adapter gate through `read_at`. | `GranaryFs::read_bytes`, `MountSession::content`, `Content::fetch_content` |
 | Fetch order | One grain at a time by default. The touching-range experiment can fetch two grains in one request if their compressed ranges meet in the same bin. | `crates/granary-vfs/src/read.rs:507-520`, `crates/granary-client/src/fetcher/touching.rs:34-54`, `crates/granary-client/src/fetcher/touching.rs:140-155` |
 | Session runtime | One current-thread Tokio runtime per session | `crates/granary-client/src/mount.rs:1263` |
 | Largest read | 16 MiB. Larger requests fail. | `crates/granary-vfs/src/read.rs:56`, `crates/granary-vfs/src/read.rs:489-493` |
@@ -62,11 +62,12 @@ holds the mappings for one hash prefix (`crates/granary-core/src/binmap.rs:6-18`
 | HTTP/2 streams per connection | 100 | `crates/granary-net/src/accept.rs:208` |
 | Per-principal controls | Reads bypass them | `crates/granary-server/src/controls.rs:23-30` |
 
-The read-only CLI mount uses four worker buffers. The adapter releases its
-mutex before `read_at`, so a free worker can answer lookups during a network
-wait. The session lock allows one grain or pair fetch at a time, including
-cache hits. One stalled fetch and three waiting reads can occupy all four
-workers.
+An ordinary read-only CLI mount uses four worker buffers. The adapter releases
+its mutex before `read_at`, so a free worker can answer lookups during a network
+wait. Several grain downloads can run concurrently. Reads with equal grain
+wants share one download, and each waiting read still occupies a worker. Four
+waiting reads can therefore delay cached reads and lookups. Local disk calls
+hold the cache lock and can delay other content reads while they run.
 
 ## Inputs
 
@@ -247,12 +248,12 @@ Consider a 1 MiB read spanning five cold grains of that size.
 
 The HTTP deadline ends when `get_bin_range` returns
 (`crates/granary-client/src/http_store.rs:1733-1781`).
-The fetcher then decodes and verifies the grain and tries to cache it
-(`crates/granary-client/src/fetcher.rs:574-594`). The cache can stage
-data, evict entries and still refuse the insert
-(`crates/granary-client/src/cache.rs:1220-1269`). The mount rechecks the
-hash and requires an exact length match (`crates/granary-client/src/mount.rs:493-515`).
-All that work holds the session lock and adds to the wait for other reads.
+The fetcher then decodes and verifies the grain. The read-only mount rechecks
+the hash and requires an exact length match before inserting or sharing it
+(`fetch_probed_grain` in `crates/granary-client/src/mount.rs`). The cache lock
+covers local disk operations such as probing, staging, eviction and insertion
+(`crates/granary-client/src/cache.rs:1220-1269`). The network request and
+verification run outside that lock.
 The 747.5 s example therefore gives no ceiling on total read time.
 
 Writers can check the state they registered with the authority (intent

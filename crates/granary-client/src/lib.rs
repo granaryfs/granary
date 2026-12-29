@@ -270,6 +270,7 @@ pub use observe::{
 // `open`'s own body ever needs to name either.
 pub use mount::{
     FloorKind, MountError, MountMetrics, MountOpenOptions, MountOptions, MountSession,
+    SetReadStopError,
 };
 // The published-revision browser crosses the crate boundary the same
 // way, for `gran explore`: one reader type and the plain values its

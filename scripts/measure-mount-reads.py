@@ -159,22 +159,21 @@ def latencies(samples):
     return PERCENTILE(samples, 50), PERCENTILE(samples, 95), max(samples)
 
 
-def timed(operation, sample):
-    """Time one probe in milliseconds."""
-    start = monotonic()
-    operation(sample)
-    return (monotonic() - start) * 1000
-
-
 def probe(operation, deadline):
-    """Run one probe kind serially until the shared deadline or the quiet sample limit."""
+    """Time the probes and count those that finish before the held bodies are released."""
     samples = []
+    completed_before_release = 0
     for i in range(SAMPLES) if deadline is None else count():
-        if deadline is not None and monotonic() >= deadline:
+        start = monotonic()
+        if deadline is not None and start >= deadline:
             break
-        samples.append(timed(operation, i))
+        operation(i)
+        end = monotonic()
+        samples.append((end - start) * 1000)
+        if deadline is not None and end < deadline:
+            completed_before_release += 1
         sleep(PROBE_INTERVAL)
-    return samples
+    return samples, completed_before_release
 
 
 def status_fields(path):
@@ -229,10 +228,13 @@ def cell(pool, origin, view, data, hot, label, status=None):
             completed = max((read.result(timeout=30) for read in reads), default=None)
         finally:
             done.set()
-        samples = {name: job.result(timeout=30) for name, job in jobs.items()}
+        probes = {name: job.result(timeout=30) for name, job in jobs.items()}
+        samples = {name: values for name, (values, _) in probes.items()}
         LAB["require"](len(delay.extents) == readers, "the cell did not fetch its distinct cold grains")
         row = {"latency_ms": {name: latencies(values) if values else None for name, values in samples.items()},
                "samples": {name: len(values) for name, values in samples.items()},
+               "completed_before_release": {name: completed for name, (_, completed) in probes.items()}
+               if delay.hold and readers else {},
                "cold_ms": (completed - start) * 1000 if completed is not None else None,
                "origin_peak": delay.peak, "origin_requests": delay.requests}
         if threads is not None:
@@ -374,6 +376,9 @@ def measure():
         values = ["/".join([str(row["samples"][key]), *(f"{v:.2f}" for v in row["latency_ms"][key] or ())])
                   for key in ("ram", "disk", "ls", "stat")]
         print(f"{name:>12}  {row['origin_peak']:>11}", *(value.rjust(25) for value in values))
+        if row["completed_before_release"]:
+            counts = row["completed_before_release"]
+            print("  Completed before origin release", *(f"{probe} {n}" for probe, n in counts.items()))
     burst, daemon = rows["burst"], rows["daemon"]
     print(f"{READERS}-reader burst with 20 ms bodies took {burst['cold_ms']:.2f} ms "
           f"with origin peak {burst['origin_peak']}. Daemon peak RSS {daemon['peak_rss_kib']} KiB, "

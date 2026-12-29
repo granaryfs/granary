@@ -1660,7 +1660,7 @@ impl Daemon {
                     },
                     snapshot,
                     writability: granary_fuse::MountWritability::ReadOnly,
-                    config: granary_fuse::session_config(false),
+                    config: read_only_session_config(false, "gran", false),
                     wire: MountWireSnapshot {
                         config: None,
                         handle: store.wire_bytes(),
@@ -1731,7 +1731,7 @@ impl Daemon {
                     backend: granary_fuse::SharedBackend::new(backend),
                     snapshot: read_mount_snapshot(),
                     writability: granary_fuse::MountWritability::ReadOnly,
-                    config: granary_fuse::session_config(false),
+                    config: read_only_session_config(false, "gran", false),
                     wire: MountWireSnapshot {
                         config: None,
                         handle: store.wire_bytes(),

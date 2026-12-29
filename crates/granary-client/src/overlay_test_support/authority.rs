@@ -298,6 +298,9 @@ pub(crate) enum RangeFault {
     Refused,
     /// As a body whose framing the transport refused.
     Framing,
+    /// Panics after the read has entered and left its pause.
+    #[cfg(test)]
+    Panic,
 }
 #[derive(Default)]
 pub(crate) struct RangeReadPause {
@@ -320,6 +323,11 @@ impl RangeReadPause {
     #[cfg(test)]
     pub(crate) fn arm(&self) {
         self.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    /// Lets new requests through while an already paused request stays held.
+    #[cfg(test)]
+    pub(crate) fn disarm(&self) {
+        self.armed.store(false, std::sync::atomic::Ordering::SeqCst);
     }
     #[cfg(test)]
     pub(crate) fn is_entered(&self) -> bool {
@@ -674,6 +682,11 @@ impl BinStore for Authority {
         if let Some(pause) = &self.range_pause {
             pause.wait_for_release().await;
         }
+        #[cfg(test)]
+        assert!(
+            !matches!(fault, Some(RangeFault::Panic)),
+            "fixture range panic"
+        );
         let mut bytes = remote_handle(&self.mem)
             .get_bin_range(digest, offset, length)
             .await?;

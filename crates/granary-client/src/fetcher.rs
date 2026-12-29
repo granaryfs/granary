@@ -30,27 +30,19 @@
 //! rather than a redundant one, because a future profile could size
 //! grains smaller and let it bind instead.
 //!
-//! **Single-flight is scoped to ONE `fetch`/`fetch_streaming` CALL, never
-//! to the process, and never to a `Fetcher`'s or a `FetchState`'s
-//! lifetime either — true even of the daemon's own long-lived state.**
-//! Two [`Want`]s naming the same [`GrainId`] cost exactly one wire call;
-//! every other requester reads the same map entry the completed call
-//! filled. Duplicates are assumed IDENTICAL — the id is the content
+//! **The fetcher's single-flight scope is one `fetch`/`fetch_streaming` call.**
+//! Within that call, two [`Want`]s naming the same [`GrainId`] share one
+//! fetch and its result. Duplicates are assumed IDENTICAL — the id is the content
 //! address, and a binmap yields one entry per grain — so the first
 //! occurrence's parameters are the ones used and later occurrences are
 //! never re-examined. The one thing that is NOT content-addressed is
 //! absence: a `NotFound` is scoped to the volume that was actually asked,
 //! so a batch naming one id under two volumes inherits whichever answer
-//! the first occurrence got. `gran`'s one-shot CLI builds one [`Fetcher`]
-//! per invocation and resolves one volume with it, so that scope IS the
-//! process there. **The daemon holds a long-lived [`FetchState`] across
-//! FUSE callbacks, but that does NOT widen single-flight beyond one
-//! call**: `admit_or_refuse`'s `seen` set and [`Slot`]'s `in_flight`
-//! vector are both built fresh, local to each `fetch_streaming`
-//! invocation — `FetchState` carries forward only the AIMD window and the
-//! codec, nothing that tracks which ids are in flight or already
-//! answered. Reuse across calls comes from the disk cache or the
-//! read-only mount's separately bounded retained grains.
+//! the first occurrence got. Each `fetch_streaming` invocation builds its
+//! own `seen` set and in-flight slots, even when reusing a [`FetchState`].
+//! The read-only mount's content cache also shares pending downloads across
+//! callbacks. It keys those downloads by the full want, including the
+//! declared unpacked length, and shares the checked result or error.
 //!
 //! **The 503 response handling, AIMD, stated once here rather than at every
 //! call site.** [`granary_core::rootstore::RootStoreError::Unavailable`]
@@ -100,6 +92,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -189,7 +183,7 @@ const _: () = assert!(
 /// them share one cache, one single-flight map and one admission
 /// window: the objects/ CAS mixes bins and meta objects by design,
 /// and this type is the fetcher's own reflection of that.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Want {
     /// A grain's compressed frame, at a known offset and length inside
     /// a bin. The binmap entry's own fields, plus the grain id the
@@ -460,20 +454,24 @@ impl<'r> Slot<'r> {
 fn observe_response(
     result: &Result<Vec<u8>, RootStoreError>,
     refusals: u32,
-    window: &mut usize,
+    window: &AtomicUsize,
     counters: &mut ReadPathCounters,
 ) -> bool {
     match result {
         Err(RootStoreError::Unavailable { .. }) => {
             counters.origin_sheds += 1;
             if refusals == 0 {
-                *window = (*window / 2).max(WINDOW_FLOOR);
+                window.update(Ordering::Relaxed, Ordering::Relaxed, |width| {
+                    (width / 2).max(WINDOW_FLOOR)
+                });
             }
             refusals < UNAVAILABLE_RETRIES
         }
         Err(RootStoreError::Elapsed { .. }) => false,
         _ => {
-            *window = (*window + 1).min(FETCH_WINDOW);
+            window.update(Ordering::Relaxed, Ordering::Relaxed, |width| {
+                (width + 1).min(FETCH_WINDOW)
+            });
             false
         }
     }
@@ -936,7 +934,8 @@ impl ReadPathCounters {
 /// is `'static`, so a state that borrows cannot be stored.
 #[derive(Debug)]
 pub(crate) struct FetchState {
-    window: usize,
+    // Mount workspaces apply answers to this shared value when observed.
+    window: Arc<AtomicUsize>,
     codec: GrainCodec,
     counters: ReadPathCounters,
     metrics: Option<crate::ClientMetrics>,
@@ -946,7 +945,7 @@ pub(crate) struct FetchState {
 impl FetchState {
     pub(crate) fn new() -> Result<Self, FetchError> {
         Ok(Self {
-            window: FETCH_WINDOW,
+            window: Arc::new(AtomicUsize::new(FETCH_WINDOW)),
             codec: GrainCodec::new().map_err(FetchError::Codec)?,
             counters: ReadPathCounters::default(),
             metrics: None,
@@ -965,6 +964,36 @@ impl FetchState {
         self.metrics = metrics;
     }
 
+    /// Prepares a workspace for one mount download, with fresh counters and the session's window.
+    pub(crate) fn for_mount_read(&self, idle: Option<Self>) -> Result<Self, FetchError> {
+        let mut state = match idle {
+            Some(state) => state,
+            None => Self::new()?,
+        };
+        state.metrics.clone_from(&self.metrics);
+        state.phase = self.phase;
+        state.window.clone_from(&self.window);
+        state.counters = ReadPathCounters::default();
+        Ok(state)
+    }
+
+    /// Accounts once for a retired mount download's counters.
+    pub(crate) fn merge_read_counters(&mut self, counts: ReadPathCounters) {
+        self.counters.origin_requests += counts.origin_requests;
+        self.counters.origin_retries += counts.origin_retries;
+        self.counters.origin_sheds += counts.origin_sheds;
+        self.counters.wants_bin += counts.wants_bin;
+        self.counters.wants_meta += counts.wants_meta;
+        self.counters.cache_hits += counts.cache_hits;
+        self.counters.cache_misses += counts.cache_misses;
+        self.observe_read_depth(counts.inflight_high_water);
+    }
+
+    /// Records the peak number of unique downloads admitted by the mount.
+    pub(crate) const fn observe_read_depth(&mut self, depth: usize) {
+        self.counters.observe_depth(depth);
+    }
+
     /// The deepest this state's admission loop has seated at once SINCE
     /// the last [`FetchState::arm_read_phase`] (or since `new`, if it
     /// was never armed).
@@ -973,9 +1002,8 @@ impl FetchState {
     /// delivered without ever seating a slot, so a fetch served entirely
     /// from cache leaves this untouched, by design.
     ///
-    /// Mount callbacks fetch serially, one grain or an opt-in pair at a time.
-    /// Resetting at the read boundary keeps preamble batches from
-    /// obscuring the read path's depth.
+    /// Resetting at the read boundary keeps preamble batches from obscuring
+    /// the peak number of read-phase downloads.
     pub(crate) const fn inflight_high_water(&self) -> usize {
         self.counters.inflight_high_water
     }
@@ -991,8 +1019,8 @@ impl FetchState {
     /// the mark is only interpretable against the width that was
     /// actually available — a saturated pass at a shed window of 4
     /// otherwise reads as an idle one at 32.
-    pub(crate) const fn window(&self) -> usize {
-        self.window
+    pub(crate) fn window(&self) -> usize {
+        self.window.load(Ordering::Relaxed)
     }
 
     /// Zero the high-water mark at a PHASE BOUNDARY, so what follows is
@@ -1383,7 +1411,7 @@ impl<'r, R: BinStore> Fetcher<'r, R> {
         let observation = CacheObservation::new(self.state.metrics.as_ref(), self.state.phase);
         let counters = &mut self.state.counters;
         let fresh = self.pair_deadline.is_none();
-        let window = &mut self.state.window;
+        let window = &self.state.window;
         // The instrument lives on the STATE because a mount holds one
         // across FUSE callbacks, and a peak that resets per call would
         // answer a different question than the one it is here to answer.
@@ -1399,7 +1427,7 @@ impl<'r, R: BinStore> Fetcher<'r, R> {
 
         std::future::poll_fn(|cx| {
             loop {
-                while in_flight.len() < *window {
+                while in_flight.len() < window.load(Ordering::Relaxed) {
                     let Some(want) = queue.pop_front() else {
                         break;
                     };

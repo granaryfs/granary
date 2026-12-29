@@ -159,6 +159,18 @@ fn read_only_mount_enables_touching_only_for_exactly_one() {
     );
 }
 
+#[test]
+fn read_only_worker_count_follows_the_pair_experiment() {
+    for (touching_pairs, workers) in [(true, 1), (false, 4)] {
+        let config = read_only_session_config(false, "gran", touching_pairs);
+        assert_eq!(
+            config.n_threads,
+            Some(workers),
+            "touching pairs: {touching_pairs}"
+        );
+    }
+}
+
 enum ReadOnlyMountEntry {
     Native,
     #[cfg(not(feature = "conformance-breakage"))]
@@ -256,11 +268,22 @@ fn probe_applies_to(mountpoint: &Path) -> bool {
     MOUNT_READ_PROBE.with_borrow(|probe| probe.as_ref().is_some_and(|p| p.mountpoint == mountpoint))
 }
 
-/// Checks the live session's cache quota and read behavior before kernel attachment.
-pub(super) fn probe_mount_reads(mountpoint: &Path, session: &mut MountSession<HttpStore>) {
+/// Checks the session and worker configuration handed to the daemon before attachment.
+pub(super) fn probe_mount_reads(
+    mountpoint: &Path,
+    session: &mut MountSession<HttpStore>,
+    config: &granary_fuse::SessionConfig,
+) {
     if probe_applies_to(mountpoint)
         && let Some(probe) = MOUNT_READ_PROBE.take()
     {
+        let workers = if probe.expected_touching { 1 } else { 4 };
+        assert_eq!(config.n_threads, Some(workers));
+        assert_eq!(
+            granary_fuse::MountBackend::content(session).is_some(),
+            !probe.expected_touching,
+            "a read-only session lends a content handle only with parallel workers"
+        );
         assert!(matches!(
             session.bundle_cache(),
             Ok(BundleCache::Writer { quota_bytes, .. }) if quota_bytes == probe.expected_cache_bytes
@@ -7098,9 +7121,8 @@ fn support_cache_observation_maps_only_a_held_gate_to_timed_out() {
     );
 }
 
-/// A read-only daemon's session sits behind `SharedBackend`, so the
-/// daemon must pass its content handle through, or every read stays under
-/// the adapter's lock and the extra workers serve nothing.
+/// A daemon forwards its backend's content handle so the adapter can
+/// release its own lock before reading. The shared fixture supplies a handle.
 #[test]
 fn daemon_backend_passes_a_shared_sessions_content_handle_through() {
     use granary_fuse::MountBackend as _;

@@ -1996,8 +1996,9 @@ The same cache can be used when remounting with the opt-out or when rolling back
 to an earlier client. Before running the earlier client, remove
 `--no-manifest-prefetch` from the command line. Remove both `ro` and
 `no_manifest_prefetch` from the `-o` list of any direct `mount.gran` invocation.
-Exact touching reads still require `GRANARY_BENCH_MERGE_EXACT_READS=1` on a
-read-only CLI mount. Clear that setting too when measuring the baseline.
+Set `GRANARY_BENCH_MERGE_EXACT_READS=1` on a read-only CLI mount to measure
+touching-range requests with one FUSE worker. Clear the setting to measure
+concurrent exact-range requests.
 
 During setup the reader can request up to 256 additional child nodes per
 walk round from manifest nodes it already holds. With prefetch enabled, each
@@ -2119,22 +2120,25 @@ disk and the kernel log.
 
 ## What blocks a mount
 
-The Linux mount daemon runs four workers for a read-only mount and one for a
-writable mount. Two things on a read-only mount are used by one request at a
-time:
+The Linux mount daemon normally runs four workers for a read-only mount. A
+writable mount or a read-only mount using the touching-range benchmark runs one
+worker. On an ordinary read-only mount:
 
 - **The adapter state.** Lookups, attributes, listings and opens use this state.
   A read releases it before fetching. A worker that is free can answer `ls` or
   `stat` while a read waits for the server.
-- **The data path**, which is the cache and the connection to the server. Reads
-  take turns on it, one fetch at a time, even when the data is already cached.
-  One slow fetch therefore delays every other read on the mount.
+- **The content cache.** Reads take turns probing and updating the local caches.
+  A download releases the cache lock during the store request and grain
+  verification. Other workers can serve cached reads or download different
+  grains. Reads that need the same grain from the same range and expect the same
+  length share one download. Each waiting read still occupies a worker.
 
-One slow fetch and three reads waiting behind it fill all four places, and then
-lookups and listings wait too. A cached read can also trigger a compaction
-of the cache's journal; other reads wait for it, and the file tree stays free.
-A support bundle does not wait: taken while a read is in progress, it can report
-the cache as `timed-out`. Take it again when the mount is quiet.
+Four reads waiting on slow downloads can occupy every worker, even if some
+share a request. Cached reads, lookups and listings then wait for a worker.
+Local disk operations, including cache journal compaction, hold the cache lock
+and can delay other reads. A free worker can still consult the file tree. A
+support bundle can report the cache as `timed-out` while a local operation holds
+the lock. Take it again when the mount is quiet.
 
 When a stop signal or `gran umount` reaches the daemon, it signals pending
 read-only fetches to stop before trying to unmount. A synchronous cache operation
@@ -2144,6 +2148,17 @@ to unmount and leaves the cache's unclean-close marker, if this mount wrote one.
 The daemon logs the warning `client.mount.worker_panic`, which a log filter for
 errors only leaves out. A read-only mount exits 1; a writable mount that is
 already stopping can report its own exit code.
+
+When a program uses the library directly, shutdown signals reads to stop and
+uses a one-second budget to wait for downloads to retire and for the cache lock.
+If the drain times out, shutdown returns an error and leaves any existing crash
+marker. If the program has installed a local log, shutdown also submits a warning
+to it; the log can drop the warning if it is full or closed. A reader still
+finishing can hold the cache writer lock after shutdown returns. If that lock is
+still held, an immediate remount with `--manifest-root` opens the cache read-only.
+Mounts with `--root-key` or `--trust-server` refuse in that case. The next mount
+that opens the cache for writing warns about the unclean close if the crash
+marker is present.
 
 **How big is that compaction stall?** Measured on a 100,001-entry volume, reading
 every file once: the one read that carried the compaction took **3.63 ms against a
@@ -2961,11 +2976,14 @@ the path: a table read never blocks, and it is also the only probe that can tell
 **Exit code 3** means the filesystem was unmounted cleanly but the cache could not
 be closed. The mount is gone and no lock is stranded — the writer lock is an
 `flock` the kernel releases when the process exits. What survives an unclean close
-is the **`guard` file**, which is removed only by a clean close, so the next open
-on that directory warns `cache guard present at open: the previous writer did not
-close cleanly`. Missing journal records can leave the on-disk cache index with
-incomplete accounting and recency information. GranaryFS still verifies cached
-objects against their content hashes when it reads them.
+is the **`guard` file**, which is removed only by a clean close. The next mount
+that opens the cache for writing warns `cache guard present at open: the previous
+writer did not close cleanly`. With a valid snapshot and journal, GranaryFS
+replays the cache index without scanning the stored objects. Missing journal
+records can leave the on-disk cache index with incomplete accounting and recency
+information.
+GranaryFS still verifies cached objects against their content hashes when it
+reads them.
 
 **Exit code 4** means a writable mount's shutdown stopped at its bound, or at a
 signal after the first stop request, before it finished. Nothing was lost: the overlay,

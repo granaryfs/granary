@@ -250,6 +250,7 @@ enum Report {
     ),
     CommitStopped(VolumeName, crate::CommitStopCause),
     Close(CloseStage, FailureClass, Option<i32>),
+    CacheDrainTimeout,
     Conflict(LocalConflictStatus),
     LocalState(LocalState, VolumeName, PathBuf),
 }
@@ -508,6 +509,10 @@ impl LocalReport {
         };
         Self::close_warning(stage, error.failure_class(), errno)
     }
+    /// Warns that mount cache operations did not drain before teardown's timeout.
+    pub(crate) fn cache_drain_timeout() -> Self {
+        Self(Report::CacheDrainTimeout)
+    }
     /// The exact namespace conflict belongs to local status alone.
     #[must_use]
     pub fn conflict(status: LocalConflictStatus) -> Self {
@@ -558,7 +563,7 @@ impl LocalReport {
             writer.write_before_output(&self.render());
         }
     }
-    /// Encode before delivery. There is no telemetry projection of this record.
+    /// Encodes the local operator record for delivery without a telemetry projection.
     #[must_use]
     #[expect(clippy::too_many_lines, reason = "one match owns the Local templates")]
     pub fn render(&self) -> LocalRecord {
@@ -649,6 +654,9 @@ impl LocalReport {
                 let _ = write!(out, "{prefix}: class={}", class.as_str());
                 if let Some(errno) = errno { let _ = write!(out, " errno={errno}"); }
                 out.push_str("; the crash guard may remain, and the next open may report an unclean exit that never happened.");
+            }
+            Report::CacheDrainTimeout => {
+                out.push_str("mount session shutdown: warning: cache operations did not drain before the timeout");
             }
             Report::Conflict(status) => {
                 out.push_str("gran mount: conflict path=\"");
