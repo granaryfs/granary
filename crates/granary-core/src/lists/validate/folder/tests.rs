@@ -21,7 +21,11 @@ const PROFILE: FolderProfile = FolderProfile::WORKING;
 
 /// Stores a part encoded under the selected profile and returns its addressed summary.
 #[track_caller]
-fn put(profile: FolderProfile, parts: &mut Parts, part: &FolderPart) -> FolderChild {
+pub(in crate::lists::validate) fn put(
+    profile: FolderProfile,
+    parts: &mut Parts,
+    part: &FolderPart,
+) -> FolderChild {
     let (bytes, totals) = part.encode_with_totals(profile).unwrap();
     let id = GrainId::of(&bytes);
     parts.insert(id, bytes);
@@ -37,7 +41,7 @@ fn put(profile: FolderProfile, parts: &mut Parts, part: &FolderPart) -> FolderCh
 }
 
 /// Builds a real list and collects all its emitted parts.
-fn build(
+pub(in crate::lists::validate) fn build(
     profile: FolderProfile,
     rows: impl IntoIterator<Item = FolderEntry>,
 ) -> (FolderContent, Parts) {
@@ -64,7 +68,7 @@ fn fetch<'a>(
 }
 
 /// Names the rehashed upper part as the root of a list.
-fn upper(
+pub(in crate::lists::validate) fn upper(
     profile: FolderProfile,
     parts: &mut Parts,
     height: u8,
@@ -79,7 +83,10 @@ fn upper(
 }
 
 /// Places natural cuts every 25 rows at each controlled height.
-fn natural_rows(count: usize, height: u8) -> impl Iterator<Item = FolderEntry> {
+pub(in crate::lists::validate) fn natural_rows(
+    count: usize,
+    height: u8,
+) -> impl Iterator<Item = FolderEntry> {
     (0..count).map(move |i| {
         entry(
             name(i * 2, 17, |n| {
@@ -367,18 +374,31 @@ fn folder_validation_checks_root_before_fetching() {
     }
 }
 
+/// Builds the opaque entry used to exercise each operation bit.
+pub(in crate::lists::validate) fn extension(flags: u8) -> FolderEntryKind {
+    FolderEntryKind::Unknown {
+        tag: 0x80,
+        grammar: 8,
+        flags,
+        payload: vec![0xff, 0],
+    }
+}
+
+/// Changes the flags of the fixture extension at the end of a leaf.
+#[track_caller]
+pub(in crate::lists::validate) fn set_extension_flags(bytes: &mut [u8], flags: u8) {
+    let flags_at = bytes.len() - 11;
+    assert_eq!(bytes[flags_at - 1..=flags_at], [8, 0]);
+    bytes[flags_at] = flags;
+}
+
 /// Checks operation bits in a root leaf and in a later leaf.
 #[test]
 fn folder_proof_binds_each_operation_bit() {
     for count in [1, 26] {
         let mut rows: Vec<_> = natural_rows(count, 1).collect();
         let row = rows.last_mut().unwrap();
-        row.kind = FolderEntryKind::Unknown {
-            tag: 0x80,
-            grammar: 8,
-            flags: 0,
-            payload: vec![0xff, 0],
-        };
+        row.kind = extension(0);
         let name = row.name.clone();
         let (content, original_parts) = build(PROFILE, rows);
         let FolderContent::List(root) = content else {
@@ -400,9 +420,7 @@ fn folder_proof_binds_each_operation_bit() {
         for flags in [0, 1, 2, 4] {
             let mut parts = original_parts.clone();
             let mut bytes = parts.remove(&leaf_id).unwrap();
-            let flags_at = bytes.len() - 11;
-            assert_eq!(bytes[flags_at - 1..=flags_at], [8, 0]);
-            bytes[flags_at] = flags;
+            set_extension_flags(&mut bytes, flags);
             let id = GrainId::of(&bytes);
             parts.insert(id, bytes);
             let content = if let Some(mut rows) = children.clone() {
@@ -446,15 +464,7 @@ fn folder_proof_binds_each_operation_bit() {
                         .next()
                         .unwrap()
                         .unwrap();
-                    assert_eq!(
-                        got.entry.kind,
-                        FolderEntryKind::Unknown {
-                            tag: 0x80,
-                            grammar: 8,
-                            flags,
-                            payload: vec![0xff, 0]
-                        }
-                    );
+                    assert_eq!(got.entry.kind, extension(flags));
                     assert_eq!(
                         lookup(&checked, &name, fetch(PROFILE, &parts)).unwrap(),
                         Some(got)
@@ -620,8 +630,9 @@ fn folder_validation_checks_row_cuts_for_both_profiles() {
     }
 }
 
-#[test]
-fn folder_validation_checks_next_separator_width_for_a_byte_cut() {
+/// Builds a valid height-two list and a variant cut early before a short separator.
+pub(in crate::lists::validate) fn short_separator_byte_cut() -> (FolderContent, FolderContent, Parts)
+{
     let rows = (0..=410 * 25).map(|i| {
         let width = if i % 25 == 0 && i != 409 * 25 {
             255
@@ -681,6 +692,13 @@ fn folder_validation_checks_next_separator_width_for_a_byte_cut() {
         },
     );
     let bad = upper(PROFILE, &mut parts, 2, vec![a, b]);
+    (content, bad, parts)
+}
+
+/// Checks that the actual separator width determines the upper byte cut.
+#[test]
+fn folder_validation_checks_next_separator_width_for_a_byte_cut() {
+    let (content, bad, parts) = short_separator_byte_cut();
     let result = validate_folder(bad, PROFILE, Read, fetch(PROFILE, &parts));
     assert!(
         matches!(
