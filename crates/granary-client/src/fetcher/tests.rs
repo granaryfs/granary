@@ -24,6 +24,38 @@ use crate::overlay_test_support::{ScratchDir, fresh_cache};
 
 mod busy;
 
+/// The miss can outlive both borrows and complete without another lookup.
+#[tokio::test]
+async fn a_probed_miss_owns_the_want_and_completes_once() {
+    let scratch = ScratchDir::new();
+    let mut cache = fresh_cache(&scratch);
+    let seam = CountingSeam::default();
+    let mut state = FetchState::new().unwrap();
+    let bytes = b"owned miss";
+    let id = GrainId::of(bytes);
+    seam.seed_meta("test", id, bytes.to_vec());
+    let CacheProbe::Miss(miss) = Fetcher::new(&seam, &mut state).probe_one(
+        Some(&mut cache),
+        Want::Meta {
+            volume: "test".into(),
+            id,
+        },
+    ) else {
+        panic!("expected a cache miss");
+    };
+    assert_eq!(seam.meta_call_count("test", &id), 0);
+    cache.insert(&id, bytes);
+    let (delivery, origin) = Fetcher::new(&seam, &mut state)
+        .fetch_one(Some(&mut cache), miss)
+        .await;
+    assert_eq!(delivery.unwrap().unwrap(), bytes);
+    assert!(matches!(origin, Origin::Server(_)));
+    assert_eq!(seam.meta_call_count("test", &id), 1);
+    assert_eq!(state.counters.wants_meta, 1);
+    assert_eq!(state.counters.cache_hits, 0);
+    assert_eq!(state.counters.cache_misses, 1);
+}
+
 // ---------------------------------------------------------- fixtures
 
 /// The third element is `payload`'s own length — the declared

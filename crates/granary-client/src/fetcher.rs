@@ -597,9 +597,8 @@ fn verify_frame(
 /// is what makes that charge a TRUE bound on what a caller can ever
 /// hold, not merely what a manifest claims. `cache.insert` skipping
 /// a full or degraded cache is the cache's own business, not this
-/// function's; a cache HIT never reaches here at all — it is served,
-/// and checked against its declaration, by `deliver_cache_hit`
-/// inside [`Fetcher::fetch_streaming`]'s admission loop.
+/// function's. `deliver_cache_hit` serves cache hits and checks them
+/// against the same declaration before delivery.
 fn finish(
     want: &Want,
     result: Result<Vec<u8>, RootStoreError>,
@@ -731,7 +730,7 @@ fn over_declared(want: &Want, got: usize) -> Option<(u32, usize)> {
     }
 }
 
-/// What the cache-hit branch of [`Fetcher::stream`] decided.
+/// What the cache-hit branch of [`Fetcher::stream_admitted`] decided.
 enum CacheHit {
     /// Nothing cached under this id — the want goes to the wire.
     Miss,
@@ -740,6 +739,19 @@ enum CacheHit {
     /// The byte gate is full and something is in flight — put the want
     /// back at the front of the queue and stop admitting this pass.
     Defer,
+}
+
+/// An admitted want whose local lookup is complete.
+#[derive(Debug)]
+pub(crate) struct CacheMiss(Want);
+
+/// The local result of probing one want.
+#[derive(Debug)]
+pub(crate) enum CacheProbe {
+    /// A cache delivery or an admission refusal.
+    Complete(Option<Result<Vec<u8>, FetchError>>),
+    /// An owned want ready for the wire.
+    Miss(CacheMiss),
 }
 
 #[derive(Clone, Copy)]
@@ -1008,7 +1020,7 @@ pub(crate) enum Origin {
     Server(Option<InsertOutcome>),
 }
 
-/// `fetch` and `fetch_one` release each charged success in full, including
+/// Single-want and batch collectors release each charged success in full, including
 /// cache hits. Under [`Fetcher::fetch_streaming`]'s accounting contract the
 /// engine releases a failed want's charge itself. Neither collector holds
 /// earlier charges to flush on a failure or an uncharged refusal.
@@ -1271,50 +1283,106 @@ impl<'r, R: BinStore> Fetcher<'r, R> {
         self.stream(cache, wants, on_complete, |_| {}).await
     }
 
-    /// A single want scopes the [`Origin`] to this delivery. A refused want or
-    /// failed verification counts as [`Origin::Cache`]: it brought no content
-    /// from the server.
+    /// Applies the admission gates and probes the disk cache for one want.
+    /// A fresh miss counts the want here. It counts as a cache miss only
+    /// when `fetch_one` admits it to a wire slot.
+    /// Pair recovery has already probed the caches and counted both wants.
+    pub(crate) fn probe_one(&mut self, cache: Option<&mut Cache>, want: Want) -> CacheProbe {
+        let fresh = self.pair_deadline.is_none();
+        let counters = &mut self.state.counters;
+        let mut delivery = None;
+        let mut capture = |_, outcome, charged| {
+            let released = immediate_release(&outcome, charged);
+            delivery = Some(outcome);
+            released
+        };
+        let Ok(mut queue) = admit_or_refuse(
+            [Ok::<_, std::convert::Infallible>(want)],
+            &mut capture,
+            fresh.then_some(&mut *counters),
+        );
+        let observation = CacheObservation::new(self.state.metrics.as_ref(), self.state.phase);
+        if let Some(want) = queue.pop_front()
+            && let CacheHit::Miss = deliver_cache_hit(
+                if fresh { cache } else { None },
+                &want,
+                &mut 0,
+                true,
+                &mut capture,
+                counters,
+                observation,
+            )
+        {
+            return CacheProbe::Miss(CacheMiss(want));
+        }
+        CacheProbe::Complete(delivery)
+    }
+
+    /// Fetches an admitted miss, verifying its bytes and enforcing the declared
+    /// size bound. The caller checks the exact grain length. A failed read or
+    /// verification returns `Origin::Cache` because no server bytes were delivered.
+    ///
+    /// # Cancellation safety
+    ///
+    /// Dropping the future drops the request slot. Completed inserts and
+    /// observations remain recorded.
     pub(crate) async fn fetch_one(
         &mut self,
         cache: Option<&mut Cache>,
-        want: Want,
+        CacheMiss(want): CacheMiss,
     ) -> (Option<Result<Vec<u8>, FetchError>>, Origin) {
         let mut delivery = None;
         let mut origin = Origin::Cache;
-        let Ok(()) = self
-            .stream(
-                cache,
-                [Ok::<_, std::convert::Infallible>(want)],
-                |_, outcome, charged| {
-                    let released = immediate_release(&outcome, charged);
-                    delivery = Some(outcome);
-                    released
-                },
-                |insert| origin = Origin::Server(insert),
-            )
-            .await;
+        self.stream_admitted(
+            cache,
+            VecDeque::from([want]),
+            false,
+            |_, outcome, charged| {
+                let released = immediate_release(&outcome, charged);
+                delivery = Some(outcome);
+                released
+            },
+            |insert| origin = Origin::Server(insert),
+        )
+        .await;
         (delivery, origin)
     }
 
+    /// Admits a batch before driving its cache and wire reads.
     async fn stream<E>(
         &mut self,
-        mut cache: Option<&mut Cache>,
+        cache: Option<&mut Cache>,
         wants: impl IntoIterator<Item = Result<Want, E>>,
         mut on_complete: impl FnMut(GrainId, Result<Vec<u8>, FetchError>, bool) -> u64,
-        mut from_server: impl FnMut(Option<InsertOutcome>),
+        from_server: impl FnMut(Option<InsertOutcome>),
     ) -> Result<(), E> {
-        // Hoisted ABOVE `admit_or_refuse` because the want counters are
-        // taken there — at the queue, after dedup and both refusal gates.
-        // Disjoint field borrow, alongside `window` and `codec` below.
-        let observation = CacheObservation::new(self.state.metrics.as_ref(), self.state.phase);
-        let counters = &mut self.state.counters;
         // `&mut on_complete`, not a forwarding closure: `&mut F` is itself
         // `FnMut`, so the reborrow leaves `on_complete` usable below and
         // clippy's `redundant_closure` has nothing to object to. (CI denies
         // warnings, so the closure form fails the lint lane outright.)
         let fresh = self.pair_deadline.is_none();
-        let mut queue = admit_or_refuse(wants, &mut on_complete, fresh.then_some(&mut *counters))?;
+        let queue = admit_or_refuse(
+            wants,
+            &mut on_complete,
+            fresh.then_some(&mut self.state.counters),
+        )?;
+        self.stream_admitted(cache, queue, fresh, on_complete, from_server)
+            .await;
+        Ok(())
+    }
 
+    /// Drives admitted wants through cache delivery or the wire, accounting for each slot.
+    async fn stream_admitted(
+        &mut self,
+        mut cache: Option<&mut Cache>,
+        mut queue: VecDeque<Want>,
+        probe_cache: bool,
+        mut on_complete: impl FnMut(GrainId, Result<Vec<u8>, FetchError>, bool) -> u64,
+        mut from_server: impl FnMut(Option<InsertOutcome>),
+    ) {
+        let observation = CacheObservation::new(self.state.metrics.as_ref(), self.state.phase);
+        let counters = &mut self.state.counters;
+        let fresh = self.pair_deadline.is_none();
         let window = &mut self.state.window;
         // The instrument lives on the STATE because a mount holds one
         // across FUSE callbacks, and a peak that resets per call would
@@ -1391,9 +1459,9 @@ impl<'r, R: BinStore> Fetcher<'r, R> {
                     // empty ∧ no admission never occurs again. A future
                     // edit that re-queues a refused want instead of
                     // finishing it is the one that would break this.
-                    // A cold pair has already completed its cache lookups.
+                    // A probed miss or cold pair has completed its cache lookups.
                     match deliver_cache_hit(
-                        if fresh { cache.as_deref_mut() } else { None },
+                        cache.as_deref_mut().filter(|_| probe_cache),
                         &want,
                         &mut in_flight_bytes,
                         in_flight.is_empty(),
@@ -1501,8 +1569,6 @@ impl<'r, R: BinStore> Fetcher<'r, R> {
             }
         })
         .await;
-
-        Ok(())
     }
 }
 
