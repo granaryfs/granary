@@ -5063,6 +5063,21 @@ fn degraded_announcement_keeps_volume_sequence_and_age_on_local_when_logging_is_
     }
 }
 
+#[test]
+fn a_typed_cutoff_allows_the_same_cache_fallback_as_backend() {
+    use granary_core::rootstore::TransportCause;
+
+    for error in [
+        RootStoreError::Transport {
+            cause: TransportCause::CutOff,
+            message: "cut".to_owned(),
+        },
+        RootStoreError::Backend("cut".to_owned()),
+    ] {
+        assert!(is_transport_down(&error), "{error:?}");
+    }
+}
+
 /// Keep the scratch directory alive until its walk cache is dropped.
 pub(super) struct WalkCache {
     pub(super) cache: Cache,

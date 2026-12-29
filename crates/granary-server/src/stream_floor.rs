@@ -329,7 +329,9 @@ impl Delayed {
                 // counting one of those as a shed would be counting the
                 // harness. The refusal REASON is asserted in its own row,
                 // by reason code, because this string cannot carry it.
-                Err(RootStoreError::Backend(text)) => {
+                Err(
+                    RootStoreError::Transport { message: text, .. } | RootStoreError::Backend(text),
+                ) => {
                     assert!(
                         text.starts_with("transport:"),
                         "a burst failure that is not a transport failure is \
@@ -710,14 +712,9 @@ async fn at_the_shipped_limit_a_fan_above_it_sheds_nothing() {
 /// zero failures alone cannot distinguish recovery from a harness that
 /// produced no refused streams.
 ///
-/// **Why the client here is `HttpStore` and not something that would surface
-/// the reason.** `HttpStore` hands back a rendered
-/// [`RootStoreError::Backend`] string and never a typed `h2::Reason`
-/// (`granary-client/src/http_store.rs::transport_failure`), so no reason code
-/// survives AS A REASON to be asserted on — the most a row here could do is
-/// match on prose. That loss of typed errors is why the
-/// reason is a separate row with a separate client. This row measures
-/// the retry count through the client that ships.
+/// This row measures the retry count through the shipping client, which
+/// exposes no typed `h2::Reason`. A separate row uses a client that exposes
+/// the refusal reason itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn below_the_floor_the_shipped_client_sheds_the_optimistic_excess() {
     let expected = predicted_shed(FAN, BELOW_FLOOR);

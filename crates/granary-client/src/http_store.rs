@@ -29,11 +29,12 @@
 //! **The error type is [`RootStoreError`], reused rather than mirrored.**
 //! The seams return it, the shared conformance bodies assert its variants,
 //! and a parallel enum would split the surface at the one boundary that
-//! must not lose information. TLS and transport failures are
-//! `Backend`; responses the client refuses, such as a body over its cap or
+//! must not lose information. Proven connection failures are `Transport`.
+//! Pin refusals are `PeerRefused`, and unclassified failures are `Backend`.
+//! Responses the client refuses, such as a body over its cap or
 //! an extent the request could not have produced, are `RefusedResponse`.
-//! A transport failure invites a retry while a response that violates its own extent
-//! will violate it again. Construction is the exception, and gets
+//! The resend policy uses the outcome of the wire attempt independently of
+//! the reported store error. Construction is separate and gets
 //! [`HttpStoreError`]: nothing has been asked of a store yet.
 
 use std::future::Future;
@@ -53,7 +54,9 @@ use granary_core::rootstore::{
     HintRead, HintToken, RefusalKind, RootStore, RootStoreError, SEQ_KEY_DIGITS, filter_above,
     format_hint_body, parse_hint_body,
 };
-use granary_net::pin::{PinSetError, PinnedServerVerifier, SpkiPin};
+use granary_net::pin::{
+    PinSetError, PinnedServerVerifier, SpkiPin, is_pin_rejection, is_tls_error,
+};
 use granary_net::tls::client_tls_config;
 use granary_store::bounds::{META_MAX_BYTES, ROOT_MAX_BYTES};
 use http_body_util::{BodyExt, Full};
@@ -515,7 +518,10 @@ mod target {
 
 use self::extent::RequestedExtent;
 use self::silence::{RequestSilence, ResponseBody, SilenceConnector};
+
+mod transport;
 use self::target::Target;
+use self::transport::{NameResolver, store_failure};
 
 /// The client's own process-wide response-byte counter — bytes
 /// COUNTED as they are framed off a response body, in
@@ -675,10 +681,14 @@ impl crate::MountMetrics for HttpStore {
     }
 }
 
-/// Builds the TCP connector that every [`HttpStore`] connection uses, with
-/// its connect timeout and keep-alive.
+/// Builds a TCP connector with the socket settings used by [`HttpStore`].
 #[must_use]
 pub fn tcp_connector() -> HttpConnector {
+    configure_tcp_connector(HttpConnector::new())
+}
+
+/// Applies the store's socket policy regardless of the connector's resolver.
+fn configure_tcp_connector<R>(mut http: HttpConnector<R>) -> HttpConnector<R> {
     // Three of the lines below are obligatory rather than optional.
     // `set_connect_timeout` is the reason this code owns the connector:
     // `HttpsConnectorBuilder::build` makes its own and gives no way to
@@ -716,7 +726,6 @@ pub fn tcp_connector() -> HttpConnector {
     // deadline. Demonstrated both ways on aarch64 Linux: all three
     // FAIL with this line removed and PASS with it present, on the
     // same commit and the same container.
-    let mut http = HttpConnector::new();
     http.enforce_http(false);
     http.set_connect_timeout(Some(CONNECT_TIMEOUT));
     http.set_nodelay(true);
@@ -856,13 +865,14 @@ impl HttpStore {
         // `wrap_connector` and not `build()`, for one reason: `build()`
         // constructs `HttpConnector::new()` internally and there is no
         // way to reach it afterwards, so a connect clock can only be set
-        // on a connector this code owns: `tcp_connector`.
+        // on a connector this code owns.
+        let tcp = configure_tcp_connector(HttpConnector::new_with_resolver(NameResolver::new()));
         let connector = HttpsConnectorBuilder::new()
             .with_tls_config(tls)
             .https_only()
             .enable_http1()
             .enable_http2()
-            .wrap_connector(SilenceConnector(tcp_connector()));
+            .wrap_connector(SilenceConnector(tcp));
         let client = Self::build_client(connector.clone());
         // Read the network identity once. Not stored: a cache is the Phase-2 mechanism
         // this deliberately does not build.
@@ -1088,7 +1098,7 @@ impl HttpStore {
                 let class = retry::classify_lib_error(&first_err);
                 let should_retry = policy.permits(class);
                 if !should_retry {
-                    return Err(self.transport_failure(&first_err));
+                    return Err(self.transport_failure(&first_err, false));
                 }
                 // Retain the seam and retry class; provider error chains stay local.
                 let retry = crate::observe::OperatorDiagnostic::seam_attempt_failed_retrying_once(
@@ -1105,15 +1115,21 @@ impl HttpStore {
                             crate::observe::WireRetryClass::NotRetryable
                         }
                     },
-                    if granary_net::pin::is_pin_rejection(&first_err) {
+                    if is_pin_rejection(&first_err) {
                         crate::FailureClass::Refused
                     } else {
                         crate::FailureClass::Unavailable
                     },
                 );
-                self.request_attempt(retry_req, Some(retry))
-                    .await
-                    .map_err(|second_err| self.transport_failure(&second_err))
+                match self.request_attempt(retry_req, Some(retry)).await {
+                    Ok(mut response) => {
+                        response.body_mut().prior_tls_error = is_tls_error(&first_err);
+                        Ok(response)
+                    }
+                    Err(second_err) => {
+                        Err(self.transport_failure(&second_err, is_tls_error(&first_err)))
+                    }
+                }
             }
         }
     }
@@ -1125,64 +1141,27 @@ impl HttpStore {
         self.pin_rejected.load(Ordering::Relaxed)
     }
 
-    /// One hyper connect/send failure, rendered for a person.
+    /// Preserves a connect or send failure's evidence and renders the last attempt.
     ///
-    /// **The bug this replaces was `format!("transport: {e}")`.** `{e}`
-    /// renders only the OUTER `Display`, and every failure this client
-    /// can suffer on the way to a byte — a refused connection, a DNS
-    /// miss, a TLS version mismatch, a wrong SPKI pin — arrives wearing
-    /// the same four words, `client error (Connect)`. Nothing was
-    /// swallowed by rustls or by hyper: the reason is on the `source()`
-    /// chain and this function was throwing it away. The observed
-    /// result — `gran cat: remote: object store: transport: client error
-    /// (Connect)` for a wrong pin, from which an operator can learn
-    /// nothing at all.
-    ///
-    /// **The failure itself is untouched.** A pin miss fails the
-    /// handshake closed, as pin authentication requires, and nothing here
-    /// runs before that decision or changes it. Only the rendering moved.
-    ///
-    /// The pin sentence is added on a TYPED test and never on the
-    /// status: see [`granary_net::pin::is_pin_rejection`] for why that
-    /// answer is definite, and for the seven-class list that makes
-    /// guessing from `is_connect()` worse than saying nothing. The type of the
-    /// error carries the same answer, so this call's caller has it without a
-    /// look at what other calls of the store did meanwhile.
-    ///
-    /// **It names the pin VALUE and never where the pin came from.**
-    /// A message ending `GRANARY_TLS_PINS holds …` would be false for
-    /// `gran cat`: that command does
-    /// not read that variable — `parse_cat` refuses to, and says so —
-    /// and `--pin` overrides it on the publish route, so an operator who
-    /// typed the flag would be pointed at an unset or stale variable and
-    /// told it was the source of the pin that had just failed — the
-    /// same diagnostic misdirection the pin diagnosis exists to
-    /// remove. [`HttpStore::new`] receives a `Vec<SpkiPin>` and is told
-    /// nothing about its origin; `main.rs` knows the origin and already
-    /// hedges as `--pin (or GRANARY_TLS_PINS)` wherever it speaks about
-    /// one. The layer that has the fact is the layer that states it.
-    ///
-    /// **The rendered text is NOT clipped, and the asymmetry with
-    /// `granary-server`'s `handlers::STORE_DETAIL_MAX` is deliberate.**
-    /// That clip exists because a store's error can embed an endpoint's
-    /// whole response body and lands in a queue bounded in LINES. Every
-    /// link here is a connect-phase failure — hyper's fixed strings, the
-    /// platform's `strerror`, rustls's closed enum — none of which
-    /// carries a peer-supplied body, no response has been read yet, and
-    /// the destination is one message a person reads once rather than a
-    /// per-request log line. [`CHAIN_MAX`] is the bound that matters on
-    /// this path, and it bounds the LINKS.
-    fn transport_failure(&self, error: &(dyn std::error::Error + 'static)) -> RootStoreError {
+    /// The typed pin check appends the configured pin values to a final
+    /// pin refusal. A refusal on the first attempt only constrains how a
+    /// failed resend is classified. The last attempt's bounded error chain
+    /// still supplies the diagnostic.
+    fn transport_failure(
+        &self,
+        error: &(dyn std::error::Error + 'static),
+        prior_tls_error: bool,
+    ) -> RootStoreError {
         use core::fmt::Write as _;
 
         let mut text = String::from("transport: ");
         render_chain_into(&mut text, error);
-        if granary_net::pin::is_pin_rejection(error) {
+        if is_pin_rejection(error) {
             self.pin_rejected.store(true, Ordering::Relaxed);
             let _ = write!(text, " — pin mismatch: {}", self.rendered_pins());
             return RootStoreError::PeerRefused(text);
         }
-        RootStoreError::Backend(text)
+        store_failure(error, text, prior_tls_error)
     }
 
     /// What this client was configured to accept, in §9a's spelling —
@@ -1250,7 +1229,7 @@ impl HttpStore {
     ) -> Result<Option<Vec<u8>>, RootStoreError>
     where
         B: hyper::body::Body<Data = Bytes> + Unpin,
-        B::Error: std::fmt::Display,
+        B::Error: std::error::Error + 'static,
     {
         read_capped(body, cap, &self.wire, self.metrics.as_ref()).await
     }
@@ -1684,7 +1663,7 @@ async fn read_capped<B>(
 ) -> Result<Option<Vec<u8>>, RootStoreError>
 where
     B: hyper::body::Body<Data = Bytes> + Unpin,
-    B::Error: std::fmt::Display,
+    B::Error: std::error::Error + 'static,
 {
     // Real encoders normally emit no empty DATA frames, while HTTP permits
     // them. Keep three orders of magnitude of tolerance without allowing
@@ -1697,7 +1676,7 @@ where
     let mut empty_data_frames: usize = 0;
     let mut saw_trailers = false;
     while let Some(frame) = body.frame().await {
-        let frame = frame.map_err(|e| RootStoreError::Backend(format!("response body: {e}")))?;
+        let frame = frame.map_err(|e| store_failure(&e, format!("response body: {e}"), false))?;
         // http-body 1.x: `into_data` hands the frame BACK when it is not a
         // data frame (trailers), rather than panicking or yielding empty.
         let data = match frame.into_data() {
@@ -1752,6 +1731,33 @@ where
         out.extend_from_slice(&data);
     }
     Ok(Some(out))
+}
+
+/// Reads the root on success or decides its error from the response headers.
+///
+/// # Cancellation safety
+/// Cancellation drops the unread body. Already received frames remain counted.
+async fn read_root_response(
+    store: &HttpStore,
+    resp: Response<ResponseBody>,
+) -> Result<Option<Vec<u8>>, RootStoreError> {
+    match resp.status() {
+        StatusCode::OK => Ok(Some(
+            read_bounded(
+                resp.into_body(),
+                ROOT_MAX_BYTES,
+                "GET root",
+                &store.wire,
+                store.metrics.as_ref(),
+            )
+            .await?,
+        )),
+        // The `404` is the cheap negative a forward probe asks
+        // for — but ONLY when a GranaryFS application layer
+        // generated it.
+        StatusCode::NOT_FOUND if is_not_found(&resp) => Ok(None),
+        other => Err(unmapped("GET root", other)),
+    }
 }
 
 /// Read a body that must fit `cap`, refusing the response if it does not.
@@ -2075,23 +2081,7 @@ impl RootStore for HttpStore {
         under_seam_deadline("GET root", ROOT_MAX_BYTES, async {
             let url = self.volume_url(volume, &format!("/root/{}", format_hint_body(seq)))?;
             let resp = self.get(url, "GET root", RetryPolicy::Idempotent).await?;
-            match resp.status() {
-                StatusCode::OK => Ok(Some(
-                    read_bounded(
-                        resp.into_body(),
-                        ROOT_MAX_BYTES,
-                        "GET root",
-                        &self.wire,
-                        self.metrics.as_ref(),
-                    )
-                    .await?,
-                )),
-                // The `404` is the cheap negative a forward probe asks
-                // for — but ONLY when a GranaryFS application layer
-                // generated it.
-                StatusCode::NOT_FOUND if is_not_found(&resp) => Ok(None),
-                other => Err(unmapped("GET root", other)),
-            }
+            read_root_response(self, resp).await
         })
         .await
     }

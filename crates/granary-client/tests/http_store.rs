@@ -51,7 +51,9 @@ use granary_core::binstore::BinStore;
 use granary_core::hash::{DIGEST_LEN, GrainId};
 use granary_core::identity::WriterIdentity;
 use granary_core::root::{self, RootDoc, RootSig, Timestamp, VolumeName};
-use granary_core::rootstore::{HintRead, HintToken, RefusalKind, RootStore, RootStoreError};
+use granary_core::rootstore::{
+    HintRead, HintToken, RefusalKind, RootStore, RootStoreError, TransportCause,
+};
 use granary_core::thresh::CHUNKER_SPEC;
 use granary_net::alpn::{ALPN_H2, ALPN_HTTP11};
 use granary_net::pin::{SpkiPin, spki_digest};
@@ -65,7 +67,7 @@ use hyper::{HeaderMap, Method, Request, Response, StatusCode, Version};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-use tokio::io::AsyncReadExt as _;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsAcceptor;
@@ -315,16 +317,7 @@ impl Stub {
 
 /// Start a stub serving `alpn`, answering every request with `answer`.
 async fn stub_with_alpn(alpn: &[&[u8]], answer: Answer) -> Stub {
-    let party = mint();
-    let pin = party.pin();
-    let mut tls = server_tls_config(vec![party.cert.clone()], party.key(), ClientAuth::None)
-        .unwrap_or_else(|e| panic!("server tls: {e}"));
-    tls.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
-    let acceptor = TlsAcceptor::from(Arc::new(tls));
-
-    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
-        .await
-        .unwrap_or_else(|e| panic!("bind: {e}"));
+    let (listener, acceptor, pin) = tls_listener(alpn).await;
     let addr = listener
         .local_addr()
         .unwrap_or_else(|e| panic!("local_addr: {e}"));
@@ -950,9 +943,18 @@ async fn a_dead_port_does_not_blame_the_pin() {
         .get_root(VOLUME, 1)
         .await
         .expect_err("nothing is listening on that port");
-    let RootStoreError::Backend(text) = &err else {
-        panic!("a refused connection is a transport failure, got {err:?}");
-    };
+    assert!(
+        matches!(
+            err,
+            RootStoreError::Transport {
+                cause: TransportCause::ConnectionRefused,
+                ..
+            }
+        ),
+        "a refused connection is a typed transport failure, got {err:?}"
+    );
+    let rendered = err.to_string();
+    let text = rendered.strip_prefix("store: ").unwrap();
     assert!(
         !text.contains(&granary_net::config::render_tls_pin(&pin)),
         "a refused CONNECTION is not a pin miss and must not name a pin: {text:?}"
@@ -970,8 +972,7 @@ async fn a_dead_port_does_not_blame_the_pin() {
         "the outer hyper Display is still first: {text:?}"
     );
     assert_ne!(
-        text.as_str(),
-        "transport: client error (Connect)",
+        text, "transport: client error (Connect)",
         "and the source chain BELOW it is rendered rather than discarded — this is the bare \
          generic string, and a message that only added a pin sentence would leave it here"
     );
@@ -2777,16 +2778,18 @@ impl H2Stub {
     }
 }
 
-/// TLS + TCP bootstrap shared by every raw-h2 stub below — the same
-/// minted certificate and `server_tls_config` [`stub_with_alpn`] uses,
-/// restricted to the `h2` ALPN token alone: these rows are about h2
-/// framing, so there is nothing to prove by also offering HTTP/1.1.
+/// Opens the loopback listener for the raw HTTP/2 stubs.
 async fn h2_only_listener() -> (TcpListener, TlsAcceptor, SpkiPin) {
+    tls_listener(&[ALPN_H2]).await
+}
+
+/// Opens a loopback TLS listener with the requested ALPN list.
+async fn tls_listener(alpn: &[&[u8]]) -> (TcpListener, TlsAcceptor, SpkiPin) {
     let party = mint();
     let pin = party.pin();
     let mut tls = server_tls_config(vec![party.cert.clone()], party.key(), ClientAuth::None)
         .unwrap_or_else(|e| panic!("server tls: {e}"));
-    tls.alpn_protocols = vec![ALPN_H2.to_vec()];
+    tls.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
     let acceptor = TlsAcceptor::from(Arc::new(tls));
     let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .await
@@ -5727,5 +5730,146 @@ async fn user_operations_send_their_logged_correlation_id_on_every_http_request(
         ),
         (false, true),
         "a construction polled under another subscriber: {moved:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_pin_refusal_keeps_a_cut_retry_connection_unclassified() {
+    let (listener, acceptor, _) = h2_only_listener().await;
+    let addr = listener.local_addr().unwrap();
+    let _accepting = spawn_accepting(move |accept_error| async move {
+        let socket = accept(&listener, &accept_error).await;
+        assert!(
+            acceptor.accept(socket).await.is_err(),
+            "first dial should refuse the pin"
+        );
+        let mut socket = accept(&listener, &accept_error).await;
+        let mut byte = [0_u8; 1];
+        assert_eq!(
+            socket
+                .read(&mut byte)
+                .await
+                .unwrap_or_else(|e| panic!("{e}")),
+            1
+        );
+        // The second TCP connection ends while the client awaits TLS.
+    });
+    let store = HttpStore::new(&base_url(addr), vec![mint().pin()], &AmbientNetwork).unwrap();
+    let err = guarded(store.get_root(VOLUME, 1)).await.unwrap_err();
+    assert!(matches!(err, RootStoreError::Backend(_)), "{err:?}");
+}
+
+const CUT_HTTP1_BODY: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nx";
+
+/// Serves literal HTTP/1 response bytes, optionally after a dial to an unpinned identity.
+async fn get_root_from_raw_http1(
+    response: &'static [u8],
+    unpinned: Option<(TlsAcceptor, SpkiPin)>,
+) -> Result<Option<Vec<u8>>, RootStoreError> {
+    let (listener, acceptor, pin) = tls_listener(&[ALPN_HTTP11]).await;
+    let addr = listener.local_addr().unwrap_or_else(|e| panic!("{e}"));
+    let _accepting = spawn_accepting(move |accept_error| async move {
+        if let Some((unpinned_acceptor, unpinned_pin)) = unpinned {
+            assert_ne!(pin, unpinned_pin);
+            let socket = accept(&listener, &accept_error).await;
+            assert!(
+                unpinned_acceptor.accept(socket).await.is_err(),
+                "first dial should refuse the pin"
+            );
+        }
+        let socket = accept(&listener, &accept_error).await;
+        let mut tls = acceptor
+            .accept(socket)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        // Consume the whole head so closing with unread request bytes cannot reset the socket.
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") && head.len() < 64 * 1024 {
+            head.push(tls.read_u8().await.unwrap_or_else(|e| panic!("{e}")));
+        }
+        assert!(head.ends_with(b"\r\n\r\n"), "unterminated request head");
+        assert!(head.starts_with(b"GET "));
+        tls.write_all(response)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        // The client may drop an error response as soon as it has the status.
+        let _ = tls.shutdown().await;
+    });
+    let store = HttpStore::new(&base_url(addr), vec![pin], &AmbientNetwork)
+        .unwrap_or_else(|e| panic!("{e}"));
+    guarded(store.get_root(VOLUME, 1)).await
+}
+
+#[tokio::test]
+async fn a_pin_refusal_keeps_a_cut_retry_body_unclassified() {
+    let unpinned = granary_net::http_fixture::serving_key();
+    let err = get_root_from_raw_http1(CUT_HTTP1_BODY, Some(unpinned))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, RootStoreError::Backend(text) if text.starts_with("response body: ")),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_cut_http1_header_or_body_has_a_typed_cause() {
+    let mut failures = Vec::new();
+    for response in [&b"HTTP/1.1 200 OK\r\nContent-Len"[..], CUT_HTTP1_BODY] {
+        let err = get_root_from_raw_http1(response, None).await.unwrap_err();
+        if !matches!(
+            err,
+            RootStoreError::Transport {
+                cause: TransportCause::CutOff,
+                ..
+            }
+        ) {
+            failures.push(format!(
+                "expected a typed cutoff for {response:?}, got {err:?}"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[tokio::test]
+async fn malformed_http1_framing_stays_backend() {
+    let err = get_root_from_raw_http1(
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nZ\r\n",
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err, RootStoreError::Backend(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn a_received_http_error_status_decides_with_a_cut_body() {
+    let unavailable = get_root_from_raw_http1(
+        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 5\r\n\r\nx",
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        unavailable,
+        RootStoreError::Unavailable {
+            operation: "GET root",
+            status: 503
+        }
+    );
+    let unexpected = get_root_from_raw_http1(
+        b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 5\r\n\r\nx",
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        unexpected,
+        RootStoreError::UnexpectedStatus {
+            operation: "GET root",
+            status: 500,
+            token: None,
+        }
     );
 }

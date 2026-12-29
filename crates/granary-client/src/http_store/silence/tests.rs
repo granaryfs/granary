@@ -71,7 +71,9 @@ async fn an_answer_without_a_body_that_the_caller_keeps_does_not_count() {
     let asking = async {
         let client = Client::builder(TokioExecutor::new())
             .http2_only(true)
-            .build::<_, Empty<Bytes>>(SilenceConnector(HttpConnector::new()));
+            .build::<_, Empty<Bytes>>(SilenceConnector(HttpConnector::new_with_resolver(
+                NameResolver::new(),
+            )));
         let mut request = Request::head(format!("http://{address}/"))
             .body(Empty::new())
             .unwrap();

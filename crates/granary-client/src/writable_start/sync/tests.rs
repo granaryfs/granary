@@ -4,7 +4,7 @@
 use super::*;
 use crate::overlay_test_support::{current_thread_runtime, paused_runtime};
 use crate::test_events::Events;
-use granary_core::rootstore::filter_above;
+use granary_core::rootstore::{TransportCause, filter_above};
 use granary_fuse::{MountError as M, MountSyncError as S};
 
 mod refusal_mappings;
@@ -1994,7 +1994,7 @@ fn transport_down_classes_enter_the_state_and_answered_refusals_do_not() {
 }
 
 /// A refused TCP connect at the real `HttpStore` seam produces a
-/// `RootStoreError::Backend` that `is_transport_down` classifies as down and
+/// `RootStoreError::Transport` that `is_transport_down` classifies as down and
 /// that enters the observer's unreachable state.
 #[test]
 fn a_refused_connect_is_transport_down_at_the_http_seam() {
@@ -2002,8 +2002,14 @@ fn a_refused_connect_is_transport_down_at_the_http_seam() {
     let store = crate::overlay_test_support::unreachable_store();
     let result = runtime.block_on(store.max_seq("volume"));
     assert!(
-        matches!(result, Err(RootStoreError::Backend(_))),
-        "premise: refused connect is Backend, got {result:?}"
+        matches!(
+            result,
+            Err(RootStoreError::Transport {
+                cause: TransportCause::ConnectionRefused,
+                ..
+            })
+        ),
+        "premise: refused connect is typed, got {result:?}"
     );
     let error = result.unwrap_err();
     let down = crate::resolve::is_transport_down(&error);

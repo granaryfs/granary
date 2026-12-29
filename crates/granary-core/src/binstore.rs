@@ -96,7 +96,8 @@ pub trait BinStore: Send + Sync {
     /// owed (see the module docs).
     ///
     /// # Errors
-    /// [`RootStoreError::Backend`] on a transport or backend failure.
+    /// [`RootStoreError::Transport`] on a typed connection failure or
+    /// [`RootStoreError::Backend`] on another backend failure.
     /// An object already at the key is NOT an error (`Ok(false)`).
     fn put_bin(
         &self,
@@ -114,7 +115,8 @@ pub trait BinStore: Send + Sync {
     /// [`RootStoreError::InvalidVolume`] when `volume` is not a valid
     /// [`crate::root::VolumeName`] — checked by the implementation, per
     /// the module docs, before the name becomes a key;
-    /// [`RootStoreError::Backend`] on a transport or backend failure. An
+    /// [`RootStoreError::Transport`] on a typed connection failure or
+    /// [`RootStoreError::Backend`] on another backend failure. An
     /// object already at the key is NOT an error (`Ok(false)`).
     ///
     /// # Cancellation safety
@@ -135,7 +137,8 @@ pub trait BinStore: Send + Sync {
     /// key; [`RootStoreError::NotFound`] when no such object exists;
     /// [`RootStoreError::RefusedResponse`] if the implementation bounds
     /// what it reads and the store's answer exceeded that bound;
-    /// [`RootStoreError::Backend`] on a transport or backend failure.
+    /// [`RootStoreError::Transport`] on a typed connection failure or
+    /// [`RootStoreError::Backend`] on another backend failure.
     ///
     /// # Cancellation safety
     /// NOT cancel-safe — a dropped future abandons a partially read
@@ -179,8 +182,9 @@ pub trait BinStore: Send + Sync {
     /// implementation checks the response against the extent it asked
     /// for and the answer was not one this request could have produced;
     /// [`RootStoreError::Backend`] for a range that
-    /// starts at or past the end of the object, for `len == 0`, and on
-    /// any transport or backend failure.
+    /// starts at or past the end of the object, for `len == 0`, or on
+    /// an unclassified backend failure; [`RootStoreError::Transport`] for
+    /// a typed connection failure.
     ///
     /// # Cancellation safety
     /// NOT cancel-safe — a dropped future abandons a partially read

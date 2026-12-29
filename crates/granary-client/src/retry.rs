@@ -172,4 +172,4 @@ pub(crate) fn retry_delay_ms(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

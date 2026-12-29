@@ -615,7 +615,8 @@ fn pool_and_socket_policy_is_explicit() {
         // The store builds its client from the two functions that hold these
         // settings.
         "pooled_client_builder().build(connector)",
-        ".wrap_connector(SilenceConnector(tcp_connector()));",
+        "let tcp = configure_tcp_connector(HttpConnector::new_with_resolver(NameResolver::new()));",
+        ".wrap_connector(SilenceConnector(tcp));",
     ] {
         assert!(
             source.lines().map(str::trim).any(|line| line == setting),

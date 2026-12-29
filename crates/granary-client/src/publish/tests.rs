@@ -12,6 +12,7 @@
 //! `#[cfg(test)] mod tests;` — the sibling-directory form.
 
 use super::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::verified_grains::VerifiedGrains;
 use crate::verified_grains::fixtures::{CountingSource, build_nested_dir_tree};
@@ -881,8 +882,9 @@ async fn a_failed_probe_surfaces_probe_unresolved_with_both_errors() {
 /// A `RootStore` whose `put_root` fails immediately with a fixed error
 /// and whose `get_root` (the probe) answers a fixed result — the
 /// minimal shape that drives every one of `commit`'s settling arms
-/// directly, without a wedge or a real backend.
+/// directly, while counting calls to the probe.
 struct FixedProbe {
+    probe_calls: AtomicUsize,
     put_error: RootStoreError,
     probe_answer: Result<Option<Vec<u8>>, RootStoreError>,
 }
@@ -897,6 +899,7 @@ impl RootStore for FixedProbe {
         Err(self.put_error.clone())
     }
     async fn get_root(&self, _volume: &str, _seq: u64) -> Result<Option<Vec<u8>>, RootStoreError> {
+        self.probe_calls.fetch_add(1, Ordering::Relaxed);
         self.probe_answer.clone()
     }
     async fn read_hint(
@@ -925,6 +928,7 @@ impl RootStore for FixedProbe {
 #[tokio::test]
 async fn a_framing_refusal_from_the_probe_is_unresolved() {
     let store = FixedProbe {
+        probe_calls: AtomicUsize::new(0),
         put_error: RootStoreError::Backend("INJECTED put failure".to_owned()),
         probe_answer: Err(RootStoreError::RefusedResponse {
             reason: "response body sent more than one trailer frame".to_owned(),
@@ -955,6 +959,7 @@ async fn a_framing_refusal_from_the_probe_is_unresolved() {
 #[tokio::test]
 async fn a_no_progress_refusal_from_the_probe_is_unresolved() {
     let store = FixedProbe {
+        probe_calls: AtomicUsize::new(0),
         put_error: RootStoreError::Backend("INJECTED put failure".to_owned()),
         probe_answer: Err(RootStoreError::RefusedResponse {
             reason: "made no progress: more than 1024 zero-length chunks".to_owned(),
@@ -989,24 +994,31 @@ async fn a_no_progress_refusal_from_the_probe_is_unresolved() {
 /// same path.
 #[tokio::test]
 async fn a_non_elapsed_transport_failure_then_an_absent_probe_is_unresolved() {
-    let store = FixedProbe {
-        put_error: RootStoreError::Backend("connection reset mid-body".to_owned()),
-        probe_answer: Ok(None),
-    };
-    let prepared = a_prepared("transport-then-absent-vol", 3);
-
-    let err = commit(&store, prepared).await.err().unwrap_or_else(|| {
-        panic!("a transport failure followed by an absent probe must still be an error")
-    });
-
-    match &err {
-        PublishError::Unresolved {
-            put_error: RootStoreError::Backend(msg),
-        } => {
-            assert_eq!(msg, "connection reset mid-body");
-        }
-        other => panic!("expected Unresolved{{ put_error: Backend(..) }}, got {other}"),
+    let message = "connection reset mid-body";
+    let mut rendered = Vec::new();
+    for put_error in [
+        RootStoreError::Backend(message.to_owned()),
+        RootStoreError::Transport {
+            cause: granary_core::rootstore::TransportCause::ConnectionReset,
+            message: message.to_owned(),
+        },
+    ] {
+        let store = FixedProbe {
+            probe_calls: AtomicUsize::new(0),
+            put_error: put_error.clone(),
+            probe_answer: Ok(None),
+        };
+        let err = commit(&store, a_prepared("transport-then-absent-vol", 3))
+            .await
+            .expect_err("a transport failure followed by an absent probe must still be an error");
+        assert_eq!(store.probe_calls.load(Ordering::Relaxed), 1);
+        assert!(
+            matches!(&err, PublishError::Unresolved { put_error: actual } if *actual == put_error),
+            "got {err}"
+        );
+        rendered.push(err.to_string());
     }
+    assert_eq!(rendered[0], rendered[1]);
 }
 
 /// A TERMINAL-LOOKING put failure — `AlreadyExists`, the store's own
@@ -1021,6 +1033,7 @@ async fn a_non_elapsed_transport_failure_then_an_absent_probe_is_unresolved() {
 #[tokio::test]
 async fn a_terminal_looking_failure_then_an_absent_probe_is_still_unresolved() {
     let store = FixedProbe {
+        probe_calls: AtomicUsize::new(0),
         put_error: RootStoreError::AlreadyExists,
         probe_answer: Ok(None),
     };
@@ -1047,6 +1060,7 @@ async fn a_terminal_looking_failure_then_an_absent_probe_is_still_unresolved() {
 #[tokio::test]
 async fn an_over_cap_refusal_from_the_probe_is_still_a_lost_race() {
     let store = FixedProbe {
+        probe_calls: AtomicUsize::new(0),
         put_error: RootStoreError::AlreadyExists,
         probe_answer: Err(RootStoreError::RefusedResponse {
             reason: "root at root/v/00000000000000000002 advertises 999999 bytes, over the \

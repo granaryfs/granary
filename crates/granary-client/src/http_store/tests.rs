@@ -14,8 +14,10 @@
 use super::*;
 use crate::overlay_test_support::unreachable_store;
 use crate::test_events::Events;
+use granary_core::rootstore::TransportCause;
 use std::collections::VecDeque;
 use std::convert::Infallible;
+use std::io::{self, ErrorKind};
 use std::task::Poll;
 
 use hyper::body::Frame;
@@ -153,13 +155,13 @@ fn hint_validator_filters_malformed_persisted_tokens() {
     assert!(malformed.is_empty(), "{malformed:?}");
 }
 
-struct FramedBody {
-    frames: VecDeque<Result<Frame<Bytes>, Infallible>>,
+struct FramedBody<E = Infallible> {
+    frames: VecDeque<Result<Frame<Bytes>, E>>,
 }
 
-impl hyper::body::Body for FramedBody {
+impl<E: Unpin> hyper::body::Body for FramedBody<E> {
     type Data = Bytes;
-    type Error = Infallible;
+    type Error = E;
 
     fn poll_frame(
         mut self: std::pin::Pin<&mut Self>,
@@ -176,8 +178,7 @@ fn framed_body(frames: Vec<Frame<Bytes>>) -> FramedBody {
 }
 
 /// A body that hands over `good` as ONE data frame, then a
-/// TRANSPORT error — the shape a connection resetting mid-response
-/// produces, and `FramedBody`'s `Error = Infallible` cannot make.
+/// TRANSPORT error — the shape a connection resetting mid-response produces.
 struct BrokenAfter {
     good: Option<Bytes>,
     broke: bool,
@@ -923,4 +924,198 @@ fn a_read_names_its_own_reason_while_other_calls_fail() {
         }
     }
     assert_eq!(cases, 4);
+}
+
+const TRANSPORT_IO_CAUSES: [(ErrorKind, TransportCause); 8] = [
+    (ErrorKind::NetworkUnreachable, TransportCause::Unreachable),
+    (ErrorKind::HostUnreachable, TransportCause::Unreachable),
+    (
+        ErrorKind::ConnectionRefused,
+        TransportCause::ConnectionRefused,
+    ),
+    (ErrorKind::ConnectionReset, TransportCause::ConnectionReset),
+    (ErrorKind::TimedOut, TransportCause::TimedOut),
+    (ErrorKind::UnexpectedEof, TransportCause::CutOff),
+    (ErrorKind::BrokenPipe, TransportCause::CutOff),
+    (ErrorKind::ConnectionAborted, TransportCause::CutOff),
+];
+
+#[tokio::test]
+async fn body_failure_preserves_the_typed_io_cause() {
+    let mut failures = Vec::new();
+    for (kind, cause) in TRANSPORT_IO_CAUSES {
+        let body = FramedBody {
+            frames: VecDeque::from([Err(io::Error::new(kind, "fixture body error"))]),
+        };
+        let err = read_capped(body, 9, &ResponseByteCounter::new(), None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "store: response body: fixture body error");
+        if !matches!(err, RootStoreError::Transport { cause: got, .. } if got == cause) {
+            failures.push(format!("{kind:?}: expected {cause:?}, got {err:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn request_failure_preserves_the_typed_io_cause() {
+    let store = unreachable_store();
+    let mut failures = Vec::new();
+    for (kind, cause) in TRANSPORT_IO_CAUSES {
+        let underlying = io::Error::new(kind, "fixture request error");
+        let err = store.transport_failure(&io::Error::other(underlying), false);
+        assert_eq!(err.to_string(), "store: transport: fixture request error");
+        if !matches!(err, RootStoreError::Transport { cause: got, .. } if got == cause) {
+            failures.push(format!("{kind:?}: expected {cause:?}, got {err:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[tokio::test]
+async fn a_tls_error_inside_a_transport_kind_is_still_a_tls_error() {
+    let io = std::io::Error::new(
+        std::io::ErrorKind::ConnectionReset,
+        rustls::Error::AlertReceived(rustls::AlertDescription::NoApplicationProtocol),
+    );
+    let store = unreachable_store();
+    let err = store.transport_failure(&std::io::Error::other(io), false);
+    assert!(matches!(err, RootStoreError::Backend(_)), "{err:?}");
+    let body_error = FramedBody {
+        frames: VecDeque::from([Err(io::Error::new(
+            ErrorKind::ConnectionReset,
+            rustls::Error::InvalidCertificate(
+                rustls::CertificateError::ApplicationVerificationFailure,
+            ),
+        ))]),
+    };
+    let err = read_capped(body_error, 9, &ResponseByteCounter::new(), None)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, RootStoreError::Backend(_)), "{err:?}");
+}
+
+/// Delivers raw HTTP/1 bytes through hyper, including errors from its parser.
+async fn raw_http1_response(
+    response: &'static [u8],
+) -> Result<Response<hyper::body::Incoming>, hyper::Error> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let (client, mut peer) = tokio::io::duplex(4096);
+    let (mut sender, connection) =
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(client))
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+    let drive = async move {
+        let _ = connection.await;
+    };
+    let server = async move {
+        let mut request = [0_u8; 4];
+        peer.read_exact(&mut request)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(&request, b"GET ");
+        peer.write_all(response)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+    };
+    // The connection must keep driving while the caller reads the body.
+    let _driver = tokio::task::spawn_local(drive);
+    let request = Request::new(Full::new(Bytes::new()));
+    let peer = tokio::task::spawn_local(server);
+    let answer = sender.send_request(request).await;
+    peer.await.unwrap_or_else(|e| panic!("peer task: {e}"));
+    answer
+}
+
+#[tokio::test]
+async fn http1_truncation_is_typed_but_bad_chunk_framing_stays_backend() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let head = raw_http1_response(b"HTTP/1.1 200 OK\r\nContent-Len")
+                .await
+                .unwrap_err();
+            let head = unreachable_store().transport_failure(&head, false);
+            let body = raw_http1_response(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nx")
+                .await
+                .unwrap()
+                .into_body();
+            let body = read_capped(body, 9, &ResponseByteCounter::new(), None)
+                .await
+                .unwrap_err();
+            let malformed =
+                raw_http1_response(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nZ\r\n")
+                    .await
+                    .unwrap()
+                    .into_body();
+            let malformed = read_capped(malformed, 9, &ResponseByteCounter::new(), None)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(malformed, RootStoreError::Backend(_)),
+                "{malformed:?}"
+            );
+            for err in [head, body] {
+                assert!(
+                    matches!(
+                        err,
+                        RootStoreError::Transport {
+                            cause: TransportCause::CutOff,
+                            ..
+                        }
+                    ),
+                    "{err:?}"
+                );
+            }
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn an_http1_error_status_decides_without_a_complete_body() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let store = unreachable_store();
+            for (reply, expected) in [
+                (
+                    &b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 5\r\n\r\nx"[..],
+                    RootStoreError::Unavailable {
+                        operation: "GET root",
+                        status: 503,
+                    },
+                ),
+                (
+                    &b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 5\r\n\r\nx"[..],
+                    RootStoreError::UnexpectedStatus {
+                        operation: "GET root",
+                        status: 500,
+                        token: None,
+                    },
+                ),
+            ] {
+                let answer = raw_http1_response(reply).await.unwrap();
+                assert_eq!(
+                    read_root_response(&store, ResponseBody::wrap(answer, None)).await,
+                    Err(expected),
+                );
+            }
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn a_body_cutoff_after_a_tls_error_stays_backend() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let answer = raw_http1_response(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nx")
+                .await
+                .unwrap();
+            let mut answer = ResponseBody::wrap(answer, None);
+            answer.body_mut().prior_tls_error = true;
+            let err = read_root_response(&unreachable_store(), answer)
+                .await
+                .unwrap_err();
+            assert!(matches!(err, RootStoreError::Backend(_)), "{err:?}");
+        })
+        .await;
 }

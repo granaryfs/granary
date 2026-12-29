@@ -1197,9 +1197,8 @@ fn map_fetch_err(what: &'static str, id: GrainId, e: FetchError) -> ResolveError
 /// Otherwise, only a store that produced no answer at all degrades: a
 /// wedged peer cut by its own per-seam deadline
 /// ([`RootStoreError::Elapsed`]), or a transport-level failure that
-/// never became a response ([`RootStoreError::Backend`] — connection
-/// refused, TLS failure, a dropped request — and
-/// [`RootStoreError::PeerRefused`]).
+/// never became a complete response ([`RootStoreError::Transport`],
+/// [`RootStoreError::Backend`] and [`RootStoreError::PeerRefused`]).
 ///
 /// **`UnexpectedStatus` is an *answered* status, classified generously and
 /// knowingly.** `HttpStore::unmapped` types an unmapped HTTP status (a
@@ -1211,6 +1210,7 @@ fn map_fetch_err(what: &'static str, id: GrainId, e: FetchError) -> ResolveError
 pub(crate) fn is_transport_down(e: &RootStoreError) -> bool {
     match e {
         RootStoreError::PeerRefused(_)
+        | RootStoreError::Transport { .. }
         | RootStoreError::Backend(_)
         | RootStoreError::UnexpectedStatus { .. }
         | RootStoreError::Elapsed { .. } => true,
