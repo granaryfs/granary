@@ -324,10 +324,15 @@ impl RangeReadPause {
     pub(crate) fn arm(&self) {
         self.armed.store(true, std::sync::atomic::Ordering::SeqCst);
     }
-    /// Lets new requests through while an already paused request stays held.
+    /// Waits for a request to pause, then admits new requests while it stays held.
+    #[must_use]
     #[cfg(test)]
-    pub(crate) fn disarm(&self) {
+    pub(crate) fn disarm_after_entry(&self, timeout: std::time::Duration) -> bool {
+        if !self.wait_entered_timeout(timeout) {
+            return false;
+        }
         self.armed.store(false, std::sync::atomic::Ordering::SeqCst);
+        true
     }
     #[cfg(test)]
     pub(crate) fn is_entered(&self) -> bool {

@@ -291,6 +291,65 @@ pub trait CallbackObserver: Send + Sync + std::fmt::Debug {
     fn write_flags_for_test(&self, _request_flags: i32, _retained_flags: i32) {}
 }
 
+/// The number of workers that can each run one mount download at a time.
+pub const READ_DOWNLOAD_WORKERS: usize = 8;
+
+/// A continuation told whether a shared download succeeded.
+pub type GrainCompletion = Box<dyn FnOnce(bool) + Send>;
+
+/// The outcome of one grain fetch on a read-only mount.
+pub enum ReadGrain {
+    /// Verified bytes for the active reader.
+    Ready(Vec<u8>),
+    /// Neither local cache could serve a cache-only probe.
+    Miss,
+    /// Registers a continuation, running it immediately if the download has ended.
+    Pending(Box<dyn FnOnce(GrainCompletion) + Send>),
+}
+
+impl std::fmt::Debug for ReadGrain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ready(bytes) => f.debug_tuple("Ready").field(&bytes.len()).finish(),
+            Self::Miss => f.write_str("Miss"),
+            Self::Pending(_) => f.write_str("Pending"),
+        }
+    }
+}
+
+/// Content for a pinned read-only mount, shared by its callback and download threads.
+pub trait ReadContent: Send + Sync + std::fmt::Debug {
+    /// Installs a callback that reports a panicked download.
+    /// Call it only when a download ended in a panic, after releasing the
+    /// content's locks and before waking any readers waiting on that download.
+    fn set_panic_notify(&mut self, _notify: Box<dyn Fn() + Send + Sync>) {}
+
+    /// Gets a verified grain according to the read's current pass.
+    ///
+    /// # Errors
+    /// Returns the grain failure when this pass cannot serve it.
+    fn fetch_grain(
+        &self,
+        id: &granary_core::hash::GrainId,
+        unpacked_len: u32,
+        pass: ReadPass,
+    ) -> Result<ReadGrain, granary_vfs::GrainUnavailable>;
+}
+
+/// Determines when a grain may use the origin and when local hits are counted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadPass {
+    /// Checks only the local caches and counts hits.
+    Local,
+    /// Uses the caches or the origin.
+    Download {
+        /// Allows parking when another worker owns the download.
+        may_park: bool,
+        /// Skips accounting already done for this position.
+        replay: bool,
+    },
+}
+
 /// Owned observation that reports the actual deferred result.
 pub trait DeferredCallbackScope: Send + std::fmt::Debug {
     fn completed(self: Box<Self>, outcome: crate::CallbackOutcome);
@@ -521,22 +580,20 @@ pub trait MountBackend: GrainFetch + 'static {
     /// Typed validation, readiness, content, capacity or persistence refusal.
     fn overlay_mutate(&mut self, _operation: OverlayMutation<'_>) -> Result<(), WriteError>;
 
-    /// Called ONCE, from `Filesystem::destroy`. The implementor
-    /// flushes and closes whatever it owns — granary-client's
-    /// does `Cache::close(self)`, which CONSUMES, so it holds its
-    /// cache in an `Option` and takes it. A failure is REPORTED,
-    /// never panicked, and travels to `main` through the shared
-    /// exit slot `granary-client` owns, because `destroy` returns
-    /// `()` and `Session::run` never hands the filesystem back.
-    #[expect(
-        clippy::missing_errors_doc,
-        reason = "the Err arm is documented in the prose above rather than under \
-                  a `# Errors` heading, which this trait's own contract \
-                  fixes. Scoped to this one declaration: a module-level expect \
-                  was silencing every FUTURE fallible fn added here too, which is \
-                  a wider hole than the one it was opened for"
-    )]
+    /// Flushes and closes resources on the adapter's clean `Filesystem::destroy` path.
+    ///
+    /// # Errors
+    /// Reports a close failure. The CLI's `DaemonBackend` records the result
+    /// in its shared exit slot because `destroy` returns `()`.
     fn shutdown(&mut self) -> Result<(), String>;
+
+    /// Reports that the adapter entered `destroy`, before draining reads or closing the cache.
+    fn begin_teardown(&mut self) {}
+
+    /// Abandons the backend after a pooled read fails to drain by its deadline.
+    fn read_pool_drain_timed_out(&mut self) {
+        self.abandon();
+    }
 
     /// Disarm every clean-shutdown behaviour before this backend is
     /// dropped, because a CRASH was detected: whatever on-disk signal

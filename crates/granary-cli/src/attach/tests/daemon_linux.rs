@@ -1357,7 +1357,7 @@ struct DaemonSetup<B, K> {
     bind: Option<BindView<B>>,
     /// `None` for a read-only daemon, which has no engine.
     stop: Option<std::sync::Arc<dyn DaemonStop>>,
-    read_stop: Option<tokio::sync::watch::Sender<bool>>,
+    reads: Option<DaemonReads>,
     store: PathBuf,
     mode: granary_core::mount_control::Mode,
     facts: Option<granary_client::MountFacts>,
@@ -1397,6 +1397,7 @@ pub(super) struct ReadProbe {
     notices: std::sync::mpsc::Sender<ReadNotice>,
     stop: tokio::sync::watch::Receiver<bool>,
     runtime: tokio::runtime::Runtime,
+    held_reply: Option<Arc<HeldPoolRead>>,
 }
 
 impl ReadProbe {
@@ -1455,8 +1456,15 @@ impl granary_fuse::CallbackObserver for ReadProbe {
         None
     }
 
-    // This probe observes entry to a read and the stop signal only.
-    fn completed(&self, _: granary_fuse::Callback, _: granary_fuse::CallbackOutcome) {}
+    /// Holds the pool after its reply so kernel teardown can proceed independently.
+    fn completed(&self, callback: granary_fuse::Callback, _: granary_fuse::CallbackOutcome) {
+        if callback == granary_fuse::Callback::Read
+            && let Some(held) = &self.held_reply
+        {
+            let _ = held.entered.send(());
+            let _ = held.release.lock().unwrap().recv_timeout(HANG);
+        }
+    }
 }
 
 /// The running read fixture and its read and backend lifecycle observations.
@@ -1675,7 +1683,7 @@ impl Daemon {
                         Ok(())
                     })),
                     stop: (!read_only).then_some(engine as std::sync::Arc<dyn DaemonStop>),
-                    read_stop: None,
+                    reads: None,
                     store: PathBuf::from("store"),
                     mode: if read_only {
                         granary_core::mount_control::Mode::ReadOnly
@@ -1693,19 +1701,36 @@ impl Daemon {
     }
 
     /// Starts a read-only daemon with independent files for concurrent reads.
-    fn start_read_only(panics_on: Option<PanicsOn>) -> ReadDaemon {
+    fn start_read_only(
+        panics_on: Option<PanicsOn>,
+        held_reply: Option<Arc<HeldPoolRead>>,
+    ) -> ReadDaemon {
         let scratch = crate::tests::ScratchDir::new();
         let mountpoint = scratch.0.join("mnt");
         std::fs::create_dir_all(&mountpoint).unwrap();
         let endings = std::sync::Arc::default();
         let (read_stop, stopped) = tokio::sync::watch::channel(false);
         let (notice, notices) = std::sync::mpsc::channel();
+        let cache = held_reply.as_ref().map(|_| {
+            let origin = cache_origin("https://example.com", &[], None);
+            Cache::open(
+                &scratch.0.join("cache"),
+                CacheSize::default().bytes(),
+                &origin,
+            )
+            .unwrap()
+        });
+        let content = held_reply
+            .as_ref()
+            .map(|_| Box::new(PooledReadError) as Box<dyn granary_fuse::ReadContent>);
         let backend = LiveBackend {
+            cache,
             read_probe: Some(Arc::new(ReadProbe {
                 panics_on,
                 notices: notice,
                 stop: stopped,
                 runtime: http_fixture::loopback_runtime(),
+                held_reply,
             })),
             endings: std::sync::Arc::clone(&endings),
             ..LiveBackend::default()
@@ -1743,7 +1768,10 @@ impl Daemon {
                         Ok(())
                     })),
                     stop: None,
-                    read_stop: Some(read_stop),
+                    reads: Some(DaemonReads {
+                        stop: Arc::new(read_stop),
+                        content,
+                    }),
                     store: PathBuf::new(),
                     mode: granary_core::mount_control::Mode::ReadOnly,
                     facts: None,
@@ -1815,7 +1843,7 @@ impl Daemon {
                     },
                     bind,
                     stop: Some(std::sync::Arc::new(shutdown) as std::sync::Arc<dyn DaemonStop>),
-                    read_stop: None,
+                    reads: None,
                     store: store.clone(),
                     mode: granary_core::mount_control::Mode::Writable {
                         bound_seconds: u32::try_from(bound.as_secs()).unwrap(),
@@ -1877,7 +1905,7 @@ impl Daemon {
                     let _ = report_started.send(MountIdentity::capture(&report_target).is_ok());
                 },
                 setup.stop.map(|stop| (stop, setup.store.as_path())),
-                setup.read_stop,
+                setup.reads,
                 support,
                 None,
                 DaemonControl {
@@ -2931,7 +2959,7 @@ fn daemon_linux_the_lock_outlasts_a_session_that_was_not_joined() {
     let files;
     let ReadDaemon {
         daemon, endings, ..
-    } = Daemon::start_read_only(None);
+    } = Daemon::start_read_only(None, None);
     files = ControlFiles::new(&daemon.mountpoint, 0);
     let lock = std::fs::File::open(&files.0[0]).unwrap();
     let in_use = daemon.open_root();
@@ -4447,6 +4475,76 @@ fn start_readers(
     reads
 }
 
+/// Holds a pool worker beyond the drain deadline after it has sent its reply.
+#[derive(Debug)]
+struct HeldPoolRead {
+    entered: std::sync::mpsc::Sender<()>,
+    release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+/// Sends the read to the pool and gives its reply a terminal error.
+#[derive(Debug)]
+struct PooledReadError;
+
+impl granary_fuse::ReadContent for PooledReadError {
+    fn fetch_grain(
+        &self,
+        _: &GrainId,
+        _: u32,
+        pass: granary_fuse::ReadPass,
+    ) -> Result<granary_fuse::ReadGrain, granary_vfs::GrainUnavailable> {
+        if pass == granary_fuse::ReadPass::Local {
+            return Ok(granary_fuse::ReadGrain::Miss);
+        }
+        Err(granary_vfs::GrainUnavailable::new("fixture read refused"))
+    }
+}
+
+/// A clean kernel-session join cannot turn a pool drain timeout into a clean mount exit.
+#[test]
+fn daemon_linux_pool_timeout_fails_the_mount() {
+    if !require_root("daemon_linux_pool_timeout_fails_the_mount") {
+        return;
+    }
+    let (entered, fetching) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let ReadDaemon {
+        daemon,
+        identity,
+        endings,
+        ..
+    } = Daemon::start_read_only(
+        None,
+        Some(Arc::new(HeldPoolRead {
+            entered,
+            release: std::sync::Mutex::new(released),
+        })),
+    );
+    let readers = start_readers(&daemon.mountpoint, 1);
+    fetching.recv_timeout(HANG).unwrap();
+    assert_eq!(
+        readers
+            .recv_timeout(HANG)
+            .unwrap()
+            .unwrap_err()
+            .raw_os_error(),
+        Some(libc::EIO)
+    );
+    daemon.signal();
+    let outcome = daemon.exited();
+    drop(release);
+    assert_eq!(outcome, MountOutcome::CacheCloseFailed);
+    assert!(!identity.listed().unwrap());
+    assert_eq!(*endings.lock().unwrap(), ["abandon"]);
+    assert!(
+        daemon
+            .mountpoint
+            .with_file_name("cache")
+            .join("guard")
+            .exists()
+    );
+}
+
 /// A panic on any of a read-only mount's four workers ends the mount, and
 /// the daemon exits with a runtime failure and never shuts its cache down
 /// cleanly. `run` joins its workers in order, so a panic on the first makes it
@@ -4469,7 +4567,7 @@ fn daemon_linux_a_panic_on_any_worker_ends_the_mount() {
             identity,
             notices,
             endings,
-        } = Daemon::start_read_only(Some(worker));
+        } = Daemon::start_read_only(Some(worker), None);
         files = ControlFiles::new(&daemon.mountpoint, 0);
         let lock = std::fs::File::open(&files.0[0]).unwrap();
         let descriptor = held.then(|| {
@@ -4537,7 +4635,7 @@ fn daemon_linux_stop_reaches_a_waiting_fetch() {
         identity,
         notices,
         ..
-    } = Daemon::start_read_only(None);
+    } = Daemon::start_read_only(None, None);
     let reads = start_readers(&daemon.mountpoint, 1);
     assert_eq!(notices.recv_timeout(HANG), Ok(ReadNotice::Waiting));
     daemon.signal();

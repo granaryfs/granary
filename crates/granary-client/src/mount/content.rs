@@ -12,6 +12,7 @@ use granary_core::binstore::BinStore;
 use granary_core::hash::GrainId;
 use granary_core::manifest::GRAIN_UNPACKED_MAX;
 use granary_core::mount_control::ReadFailureCode;
+use granary_fuse::{GrainCompletion, READ_DOWNLOAD_WORKERS, ReadContent, ReadGrain, ReadPass};
 use granary_vfs::{GrainFetch, GrainSlice, GrainUnavailable};
 use tokio::sync::watch;
 
@@ -22,27 +23,53 @@ use super::{
 };
 use crate::cache::Cache;
 use crate::fetcher::{
-    CacheProbe, FETCH_INFLIGHT_BYTES, FetchState, Fetcher, Origin, Probe, TouchingPair, Want,
-    backoff,
+    CacheProbe, FETCH_INFLIGHT_BYTES, FetchState, Fetcher, Origin, Probe, ProbeAccounting,
+    TouchingPair, Want, backoff,
 };
 use crate::http_store::pair_timeout;
 use crate::observe::TeardownCause;
 use crate::sync::TokioSyncRuntime;
 
-const MAX_DOWNLOADS: usize = 8;
+const MAX_DOWNLOADS: usize = READ_DOWNLOAD_WORKERS;
 const _: () = assert!(MAX_DOWNLOADS as u64 * GRAIN_UNPACKED_MAX as u64 <= FETCH_INFLIGHT_BYTES);
 pub(super) const SHUT_DOWN: &str = "mount session has already shut down";
 pub(super) const POISONED: &str = "mount cache poisoned by an earlier panic";
 
 type SharedGrain = Result<Arc<Vec<u8>>, GrainUnavailable>;
+type Waiters = Arc<Mutex<Vec<GrainCompletion>>>;
+
+#[derive(Clone)]
+struct DownloadResult {
+    outcome: watch::Receiver<Option<SharedGrain>>,
+    waiters: Waiters,
+}
+
+impl DownloadResult {
+    /// Attaches a continuation or delivers an outcome that has already arrived.
+    fn subscribe(self, resume: GrainCompletion) {
+        let mut waiters = self
+            .waiters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let succeeded = self.outcome.borrow().as_ref().map(Result::is_ok);
+        if let Some(succeeded) = succeeded {
+            drop(waiters);
+            resume(succeeded);
+        } else {
+            waiters.push(resume);
+        }
+    }
+}
 
 pub(super) struct ContentCache {
     pub(super) cache: Option<Cache>,
     pub(super) ram: ram::RetainedGrains,
     pub(super) fetch_state: FetchState,
-    downloads: BTreeMap<Want, watch::Receiver<Option<SharedGrain>>>,
+    downloads: BTreeMap<Want, DownloadResult>,
     download_retired: SyncSender<()>,
     idle: Vec<FetchState>,
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) local_read_misses: usize,
 }
 
 impl ContentCache {
@@ -59,6 +86,8 @@ impl ContentCache {
             downloads: BTreeMap::new(),
             download_retired,
             idle: Vec::new(),
+            #[cfg(all(test, target_os = "linux"))]
+            local_read_misses: 0,
         }
     }
 
@@ -92,7 +121,19 @@ impl ContentCache {
         &self,
         want: &Want,
     ) -> Option<watch::Receiver<Option<SharedGrain>>> {
-        self.downloads.get(want).cloned()
+        self.downloads
+            .get(want)
+            .map(|result| result.outcome.clone())
+    }
+
+    /// Counts parked readers whose continuations have reached the download.
+    #[cfg(target_os = "linux")]
+    #[cfg(test)]
+    pub(super) fn parked_read_count(&self) -> usize {
+        self.downloads
+            .values()
+            .map(|result| result.waiters.lock().unwrap().len())
+            .sum()
     }
 }
 
@@ -121,16 +162,33 @@ pub(super) struct Content<R> {
     pub(super) bins: Arc<Vec<[u8; 32]>>,
     pub(super) read_stop: Option<watch::Receiver<bool>>,
     pub(super) teardown_stop: watch::Receiver<bool>,
+    pub(super) panic_notify: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 struct Download<'a> {
     local: &'a Mutex<ContentCache>,
     want: Want,
     result: watch::Sender<Option<SharedGrain>>,
+    waiters: Waiters,
+    panic_notify: Option<&'a (dyn Fn() + Send + Sync)>,
     state: Option<FetchState>,
 }
 
 impl Download<'_> {
+    /// Publishes the outcome to synchronous and parked readers without holding the cache lock.
+    fn publish(&self, outcome: &SharedGrain) {
+        let mut guard = self
+            .waiters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.result.send_replace(Some(outcome.clone()));
+        let waiters = std::mem::take(&mut *guard);
+        drop(guard);
+        for resume in waiters {
+            resume(outcome.is_ok());
+        }
+    }
+
     /// Returns the workspace and frees the slot before any reader can join again.
     fn retire(&mut self, local: &mut ContentCache) {
         if let Some(state) = self.state.take() {
@@ -154,7 +212,7 @@ impl Download<'_> {
             Err(error) => {
                 drop(error);
                 let result = Err(GrainUnavailable::new(POISONED));
-                self.result.send_replace(Some(result.clone()));
+                self.publish(&result);
                 return result;
             }
         };
@@ -175,13 +233,13 @@ impl Download<'_> {
         })();
         self.retire(&mut local);
         drop(local);
-        self.result.send_replace(Some(result.clone()));
+        self.publish(&result);
         result
     }
 }
 
 impl Drop for Download<'_> {
-    /// Accounts for a panicking download and wakes joiners when its sender drops.
+    /// Retires an unfinished download and gives every joiner a final outcome.
     fn drop(&mut self) {
         if self.state.is_some() {
             let mut local = self
@@ -189,6 +247,18 @@ impl Drop for Download<'_> {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             self.retire(&mut local);
+            drop(local);
+            if std::thread::panicking()
+                && let Some(notify) = self.panic_notify
+            {
+                // Joiners can reply while the originating fetch is still unwinding.
+                notify();
+            }
+            if self.result.borrow().is_none() {
+                self.publish(&Err(GrainUnavailable::new(
+                    "mount grain download ended during a panic",
+                )));
+            }
         }
     }
 }
@@ -230,6 +300,39 @@ impl<R: BinStore> Content<R> {
         id: &GrainId,
         unpacked_len: u32,
     ) -> Result<Vec<u8>, GrainUnavailable> {
+        match self.fetch_grain(
+            id,
+            unpacked_len,
+            ReadPass::Download {
+                may_park: false,
+                replay: false,
+            },
+        )? {
+            ReadGrain::Ready(bytes) => Ok(bytes),
+            ReadGrain::Miss | ReadGrain::Pending(_) => Err(GrainUnavailable::new(
+                "synchronous mount read did not finish",
+            )),
+        }
+    }
+}
+
+impl<R: BinStore> ReadContent for Content<R> {
+    /// Keeps the pool's panic callback for downloads abandoned during unwind.
+    fn set_panic_notify(&mut self, notify: Box<dyn Fn() + Send + Sync>) {
+        self.panic_notify = Some(notify);
+    }
+
+    /// Checks local content and uses the caller's policy for unfinished downloads.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "probing local content and reserving a download are one cache-lock transaction"
+    )]
+    fn fetch_grain(
+        &self,
+        id: &GrainId,
+        unpacked_len: u32,
+        pass: ReadPass,
+    ) -> Result<ReadGrain, GrainUnavailable> {
         if self.read_stop.as_ref().is_some_and(read_stopped) {
             return Err(GrainUnavailable::new(READ_STOPPED));
         }
@@ -258,11 +361,58 @@ impl<R: BinStore> Content<R> {
                 "{id}: grain length exceeds the format bound"
             )));
         }
-        if let Some(bytes) = local.ram.get(id, unpacked_len)? {
-            return Ok(bytes);
+        let replay = matches!(pass, ReadPass::Download { replay: true, .. });
+        if let Some(bytes) = local.ram.get(id, unpacked_len, replay)? {
+            return Ok(ReadGrain::Ready(bytes));
         }
-        if let Some(mut joined) = local.downloads.get(&want).cloned() {
+        let joined = local.downloads.get(&want).cloned();
+        let ContentCache {
+            cache,
+            fetch_state,
+            ram,
+            ..
+        } = &mut *local;
+        let mut fetcher = Fetcher::new(self.remote.as_ref(), fetch_state);
+        let accounting = match (pass, joined.is_some()) {
+            (_, true) => ProbeAccounting::None,
+            (ReadPass::Local, false) => ProbeAccounting::Hit,
+            (ReadPass::Download { replay: false, .. }, false) => ProbeAccounting::All,
+            // A replayed position can start a new download if neither cache kept it.
+            (ReadPass::Download { replay: true, .. }, false) => ProbeAccounting::Miss,
+        };
+        let probe = fetcher.probe_one_with_accounting(
+            cache.as_mut().filter(|_| joined.is_none()),
+            want.clone(),
+            accounting,
+        );
+        if let CacheProbe::Complete(delivery) = probe {
+            ram.misses += u64::from(!replay);
+            let facts = fetcher.mount_facts().cloned();
             drop(local);
+            let result =
+                check_grain_delivery(facts.as_ref(), delivery, Origin::Cache, id, unpacked_len);
+            return if self.stopped() {
+                Err(GrainUnavailable::new(READ_STOPPED))
+            } else {
+                result.map(ReadGrain::Ready)
+            };
+        }
+        let ReadPass::Download { may_park, .. } = pass else {
+            #[cfg(all(test, target_os = "linux"))]
+            {
+                local.local_read_misses += 1;
+            }
+            return Ok(ReadGrain::Miss);
+        };
+        ram.misses += u64::from(!replay);
+        if let Some(joined) = joined {
+            drop(local);
+            if may_park {
+                return Ok(ReadGrain::Pending(Box::new(move |resume| {
+                    joined.subscribe(resume);
+                })));
+            }
+            let mut joined = joined.outcome;
             return self.read_until_stopped(async {
                 let result = joined
                     .wait_for(Option::is_some)
@@ -275,27 +425,10 @@ impl<R: BinStore> Content<R> {
                     .ok_or_else(|| {
                         GrainUnavailable::new("mount grain download produced no outcome")
                     })?
-                    .map(Arc::unwrap_or_clone)
+                    .map(|bytes| ReadGrain::Ready(Arc::unwrap_or_clone(bytes)))
             });
         }
-        let ContentCache {
-            cache, fetch_state, ..
-        } = &mut *local;
-        let mut fetcher = Fetcher::new(self.remote.as_ref(), fetch_state);
-        let probe = fetcher.probe_one(cache.as_mut(), want.clone());
-        if let CacheProbe::Complete(delivery) = probe {
-            let facts = fetcher.mount_facts().cloned();
-            drop(local);
-            let result =
-                check_grain_delivery(facts.as_ref(), delivery, Origin::Cache, id, unpacked_len);
-            return if self.stopped() {
-                Err(GrainUnavailable::new(READ_STOPPED))
-            } else {
-                result
-            };
-        }
-        // The FUSE worker count is below this bound. Each admitted want
-        // reserves at most one maximum-size decoded grain, including retries.
+        // Each admitted want reserves at most one maximum-size decoded grain, including retries.
         if local.downloads.len() >= MAX_DOWNLOADS {
             return Err(GrainUnavailable::new("mount download limit reached"));
         }
@@ -305,7 +438,14 @@ impl<R: BinStore> Content<R> {
             .for_mount_read(idle)
             .map_err(|error| GrainUnavailable::new(error.to_string()))?;
         let (result, receiver) = watch::channel(None);
-        local.downloads.insert(want.clone(), receiver);
+        let waiters = Arc::new(Mutex::new(Vec::new()));
+        local.downloads.insert(
+            want.clone(),
+            DownloadResult {
+                outcome: receiver,
+                waiters: Arc::clone(&waiters),
+            },
+        );
         let depth = local.downloads.len();
         local.fetch_state.observe_read_depth(depth);
         drop(local);
@@ -314,6 +454,8 @@ impl<R: BinStore> Content<R> {
             local: &shared,
             want,
             result,
+            waiters,
+            panic_notify: self.panic_notify.as_deref(),
             state: None,
         };
         let state = download.state.insert(state);
@@ -325,9 +467,11 @@ impl<R: BinStore> Content<R> {
         });
         download
             .finish(*id, result, || self.stopped())
-            .map(Arc::unwrap_or_clone)
+            .map(|bytes| ReadGrain::Ready(Arc::unwrap_or_clone(bytes)))
     }
+}
 
+impl<R: BinStore> Content<R> {
     /// Tries a touching pair on the session's exclusive adapter path.
     pub(super) fn grain_pair(
         &mut self,
@@ -438,5 +582,11 @@ impl<R: BinStore> Content<R> {
 impl<R: BinStore> GrainFetch for Content<R> {
     fn grain(&mut self, id: &GrainId, unpacked_len: u32) -> Result<Vec<u8>, GrainUnavailable> {
         self.fetch_content(id, unpacked_len)
+    }
+}
+
+impl<R> std::fmt::Debug for Content<R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Content")
     }
 }

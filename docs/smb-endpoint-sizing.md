@@ -30,14 +30,14 @@ holds the mappings for one hash prefix (`crates/granary-core/src/binmap.rs:6-18`
 
 | Bound | Value | Where |
 | --- | --- | --- |
-| FUSE request workers | 4 per ordinary read-only Linux CLI mount, 1 per writable mount or touching-range benchmark mount | `read_only_session_config` in `crates/granary-cli/src/attach.rs`, `writable_session_config` in `crates/granary-fuse/src/options.rs` |
-| Grain fetch interface | Synchronous, takes `&mut self` | `crates/granary-vfs/src/source.rs:39-44`, `crates/granary-vfs/src/source.rs:55` |
-| FUSE adapter lock | One gate protects the adapter's inodes, handles and backend slot. The session of a read-only CLI mount has its own mutex for the content cache. | `GranaryFs::with_inner`, `MountSession::content` |
-| Lock duration | On ordinary read-only mounts, the adapter drops its gate before `read_at`. The content cache lock covers local cache operations and download bookkeeping. Network waits and verification of downloaded grains run outside that lock. Writable reads and reads in the touching-range experiment keep the adapter gate through `read_at`. | `GranaryFs::read_bytes`, `MountSession::content`, `Content::fetch_content` |
-| Fetch order | One grain at a time by default. The touching-range experiment can fetch two grains in one request if their compressed ranges meet in the same bin. | `crates/granary-vfs/src/read.rs:507-520`, `crates/granary-client/src/fetcher/touching.rs:34-54`, `crates/granary-client/src/fetcher/touching.rs:140-155` |
-| Session runtime | One current-thread Tokio runtime per session | `crates/granary-client/src/mount.rs:1263` |
-| Largest read | 16 MiB. Larger requests fail. | `crates/granary-vfs/src/read.rs:56`, `crates/granary-vfs/src/read.rs:489-493` |
-| Grains per read | 4,096 | `crates/granary-vfs/src/read.rs:33` |
+| Read workers | 4 FUSE request workers and 8 download workers per ordinary read-only Linux CLI mount. Writable mounts and touching-range benchmark mounts use 1 FUSE worker and no download pool. | `read_only_session_config`, `writable_session_config`, `ReadPool::new`, `READ_DOWNLOAD_WORKERS` |
+| Grain fetch interface | `Snapshot::read_at` calls synchronous `GrainFetch::grain` through `&mut self`. Each pooled pass uses its own `ReadFetch`, which calls shared `ReadContent::fetch_grain` through `&self`. | `Snapshot::read_at`, `ReadFetch::grain`, `ReadContent::fetch_grain` |
+| FUSE adapter lock | One gate protects adapter state, including inodes, handles and the backend slot. The pool has a separate queue lock, and the session shares a separate content cache mutex with the pool. | `GranaryFs::resolve_open_file`, `ReadQueue::line`, `MountSession::clone_read_content` |
+| Lock duration | `dispatch_read` pins the open file under the adapter gate and releases it before the pool probes local content or queues the miss. The content cache lock covers local cache operations and download bookkeeping. Network waits and verification of downloaded grains run outside it. The touching-range benchmark and writable snapshot fallback keep the adapter gate through `read_at` in `read_bytes`. Writable object reads use `read_handle_bytes`. | `GranaryFs::dispatch_read`, `GranaryFs::resolve_open_file`, `ReadQueue::read`, `ReadContent::fetch_grain` (client `Content`), `GranaryFs::read_bytes`, `MountSession::content` |
+| Fetch order | One grain at a time per read by default. The touching-range experiment can fetch two grains in one request if their compressed ranges meet in the same bin and fit the pair limits. | `Snapshot::read_at`, `TouchingPair::new`, `Fetcher::fetch_touching` |
+| Session runtime | One current-thread Tokio runtime per session | `open_with_cache` in `crates/granary-client/src/mount.rs` |
+| Largest read | 16 MiB. Larger requests fail. | `READ_MAX_BYTES`, `Snapshot::read_at` |
+| Grains per read | 4,096 | `READ_MAX_GRAINS` |
 | Grain size (chunker) | 128 KiB minimum setting, 256 KiB target average, 2 MiB maximum. Smaller files can yield smaller grains. | `crates/granary-core/src/thresh.rs:22-29`, `crates/granary-core/src/thresh.rs:110-116` |
 | Grain size (v1 format) | 8 MiB ceiling | `crates/granary-core/src/manifest/mod.rs:51` |
 | Name length | 255 bytes | `crates/granary-core/src/manifest/name.rs:9` |
@@ -62,12 +62,12 @@ holds the mappings for one hash prefix (`crates/granary-core/src/binmap.rs:6-18`
 | HTTP/2 streams per connection | 100 | `crates/granary-net/src/accept.rs:208` |
 | Per-principal controls | Reads bypass them | `crates/granary-server/src/controls.rs:23-30` |
 
-An ordinary read-only CLI mount uses four worker buffers. The adapter releases
-its mutex before `read_at`, so a free worker can answer lookups during a network
-wait. Several grain downloads can run concurrently. Reads with equal grain
-wants share one download, and each waiting read still occupies a worker. Four
-waiting reads can therefore delay cached reads and lookups. Local disk calls
-hold the cache lock and can delay other content reads while they run.
+An ordinary read-only CLI mount uses four FUSE workers and eight download
+workers. FUSE workers serve local cache hits, lookups and listings while the
+download workers handle cache misses. A read that joins an active download on
+its first pass can wait without a worker. A resumed read can occupy a download
+worker while joining another active download. Local disk calls hold the cache
+lock and can delay other content reads while they run.
 
 ## Inputs
 
@@ -214,10 +214,12 @@ Plans spanning more than 4,096 grains fail with `ReadTooFragmented`
 (`crates/granary-vfs/src/read.rs:487-504`,
 `crates/granary-vfs/src/read.rs:92-104`).
 
-On the default path a read-only mount checks retained RAM grains, then
-the disk cache. It fetches misses from the server one grain at a time
-(`crates/granary-client/src/mount.rs:1910-1949`,
-`crates/granary-client/src/fetcher.rs:1342-1375`).
+On an ordinary read-only Linux CLI mount, `dispatch_read` starts a local
+pass through the pool's `ReadQueue::read`. The client implementation of
+`ReadContent::fetch_grain` checks retained RAM grains, then the disk cache
+when no download is active for that grain. The pool queues an unfinished
+read. A download worker replays the read and joins active downloads or
+fetches misses from the server one grain at a time.
 
 Each bin range call gets a deadline based on the requested compressed
 extent (`crates/granary-client/src/fetcher.rs:460-469`,
@@ -308,12 +310,11 @@ the fetcher rejects data longer than the manifest declares
 At both format limits the lengths sum to R + 8,421,385 + 8,388,608 bytes.
 For R = 1 MiB that is 17,858,569 bytes, about 17.0 MiB. The touching-range
 experiment can hold two grains at once. It defaults off but a read-only
-CLI mount can enable it for benchmarks
-(`crates/granary-client/src/mount.rs:1764`,
-`crates/granary-cli/src/attach.rs:3014-3021`).
+CLI mount can enable it for benchmarks (`benchmark_touching_pairs` and
+`MountSession::enable_benchmark_touching_pairs`).
 
-On main, only one FUSE read callback runs per mount at a time. The table
-assumes all C clients can read at once, with one active read each. It adds
+The pool can serve multiple reads per ordinary read-only mount. The table
+models one active read per client with all C clients reading at once. It adds
 buffer lengths to the shared preamble's 256 MiB accounting ceiling. The
 last node needs 6,423,054 bytes free before admission, so the prior charge
 can be at most 262,012,402 bytes. A smaller final node leaves room unused

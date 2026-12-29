@@ -170,6 +170,20 @@ fn serve<B: crate::MountBackend>(
 ) -> std::io::Result<fuser::BackgroundSession> {
     let filesystem = crate::GranaryFs::new(snapshot, backend, generation, writability)
         .map_err(|_| std::io::Error::other("filesystem admission refused"))?;
+    spawn_filesystem(filesystem, mountpoint, config, bind)
+}
+
+/// Starts a prepared adapter after installing its kernel notifier.
+///
+/// # Errors
+/// FUSE attachment or initialisation can fail, as can the caller's binding.
+#[cfg(target_os = "linux")]
+pub(super) fn spawn_filesystem<B: crate::MountBackend>(
+    filesystem: crate::GranaryFs<B>,
+    mountpoint: &std::path::Path,
+    config: &Config,
+    bind: impl FnOnce(crate::ViewHandle<B>) -> std::io::Result<()>,
+) -> std::io::Result<fuser::BackgroundSession> {
     let mut view = filesystem.view_handle();
     let session = fuser::Session::new(filesystem, mountpoint, config)?;
     view.set_notifier(std::sync::Arc::new(session.notifier()));

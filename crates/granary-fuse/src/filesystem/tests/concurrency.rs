@@ -20,6 +20,204 @@ const LEN: u32 = 5;
 /// How long a driver waits for the read to reach its fetch.
 const ENTRY_WAIT: Duration = Duration::from_secs(5);
 
+#[test]
+fn cold_read_returns_its_callback_before_the_fetch_finishes() {
+    let (backend, entered, release) = stalled_backend();
+    let mut fs = mount(TestBackend::default(), crate::MountWritability::ReadOnly);
+    let _stop = fs
+        .start_read_pool(
+            Box::new(StalledContent(Mutex::new(backend))),
+            Box::new(|| {}),
+        )
+        .unwrap();
+    let ino = ino_of(&fs, b"leaf");
+    let fh = fs.open_flags_handle(ino, fuser::OpenFlags(0)).unwrap();
+    let (returned, callback) = mpsc::channel();
+    let (reply, bytes) = mpsc::channel();
+    let (early, bytes) = while_a_read_waits(
+        &entered,
+        release,
+        move || {
+            fs.dispatch_read(
+                fs.read_pool.as_ref().unwrap(),
+                ino,
+                fh,
+                0,
+                LEN,
+                move |result| {
+                    reply.send(result).unwrap();
+                },
+            );
+            returned.send(()).unwrap();
+            bytes.recv_timeout(ENTRY_WAIT).unwrap()
+        },
+        || callback.recv_timeout(ENTRY_WAIT / 5).is_ok(),
+    )
+    .unwrap();
+    assert!(early, "the FUSE callback held its thread during the fetch");
+    assert_eq!(bytes.unwrap(), BYTES);
+}
+
+/// A pooled reply must be attempted before its completion is observed.
+#[test]
+fn pooled_handle_error_completes_after_reply() {
+    let mut fs = mount(TestBackend::default(), crate::MountWritability::ReadOnly);
+    let observer = Arc::new(super::Replies::default());
+    fs.observer = Some(observer.clone());
+    let _stop = fs
+        .start_read_pool(Box::new(StalledContent(Mutex::default())), Box::new(|| {}))
+        .unwrap();
+    let during_reply = observer.clone();
+    fs.dispatch_read(
+        fs.read_pool.as_ref().unwrap(),
+        INodeNo::ROOT,
+        fuser::FileHandle(0),
+        0,
+        LEN,
+        move |result| {
+            assert_eq!(result, Err(fuser::Errno::EBADF));
+            assert!(
+                during_reply.0.lock().unwrap().is_empty(),
+                "completion preceded the reply"
+            );
+        },
+    );
+    assert_eq!(observer.0.lock().unwrap().len(), 1);
+}
+
+/// A local probe that unwinds still sends and counts one terminal error.
+#[test]
+fn pooled_local_probe_panic_completes_the_read() {
+    let mut fs = mount(TestBackend::default(), crate::MountWritability::ReadOnly);
+    let mut content = TestBackend::default();
+    content.panics = true;
+    let _stop = fs
+        .start_read_pool(
+            Box::new(StalledContent(Mutex::new(content))),
+            Box::new(|| {}),
+        )
+        .unwrap();
+    let ino = ino_of(&fs, b"leaf");
+    let fh = fs.open_flags_handle(ino, fuser::OpenFlags(0)).unwrap();
+    let observer = Arc::new(super::Replies::default());
+    fs.observer = Some(observer.clone());
+    let (reply, result) = mpsc::channel();
+    let panic = Arc::clone(&fs.worker_panic);
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        fs.dispatch_read(
+            fs.read_pool.as_ref().unwrap(),
+            ino,
+            fh,
+            0,
+            LEN,
+            move |outcome| {
+                let _ = reply.send((outcome, panic.seen()));
+            },
+        );
+    }));
+    assert!(panicked.is_err());
+    assert!(fs.worker_panic.seen());
+    assert_eq!(
+        *observer.0.lock().unwrap(),
+        [(
+            crate::Callback::Read,
+            crate::CallbackOutcome::Failed(crate::MountError::Io)
+        )]
+    );
+    assert_eq!(result.try_recv(), Ok((Err(fuser::Errno::EIO), true)));
+}
+
+/// Records the owned and terminal observations in the same stream as the reply.
+#[derive(Debug)]
+struct ReadObservations(Arc<Mutex<Vec<&'static str>>>);
+
+impl crate::CallbackObserver for ReadObservations {
+    fn begin(&self, _: crate::Callback) -> Option<Box<dyn crate::CallbackScope>> {
+        None
+    }
+
+    fn captured(&self, _: crate::Callback) -> Option<Box<dyn crate::DeferredCallbackScope>> {
+        Some(Box::new(Self(self.0.clone())))
+    }
+
+    fn completed(&self, callback: crate::Callback, outcome: crate::CallbackOutcome) {
+        assert_eq!(callback, crate::Callback::Read);
+        assert_eq!(outcome, crate::CallbackOutcome::Ok);
+        self.0.lock().unwrap().push("completion");
+    }
+}
+
+impl crate::DeferredCallbackScope for ReadObservations {
+    fn completed(self: Box<Self>, outcome: crate::CallbackOutcome) {
+        assert_eq!(outcome, crate::CallbackOutcome::Ok);
+        self.0.lock().unwrap().push("scope");
+    }
+}
+
+/// Both cache hits and deferred reads close their captured observation after the reply.
+#[test]
+fn pooled_reads_complete_the_observation_after_sending() {
+    for delayed in [false, true] {
+        let (mut backend, entered, release) = stalled_backend();
+        if !delayed {
+            backend.stall = None;
+        }
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let mut fs = mount(TestBackend::default(), crate::MountWritability::ReadOnly);
+        fs.observer = Some(Arc::new(ReadObservations(events.clone())));
+        let _stop = fs
+            .start_read_pool(
+                Box::new(StalledContent(Mutex::new(backend))),
+                Box::new(|| {}),
+            )
+            .unwrap();
+        let ino = ino_of(&fs, b"leaf");
+        let fh = fs.open_flags_handle(ino, fuser::OpenFlags(0)).unwrap();
+        let (replied, reply) = mpsc::channel();
+        let observed = events.clone();
+        fs.dispatch_read(
+            fs.read_pool.as_ref().unwrap(),
+            ino,
+            fh,
+            0,
+            LEN,
+            move |result| {
+                let mut events = observed.lock().unwrap();
+                assert!(events.is_empty(), "the observation ended before the reply");
+                events.push("reply");
+                replied.send(result).unwrap();
+            },
+        );
+        if delayed {
+            entered.recv_timeout(ENTRY_WAIT).unwrap();
+            assert!(events.lock().unwrap().is_empty());
+            release.send(()).unwrap();
+        }
+        assert_eq!(reply.recv_timeout(ENTRY_WAIT).unwrap().unwrap(), BYTES);
+        assert!(fs.read_pool.as_mut().unwrap().drain());
+        assert_eq!(*events.lock().unwrap(), ["reply", "scope", "completion"]);
+    }
+}
+
+#[derive(Debug)]
+struct StalledContent(Mutex<TestBackend>);
+
+impl crate::ReadContent for StalledContent {
+    fn fetch_grain(
+        &self,
+        id: &GrainId,
+        size: u32,
+        pass: crate::ReadPass,
+    ) -> Result<crate::ReadGrain, granary_vfs::GrainUnavailable> {
+        let mut backend = self.0.lock().unwrap();
+        if pass == crate::ReadPass::Local && backend.stall.is_some() {
+            Ok(crate::ReadGrain::Miss)
+        } else {
+            backend.grain(id, size).map(crate::ReadGrain::Ready)
+        }
+    }
+}
+
 /// A backend holding `BYTES` whose `grain` signals the returned receiver,
 /// then waits until the returned sender sends or is dropped.
 fn stalled_backend() -> (TestBackend, mpsc::Receiver<()>, mpsc::Sender<()>) {
@@ -419,6 +617,55 @@ fn a_panic_in_a_reads_fetch_spares_the_adapter_and_abandons_at_destroy() {
     );
 }
 
+/// A fetch released by the drain can panic after destroy's first panic check.
+#[test]
+fn a_panic_during_read_pool_drain_abandons_at_destroy() {
+    let (mut content, entered, release) = stalled_backend();
+    content.panics = true;
+    let backend = TestBackend::default();
+    let shutdowns = Arc::clone(&backend.shutdown_calls);
+    let closes = Arc::clone(&backend.drop_closes);
+    let mut fs = mount(backend, crate::MountWritability::ReadOnly);
+    let _stop = fs
+        .start_read_pool(
+            Box::new(StalledContent(Mutex::new(content))),
+            Box::new(move || {
+                let _ = release.send(());
+            }),
+        )
+        .unwrap();
+    let ino = ino_of(&fs, b"leaf");
+    let fh = fs.open_flags_handle(ino, fuser::OpenFlags(0)).unwrap();
+    let (reply, result) = mpsc::channel();
+    fs.dispatch_read(
+        fs.read_pool.as_ref().unwrap(),
+        ino,
+        fh,
+        0,
+        LEN,
+        move |outcome| {
+            let _ = reply.send(outcome);
+        },
+    );
+    entered.recv_timeout(ENTRY_WAIT).unwrap();
+    assert!(!fs.worker_panic.seen());
+    fuser::Filesystem::destroy(&mut fs);
+    assert!(fs.worker_panic.seen());
+    assert_eq!(
+        result.recv_timeout(ENTRY_WAIT).unwrap(),
+        Err(fuser::Errno::EIO)
+    );
+    drop(fs);
+    assert_eq!(
+        (
+            shutdowns.load(Ordering::SeqCst),
+            closes.load(Ordering::SeqCst)
+        ),
+        (0, 0),
+        "(shutdowns, closes on drop)"
+    );
+}
+
 /// A grain that arrives after a different callback panics is not served.
 #[test]
 fn a_released_read_refuses_its_bytes_after_another_callback_panics() {
@@ -444,6 +691,43 @@ fn a_released_read_refuses_its_bytes_after_another_callback_panics() {
     assert!(panicked);
     assert_eq!(
         read.map_err(super::super::ReplyError::errno),
+        Err(fuser::Errno::EIO)
+    );
+}
+
+/// A successful download replies EIO if another callback has panicked.
+#[test]
+fn pooled_read_refuses_downloaded_bytes_after_another_callback_panics() {
+    let (backend, entered, release) = stalled_backend();
+    let mut fs = mount(TestBackend::default(), crate::MountWritability::ReadOnly);
+    let _stop = fs
+        .start_read_pool(
+            Box::new(StalledContent(Mutex::new(backend))),
+            Box::new(|| {}),
+        )
+        .unwrap();
+    let ino = ino_of(&fs, b"leaf");
+    let fh = fs.open_flags_handle(ino, fuser::OpenFlags(0)).unwrap();
+    let (reply, result) = mpsc::channel();
+    fs.dispatch_read(
+        fs.read_pool.as_ref().unwrap(),
+        ino,
+        fh,
+        0,
+        LEN,
+        move |outcome| {
+            let _ = reply.send(outcome);
+        },
+    );
+    entered.recv_timeout(ENTRY_WAIT).unwrap();
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _watch = fs.begin(crate::Callback::Getattr);
+        panic!("simulated callback panic");
+    }));
+    assert!(panicked.is_err() && fs.worker_panic.seen());
+    release.send(()).unwrap();
+    assert_eq!(
+        result.recv_timeout(ENTRY_WAIT).unwrap(),
         Err(fuser::Errno::EIO)
     );
 }

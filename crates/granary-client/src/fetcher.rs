@@ -743,6 +743,16 @@ enum CacheHit {
 #[derive(Debug)]
 pub(crate) struct CacheMiss(Want);
 
+/// Selects which work a mount's cache probe accounts for.
+#[derive(Clone, Copy)]
+pub(crate) enum ProbeAccounting {
+    All,
+    Hit,
+    /// Counts a want only if the probe misses and leaves it for the download path.
+    Miss,
+    None,
+}
+
 /// The local result of probing one want.
 #[derive(Debug)]
 pub(crate) enum CacheProbe {
@@ -1316,8 +1326,18 @@ impl<'r, R: BinStore> Fetcher<'r, R> {
     /// when `fetch_one` admits it to a wire slot.
     /// Pair recovery has already probed the caches and counted both wants.
     pub(crate) fn probe_one(&mut self, cache: Option<&mut Cache>, want: Want) -> CacheProbe {
+        self.probe_one_with_accounting(cache, want, ProbeAccounting::All)
+    }
+
+    /// Applies admission checks and counts wants and cache hits according to the probe policy.
+    pub(crate) fn probe_one_with_accounting(
+        &mut self,
+        cache: Option<&mut Cache>,
+        want: Want,
+        accounting: ProbeAccounting,
+    ) -> CacheProbe {
         let fresh = self.pair_deadline.is_none();
-        let counters = &mut self.state.counters;
+        let mut counts = ReadPathCounters::default();
         let mut delivery = None;
         let mut capture = |_, outcome, charged| {
             let released = immediate_release(&outcome, charged);
@@ -1327,9 +1347,13 @@ impl<'r, R: BinStore> Fetcher<'r, R> {
         let Ok(mut queue) = admit_or_refuse(
             [Ok::<_, std::convert::Infallible>(want)],
             &mut capture,
-            fresh.then_some(&mut *counters),
+            fresh.then_some(&mut counts),
         );
-        let observation = CacheObservation::new(self.state.metrics.as_ref(), self.state.phase);
+        let count_hits = matches!(accounting, ProbeAccounting::All | ProbeAccounting::Hit);
+        let observation = CacheObservation::new(
+            self.state.metrics.as_ref().filter(|_| count_hits),
+            self.state.phase,
+        );
         if let Some(want) = queue.pop_front()
             && let CacheHit::Miss = deliver_cache_hit(
                 if fresh { cache } else { None },
@@ -1337,11 +1361,17 @@ impl<'r, R: BinStore> Fetcher<'r, R> {
                 &mut 0,
                 true,
                 &mut capture,
-                counters,
+                &mut counts,
                 observation,
             )
         {
+            if matches!(accounting, ProbeAccounting::All | ProbeAccounting::Miss) {
+                self.state.merge_read_counters(counts);
+            }
             return CacheProbe::Miss(CacheMiss(want));
+        }
+        if count_hits {
+            self.state.merge_read_counters(counts);
         }
         CacheProbe::Complete(delivery)
     }

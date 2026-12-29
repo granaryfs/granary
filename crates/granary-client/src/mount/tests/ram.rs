@@ -1152,10 +1152,13 @@ fn read_short_while_long_is_held(reads: &mut Reads, fault: Option<RangeFault>) -
     let mut short = reads.session.content().unwrap();
     let (done, completed) = std::sync::mpsc::channel();
     reads.pause.arm();
+    assert!(
+        !reads.pause.disarm_after_entry(Duration::ZERO),
+        "disarmed before a download reached the pause"
+    );
     std::thread::scope(|scope| {
         let first = scope.spawn(move || long.grain(&slow.id, slow.unpacked_len));
-        let entered = reads.pause.wait_entered();
-        reads.pause.disarm();
+        let entered = reads.pause.disarm_after_entry(Duration::from_secs(10));
         reads.state.lock().unwrap().next_range_fault = fault;
         scope.spawn(move || done.send(short.grain(&fast.id, fast.unpacked_len)).unwrap());
         let fast_bytes = completed.recv_timeout(Duration::from_secs(2));
@@ -1176,9 +1179,12 @@ fn read_short_while_long_is_held(reads: &mut Reads, fault: Option<RangeFault>) -
     })
 }
 
-/// The leader's unwind or the mount stop leaves neither a parked reader nor an active slot.
+/// A leader panic is marked before joined readers wake, and stop also frees its slot.
 #[test]
 fn panic_and_stop_release_joined_mount_downloads() {
+    use granary_fuse::{ReadContent as _, ReadGrain, ReadPass};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     for panic in [false, true] {
         let mut reads = Reads::new();
         let grain = reads.grain(b'A', 512);
@@ -1188,18 +1194,54 @@ fn panic_and_stop_release_joined_mount_downloads() {
         let (stop, stopped) = tokio::sync::watch::channel(false);
         reads.session.set_read_stop(stopped).unwrap();
         let local = Arc::clone(reads.session.local.as_ref().unwrap());
-        let mut leader = reads.session.content().unwrap();
+        let mut leader = reads.session.clone_content().unwrap();
         let mut follower = reads.session.content().unwrap();
+        let seen = Arc::new(AtomicBool::new(false));
+        let mark = Arc::clone(&seen);
+        let observed = Arc::clone(&local);
+        let (cleanup, cleaned) = std::sync::mpsc::channel();
+        leader.set_panic_notify(Box::new(move || {
+            // Report to the test thread so a failed check cannot panic during unwind.
+            let idle = observed.try_lock().map(|cache| cache.downloads_are_idle());
+            let _ = cleanup.send(idle.ok());
+            mark.store(true, Ordering::Release);
+        }));
         reads.pause.arm();
         let (done, completed) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
             let first = scope.spawn(move || leader.grain(&grain.id, 512));
             let entered = reads.pause.wait_entered();
-            scope.spawn(move || done.send(follower.grain(&grain.id, 512)).unwrap());
+            let seen_by_follower = Arc::clone(&seen);
+            scope.spawn(move || {
+                let result = follower.grain(&grain.id, 512);
+                let _ = done.send((result, seen_by_follower.load(Ordering::Acquire)));
+            });
             let joined = wait_for_download_condition(|| {
                 local.try_lock().is_ok_and(|local| local.ram.misses == 2)
             });
+            let (resumed, resume) = std::sync::mpsc::channel();
+            let mut parked = false;
             if panic {
+                let content = reads.session.clone_read_content().unwrap();
+                let (probe, probed) = std::sync::mpsc::channel();
+                scope.spawn(move || {
+                    let _ = probe.send(content.fetch_grain(
+                        &grain.id,
+                        512,
+                        ReadPass::Download {
+                            may_park: true,
+                            replay: false,
+                        },
+                    ));
+                });
+                if let Ok(Ok(ReadGrain::Pending(subscribe))) =
+                    probed.recv_timeout(Duration::from_secs(2))
+                {
+                    subscribe(Box::new(move |success| {
+                        let _ = resumed.send((success, seen.load(Ordering::Acquire)));
+                    }));
+                    parked = true;
+                }
                 reads.pause.release();
             } else {
                 stop.send_replace(true);
@@ -1210,11 +1252,21 @@ fn panic_and_stop_release_joined_mount_downloads() {
             reads.pause.release();
             assert!(entered && joined);
             let first = first.join();
-            let second = second.unwrap().unwrap_err();
+            assert!(!panic || parked, "parked pass waited");
+            let expected_cleanup = panic.then_some(Some(true));
+            assert_eq!(cleaned.try_recv().ok(), expected_cleanup);
+            let (second, seen_at_reply) = second.unwrap();
+            let second = second.unwrap_err();
             if panic {
                 assert!(first.is_err());
                 assert!(second.to_string().contains("panic"));
+                assert_eq!(
+                    resume.recv_timeout(Duration::from_secs(2)),
+                    Ok((false, true))
+                );
+                assert!(seen_at_reply, "synchronous reply preceded mark");
             } else {
+                assert!(!seen_at_reply);
                 assert_eq!(first.unwrap(), Err(second.clone()));
                 assert_eq!(second, GrainUnavailable::new(super::super::READ_STOPPED));
             }
@@ -1500,3 +1552,361 @@ fn reads_repair_missing_and_damaged_cached_objects() {
         );
     }
 }
+
+/// A speculative miss records no work until a worker takes the want.
+#[test]
+fn pooled_cold_want_counts_once() {
+    use granary_fuse::{ReadGrain, ReadPass};
+
+    let mut reads = Reads::new();
+    let grain = reads.grain(b'C', 512);
+    let content = reads.session.clone_read_content().unwrap();
+    let before = reads.session.lock_content_cache().fetch_state.counters();
+    assert!(matches!(
+        content
+            .fetch_grain(&grain.id, 512, ReadPass::Local)
+            .unwrap(),
+        ReadGrain::Miss
+    ));
+    {
+        let local = reads.session.lock_content_cache();
+        assert_eq!(local.fetch_state.counters().wants_bin, before.wants_bin);
+        assert_eq!(local.ram.misses, 0);
+    }
+    assert!(matches!(
+        content.fetch_grain(&grain.id, 512, ReadPass::Download { may_park: true, replay: false }).unwrap(),
+        ReadGrain::Ready(bytes) if bytes == vec![b'C'; 512]
+    ));
+    let local = reads.session.lock_content_cache();
+    let after = local.fetch_state.counters();
+    assert_eq!(after.wants_bin - before.wants_bin, 1);
+    assert_eq!(after.cache_misses - before.cache_misses, 1);
+    assert_eq!(local.ram.misses, 1);
+    drop(local);
+    reads.gets(1);
+}
+
+/// Replaying a cached prefix leaves its disk and RAM counters at one probe.
+#[test]
+fn pooled_read_counts_each_position_once_across_three_grains() {
+    use granary_fuse::{ReadGrain, ReadPass};
+
+    let tree = PublishedTree::publish("pooled-accounting");
+    let mut reads = Reads::open(&tree, scratch_cache_dir(), above_watermark(), QUOTA);
+    let disk = reads.grain(b'D', 512);
+    let ram = reads.grain(b'R', 512);
+    let cold = reads.grain(b'C', 512);
+    reads.read(disk, b'D', 1);
+    let (before, ram_misses) = {
+        let mut local = reads.session.lock_content_cache();
+        local
+            .ram
+            .retain_if_refused(ram.id, &[b'R'; 512], Some(InsertOutcome::Watermark));
+        (local.fetch_state.counters(), local.ram.misses)
+    };
+    let source = reads.session.clone_read_content().unwrap();
+    for pass in [
+        ReadPass::Local,
+        ReadPass::Download {
+            may_park: true,
+            replay: true,
+        },
+    ] {
+        for (grain, tag) in [(disk, b'D'), (ram, b'R')] {
+            assert!(matches!(source.fetch_grain(&grain.id, 512, pass).unwrap(),
+                ReadGrain::Ready(bytes) if bytes == vec![tag; 512]));
+        }
+        if pass == ReadPass::Local {
+            assert!(matches!(
+                source.fetch_grain(&cold.id, 512, pass).unwrap(),
+                ReadGrain::Miss
+            ));
+        }
+    }
+    let pass = ReadPass::Download {
+        may_park: true,
+        replay: false,
+    };
+    assert!(matches!(source.fetch_grain(&cold.id, 512, pass).unwrap(),
+        ReadGrain::Ready(bytes) if bytes == vec![b'C'; 512]));
+    let local = reads.session.lock_content_cache();
+    let after = local.fetch_state.counters();
+    assert_eq!(after.wants_bin - before.wants_bin, 2);
+    assert_eq!(after.cache_hits - before.cache_hits, 1);
+    assert_eq!(after.cache_misses - before.cache_misses, 1);
+    assert_eq!(local.ram.hits, 1);
+    assert_eq!(local.ram.misses - ram_misses, 2);
+}
+
+/// A parked grain reports the checked outcome even when it cannot enter the cache.
+#[test]
+fn pooled_content_publishes_one_checked_outcome_to_parked_readers() {
+    use granary_fuse::{ReadGrain, ReadPass};
+    for fault in [None, Some(RangeFault::Corrupt), Some(RangeFault::Panic)] {
+        let tree = PublishedTree::publish("parked-outcome");
+        let mut reads = Reads::open(&tree, scratch_cache_dir(), above_watermark(), 128);
+        let grain = reads.grain(b'A', 512);
+        let before = reads.session.lock_content_cache().fetch_state.counters();
+        let succeeded = fault.is_none();
+        let panicked = matches!(fault, Some(RangeFault::Panic));
+        reads.state.lock().unwrap().next_range_fault = fault;
+        let content = reads.session.clone_read_content().unwrap();
+        let local = content
+            .fetch_grain(&grain.id, 512, ReadPass::Local)
+            .unwrap();
+        assert!(matches!(local, ReadGrain::Miss));
+        reads.gets(0);
+        reads.pause.arm();
+        let (send, receive) = std::sync::mpsc::channel();
+        let first = std::thread::spawn(move || {
+            content.fetch_grain(
+                &grain.id,
+                512,
+                ReadPass::Download {
+                    may_park: true,
+                    replay: false,
+                },
+            )
+        });
+        let entered = reads.pause.wait_entered();
+        let content = reads.session.clone_read_content().unwrap();
+        let (probes, probe_results) = std::sync::mpsc::channel();
+        let follower = std::thread::spawn(move || {
+            let joined = content.fetch_grain(
+                &grain.id,
+                512,
+                ReadPass::Download {
+                    may_park: true,
+                    replay: false,
+                },
+            );
+            let late = content.fetch_grain(
+                &grain.id,
+                512,
+                ReadPass::Download {
+                    may_park: true,
+                    replay: false,
+                },
+            );
+            let _ = probes.send((joined, late));
+        });
+        let results = probe_results.recv_timeout(Duration::from_secs(2));
+        // Exercise registration both before and after completion.
+        let (late_send, late_receive) = std::sync::mpsc::channel();
+        let late = results.map(|(joined, late)| {
+            if let Ok(ReadGrain::Pending(subscribe)) = joined {
+                subscribe(Box::new(move |outcome| send.send(outcome).unwrap()));
+            }
+            late
+        });
+        reads.pause.release();
+        let first = first.join();
+        follower.join().unwrap();
+        assert!(entered);
+        let ReadGrain::Pending(late) = late
+            .expect("the joiners waited for the held download")
+            .unwrap()
+        else {
+            panic!("the late reader did not park at the held download");
+        };
+        let joined = receive.recv_timeout(Duration::from_secs(2)).unwrap();
+        late(Box::new(move |outcome| late_send.send(outcome).unwrap()));
+        assert_eq!(
+            late_receive.recv_timeout(Duration::from_secs(2)).unwrap(),
+            joined
+        );
+        assert_eq!(joined, succeeded);
+        if panicked {
+            assert!(first.is_err());
+        } else if succeeded {
+            assert!(
+                matches!(first.unwrap().unwrap(), ReadGrain::Ready(bytes) if bytes == vec![b'A'; 512])
+            );
+        } else {
+            assert!(first.unwrap().is_err());
+        }
+        assert!(!object_path(&reads.dir.0, &grain.id).exists());
+        reads.gets(1);
+        let after = reads.session.lock_content_cache().fetch_state.counters();
+        assert_eq!(after.wants_bin - before.wants_bin, 1);
+    }
+}
+
+/// One original GET and at most 31 repeats when neither cache can admit an 8 MiB grain.
+#[test]
+fn pooled_refused_max_grain_can_be_downloaded_once_per_reader() {
+    use granary_fuse::{ReadGrain, ReadPass};
+
+    let tree = PublishedTree::publish("refused-max-grain");
+    let mut reads = Reads::open(&tree, scratch_cache_dir(), under_watermark(), QUOTA);
+    let grain = reads.grain(b'R', 8 * MIB);
+    let before = reads.session.lock_content_cache().fetch_state.counters();
+    let content = reads.session.clone_read_content().unwrap();
+    let first = reads.session.clone_read_content().unwrap();
+    let pass = ReadPass::Download {
+        may_park: true,
+        replay: false,
+    };
+    reads.pause.arm();
+    let leader = std::thread::spawn(move || first.fetch_grain(&grain.id, grain.unpacked_len, pass));
+    let entered = reads.pause.wait_entered();
+    let want = binmap_want(
+        (&reads.session.entries, &reads.session.bins),
+        &grain.id,
+        grain.unpacked_len,
+    )
+    .unwrap();
+    let publication = reads.session.lock_content_cache().download_result(&want);
+    let (send, joined) = std::sync::mpsc::channel();
+    let mut parked = 0;
+    if entered {
+        for _ in 0..31 {
+            let result = content.fetch_grain(&grain.id, grain.unpacked_len, pass);
+            if let Ok(ReadGrain::Pending(subscribe)) = result {
+                let send = send.clone();
+                subscribe(Box::new(move |success| {
+                    let _ = send.send(success);
+                }));
+                parked += 1;
+            }
+        }
+    }
+    reads.pause.release();
+    assert_eq!(parked, 31);
+    assert!(
+        matches!(leader.join().unwrap().unwrap(), ReadGrain::Ready(bytes)
+        if bytes.len() == 8 * MIB && bytes.iter().all(|byte| *byte == b'R'))
+    );
+    reads.gets(1);
+    let shared = reads.session.lock_content_cache().fetch_state.counters();
+    let publication = publication.unwrap();
+    let payload = Arc::downgrade(publication.borrow().as_ref().unwrap().as_ref().unwrap());
+    drop(publication);
+    assert!(
+        payload.upgrade().is_none(),
+        "published payload remained live with 31 waiters"
+    );
+    // Serialize final passes to realize the upper bound: each sees the cache
+    // refusal after the previous worker has retired its download.
+    let pass = ReadPass::Download {
+        may_park: false,
+        replay: true,
+    };
+    for _ in 0..31 {
+        assert!(joined.recv_timeout(Duration::from_secs(2)).unwrap());
+        assert!(
+            matches!(content.fetch_grain(&grain.id, grain.unpacked_len, pass).unwrap(),
+            ReadGrain::Ready(bytes) if bytes.len() == 8 * MIB && bytes.iter().all(|byte| *byte == b'R'))
+        );
+    }
+    reads.gets(32);
+    reads.refused(grain);
+    let cache = reads.session.lock_content_cache();
+    let after = cache.fetch_state.counters();
+    assert_eq!(after.wants_bin - shared.wants_bin, 31);
+    assert_eq!(after.wants_bin - before.wants_bin, 32);
+    assert_eq!(after.cache_hits - before.cache_hits, 0);
+    assert_eq!(after.cache_misses - before.cache_misses, 32);
+    assert_eq!(after.origin_requests - before.origin_requests, 32);
+    assert_eq!(cache.ram.bytes, 0);
+    assert_eq!(cache.ram.misses, 32);
+    assert_eq!(cache.ram.oversized_bypasses, 32);
+}
+
+/// A resumed reader joins a new download of its uncached grain on its own thread.
+#[test]
+fn pooled_resumed_read_joins_a_fresh_download_until_completion_or_stop() {
+    use granary_fuse::{ReadContent as _, ReadGrain, ReadPass};
+
+    for stop_while_joined in [false, true] {
+        let tree = PublishedTree::publish("resumed-join");
+        let mut reads = Reads::open(&tree, scratch_cache_dir(), under_watermark(), QUOTA);
+        let grain = reads.grain(b'R', 8 * MIB);
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        reads.session.set_read_stop(stopped).unwrap();
+        let content = reads.session.clone_read_content().unwrap();
+        let leader = reads.session.clone_read_content().unwrap();
+        let pass = ReadPass::Download {
+            may_park: true,
+            replay: false,
+        };
+        reads.pause.arm();
+        let first =
+            std::thread::spawn(move || leader.fetch_grain(&grain.id, grain.unpacked_len, pass));
+        let entered = reads.pause.wait_entered();
+        let parked = entered.then(|| content.fetch_grain(&grain.id, grain.unpacked_len, pass));
+        let (resumed, resume) = std::sync::mpsc::channel();
+        let subscribed = if let Some(Ok(ReadGrain::Pending(subscribe))) = parked {
+            subscribe(Box::new(move |success| resumed.send(success).unwrap()));
+            true
+        } else {
+            false
+        };
+        reads.pause.release();
+        assert!(matches!(
+            first.join().unwrap().unwrap(),
+            ReadGrain::Ready(_)
+        ));
+        assert!(subscribed && resume.recv_timeout(Duration::from_secs(2)).unwrap());
+        reads.refused(grain);
+
+        // Re-arm the transport with a fresh pause while keeping the same caches and mapping.
+        let pause = RangeReadPause::armed();
+        reads.session.remote = Arc::new(
+            Authority::new(&tree, &reads.state)
+                .with_publication()
+                .with_range_pause(pause.clone()),
+        );
+        let mut leader = reads.session.clone_content().unwrap();
+        // The resumed reader must stop while the new download stays held.
+        leader.read_stop = None;
+        let (done, completed) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let fresh =
+                scope.spawn(move || leader.fetch_grain(&grain.id, grain.unpacked_len, pass));
+            let entered = pause.wait_entered();
+            let receivers = stop.receiver_count();
+            scope.spawn(move || {
+                let pass = ReadPass::Download {
+                    may_park: false,
+                    replay: true,
+                };
+                let _ = done.send(content.fetch_grain(&grain.id, grain.unpacked_len, pass));
+            });
+            // The synchronous wait clones the stop receiver for as long as it waits.
+            let joined = wait_for_download_condition(|| stop.receiver_count() > receivers);
+            let pending = completed.try_recv();
+            if stop_while_joined {
+                stop.send_replace(true);
+            } else {
+                pause.release();
+            }
+            let outcome = completed.recv_timeout(Duration::from_secs(2));
+            pause.release();
+            assert!(
+                entered && joined,
+                "the resumed reader did not wait on the new download"
+            );
+            assert!(matches!(pending, Err(std::sync::mpsc::TryRecvError::Empty)));
+            let result = outcome.unwrap();
+            if stop_while_joined {
+                assert_eq!(
+                    result.unwrap_err(),
+                    GrainUnavailable::new(super::super::READ_STOPPED)
+                );
+            } else {
+                assert!(matches!(
+                    result.unwrap(), ReadGrain::Ready(bytes) if bytes.len() == 8 * MIB && bytes.iter().all(|byte| *byte == b'R')
+                ));
+            }
+            assert!(matches!(
+                fresh.join().unwrap().unwrap(),
+                ReadGrain::Ready(_)
+            ));
+        });
+        reads.gets(2);
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod read_pool_linux;

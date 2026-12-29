@@ -10,6 +10,20 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+/// Starts a prepared adapter for a mounted test.
+///
+/// # Errors
+/// FUSE attachment or initialisation can fail, as can the caller's binding.
+#[cfg(all(target_os = "linux", feature = "test-support"))]
+pub fn spawn_filesystem<B: crate::MountBackend>(
+    filesystem: crate::GranaryFs<B>,
+    mountpoint: &std::path::Path,
+    config: &fuser::Config,
+    bind: impl FnOnce(crate::ViewHandle<B>) -> std::io::Result<()>,
+) -> std::io::Result<fuser::BackgroundSession> {
+    crate::options::spawn_filesystem(filesystem, mountpoint, config, bind)
+}
+
 /// Runs `body` on a worker thread and returns its result, failing the test if
 /// it does not finish within `bound`.
 ///

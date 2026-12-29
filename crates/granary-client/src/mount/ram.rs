@@ -35,11 +35,12 @@ impl RetainedGrains {
         self.entries.iter().any(|(key, _)| key == id)
     }
 
-    /// Checks and promotes a retained grain, or records a miss for the disk probe.
+    /// Checks and promotes a retained grain, counting its first hit. The caller accounts for misses.
     pub(super) fn get(
         &mut self,
         id: &GrainId,
         unpacked_len: u32,
+        replay: bool,
     ) -> Result<Option<Vec<u8>>, GrainUnavailable> {
         let Some((index, (_, bytes))) = self
             .entries
@@ -47,14 +48,15 @@ impl RetainedGrains {
             .enumerate()
             .find(|(_, (key, _))| key == id)
         else {
-            self.misses += 1;
             return Ok(None);
         };
         let delivery = check_fetched_grain(id, unpacked_len, bytes.to_vec())?;
         if let Some(hit) = self.entries.remove(index) {
             self.entries.push_back(hit);
         }
-        self.hits += 1;
+        if !replay {
+            self.hits += 1;
+        }
         Ok(Some(delivery))
     }
 
