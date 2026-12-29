@@ -886,6 +886,27 @@ The corresponding local reports are
 and
 `gran mount: error: COMMIT STOPPED (closed): the served view is closed or its session has ended; pending changes are kept in the store, but nothing more is committed while this mount runs; volume=<name>`.
 
+### Metadata size warning
+
+A writable mount attempts one warning per run when the metadata estimate for
+the version it serves reaches 192 MiB. It reports the initial view after
+attachment and checks each successful switch, whether the mount committed the
+version itself or took it over from another writer. The line gives the version
+and rounds up the sizes of the list of stored chunks and the folder and file
+maps separately. The estimate leaves out the commit record. The warning can
+be lost if the local output queue is full.
+
+Readers have a 256 MiB metadata budget. They reserve room before fetching each
+metadata object and can refuse a version before the full budget is charged.
+A running writable mount can still serve and publish above the budget. A large
+commit can pass both thresholds at once, so a warning can arrive after readers
+already refuse the new version.
+
+Plan a new volume or several smaller ones. Deleting files can reduce the
+folder and file maps, but changing one use of a shared folder can require a
+separate map and make the maps larger. Deleting files and publishing the
+result keeps the old chunk mappings.
+
 ### Commits by other writers
 
 A writable mount picks up commits another writer published when a file or

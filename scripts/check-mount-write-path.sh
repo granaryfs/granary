@@ -113,6 +113,8 @@ CLIENT_HELPERS = {
     "writable_start/shared_finish.rs": {"finish_bound_store", "finish_with"},
     "writable_start/shared_finish/tests.rs": {"landed_refresh_requires_a_whole_tree_covering_the_local_selection"},
     "writable_start/sync.rs": {"attach_sync", "observe_engine_view"},
+    "writable_start/sync/metadata_warning.rs": {"emit_metadata_warning"},
+    "writable_start/sync/metadata_warning/tests.rs": {"metadata_warning_compares_bytes_before_rounding"},
     "writable_start/sync/tests.rs": {"sync_mount_error_table_rows"},
     "writable_start/sync/tests/refusal_mappings.rs": set(),
 }
@@ -405,7 +407,7 @@ def sync_refusal_sources():
             elif path.suffix == ".rs":
                 paths.append(path)
 
-    for name in ("sync", "writable_store", "overlay_store"):
+    for name in ("sync", "writable_store", "overlay_store", "writable_start/sync"):
         walk(CLIENT_SRC / name)
     return paths
 
@@ -522,10 +524,15 @@ def scan():
             need("writable_start/tests.rs" in CLIENT_HELPERS, "start tests missing from common helper inventory")
             need("writable_start/finish.rs" in CLIENT_HELPERS, "finish phase missing from common helper inventory")
             need("writable_start/shared_finish.rs" in CLIENT_HELPERS, "shared finish missing from common helper inventory")
-        elif name in ("writable_start/sync.rs", "writable_start/shared_finish.rs", "signing_input.rs"):
+        elif name in ("writable_start/sync.rs", "writable_start/sync/metadata_warning.rs",
+                      "writable_start/shared_finish.rs", "signing_input.rs"):
             subject = path.stem
             test_start = unique(source.t, "#[cfg(test)] mod tests;", f"{subject} test boundary")
-            need(modules == [test_start + len(values("#[cfg(test)]"))], f"unlisted {subject} helper module")
+            expected_modules = [test_start + len(values("#[cfg(test)]"))]
+            if name == "writable_start/sync.rs":
+                expected_modules.append(unique(source.t, "mod metadata_warning;", "sync metadata warning module"))
+                need("writable_start/sync/metadata_warning.rs" in CLIENT_HELPERS, "sync metadata warning missing from common helper inventory")
+            need(modules == sorted(expected_modules), f"unlisted {subject} helper module")
             need(f"{name[:-3]}/tests.rs" in CLIENT_HELPERS, f"{subject} tests missing from common helper inventory")
         elif name == "writable_start/sync/tests.rs":
             table_module = unique(source.t, "mod refusal_mappings;", "sync refusal table module")

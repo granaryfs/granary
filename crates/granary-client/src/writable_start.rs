@@ -942,6 +942,9 @@ pub struct WritableMount<R, P: OverlayIo> {
     signer: CheckedSigner,
     owner: ([u8; 16], u64, [u8; 16]),
     view_state: sync::MountViewState,
+    /// The first pin's estimate, including the nodes transferred to the snapshot.
+    initial_metadata_size: crate::resolve::MetadataSize,
+    report_state: std::sync::Arc<std::sync::Mutex<sync::ReportState>>,
     view_binding: Option<ViewBinding<R, P>>,
     /// Where the adapter looks for other writers' heads, once an engine is
     /// attached.
@@ -1156,10 +1159,11 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static>
             observe::op_failed(OperationKind::Session, FailureClass::Io);
             WritableStartError::Refused("WritableMountAttachFailed", FailureClass::Io)
         };
+        let start_report = self.backend.reserve_start_report();
         let binding = self.backend.take_view_binding();
         // The engine's landings are bound to the view before the session
         // serves a request, so none is answered without the binding.
-        granary_fuse::spawn_writable_session(
+        let session = granary_fuse::spawn_writable_session(
             self.snapshot,
             self.backend,
             generation,
@@ -1172,7 +1176,9 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static>
                 None => Ok(()),
             },
         )
-        .map_err(|_| failed())
+        .map_err(|_| failed())?;
+        start_report();
+        Ok(session)
     }
 }
 impl<P: OverlayIo> WritableReadiness<HttpStore, P> {
@@ -1887,7 +1893,9 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static>
         self.mutate(operation)
     }
 
+    /// Ends reporting and finishes the writable session's coordination and cache.
     fn shutdown(&mut self) -> Result<(), String> {
+        self.end_reporting();
         if let Some(shutdown) = self.shutdown.clone() {
             // Close the cache after the controller answers, even if it lost
             // the sequence. The handle reports the outcome, so only the
@@ -1922,7 +1930,9 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static>
             }
         }
     }
+    /// Ends reporting and abandons the session without a clean cache close.
     fn abandon(&mut self) {
+        self.end_reporting();
         granary_fuse::MountBackend::abandon(&mut self.session);
     }
 }
@@ -2536,9 +2546,9 @@ where
     let receipt = intent::decode_receipt(&mediator.snapshot().current)
         .map_err(|_| invalid("IntentReceipt"))?;
     let owner = (mediator.writer_uuid(), receipt.epoch, receipt.instance);
-    mediator.bind_mount(std::sync::Arc::new(finish::session_view(
-        &session, pin_nodes, pin_files,
-    )));
+    let initial_view = finish::session_view(&session, pin_nodes, pin_files);
+    let initial_metadata_size = initial_view.metadata_size();
+    mediator.bind_mount(std::sync::Arc::new(initial_view));
     mediator.start_times(std::sync::Arc::new(clock.clone()), start_time);
     // Nothing below can fail: only a start that succeeds warns.
     mediator.warn_if_tree_above_cap();
@@ -2549,6 +2559,8 @@ where
             signer,
             owner,
             view_state: sync::MountViewState::Direct,
+            initial_metadata_size,
+            report_state: std::sync::Arc::default(),
             view_binding: None,
             view_boundary: None,
             sync_profile: input.sync_profile,

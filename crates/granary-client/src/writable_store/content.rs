@@ -51,6 +51,11 @@ pub(crate) struct ViewContext {
 }
 
 impl ViewContext {
+    /// Estimates the reader's charge for this view's in-memory metadata.
+    pub(crate) fn metadata_size(&self) -> crate::resolve::MetadataSize {
+        crate::resolve::MetadataSize::new(self.bins.len(), self.entries.len(), &self.pin_nodes)
+    }
+
     /// The material one file of this view needs to be read from it: its
     /// payload entry, the grain-list nodes under its spill root, and the
     /// extents of its grains, with this view's base fields and bin table.

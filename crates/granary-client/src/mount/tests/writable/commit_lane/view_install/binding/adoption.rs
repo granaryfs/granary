@@ -1443,7 +1443,7 @@ fn adoption_crash_points_restart_on_the_discovered_head() {
                         &trusted(&tree),
                     ))
                     .unwrap();
-                let (_, _, entries, _) = runtime
+                let (_, _, entries, _, _) = runtime
                     .block_on(crate::writable_start::adoption_verdict(
                         &published, &content,
                     ))

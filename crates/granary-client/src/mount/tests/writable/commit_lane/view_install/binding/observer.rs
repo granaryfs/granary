@@ -677,6 +677,501 @@ fn the_served_version_follows_an_adopted_head() {
     assert_eq!(facts.served_version(), Some(head));
 }
 
+/// The mount's observer applies the configured workspace and warns on installation.
+#[test]
+fn metadata_warning_follows_the_mount_owned_observer() {
+    use granary_fuse::{BoundaryKind, BoundaryOutcome, MountBackend as _};
+
+    let identity = "mount::tests::writable::commit_lane::view_install::binding::observer::metadata_warning_follows_the_mount_owned_observer";
+    if !crate::test_child::in_test_child(identity, |_| {}) {
+        return;
+    }
+    let reports = crate::local_report::local_capture();
+    for (workspace, expected) in [
+        (65_536, BoundaryOutcome::Served),
+        (1_048_576, BoundaryOutcome::Installed),
+    ] {
+        let paths = Paths::new();
+        let tree = mounted_operation_tree();
+        let cfg = WritableStart {
+            construction_workspace_bytes: workspace,
+            ..input(&tree, &paths)
+        };
+        let (ready, state, _) = attempt(&cfg, &tree, "valid", &Events::default());
+        let EngineMount {
+            ready,
+            engine,
+            runtime,
+            faults,
+            state,
+            metrics,
+            tree,
+            paths,
+        } = EngineMount::attached(ready.unwrap(), state, multi_thread(), tree, paths);
+        let (fixture, binding) = BoundMount::from_engine_mount(
+            ready, engine, runtime, faults, state, metrics, tree, paths,
+        );
+        let (boundary, start) = fixture
+            .with_mount(|mount| {
+                let start = mount.reserve_start_report();
+                mount.set_metadata_offset_for_test(192 * 1_048_576);
+                (mount.view_boundary().unwrap(), start)
+            })
+            .unwrap();
+        binding.bind(fixture.view_handle(), |mount| mount).unwrap();
+        start();
+        publish_head(&fixture.tree, &fixture.runtime, FILE_CONTENT, |path| {
+            nest_directories(path, 8);
+        });
+        let head = fixture.tree.seq + 1;
+        let baseline = reports.len();
+        let _runtime = fixture.runtime.enter();
+        assert_eq!(boundary.wait(BoundaryKind::Open, &|| false), expected);
+        let installed = expected == BoundaryOutcome::Installed;
+        assert_eq!(
+            fixture.pin_seq(),
+            Some(if installed { head } else { head - 1 })
+        );
+        assert_eq!(
+            boundary.wait(BoundaryKind::Open, &|| false),
+            BoundaryOutcome::Served
+        );
+        if installed {
+            fixture.write_path(b"f.txt", b"second serving view", false);
+            let lane = fixture.construct(63);
+            assert!(matches!(
+                fixture.drive(&lane, 64).unwrap().outcome,
+                crate::PublicationOutcome::Landed(_)
+            ));
+            assert_eq!(fixture.pin_seq(), Some(head + 1));
+        }
+        let warnings = metadata_warnings(reports, baseline);
+        assert_eq!(warnings.len(), usize::from(installed), "{warnings:?}");
+        if installed {
+            assert!(warnings[0].contains(&format!("version {head} uses about")));
+        }
+    }
+}
+
+/// The mount lands and serves the same version a constrained reader refuses.
+#[test]
+fn metadata_warning_follows_an_own_commit() {
+    let identity = "mount::tests::writable::commit_lane::view_install::binding::observer::metadata_warning_follows_an_own_commit";
+    if !crate::test_child::in_test_child(identity, |_| {}) {
+        return;
+    }
+    let reports = crate::local_report::local_capture();
+    let subscriber = crate::subscriber(
+        crate::LogFormat::Json,
+        tracing_subscriber::EnvFilter::new("off"),
+        Events::default(),
+    );
+    let _telemetry = tracing::subscriber::set_default(subscriber);
+    let (fixture, binding) = BoundMount::unbound(multi_thread());
+    let start = fixture
+        .with_mount(|mount| mount.reserve_start_report())
+        .unwrap();
+    binding.bind(fixture.view_handle(), |mount| mount).unwrap();
+    start();
+    fixture
+        .with_mount(|mount| mount.set_metadata_offset_for_test(256 * 1_048_576))
+        .unwrap();
+    fixture.write_path(b"f.txt", b"metadata warning", false);
+    let baseline = reports.len();
+    assert!(matches!(
+        fixture.drive(&fixture.construct(61), 62).unwrap().outcome,
+        crate::PublicationOutcome::Landed(_)
+    ));
+    let head = fixture.tree.seq + 1;
+    let root = read_published(&fixture.tree, &fixture.tree.volume, head);
+    assert_eq!(
+        fixture.with_mount(|mount| mount.pinned_base_for_test()),
+        Some((root.id(), head))
+    );
+    assert!(
+        fixture
+            .read(b"f.txt")
+            .unwrap()
+            .unwrap()
+            .starts_with(b"metadata warning")
+    );
+    let reader = |charge| {
+        fixture
+            .runtime
+            .block_on(crate::resolve::preamble_with_charge(
+                &fixture.tree.remote,
+                &root,
+                charge,
+            ))
+    };
+    assert!(reader(0).is_ok());
+    // The index fetch fits. The charged index then leaves too little room
+    // for the reader's next fetch reservation.
+    assert!(matches!(
+        reader(240 * 1_048_576 - 1),
+        Err(crate::ResolveError::MetadataBudgetExceeded { .. })
+    ));
+    assert_eq!(
+        metadata_warnings(reports, baseline),
+        [format!(
+            "gran mount: warning: volume \"{}\": version {head} uses about 258 MiB of metadata (257 MiB for the list of stored chunks and 1 MiB for folder and file maps). Readers have a 256 MiB metadata budget. This running mount can keep serving and publishing above that budget. Plan a new volume or several smaller ones.\n",
+            fixture.tree.volume.as_str(),
+        )]
+    );
+    fixture.write_path(b"f.txt", b"another own commit", false);
+    assert!(matches!(
+        fixture.drive(&fixture.construct(63), 64).unwrap().outcome,
+        crate::PublicationOutcome::Landed(_)
+    ));
+    assert_eq!(fixture.pin_seq(), Some(head + 1));
+    assert_eq!(metadata_warnings(reports, baseline).len(), 1);
+}
+
+/// Returns the metadata warnings delivered after the capture's baseline.
+fn metadata_warnings(capture: &crate::local_report::Capture, baseline: usize) -> Vec<String> {
+    capture
+        .since(baseline)
+        .into_iter()
+        .filter(|line| line.contains("uses about"))
+        .collect()
+}
+
+/// Reads the initial version's estimate using the reader's settled charge.
+fn initial_metadata_charge(fixture: &BoundMount) -> u64 {
+    let root = read_published(&fixture.tree, &fixture.tree.volume, fixture.tree.seq);
+    let (pre, charged) = fixture
+        .runtime
+        .block_on(crate::resolve::preamble_with_charge(
+            &fixture.tree.remote,
+            &root,
+            0,
+        ))
+        .unwrap();
+    assert!(!pre.bins.is_empty() && !pre.entries.is_empty() && !pre.nodes.is_empty());
+    let commit_bytes = fixture
+        .runtime
+        .block_on(
+            fixture
+                .tree
+                .remote
+                .get_meta(fixture.tree.volume.as_str(), &pre.doc.sheaf_head),
+        )
+        .unwrap()
+        .len() as u64;
+    // Each extra shard adds a 33-byte index slot and a 14-byte shard header.
+    charged - commit_bytes + (4_096 - pre.shard_ids.len() as u64) * 47
+}
+
+/// Start counts the real initial view at the exact, unrounded threshold.
+#[test]
+fn metadata_warning_start_is_delivered_after_attachment() {
+    let reports = Arc::new(crate::local_report::Capture::default());
+    let _capture = reports.enter();
+    for shortfall in [1, 0] {
+        let (fixture, binding) = BoundMount::unbound(multi_thread());
+        let offset = 192 * 1_048_576 - initial_metadata_charge(&fixture) - shortfall;
+        let baseline = reports.len();
+        let start = fixture
+            .with_mount(|mount| {
+                mount.set_metadata_offset_for_test(offset);
+                mount.reserve_start_report()
+            })
+            .unwrap();
+        let second = fixture
+            .with_mount(|mount| mount.reserve_start_report())
+            .unwrap();
+        assert!(metadata_warnings(&reports, baseline).is_empty());
+        binding.bind(fixture.view_handle(), |mount| mount).unwrap();
+        start();
+        assert_eq!(
+            metadata_warnings(&reports, baseline).len(),
+            usize::from(shortfall == 0),
+            "initial view with a {shortfall}-byte shortfall"
+        );
+        if shortfall == 0 {
+            second();
+            fixture
+                .with_mount(|mount| mount.reserve_start_report())
+                .unwrap()();
+            let warnings = metadata_warnings(&reports, baseline);
+            assert_eq!(warnings.len(), 1);
+            assert!(warnings[0].contains(&format!("version {} uses about", fixture.tree.seq)));
+        }
+    }
+}
+
+/// A qualifying own commit before spawn returns is delivered only on success.
+#[test]
+fn metadata_warning_from_an_install_waits_for_attachment() {
+    let identity = "mount::tests::writable::commit_lane::view_install::binding::observer::metadata_warning_from_an_install_waits_for_attachment";
+    if !crate::test_child::in_test_child(identity, |_| {}) {
+        return;
+    }
+    let reports = crate::local_report::local_capture();
+    for (succeeds, initial_qualifies) in [(false, false), (true, false), (true, true)] {
+        let (fixture, binding) = BoundMount::unbound(multi_thread());
+        let shortfall = u64::from(!initial_qualifies);
+        let offset = 192 * 1_048_576 - initial_metadata_charge(&fixture) - shortfall;
+        let baseline = reports.len();
+        let start = fixture
+            .with_mount(|mount| {
+                mount.set_metadata_offset_for_test(offset);
+                mount.reserve_start_report()
+            })
+            .unwrap();
+
+        // The adapter and binding are real. This models the spawn result after
+        // giving the bound engine time to complete one install.
+        let spawn = || {
+            binding.bind(fixture.view_handle(), |mount| mount).unwrap();
+            fixture.write_path(b"f.txt", b"new contents add a stored chunk", false);
+            assert!(matches!(
+                fixture.drive(&fixture.construct(61), 62).unwrap().outcome,
+                crate::PublicationOutcome::Landed(_)
+            ));
+            assert_eq!(fixture.pin_seq(), Some(fixture.tree.seq + 1));
+            succeeds
+                .then_some(())
+                .ok_or_else(|| std::io::Error::other("spawn failed"))
+        };
+        let spawned = spawn();
+        assert!(
+            metadata_warnings(reports, baseline).is_empty(),
+            "before the attachment callback"
+        );
+        if spawned.is_ok() {
+            start();
+        }
+        let warnings = metadata_warnings(reports, baseline);
+        assert_eq!(warnings.len(), usize::from(succeeds), "{warnings:?}");
+        if succeeds {
+            let reported_seq = fixture.tree.seq + shortfall;
+            assert!(warnings[0].contains(&format!("version {reported_seq} uses about")));
+            fixture
+                .with_mount(|mount| mount.reserve_start_report())
+                .unwrap()();
+            assert_eq!(metadata_warnings(reports, baseline).len(), 1);
+        }
+    }
+}
+
+/// Closing and reopening the same store allows the new run to warn once.
+#[test]
+fn metadata_warning_is_fresh_after_reopening_the_same_store() {
+    use granary_fuse::MountBackend as _;
+
+    let reports = Arc::new(crate::local_report::Capture::default());
+    let _capture = reports.enter();
+    let paths = Paths::new();
+    let tree = mounted_operation_tree();
+    let cfg = input(&tree, &paths);
+    let (first, state, _) = attempt(&cfg, &tree, "valid", &Events::default());
+    let baseline = reports.len();
+    let mut first = first.unwrap().attach();
+    first.backend.set_metadata_offset_for_test(192 * 1_048_576);
+    first.backend.reserve_start_report()();
+    assert_eq!(metadata_warnings(&reports, baseline).len(), 1);
+    first.backend.shutdown().unwrap();
+    drop(first);
+
+    let mut second = restart(&cfg, &tree, &state).unwrap().attach();
+    second.backend.set_metadata_offset_for_test(192 * 1_048_576);
+    second.backend.reserve_start_report()();
+    assert_eq!(metadata_warnings(&reports, baseline).len(), 2);
+    second.backend.shutdown().unwrap();
+}
+
+/// A sink that discards warnings and observes the lock state at submission.
+struct DropFirstWarning {
+    attempts: AtomicUsize,
+    unlocked: AtomicBool,
+    engine: Arc<CommitEngine>,
+    view: ViewHandle<Mount>,
+}
+
+impl crate::LocalRecordWriter for DropFirstWarning {
+    fn write_local(&self, record: &crate::LocalRecord) {
+        if std::str::from_utf8(record.as_bytes())
+            .unwrap()
+            .contains("uses about")
+        {
+            self.attempts.fetch_add(1, Ordering::Relaxed);
+            self.unlocked.store(
+                self.engine.admission_free_for_test() && self.view.try_observe(|_| ()).is_ok(),
+                Ordering::Relaxed,
+            );
+        }
+    }
+}
+
+/// A dropped Local record spends the one attempt, submitted outside both locks.
+#[test]
+fn metadata_warning_is_never_retried_after_sink_loss() {
+    let identity = "mount::tests::writable::commit_lane::view_install::binding::observer::metadata_warning_is_never_retried_after_sink_loss";
+    if !crate::test_child::in_test_child(identity, |_| {}) {
+        return;
+    }
+    let (fixture, binding) = BoundMount::unbound(multi_thread());
+    let sink = Arc::new(DropFirstWarning {
+        attempts: AtomicUsize::new(0),
+        unlocked: AtomicBool::new(false),
+        engine: fixture.engine.clone(),
+        view: fixture.view_handle(),
+    });
+    crate::install_local_reports(sink.clone()).unwrap();
+    let start = fixture
+        .with_mount(|mount| {
+            let start = mount.reserve_start_report();
+            mount.set_metadata_offset_for_test(192 * 1_048_576);
+            start
+        })
+        .unwrap();
+    binding.bind(fixture.view_handle(), |mount| mount).unwrap();
+    start();
+    for (index, contents) in [b"first commit".as_slice(), b"second commit"]
+        .into_iter()
+        .enumerate()
+    {
+        fixture.write_path(b"f.txt", contents, false);
+        let entropy = 61 + u8::try_from(index).unwrap() * 2;
+        assert!(matches!(
+            fixture
+                .drive(&fixture.construct(entropy), entropy + 1)
+                .unwrap()
+                .outcome,
+            crate::PublicationOutcome::Landed(_)
+        ));
+        assert_eq!(fixture.pin_seq(), Some(fixture.tree.seq + index as u64 + 1));
+        assert_eq!(
+            sink.attempts.load(Ordering::Relaxed),
+            1,
+            "warning submissions"
+        );
+    }
+    assert!(
+        sink.unlocked.load(Ordering::Relaxed),
+        "a lock was held during submission"
+    );
+}
+
+/// Each terminal path suppresses new reservations, including the silent mismatch.
+#[test]
+fn metadata_warning_stops_when_the_view_ends() {
+    use granary_fuse::MountBackend as _;
+
+    let reports = Arc::new(crate::local_report::Capture::default());
+    let _capture = reports.enter();
+    let mut warnings = Vec::new();
+    for ending in [
+        "close",
+        "base mismatch",
+        "shutdown",
+        "abandon",
+        "reserved before close",
+    ] {
+        let fixture = BoundMount::new();
+        let baseline = reports.len();
+        let report = fixture
+            .with_mount(|mount| {
+                mount.set_metadata_offset_for_test(192 * 1_048_576);
+                let early =
+                    (ending == "reserved before close").then(|| mount.reserve_start_report());
+                match ending {
+                    "close" | "reserved before close" => mount.close_view_for_test(),
+                    "base mismatch" => {
+                        mount.set_pinned_base_for_test(fixture.tree.seq + 1);
+                        assert_eq!(
+                            mount.observe_engine_view(),
+                            Err(granary_fuse::MountError::Io)
+                        );
+                        assert!(mount.view_pending_for_test());
+                    }
+                    "shutdown" => {
+                        let _ = mount.shutdown();
+                    }
+                    "abandon" => mount.abandon(),
+                    _ => unreachable!(),
+                }
+                early.unwrap_or_else(|| mount.reserve_start_report())
+            })
+            .unwrap();
+        report();
+        warnings.push((ending, metadata_warnings(&reports, baseline).len()));
+    }
+    assert_eq!(
+        warnings,
+        [
+            ("close", 0),
+            ("base mismatch", 0),
+            ("shutdown", 0),
+            ("abandon", 0),
+            ("reserved before close", 1),
+        ]
+    );
+}
+
+/// The startup estimate and the rebuild both charge each stored structure node once.
+#[test]
+fn metadata_warning_uses_the_readers_distinct_structure_charge() {
+    let mut fixture = EngineMount::new();
+    publish_head(&fixture.tree, &fixture.runtime, FILE_CONTENT, |path| {
+        nest_directories(path, 8);
+        // Force an interior node at the root alongside the shared directory leaves.
+        for index in 0..granary_core::manifest::DIR_LEAF_MAX_ENTRIES {
+            std::fs::create_dir(path.join(format!("empty-{index:03}"))).unwrap();
+        }
+    });
+    let root = fixture.published(fixture.tree.seq + 1);
+    let (pre, charged) = fixture
+        .runtime
+        .block_on(crate::resolve::preamble_with_charge(
+            &fixture.tree.remote,
+            &root,
+            0,
+        ))
+        .unwrap();
+    assert!(pre.tree.dirs >= 510 && pre.nodes.len() < 20);
+    let encoded = |id| {
+        fixture
+            .runtime
+            .block_on(
+                fixture
+                    .tree
+                    .remote
+                    .get_meta(fixture.tree.volume.as_str(), id),
+            )
+            .unwrap()
+            .len() as u64
+    };
+    let binmap = encoded(&pre.doc.binmap_index)
+        + encoded(&pre.bin_table)
+        + pre.shard_ids.iter().map(encoded).sum::<u64>()
+        + pre.entries.len() as u64 * 128;
+    let reader_structure = charged - binmap - encoded(&pre.doc.sheaf_head);
+    assert!(reader_structure >= pre.nodes.len() as u64 * 512);
+    let estimate = crate::resolve::MetadataSize::new(pre.bins.len(), pre.entries.len(), &pre.nodes);
+    assert_eq!(estimate.structure_bytes, reader_structure);
+    assert_eq!(
+        estimate.binmap_bytes - binmap,
+        (4_096 - pre.shard_ids.len() as u64) * 47
+    );
+    assert!(estimate.binmap_bytes - binmap <= 192_465);
+
+    let previous = fixture.start_pin();
+    let content = fixture.view_content();
+    let (_, rebuilt) = fixture
+        .runtime
+        .block_on(crate::writable_start::rebuild_view(
+            previous, &root, &content,
+        ))
+        .unwrap();
+    assert_eq!(
+        rebuilt.structure_bytes, reader_structure,
+        "rebuilt structure"
+    );
+    assert_eq!(rebuilt.binmap_bytes, estimate.binmap_bytes);
+}
+
 /// A boundary while a write-capable descriptor is held defers, and once it
 /// has deferred, later boundaries with the descriptor still held still
 /// probe the head so an outage is seen, while reading no root or range.

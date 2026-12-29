@@ -15,6 +15,7 @@
 use super::*;
 use crate::tests::{OwnedChild, test_command};
 use granary_client::{ShutdownCause as C, ShutdownOutcome as O};
+use granary_fuse::MountIdentity;
 use std::os::unix::{
     ffi::OsStringExt as _,
     fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _},
@@ -674,6 +675,11 @@ fn signals_child(mode: &str, directory: &Path) {
     if matches!(mode, "unwatched" | "unbound" | "unbound-held-close") {
         assert_eq!(daemon.exited(), MountOutcome::RuntimeFailure);
         assert_eq!(daemon.stop_begins(), 0);
+        assert_eq!(
+            daemon.start_reports.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected),
+            "a failed attachment ran the start callback"
+        );
         return;
     }
     if mode != "early" {
@@ -681,6 +687,13 @@ fn signals_child(mode: &str, directory: &Path) {
         // The mount is listed before the call that makes it has returned. An
         // answer comes from the session's own thread, so that call is over.
         assert!(daemon.mountpoint.try_exists().unwrap());
+        if mode == "writable" {
+            assert_eq!(
+                daemon.start_reports.recv_timeout(HANG),
+                Ok(true),
+                "the start callback must run with the mount attached"
+            );
+        }
         std::fs::write(directory.join("ready"), b"ready").unwrap();
     }
     if mode == "broken" {
@@ -1457,6 +1470,8 @@ struct ReadDaemon {
 /// A running daemon: its exit, its channel, and its mount point.
 struct Daemon {
     exit: std::sync::mpsc::Receiver<MountOutcome>,
+    /// Whether the mount was attached when the start callback ran.
+    start_reports: std::sync::mpsc::Receiver<bool>,
     #[cfg(feature = "overlay-fault-tests")]
     connection_outlived_run: Option<std::sync::mpsc::Receiver<bool>>,
     signals: std::sync::mpsc::Sender<Exit>,
@@ -1832,6 +1847,7 @@ impl Daemon {
         let (give, take) = std::sync::mpsc::channel();
         let (serving, ready) = std::sync::mpsc::channel();
         let (exited, exit) = std::sync::mpsc::channel();
+        let (report_started, start_reports) = std::sync::mpsc::channel();
         #[cfg(feature = "overlay-fault-tests")]
         let (connection_give, connection_take) = std::sync::mpsc::channel();
         #[cfg(feature = "overlay-fault-tests")]
@@ -1844,6 +1860,7 @@ impl Daemon {
         std::thread::spawn(move || {
             let _dispatch = tracing::dispatcher::set_default(&dispatch);
             let setup = setup(serving);
+            let report_target = target.clone();
             let outcome = run_fuse_daemon(
                 setup.backend,
                 setup.snapshot,
@@ -1856,6 +1873,9 @@ impl Daemon {
                 None,
                 &setup.wire,
                 setup.bind,
+                move || {
+                    let _ = report_started.send(MountIdentity::capture(&report_target).is_ok());
+                },
                 setup.stop.map(|stop| (stop, setup.store.as_path())),
                 setup.read_stop,
                 support,
@@ -1914,6 +1934,7 @@ impl Daemon {
         }
         Self {
             exit,
+            start_reports,
             #[cfg(feature = "overlay-fault-tests")]
             connection_outlived_run,
             signals,

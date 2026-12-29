@@ -1074,7 +1074,7 @@ impl crate::sync::MountViewHook for HeldRefusal {
             }
             (
                 Err(crate::sync::refused("ViewRefused")),
-                crate::sync::Revocation::none(),
+                crate::sync::PostAdmission::none(),
             )
         })
     }
@@ -1087,7 +1087,7 @@ impl crate::sync::MountViewHook for HeldRefusal {
         Box::pin(async {
             (
                 Err(crate::sync::refused("ViewRefused")),
-                crate::sync::Revocation::none(),
+                crate::sync::PostAdmission::none(),
             )
         })
     }
@@ -1099,7 +1099,7 @@ impl crate::sync::MountViewHook for HeldRefusal {
         Box::pin(async {
             (
                 Err(crate::sync::refused("ViewRefused")),
-                crate::sync::Revocation::none(),
+                crate::sync::PostAdmission::none(),
             )
         })
     }

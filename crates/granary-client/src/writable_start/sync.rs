@@ -8,6 +8,7 @@ use crate::{
     AuthorityTransport, ClientMetrics, CoordinationError, MonotonicClock, MountViewContext,
     OverlayError, SharedWritableStore, SyncContent, SyncEngine, SyncRemote, SyncRuntime,
     TokioSyncRuntime, ViewCause, ViewOutcome, WritableStore,
+    resolve::{MetadataBudget, MetadataSize},
     sync::{Adopted, Begin, HeadObserver, Observed, PublishedRoot, VIEW_PROBE_DEADLINE},
     writable_store::{AdmittedSync, ViewContext},
 };
@@ -19,6 +20,7 @@ use granary_core::{
     grainsource::{GrainSource, GrainSourceError},
     hash::GrainId,
     manifest::{self, FileGrains},
+    root::VolumeName,
     rootstore::{RootStore, RootStoreError},
     secure_random::SecureRandom,
 };
@@ -27,6 +29,10 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex, Weak},
 };
+
+mod metadata_warning;
+pub(super) use metadata_warning::ReportState;
+use metadata_warning::{MetadataWarning, emit_metadata_warning};
 
 fn refused(reason: &'static str) -> CoordinationError {
     crate::sync::refused(reason)
@@ -686,10 +692,12 @@ impl<R: BinStore + Send + Sync + 'static, P: OverlayIo + Send, E: SyncRuntime + 
     }
 }
 
-/// Rebuild the view for `published` from `previous`, the view it replaces:
-/// the new root's binmap is read from the remote, and its manifest structure
+/// Rebuild the view for `published` and estimate its metadata charge.
+///
+/// The new root's binmap is read from the remote, and its manifest structure
 /// is walked with every node checked for membership in that binmap and for
-/// coverage of what it names. A node is taken from `previous` by id, then
+/// coverage of what it names. A node is taken from the replaced view, `previous`,
+/// by id, then
 /// from the mount's store by id, and only then from the remote through the
 /// new binmap, so the fetch count is the count of nodes new to this client.
 /// A stored copy that fails hash authentication counts as absent and is
@@ -725,7 +733,7 @@ pub(crate) async fn rebuild_view<R, P, E>(
     previous: Arc<ViewContext>,
     published: &PublishedRoot,
     content: &MountSyncContent<R, P, E>,
-) -> Result<ViewContext, CoordinationError>
+) -> Result<(ViewContext, MetadataSize), CoordinationError>
 where
     R: BinStore + Send + Sync + 'static,
     P: OverlayIo + Send + 'static,
@@ -762,14 +770,14 @@ fn kept_range(error: RootStoreError) -> CoordinationError {
     crate::sync::binmap_error(crate::PublishError::Remote(error))
 }
 
-/// [`rebuild_view`], a node's refused or overflowing range answer given the
-/// class `refused_range` gives it.
+/// Rebuilds the view and estimates its metadata, classifying a refused or
+/// overflowing node range with `refused_range`.
 async fn rebuild_view_as<R, P, E>(
     previous: Arc<ViewContext>,
     published: &PublishedRoot,
     content: &MountSyncContent<R, P, E>,
     refused_range: fn(RootStoreError) -> CoordinationError,
-) -> Result<ViewContext, CoordinationError>
+) -> Result<(ViewContext, MetadataSize), CoordinationError>
 where
     R: BinStore + Send + Sync + 'static,
     P: OverlayIo + Send + 'static,
@@ -793,7 +801,7 @@ where
         .map_err(crate::sync::binmap_error)?;
     let manifest_root = published.doc().manifest_root;
     let content = content.clone();
-    let (known, bins, pin_nodes, pin_files) = runtime
+    let (known, bins, pin_nodes, pin_files, size) = runtime
         .blocking(move || {
             let known = binmap.known;
             let bins: Arc<[[u8; 32]]> = Arc::from(binmap.bins);
@@ -842,7 +850,9 @@ where
             validated.map_err(|_| refused("SyncBase"))?;
             let pin_nodes = recorded.into_inner();
             let mut pin_files = BTreeMap::new();
+            let mut structure = MetadataBudget::default();
             for bytes in pin_nodes.values() {
+                structure.fold_structure_node(bytes.len());
                 let (kind, cursor) = open_envelope(bytes).map_err(|_| refused("SyncBase"))?;
                 if kind != ObjectType::DirLeaf {
                     continue;
@@ -855,24 +865,29 @@ where
                     }
                 }
             }
-            Ok((known, bins, pin_nodes, pin_files))
+            let size = MetadataSize::from_structure_budget(bins.len(), known.len(), &structure);
+            Ok((known, bins, pin_nodes, pin_files, size))
         })
         .await
         .map_err(|_| refused("SyncMaterializationLost"))??;
-    Ok(ViewContext {
-        base_id: published.id(),
-        base_seq: published.seq(),
-        base_bytes: published.bytes().to_vec(),
-        bins,
-        entries: known,
-        pin_files,
-        pin_nodes,
-    })
+    Ok((
+        ViewContext {
+            base_id: published.id(),
+            base_seq: published.seq(),
+            base_bytes: published.bytes().to_vec(),
+            bins,
+            entries: known,
+            pin_files,
+            pin_nodes,
+        },
+        size,
+    ))
 }
 
-/// A rebuilt view and the pin it was rebuilt from, or the refusal that
-/// closes the mount's view.
-pub(crate) type ViewVerdict = Result<(ViewContext, Arc<ViewContext>), CoordinationError>;
+/// A rebuilt view, its previous pin and metadata estimate, or the refusal
+/// that closes the mount's view.
+pub(crate) type ViewVerdict =
+    Result<(ViewContext, Arc<ViewContext>, MetadataSize), CoordinationError>;
 
 /// Rebuild the view for `root` from the mount's pin and check that the
 /// mount can serve it. A rebuild that fails on a store still serving its
@@ -895,11 +910,13 @@ where
     let rebuilt = match content.mediator.with(|local| pinned(local)) {
         Ok(previous) => rebuild_view(previous.clone(), root, content)
             .await
-            .map(|view| (view, previous)),
+            .map(|(view, size)| (view, previous, size)),
         Err(error) => Err(error),
     };
     match rebuilt {
-        Ok((view, previous)) => Ok(check_servable(&view, &previous).map(|()| (view, previous))),
+        Ok((view, previous, size)) => {
+            Ok(check_servable(&view, &previous).map(|()| (view, previous, size)))
+        }
         Err(error) => failed_rebuild(&content.mediator, error),
     }
 }
@@ -938,14 +955,15 @@ impl AdoptionWalk {
 }
 
 /// A view rebuilt for an adopted head, with its walk, its base entries and
-/// the pin it was rebuilt from; or the refusal the adoption decides on under
-/// the gate.
+/// the pin it was rebuilt from, and its metadata estimate, or the refusal
+/// the adoption decides on under the gate.
 pub(crate) type AdoptionVerdict = Result<
     (
         ViewContext,
         AdoptionWalk,
         Vec<crate::OverlayEntry>,
         Arc<ViewContext>,
+        MetadataSize,
     ),
     CoordinationError,
 >;
@@ -972,10 +990,10 @@ where
     let rebuilt = match content.mediator.with(|local| pinned(local)) {
         Ok(previous) => rebuild_view_as(previous.clone(), root, content, kept_range)
             .await
-            .map(|view| (view, previous)),
+            .map(|(view, size)| (view, previous, size)),
         Err(error) => Err(error),
     };
-    let (view, previous) = match rebuilt {
+    let (view, previous, size) = match rebuilt {
         Ok(rebuilt) => rebuilt,
         Err(error) => return failed_rebuild(&content.mediator, error),
     };
@@ -1001,7 +1019,7 @@ where
         })
         .await
         .map_err(|_| refused("SyncMaterializationLost"))??;
-    Ok(Ok((view, walk, entries, previous)))
+    Ok(Ok((view, walk, entries, previous, size)))
 }
 
 /// Refuse a view the mount cannot serve: an entry of a reserved kind, or a
@@ -1095,15 +1113,19 @@ fn view_install_fault(
 }
 
 /// What an install leaves under the adapter gate: how it ended, or the
-/// refusal that kept the view open or closed it, and the open inodes to
-/// revoke when it closed the view.
+/// refusal that kept the view open or closed it, and any deferred effect.
 pub(crate) type GateOutcome = (
     Result<crate::sync::Adopted, CoordinationError>,
-    Option<Vec<u64>>,
+    Option<InstallEffect>,
 );
 
-/// An install's work under the adapter gate, on the mount however the
-/// adapter's backend wraps it.
+/// Work reserved by an install to run after engine admission is released.
+pub(crate) enum InstallEffect {
+    Revoke(Vec<u64>),
+    Report(VolumeName, MetadataWarning),
+}
+
+/// The install action as it reaches the mount through the adapter.
 pub(crate) type GateAction<R, P> = Box<
     dyn FnOnce(&mut WritableMount<R, P>, &mut granary_fuse::ViewAdapter<'_>) -> GateOutcome + Send,
 >;
@@ -1383,8 +1405,8 @@ fn bind_gate<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'st
 }
 
 /// The production view hook: it rebuilds the view, waits for the adapter's
-/// slot, installs under the gate, re-keys what changed, and revokes a closed
-/// view once admission is released.
+/// slot, and installs and re-keys under the gate. It returns any report
+/// or inode revocation for the engine to run after releasing admission.
 struct BoundHook<R, P: OverlayIo, Rem, E> {
     gate: Arc<dyn ViewGate<R, P>>,
     /// Signalled whenever a preparation returns or abandons the slot.
@@ -1404,6 +1426,7 @@ where
     Rem: BinStore + Send + Sync + 'static,
     E: SyncRuntime + 'static,
 {
+    /// Installs this landing and returns any work reserved under the gate.
     fn install(
         &self,
         root: PublishedRoot,
@@ -1417,15 +1440,10 @@ where
             let _finish = FinishInstall(&*self.gate);
             let seq = root.seq();
             match self.install_gated(root, deadline, commit).await {
-                Ok((result, inodes)) => (
-                    result.map(|_| ()),
-                    inodes.map_or_else(crate::sync::Revocation::none, |inodes| {
-                        self.revocation(inodes)
-                    }),
-                ),
+                Ok((result, effect)) => (result.map(|_| ()), self.defer_install_effect(effect)),
                 Err(error) => {
                     crate::observe::mount_view(ViewCause::Landed, ViewOutcome::Refused, seq);
-                    (Err(error), crate::sync::Revocation::none())
+                    (Err(error), crate::sync::PostAdmission::none())
                 }
             }
         })
@@ -1445,14 +1463,15 @@ where
         Box::pin(async move {
             let content = self.content.with_deadline(self.runtime.clone(), deadline);
             let result = match rebuild_verdict(&root, &content).await {
-                Ok(Ok((view, _))) => commit(Arc::new(view)).map(|_| ()),
+                Ok(Ok((view, _, _))) => commit(Arc::new(view)).map(|_| ()),
                 Ok(Err(refusal)) => Err(refusal),
                 Err(error) => Err(error),
             };
-            (result, crate::sync::Revocation::none())
+            (result, crate::sync::PostAdmission::none())
         })
     }
 
+    /// Adopts the head under the gate and returns any reserved work.
     fn adopt(
         &self,
         root: PublishedRoot,
@@ -1462,14 +1481,17 @@ where
         Box::pin(async move {
             let _finish = FinishInstall(&*self.gate);
             match self.adopt_gated(root, deadline, adoption).await {
-                Ok((result, None)) => (result, crate::sync::Revocation::none()),
                 // A close returns the inodes to revoke, whatever closed it.
-                Ok((_, Some(inodes))) => (Ok(Adopted::Closed), self.revocation(inodes)),
-                Err(error) => (Err(error), crate::sync::Revocation::none()),
+                Ok((_, Some(InstallEffect::Revoke(inodes)))) => {
+                    (Ok(Adopted::Closed), self.revocation(inodes))
+                }
+                Ok((result, effect)) => (result, self.defer_install_effect(effect)),
+                Err(error) => (Err(error), crate::sync::PostAdmission::none()),
             }
         })
     }
 
+    /// Closes the view under the gate and defers the inode invalidations.
     fn close(
         &self,
         error: CoordinationError,
@@ -1479,16 +1501,14 @@ where
             let _finish = FinishInstall(&*self.gate);
             let action: GateAction<R, P> = Box::new(move |mount, adapter| {
                 mount.close_view(error);
-                (Ok(Adopted::Closed), Some(adapter.open_inodes().collect()))
+                (
+                    Ok(Adopted::Closed),
+                    Some(InstallEffect::Revoke(adapter.open_inodes().collect())),
+                )
             });
             match self.run_gated(action, deadline).await {
-                Ok((_, inodes)) => (
-                    Ok(()),
-                    inodes.map_or_else(crate::sync::Revocation::none, |inodes| {
-                        self.revocation(inodes)
-                    }),
-                ),
-                Err(error) => (Err(error), crate::sync::Revocation::none()),
+                Ok((_, effect)) => (Ok(()), self.defer_install_effect(effect)),
+                Err(error) => (Err(error), crate::sync::PostAdmission::none()),
             }
         })
     }
@@ -1522,9 +1542,14 @@ where
             // its refusal is the verdict, which closes the view.
             Err(refused("ViewTimeUnrepresentable"))
         };
+        let size = verdict.as_ref().ok().map(|&(_, _, size)| size);
+        let volume = root.volume().clone();
         let action: GateAction<R, P> = Box::new(move |mount, adapter| {
             let result = mount.install_view(&root, verdict, commit);
-            gate_outcome(result, adapter, time)
+            gate_outcome(result, adapter, time, || {
+                let warning = mount.reserve_metadata_warning(root.seq(), size?)?;
+                Some(InstallEffect::Report(volume, warning))
+            })
         });
         self.run_gated(action, deadline).await
     }
@@ -1562,15 +1587,20 @@ where
             Err(refused("ViewTimeUnrepresentable"))
         };
         let gate = self.gate.clone();
+        let size = verdict.as_ref().ok().map(|&(.., size)| size);
+        let volume = root.volume().clone();
         let action: GateAction<R, P> = Box::new(move |mount, adapter| {
             let writers = gate.write_capable(adapter);
             let result = mount.adopt_view(&root, verdict, adoption, writers);
-            gate_outcome(result, adapter, time)
+            gate_outcome(result, adapter, time, || {
+                let warning = mount.reserve_metadata_warning(root.seq(), size?)?;
+                Some(InstallEffect::Report(volume, warning))
+            })
         });
         self.run_gated(action, deadline).await
     }
 
-    /// Wait for the adapter's slot and run `action` under the gate.
+    /// Runs the install under the adapter gate on the blocking worker.
     ///
     /// # Errors
     /// `SyncDeadline` for a slot not returned in time: `action` did not run.
@@ -1605,10 +1635,21 @@ where
         }
     }
 
+    /// Carries the deferred effect through the engine's post-admission callback.
+    fn defer_install_effect(&self, effect: Option<InstallEffect>) -> crate::sync::PostAdmission {
+        match effect {
+            Some(InstallEffect::Report(volume, warning)) => {
+                crate::sync::PostAdmission::new(move || emit_metadata_warning(volume, warning))
+            }
+            Some(InstallEffect::Revoke(inodes)) => self.revocation(inodes),
+            None => crate::sync::PostAdmission::none(),
+        }
+    }
+
     /// Send the invalidations on a detached task: nothing waits for them.
-    fn revocation(&self, inodes: Vec<u64>) -> crate::sync::Revocation {
+    fn revocation(&self, inodes: Vec<u64>) -> crate::sync::PostAdmission {
         let (gate, runtime) = (self.gate.clone(), self.runtime.clone());
-        crate::sync::Revocation::new(move || {
+        crate::sync::PostAdmission::new(move || {
             let sends = runtime.clone();
             drop(runtime.spawn(async move {
                 sends
@@ -1811,6 +1852,7 @@ fn gate_outcome(
     result: Result<crate::ViewChange, ViewInstallError>,
     adapter: &mut granary_fuse::ViewAdapter<'_>,
     time: Option<std::time::SystemTime>,
+    reserve: impl FnOnce() -> Option<InstallEffect>,
 ) -> GateOutcome {
     match result {
         Ok(change) => {
@@ -1818,13 +1860,17 @@ fn gate_outcome(
             if let Some(time) = given.or(time) {
                 rekey(adapter, &change, time);
             }
-            (Ok(Adopted::Installed), None)
+            (Ok(Adopted::Installed), reserve())
         }
         Err(ViewInstallError::KeptOpen(error)) => (Err(error), None),
-        Err(ViewInstallError::Closed(error)) => (Err(error), Some(adapter.open_inodes().collect())),
-        Err(ViewInstallError::ClosedAfterLanding) => {
-            (Ok(Adopted::Closed), Some(adapter.open_inodes().collect()))
-        }
+        Err(ViewInstallError::Closed(error)) => (
+            Err(error),
+            Some(InstallEffect::Revoke(adapter.open_inodes().collect())),
+        ),
+        Err(ViewInstallError::ClosedAfterLanding) => (
+            Ok(Adopted::Closed),
+            Some(InstallEffect::Revoke(adapter.open_inodes().collect())),
+        ),
         Err(ViewInstallError::Deferred) => (Ok(Adopted::Deferred), None),
         Err(ViewInstallError::HeadRefused(error)) => (Ok(Adopted::Refused { cause: error }), None),
     }
@@ -2066,6 +2112,7 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static> Wr
         result
     }
 
+    /// Accepts and switches to a rebuilt view, or closes on a refused verdict.
     fn install_verdict(
         &mut self,
         root: &PublishedRoot,
@@ -2076,7 +2123,7 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static> Wr
         if self.view_state != MountViewState::SyncAttached {
             return Err(Closed(self.close_view(refused("ViewPending"))));
         }
-        let (context, previous) = verdict.map_err(|error| Closed(self.close_view(error)))?;
+        let (context, previous, _) = verdict.map_err(|error| Closed(self.close_view(error)))?;
         self.accept_root(root, false)?;
         self.switch_view(root, &previous, move || commit(Arc::new(context)))
     }
@@ -2110,7 +2157,7 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static> Wr
         }
         // The old pin is still verified and served: a head the mount cannot
         // serve is refused rather than closing the view.
-        let (context, walk, entries, previous) = match verdict {
+        let (context, walk, entries, previous, _) = match verdict {
             Ok(view) => view,
             Err(
                 error @ CoordinationError::Refused("ViewUnservable" | "ViewTimeUnrepresentable"),
@@ -2251,6 +2298,7 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static> Wr
 
     /// Close the view: every later call it serves answers `EIO`.
     fn close(&mut self, class: crate::FailureClass) {
+        self.end_reporting();
         self.view_state = MountViewState::ViewPending;
         self.completion_tokens.clear();
         crate::observe::op_failed(crate::OperationKind::View, class);
@@ -2719,6 +2767,7 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static> Wr
             .map_err(granary_fuse::WriteError::Backend)
     }
 
+    /// Admits the captured generation or ends serving on an enforced base mismatch.
     fn admit_mount_view_context(
         &mut self,
         view: MountViewContext,
@@ -2744,6 +2793,7 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static> Wr
         #[cfg(not(any(test, feature = "overlay-fault-tests")))]
         let _ = faults;
         if enforce_base && (view.base_id, view.base_seq) != (pin.base_id, pin.base_seq) {
+            self.end_reporting();
             self.completion_tokens.clear();
             self.view_state = MountViewState::ViewPending;
             return Err(granary_fuse::MountError::Io);

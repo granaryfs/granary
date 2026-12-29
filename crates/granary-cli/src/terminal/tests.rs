@@ -702,9 +702,8 @@ const OTHER_NAMED_REFUSALS: &[&str] = &[
     "journal fenced",
 ];
 
-/// Checks that the named remedies print their guide identifiers before any retry.
-#[test]
-fn writable_mount_guide_refusals_have_a_sentence_and_safe_retry() {
+/// Reads the mount guide from a guarded regular file.
+fn mount_guide() -> String {
     use std::{io::Read as _, path::Path};
 
     let mut guide = String::new();
@@ -714,6 +713,33 @@ fn writable_mount_guide_refusals_have_a_sentence_and_safe_retry() {
     .unwrap()
     .read_to_string(&mut guide)
     .unwrap();
+    guide
+}
+
+/// Checks the guide for the warning threshold, reader budget and remedies.
+#[test]
+fn writable_mount_guide_explains_metadata_warning() {
+    let guide = mount_guide();
+    let (_, tail) = guide.split_once("### Metadata size warning\n").unwrap();
+    let section = tail.split("\n### ").next().unwrap();
+    for required in [
+        "192 MiB",
+        "256 MiB",
+        "Deleting files",
+        "shared folder",
+        "rounds up the sizes",
+        "leaves out the commit record",
+        "keeps the old chunk mappings",
+        "a new volume or several smaller ones",
+    ] {
+        assert!(section.contains(required), "missing {required:?}");
+    }
+}
+
+/// Checks that the named remedies print their guide identifiers before any retry.
+#[test]
+fn writable_mount_guide_refusals_have_a_sentence_and_safe_retry() {
+    let guide = mount_guide();
     let (_, table) = guide.split_once("| Refusal | Remedy |\n").unwrap();
     let names: Vec<_> = table
         .lines()

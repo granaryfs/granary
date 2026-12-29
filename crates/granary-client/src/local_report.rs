@@ -13,6 +13,7 @@ use std::sync::{Arc, OnceLock};
 use granary_core::hash::GrainId;
 use granary_core::root::VolumeName;
 
+use crate::resolve::MetadataSize;
 use crate::{Age, CacheError, ClientEvent, CorrelationId, FailureClass, OperationKind};
 
 static REPORTS: OnceLock<Arc<dyn LocalRecordWriter>> = OnceLock::new();
@@ -222,6 +223,7 @@ enum Report {
     SignatureUnchecked,
     Degraded(VolumeName, u64, Age),
     ViewStale(VolumeName, u64, i64),
+    MetadataSize(VolumeName, u64, MetadataSize),
     CommitStalled(VolumeName),
     Workspace(WorkspaceSite, Option<PathBuf>, u64, u64),
     TreeAboveCap(VolumeName, u64, Option<u64>, u64),
@@ -525,6 +527,11 @@ impl LocalReport {
             store.to_owned(),
         ))
     }
+    /// Describes the estimated metadata size of the version a writable mount serves.
+    pub(crate) fn metadata_size(volume: VolumeName, seq: u64, size: MetadataSize) -> Self {
+        Self(Report::MetadataSize(volume, seq, size))
+    }
+
     /// Deliver through the installed local channel, even with logging OFF.
     /// An absent/closed recipient cannot cause a telemetry fallback.
     pub fn emit(&self) {
@@ -542,6 +549,7 @@ impl LocalReport {
     }
     /// Encode before delivery. There is no telemetry projection of this record.
     #[must_use]
+    #[expect(clippy::too_many_lines, reason = "one match owns the Local templates")]
     pub fn render(&self) -> LocalRecord {
         let mut out = String::new();
         match &self.0 {
@@ -567,6 +575,14 @@ impl LocalReport {
             }
             Report::ViewStale(volume, seq, since) => {
                 let _ = write!(out, "gran mount: warning: STALE (pinned at seq {seq}, since {since}): the authority cannot be reached; this writable mount serves its pinned view of volume={}", volume.as_str());
+            }
+            Report::MetadataSize(volume, seq, size) => {
+                const MIB: u64 = 1024 * 1024;
+                let binmap = size.binmap_bytes.div_ceil(MIB);
+                let structure = size.structure_bytes.div_ceil(MIB);
+                let total = binmap.saturating_add(structure);
+                let limit = crate::resolve::METADATA_BUDGET_BYTES / MIB;
+                let _ = write!(out, "gran mount: warning: volume \"{}\": version {seq} uses about {total} MiB of metadata ({binmap} MiB for the list of stored chunks and {structure} MiB for folder and file maps). Readers have a {limit} MiB metadata budget. This running mount can keep serving and publishing above that budget. Plan a new volume or several smaller ones.", volume.as_str());
             }
             Report::CommitStalled(volume) => {
                 let _ = write!(out, "gran mount: warning: COMMIT STALLED: a commit of volume={} has been refused eight times and is now retried every 10 minutes; fsync fails until it lands or the mount is restarted", volume.as_str());

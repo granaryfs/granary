@@ -1149,6 +1149,7 @@ impl EngineMount {
                 panic!("fixture precondition: the root at {seq} reads: {error}")
             })
     }
+    /// Rebuilds the pinned material for tests that inspect the view.
     fn rebuild(
         &self,
         previous: Arc<ViewContext>,
@@ -1159,6 +1160,7 @@ impl EngineMount {
             .block_on(crate::writable_start::rebuild_view(
                 previous, published, content,
             ))
+            .map(|(view, _)| view)
             .map_err(|error| error_text(&error))
     }
     /// Drain the bin-range log: every `(digest, offset, length)` read since

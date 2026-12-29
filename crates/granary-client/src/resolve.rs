@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
-// @file-disposition-lines: 2495
+// @file-disposition-lines: 2500
 // @file-disposition: SPLIT — DISCHARGED. All three children have landed in the
 // planned order: emission, structure, budget. The file is well under the
 // 3,000-line trigger, so this directive is not OWED — it is kept
@@ -1131,7 +1131,9 @@ mod budget;
 // consumer at all and the compiler refused it outright.
 #[cfg(test)]
 pub(crate) use budget::publisher;
-pub(crate) use budget::{METADATA_BUDGET_BYTES, MetadataBudget, VersionBudget};
+pub(crate) use budget::{
+    METADATA_BUDGET_BYTES, MetadataBudget, MetadataSize, VersionBudget, encoded_binmap_len,
+};
 
 /// Map one [`FetchError`] back into a role-scoped [`ResolveError`],
 /// keeping the richness a direct `RootStoreError` match would carry:
@@ -2490,6 +2492,9 @@ mod emission;
 // parent's own test rows still touch are imported in `tests.rs`, which is
 // `#[cfg(test)]` and so raises no unused import in a production build.
 use emission::emit_target;
+
+#[cfg(test)]
+pub(crate) use tests::preamble_with_charge;
 
 #[cfg(test)]
 mod tests;

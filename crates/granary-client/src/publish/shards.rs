@@ -7,11 +7,7 @@ use super::{
     Policy, PublishError, RemoteState, binmap, choose_prefix_bits, decode_err, fetch_meta,
 };
 use granary_core::binmap::{BinmapIndexDoc, ShardEntry};
-use granary_core::{
-    binstore::BinStore,
-    hash::{DIGEST_LEN, GRAIN_ID_BINARY_LEN, GrainId},
-    root::VolumeName,
-};
+use granary_core::{binstore::BinStore, hash::GrainId, root::VolumeName};
 use granary_store::crypto::{self, TrustedKeys};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -262,10 +258,7 @@ impl State {
         }
         let shards = 1usize << self.next_prefix_bits(additions, policy);
         let entries = self.loaded_entries().saturating_add(additions);
-        let index = binmap::BINMAP_INDEX_FIXED_HEADER_LEN + (1 + shards) * GRAIN_ID_BINARY_LEN;
-        let table = binmap::BINMAP_FIXED_HEADER_LEN + bins * DIGEST_LEN;
-        let bytes = (index + table + shards * binmap::BINMAP_FIXED_HEADER_LEN)
-            .saturating_add(entries.saturating_mul(binmap::SHARD_ENTRY_LEN));
+        let bytes = crate::resolve::encoded_binmap_len(shards, bins, entries);
         Ok((bytes, entries))
     }
 
