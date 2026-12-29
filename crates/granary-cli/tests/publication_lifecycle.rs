@@ -30,7 +30,15 @@ use std::{
     },
     time::Duration,
 };
+
 use tokio::sync::Semaphore;
+
+#[expect(
+    dead_code,
+    reason = "these rows use only the refusal helper of the shared test support"
+)]
+mod support;
+
 struct Fixture {
     path: PathBuf,
     store: PathBuf,
@@ -192,13 +200,11 @@ fn json(output: Output, code: i32) -> String {
     text
 }
 
-/// A fresh direct publication creates its seed before it refuses the source,
-/// and it refuses this source without a request to the endpoint.
-#[test]
-fn binary_first_run_key_generation_keeps_json_stdout_clean() {
-    let fixture = Fixture::new("ready");
-    let seed = fixture.home.join("generated-seed");
-    let output = Command::new(env!("CARGO_BIN_EXE_gran"))
+/// Publish with a new seed, which a fresh direct publication creates before it
+/// refuses the source. It refuses this source without a request to the endpoint.
+#[track_caller]
+fn publish_with_a_new_seed(fixture: &Fixture, seed: &Path, extra: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_gran"))
         .env_clear()
         .env("HOME", &fixture.home)
         .arg("publish")
@@ -211,12 +217,85 @@ fn binary_first_run_key_generation_keeps_json_stdout_clean() {
             "--direct-s3",
             "--bucket",
             "fixture",
-            "--json",
-            "--key-seed",
         ])
-        .arg(&seed)
+        .args(extra)
+        .arg("--key-seed")
+        .arg(seed)
         .output()
-        .unwrap();
+        .unwrap()
+}
+
+/// The announcement shows the public key once. `gran card new` and `gran cat`
+/// take that value as `--root-key`, and refuse it without its prefix.
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "read the generated public key under the private fixture HOME"
+)]
+fn binary_first_run_shows_the_public_key_ready_for_root_key() {
+    // `/` is refused after the options are read and before any connection.
+    const CARD: &[&str] = &["card", "new", "example.com/fresh"];
+    const CAT: &[&str] = &["cat", "fresh", "/"];
+    let fixture = Fixture::new("ready");
+    let pin = granary_net::config::render_tls_pin(&[1; 32]);
+    let run = |command: &[&str], key: &str| {
+        Command::new(env!("CARGO_BIN_EXE_gran"))
+            .env_clear()
+            .env("HOME", &fixture.home)
+            .args(command)
+            .args(["--endpoint", "https://test.invalid", "--pin", &pin])
+            .args(["--root-key", key])
+            .output()
+            .unwrap()
+    };
+    for (name, extra) in [("text", &[][..]), ("json", &["--json"][..])] {
+        let seed = fixture.home.join(name);
+        let output = publish_with_a_new_seed(&fixture, &seed, extra);
+        let public = std::fs::read(fixture.home.join(format!("{name}.pub"))).unwrap();
+        let digits = hex(&public);
+        let (stdout, stderr) = (
+            String::from_utf8(output.stdout).unwrap(),
+            String::from_utf8(output.stderr).unwrap(),
+        );
+        assert_eq!(
+            format!("{stdout}{stderr}").matches(&digits).count(),
+            1,
+            "{name}: {stdout}{stderr}"
+        );
+        let announcement = if extra.is_empty() { &stdout } else { &stderr };
+        let key = announcement
+            // Unlike `lines`, this keeps a carriage return.
+            .split('\n')
+            .find_map(|line| line.strip_prefix("generated publishing key: "))
+            .unwrap();
+        assert_eq!(key, format!("ed25519:{digits}"), "{name}");
+
+        let output = run(CARD, key);
+        assert_eq!(output.status.code(), Some(0), "{name}: {output:?}");
+        let card = granary_net::connection_card::decode(&output.stdout).unwrap();
+        assert_eq!(card.card().publisher_key.as_slice(), public, "{name}");
+        support::assert_refusal(
+            &run(CAT, key),
+            1,
+            "gran cat: the path names the volume root, which is a directory — name a file inside it",
+        );
+
+        for command in [CARD, CAT] {
+            let output = run(command, &digits);
+            let case = format!("{name}: {command:?}: {output:?}");
+            assert_eq!(output.status.code(), Some(2), "{case}");
+            assert!(output.stdout.is_empty(), "{case}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(stderr.contains("--root-key"), "{case}");
+        }
+    }
+}
+
+#[test]
+fn binary_first_run_key_generation_keeps_json_stdout_clean() {
+    let fixture = Fixture::new("ready");
+    let seed = fixture.home.join("generated-seed");
+    let output = publish_with_a_new_seed(&fixture, &seed, &["--json"]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("generated publishing key:"), "{stderr}");
     let stdout = json(output, 1);

@@ -594,7 +594,7 @@ The command makes no network connection. For the first card, use these sources.
   the card, you can change the server key and leave the card as it is.
 - **Publisher key.** When the first publication generates the signing key,
   `gran publish` prints the public half on the `generated publishing key`
-  line. Use that hex value with the `ed25519:` prefix for `--root-key`.
+  line. Use that value, which starts with `ed25519:`, for `--root-key`.
 
   ```sh
   gran publish ./publisher-store ./tree tools --endpoint https://granary.example.com:8443 \

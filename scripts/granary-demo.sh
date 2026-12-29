@@ -112,13 +112,13 @@ timeout --kill-after=2s 20s gran publish "$work/store" "$work/source" example --
     cat "$work/publish.log" >&2
     exit 1
 }
-key=$(sed -n 's/^generated publishing key: \([0-9a-f]\{64\}\)$/\1/p' "$work/publish.log")
-if [ "${#key}" -ne 64 ]; then
+key=$(sed -n 's/^generated publishing key: \(ed25519:[0-9a-f]\{64\}\)$/\1/p' "$work/publish.log")
+if [ "${#key}" -ne 72 ]; then
     echo 'The demo publish did not report a signing key.' >&2
     exit 1
 fi
 timeout --kill-after=2s 20s gran --log-filter warn cat example hello \
-    --endpoint "$endpoint" --pin "$pin" --root-key "ed25519:$key" > "$work/readback"
+    --endpoint "$endpoint" --pin "$pin" --root-key "$key" > "$work/readback"
 if ! cmp -s "$work/source/hello" "$work/readback"; then
     echo 'The demo readback differed from the published sample.' >&2
     exit 1

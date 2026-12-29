@@ -64,6 +64,11 @@ log did not have it. If you installed the unit by hand, install it again and run
 something was mounted at the mountpoint while the server answered, the command ends with
 "already a mount point".
 
+When `gran publish` creates a signing key, it now shows the public key with the
+`ed25519:` prefix, ready to paste into `--root-key`. A script that reads the
+`generated publishing key` line must expect the prefix and must not add it
+again. See [Connection cards for readers](operating-the-server.md#connection-cards-for-readers).
+
 `gran status` shows what the mounts of this machine are doing, also when one hangs or its
 process was killed, and names the next command. With `--json` and its exit code it can feed
 a monitoring system. Mounts of an earlier version are shown as unknown. See
