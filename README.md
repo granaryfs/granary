@@ -22,11 +22,15 @@ development may change.
 
 - Clients mount on Linux today, read-only or writable. The `gran` CLI also
   builds and runs on macOS, without mounting.
-- Each server names its own volumes. Common mount paths from local configuration
-  are planned; server discovery is exploratory.
+- Each server names its own volumes. An administrator can install connection
+  cards on Linux machines, so that each of them can mount a volume read-only by
+  the same name, by default at `/gran/<organization>/<volume>`. See
+  [Mount by name](docs/operating-a-mount.md#mount-by-name). Server discovery is
+  exploratory.
 - A read-only mount serves the publication selected at startup until you
   remount it. Use `--seq` to select a specific publication.
-- The mount handles one filesystem request at a time.
+- A read-only mount handles up to four filesystem requests at a time, but only
+  one of them can read file data. A writable mount handles one request at a time.
 - Files keep their type, size, executable bit and symlink target. Mode, owner
   and timestamps are synthesised by the client. On a writable mount a file's
   time moves when it changes; see
@@ -84,10 +88,10 @@ development may change.
    cached reads and metadata responsive during blocked cold reads.
    [Milestone #15](https://github.com/granaryfs/granary/milestone/15)
    · [#217](https://github.com/granaryfs/granary/issues/217)
-3. **Common mount paths.** Let each Linux machine mount its configured read-only
-   volumes at `/gran/<organization>/<volume>`, such as `/gran/example.com/tools`.
-   Organization names, server addresses, TLS pins and publisher keys come from
-   local configuration.
+3. **Common mount paths.** Linux machines can already mount a configured
+   read-only volume at `/gran/<organization>/<volume>`, such as
+   `/gran/example.com/tools`. Next, mount these volumes when the machine starts,
+   and keep trying while a server cannot be reached.
    [Milestone #25](https://github.com/granaryfs/granary/milestone/25)
 
 ### Planned
@@ -336,7 +340,9 @@ checks the publisher signature. A card is not signed, and it supplies both the
 TLS pins and the public key that signatures are checked against, so import
 cards only from a trusted source. The [native Linux trial](#native-linux-trial)
 shows how to get a card from the loopback demo.
-`gran mount` takes its connection and trust options explicitly.
+`gran mount` takes its connection and trust options explicitly, or for a
+read-only mount from a card that an administrator installed. See
+[Mount by name](docs/operating-a-mount.md#mount-by-name).
 
 ## Run a server or mount a volume
 
