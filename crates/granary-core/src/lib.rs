@@ -40,6 +40,7 @@ pub mod secure_random;
 pub mod sheaf;
 pub mod support;
 pub mod support_trigger;
+pub mod terminal_text;
 pub mod thresh;
 
 #[doc(hidden)]

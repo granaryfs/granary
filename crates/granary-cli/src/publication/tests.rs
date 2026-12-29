@@ -990,6 +990,33 @@ async fn a_direct_write_that_loses_the_race_gives_the_next_command() {
     }
 }
 
+/// Harvest refusals retain the store reason and redact mismatched marker contents.
+#[test]
+fn direct_error_reports_harvest_store_reason() {
+    let diagnostics = [
+        "objects present with no marker (not a GranaryFS store)",
+        "marker mismatch:\n--- store\nPRIVATE_MARKER_SENTINEL\n--- expected\n",
+    ]
+    .map(|detail| {
+        let error = PublishError::Harvest(granary_client::HarvestError::Store(
+            StoreError::Incompatible {
+                detail: detail.into(),
+            },
+        ));
+        let mut report = InvocationReport::new(None);
+        direct_error(&mut report, &error, false);
+        assert_eq!(report.outcome, Outcome::LocalError);
+        report.diagnostic.unwrap()
+    });
+    assert_eq!(
+        diagnostics,
+        [
+            "harvest: store: incompatible store: objects present with no marker (not a GranaryFS store)",
+            "harvest: store: incompatible store marker; use a store compatible with this build",
+        ]
+    );
+}
+
 /// The extra head read must find a verified version at or above the attempted
 /// sequence within one budget for both reads.
 #[tokio::test(start_paused = true)]

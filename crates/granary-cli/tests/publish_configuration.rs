@@ -3,6 +3,163 @@
 
 //! The shipping dispatcher consumes activated configuration and redacts values.
 
+use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
+use std::process::Command;
+
+#[expect(
+    dead_code,
+    reason = "this suite uses only the shared home and refusal fixtures"
+)]
+mod support;
+use support::{Home, assert_refusal};
+
+/// Builds a publish command with a separate source for the store refusal fixtures.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "creates a source directory inside the test-owned home"
+)]
+fn publish_with_store(home: &Home, store: &str) -> Command {
+    let source = home.0.join("source");
+    fs::create_dir_all(&source)
+        .unwrap_or_else(|error| panic!("create source fixture {}: {error}", source.display()));
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o700))
+        .unwrap_or_else(|error| panic!("set source fixture mode on {}: {error}", source.display()));
+    let mut command = home.command();
+    command.env_clear().args([
+        "publish",
+        store,
+        "source",
+        "vol",
+        "--endpoint",
+        "https://test.invalid",
+        "--pin",
+        &granary_net::config::render_tls_pin(&[1; 32]),
+        "--key-seed",
+        "seed",
+    ]);
+    command
+}
+
+/// Publish reports the parent that failed the store custody check.
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "creates a group-writable ancestor inside the test-owned home"
+)]
+fn publish_reports_group_writable_store_ancestor() {
+    let home = Home::new();
+    let parent = home.0.join("shared");
+    fs::create_dir(&parent).unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o775)).unwrap();
+
+    let output = publish_with_store(&home, "shared/store").output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.starts_with(&format!(
+            "gran publish: local-error: incompatible store: {}: store ancestor is group/other-writable without the sticky bit",
+            parent.display()
+        )),
+        "{stderr}"
+    );
+}
+
+/// The suggested chmod command keeps the ancestor's spaces inside one shell word.
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "creates a group-writable ancestor inside the test-owned home"
+)]
+fn publish_quotes_store_ancestor_in_chmod() {
+    let home = Home::new();
+    let parent = home.0.join("shared files");
+    fs::create_dir(&parent).unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o775)).unwrap();
+
+    let output = publish_with_store(&home, "shared files/store")
+        .output()
+        .unwrap();
+    assert_refusal(
+        &output,
+        1,
+        &format!(
+            "gran publish: local-error: incompatible store: {parent}: store ancestor is group/other-writable without the sticky bit; chmod go-w '{parent}'",
+            parent = parent.display()
+        ),
+    );
+}
+
+/// Publish explains why it refuses to adopt objects in an unmarked directory.
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "creates a store and objects directory inside the test-owned home"
+)]
+fn publish_reports_objects_without_store_marker() {
+    let home = Home::new();
+    for path in ["store", "store/objects"] {
+        let path = home.0.join(path);
+        fs::create_dir(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    home.file("store/objects/old-object", b"foreign object");
+
+    let output = publish_with_store(&home, "store").output().unwrap();
+    assert_refusal(
+        &output,
+        1,
+        "gran publish: local-error: incompatible store: objects present with no marker (not a GranaryFS store)",
+    );
+}
+
+/// Both output formats describe marker mismatches without disclosing marker contents.
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "creates a store directory inside the test-owned home"
+)]
+fn publish_redacts_incompatible_store_marker() {
+    let home = Home::new();
+    let store = home.0.join("store");
+    fs::create_dir(&store).unwrap();
+    fs::set_permissions(&store, fs::Permissions::from_mode(0o700)).unwrap();
+    let sentinel = "PRIVATE_MARKER_SENTINEL";
+    let marker = format!("store/{}", granary_client::MARKER_NAME);
+    home.file(&marker, sentinel.as_bytes());
+    fs::set_permissions(home.0.join(marker), fs::Permissions::from_mode(0o444)).unwrap();
+
+    let diagnostic = "incompatible store marker; use a store compatible with this build";
+    let mut command = publish_with_store(&home, "store");
+    let text = command.output().unwrap();
+    let json = command.arg("--json").output().unwrap();
+    assert!(
+        [&text, &json].into_iter().all(|output| {
+            !String::from_utf8_lossy(&output.stdout).contains(sentinel)
+                && !String::from_utf8_lossy(&output.stderr).contains(sentinel)
+        }),
+        "terminal: {text:?}\nJSON: {json:?}"
+    );
+    assert_refusal(
+        &text,
+        1,
+        &format!("gran publish: local-error: {diagnostic}"),
+    );
+    assert_eq!(json.status.code(), Some(1), "{json:?}");
+    let stdout = String::from_utf8_lossy(&json.stdout);
+    assert!(
+        stdout.starts_with('{') && stdout.ends_with("}\n"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("\"outcome\":\"local-error\""), "{stdout}");
+    assert!(stdout.contains("\"exit_code\":1,"), "{stdout}");
+    assert!(
+        stdout.contains(&format!("\"diagnostic\":\"{diagnostic}\"")),
+        "{stdout}"
+    );
+}
+
 #[test]
 #[expect(
     clippy::disallowed_methods,

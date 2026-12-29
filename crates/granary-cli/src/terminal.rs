@@ -15,6 +15,7 @@ use std::time::Duration;
 
 use granary_client::publication_config::CredentialContext;
 use granary_client::{InstantClock, MonotonicClock as _};
+pub(crate) use granary_core::terminal_text::{one_line, shell_quote, shell_word};
 use granary_net::pin::SpkiPin;
 
 /// Match the sink's shutdown allowance: enough for an ordinary stderr drain,
@@ -62,19 +63,6 @@ impl Color {
             }
         }
     }
-}
-
-/// Quote one POSIX shell word if it can be rendered literally on a
-/// single terminal line.
-pub(crate) fn shell_word(value: &std::ffi::OsStr) -> Option<String> {
-    let value = value.to_str()?;
-    (one_line(value) == value).then(|| shell_quote(value))
-}
-
-/// Quote text already known to fit on a single terminal line, such as
-/// the fields of a validated connection card.
-pub(crate) fn shell_quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "'\\''"))
 }
 
 /// Explains which input the operator needs to supply to run the command.
@@ -675,23 +663,6 @@ pub(crate) fn writable_store_diagnostic<'a>(
         diagnostic.push_str("\nRecorded values are unavailable.\nCheck --endpoint and --credential-context before retrying.");
     }
     Some(diagnostic)
-}
-
-/// `text` with every control character (newline, carriage return, escape,
-/// next line U+0085, and the rest) and the Unicode line and paragraph
-/// separators (U+2028, U+2029) written as their Rust escapes, so it prints
-/// as one line for terminals and for Unicode-aware line splitting alike, and
-/// cannot drive the terminal. Printable text, non-ASCII included, is kept.
-pub(crate) fn one_line(text: &str) -> String {
-    text.chars()
-        .map(|c| {
-            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
-                c.escape_default().to_string()
-            } else {
-                c.to_string()
-            }
-        })
-        .collect()
 }
 
 /// Set once a [`write_line`] does not finish within its bound: stderr is

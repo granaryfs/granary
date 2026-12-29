@@ -1087,7 +1087,7 @@ fn writable_nonsticky_store_root_refuses_with_fix() {
             assert_eq!(err.path, scratch.0);
             assert!(
                 err.to_string()
-                    .contains(&format!("chmod go-w {}", scratch.0.display()))
+                    .contains(&format!("chmod go-w '{}'", scratch.0.display()))
             );
         }
         drop(store);
@@ -1095,7 +1095,7 @@ fn writable_nonsticky_store_root_refuses_with_fix() {
         assert_eq!(fs::metadata(&scratch.0).unwrap().mode() & 0o7777, mode);
         assert!(
             err.to_string()
-                .contains(&format!("chmod go-w {}", scratch.0.display()))
+                .contains(&format!("chmod go-w '{}'", scratch.0.display()))
         );
         assert_eq!(
             fs::read(&temporary).unwrap(),
@@ -1129,7 +1129,7 @@ fn walk_control_root_refuses_group_or_other_write() {
     assert_eq!(
         err.to_string(),
         format!(
-            "incompatible store: {path}: store root is group/other-writable; chmod go-w {path}"
+            "incompatible store: {path}: store root is group/other-writable; chmod go-w '{path}'"
         )
     );
 }
@@ -1864,7 +1864,7 @@ fn trust_root_granting_acl_refuses_with_fix() {
         fs::set_permissions(&scratch.0, fs::Permissions::from_mode(mode)).unwrap();
         let result = Store::open_for_writable_mount(&scratch.0);
         assert!(
-            matches!(&result, Err(StoreOpenError::Store(error)) if error.to_string().contains("ls -le")),
+            matches!(&result, Err(StoreOpenError::Store(error)) if error.to_string().contains("ls -lde")),
             "expected ACL refusal with mode {mode:04o}, got {result:?}"
         );
     }
@@ -1872,16 +1872,17 @@ fn trust_root_granting_acl_refuses_with_fix() {
     let err = result.unwrap_err();
     assert_eq!(err.path, scratch.0);
     assert!(err.to_string().contains("the store root"), "{err}");
-    assert!(err.to_string().contains("ls -le"), "{err}");
+    assert!(err.to_string().contains("ls -lde"), "{err}");
     assert!(err.to_string().contains("chmod -a# <index>"), "{err}");
     assert!(!err.to_string().contains("chmod -N"), "{err}");
 }
 
 #[cfg(target_vendor = "apple")]
 #[test]
+/// Both ACL commands name the ancestor with spaces as one shell word.
 fn trust_ancestor_granting_acl_refuses_with_fix() {
     let scratch = Scratch::new();
-    let a = scratch.0.join("a");
+    let a = scratch.0.join("store ancestor");
     let mut store = Store::open(&a.join("root")).unwrap();
     add_acl(&a, "everyone allow read");
     let result = store.publications(scratch.uid());
@@ -1889,9 +1890,41 @@ fn trust_ancestor_granting_acl_refuses_with_fix() {
     let err = result.unwrap_err();
     assert_eq!(err.path, a);
     assert!(err.to_string().contains("a store ancestor"), "{err}");
-    assert!(err.to_string().contains("ls -le"), "{err}");
-    assert!(err.to_string().contains("chmod -a# <index>"), "{err}");
+    let shown = a.display();
+    assert!(
+        err.to_string().contains(&format!("ls -lde '{shown}'")),
+        "{err}"
+    );
+    assert!(
+        err.to_string().contains(&format!(
+            "Remove only the granting entry by using chmod -a# <index> '{shown}'"
+        )),
+        "{err}"
+    );
     assert!(!err.to_string().contains("chmod -N"), "{err}");
+}
+
+#[cfg(target_vendor = "apple")]
+#[test]
+/// A line break in the ancestor path leaves only prose advice.
+fn trust_ancestor_granting_acl_refuses_without_shell_word() {
+    let scratch = Scratch::new();
+    let a = scratch.0.join("store\nancestor");
+    let mut store = Store::open(&a.join("root")).unwrap();
+    add_acl(&a, "everyone allow read");
+    let result = store.publications(scratch.uid());
+    clear_acl(&a);
+    let err = result.unwrap_err();
+    assert_eq!(err.path, a);
+    let reason = err.to_string();
+    assert!(
+        reason.contains("Remove only the granting ACL entry."),
+        "{err}"
+    );
+    assert!(
+        !reason.contains("Run:") && !reason.contains("chmod"),
+        "{err}"
+    );
 }
 
 #[cfg(target_vendor = "apple")]

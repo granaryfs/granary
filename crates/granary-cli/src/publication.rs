@@ -852,15 +852,7 @@ fn open_publication_store(args: &PublishArgs, report: &mut InvocationReport) -> 
             None
         }
         Err(error) => {
-            report.fail(
-                Outcome::LocalError,
-                match &error {
-                    StoreError::Incompatible { .. } => {
-                        "incompatible store marker; use a store compatible with this build".into()
-                    }
-                    _ => error.to_string(),
-                },
-            );
+            report.fail(Outcome::LocalError, one_line(&error.unquoted()));
             None
         }
     }
@@ -2671,11 +2663,9 @@ fn direct_error(report: &mut InvocationReport, error: &PublishError, commit_star
         PublishError::NotAManifestNode { .. } => {
             remote_state("an object is not a manifest node")
         }
-        PublishError::Harvest(granary_client::HarvestError::Store(
-            granary_client::StoreError::Incompatible { .. },
-        )) => (
+        PublishError::Harvest(granary_client::HarvestError::Store(error)) => (
             Outcome::LocalError,
-            "harvest: incompatible store marker".into(),
+            format!("harvest: store: {}", one_line(&error.unquoted())),
         ),
         PublishError::Source(GrainSourceError::Backend(_)) => (
             Outcome::LocalError,

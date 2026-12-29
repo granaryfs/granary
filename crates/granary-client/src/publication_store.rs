@@ -13,6 +13,7 @@ use std::path::{Component, Path, PathBuf};
 use granary_core::hash::GrainId;
 use granary_core::retained_submission::{self as codec, Scope, Submission};
 use granary_core::root::VolumeName;
+use granary_core::terminal_text::shell_word;
 
 use crate::fsguard::at;
 use crate::store::{Store, StoreError, check_store_marker};
@@ -144,22 +145,24 @@ enum Broken {
     RootWritable,
 }
 impl Broken {
+    /// Explain the failed custody check and give a chmod command for a printable path.
     fn reason(&self, path: &Path) -> String {
-        match self {
-            Self::RelativePath => "store path must be absolute".to_owned(),
-            Self::ParentComponent => "store path contains ..; spell the path without ..".to_owned(),
-            Self::AncestorOwner => {
-                "store ancestor must be owned by root or the effective uid".to_owned()
+        let reason = match self {
+            Self::RelativePath => "store path must be absolute",
+            Self::ParentComponent => "store path contains ..; spell the path without ..",
+            Self::AncestorOwner => "store ancestor must be owned by root or the effective uid",
+            Self::RootOwner => "store root must be owned by the effective uid",
+            Self::AncestorWritable => {
+                "store ancestor is group/other-writable without the sticky bit"
             }
-            Self::RootOwner => "store root must be owned by the effective uid".to_owned(),
-            Self::AncestorWritable => format!(
-                "store ancestor is group/other-writable without the sticky bit; chmod go-w {}",
-                path.display()
-            ),
-            Self::RootWritable => format!(
-                "store root is group/other-writable; chmod go-w {}",
-                path.display()
-            ),
+            Self::RootWritable => "store root is group/other-writable",
+        };
+        if matches!(self, Self::AncestorWritable | Self::RootWritable)
+            && let Some(path) = shell_word(path.as_os_str())
+        {
+            format!("{reason}; chmod go-w {path}")
+        } else {
+            reason.to_owned()
         }
     }
 }

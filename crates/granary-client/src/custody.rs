@@ -96,6 +96,8 @@ pub mod acl {
     use std::os::unix::ffi::OsStrExt as _;
     use std::path::Path;
 
+    use granary_core::terminal_text::shell_word;
+
     type Acl = *mut libc::c_void;
     type AclEntry = *mut libc::c_void;
 
@@ -352,6 +354,7 @@ pub mod acl {
         }
     }
 
+    /// Rejects granting ACLs and gives removal advice for the inspected path.
     fn refuse_granting_acl(
         object: &AclObject<'_>,
         shown: &Path,
@@ -443,17 +446,16 @@ pub mod acl {
                 };
             }
             if grants_access {
-                let remedy = if preserve_denies {
-                    format!(
-                        "ls -le {} lists entries; remove the granting entry with chmod -a# <index> {}",
-                        shown.display(),
-                        shown.display()
-                    )
-                } else {
-                    format!("chmod -N {}", shown.display())
+                let remedy = match (preserve_denies, shell_word(shown.as_os_str())) {
+                    (true, Some(path)) => format!(
+                        "Remove only the granting entry by using chmod -a# <index> {path} with its listed index. Run: ls -lde {path}"
+                    ),
+                    (false, Some(path)) => format!("Run: chmod -N {path}"),
+                    (true, None) => "Remove only the granting ACL entry.".to_owned(),
+                    (false, None) => "Remove the extended ACL.".to_owned(),
                 };
                 return Err(AclRefusal::Foreign(format!(
-                    "{}: an ACL entry grants access; {what} must not carry any ACL ALLOW entry. Run: {remedy}",
+                    "{}: an ACL entry grants access; {what} must not carry any ACL ALLOW entry. {remedy}",
                     shown.display(),
                 )));
             }
