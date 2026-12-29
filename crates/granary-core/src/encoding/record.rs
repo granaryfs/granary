@@ -217,6 +217,12 @@ pub(crate) fn take_bounded_bytes<'a>(
     cursor.take(len)
 }
 
+/// Emits a u64 byte count and the exact bytes.
+pub(crate) fn write_bytes(bytes: &[u8], write: &mut impl FnMut(&[u8])) {
+    write(&(bytes.len() as u64).to_be_bytes());
+    write(bytes);
+}
+
 /// Writes the fixed header for a record with the declared body length.
 ///
 /// The caller bounds the completed object including its trailer.

@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::lists::file::{FileRoot, FileTotals};
+use crate::lists::tests::{COPIED_FIELD_BYTES, FAIL_FIELD_RESERVATION};
 use crate::manifest::NameError;
 
 const LINK: &[u8; 72] = b"GRANARY\0\x0b\x03\x07\0\0\0\0\0\0\0\x35\0\0\0\0\0\0\0\0\x01\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01\0\0\0\0\0\0\0\x01a\x04\0\0\0\0\0\0\0\0\x01z";
@@ -11,11 +12,6 @@ const EXACT_FIT: &[u8; 131_072] =
 const UPPER: &[u8; 372] = include_bytes!("../../../fuzz/corpus/list_parts_decode/folder-upper");
 const PROFILES: [FolderProfile; 2] = [FolderProfile::WORKING, FolderProfile::COMPATIBILITY];
 const ID: [u8; 33] = [1; 33];
-
-std::thread_local! {
-    /// Whether the folder decoder copied any bounded field bytes on this thread.
-    pub(super) static COPIED_FIELD_BYTES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
 
 /// Assembles a fixture from independently specified header values and raw row bytes.
 fn frame(height: u8, totals: [u64; 3], count: u64, rows: &[u8]) -> Vec<u8> {
@@ -889,9 +885,17 @@ fn file_part_reports_file_allocation_and_known_other_kind() {
     );
 }
 
-/// Pins the allocation diagnostics for folder encoding and decoding.
+/// Pins the allocation error of folder decoding, and the texts of both
+/// allocation errors.
 #[test]
 fn folder_part_reports_folder_allocation_errors() {
+    for wire in [&LINK[..], UPPER] {
+        FAIL_FIELD_RESERVATION.set(true);
+        assert_eq!(
+            FolderPart::decode(wire, FolderProfile::WORKING, RecordOperation::Read),
+            Err(ListDecodeError::FolderAllocationFailed)
+        );
+    }
     assert_eq!(
         ListEncodeError::FolderAllocationFailed.to_string(),
         "could not reserve space for folder part bytes"

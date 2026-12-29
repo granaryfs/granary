@@ -8,14 +8,19 @@ mod cut;
 mod fetch;
 pub mod file;
 pub mod folder;
+pub(crate) mod ordered;
+pub mod path;
 pub mod read;
 pub mod validate;
 
-use std::fmt;
+#[cfg(test)]
+mod tests;
+
+use std::{collections::TryReserveError, fmt};
 
 use crate::encoding::record::RecordDecodeError;
 use crate::encoding::{Cursor, DecodeError};
-use crate::manifest::{NameError, SymlinkTargetError};
+use crate::manifest::{Name, NameError, SymlinkTargetError};
 
 const MAX_HEIGHT: u8 = 15;
 
@@ -38,6 +43,9 @@ pub enum ListEncodeError {
     FolderTotalsOverflow,
     FolderAllocationFailed,
     UnknownFolderTotals { tag: u8 },
+    OrderedBlock(DecodeError),
+    OrderedBlockAllocationFailed,
+    PathCountOverflow,
 }
 
 impl fmt::Display for ListEncodeError {
@@ -54,13 +62,15 @@ impl fmt::Display for ListEncodeError {
             Self::TotalsOverflow => "file totals overflow",
             Self::AllocationFailed => "could not reserve space for file list data",
             Self::Record(error) => return error.fmt(f),
-            Self::Folder(error) => return error.fmt(f),
+            Self::Folder(error) | Self::OrderedBlock(error) => return error.fmt(f),
             Self::FolderChildTotals => "invalid folder child totals",
             Self::FolderTotalsOverflow => "folder totals overflow",
             Self::FolderAllocationFailed => "could not reserve space for folder part bytes",
+            Self::OrderedBlockAllocationFailed => "could not reserve space for ordered block names",
             Self::UnknownFolderTotals { tag } => {
                 return write!(f, "unknown folder totals for extension 0x{tag:02x}");
             }
+            Self::PathCountOverflow => "path component count overflow",
         })
     }
 }
@@ -70,7 +80,7 @@ impl std::error::Error for ListEncodeError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Record(error) => Some(error),
-            Self::Folder(error) => Some(error),
+            Self::Folder(error) | Self::OrderedBlock(error) => Some(error),
             _ => None,
         }
     }
@@ -92,6 +102,7 @@ pub enum ListDecodeError {
     PieceIdMismatch,
     AllocationFailed,
     FolderAllocationFailed,
+    OrderedBlockAllocationFailed,
 }
 
 impl fmt::Display for ListDecodeError {
@@ -115,6 +126,7 @@ impl fmt::Display for ListDecodeError {
             Self::PieceIdMismatch => "piece identity does not match its reference",
             Self::AllocationFailed => "could not reserve space for file part rows",
             Self::FolderAllocationFailed => "could not reserve space for folder part fields",
+            Self::OrderedBlockAllocationFailed => "could not reserve space for ordered block rows",
         })
     }
 }
@@ -161,4 +173,26 @@ fn take_rows<T>(
         rows.push(take(cursor)?);
     }
     Ok(rows)
+}
+
+/// Copies already bounded field bytes into fallibly reserved storage.
+fn copy_bytes(source: &[u8]) -> Result<Vec<u8>, TryReserveError> {
+    let mut bytes = Vec::new();
+    let capacity = source.len();
+    #[cfg(test)]
+    let capacity = if tests::FAIL_FIELD_RESERVATION.replace(false) {
+        usize::MAX
+    } else {
+        capacity
+    };
+    bytes.try_reserve_exact(capacity)?;
+    bytes.extend_from_slice(source);
+    #[cfg(test)]
+    tests::COPIED_FIELD_BYTES.set(true);
+    Ok(bytes)
+}
+
+/// Copies and validates a bounded name field, using the caller's reservation error.
+fn decode_name(bytes: &[u8], allocation_error: ListDecodeError) -> Result<Name, ListDecodeError> {
+    Name::new(copy_bytes(bytes).map_err(|_| allocation_error)?).map_err(ListDecodeError::Name)
 }

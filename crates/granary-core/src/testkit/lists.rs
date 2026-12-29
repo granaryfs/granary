@@ -4,6 +4,8 @@
 use crate::encoding::record::RecordOperation;
 use crate::lists::file::FilePart;
 use crate::lists::folder::{FolderPart, FolderProfile};
+use crate::lists::ordered::OrderedBlock;
+use crate::lists::path::TreePath;
 
 mod walk;
 pub use walk::list_walk_probe;
@@ -26,5 +28,18 @@ pub fn list_parts_decode_probe(data: &[u8]) {
                 assert_eq!(part.encode(profile).as_deref(), Ok(data));
             }
         }
+    }
+}
+
+/// Exercises ordered name block and path descriptor decoding.
+///
+/// # Panics
+/// Panics if an accepted block or descriptor fails to reproduce its input bytes.
+pub fn ordered_blocks_decode_probe(data: &[u8]) {
+    if let Ok((block, _, total)) = OrderedBlock::decode(data) {
+        assert_eq!(block.encode(), Ok((data.to_vec(), total)));
+    }
+    if let Ok(path) = TreePath::decode(data) {
+        assert_eq!(path.encode(), data);
     }
 }

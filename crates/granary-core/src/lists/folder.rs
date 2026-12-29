@@ -8,7 +8,7 @@ use std::num::NonZeroU64;
 
 use crate::encoding::record::{
     HEADER_LEN, OPERATION_FLAGS, RecordDecodeError, RecordKind, RecordOperation, TEST_VERSION,
-    open_record_envelope, record_envelope, take_bounded_bytes,
+    open_record_envelope, record_envelope, take_bounded_bytes, write_bytes,
 };
 use crate::encoding::{Cursor, DecodeError};
 use crate::hash::{GRAIN_ID_BINARY_LEN, GrainId};
@@ -18,7 +18,7 @@ use crate::manifest::{Name, SymlinkTarget};
 use crate::sheaf::{Timestamp, take_id, take_timestamp};
 
 use super::file::{FileContent, FileTotals};
-use super::{ListDecodeError, ListEncodeError, MAX_HEIGHT, take_rows};
+use super::{ListDecodeError, ListEncodeError, MAX_HEIGHT, copy_bytes, decode_name, take_rows};
 
 const LONG_LEN: usize = size_of::<u64>();
 const MIN_NAME_LEN: usize = LONG_LEN + 1;
@@ -463,7 +463,10 @@ impl FolderEntry {
         // Ordinary entries report name errors before other row errors.
         let name = match tag {
             Ok(0x80..=0xff) => None,
-            _ => Some(decode_name(name_bytes)?),
+            _ => Some(decode_name(
+                name_bytes,
+                ListDecodeError::FolderAllocationFailed,
+            )?),
         };
         let tag = tag?;
         let mask = cursor.u8()?;
@@ -534,7 +537,10 @@ impl FolderEntry {
             }
         };
         Ok(Self {
-            name: name.map_or_else(|| decode_name(name_bytes), Ok)?,
+            name: name.map_or_else(
+                || decode_name(name_bytes, ListDecodeError::FolderAllocationFailed),
+                Ok,
+            )?,
             policy,
             mtime,
             kind,
@@ -635,12 +641,6 @@ fn validate_extension_flags(flags: u8) -> Result<(), ListEncodeError> {
     Ok(())
 }
 
-/// Emits a u64 byte count and the exact bytes.
-fn write_bytes(bytes: &[u8], write: &mut impl FnMut(&[u8])) {
-    write(&(bytes.len() as u64).to_be_bytes());
-    write(bytes);
-}
-
 /// Reads one long field, bounding its allocation by the field cap and available bytes.
 fn take_bytes(
     cursor: &mut Cursor<'_>,
@@ -648,28 +648,15 @@ fn take_bytes(
     what: &'static str,
 ) -> Result<Vec<u8>, ListDecodeError> {
     copy_bytes(take_bounded_bytes(cursor, cap, what)?)
-}
-
-/// Copies already bounded field bytes into fallibly reserved storage.
-pub(super) fn copy_bytes(source: &[u8]) -> Result<Vec<u8>, ListDecodeError> {
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(source.len())
-        .map_err(|_| ListDecodeError::FolderAllocationFailed)?;
-    bytes.extend_from_slice(source);
-    #[cfg(test)]
-    tests::COPIED_FIELD_BYTES.set(true);
-    Ok(bytes)
+        .map_err(|_| ListDecodeError::FolderAllocationFailed)
 }
 
 /// Reads a long-form name and applies the shared byte-level name rules.
 fn take_name(cursor: &mut Cursor<'_>) -> Result<Name, ListDecodeError> {
-    decode_name(take_bounded_bytes(cursor, NAME_MAX, "folder name length")?)
-}
-
-/// Copies and validates a bounded name field.
-pub(super) fn decode_name(bytes: &[u8]) -> Result<Name, ListDecodeError> {
-    Name::new(copy_bytes(bytes)?).map_err(ListDecodeError::Name)
+    decode_name(
+        take_bounded_bytes(cursor, NAME_MAX, "folder name length")?,
+        ListDecodeError::FolderAllocationFailed,
+    )
 }
 
 /// Checks adjacent folder names, distinguishing duplicates from inversions.

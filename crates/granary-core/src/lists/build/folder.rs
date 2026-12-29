@@ -5,15 +5,18 @@
 
 use crate::encoding::record::{HEADER_LEN, RecordDecodeError};
 use crate::hash::GrainId;
-use crate::lists::ListEncodeError;
 use crate::lists::cut::folder_raw_end;
 use crate::lists::folder::{
     FolderChild, FolderContent, FolderEntry, FolderEntryKind, FolderPart, FolderProfile,
-    FolderRoot, check_name_order, copy_bytes, decode_name, invalid,
+    FolderRoot, check_name_order, invalid,
 };
-use crate::manifest::{Name, SymlinkTarget};
+use crate::lists::{ListEncodeError, copy_bytes};
+use crate::manifest::SymlinkTarget;
 
-use super::{Level, ListBuildError, PartLimits, UpperFormat, deliver, finish_upper, push_child};
+use super::{
+    Level, ListBuildError, PartLimits, UpperFormat, deliver, finish_upper, into_bounded_name,
+    push_child,
+};
 
 // Height, three totals, and row count follow the envelope.
 const PART_HEADER_BYTES: usize = HEADER_LEN + 1 + 4 * size_of::<u64>();
@@ -108,9 +111,7 @@ fn row_width(write_row: impl FnOnce(&mut dyn FnMut(&[u8]))) -> Result<usize, Lis
 
 /// Replaces backing storage with spare capacity by fallibly copying its bytes.
 fn into_bounded_entry(mut entry: FolderEntry) -> Result<FolderEntry, ListEncodeError> {
-    if entry.name.capacity() > entry.name.as_bytes().len() {
-        entry.name = copy_name(&entry.name)?;
-    }
+    entry.name = into_bounded_name(entry.name, ListEncodeError::FolderAllocationFailed)?;
     match &mut entry.kind {
         FolderEntryKind::Symlink(target) if target.capacity() > target.as_bytes().len() => {
             *target = SymlinkTarget::new(
@@ -125,11 +126,6 @@ fn into_bounded_entry(mut entry: FolderEntry) -> Result<FolderEntry, ListEncodeE
         _ => {}
     }
     Ok(entry)
-}
-
-/// Copies a validated name into storage bounded by its wire length.
-fn copy_name(name: &Name) -> Result<Name, ListEncodeError> {
-    decode_name(name.as_bytes()).map_err(|_| ListEncodeError::FolderAllocationFailed)
 }
 
 impl UpperFormat for FolderProfile {
