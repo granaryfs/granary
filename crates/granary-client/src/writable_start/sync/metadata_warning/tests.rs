@@ -51,3 +51,26 @@ fn metadata_warning_compares_bytes_before_rounding() {
     };
     assert!(fresh.reserve(1, above).is_some());
 }
+
+/// Obsolete attempts leave the latch free and only a newer serving pin resets it.
+#[test]
+fn view_attempt_reservations_follow_the_serving_pin() {
+    let mut state = ReportState::new(41, 1_048_576);
+    for seq in [40, 41] {
+        assert_eq!(state.reserve_attempt(seq, true), None);
+        assert_eq!(state.reserve_attempt(seq, false), None);
+    }
+    assert_eq!(state.reserve_attempt(42, true), Some((41, 1_048_576)));
+    assert_eq!(state.reserve_attempt(43, false), Some((41, 1_048_576)));
+    state.serves(41);
+    state.serves(40);
+    assert_eq!(state.reserve_attempt(44, true), None);
+    state.serves(42);
+    assert_eq!(state.reserve_attempt(42, true), None);
+    assert_eq!(state.reserve_attempt(44, false), Some((42, 1_048_576)));
+    let due = state.reserve_attempt(45, true);
+    let reports = Mutex::new(state);
+    ReportState::end_reporting(&reports);
+    assert_eq!(reports.lock().unwrap().reserve_attempt(46, false), None);
+    assert_eq!(due, Some((42, 1_048_576)));
+}

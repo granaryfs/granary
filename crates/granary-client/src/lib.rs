@@ -81,6 +81,9 @@ pub use signing_input::{
 mod writable_start;
 #[doc(hidden)]
 pub use writable_start::managed_path;
+
+/// Largest value accepted by the command-line construction workspace option, in MiB.
+pub const MAX_CONSTRUCTION_WORKSPACE_MIB: u32 = 16_384;
 #[cfg(any(test, feature = "overlay-fault-tests"))]
 pub use writable_start::start_faults_for_test;
 pub use writable_start::{

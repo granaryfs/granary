@@ -31,7 +31,7 @@ use std::{
 };
 
 mod metadata_warning;
-pub(super) use metadata_warning::ReportState;
+pub(crate) use metadata_warning::ReportState;
 use metadata_warning::{MetadataWarning, emit_metadata_warning};
 
 fn refused(reason: &'static str) -> CoordinationError {
@@ -1239,6 +1239,8 @@ impl<R, P: OverlayIo> Drop for FinishInstall<'_, R, P> {
 pub struct ViewBinding<R, P: OverlayIo> {
     bind: BindHook<R, P>,
     live: Option<LiveStart>,
+    #[cfg(test)]
+    pub(crate) start_observation_for_test: StartObservation,
 }
 
 pub(super) struct LiveStart {
@@ -1286,6 +1288,13 @@ type BindHook<R, P> = Box<
         + Send,
 >;
 
+#[cfg(test)]
+type ObservationFuture = std::pin::Pin<Box<dyn Future<Output = crate::sync::Observation> + Send>>;
+
+/// Starts the bound observer without the adapter's boundary wait budget.
+#[cfg(test)]
+pub(crate) type StartObservation = Arc<dyn Fn() -> Option<ObservationFuture> + Send + Sync>;
+
 /// A root's time as the kernel holds it, if it can.
 pub(crate) type KernelTime = fn(granary_core::sheaf::Timestamp) -> Option<std::time::SystemTime>;
 
@@ -1312,6 +1321,8 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static> Vi
         M: MonotonicClock + 'static,
         E: SyncRuntime + 'static,
     {
+        #[cfg(test)]
+        let test_observer = observer.clone();
         Self {
             bind: Box::new(move |gate, returned, kernel_time| {
                 engine.set_view_hook(Arc::new(BoundHook {
@@ -1328,6 +1339,12 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static> Vi
                 Ok(())
             }),
             live,
+            #[cfg(test)]
+            start_observation_for_test: Arc::new(move || {
+                test_observer
+                    .observe(false)
+                    .map(|answer| Box::pin(answer) as _)
+            }),
         }
     }
 
@@ -1346,7 +1363,12 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static> Vi
         handle: granary_fuse::ViewHandle<X>,
         project: fn(&mut X) -> &mut WritableMount<R, P>,
     ) -> Result<(), CoordinationError> {
-        let Self { bind, live } = self;
+        let Self {
+            bind,
+            live,
+            #[cfg(test)]
+                start_observation_for_test: _,
+        } = self;
         bind_gate(
             bind,
             Arc::new(Projected { handle, project }),
@@ -1840,6 +1862,11 @@ where
         self.observer.label()
     }
 
+    /// Ends local reporting when the adapter relinquishes the view.
+    fn end_reporting(&self) {
+        self.observer.end_reporting();
+    }
+
     fn unconfirmed(&self) -> bool {
         self.observer.unconfirmed()
     }
@@ -2218,9 +2245,8 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static> Wr
         }
     }
 
-    /// Switch the overlay and bind the view through `commit`, then let each
-    /// held clean object the switch retired keep reading what it opened
-    /// from `previous`, the outgoing pin.
+    /// Switch the overlay through `commit`, publish the serving pin, and let
+    /// each retired clean object keep reading from `previous`.
     fn switch_view(
         &mut self,
         root: &PublishedRoot,
@@ -2239,6 +2265,11 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static> Wr
         }
         let change = match commit() {
             Ok(change) => {
+                // Keep warning reservations out until status has the new pin.
+                let mut reports = self.report_state.lock().ok();
+                if let Some(reports) = &mut reports {
+                    reports.serves(root.seq());
+                }
                 if let Some(facts) = &self.facts {
                     facts.serves(root.seq());
                 }
@@ -2628,14 +2659,15 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static> Wr
         let volume = self
             .mediator
             .with(|store| Ok(store.snapshot().volume.clone()))?;
-        let observer = Arc::new(HeadObserver::new(
+        let observer = HeadObserver::new(
             remote.clone(),
             runtime.clone(),
             volume,
             wall.clone(),
             self.view,
             Some(metrics.clone()),
-        ));
+        );
+        let observer = Arc::new(observer.with_reports(self.report_state.clone()));
         let (engine, post_generation) = SyncEngine::attach_with_runtime(
             self.mediator.clone_arc(),
             remote,

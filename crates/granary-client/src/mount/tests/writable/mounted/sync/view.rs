@@ -983,3 +983,52 @@ fn writable_linux_view_binds_before_the_session_serves() {
          mount left behind)"
     );
 }
+
+/// Repeated strict mounted reads probe the same refused head before adopting a later head.
+#[test]
+fn writable_linux_view_reports_refused_version() {
+    if !venue("writable_linux_view_reports_refused_version") {
+        return;
+    }
+    let identity =
+        "mount::tests::writable::mounted::sync::view::writable_linux_view_reports_refused_version";
+    if !crate::test_child::in_test_child(identity, |_| {}) {
+        return;
+    }
+    let reports = crate::local_report::local_capture();
+    let fixture = SyncMount::strict(sync_deadline());
+    let path = fixture.paths.mountpoint.join("f.txt");
+    let held = std::fs::File::open(&path).unwrap();
+    let served = fixture.tree.seq;
+    let candidate = u64::MAX - 1;
+    let baseline = reports.len();
+    fixture.state.lock().unwrap().listed_head_override = Some(candidate);
+    for read in 1..=2 {
+        let probes = fixture.state.lock().unwrap().probes;
+        assert_eq!(std::fs::read(&path).unwrap(), FILE_CONTENT);
+        let state = fixture.state.lock().unwrap();
+        assert_eq!(state.listed_head_override, Some(candidate));
+        assert!(state.probes > probes, "read {read} did not probe the head");
+    }
+    fixture.state.lock().unwrap().listed_head_override = None;
+    let mut foreign = FILE_CONTENT.to_vec();
+    foreign[..5].copy_from_slice(b"OTHER");
+    let published = publish_source(&fixture.tree, &fixture.runtime, |source| {
+        write_operation_source(source, &foreign);
+    });
+    assert_eq!(std::fs::read(&path).unwrap(), foreign);
+    assert_eq!(super::remote::pin_seq(&fixture), published);
+    let mut old = vec![0; FILE_CONTENT.len()];
+    held.read_exact_at(&mut old, 0).unwrap();
+    assert_eq!(old, FILE_CONTENT);
+    drop(held);
+    let volume = fixture.tree.volume.clone();
+    fixture.finish();
+    assert_eq!(
+        reports.since(baseline),
+        [format!(
+            "gran mount: warning: volume \"{}\": version {candidate} is not taken over because its version number is outside the range a writable mount can use. This mount stays on version {served}. Check that the authority is reporting the current version.\n",
+            volume.as_str(),
+        )]
+    );
+}

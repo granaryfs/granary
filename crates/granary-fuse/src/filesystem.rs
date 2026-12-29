@@ -1562,7 +1562,7 @@ impl<B: MountBackend> Filesystem for GranaryFs<B> {
         })
     }
 
-    /// Relinquishes the adapter state and ends the backend.
+    /// Ends view reporting before relinquishing the slot and ending the backend.
     fn destroy(&mut self) {
         let _watch = self.worker_panic.watch();
         // Obligation 1. After a worker panics, `fuser::Session::run`
@@ -1591,6 +1591,9 @@ impl<B: MountBackend> Filesystem for GranaryFs<B> {
         // from a poisoned mutex. `destroy` ALWAYS relinquishes
         // `MountInner`; a crash chooses the terminal operation.
         // `abandon` disarms the backend before its ordinary `Drop`.
+        if let Some(boundary) = &self.view_boundary {
+            boundary.end_reporting();
+        }
         let (inner, crashed) = match self.inner.lock() {
             Ok(mut guard) => (guard.take(), self.worker_panic.seen()),
             Err(poisoned) => (poisoned.into_inner().take(), true),

@@ -643,13 +643,7 @@ pub(crate) enum Adopted {
     /// The mount holds work of its own, so it keeps its view.
     Deferred,
     /// The head can never be adopted, and nothing changed.
-    Refused {
-        #[expect(
-            dead_code,
-            reason = "the cause is kept for diagnosis; the head observer acts on the refusal alone"
-        )]
-        cause: CoordinationError,
-    },
+    Refused { cause: CoordinationError },
     /// The view is closed.
     Closed,
 }

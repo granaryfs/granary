@@ -12,10 +12,14 @@
 
 use super::engine::{Adopted, HeadAdopter, head_above_pin};
 use super::{SyncRuntime, SyncRuntimeError, refused};
+use crate::writable_start::ReportState;
 use crate::{CoordinationError, ViewCause, ViewOutcome};
 use granary_core::{root::VolumeName, rootstore::RootStore};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
+
+mod report;
+pub(crate) use report::ViewAttemptWarning;
 
 /// How long a view boundary waits, from its request, for the observation it
 /// started: the probe of the authority's head and the adoption it leads to.
@@ -135,6 +139,7 @@ pub(crate) struct HeadObserver<R, E> {
     wall: Arc<dyn granary_core::clock::Clock>,
     mode: crate::ViewMode,
     metrics: Option<crate::ClientMetrics>,
+    reports: Option<Arc<Mutex<ReportState>>>,
     /// Armed by the binding that sets the engine's view hook. Unarmed, no
     /// boundary observes anything.
     adopter: OnceLock<Arc<dyn HeadAdopter>>,
@@ -164,9 +169,14 @@ where
     R: RootStore + 'static,
     E: SyncRuntime + 'static,
 {
-    fn complete(mut self, result: &Result<Observed, CoordinationError>) -> bool {
+    /// Settles the in-flight observation with any warning it identified.
+    fn complete(
+        mut self,
+        result: &Result<Observed, CoordinationError>,
+        warning: Option<(u64, ViewAttemptWarning)>,
+    ) -> bool {
         if let Some(observer) = self.observer.take() {
-            observer.complete(result, self.landings)
+            observer.complete(result, self.landings, warning)
         } else {
             false
         }
@@ -194,6 +204,7 @@ impl<R, E> Drop for ProberGuard<R, E> {
 }
 
 impl<R, E> HeadObserver<R, E> {
+    /// Creates an unarmed observer of the given volume.
     pub(crate) fn new(
         remote: Arc<R>,
         runtime: Arc<E>,
@@ -209,11 +220,25 @@ impl<R, E> HeadObserver<R, E> {
             wall,
             mode,
             metrics,
+            reports: None,
             adopter: OnceLock::new(),
             state: Mutex::default(),
             settled: tokio::sync::watch::channel(0).0,
             #[cfg(test)]
             before_prober_return: Mutex::default(),
+        }
+    }
+
+    /// Shares the serving mount's report state with its observer.
+    pub(crate) fn with_reports(mut self, reports: Arc<Mutex<ReportState>>) -> Self {
+        self.reports = Some(reports);
+        self
+    }
+
+    /// Ends local reports before adapter teardown wakes a pending install.
+    pub(crate) fn end_reporting(&self) {
+        if let Some(reports) = &self.reports {
+            ReportState::end_reporting(reports);
         }
     }
 
@@ -315,21 +340,27 @@ where
     R: RootStore + 'static,
     E: SyncRuntime + 'static,
 {
+    /// Settles a test observation with no numbered warning.
     #[cfg(test)]
     pub(crate) fn complete_for_test(
         self: &Arc<Self>,
         result: &Result<Observed, CoordinationError>,
     ) {
         let landings = self.state().landings;
-        self.complete(result, landings);
+        self.complete(result, landings, None);
     }
 
     /// Publish an observation's answer: clear its in-flight mark, count it,
     /// latch what it decided, and report it once.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one observer-state transition owns the verdict and its reservation"
+    )]
     fn complete(
         self: &Arc<Self>,
         result: &Result<Observed, CoordinationError>,
         landings: u64,
+        warning: Option<(u64, ViewAttemptWarning)>,
     ) -> bool {
         let mut spawn_prober = false;
         let mut discarded = false;
@@ -342,8 +373,17 @@ where
                 | Observed::HeadRefused(_)
                 | Observed::StillRefused)
         );
+        let reserved;
         let report = {
             let mut state = self.state();
+            reserved = warning.and_then(|(seq, warning)| {
+                let (served, workspace_bytes) =
+                    self.reports.as_ref()?.lock().ok()?.reserve_attempt(
+                        seq,
+                        matches!(warning, ViewAttemptWarning::LoadFailed(_)),
+                    )?;
+                Some((seq, served, workspace_bytes, warning))
+            });
             state.in_flight = false;
             state.completed += 1;
             match *result {
@@ -416,6 +456,17 @@ where
         }
         if spawn_prober {
             self.spawn_prober();
+        }
+        if let Some((seq, served, workspace_bytes, warning)) = reserved {
+            crate::LocalReport::view_attempt(
+                self.volume.clone(),
+                seq,
+                served,
+                workspace_bytes,
+                self.mode,
+                warning,
+            )
+            .emit();
         }
         discarded
     }
@@ -536,12 +587,13 @@ where
         Begin::Started(async move {
             runtime
                 .spawn(async move {
+                    let mut warning = None;
                     let result = if held {
                         observer.held(&*adopter).await
                     } else {
-                        observer.observation(adopter, writers).await
+                        observer.observation(adopter, writers, &mut warning).await
                     };
-                    if flight.complete(&result) {
+                    if flight.complete(&result, warning) {
                         Ok(Observed::Discarded)
                     } else {
                         result
@@ -570,10 +622,12 @@ where
 
     /// Probe the head, compare it with the pin, check the advisory
     /// precondition before reading the candidate root, then adopt.
+    /// Collects a warning only for a numbered refusal or failed load.
     async fn observation(
         &self,
         adopter: Arc<dyn HeadAdopter>,
         writers: bool,
+        warning: &mut Option<(u64, ViewAttemptWarning)>,
     ) -> Result<Observed, CoordinationError> {
         let head = match self.remote.max_seq(self.volume.as_str()).await {
             Ok(head) => head,
@@ -605,30 +659,39 @@ where
         if writers {
             return Ok(Observed::Deferred(seq));
         }
+        let mut warn_on_failure = |error: &CoordinationError| {
+            *warning = ViewAttemptWarning::load_failed(error).map(|reason| (seq, reason));
+        };
         let check = Arc::clone(&adopter);
         // The advisory check can read and scan the local journal.
         match self
             .runtime
             .blocking(move || check.adoption_blocked())
             .await
-            .map_err(|_| refused("SyncLocalTransactionLost"))?
+            .map_err(|_| refused("SyncLocalTransactionLost"))
+            .inspect_err(&mut warn_on_failure)?
         {
             Ok(true) => return Ok(Observed::Deferred(seq)),
             Err(error) => return Self::close(adopter.as_ref(), error).await,
             Ok(false) => {}
         }
-        Ok(match adopter.adopt(seq).await? {
-            Adopted::Installed => Observed::Installed(seq),
-            Adopted::Deferred => Observed::Deferred(seq),
-            Adopted::Refused { .. } => match adopter.pin() {
-                // The mount's own landing reached the head after the pin was
-                // read: nothing was refused, and nothing is latched.
-                Ok((_, pin)) if pin >= seq => Observed::Unchanged,
-                Ok(_) => Observed::HeadRefused(seq),
-                Err(error) => return Self::close(adopter.as_ref(), error).await,
+        Ok(
+            match adopter.adopt(seq).await.inspect_err(warn_on_failure)? {
+                Adopted::Installed => Observed::Installed(seq),
+                Adopted::Deferred => Observed::Deferred(seq),
+                Adopted::Refused { cause } => match adopter.pin() {
+                    // The mount's own landing reached the head after the pin was
+                    // read: nothing was refused, and nothing is latched.
+                    Ok((_, pin)) if pin >= seq => Observed::Unchanged,
+                    Ok(_) => {
+                        *warning = Some((seq, ViewAttemptWarning::head_refused(seq, &cause)));
+                        Observed::HeadRefused(seq)
+                    }
+                    Err(error) => return Self::close(adopter.as_ref(), error).await,
+                },
+                Adopted::Closed => Observed::Closed(Some(seq)),
             },
-            Adopted::Closed => Observed::Closed(Some(seq)),
-        })
+        )
     }
 
     /// A held writer's next deferral: the store's own check, then one probe

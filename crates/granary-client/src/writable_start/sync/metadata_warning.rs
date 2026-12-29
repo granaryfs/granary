@@ -1,18 +1,26 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-//! Reservation and delivery of a writable mount's metadata warning.
+//! Local report reservations for the lifetime of a writable view.
 
 use super::{OverlayIo, WritableMount};
 use crate::resolve::{METADATA_BUDGET_BYTES, MetadataSize};
 use granary_core::root::VolumeName;
+use std::sync::Mutex;
 
 /// A reservation for one serving version. Its delivery can outlive the view.
 pub(super) type MetadataWarning = (u64, MetadataSize);
 
 /// One mount's report state. The adapter may take this leaf lock under its gate.
 #[derive(Debug, Default)]
-pub(in crate::writable_start) struct ReportState {
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent warning and attachment latches"
+)]
+pub(crate) struct ReportState {
+    served_seq: u64,
+    workspace_bytes: u64,
+    load_failed_reported: bool,
     warned: bool,
     ended: bool,
     attached: bool,
@@ -22,6 +30,41 @@ pub(in crate::writable_start) struct ReportState {
 }
 
 impl ReportState {
+    /// Starts reporting from the initial pin and its configured workspace.
+    pub(in crate::writable_start) fn new(served_seq: u64, workspace_bytes: u64) -> Self {
+        Self {
+            served_seq,
+            workspace_bytes,
+            ..Self::default()
+        }
+    }
+
+    /// Prevents new report reservations.
+    pub(crate) fn end_reporting(reports: &Mutex<Self>) {
+        if let Ok(mut state) = reports.lock() {
+            state.ended = true;
+        }
+    }
+
+    /// Records a successful switch under the adapter gate.
+    pub(super) fn serves(&mut self, seq: u64) {
+        if !self.ended && seq > self.served_seq {
+            self.served_seq = seq;
+            self.load_failed_reported = false;
+        }
+    }
+
+    /// Reserves the line against the current pin before the observer starts another attempt.
+    pub(crate) fn reserve_attempt(&mut self, seq: u64, failed_load: bool) -> Option<(u64, u64)> {
+        if self.ended || seq <= self.served_seq {
+            return None;
+        }
+        if failed_load && std::mem::replace(&mut self.load_failed_reported, true) {
+            return None;
+        }
+        Some((self.served_seq, self.workspace_bytes))
+    }
+
     /// Reserves the mount's only warning when its estimate reaches 192 MiB.
     /// Before attachment, only the start callback can take the reservation.
     fn reserve(&mut self, seq: u64, size: MetadataSize) -> Option<MetadataWarning> {
@@ -77,9 +120,7 @@ impl<R, P: OverlayIo> WritableMount<R, P> {
 
     /// Stops new reports when the view ceases serving.
     pub(in crate::writable_start) fn end_reporting(&self) {
-        if let Ok(mut state) = self.report_state.lock() {
-            state.ended = true;
-        }
+        ReportState::end_reporting(&self.report_state);
     }
 
     /// Reserves a warning for a newly installed view.

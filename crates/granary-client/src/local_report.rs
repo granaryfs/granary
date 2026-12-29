@@ -3,6 +3,7 @@
 
 //! Operator disclosures have a typed channel independent of telemetry policy.
 
+use std::cmp::Ordering::{Equal, Greater, Less};
 use std::fmt::Write as _;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -14,9 +15,11 @@ use granary_core::hash::GrainId;
 use granary_core::root::VolumeName;
 
 use crate::resolve::MetadataSize;
-use crate::{Age, CacheError, ClientEvent, CorrelationId, FailureClass, OperationKind};
+use crate::sync::ViewAttemptWarning;
+use crate::{Age, CacheError, ClientEvent, CorrelationId, FailureClass, OperationKind, ViewMode};
 
 static REPORTS: OnceLock<Arc<dyn LocalRecordWriter>> = OnceLock::new();
+const MIB: u64 = 1024 * 1024;
 
 /// A destination accepting only already-rendered local records.
 pub trait LocalRecordWriter: Send + Sync {
@@ -224,6 +227,14 @@ enum Report {
     Degraded(VolumeName, u64, Age),
     ViewStale(VolumeName, u64, i64),
     MetadataSize(VolumeName, u64, MetadataSize),
+    ViewAttempt(
+        VolumeName,
+        u64,
+        u64,
+        u64,
+        crate::ViewMode,
+        ViewAttemptWarning,
+    ),
     CommitStalled(VolumeName),
     Workspace(WorkspaceSite, Option<PathBuf>, u64, u64),
     TreeAboveCap(VolumeName, u64, Option<u64>, u64),
@@ -577,12 +588,14 @@ impl LocalReport {
                 let _ = write!(out, "gran mount: warning: STALE (pinned at seq {seq}, since {since}): the authority cannot be reached; this writable mount serves its pinned view of volume={}", volume.as_str());
             }
             Report::MetadataSize(volume, seq, size) => {
-                const MIB: u64 = 1024 * 1024;
                 let binmap = size.binmap_bytes.div_ceil(MIB);
                 let structure = size.structure_bytes.div_ceil(MIB);
                 let total = binmap.saturating_add(structure);
                 let limit = crate::resolve::METADATA_BUDGET_BYTES / MIB;
                 let _ = write!(out, "gran mount: warning: volume \"{}\": version {seq} uses about {total} MiB of metadata ({binmap} MiB for the list of stored chunks and {structure} MiB for folder and file maps). Readers have a {limit} MiB metadata budget. This running mount can keep serving and publishing above that budget. Plan a new volume or several smaller ones.", volume.as_str());
+            }
+            Report::ViewAttempt(volume, seq, served, workspace_bytes, mode, warning) => {
+                warning.write(&mut out, volume, *seq, *served, *workspace_bytes, *mode);
             }
             Report::CommitStalled(volume) => {
                 let _ = write!(out, "gran mount: warning: COMMIT STALLED: a commit of volume={} has been refused eight times and is now retried every 10 minutes; fsync fails until it lands or the mount is restarted", volume.as_str());
@@ -794,6 +807,116 @@ pub(crate) fn namespace_path(names: &[granary_core::manifest::Name]) -> PathBuf 
         .iter()
         .map(|name| std::ffi::OsString::from_vec(name.as_bytes().to_vec()))
         .collect()
+}
+
+impl ViewAttemptWarning {
+    /// Appends a numbered warning to the Local record.
+    fn write(
+        self,
+        out: &mut String,
+        volume: &VolumeName,
+        seq: u64,
+        served: u64,
+        workspace_bytes: u64,
+        mode: ViewMode,
+    ) {
+        let _ = write!(out, "gran mount: warning: volume \"{}\": ", volume.as_str());
+        let reason = match self {
+            Self::LoadFailed(reason) => {
+                let _ = write!(
+                    out,
+                    "could not load version {seq} while serving version {served} because {reason}. The mount can try again at a later check."
+                );
+                if mode == ViewMode::Strict {
+                    out.push_str(" With --view strict, opening files can fail with ETIMEDOUT while the mount cannot confirm its view.");
+                }
+                return;
+            }
+            Self::Metadata => "its metadata is missing, damaged or invalid",
+            Self::Workspace => {
+                "its files and folders need more memory than --construction-workspace-mib"
+            }
+            Self::Unservable => {
+                "the mount cannot serve one of its entry types or symbolic link targets"
+            }
+            Self::Time => "its timestamp is outside the range the mount can use",
+            Self::Floor => "it is below a version already recorded in the local cache",
+            Self::Range => "its version number is outside the range a writable mount can use",
+            Self::Other => "the mount cannot serve its view",
+        };
+        let mib = workspace_bytes.div_ceil(MIB);
+        let _ = write!(out, "version {seq} is not taken over because {reason}");
+        if matches!(self, Self::Workspace) {
+            let _ = write!(out, " {mib} allows");
+        }
+        let _ = write!(out, ". This mount stays on version {served}.");
+        if !matches!(self, Self::Range) {
+            let _ = write!(
+                out,
+                " It does not try version {seq} again, but takes a newer one if it can."
+            );
+        }
+        match self {
+            Self::Metadata => {
+                let _ = write!(
+                    out,
+                    " Restore missing or damaged objects from a backup. Restoring objects alone does not make this mount take over version {seq}. If the published metadata itself is wrong, have its publisher publish a corrected newer version."
+                );
+            }
+            Self::Workspace => {
+                let max = crate::MAX_CONSTRUCTION_WORKSPACE_MIB;
+                let _ = match mib.cmp(&u64::from(max)) {
+                    Less => write!(
+                        out,
+                        " A larger value, up to {max}, may help after a restart, if the version can also be read at startup."
+                    ),
+                    Equal => out.write_str(
+                        " This is the largest value of this option, so a restart does not help.",
+                    ),
+                    Greater => write!(
+                        out,
+                        " The option accepts at most {max}, so a restart does not help."
+                    ),
+                };
+                out.push_str(" At startup the same limit covers only one copy of the expanded files and folders. Opening and checking the metadata can need much more memory.");
+                if mib < u64::from(max) {
+                    out.push_str(" If memory is uncertain, publish a version with fewer files and folders, or split the volume.");
+                } else {
+                    out.push_str(
+                        " Publish a version with fewer files and folders, or split the volume.",
+                    );
+                }
+            }
+            Self::Floor | Self::Range => {
+                out.push_str(" Check that the authority is reporting the current version.");
+            }
+            Self::Unservable | Self::Time => {
+                out.push_str(" Have its publisher publish a corrected newer version.");
+            }
+            Self::Other | Self::LoadFailed(_) => {}
+        }
+    }
+}
+
+impl LocalReport {
+    /// Builds the Local record for a reserved warning about a takeover attempt.
+    pub(crate) fn view_attempt(
+        volume: VolumeName,
+        seq: u64,
+        served: u64,
+        workspace_bytes: u64,
+        mode: ViewMode,
+        warning: ViewAttemptWarning,
+    ) -> Self {
+        Self(Report::ViewAttempt(
+            volume,
+            seq,
+            served,
+            workspace_bytes,
+            mode,
+            warning,
+        ))
+    }
 }
 
 #[cfg(test)]

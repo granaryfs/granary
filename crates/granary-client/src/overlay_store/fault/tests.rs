@@ -3,6 +3,27 @@
 
 use super::*;
 
+impl FaultControl {
+    /// Waits for the named sync fault point to fire within the timeout.
+    pub(crate) fn wait_sync_fired(
+        &self,
+        point: &str,
+        phase: &str,
+        timeout: std::time::Duration,
+    ) -> bool {
+        let (lock, wake) = &*self.inner;
+        let (_state, waited) = wake
+            .wait_timeout_while(lock.lock().unwrap(), timeout, |state| {
+                !state
+                    .sync_fired
+                    .iter()
+                    .any(|event| (event.name, event.phase) == (point, phase))
+            })
+            .unwrap();
+        !waited.timed_out()
+    }
+}
+
 #[cfg(feature = "overlay-fault-tests")]
 #[test]
 fn resumed_background_cut_preserves_the_downstream_refresh_hold() {
@@ -16,22 +37,11 @@ fn resumed_background_cut_preserves_the_downstream_refresh_hold() {
         assert_eq!(worker.sync_point(next.0, next.1, 1, None, "none"), None);
     });
     let wait = |(point, phase)| {
-        let state = faults.inner.0.lock().unwrap();
-        let (state, timeout) = faults
-            .inner
-            .1
-            .wait_timeout_while(state, std::time::Duration::from_secs(2), |state| {
-                !state
-                    .sync_fired
-                    .iter()
-                    .any(|event| (event.name, event.phase) == (point, phase))
-            })
-            .unwrap();
-        drop(state);
-        if timeout.timed_out() {
+        let fired = faults.wait_sync_fired(point, phase, std::time::Duration::from_secs(2));
+        if !fired {
             faults.resume();
         }
-        assert!(!timeout.timed_out(), "did not reach {point}/{phase}");
+        assert!(fired, "did not reach {point}/{phase}");
     };
     wait(before);
     faults.resume_at(next.0, next.1);
