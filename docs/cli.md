@@ -224,7 +224,7 @@ the name as you gave it, or `null` if the arguments were wrong.
 | Exit | `error.kind` | Meaning |
 | --- | --- | --- |
 | 0 | none | the newest version, or an empty volume |
-| 1 | `settings` | the card is missing or refused, or the saved minimum cannot be read |
+| 1 | `settings` | the card is missing or refused, the writer settings file is refused, or the saved minimum cannot be read |
 | 1 | `unreachable` | no connection, or no answer within 45 seconds, with the read of the local files |
 | 1 | `unknown-volume` | the authority does not serve this volume |
 | 1 | `untrusted` | the newest version has no valid signature of a trusted key |
@@ -287,8 +287,9 @@ mode. `gran mount` without `--systemd-instance` then refuses the directory.
 
 ## Making the directories for a mount at boot
 
-`gran mount --systemd-instance` mounts a volume from its card alone, with a mountpoint and
-a cache that `gran prepare-mount` made. Both need root. A service calls them in this
+`gran mount --systemd-instance` mounts a volume with a mountpoint and a cache that
+`gran prepare-mount` made. Both commands read and check the volume's card and its
+writer settings file if present. Both need root. A service calls them in this
 order, with its escaped instance name:
 
 ```sh
@@ -297,7 +298,7 @@ gran mount --systemd-instance --allow-other -- example.com-tools
 ```
 
 Without `--systemd-instance`, `gran prepare-mount` takes the ordinary name, such as
-`example.com/tools`. It checks the name and the card first and contacts no server.
+`example.com/tools`. It contacts no server.
 
 | Directory | New directory | An existing one is refused if |
 | --- | --- | --- |
@@ -321,8 +322,9 @@ directories that are already finished stay, and one with the name `.<name>.new` 
 The next call goes on from there.
 
 `gran mount --systemd-instance` makes the same checks and creates none of these
-directories, also not the cache. Both commands end with "already a mount point" if
-something is mounted at the mountpoint, also if that mount no longer answers.
+directories, also not the cache. After they accept the card and the settings file, both
+commands end with "already a mount point" if something is mounted at the mountpoint, also
+if that mount no longer answers.
 
 The mount looks a last time directly before it attaches the volume. Between that look and
 the attachment there is a short moment that Linux gives no way to close. A mount that

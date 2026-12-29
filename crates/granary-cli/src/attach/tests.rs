@@ -8750,12 +8750,14 @@ fn mount_by_name_checks_credentials_name_and_cards_before_local_files_or_server(
     assert!(!mountpoint.exists());
 }
 
-/// Mounts and checks a configured volume. The messages come without the
-/// command's prefix, those of the mount first.
+/// Checks mount admission and check status against the expected exit code.
+/// Returns the two sets of messages without their command prefixes.
+#[track_caller]
 fn mount_and_check(
     cards: &granary_client::VolumeCards,
     name: &str,
     mountpoint: &Path,
+    expected: ExitCode,
 ) -> (Vec<String>, Vec<String>) {
     let credentials = process_credentials();
     let messages = RefCell::new(Vec::new());
@@ -8771,12 +8773,16 @@ fn mount_and_check(
         crate::command::card::check_cards(&[osstr(name)], cards, &credentials, &|message| {
             messages.borrow_mut().push(message.to_string());
         });
-    let expected = match mounted {
-        Ok(_) => ExitCode::SUCCESS,
-        Err(MountRefusal::ConfiguredVolume) => ExitCode::FAILURE,
+    let mount_exit = match mounted {
+        Ok(_) => mount_exit_code(MountOutcome::Clean),
+        Err(MountRefusal::ConfiguredVolume) => mount_exit_code(MountOutcome::RuntimeFailure),
         Err(other) => panic!("unexpected refusal: {other:?}"),
     };
-    assert_eq!(checked, expected);
+    assert_eq!(
+        (mount_exit, checked),
+        (expected, expected),
+        "mount admission and check status for {name}"
+    );
     let without = |messages: Vec<String>, prefix: &str| {
         messages
             .iter()
@@ -8801,7 +8807,7 @@ fn check_cards_and_mount_agree_on_card_refusals() {
     let path = scratch.0.join("granary/volumes/example.com/tools.card");
     let mountpoint = scratch.0.join("unused-mountpoint");
     let compare = |reason: &str| {
-        let (mounted, checked) = mount_and_check(&cards, name, &mountpoint);
+        let (mounted, checked) = mount_and_check(&cards, name, &mountpoint, ExitCode::FAILURE);
         let [mounted] = mounted.as_slice() else {
             panic!("{mounted:?}");
         };
@@ -8867,7 +8873,12 @@ fn check_cards_and_mount_agree_on_warnings() {
     fs::write(broken.join("bad.card"), b"private card content").unwrap();
     fs::write(broken.join("wrong\x1b\n.card"), b"").unwrap();
 
-    let (mounted, checked) = mount_and_check(&cards, name, &scratch.0.join("unused-mountpoint"));
+    let (mounted, checked) = mount_and_check(
+        &cards,
+        name,
+        &scratch.0.join("unused-mountpoint"),
+        ExitCode::SUCCESS,
+    );
     assert_eq!(checked.get(..2), mounted.get(..2));
     let [damaged, misnamed, ..] = checked.as_slice() else {
         panic!("{checked:?}");
@@ -9595,4 +9606,428 @@ fn a_failed_start_names_both_commands_for_a_mount_that_may_be_left() {
          with findmnt. After confirming the serving process has ended and the only mount there \
          is the one you intend to remove, an administrator can remove it with umount"
     );
+}
+
+const WRITER_SETTINGS: &str = "credential-context = 'build'\nkey-seed = '/secret/seed'\n\
+    client-cert = '/secret/cert'\nclient-key = '/secret/key'\n";
+
+/// Malformed TOML settings, their diagnostic details, and values to check for redaction.
+const INVALID_WRITER_SETTINGS: &[(&str, &str, &str)] = &[
+    (
+        "private-value",
+        "5:14: invalid TOML syntax",
+        "private-value",
+    ),
+    (
+        "private-key = 'private-value'",
+        "5:1: private-key: unknown setting",
+        "private-value",
+    ),
+    (
+        "[store-dir]\nchild = 'private-value'",
+        "5:2: store-dir: expected a string",
+        "private-value",
+    ),
+    (
+        "[a.b.c.d.e.f.g.h.i.j.k.l.m.n.o.p.q]\nchild = 'private-value'",
+        "5:34: settings exceed the structural limit",
+        "private-value",
+    ),
+    (
+        "key-seed = '/private-value'",
+        "5:1: invalid TOML syntax",
+        "/private-value",
+    ),
+    (
+        "store-dir = 'private-value'",
+        "5:1: store-dir: expected an absolute path",
+        "private-value",
+    ),
+    (
+        "cache-dir = ''",
+        "5:1: cache-dir: expected an absolute path",
+        "",
+    ),
+    (
+        "overlay-cap = 'private-value'",
+        "5:1: overlay-cap: expected a whole number",
+        "private-value",
+    ),
+    (
+        "overlay-cap = '43885KiB'",
+        "5:1: overlay-cap: size must be at least",
+        "43885KiB",
+    ),
+    (
+        "construction-workspace = 'private-value'",
+        "5:1: construction-workspace: expected a whole number",
+        "private-value",
+    ),
+    (
+        "construction-workspace = '1023MiB'",
+        "5:1: construction-workspace: size must be",
+        "1023MiB",
+    ),
+    (
+        "construction-workspace = '16385MiB'",
+        "5:1: construction-workspace: size must be",
+        "16385MiB",
+    ),
+    (
+        "publisher-keys = ['private-value']",
+        "5:19: publisher-keys: expected ed25519:",
+        "private-value",
+    ),
+    (
+        "publisher-keys = ['ed25519:0000000000000000000000000000000000000000000000000000000000000000']",
+        "5:19: publisher-keys: invalid publisher key",
+        "0000000000000000",
+    ),
+    (
+        "publisher-keys = ['ed25519:D75A980182B10AB7D54BFED3C964073A0EE172F3DAA62325AF021A68F707511A']",
+        "5:19: publisher-keys: expected ed25519:",
+        "D75A980182B10AB7",
+    ),
+    (
+        "publisher-keys = ['ED25519:d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a']",
+        "5:19: publisher-keys: expected ed25519:",
+        "ED25519:",
+    ),
+    (
+        r#"store-dir = "/nul-prefix-marker\u0000nul-suffix-marker""#,
+        "5:1: store-dir: expected an absolute path",
+        "nul-",
+    ),
+];
+
+/// Both entry points validate the whole selected file and redact every value.
+#[test]
+fn check_cards_and_mount_agree_on_invalid_writer_settings() {
+    use std::fs;
+
+    let scratch = MountScratchDir::new();
+    let name = "example.com/tools";
+    let (cards, _) = install_mount_card(&scratch.0, name, |_| {});
+    let path = scratch.0.join("granary/writers/example.com/tools.toml");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mountpoint = scratch.0.join("unused-mountpoint");
+    for &(line, expected, redacted) in INVALID_WRITER_SETTINGS {
+        fs::write(&path, format!("{WRITER_SETTINGS}{line}\n")).unwrap();
+        let (mounted, checked) =
+            assert_writer_settings_refusal(&cards, name, &mountpoint, expected, &[redacted]);
+        assert_eq!(mounted, checked);
+    }
+    for (contents, expected) in [
+        (b"# no settings\n".as_slice(), "credential-context: missing required setting"),
+        (
+            b"credential-context = 'private-value!'\n",
+            "1:1: credential-context",
+        ),
+        (b"credential-context = 'build'\n", "key-seed: missing required setting"),
+        (
+            b"credential-context = 'build'\nkey-seed = '/secret/seed'\n",
+            "client-cert: missing required setting",
+        ),
+        (
+            b"credential-context = 'build'\nkey-seed = '/secret/seed'\nclient-cert = '/secret/cert'\n",
+            "client-key: missing required setting",
+        ),
+        (b"# comment\n\xffprivate-value\n", "2:1: expected UTF-8"),
+        (
+            &vec![b'#'; 65_537],
+            "1:65537: settings exceed the byte limit",
+        ),
+    ] {
+        fs::write(&path, contents).unwrap();
+        let (mounted, checked) = assert_writer_settings_refusal(
+            &cards,
+            name,
+            &mountpoint,
+            expected,
+            &["private-value"],
+        );
+        assert_eq!(mounted, checked);
+    }
+
+    // Neither entry point opens the files or directories named in the settings.
+    fs::write(
+        &path,
+        format!("{WRITER_SETTINGS}cache-dir = '/secret/cache'\n"),
+    )
+    .unwrap();
+    let (mounted, checked) = mount_and_check(&cards, name, &mountpoint, ExitCode::SUCCESS);
+    assert!(mounted.is_empty(), "{mounted:?}");
+    assert!(
+        checked[0].ends_with("card and writer settings checked"),
+        "{checked:?}"
+    );
+    assert!(!mountpoint.exists());
+}
+
+/// Check both commands' writer settings refusals and return their diagnostics.
+#[must_use]
+#[track_caller]
+fn assert_writer_settings_refusal(
+    cards: &granary_client::VolumeCards,
+    name: &str,
+    mountpoint: &Path,
+    expected: &str,
+    redacted: &[&str],
+) -> (String, String) {
+    let (mounted, checked) = mount_and_check(cards, name, mountpoint, ExitCode::FAILURE);
+    let [mounted]: [String; 1] = mounted
+        .try_into()
+        .unwrap_or_else(|lines| panic!("{expected}: {lines:?}"));
+    let [checked]: [String; 1] = checked
+        .try_into()
+        .unwrap_or_else(|lines| panic!("{expected}: {lines:?}"));
+    let writers = cards.writers_path();
+    let scratch = writers.ancestors().nth(2).unwrap();
+    let mut prefix = String::new();
+    granary_client::escaped_path(&mut prefix, scratch);
+    prefix.push('/');
+    for message in [&mounted, &checked] {
+        assert!(message.contains(expected), "{message}");
+        assert!(message.contains("granary/writers"), "{message}");
+        let diagnostic = message.replace(&prefix, "");
+        for value in ["build", "/secret/"]
+            .into_iter()
+            .chain(redacted.iter().copied().filter(|value| !value.is_empty()))
+        {
+            assert!(!diagnostic.contains(value), "{message}");
+        }
+    }
+    assert!(
+        mounted.ends_with(&format!("gran check cards {name}")),
+        "{mounted}"
+    );
+    (mounted, checked)
+}
+
+/// A failed comparison directory or selected entry is a refusal in both commands.
+#[test]
+fn check_cards_and_mount_agree_on_writer_custody() {
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+    let scratch = MountScratchDir::new();
+    let name = "example.com/tools";
+    let (cards, _) = install_mount_card(&scratch.0, name, |_| {});
+    let writers = scratch.0.join("granary/writers");
+    let org = writers.join("example.com");
+    let file = org.join("tools.toml");
+    let mountpoint = scratch.0.join("unused-mountpoint");
+    fs::create_dir_all(&org).unwrap();
+    fs::write(&file, WRITER_SETTINGS).unwrap();
+
+    let assert_custody_refusal = |expected| {
+        let (mounted, _) = assert_writer_settings_refusal(&cards, name, &mountpoint, expected, &[]);
+        assert!(mounted.contains("checks added publisher keys"), "{mounted}");
+    };
+    for (path, mode) in [(&writers, 0o755), (&org, 0o755), (&file, 0o644)] {
+        let permissions =
+            |mode| fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        for write_bit in [0o020, 0o002] {
+            permissions(mode | write_bit);
+            assert_custody_refusal("unsafe access");
+        }
+        if process_credentials().euid != 0 {
+            permissions(0o000);
+            assert_custody_refusal("Permission denied");
+        }
+        permissions(mode);
+        let moved = scratch.0.join("moved");
+        fs::rename(path, &moved).unwrap();
+        symlink(&moved, path).unwrap();
+        assert_custody_refusal("symbolic link");
+        fs::remove_file(path).unwrap();
+        fs::rename(&moved, path).unwrap();
+    }
+    fs::remove_file(&file).unwrap();
+    fs::create_dir(&file).unwrap();
+    assert_custody_refusal("not a regular file");
+    fs::remove_dir(&file).unwrap();
+    symlink("missing.toml", &file).unwrap();
+    assert_custody_refusal("symbolic link");
+}
+
+/// A stalled warning drops the remaining warnings and still attempts the mount refusal.
+#[test]
+fn stalled_stderr_skips_later_warnings() {
+    use crate::terminal::{stderr_stalled, write_line};
+    use std::fs;
+    use std::sync::mpsc;
+    const WATCHDOG: std::time::Duration = std::time::Duration::from_secs(10);
+
+    if !granary_client::test_child::in_test_child(
+        "attach::tests::stalled_stderr_skips_later_warnings",
+        |_| {},
+    ) {
+        return;
+    }
+
+    let scratch = MountScratchDir::new();
+    let name = "example.com/tools";
+    let (cards, _) = install_mount_card(&scratch.0, name, |_| {});
+    install_mount_card(&scratch.0, "other.example/tools", |_| {});
+    let writers = scratch.0.join("granary/writers/broken.example");
+    fs::create_dir_all(&writers).unwrap();
+    for file in ["a.toml", "b.toml", "c.toml"] {
+        fs::write(writers.join(file), "invalid TOML").unwrap();
+    }
+
+    let (locked, ready) = mpsc::channel();
+    let (release, stop) = mpsc::channel::<()>();
+    let worker = std::thread::spawn(move || {
+        let _stderr = std::io::stderr().lock();
+        locked.send(()).unwrap();
+        // Unlock on its own, so that an unbounded write fails here instead of hanging.
+        stop.recv_timeout(WATCHDOG) == Err(mpsc::RecvTimeoutError::Timeout)
+    });
+    ready.recv_timeout(WATCHDOG).unwrap();
+
+    // Observe the lines that write_line starts formatting while stderr is locked.
+    let attempts = RefCell::new(Vec::new());
+    let result = configured_mount(OsStr::new(name), None, 0, &cards, &|message| {
+        let recorded = std::fmt::from_fn(|f| {
+            let line = message.to_string();
+            let result = f.write_str(&line);
+            attempts.borrow_mut().push(line);
+            result
+        });
+        write_line(format_args!("{recorded}"));
+    });
+    drop(release);
+    assert!(
+        !worker.join().unwrap(),
+        "a write waited until the watchdog unlocked stderr"
+    );
+
+    assert!(stderr_stalled(), "the first warning must miss its bound");
+    assert!(matches!(result, Err(MountRefusal::ConfiguredVolume)));
+    let attempts = attempts.into_inner();
+    let [warning, refusal] = attempts.as_slice() else {
+        panic!("expected one warning and the mount refusal, saw {attempts:?}");
+    };
+    assert!(warning.contains("warning:") && warning.contains("broken.example/a.toml"));
+    assert!(refusal.contains("same publisher key"));
+    assert!(refusal.ends_with("Run gran check cards example.com/tools"));
+}
+
+/// Warning scope and comparisons include organizations with only writer settings.
+#[test]
+fn check_cards_and_mount_compare_added_publisher_keys() {
+    use granary_core::encoding::hex;
+    use std::fs;
+
+    use granary_net::connection_card::fixtures::other_key;
+
+    let scratch = MountScratchDir::new();
+    // The diagnostic can name several files under a base containing a fixture value.
+    let base = scratch.0.join("build");
+    let name = "example.com/tools";
+    let other = "example.org/tools";
+    let (cards, encoded) = install_mount_card(&base, name, |_| {});
+    let card = granary_net::connection_card::decode(encoded.as_bytes()).unwrap();
+    let key = hex(&card.card().publisher_key);
+    let added = hex(&other_key(card.card().clone()).publisher_key);
+    let writers = base.join("granary/writers");
+    let selected = writers.join("example.com/tools.toml");
+    let overseas = writers.join("example.org/tools.toml");
+    for path in [&selected, &overseas] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+    }
+    let mountpoint = scratch.0.join("unused-mountpoint");
+    fs::write(
+        &selected,
+        format!("{WRITER_SETTINGS}publisher-keys = ['ed25519:{added}']\n"),
+    )
+    .unwrap();
+    let (_, connection) = configured_mount(
+        OsStr::new(name),
+        Some(&mountpoint),
+        process_credentials().euid,
+        &cards,
+        &|message| panic!("{message}"),
+    )
+    .unwrap();
+    assert_eq!(connection.root_key, Some(card.card().publisher_key));
+
+    fs::write(&overseas, "invalid private-value").unwrap();
+    let (mounted, checked) = mount_and_check(&cards, name, &mountpoint, ExitCode::SUCCESS);
+    assert_eq!(&checked[..1], mounted.as_slice());
+    assert!(mounted[0].contains("warning:") && mounted[0].contains("example.org/tools.toml"));
+    assert!(!mounted[0].contains("private-value"));
+
+    fs::write(
+        &overseas,
+        format!("{WRITER_SETTINGS}publisher-keys = ['ed25519:{added}']\n"),
+    )
+    .unwrap();
+    let (mounted, checked) =
+        assert_writer_settings_refusal(&cards, name, &mountpoint, "same publisher key", &[]);
+    assert_eq!(mounted, checked);
+
+    // Only the second added key is shared across organizations.
+    install_mount_card(&base, other, |card| *card = other_key(card.clone()));
+    fs::remove_file(&selected).unwrap();
+    fs::write(
+        &overseas,
+        format!("{WRITER_SETTINGS}publisher-keys = ['ed25519:{added}', 'ed25519:{key}']\n"),
+    )
+    .unwrap();
+    for volume in [name, other] {
+        let (mounted, checked) =
+            assert_writer_settings_refusal(&cards, volume, &mountpoint, "same publisher key", &[]);
+        assert_eq!(mounted, checked);
+    }
+}
+
+/// Both named commands refuse a shared key from a differently named, misspelt file.
+#[test]
+fn check_cards_and_mount_compare_misspelt_files_across_volume_names() {
+    use std::fs;
+
+    let mut missed = Vec::new();
+    for suffix in ["card", "toml", "CARD", "TOML"] {
+        let scratch = MountScratchDir::new();
+        let name = "example.com/films";
+        let (cards, encoded) = install_mount_card(&scratch.0, name, |_| {});
+        let relative = if suffix.eq_ignore_ascii_case("card") {
+            install_mount_card(&scratch.0, "example.org/tools", |_| {});
+            let directory = scratch.0.join("granary/volumes/example.org");
+            fs::rename(directory.join("tools.card"), directory.join("staged")).unwrap();
+            fs::rename(
+                directory.join("staged"),
+                directory.join(format!("Tools.{suffix}")),
+            )
+            .unwrap();
+            format!("granary/volumes/example.org/Tools.{suffix}")
+        } else {
+            let card = granary_net::connection_card::decode(encoded.as_bytes()).unwrap();
+            let key = granary_core::encoding::hex(&card.card().publisher_key);
+            let relative = format!("granary/writers/example.org/Tools.{suffix}");
+            let path = scratch.0.join(&relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(
+                path,
+                format!("{WRITER_SETTINGS}publisher-keys = ['ed25519:{key}']\n"),
+            )
+            .unwrap();
+            relative
+        };
+
+        let mountpoint = scratch.0.join("unused-mountpoint");
+        let (mounted, checked) = mount_and_check(&cards, name, &mountpoint, ExitCode::FAILURE);
+        for messages in [&mounted, &checked] {
+            if !messages.last().is_some_and(|message| {
+                !message.starts_with("warning: ")
+                    && message.contains("another organization uses the same publisher key: ")
+                    && message.ends_with(&format!("{relative}. Run gran check cards {name}"))
+            }) {
+                missed.push((relative.clone(), messages.clone()));
+            }
+        }
+    }
+    assert!(missed.is_empty(), "{missed:#?}");
 }

@@ -716,6 +716,26 @@ fn mount_guide() -> String {
     guide
 }
 
+/// The mount help and guide agree on the permissions needed to mount by name.
+#[test]
+fn mount_help_and_guide_describe_named_mount_permissions() {
+    let guide = mount_guide().replace('`', "");
+    for (label, text) in [("help", crate::attach::MOUNT_HELP), ("guide", &guide)] {
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        for required in [
+            "list /etc/granary/volumes and read the card",
+            "list its root and read the volume's settings file if present",
+            "You must also be able to search (enter) the selected organization's directory under writers if it exists.",
+            "Unreadable files and directories of other organizations give a warning and do not stop a mount by name.",
+        ] {
+            assert!(
+                text.contains(required),
+                "mount {label} must say: {required}"
+            );
+        }
+    }
+}
+
 /// Checks the guide for the warning threshold, reader budget and remedies.
 #[test]
 fn writable_mount_guide_explains_metadata_warning() {

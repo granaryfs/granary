@@ -5,6 +5,11 @@
 
 ## Unreleased
 
+`gran check cards` validates optional TOML writer settings in
+`/etc/granary/writers/<organization>/<volume>.toml`. System and
+named checks and read-only mounts compare added publisher keys with keys from other
+organizations. See [Checking writer settings](operating-a-mount.md#checking-writer-settings).
+
 Writable `gran mount` and `gran recover` now identify a refused commit when
 its journal was lost or replaced with an older copy. If other unpublished
 changes remain, the printed command lets you consent to publishing those

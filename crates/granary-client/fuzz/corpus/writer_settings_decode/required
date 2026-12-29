@@ -1,0 +1,5 @@
+# One configured writer
+credential-context = "build"
+key-seed = "/etc/granary/keys/tools.seed"
+client-cert = "/etc/granary/keys/client.crt"
+client-key = "/etc/granary/keys/client.key"

@@ -298,10 +298,10 @@ const COMMANDS: &[Command] = &[
             "check",
             "gran check <command>\n\
              \n\
-             \x20  cards  Check one configured volume card or all system cards\n\
+             \x20  cards  Check one configured volume or scan all system cards and writer settings\n\
              \n\
              Run 'gran check cards --help'.",
-            "Check newly installed volume cards before mounting again",
+            "Check installed volume cards and writer settings",
             &[],
             &[],
         )
@@ -464,7 +464,7 @@ const CARD_COMMANDS: &[Command] = &[Command::new(
 const CHECK_COMMANDS: &[Command] = &[Command::new(
     "cards",
     card::CHECK_HELP,
-    "Check one configured volume card or all system cards",
+    "Check one configured volume or scan all system cards and writer settings",
     &[],
     &[Word],
 )];

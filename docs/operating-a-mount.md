@@ -180,8 +180,8 @@ Install one card from a trusted source in
 one for an existing server.
 Use a domain your organization controls and put that organization and
 volume in the card. GranaryFS compares publisher keys across the cards
-on this machine. Whoever hands out keys must keep each key to one
-organization.
+and writer settings on this machine. Whoever hands out keys must keep
+each key to one organization.
 
 Use at least two lowercase domain labels, separated by dots, with no
 final dot. Each label has 1–63 ASCII letters, digits or hyphens and starts
@@ -201,11 +201,10 @@ After installing new cards and before mounting the volumes again, run
 `gran check cards`. To check just one volume, run
 `gran check cards example.com/tools`. Both commands check the files without
 contacting the server or opening a mountpoint or cache. The all-card check
-reports every refusal it encounters and exits with status 1 if any card was
-refused or there were no cards to check. A named check warns about unreadable
-or damaged cards in other organizations and succeeds if the requested card
-passes the mount's card checks. Run the check after card installation is
-complete so that it reads the intended set of files.
+reports refusals in cards and writer settings and exits with status 1 if
+the scan finds a refusal or has no files to check. A named check warns
+about unreadable or damaged files in other organizations. Run the check
+after installation is complete so it reads the intended set of files.
 
 `gran newest example.com/tools` then asks the server for the newest version, also
 while the volume is mounted. See
@@ -218,10 +217,15 @@ mkdir -p -- /gran/example.com/tools
 gran mount example.com/tools
 ```
 
-The default root cache is `/var/cache/granary/example.com/tools`. Any user
-who can list `/etc/granary/volumes` and read the card can use
-`gran mount example.com/tools ./tools` with their own mountpoint. Their
-cache defaults to `granary/example.com/tools` under absolute
+The default root cache is `/var/cache/granary/example.com/tools`. To mount by
+name, you must be able to list `/etc/granary/volumes` and read the card. If
+`/etc/granary/writers` exists, you must be able to list its root and read the
+volume's settings file if present. You must also be able to search (enter) the
+selected organization's directory under `writers` if it exists. Unreadable files
+and directories of other organizations give a warning and do not stop a mount by name.
+
+With `gran mount example.com/tools ./tools`, the cache defaults to
+`granary/example.com/tools` under absolute
 `$XDG_CACHE_HOME`, or under `$HOME/.cache`. Before creating the default
 cache, GranaryFS checks that it neither overlaps nor contains the mountpoint.
 GranaryFS creates the default cache directory with mode `0700`. It refuses
@@ -311,6 +315,55 @@ These limits remain after a crash:
 - If `gran umount` says that its expiry mark can still be on the mount, the next
   call with `MNT_EXPIRE` by any program removes that mount if the mark is still
   on it and nothing uses it. Any use of the mount takes the mark off.
+
+### Checking writer settings
+
+A system card can have optional settings in
+`/etc/granary/writers/<organization>/<volume>.toml`. Apply the card
+ownership, mode and symlink rules to this tree too. On macOS, remove any
+extended ACL entry that grants access. See [Mount by name](#mount-by-name)
+for which files and directories users must be able to access.
+
+A file is UTF-8 TOML, at most 64 KiB. Put every setting at the top level.
+Unknown settings, tables and repeated setting names are refused. Every file needs
+`credential-context`, `key-seed`, `client-cert` and `client-key`.
+
+```toml
+# /etc/granary/writers/example.com/tools.toml
+credential-context = "build"
+key-seed = "/etc/granary/keys/tools.seed"
+client-cert = "/etc/granary/keys/client.crt"
+client-key = "/etc/granary/keys/client.key"
+store-dir = "/var/lib/granary/tools"
+cache-dir = "/var/cache/granary/tools"
+overlay-cap = "8GiB"
+construction-workspace = "1GiB"
+publisher-keys = []
+```
+
+The context uses 1–255 ASCII letters, digits, periods, underscores or hyphens.
+Use absolute paths for the three files and for the optional `store-dir` and
+`cache-dir`. Paths cannot contain control characters or Unicode line or paragraph
+separators, even when written with escapes. Keep the seed and private key in
+their own files.
+
+The two sizes are optional. Quote a whole number without leading zeros
+followed immediately by `KiB`, `MiB`, `GiB` or `TiB`. The minimum
+`overlay-cap` is 44938292 bytes, so the smallest value you can write is
+`"43886KiB"`. The `construction-workspace` must be from 1 GiB through
+16 GiB and equal a whole number of MiB.
+
+A read-only mount by name checks the whole selected writer settings file before
+connecting. An invalid file stops the mount from starting. Mount, publish and
+recovery commands still get their operating paths, credential context and sizes
+from their existing sources.
+
+The optional `publisher-keys` is a list of strings. Each key is `ed25519:`
+followed by 64 lowercase hexadecimal digits. An empty list adds no keys.
+Listing a key again has no effect on the comparison. The checks compare the card's
+key and any added keys with cards and added keys of every other
+organization, including organizations with only a writer settings file.
+A shared key causes a refusal. The mount verifies releases using the card's key.
 
 ## Mount at boot
 

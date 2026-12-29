@@ -984,7 +984,8 @@ EXPECTED_LICENSED_SITES=237
 # The newest-version tests have one for the entries of their own scratch folder,
 # one for a delayed answer, one for a slow disk or a blocked stderr, and one for
 # measuring the time limit: 69 + 4 = 73.
-EXPECTED_CLI_LICENSED_SITES=73
+# The all-card check fixture installs writer settings in its scratch tree.
+EXPECTED_CLI_LICENSED_SITES=74
 
 # THE LICENSED-SITE SCAN, AS A TABLE — one row per crate, `|`-separated:
 #
@@ -3152,7 +3153,9 @@ check_stray_configs() {
 # `tower-service` holds only the `Service` trait, which the client's own
 # connector implements. Not a proc-macro crate, and it emits no
 # attributes.
-CLIENT_DEPS_AUDITED="granary-core granary-dir-stream granary-fuse granary-net granary-store granary-vfs h2 http-body-util hyper hyper-rustls hyper-util libc nix object_store rcgen rustix rustls tokio tokio-rustls tower-service tracing tracing-subscriber"
+# `proptest` is a test-only dependency. Its pinned library is not a
+# proc-macro crate. The tests use its declarative property-test macro.
+CLIENT_DEPS_AUDITED="granary-core granary-dir-stream granary-fuse granary-net granary-store granary-vfs h2 http-body-util hyper hyper-rustls hyper-util libc nix object_store proptest rcgen rustix rustls tokio tokio-rustls tower-service tracing tracing-subscriber"
 CLIENT_FUZZ_MANIFEST="crates/granary-client/fuzz/Cargo.toml"
 CLIENT_FUZZ_DEPS_AUDITED="granary-client libfuzzer-sys"
 
@@ -3205,7 +3208,7 @@ CLIENT_TARGET_PATHS_AUDITED="src/lib.rs"
 # audited set.
 CLI_DEPS_AUDITED="fuser granary-client granary-core granary-fuse granary-net granary-store granary-vfs http-body-util hyper libc object_store tokio tracing tracing-subscriber"
 CLI_TARGET_PATHS_AUDITED="src/main.rs"
-CLIENT_FUZZ_TARGET_PATHS_AUDITED="fuzz_targets/access_list_decode.rs fuzz_targets/anchor_decode.rs fuzz_targets/authority_validate.rs fuzz_targets/connection_card_decode.rs fuzz_targets/settings_decode.rs fuzz_targets/systemd_instance_decode.rs fuzz_targets/upload_progress_decode.rs"
+CLIENT_FUZZ_TARGET_PATHS_AUDITED="fuzz_targets/access_list_decode.rs fuzz_targets/anchor_decode.rs fuzz_targets/authority_validate.rs fuzz_targets/connection_card_decode.rs fuzz_targets/settings_decode.rs fuzz_targets/systemd_instance_decode.rs fuzz_targets/upload_progress_decode.rs fuzz_targets/writer_settings_decode.rs"
 
 # THE SOURCE-CLOSURE AUDIT, AS A TABLE — one row per crate, `|`-separated:
 #

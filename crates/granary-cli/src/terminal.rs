@@ -666,9 +666,7 @@ pub(crate) fn writable_store_diagnostic<'a>(
     Some(diagnostic)
 }
 
-/// Set once a [`write_line`] does not finish within its bound: stderr is
-/// stalled for the rest of the process, as far as a caller that checks
-/// [`stderr_stalled`] is concerned.
+/// Set once a [`write_line`] does not finish within its bound.
 static STDERR_STALLED: AtomicBool = AtomicBool::new(false);
 
 /// Write a terminal diagnostic to stderr, including its trailing newline.

@@ -56,6 +56,14 @@ pub enum SettingsErrorKind {
     ExpectedString,
     /// The setting must be an array of strings.
     ExpectedStrings,
+    /// The name is outside the caller's schema.
+    UnknownName,
+    /// The caller requires the setting.
+    Missing,
+    /// The decoded value violates a rule given as fixed diagnostic text.
+    InvalidValue(&'static str),
+    /// The decoded string is not a supported size.
+    InvalidSize(SizeError),
 }
 
 /// A refusal that owns terminal-safe labels, an optional position and a fixed reason.
@@ -115,6 +123,10 @@ impl fmt::Display for SettingsError {
             SettingsErrorKind::ExpectedTable => "expected a table",
             SettingsErrorKind::ExpectedString => "expected a string",
             SettingsErrorKind::ExpectedStrings => "expected an array of strings",
+            SettingsErrorKind::UnknownName => "unknown setting",
+            SettingsErrorKind::Missing => "missing required setting",
+            SettingsErrorKind::InvalidValue(reason) => reason,
+            SettingsErrorKind::InvalidSize(error) => return error.fmt(f),
         })
     }
 }
@@ -149,7 +161,7 @@ fn parse_error(
         }
     });
     SettingsError {
-        file: diagnostic_name(file),
+        file: one_line(file),
         position,
         setting: None,
         kind,
@@ -212,7 +224,7 @@ impl<'a> Settings<'a> {
         })?;
         Ok(Self {
             table: table.into_inner(),
-            file: diagnostic_name(file),
+            file: one_line(file),
             newlines: bytes
                 .iter()
                 .enumerate()
@@ -311,6 +323,14 @@ impl fmt::Debug for SettingsTable<'_> {
 }
 
 impl<'a> SettingsTable<'a> {
+    /// Returns whether the named entry exists and holds a table.
+    #[must_use]
+    pub fn is_table(self, name: &str) -> bool {
+        self.table
+            .get(name)
+            .is_some_and(|value| value.get_ref().is_table())
+    }
+
     /// Returns a table by its schema name, or `None` if it is absent.
     ///
     /// # Errors
@@ -413,6 +433,25 @@ impl<'a> SettingsTable<'a> {
             })
     }
 
+    /// Builds a schema refusal at the setting's position, if it has one.
+    ///
+    /// Pass a schema label or a decoded setting name as `name`. Use fixed
+    /// diagnostic text for value rules and keep supplied values out of it.
+    #[must_use]
+    pub fn setting_error(
+        self,
+        name: &str,
+        position: Option<Position>,
+        kind: SettingsErrorKind,
+    ) -> SettingsError {
+        SettingsError {
+            file: self.document.file.clone(),
+            position,
+            setting: Some(diagnostic_name(name)),
+            kind,
+        }
+    }
+
     /// Projects a named value with the location of its key.
     fn get<T>(
         self,
@@ -434,12 +473,7 @@ impl<'a> SettingsTable<'a> {
         position: Position,
         kind: SettingsErrorKind,
     ) -> SettingsError {
-        SettingsError {
-            file: self.document.file.clone(),
-            position: Some(position),
-            setting: Some(diagnostic_name(label)),
-            kind,
-        }
+        self.setting_error(label, Some(position), kind)
     }
 }
 

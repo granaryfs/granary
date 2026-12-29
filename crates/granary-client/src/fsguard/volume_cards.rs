@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-//! Descriptor custody for the directories and files of volume cards.
+//! Descriptor custody for administrator-installed volume cards and writer settings.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -14,24 +14,30 @@ use super::check_owner_mode;
 use crate::custody::{refuse_granting_acl_on_fd, refuse_granting_directory_acl_on_fd};
 use crate::volume_cards::VolumeCardError;
 
-/// Write access for group or others. Cards are public, so reading is allowed.
+/// Write access for group or others. These configuration files are readable.
 const FORBIDDEN_MODE: u32 = 0o022;
 
-/// An open directory on the way to the cards, whose owner and permissions
-/// were checked through its descriptor.
+/// An open directory in the card or writer settings walk, whose owner and
+/// permissions were checked through its descriptor.
 #[derive(Debug)]
 pub(crate) struct CardDirectory {
     directory: File,
     path: PathBuf,
     owner: u32,
+    directory_subject: &'static str,
 }
 
 impl CardDirectory {
-    /// Open `granary/volumes` under `base` for listing.
+    /// Open the `volumes` tree under the checked `granary` directory for listing.
+    pub(crate) fn open_volumes(&self) -> Result<Self, VolumeCardError> {
+        self.open_listed(OsStr::new("volumes"))
+    }
+
+    /// Open `granary` under `base` for descriptor-relative lookups.
     ///
     /// `base` itself is trusted: it may be a symbolic link, and its owner and
     /// permissions are not checked.
-    pub(crate) fn open_volumes(base: &Path, owner: u32) -> Result<Self, VolumeCardError> {
+    pub(crate) fn open_granary(base: &Path, owner: u32) -> Result<Self, VolumeCardError> {
         let anchor = at::anchor(base, true).map_err(|error| match error.raw_os_error() {
             Some(libc::ELOOP) => unreadable(base, error),
             Some(libc::ENOTDIR) => unsafe_entry(base, "not a directory".to_owned()),
@@ -43,8 +49,24 @@ impl CardDirectory {
             OsStr::new("granary"),
             owner,
             at::search_directory,
-        )?
-        .open_listed(OsStr::new("volumes"))
+            "a directory of volume cards",
+        )
+    }
+
+    /// Open the optional `writers` tree under the checked `granary` directory.
+    pub(crate) fn open_writers(&self) -> Result<Option<Self>, VolumeCardError> {
+        match open_child(
+            &self.directory,
+            &self.path,
+            OsStr::new("writers"),
+            self.owner,
+            at::directory,
+            "a directory of writer settings",
+        ) {
+            Ok(directory) => Ok(Some(directory)),
+            Err(VolumeCardError::Missing { .. }) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     /// Open the child directory `name` so that its entries can be opened by
@@ -56,17 +78,20 @@ impl CardDirectory {
             name,
             self.owner,
             at::search_directory,
+            self.directory_subject,
         )
     }
 
     /// Open the child directory `name` for listing.
     pub(crate) fn open_listed(&self, name: &OsStr) -> Result<Self, VolumeCardError> {
-        open_child(&self.directory, &self.path, name, self.owner, at::directory)
-    }
-
-    /// The path of this open directory, for messages.
-    pub(crate) fn path(&self) -> &Path {
-        &self.path
+        open_child(
+            &self.directory,
+            &self.path,
+            name,
+            self.owner,
+            at::directory,
+            self.directory_subject,
+        )
     }
 
     /// The path of the entry `name`, for messages.
@@ -93,9 +118,12 @@ impl CardDirectory {
         )
     }
 
-    /// Read at most `limit + 1` names from this checked directory.
+    /// Read at most `limit + 1` names from this checked directory and sort them.
     pub(crate) fn names_bounded(&self, limit: usize) -> Result<Vec<OsString>, VolumeCardError> {
-        at::names_bounded(&self.directory, limit).map_err(|error| unreadable(&self.path, error))
+        let mut names = at::names_bounded(&self.directory, limit)
+            .map_err(|error| unreadable(&self.path, error))?;
+        names.sort_unstable();
+        Ok(names)
     }
 
     /// The kind of the entry `name`, without following a symbolic link.
@@ -106,12 +134,17 @@ impl CardDirectory {
     /// Read at most `limit + 1` bytes of the regular file `name`, after
     /// checking its owner and permissions through the same descriptor. The
     /// extra byte lets the caller see that a file is too long.
-    pub(crate) fn read(&self, name: &OsStr, limit: usize) -> Result<Vec<u8>, VolumeCardError> {
+    pub(crate) fn read(
+        &self,
+        name: &OsStr,
+        limit: usize,
+        subject: &str,
+    ) -> Result<Vec<u8>, VolumeCardError> {
         let path = self.path_of(name);
         let file = at::regular_read(&self.directory, name, &path)
             .map_err(|error| open_error(&path, error))?;
         check_custody(&file, &path, self.owner)?;
-        refuse_granting_acl_on_fd(file.as_fd(), &path, "a volume card")
+        refuse_granting_acl_on_fd(file.as_fd(), &path, subject)
             .map_err(|reason| unsafe_entry(&path, reason))?;
         let mut bytes = Vec::new();
         file.take((limit as u64).saturating_add(1))
@@ -128,16 +161,18 @@ fn open_child(
     name: &OsStr,
     owner: u32,
     open: impl FnOnce(&File, &OsStr) -> io::Result<File>,
+    directory_subject: &'static str,
 ) -> Result<CardDirectory, VolumeCardError> {
     let path = parent_path.join(name);
     let directory = open(parent, name).map_err(|error| open_error(&path, error))?;
     check_custody(&directory, &path, owner)?;
-    refuse_granting_directory_acl_on_fd(directory.as_fd(), &path, "a directory of volume cards")
+    refuse_granting_directory_acl_on_fd(directory.as_fd(), &path, directory_subject)
         .map_err(|reason| unsafe_entry(&path, reason))?;
     Ok(CardDirectory {
         directory,
         path,
         owner,
+        directory_subject,
     })
 }
 

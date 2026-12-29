@@ -2,22 +2,26 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Volumes configured by the administrator, one connection card per volume in
-//! `/etc/granary/volumes/<organization>/<volume>.card`.
+//! `/etc/granary/volumes/<organization>/<volume>.card` and optional settings in
+//! `/etc/granary/writers/<organization>/<volume>.toml`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io;
+use std::ops::ControlFlow::{self, Break, Continue};
 use std::path::{Path, PathBuf};
 
 use granary_core::organization::{OrganizationName, OrganizationNameError};
 use granary_core::root::{VolumeName, VolumeNameError};
 use granary_net::config::SIGNING_KEY_LEN;
 use granary_net::connection_card::{CARD_RAW_MAX, CardError, DecodedCard, decode};
+use granary_net::settings::SettingsError;
 
 use crate::fsguard::at::EntryKind;
 use crate::fsguard::volume_cards::CardDirectory;
 use crate::local_report::escaped_path;
+use crate::writer_settings::{WRITER_SETTINGS_MAX, WriterSettings};
 
 /// Longest [`ConfiguredVolume::to_systemd_instance`] in bytes.
 ///
@@ -212,10 +216,12 @@ pub enum VolumeCardError {
         /// The violated rule.
         source: ConfiguredVolumeError,
     },
-    /// The card file ends in a differently cased spelling of `.card`.
+    /// An entry's file suffix has the wrong case.
     InvalidSuffix {
         /// The refused path.
         path: PathBuf,
+        /// The required lowercase suffix.
+        expected: &'static str,
     },
     /// The file does not hold exactly one valid card.
     InvalidCard {
@@ -223,6 +229,13 @@ pub enum VolumeCardError {
         path: PathBuf,
         /// Why the card was refused.
         source: CardError,
+    },
+    /// The file does not hold valid writer settings.
+    InvalidWriterSettings {
+        /// The refused path.
+        path: PathBuf,
+        /// The violated settings rule.
+        source: SettingsError,
     },
     /// The card is for another volume than its file name says.
     WrongVolume {
@@ -239,19 +252,21 @@ pub enum VolumeCardError {
         /// The refused path.
         path: PathBuf,
     },
-    /// Cards of other organizations have the same publisher key.
+    /// Other organizations use a publisher key of the requested volume.
     SharedKey {
         /// The card that was asked for.
         path: PathBuf,
-        /// The cards of other organizations with that key, sorted.
+        /// The selected writer settings file if one of its added keys is shared.
+        settings: Option<PathBuf>,
+        /// Files of other organizations with a shared key, sorted.
         others: Vec<PathBuf>,
-        /// Unusable directories and cards encountered during the comparison.
+        /// Unusable entries encountered during the comparison.
         skipped: Vec<Self>,
     },
 }
 
 impl VolumeCardError {
-    /// The path that was refused. It can be a directory above the card.
+    /// The path that was refused, including directories above a configuration file.
     #[must_use]
     pub fn path(&self) -> &Path {
         match self {
@@ -259,7 +274,8 @@ impl VolumeCardError {
             | Self::Unsafe { path, .. }
             | Self::Unreadable { path, .. }
             | Self::InvalidName { path, .. }
-            | Self::InvalidSuffix { path }
+            | Self::InvalidSuffix { path, .. }
+            | Self::InvalidWriterSettings { path, .. }
             | Self::InvalidCard { path, .. }
             | Self::WrongVolume { path }
             | Self::MissingOrganization { path }
@@ -284,9 +300,10 @@ impl fmt::Display for VolumeCardError {
             }
             Self::Unreadable { path, source } => write!(f, "{}: {source}", escape(path)),
             Self::InvalidName { path, source } => write!(f, "{}: {source}", escape(path)),
-            Self::InvalidSuffix { path } => {
-                write!(f, "{}: the file name must end in .card", escape(path))
+            Self::InvalidSuffix { path, expected } => {
+                write!(f, "{}: the file name must end in {expected}", escape(path))
             }
+            Self::InvalidWriterSettings { source, .. } => source.fmt(f),
             Self::InvalidCard { path, source } => write!(f, "{}: {source}", escape(path)),
             Self::WrongVolume { path } => write!(
                 f,
@@ -304,12 +321,17 @@ impl fmt::Display for VolumeCardError {
                 "{}: the card is for another organization than its directory",
                 escape(path)
             ),
-            Self::SharedKey { path, others, .. } => {
-                write!(
-                    f,
-                    "{}: another organization uses the same publisher key:",
-                    escape(path)
-                )?;
+            Self::SharedKey {
+                path,
+                settings,
+                others,
+                ..
+            } => {
+                write!(f, "{}", escape(path))?;
+                if let Some(settings) = settings {
+                    write!(f, ", {}", escape(settings))?;
+                }
+                f.write_str(": another organization uses the same publisher key:")?;
                 for (index, other) in others.iter().enumerate() {
                     let separator = if index == 0 { " " } else { ", " };
                     write!(f, "{separator}{}", escape(other))?;
@@ -326,70 +348,74 @@ impl std::error::Error for VolumeCardError {
             Self::Unreadable { source, .. } => Some(source),
             Self::InvalidName { source, .. } => Some(source),
             Self::InvalidCard { source, .. } => Some(source),
+            Self::InvalidWriterSettings { source, .. } => Some(source),
             _ => None,
         }
     }
 }
 
-/// A card that passed every check, and what the search of the other
-/// organizations had to leave out.
+/// The requested volume card and warnings from key comparison.
 #[derive(Debug)]
 pub struct LoadedVolumeCard {
     /// The card of the configured volume.
     pub card: DecodedCard,
     /// The file that holds the card.
     pub path: PathBuf,
-    /// Directories and cards of other organizations that were refused, sorted
-    /// by path. Their publisher keys were not compared.
+    /// Validated settings if this volume has a writer settings file.
+    pub writer_settings: Option<WriterSettings>,
+    /// Warnings about entries from other organizations, sorted by path.
+    /// A file with a name warning may still contribute keys.
     pub skipped: Vec<VolumeCardError>,
 }
 
-/// The outcome of checking all entries in the machine's card directories.
+/// The outcome of checking the machine's card and writer settings trees.
 #[derive(Debug, Default)]
 pub struct VolumeCardsCheck {
-    /// The directory opened for the scan.
+    /// The volumes directory, used in the empty-scan diagnostic.
     pub path: PathBuf,
     /// Cards that could be read and validated, including cards with shared keys.
     pub card_count: usize,
+    /// Writer settings files that could be read and validated.
+    pub writer_settings_count: usize,
     /// Entries that could not be listed, read or validated.
     pub refused: Vec<VolumeCardError>,
-    /// Paths of entries outside the card layout, in traversal order.
+    /// Paths of entries outside the two file layouts, in traversal order.
     pub ignored: Vec<PathBuf>,
     /// Publisher keys shared across organizations, sorted by key.
     pub shared_keys: Vec<SharedVolumeCardKey>,
 }
 
-/// The cards refused because their publisher key is used in multiple organizations.
+/// The files refused because their publisher key is used in multiple organizations.
 #[derive(Debug)]
 pub struct SharedVolumeCardKey {
-    /// The public key shared by these cards.
+    /// The public key shared by these files.
     pub publisher_key: [u8; SIGNING_KEY_LEN],
-    /// Every card using the key, sorted by path.
+    /// Every file using the key, sorted by path.
     pub paths: Vec<PathBuf>,
 }
 
-/// The cards of all configured volumes of a machine.
+/// The cards and writer settings of all configured volumes of a machine.
 ///
 /// `granary`, `volumes`, the directory of an organization and the card must
 /// belong to one owner and give group and others no write access. None of them
 /// may be a symbolic link, and on macOS none may carry a granting (`ALLOW`)
 /// extended ACL entry, even one that only grants reading. A card may be a hard
-/// link.
+/// link. The same custody rules apply to `writers` and the entries below it.
 #[derive(Debug)]
 pub struct VolumeCards {
-    // Holds `granary/volumes`. Tests use their own directory and user.
+    // Holds `granary`. Tests use their own directory and user.
     base: PathBuf,
     owner: u32,
 }
 
 impl VolumeCards {
-    /// The cards in `/etc/granary/volumes`, which belong to root.
+    /// The system cards and writer settings under `/etc/granary`, owned by root.
     #[must_use]
     pub fn system() -> Self {
         Self::new(PathBuf::from("/etc"), 0)
     }
 
-    /// Selects the parent of `granary/volumes` and its required owner.
+    /// Selects the parent of `granary` and its required owner.
     #[doc(hidden)]
     #[must_use]
     pub fn new(base: PathBuf, owner: u32) -> Self {
@@ -405,26 +431,35 @@ impl VolumeCards {
         path
     }
 
-    /// Load the card of `name` and compare its publisher key with the valid
-    /// cards of every other organization.
+    /// The directory of the writer settings files, whether it exists or not.
+    #[must_use]
+    pub fn writers_path(&self) -> PathBuf {
+        self.base.join("granary/writers")
+    }
+
+    /// Load the card and optional writer settings of `name` and compare their
+    /// publisher keys with both trees of every other organization.
     ///
     /// The signed root names a volume and no organization, so the key is what
     /// tells apart two volumes with the same name. On a case-insensitive
-    /// filesystem, the organization directory name must match in case, while
-    /// `<volume>.card` is opened without listing its directory and may match
-    /// another case.
+    /// filesystem, organization directory names must match in case. The
+    /// selected file is opened without listing its directory. In other
+    /// organizations, the comparison reads files by their listed names,
+    /// including ASCII case variants of the suffix, regardless of their stems.
     ///
-    /// On success, refused directories and cards of other organizations are
-    /// returned in [`LoadedVolumeCard::skipped`].
+    /// On success, warnings about other organizations are returned in
+    /// [`LoadedVolumeCard::skipped`].
     ///
     /// # Errors
-    /// The card or a directory above it was refused, `volumes` could not be
-    /// listed, or another organization uses the publisher key.
+    /// The selected card, settings file or a directory above either was
+    /// refused, a comparison tree could not be listed, or another organization
+    /// uses one of the selected publisher keys.
     pub fn load(&self, name: &ConfiguredVolume) -> Result<LoadedVolumeCard, VolumeCardError> {
-        let volumes = CardDirectory::open_volumes(&self.base, self.owner)?;
+        let granary = CardDirectory::open_granary(&self.base, self.owner)?;
+        let volumes = granary.open_volumes()?;
         let organization = OsStr::new(name.organization.as_str());
-        // Require an exact-case directory entry even on case-insensitive filesystems.
         let entries = volumes.names()?;
+        // Require an exact-case directory entry even on case-insensitive filesystems.
         if !entries
             .iter()
             .any(|entry| entry.as_os_str() == organization)
@@ -436,55 +471,92 @@ impl VolumeCards {
         let directory = volumes.open_searched(organization)?;
         let leaf = card_file_name(&name.volume);
         let leaf = OsStr::new(&leaf);
-        let card = load_card(&directory, leaf, name)?;
-
+        let card = load_card(
+            &directory,
+            leaf,
+            &name.organization,
+            Some(&name.volume),
+            None,
+        )?;
         let path = directory.path_of(leaf);
-        let mut publishers = PublisherCards::default();
-        publishers.insert(name.organization.clone(), path.clone());
-        let mut skipped = Vec::new();
-        for entry in entries {
-            if entry.as_os_str() == organization {
-                continue;
-            }
-            match load_organization(
-                &volumes,
-                &entry,
-                CardSuffix::AnyAsciiCase,
-                CardDirectory::names,
-                |_, _| {},
-            ) {
-                Ok(cards) => {
-                    for result in cards {
-                        match result {
-                            Ok((path, other_name, other)) => {
-                                if other.card().publisher_key == card.card().publisher_key {
-                                    publishers.insert(other_name.organization, path);
-                                }
-                            }
-                            Err(error) => skipped.push(error),
-                        }
-                    }
-                }
-                Err(error) => skipped.push(error),
-            }
-        }
-        if let Some(others) = publishers.into_shared_paths(Some(name.organization())) {
-            Err(VolumeCardError::SharedKey {
-                path,
-                others,
-                skipped,
-            })
+
+        let writers = granary.open_writers()?;
+        let writer_entries = writers.as_ref().map(CardDirectory::names).transpose()?;
+        let selected_settings = if let (Some(writers), Some(entries)) = (&writers, &writer_entries)
+        {
+            selected_writer_directory(writers, entries, organization)?
+                .as_ref()
+                .map(|directory| load_selected_writer_settings(directory, &name.volume))
+                .transpose()?
+                .flatten()
         } else {
-            Ok(LoadedVolumeCard {
-                card,
-                path,
-                skipped,
-            })
+            None
+        };
+
+        let mut publishers = BTreeMap::<_, PublisherCards>::new();
+        publishers
+            .entry(card.card().publisher_key)
+            .or_default()
+            .insert(name.organization.clone(), path.clone());
+        if let Some((path, settings)) = &selected_settings {
+            for &key in &settings.publisher_keys {
+                publishers
+                    .entry(key)
+                    .or_default()
+                    .insert(name.organization.clone(), path.clone());
+            }
         }
+        let mut report = VolumeCardsCheck::default();
+        scan_tree(
+            &volumes,
+            &entries,
+            Some(organization),
+            &CARDS,
+            &mut report,
+            &mut publishers,
+        );
+        if let (Some(writers), Some(entries)) = (writers, writer_entries) {
+            scan_tree(
+                &writers,
+                &entries,
+                Some(organization),
+                &WRITERS,
+                &mut report,
+                &mut publishers,
+            );
+        }
+        let mut skipped = report.refused;
+        skipped.sort_by(|left, right| left.path().cmp(right.path()));
+        let mut settings = None;
+        let mut others = BTreeSet::new();
+        for (key, files) in publishers {
+            if let Some(paths) = files.into_shared_paths(Some(name.organization())) {
+                others.extend(paths);
+                if let Some((path, writer)) = &selected_settings
+                    && writer.publisher_keys.contains(&key)
+                {
+                    settings = Some(path.clone());
+                }
+            }
+        }
+        if !others.is_empty() {
+            return Err(VolumeCardError::SharedKey {
+                path,
+                settings,
+                others: others.into_iter().collect(),
+                skipped,
+            });
+        }
+        Ok(LoadedVolumeCard {
+            card,
+            path,
+            writer_settings: selected_settings.map(|(_, settings)| settings),
+            skipped,
+        })
     }
 
-    /// Check the card tree, reporting all refusals and ignored entries encountered.
-    /// Card names must end in lowercase `.card`.
+    /// Check the card and writer settings trees, reporting refusals and ignored
+    /// entries encountered. File names must use their lowercase suffix.
     ///
     /// Each directory is listed once through an open descriptor. A listing is
     /// not a snapshot: entries added during the check may be missed, and an
@@ -493,53 +565,42 @@ impl VolumeCards {
     /// descriptor already opened. Later opens check the entry they acquire.
     ///
     /// # Errors
-    /// The volumes directory or one of its parents could not be opened safely.
-    /// Listing errors after opening the directory are returned in the report.
+    /// The common configuration directory could not be opened, or the volumes
+    /// tree could not be opened and the optional writers tree is absent.
+    /// Refusals in either tree are otherwise returned in the report.
     pub fn check(&self) -> Result<VolumeCardsCheck, VolumeCardError> {
-        let volumes = CardDirectory::open_volumes(&self.base, self.owner)?;
-        let (entries, listing_error) = volumes.names_with_error();
+        let granary = CardDirectory::open_granary(&self.base, self.owner)?;
+        let volumes = granary.open_volumes();
+        let writers = granary.open_writers();
         let mut checked = VolumeCardsCheck {
-            path: volumes.path().to_path_buf(),
+            path: granary.path_of(OsStr::new("volumes")),
             ..VolumeCardsCheck::default()
         };
-        checked.refused.extend(listing_error);
-        let mut publishers = BTreeMap::<_, PublisherCards>::new();
-        for entry in entries {
-            let mut listing_error = None;
-            let cards = load_organization(
-                &volumes,
-                &entry,
-                CardSuffix::Lowercase,
-                |directory| {
-                    let (names, error) = directory.names_with_error();
-                    listing_error = error;
-                    Ok(names)
-                },
-                |directory, name| checked.ignored.push(directory.path_of(name)),
-            );
-            checked.refused.extend(listing_error);
-            match cards {
-                Ok(cards) => {
-                    for result in cards {
-                        match result {
-                            Ok((path, name, card)) => {
-                                checked.card_count = checked.card_count.saturating_add(1);
-                                publishers
-                                    .entry(card.card().publisher_key)
-                                    .or_default()
-                                    .insert(name.organization, path);
-                            }
-                            Err(error) => checked.refused.push(error),
-                        }
-                    }
-                }
-                Err(error) => checked.refused.push(error),
+        let volumes = match volumes {
+            Ok(volumes) => Some(volumes),
+            Err(error) if matches!(writers, Ok(None)) => return Err(error),
+            Err(VolumeCardError::Missing { .. }) => None,
+            Err(error) => {
+                checked.refused.push(error);
+                None
             }
+        };
+        let mut publishers = BTreeMap::new();
+        if let Some(volumes) = &volumes {
+            checked.card_count = check_tree(volumes, &CARDS, &mut checked, &mut publishers);
+        }
+        match writers {
+            Ok(Some(writers)) => {
+                checked.writer_settings_count =
+                    check_tree(&writers, &WRITERS, &mut checked, &mut publishers);
+            }
+            Ok(None) => {}
+            Err(error) => checked.refused.push(error),
         }
         checked.shared_keys = publishers
             .into_iter()
-            .filter_map(|(publisher_key, cards)| {
-                cards
+            .filter_map(|(publisher_key, files)| {
+                files
                     .into_shared_paths(None)
                     .map(|paths| SharedVolumeCardKey {
                         publisher_key,
@@ -552,80 +613,136 @@ impl VolumeCards {
 
     /// List usable configured volumes of this organization, sorted by name.
     ///
-    /// Skip refused entries. If more than `entry_limit` entries must be
-    /// examined, return an empty list and a true boolean because the
-    /// cross-organization publisher key comparison is incomplete.
+    /// Each suggestion must open by its canonical name and pass the
+    /// cross-organization key comparison. The budget counts listed entries
+    /// and direct lookups in this organization. If it runs out, return an
+    /// empty list and a true boolean.
     ///
     /// # Errors
-    /// The volumes directory could not be opened safely or listed.
+    /// A comparison tree could not be opened safely or listed, or this
+    /// organization's writer directory could not be opened safely.
     pub fn list(
         &self,
         organization: &OrganizationName,
         entry_limit: usize,
     ) -> Result<(Vec<ConfiguredVolume>, bool), VolumeCardError> {
-        let volumes = CardDirectory::open_volumes(&self.base, self.owner)?;
-        let entries = volumes.names_bounded(entry_limit)?;
-        let Some(mut remaining) = entry_limit.checked_sub(entries.len()) else {
+        let granary = CardDirectory::open_granary(&self.base, self.owner)?;
+        let volumes = granary.open_volumes()?;
+        let mut remaining = entry_limit;
+        let Some(entries) = names_within_budget(&volumes, &mut remaining)? else {
             return Ok((Vec::new(), true));
         };
-        let mut others = BTreeSet::new();
-        let mut candidates = Vec::new();
-        for entry in entries {
-            let mut capped = false;
-            let cards = load_organization(
+        let selected = OsStr::new(organization.as_str());
+        let mut candidates = BTreeMap::new();
+        if entries.iter().any(|entry| entry == selected) {
+            match load_bounded_organization(
                 &volumes,
-                &entry,
-                CardSuffix::AnyAsciiCase,
-                |directory| {
-                    let mut entries = directory.names_bounded(remaining)?;
-                    if let Some(left) = remaining.checked_sub(entries.len()) {
-                        remaining = left;
-                    } else {
-                        capped = true;
-                        entries.clear();
+                selected,
+                &CARDS,
+                &mut remaining,
+                std::convert::identity,
+            ) {
+                Continue(Some(files)) => {
+                    // Use the decoded volume to discover a canonical source name.
+                    for (leaf, card) in files.listed {
+                        let Ok(name) =
+                            ConfiguredVolume::new(organization.clone(), card.card().volume.clone())
+                        else {
+                            continue;
+                        };
+                        if leaf == OsStr::new(&card_file_name(&name.volume)) {
+                            candidates.insert(name, Some(card.card().publisher_key));
+                        } else {
+                            candidates.entry(name).or_insert(None);
+                        }
                     }
-                    Ok(entries)
-                },
-                |_, _| {},
-            );
-            if capped {
-                return Ok((Vec::new(), true));
-            }
-            for (path, name, card) in cards.unwrap_or_default().into_iter().flatten() {
-                let key = card.card().publisher_key;
-                if name.organization() != organization {
-                    others.insert(key);
-                } else if path.extension() == Some(OsStr::new("card")) {
-                    candidates.push((name, key));
+                    // A listed alias alone does not establish that --from can open it.
+                    for (name, key) in &mut candidates {
+                        if key.is_none() {
+                            let Some(left) = remaining.checked_sub(1) else {
+                                return Ok((Vec::new(), true));
+                            };
+                            remaining = left;
+                            let leaf = card_file_name(&name.volume);
+                            *key = load_card(
+                                &files.directory,
+                                OsStr::new(&leaf),
+                                organization,
+                                Some(&name.volume),
+                                None,
+                            )
+                            .ok()
+                            .map(|card| card.card().publisher_key);
+                        }
+                    }
                 }
+                Continue(None) => {}
+                Break(()) => return Ok((Vec::new(), true)),
             }
         }
-        let mut names: Vec<_> = candidates
-            .into_iter()
-            .filter_map(|(name, key)| (!others.contains(&key)).then_some(name))
-            .collect();
-        names.sort_unstable();
+        let mut others = ComparisonKeys::default();
+        if !others.scan(&volumes, &entries, selected, &CARDS, &mut remaining) {
+            return Ok((Vec::new(), true));
+        }
+        let mut selected_directory = None;
+        if let Some(writers) = granary.open_writers()? {
+            let Some(entries) = names_within_budget(&writers, &mut remaining)? else {
+                return Ok((Vec::new(), true));
+            };
+            selected_directory = selected_writer_directory(&writers, &entries, selected)?;
+            if !others.scan(&writers, &entries, selected, &WRITERS, &mut remaining) {
+                return Ok((Vec::new(), true));
+            }
+        }
+        let mut names = Vec::new();
+        for (name, key) in candidates {
+            let Some(key) = key else { continue };
+            if others.0.contains(&key) {
+                continue;
+            }
+            // The card candidates are already bounded. Each adds at most one
+            // direct lookup in the selected writer directory.
+            if let Some(directory) = &selected_directory {
+                let Some(left) = remaining.checked_sub(1) else {
+                    return Ok((Vec::new(), true));
+                };
+                remaining = left;
+                match load_selected_writer_settings(directory, &name.volume) {
+                    Ok(Some((_, settings)))
+                        if settings
+                            .publisher_keys
+                            .iter()
+                            .any(|key| others.0.contains(key)) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => continue,
+                    _ => {}
+                }
+            }
+            names.push(name);
+        }
         Ok((names, false))
     }
 }
 
-/// The organizations whose valid cards name one particular publisher key.
+/// The organizations whose valid files name one particular publisher key.
 #[derive(Default)]
 struct PublisherCards {
-    by_organization: BTreeMap<OrganizationName, Vec<PathBuf>>,
+    by_organization: BTreeMap<OrganizationName, BTreeSet<PathBuf>>,
 }
 
 impl PublisherCards {
-    /// Record a validated card under its organization.
+    /// Record the file under its organization once for this key.
     fn insert(&mut self, organization: OrganizationName, path: PathBuf) {
         self.by_organization
             .entry(organization)
             .or_default()
-            .push(path);
+            .insert(path);
     }
 
     /// Return sorted paths if more than one organization uses the key.
-    /// A named check shows only the cards of the other organizations.
+    /// A named check shows only the files of the other organizations.
     fn into_shared_paths(mut self, except: Option<&OrganizationName>) -> Option<Vec<PathBuf>> {
         if self.by_organization.len() < 2 {
             return None;
@@ -639,96 +756,347 @@ impl PublisherCards {
     }
 }
 
-type CardResult = Result<(PathBuf, ConfiguredVolume, DecodedCard), VolumeCardError>;
-
-/// Which spellings of `.card` may be opened during a directory scan.
-#[derive(Clone, Copy)]
-enum CardSuffix {
-    Lowercase,
-    AnyAsciiCase,
+/// An open organization directory and the values retained from its listed files.
+struct OrganizationFiles<T> {
+    directory: CardDirectory,
+    organization: OrganizationName,
+    listed: Vec<(OsString, T)>,
 }
 
-/// Load every `.card` entry of the organization directory `entry`, each with
-/// its path or its refusal. An entry of `volumes` that is neither a directory
-/// nor a symbolic link holds no cards and gives an empty list.
-/// Report entries outside the card layout through `ignored`.
-///
-/// The publisher-key comparison accepts any ASCII case because a
-/// case-insensitive lookup can open such a file. The all-card check requires
-/// lowercase `.card`, which a lookup can find on a case-sensitive filesystem.
-/// Both modes refuse invalid volume names.
-fn load_organization(
-    volumes: &CardDirectory,
-    entry: &OsStr,
-    suffix_policy: CardSuffix,
-    names: impl FnOnce(&CardDirectory) -> Result<Vec<OsString>, VolumeCardError>,
-    mut ignored: impl FnMut(&CardDirectory, &OsStr),
-) -> Result<Vec<CardResult>, VolumeCardError> {
-    if matches!(volumes.kind(entry)?, EntryKind::Regular | EntryKind::Other) {
-        ignored(volumes, entry);
-        return Ok(Vec::new());
-    }
-    let organization = OrganizationName::from_bytes(entry.as_encoded_bytes()).map_err(|error| {
-        VolumeCardError::InvalidName {
-            path: volumes.path_of(entry),
-            source: ConfiguredVolumeError::Organization(error),
+/// Other organizations' keys used to filter source suggestions.
+#[derive(Default)]
+struct ComparisonKeys(BTreeSet<[u8; SIGNING_KEY_LEN]>);
+
+impl ComparisonKeys {
+    /// Collect keys from other organizations, returning false if the budget is exhausted.
+    fn scan<T>(
+        &mut self,
+        root: &CardDirectory,
+        entries: &[OsString],
+        selected: &OsStr,
+        tree: &CardTree<T>,
+        remaining: &mut usize,
+    ) -> bool {
+        for entry in entries.iter().filter(|entry| entry.as_os_str() != selected) {
+            match load_bounded_organization(root, entry, tree, remaining, tree.keys) {
+                Continue(Some(files)) => {
+                    for (_, keys) in files.listed {
+                        self.0.extend(keys);
+                    }
+                }
+                Continue(None) => {}
+                Break(()) => return false,
+            }
         }
+        true
+    }
+}
+
+/// Loads one listed configuration file and can collect comparison warnings.
+type LoadConfigurationFile<T> = fn(
+    &CardDirectory,
+    &OsStr,
+    &OrganizationName,
+    Option<&VolumeName>,
+    Option<&mut Vec<VolumeCardError>>,
+) -> Result<T, VolumeCardError>;
+
+/// Names, decoding rules and comparison keys for one configuration tree.
+struct CardTree<T> {
+    suffix: &'static str,
+    require_organization_directory: bool,
+    load: LoadConfigurationFile<T>,
+    keys: fn(T) -> Vec<[u8; SIGNING_KEY_LEN]>,
+}
+
+impl<T> CardTree<T> {
+    /// The canonical configuration file name for this volume in this tree.
+    fn file_name(&self, volume: &VolumeName) -> String {
+        format!("{}{}", volume.as_str(), self.suffix)
+    }
+}
+
+const CARDS: CardTree<DecodedCard> = CardTree {
+    suffix: ".card",
+    require_organization_directory: false,
+    load: load_card,
+    keys: |card| vec![card.card().publisher_key],
+};
+
+const WRITERS: CardTree<WriterSettings> = CardTree {
+    suffix: ".toml",
+    require_organization_directory: true,
+    load: |directory, leaf, _, _, _| load_writer_settings(directory, leaf),
+    keys: |settings| settings.publisher_keys,
+};
+
+const CARD_SUFFIX_LEN: usize = CARDS.suffix.len();
+const _: () = assert!(WRITERS.suffix.len() == CARD_SUFFIX_LEN);
+
+/// Load and project each listed file, recording name and read errors.
+///
+/// Key comparison includes safely decoded files with name warnings.
+/// An all-card check requires canonical names.
+fn load_organization<T, U>(
+    root: &CardDirectory,
+    entry: &OsStr,
+    tree: &CardTree<T>,
+    strict_names: bool,
+    names: impl FnOnce(&CardDirectory, &mut VolumeCardsCheck) -> Result<Vec<OsString>, VolumeCardError>,
+    checked: &mut VolumeCardsCheck,
+    mut project: impl FnMut(T) -> U,
+) -> Result<Option<OrganizationFiles<U>>, VolumeCardError> {
+    let kind = root.kind(entry)?;
+    let organization = OrganizationName::from_bytes(entry.as_encoded_bytes());
+    if matches!(kind, EntryKind::Regular | EntryKind::Other)
+        && (!tree.require_organization_directory || organization.is_err())
+    {
+        if strict_names {
+            checked.ignored.push(root.path_of(entry));
+        }
+        return Ok(None);
+    }
+    let organization = organization.map_err(|error| VolumeCardError::InvalidName {
+        path: root.path_of(entry),
+        source: ConfiguredVolumeError::Organization(error),
     })?;
-    let directory = volumes.open_listed(entry)?;
-    let mut cards = Vec::new();
-    for leaf in names(&directory)? {
-        let Some((stem, suffix)) = leaf
+    let directory = root.open_listed(entry)?;
+    let entries = names(&directory, checked)?;
+    let mut listed = Vec::new();
+    for leaf in entries {
+        let Some((stem, found_suffix)) = leaf
             .as_encoded_bytes()
-            .split_last_chunk::<5>()
-            .filter(|(_, suffix)| suffix.eq_ignore_ascii_case(b".card"))
+            .split_last_chunk::<CARD_SUFFIX_LEN>()
+            .filter(|(_, found)| found.eq_ignore_ascii_case(tree.suffix.as_bytes()))
         else {
-            ignored(&directory, &leaf);
+            if strict_names {
+                checked.ignored.push(directory.path_of(&leaf));
+            }
             continue;
         };
-        let path = directory.path_of(&leaf);
-        if matches!(suffix_policy, CardSuffix::Lowercase) && suffix != b".card" {
-            cards.push(Err(VolumeCardError::InvalidSuffix { path }));
+        if strict_names && found_suffix != tree.suffix.as_bytes() {
+            checked.refused.push(VolumeCardError::InvalidSuffix {
+                path: directory.path_of(&leaf),
+                expected: tree.suffix,
+            });
             continue;
         }
-        let result = VolumeName::from_bytes(stem)
+        let name = VolumeName::from_bytes(stem)
             .map_err(ConfiguredVolumeError::Volume)
-            .and_then(|volume| ConfiguredVolume::new(organization.clone(), volume))
-            .map_err(|source| VolumeCardError::InvalidName {
-                path: path.clone(),
-                source,
-            })
-            .and_then(|name| load_card(&directory, &leaf, &name).map(|card| (path, name, card)));
-        cards.push(result);
+            .and_then(|volume| ConfiguredVolume::new(organization.clone(), volume));
+        let name = match name {
+            Ok(name) => Some(name),
+            Err(source) => {
+                checked.refused.push(VolumeCardError::InvalidName {
+                    path: directory.path_of(&leaf),
+                    source,
+                });
+                if strict_names {
+                    continue;
+                }
+                None
+            }
+        };
+        let volume = name.as_ref().map(|name| &name.volume);
+        let warnings = (!strict_names).then_some(&mut checked.refused);
+        match (tree.load)(&directory, &leaf, &organization, volume, warnings) {
+            Ok(file) => listed.push((leaf, project(file))),
+            Err(error) => checked.refused.push(error),
+        }
     }
-    Ok(cards)
+    Ok(Some(OrganizationFiles {
+        directory,
+        organization,
+        listed,
+    }))
 }
 
+/// The canonical leaf in the volumes tree.
 fn card_file_name(volume: &VolumeName) -> String {
-    format!("{}.card", volume.as_str())
+    CARDS.file_name(volume)
 }
 
-/// Read `leaf` and check that the card names the given volume and organization.
+/// Read a guarded card and check its organization and any specified volume.
+/// Named comparisons collect volume mismatches as warnings for cards that name an organization.
 fn load_card(
     directory: &CardDirectory,
     leaf: &OsStr,
-    name: &ConfiguredVolume,
+    organization: &OrganizationName,
+    volume: Option<&VolumeName>,
+    warnings: Option<&mut Vec<VolumeCardError>>,
 ) -> Result<DecodedCard, VolumeCardError> {
-    let bytes = directory.read(leaf, CARD_RAW_MAX)?;
+    let bytes = directory.read(leaf, CARD_RAW_MAX, "a volume card")?;
     let path = directory.path_of(leaf);
     let decoded = match decode(&bytes) {
         Ok(decoded) => decoded,
         Err(source) => return Err(VolumeCardError::InvalidCard { path, source }),
     };
-    if decoded.card().volume != name.volume {
-        return Err(VolumeCardError::WrongVolume { path });
+    if volume.is_some_and(|volume| decoded.card().volume != *volume) {
+        let Some(warnings) = warnings else {
+            return Err(VolumeCardError::WrongVolume { path });
+        };
+        if decoded.card().organization.is_some() {
+            warnings.push(VolumeCardError::WrongVolume { path: path.clone() });
+        }
     }
     match &decoded.card().organization {
         None => Err(VolumeCardError::MissingOrganization { path }),
-        Some(organization) if *organization != name.organization => {
-            Err(VolumeCardError::WrongOrganization { path })
-        }
+        Some(found) if found != organization => Err(VolumeCardError::WrongOrganization { path }),
         Some(_) => Ok(decoded),
     }
+}
+
+/// List an entire tree for an all-card check, retaining any listing error.
+fn check_tree<T>(
+    tree: &CardDirectory,
+    layout: &CardTree<T>,
+    checked: &mut VolumeCardsCheck,
+    publishers: &mut BTreeMap<[u8; SIGNING_KEY_LEN], PublisherCards>,
+) -> usize {
+    let (entries, listing_error) = tree.names_with_error();
+    checked.refused.extend(listing_error);
+    scan_tree(tree, &entries, None, layout, checked, publishers)
+}
+
+/// Scan for publisher keys. A named check skips its own organization and
+/// compares only the selected keys. An all-card check reports partial
+/// listings and ignored entries and indexes every key.
+fn scan_tree<T>(
+    tree: &CardDirectory,
+    entries: &[OsString],
+    selected: Option<&OsStr>,
+    layout: &CardTree<T>,
+    checked: &mut VolumeCardsCheck,
+    publishers: &mut BTreeMap<[u8; SIGNING_KEY_LEN], PublisherCards>,
+) -> usize {
+    let mut count = 0usize;
+    for entry in entries {
+        if selected == Some(entry.as_os_str()) {
+            continue;
+        }
+        let loaded = load_organization(
+            tree,
+            entry,
+            layout,
+            selected.is_none(),
+            |directory, checked| {
+                if selected.is_some() {
+                    return directory.names();
+                }
+                let (names, error) = directory.names_with_error();
+                checked.refused.extend(error);
+                Ok(names)
+            },
+            checked,
+            layout.keys,
+        );
+        match loaded {
+            Ok(Some(files)) => {
+                count = count.saturating_add(files.listed.len());
+                for (leaf, keys) in files.listed {
+                    for key in keys {
+                        let sites = if selected.is_some() {
+                            publishers.get_mut(&key)
+                        } else {
+                            Some(publishers.entry(key).or_default())
+                        };
+                        if let Some(sites) = sites {
+                            sites
+                                .insert(files.organization.clone(), files.directory.path_of(&leaf));
+                        }
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(error) => checked.refused.push(error),
+        }
+    }
+    count
+}
+
+/// List a directory only if all its entries fit in the remaining scan budget.
+fn names_within_budget(
+    directory: &CardDirectory,
+    remaining: &mut usize,
+) -> Result<Option<Vec<OsString>>, VolumeCardError> {
+    let entries = directory.names_bounded(*remaining)?;
+    let Some(left) = remaining.checked_sub(entries.len()) else {
+        return Ok(None);
+    };
+    *remaining = left;
+    Ok(Some(entries))
+}
+
+/// Load and project an organization's files within budget, omitting refused entries.
+fn load_bounded_organization<T, U>(
+    directory: &CardDirectory,
+    entry: &OsStr,
+    layout: &CardTree<T>,
+    remaining: &mut usize,
+    project: impl FnMut(T) -> U,
+) -> ControlFlow<(), Option<OrganizationFiles<U>>> {
+    let mut capped = false;
+    let files = load_organization(
+        directory,
+        entry,
+        layout,
+        false,
+        |directory, _| {
+            let entries = names_within_budget(directory, remaining)?;
+            capped = entries.is_none();
+            Ok(entries.unwrap_or_default())
+        },
+        &mut VolumeCardsCheck::default(),
+        project,
+    );
+    if capped {
+        Break(())
+    } else {
+        Continue(files.ok().flatten())
+    }
+}
+
+/// Open this organization's exact-case writer directory when it is present.
+fn selected_writer_directory(
+    writers: &CardDirectory,
+    entries: &[OsString],
+    organization: &OsStr,
+) -> Result<Option<CardDirectory>, VolumeCardError> {
+    if entries
+        .iter()
+        .any(|entry| entry.as_os_str() == organization)
+    {
+        writers.open_searched(organization).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+/// Load the optional settings for a named volume within its writer directory.
+fn load_selected_writer_settings(
+    directory: &CardDirectory,
+    volume: &VolumeName,
+) -> Result<Option<(PathBuf, WriterSettings)>, VolumeCardError> {
+    let leaf = WRITERS.file_name(volume);
+    let leaf = OsStr::new(&leaf);
+    match load_writer_settings(directory, leaf) {
+        Ok(settings) => Ok(Some((directory.path_of(leaf), settings))),
+        Err(VolumeCardError::Missing { .. }) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Read and validate one bounded settings file without opening its paths.
+fn load_writer_settings(
+    directory: &CardDirectory,
+    leaf: &OsStr,
+) -> Result<WriterSettings, VolumeCardError> {
+    let bytes = directory.read(leaf, WRITER_SETTINGS_MAX, "a writer settings file")?;
+    let path = directory.path_of(leaf);
+    let mut file = String::new();
+    escaped_path(&mut file, &path);
+    WriterSettings::parse(&bytes, &file)
+        .map_err(|source| VolumeCardError::InvalidWriterSettings { path, source })
 }
 
 #[cfg(test)]
