@@ -23,6 +23,7 @@ pub mod hash;
 pub mod history_point;
 pub mod identity;
 pub mod intent;
+pub mod lists;
 pub mod manifest;
 pub mod mount_control;
 pub mod netid;

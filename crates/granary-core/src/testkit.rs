@@ -12,6 +12,9 @@ use std::future::Future;
 
 use crate::hash::GrainId;
 
+mod lists;
+pub use lists::list_parts_decode_probe;
+
 #[cfg(feature = "test-root-decodes")]
 thread_local! {
     /// Counts calls to the root decoder on the current thread.

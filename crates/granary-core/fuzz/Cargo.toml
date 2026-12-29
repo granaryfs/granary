@@ -239,3 +239,10 @@ path = "fuzz_targets/overlay_discard_decode.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "list_parts_decode"
+path = "fuzz_targets/list_parts_decode.rs"
+test = false
+doc = false
+bench = false
