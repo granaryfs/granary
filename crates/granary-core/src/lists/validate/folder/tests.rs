@@ -11,7 +11,7 @@ use crate::lists::build::build_folder;
 use crate::lists::build::folder::tests::{entry, name, raw};
 use crate::lists::folder::{FolderChild, FolderEntry, FolderEntryKind, FolderPart, FolderTotals};
 use crate::lists::read::{entries_from, lookup};
-use crate::lists::{ListDecodeError, ListEncodeError};
+use crate::lists::{ListDecodeError, ListEncodeError, MAX_HEIGHT};
 use crate::manifest::Name;
 
 use super::*;

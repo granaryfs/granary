@@ -4,7 +4,6 @@
 //! Whole-tree validation of folder and file occurrences.
 
 use std::collections::BTreeMap;
-use std::vec::IntoIter;
 
 use crate::encoding::record::RecordOperation;
 use crate::hash::GrainId;
@@ -13,7 +12,7 @@ use crate::lists::folder::{
     FolderContent, FolderEntryKind, FolderProfile, FolderRoot, FolderTotals,
 };
 
-use super::folder::validate_folder_with_visitor;
+use super::folder::FolderValidator;
 use super::{ListReadError, ListValidationError, validate_file};
 
 /// Proof of a complete tree under the selected folder profile and operation.
@@ -65,17 +64,20 @@ impl ValidatedTree {
 /// for the duration of validation. Complete folder subtrees and file lists
 /// can be reused within the call when their root references match.
 ///
-/// Within each valid file list the walk validates, fetch is called once per
-/// distinct part and the length callback once per row of each distinct leaf
-/// part. An invalid file list can ask for a part again before validation
-/// refuses it. The length callback runs once for each inline file entry whose
-/// length check the walk reaches.
+/// The walk descends into each subfolder as it encounters it. For a valid
+/// folder list, it fetches each part once per walk of that list. Within each
+/// valid file list the walk validates, fetch is called once per distinct part
+/// and the length callback once per row of each distinct leaf part. An invalid
+/// list can ask for a part again before validation refuses it. The length
+/// callback runs once for each inline file entry whose length check the walk
+/// reaches.
 ///
-/// Memory grows with distinct proven list roots and the folder path being
-/// walked, including the child references collected for each folder on that
-/// path. The validators retain at most one decoded part per height in each
-/// list, plus summaries whose memory grows with the distinct parts of the
-/// file list being validated. Folder nesting uses a heap stack.
+/// For each folder on the active path, the walk retains at most one decoded
+/// part and cut history per list height, along with the previous name and
+/// running totals. Memory for suspended walks is bounded by folder depth
+/// times the maximum number of list heights on that path. Remembered proofs
+/// take memory proportional to the number of distinct proven lists, and
+/// checking a file list takes memory proportional to its distinct parts.
 ///
 /// ```
 /// use std::convert::Infallible;
@@ -123,11 +125,26 @@ pub fn validate_tree<E: std::error::Error + Send + Sync + 'static, B: AsRef<[u8]
     })
 }
 
-/// A folder whose own list is checked, with nested folders still to fold in.
+/// A suspended folder list walk and the totals proven so far.
 struct FolderFrame {
     root: FolderRoot,
-    children: IntoIter<FolderRoot>,
+    walk: FolderValidator,
     totals: FolderTotals,
+}
+
+impl FolderFrame {
+    /// Starts a frame with a checked root reference and no proven entries.
+    fn new<E>(
+        root: FolderRoot,
+        profile: FolderProfile,
+        operation: RecordOperation,
+    ) -> Result<Self, ListValidationError<E>> {
+        Ok(Self {
+            root,
+            walk: FolderValidator::new(root, profile, operation)?,
+            totals: FolderTotals::default(),
+        })
+    }
 }
 
 struct TreeValidator<F, L> {
@@ -147,24 +164,49 @@ where
     B: AsRef<[u8]>,
     E: std::error::Error + Send + Sync + 'static,
 {
-    /// Folds proven child counts into their parents in postorder.
+    /// Visits entries in order and remembers each folder proof after its descendants.
     fn visit(&mut self, root: FolderRoot) -> Result<FolderTotals, ListValidationError<E>> {
-        let mut frame = self.validate_list(root)?;
+        let mut frame = FolderFrame::new(root, self.profile, self.operation)?;
         let mut parents = Vec::new();
         loop {
-            let totals = if let Some(child) = frame.children.next() {
-                if let Some(proven) = self
-                    .folders
-                    .get(&child.id)
-                    .filter(|&&proven| proven == child)
-                {
-                    proven.totals
-                } else {
-                    let next = self.validate_list(child)?;
-                    parents.push(frame);
-                    frame = next;
-                    continue;
+            let mut descend = None;
+            let totals = if let Some(kind) = frame.walk.next_kind(&mut self.fetch)? {
+                let mut occurrence = FolderTotals {
+                    name_count: 1,
+                    ..FolderTotals::default()
+                };
+                match kind {
+                    FolderEntryKind::Folder(FolderContent::List(child)) => {
+                        #[cfg(test)]
+                        tests::record_retained_row_count(frame.walk.retained_row_count());
+                        if let Some(proven) = self
+                            .folders
+                            .get(&child.id)
+                            .filter(|&&proven| proven == child)
+                        {
+                            occurrence = occurrence
+                                .checked_add(proven.totals)
+                                .map_err(ListValidationError::InvalidValue)?;
+                        } else {
+                            descend = Some(child);
+                        }
+                    }
+                    FolderEntryKind::File { content, .. } => {
+                        let file = validate_file_occurrence(
+                            content,
+                            &mut self.files,
+                            &mut self.fetch,
+                            &mut self.piece_length,
+                        )?;
+                        occurrence.byte_count = file.byte_count;
+                        occurrence.piece_count = file.piece_count;
+                    }
+                    // The decoder gates opaque entries and checks that they contribute only a name.
+                    FolderEntryKind::Folder(FolderContent::Empty)
+                    | FolderEntryKind::Symlink(_)
+                    | FolderEntryKind::Unknown { .. } => {}
                 }
+                occurrence
             } else {
                 let totals = frame.totals;
                 if totals != frame.root.totals {
@@ -189,52 +231,12 @@ where
                 .totals
                 .checked_add(totals)
                 .map_err(ListValidationError::InvalidValue)?;
+            if let Some(child) = descend {
+                let next = FolderFrame::new(child, self.profile, self.operation)?;
+                parents.push(frame);
+                frame = next;
+            }
         }
-    }
-
-    /// Checks the folder list and files, retaining only nested folder references.
-    fn validate_list(&mut self, root: FolderRoot) -> Result<FolderFrame, ListValidationError<E>> {
-        let mut children = Vec::new();
-        let mut totals = FolderTotals::default();
-        let files = &mut self.files;
-        let piece_length = &mut self.piece_length;
-        validate_folder_with_visitor(
-            root,
-            self.profile,
-            self.operation,
-            &mut self.fetch,
-            |entries, fetch| {
-                for entry in entries {
-                    let mut occurrence = FolderTotals {
-                        name_count: 1,
-                        ..FolderTotals::default()
-                    };
-                    match entry.kind {
-                        FolderEntryKind::Folder(FolderContent::List(child)) => children.push(child),
-                        FolderEntryKind::File { content, .. } => {
-                            let file =
-                                validate_file_occurrence(content, files, fetch, piece_length)?;
-                            occurrence.byte_count = file.byte_count;
-                            occurrence.piece_count = file.piece_count;
-                        }
-                        // The folder decoder already gated opaque entries by
-                        // operation and verified that they contribute only a name.
-                        FolderEntryKind::Folder(FolderContent::Empty)
-                        | FolderEntryKind::Symlink(_)
-                        | FolderEntryKind::Unknown { .. } => {}
-                    }
-                    totals = totals
-                        .checked_add(occurrence)
-                        .map_err(ListValidationError::InvalidValue)?;
-                }
-                Ok(())
-            },
-        )?;
-        Ok(FolderFrame {
-            root,
-            children: children.into_iter(),
-            totals,
-        })
     }
 }
 

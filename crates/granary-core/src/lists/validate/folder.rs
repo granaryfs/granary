@@ -3,19 +3,22 @@
 
 //! Structural proof of one folder list.
 
-use crate::encoding::record::RecordOperation;
+use std::vec::IntoIter;
+
+use crate::encoding::record::{RecordDecodeError, RecordOperation};
 use crate::hash::GrainId;
-use crate::lists::MAX_HEIGHT;
 use crate::lists::build::folder::{entry_width, folder_limits};
 use crate::lists::build::{PartLimits, UpperFormat};
-use crate::lists::cut::folder_raw_end;
+use crate::lists::cut::{NaturalEnds, folder_raw_end};
 use crate::lists::fetch::{ListReadError, child_root, fetch_folder_part};
 use crate::lists::folder::{
-    FolderContent, FolderEntry, FolderPart, FolderProfile, FolderRoot, check_name_order, invalid,
+    FolderContent, FolderEntry, FolderEntryKind, FolderParents, FolderPart, FolderProfile,
+    FolderRoot, check_name_order, invalid,
 };
+use crate::lists::{ListDecodeError, ListEncodeError};
 use crate::manifest::Name;
 
-use super::{Cuts, ListValidationError};
+use super::ListValidationError;
 
 /// Proof of one folder list under its selected profile and operation.
 ///
@@ -74,7 +77,8 @@ pub fn validate_folder<E: std::error::Error + Send + Sync + 'static, B: AsRef<[u
     mut fetch: impl FnMut(GrainId, usize) -> Result<Option<B>, E>,
 ) -> Result<ValidatedFolderList, ListValidationError<E>> {
     if let FolderContent::List(root) = content {
-        validate_folder_with_visitor(root, profile, operation, &mut fetch, |_, _| Ok(()))?;
+        let mut walk = FolderValidator::new(root, profile, operation)?;
+        while walk.next_kind(&mut fetch)?.is_some() {}
     }
     Ok(ValidatedFolderList {
         content,
@@ -83,55 +87,146 @@ pub fn validate_folder<E: std::error::Error + Send + Sync + 'static, B: AsRef<[u
     })
 }
 
-/// Validates a nonempty folder list while visiting its leaf entries in order.
-/// The visitor can use the same fetch callback to validate referenced files.
-pub(super) fn validate_folder_with_visitor<F, E, B>(
-    root: FolderRoot,
-    profile: FolderProfile,
-    operation: RecordOperation,
-    fetch: &mut F,
-    mut visit_entries: impl FnMut(&[FolderEntry], &mut F) -> Result<(), ListValidationError<E>>,
-) -> Result<(), ListValidationError<E>>
-where
-    F: FnMut(GrainId, usize) -> Result<Option<B>, E>,
-    B: AsRef<[u8]>,
-{
-    root.validate().map_err(ListValidationError::InvalidValue)?;
-    let limits = folder_limits(profile).map_err(ListValidationError::InvalidValue)?;
-    let cuts = std::array::from_fn(|_| Cuts::new(limits.look_back));
-    FolderValidator {
-        profile,
-        operation,
-        fetch,
-        limits,
-        cuts,
-        previous: None,
+/// Raw-end history and occupancy of the current folder part at one height.
+pub(super) struct Cuts {
+    ends: NaturalEnds,
+    count: usize,
+    bytes: usize,
+    natural_end: bool,
+}
+
+impl Cuts {
+    /// Starts the cut history at the virtual raw end for this height.
+    pub(super) fn new(look_back: u8) -> Self {
+        Self {
+            ends: NaturalEnds::new(look_back),
+            count: 0,
+            bytes: 0,
+            natural_end: false,
+        }
     }
-    .visit(root, None, &mut visit_entries)
+
+    /// Checks a part against the incoming history, leaving EOF legal at its end.
+    pub(super) fn validate<E>(
+        &mut self,
+        height: u8,
+        limits: &PartLimits,
+        rows: impl Iterator<Item = (Result<usize, ListEncodeError>, bool)>,
+    ) -> Result<(), ListValidationError<E>> {
+        for (index, (width, raw)) in rows.enumerate() {
+            let width = width.map_err(ListValidationError::InvalidValue)?;
+            let cut = limits
+                .cut_before(self.count, self.bytes, self.natural_end, width)
+                .map_err(ListValidationError::InvalidValue)?;
+            if index == 0 && self.count != 0 {
+                if !cut {
+                    return Err(ListValidationError::FolderUnexpectedCut { height });
+                }
+                self.count = 0;
+                self.bytes = 0;
+            } else if cut {
+                return Err(ListValidationError::FolderMissingCut { height });
+            }
+            self.count = index
+                .checked_add(1)
+                .ok_or(ListValidationError::InvalidValue(ListEncodeError::RowCount))?;
+            self.bytes = self
+                .bytes
+                .checked_add(width)
+                .ok_or(ListValidationError::InvalidValue(ListEncodeError::Record(
+                    RecordDecodeError::LengthOverflow,
+                )))?;
+            self.natural_end = self.ends.push(raw);
+        }
+        Ok(())
+    }
 }
 
-struct FolderValidator<'a, F> {
+/// Validates a folder list in order and can suspend between immediate entries.
+pub(super) struct FolderValidator {
     profile: FolderProfile,
     operation: RecordOperation,
-    fetch: &'a mut F,
     limits: PartLimits,
-    cuts: [Cuts; MAX_HEIGHT as usize + 1],
+    cuts: Vec<Cuts>,
     previous: Option<Name>,
+    initial: Option<FolderRoot>,
+    upper: FolderParents,
+    leaf: IntoIter<FolderEntry>,
 }
 
-impl<F, E, B> FolderValidator<'_, F>
-where
-    F: FnMut(GrainId, usize) -> Result<Option<B>, E>,
-    B: AsRef<[u8]>,
-{
-    /// Visits one part. Comparing its first row on every edge ties separators to leaf names.
-    fn visit(
+impl FolderValidator {
+    /// Checks the root reference and initializes its cut histories without fetching.
+    pub(super) fn new<E>(
+        root: FolderRoot,
+        profile: FolderProfile,
+        operation: RecordOperation,
+    ) -> Result<Self, ListValidationError<E>> {
+        root.validate().map_err(ListValidationError::InvalidValue)?;
+        let limits = folder_limits(profile).map_err(ListValidationError::InvalidValue)?;
+        let mut cuts = Vec::new();
+        cuts.try_reserve_exact(usize::from(root.height) + 1)
+            .map_err(|_| {
+                ListValidationError::Read(ListReadError::Decode(
+                    ListDecodeError::FolderAllocationFailed,
+                ))
+            })?;
+        cuts.extend((0..=root.height).map(|_| Cuts::new(limits.look_back)));
+        Ok(Self {
+            profile,
+            operation,
+            limits,
+            cuts,
+            previous: None,
+            initial: Some(root),
+            upper: FolderParents::default(),
+            leaf: Vec::new().into_iter(),
+        })
+    }
+
+    /// Yields the next entry kind after checking its part and the path to it.
+    pub(super) fn next_kind<E, B: AsRef<[u8]>>(
+        &mut self,
+        fetch: &mut impl FnMut(GrainId, usize) -> Result<Option<B>, E>,
+    ) -> Result<Option<FolderEntryKind>, ListValidationError<E>> {
+        loop {
+            if let Some(entry) = self.leaf.next() {
+                self.previous = Some(entry.name);
+                return Ok(Some(entry.kind));
+            }
+            self.leaf = Vec::new().into_iter();
+            let (root, separator) = if let Some(root) = self.initial.take() {
+                (root, None)
+            } else if let Some((parent, child)) = self.upper.next_child() {
+                let root = child_root(parent, &child).map_err(ListValidationError::Read)?;
+                (root, Some(child.first_name))
+            } else {
+                return Ok(None);
+            };
+            match self.fetch_part(root, separator.as_ref(), fetch)? {
+                FolderPart::Leaf(rows) => self.leaf = rows.into_iter(),
+                FolderPart::Upper { rows, .. } => {
+                    self.upper
+                        .push(root, rows.into_iter())
+                        .map_err(|error| ListValidationError::Read(ListReadError::Decode(error)))?;
+                }
+            }
+        }
+    }
+
+    /// Counts the live rows held across suspension.
+    #[cfg(test)]
+    pub(super) fn retained_row_count(&self) -> usize {
+        self.leaf.len() + self.upper.retained_row_count()
+    }
+
+    /// Fetches a part and checks its separator, name boundary and cuts before use.
+    fn fetch_part<E, B: AsRef<[u8]>>(
         &mut self,
         root: FolderRoot,
         separator: Option<&Name>,
-        visit_entries: &mut impl FnMut(&[FolderEntry], &mut F) -> Result<(), ListValidationError<E>>,
-    ) -> Result<(), ListValidationError<E>> {
-        let part = fetch_folder_part(root, self.profile, self.operation, self.fetch)
+        fetch: &mut impl FnMut(GrainId, usize) -> Result<Option<B>, E>,
+    ) -> Result<FolderPart, ListValidationError<E>> {
+        let part = fetch_folder_part(root, self.profile, self.operation, fetch)
             .map_err(ListValidationError::Read)?;
         let first = match &part {
             FolderPart::Leaf(rows) => rows.first().map(|row| &row.name),
@@ -145,8 +240,8 @@ where
             .cuts
             .get_mut(usize::from(root.height))
             .ok_or_else(|| ListValidationError::InvalidValue(invalid("folder part height")))?;
-        match part {
-            FolderPart::Leaf(mut rows) => {
+        match &part {
+            FolderPart::Leaf(rows) => {
                 if let Some((previous, first)) = self.previous.as_ref().zip(rows.first()) {
                     check_name_order(previous, &first.name)
                         .map_err(ListValidationError::InvalidValue)?;
@@ -157,26 +252,20 @@ where
                     rows.iter()
                         .map(|row| (entry_width(row), folder_raw_end(profile, 0, &row.name))),
                 )?;
-                visit_entries(&rows, self.fetch)?;
-                self.previous = rows.pop().map(|row| row.name);
             }
             FolderPart::Upper { height, rows } => {
                 if separator.is_none() && rows.len() == 1 {
                     return Err(ListValidationError::FolderRedundantRoot);
                 }
                 cuts.validate(
-                    height,
+                    *height,
                     &self.limits,
                     rows.iter()
-                        .map(|row| (profile.row_width(row), profile.raw_end(height, row))),
+                        .map(|row| (profile.row_width(row), profile.raw_end(*height, row))),
                 )?;
-                for child in &rows {
-                    let reference = child_root(root, child).map_err(ListValidationError::Read)?;
-                    self.visit(reference, Some(&child.first_name), visit_entries)?;
-                }
             }
         }
-        Ok(())
+        Ok(part)
     }
 }
 
