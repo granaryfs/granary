@@ -6,10 +6,12 @@
 
 import argparse
 import json
+import math
 import os
 import platform
 import random
 import re
+import resource
 import runpy
 import shlex
 import shutil
@@ -20,6 +22,7 @@ import statistics
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 from contextlib import ExitStack, suppress
 from pathlib import Path
@@ -32,6 +35,7 @@ TARGET = ROOT / "target"
 SCRATCH = TARGET / "tmp"
 GRAN = TARGET / "release/gran"
 SERVER = TARGET / "release/granary-server"
+BIN_FIXTURE = TARGET / "release/examples/measure_memory_bin"
 LAB = runpy.run_path(SCRIPTS / "artifact-gateway-lab.py")
 MOUNTS = runpy.run_path(SCRIPTS / "measure-mount-reads.py")
 PARSE_MOUNT_TABLE = runpy.run_path(SCRIPTS / "mountinfo-fuse-options.py")["parse_table"]
@@ -41,6 +45,9 @@ RUN, REQUIRE = LAB["run"], LAB["require"]
 STATUS = MOUNTS["status_fields"]
 CAPTURE = POSIX["capture"]
 BUILD = "cargo build --offline --locked --release --jobs 4 -p granary-cli -p granary-server"
+BUILD_BIN = ("cargo build --offline --locked --release --jobs 4 -p granary-store "
+             "--no-default-features --features codec --example measure_memory_bin")
+CURL_REQUIREMENT = "uploads and slow-clients need curl 8.3 or later with HTTP/2 support"
 
 GIB = 1024**3
 MIB = 1024**2
@@ -52,15 +59,25 @@ TOUCH_ID = b"\x55" * 32
 TOUCH_RECORD = b"\x02" + TOUCH_ID + bytes.fromhex("ed887ad1")
 STATUS_KEYS = ("VmHWM", "VmRSS", "RssAnon", "RssFile", "RssShmem")
 ROLLUP_KEYS = ("Rss", "Pss", "Pss_Anon", "Pss_File", "Pss_Shmem")
-MOUNT_CASES = {"cache-compact", "equal-folders", "mounts"}
-CASES = ("server-start", "cache-start", "cache-compact", "equal-folders", "mounts")
+MOUNT_CASES = {"cache-compact", "equal-folders", "mounts", "kernel-names"}
 SIZES = {
     "server-start": (300, 3_000),
     "cache-start": (140_000, 1_400_000),
     "cache-compact": (140_000, 1_400_000),
     "equal-folders": (5_000, 50_000),
     "mounts": (5_000, 50_000),
+    "kernel-names": (5_000, 50_000),
+    "uploads": (1, 10),
+    "slow-clients": (8, 80),
 }
+CASES = tuple(SIZES)
+HTTP_CASES = {"uploads", "slow-clients"}
+BIN_BYTES = 64 * MIB
+SLOW_BYTES = 8 * MIB
+SLOW_RATE = 16 * 1024
+SLOW_SECONDS = 60
+SLOW_MIN_RATE_PERCENT = 90
+PROBE_BYTES = 4096
 SAMPLE_INTERVAL = 0.05
 READY_TIMEOUT = 90
 VOLUME = "artifact-releases"
@@ -227,16 +244,20 @@ class Observation:
         self.peaks.record(rows, complete=complete)
         for name, value in self.cache_after.items():
             self.cache_peak[name] = max(self.cache_peak.get(name, 0), value)
+        return rows
 
-    def wait(self, children, ready):
+    def wait(self, children, ready, *, timeout=None, sampled=None):
         """Check readiness before each sweep and close the phase after its final live sample."""
-        while monotonic() - self.start < READY_TIMEOUT:
+        timeout = READY_TIMEOUT if timeout is None else timeout
+        while monotonic() - self.start < timeout:
             finished = ready()
-            self.sample(children)
+            rows = self.sample(children)
+            if sampled is not None:
+                sampled(rows)
             if finished:
                 return monotonic()
             sleep(SAMPLE_INTERVAL)
-        raise RuntimeError("the measured processes did not reach readiness within 90 seconds")
+        raise RuntimeError(f"the measured processes did not reach readiness within {timeout} seconds")
 
     def result(self, finished, count, unit):
         """Calculate throughput and report the peaks from the same observation window."""
@@ -460,8 +481,97 @@ def mounted_paths(targets, *, fuse_only=True, table=Path("/proc/self/mountinfo")
             if row.point in names and (row.fuse or not fuse_only)}
 
 
-def mount_batch(work, views, cache, connection, root_key, env, groups, snapshot_before=None):
-    """Measure a mount batch through readiness and any required cache compaction."""
+def kernel_names(count):
+    """Generate the distinct names shared by the fixture and the driver."""
+    return ["sentinel", *(f"file-{i:06}" for i in range(count - 1))]
+
+
+def verify_names(view, archive, names, env):
+    """Verify the full path set from find and the file contents from tar."""
+    paths = CAPTURE(["find", ".", "-print0"], cwd=view, env=env, timeout=90).split(b"\0")
+    expected = {b".", b"", *(os.fsencode(f"./{name}") for name in names)}
+    REQUIRE(len(paths) == len(expected) and set(paths) == expected,
+            "find did not list exactly the published names")
+    CAPTURE(["tar", "-cf", archive, "."], cwd=view, env=env | {"COPYFILE_DISABLE": "1"}, timeout=90)
+    remaining = set(names)
+    with tarfile.open(archive, "r|") as stream:
+        root_seen = False
+        for entry in stream:
+            if entry.name == "." and entry.isdir() and not root_seen:
+                root_seen = True
+                continue
+            name = entry.name.removeprefix("./")
+            REQUIRE(entry.isfile() and name in remaining, "tar did not archive the published names")
+            REQUIRE(entry.size == len(SENTINEL) and stream.extractfile(entry).read() == SENTINEL,
+                    f"tar content did not match the published bytes for {name}")
+            remaining.remove(name)
+    REQUIRE(root_seen and not remaining, "tar did not archive all the published names")
+
+
+def kernel_names_driver(view, count, receipt):
+    """Keep every descriptor open until the mount has been sampled, then verify traversal."""
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    required = count + 32
+    if soft != resource.RLIM_INFINITY and soft < required:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (required, hard))
+    names = kernel_names(count)
+    delays = []
+    with ExitStack() as files:
+        started = monotonic()
+        for name in names:
+            opening = monotonic()
+            files.enter_context((view / name).open("rb", buffering=0))
+            delays.append((monotonic() - opening) * 1000)
+        elapsed = monotonic() - started
+        pending = receipt.with_suffix(".tmp")
+        pending.write_text(json.dumps({"work_count": len(delays), "open_seconds": elapsed,
+                                       "p95_open_ms": FLEET["percentile"](delays, 95)}))
+        pending.replace(receipt)
+        deadline = monotonic() + READY_TIMEOUT
+        while receipt.exists():
+            REQUIRE(monotonic() < deadline, "the driver did not receive the mount sample")
+            sleep(SAMPLE_INTERVAL)
+    verify_names(view, receipt.with_suffix(".tar"), set(names), os.environ)
+
+
+def measure_kernel_names(work, view, count, env, observation, children):
+    """Sample the live mount with all names open and require a complete traversal."""
+    receipt = work / "names-ready.json"
+    log = work / "names-driver.log"
+    command = [sys.executable, "-I", "-c",
+               "from pathlib import Path; import runpy, sys; "
+               "runpy.run_path(sys.argv[1])['kernel_names_driver']"
+               "(Path(sys.argv[2]), int(sys.argv[3]), Path(sys.argv[4]))",
+               str(Path(__file__).resolve()), view, str(count), receipt]
+    observation.start = monotonic()
+    with LAB["process"](command, log, env, wait_group=POSIX["wait_case_group"]) as driver:
+        def ready():
+            """Detect a driver exit or the receipt that marks the held descriptors."""
+            check_sample_process(driver, log)
+            return receipt.is_file()
+
+        observation.wait(children, ready)
+        check_sample_process(driver, log)
+        info = json.loads(receipt.read_text())
+        observed = info["work_count"]
+        REQUIRE(observed == count, f"the driver opened {observed} of {count} names")
+        receipt.unlink()
+        with LAB["command_step"]("verify find and tar on the mount"):
+            status = driver.wait(timeout=185)
+            if status != 0:
+                raise subprocess.CalledProcessError(status, command, stderr=log.read_bytes())
+        for child, child_log in children:
+            check_sample_process(child, child_log)
+    duration = info["open_seconds"]
+    return observation.result(observation.start + duration, count, "opens") | {
+        "waiting_ms": info["p95_open_ms"], "open_seconds": duration,
+        "find_verified": True, "tar_verified": True, "first_limit": None,
+    }
+
+
+def mount_batch(work, views, cache, connection, root_key, env, groups, snapshot_before=None,
+                *, measure=None):
+    """Measure mount readiness and run any additional workload before shutting down."""
     ready_at = {}
     started = {}
     compacted_rows = None
@@ -514,6 +624,7 @@ def mount_batch(work, views, cache, connection, root_key, env, groups, snapshot_
         for view in views:
             REQUIRE(CAPTURE(["cat", "--", view / "sentinel"], env=env, timeout=15) == SENTINEL,
                     "mounted sentinel did not match the published bytes")
+        workload = measure(children) if measure is not None else {}
         for view, (child, _) in zip(views, children):
             CAPTURE([GRAN, "umount", view], env=env, timeout=35)
             REQUIRE(child.wait(timeout=15) == 0, "mount did not shut down cleanly")
@@ -522,6 +633,7 @@ def mount_batch(work, views, cache, connection, root_key, env, groups, snapshot_
         "mount_pids": {view.name: child.pid for view, (child, _) in zip(views, children)},
         "mount_waiting_ms": {view.name: (ready_at[view] - started[view]) * 1000 for view in views},
         "compacted_snapshot_rows": compacted_rows,
+        **workload,
     }
 
 
@@ -532,8 +644,10 @@ def mounted_case(case, work, count, env, groups):
     root_key = publisher_fixture(work)
     source = work / "source"
     source.mkdir()
-    (source / "sentinel").write_bytes(SENTINEL)
-    folders = count if case != "cache-compact" else 0
+    names = kernel_names(count) if case == "kernel-names" else ["sentinel"]
+    for name in names:
+        (source / name).write_bytes(SENTINEL)
+    folders = count if case in ("equal-folders", "mounts") else 0
     for i in range(folders):
         path = source / f"dir-{i:06}"
         path.mkdir()
@@ -562,6 +676,15 @@ def mounted_case(case, work, count, env, groups):
                 view.mkdir()
             batch_cache = cache if case == "cache-compact" else cache / batch.name
             batch_cache.mkdir(exist_ok=True)
+            if case == "kernel-names":
+                def measure(children):
+                    """Observe the name workload separately from mount readiness."""
+                    return measure_kernel_names(work, views[0], count, env, Observation(groups), children)
+
+                _, _, details = mount_batch(
+                    work, views, batch_cache, connection, root_key, env, groups, measure=measure)
+                yield details | {"phase": case, "fixture_seconds": prep_seconds}
+                continue
             observation, finished, details = mount_batch(
                 work, views, batch_cache, connection, root_key, env, groups, snapshot_before)
             if case == "cache-compact":
@@ -578,6 +701,318 @@ def mounted_case(case, work, count, env, groups):
                 "snapshot_rows": count if case == "cache-compact" else None,
                 "journal_records": count if case == "cache-compact" else None,
             }
+
+
+def http_load_result(case, rows, count, probe):
+    """Accept only complete PUTs or range reads held for the full observation window."""
+    uploads = case == "uploads"
+    completed = []
+    for row in filter(None, rows):
+        if uploads:
+            complete = (row["returncode"] == 0 and row["status"] == 201
+                        and row["uploaded"] == BIN_BYTES)
+        else:
+            complete = (row["returncode"] is None and row["status"] == 206
+                        and row["http_version"] == "2" and row["range_ok"]
+                        and row["held_seconds"] >= SLOW_SECONDS
+                        and SLOW_RATE * row["held_seconds"] * SLOW_MIN_RATE_PERCENT <= 100 * row["downloaded"]
+                        and row["downloaded"] <= SLOW_RATE * (math.ceil(row["held_seconds"]) + 1) < SLOW_BYTES)
+        if complete:
+            completed.append(row)
+    REQUIRE(len(completed) == count and len(rows) == count,
+            f"completed {len(completed)} of {count} {case}, with "
+            f"HTTP statuses {sorted(row['status'] for row in rows if row is not None)}")
+    if not uploads:
+        REQUIRE(probe is not None and probe["returncode"] == 0 and probe["status"] == 206
+                and probe["range_ok"] and probe["downloaded"] == PROBE_BYTES,
+                "the independent fast probe did not complete within the slow-client window")
+    delay = "total" if uploads else "first_byte"
+    return {
+        "work_count": sum(row["uploaded" if uploads else "downloaded"] for row in completed) / MIB,
+        "waiting_ms": FLEET["percentile"]([row[delay] * 1000 for row in completed], 95),
+        "overload_refusals": 0,
+        "first_limit": None if uploads else "60-second observation window",
+    } | ({"uploads": count, "bin_bytes": BIN_BYTES} if uploads else {
+        "clients": count, "range_bytes": SLOW_BYTES, "bytes_per_second_per_client": SLOW_RATE,
+        "hold_seconds": SLOW_SECONDS, "fast_probe_ms": probe["total"] * 1000,
+    })
+
+
+def curl_request(cert, url, headers, options, body, *, write_out=""):
+    """Build curl's per-request arguments for the headers, body and final receipt."""
+    return ["--http2", "--silent", "--show-error", "--noproxy", "*",
+            "--cacert", cert, "--output", body, "--dump-header", headers,
+            "--write-out", write_out + "\nreceipt %{response_code} %{size_upload} %{size_download} "
+            "%{time_total} %{http_version} %{exitcode}\n", *options, url]
+
+
+def curl_transfer(processes, work, label, env, curl, cert, url, *options, body=os.devnull):
+    """Start one TLS transfer and keep its headers and exit receipt separate."""
+    headers, log = work / f"{label}.headers", work / f"{label}.log"
+    command = [curl, "--disable", *curl_request(cert, url, headers, options, body)]
+    return processes.enter_context(LAB["process"](command, log, env)), headers, log
+
+
+def curl_parallel_uploads(processes, work, env, curl, cert, origin, digests, log):
+    """Start uploads in one curl process with one log and a receipt file per PUT."""
+    command = [curl, "--disable", "--parallel", "--parallel-immediate",
+               "--verbose", "--trace-time", "--trace-ids"]
+    files = []
+    for index, digest in enumerate(digests):
+        headers, receipt = work / f"put-{index}.headers", work / f"put-{index}.log"
+        options = ("--max-time", "60", "--upload-file", work / digest)
+        command.extend(curl_request(cert, origin + digest, headers, options, os.devnull,
+                                    write_out=f"%output{{{receipt.name}}}"))
+        command.append("--next")
+        files.append((headers, receipt))
+    child = processes.enter_context(LAB["process"](command[:-1], log, env, cwd=work))
+    return [(child, headers, receipt) for headers, receipt in files]
+
+
+def curl_response(headers, extent):
+    """Return the final HTTP status, version and whether the range framing matches."""
+    try:
+        data = headers.read_bytes().lower()
+    except FileNotFoundError:
+        return None, None, False
+    heads = list(re.finditer(rb"^http/([\d.]+) ([2-5][0-9]{2})(?: [^\r\n]*)?\r\n",
+                             data, re.MULTILINE))
+    if not heads:
+        return None, None, False
+    head = heads[-1]
+    framing, end, _ = data[head.end() - 2:].partition(b"\r\n\r\n")
+    expected = [f"content-length: {extent}".encode(),
+                f"content-range: bytes 0-{extent - 1}/*".encode()]
+    range_ok = bool(end) and sorted(line for line in framing.splitlines()
+                                    if line.startswith((b"content-length:", b"content-range:"))) == expected
+    return int(head[2]), head[1].decode(), range_ok
+
+
+def curl_receipt(transfer, extent):
+    """Read a finished transfer's receipt, returning None if it is missing or unreadable."""
+    child, headers, log = transfer
+    REQUIRE(child.poll() is not None, "the transfer was still running without a final receipt")
+    with suppress(OSError):
+        if match := re.search(rb"^receipt (\d{3}) (\d+) (\d+) (\d+\.\d+) ([\d.]+) (\d+)$",
+                              log.read_bytes(), re.MULTILINE):
+            code, uploaded, downloaded, elapsed, version, exitcode = match.groups()
+            version = version.decode()
+            return dict(status=int(code), uploaded=int(uploaded), downloaded=int(downloaded),
+                        total=float(elapsed), http_version=version, returncode=int(exitcode),
+                        range_ok=extent > 0 and curl_response(headers, extent) == (206, version, True))
+    return None
+
+
+def curl_overloads(transfers):
+    """Count observed overload statuses even when the transfer has no complete receipt."""
+    count = 0
+    for _, headers, log in transfers:
+        status = None
+        with suppress(OSError):
+            status, _, _ = curl_response(headers, 0)
+        if status is None:
+            with suppress(OSError):
+                match = re.search(rb"^receipt ([1-5][0-9]{2})\b", log.read_bytes(), re.MULTILINE)
+                status = int(match[1]) if match else None
+        count += status in FLEET["UNAVAILABLE"]
+    return count
+
+
+def curl_times(log, count, *markers, line_order=False):
+    """Read when each transfer first logged each event, as time of day or as position among the timed lines.
+
+    Every marker is a tuple of the wordings that curl uses for that event.
+    """
+    prefix = rb"^(\d\d):(\d\d):(\d\d)\.(\d{6}) (?:\[(\d+)-\d+\] )?(.*)"
+    events = [{} for _ in markers]
+    for index, match in enumerate(re.finditer(prefix, log.read_bytes(), re.MULTILINE)):
+        for marker, times in zip(markers, events, strict=True):
+            if match[6].startswith(marker):
+                value = index
+                if not line_order:
+                    hours, minutes, seconds, micros = map(int, match.groups()[:4])
+                    value = (hours * 3600 + minutes * 60 + seconds) * 1_000_000 + micros
+                times.setdefault(match[5], value)
+    expected = {None} if count == 1 else {str(index).encode() for index in range(count)}
+    for marker, times in zip(markers, events, strict=True):
+        names = " or ".join(repr(option.decode()) for option in marker)
+        REQUIRE(times.keys() == expected, f"missing curl verbose line {names} for one or more transfers")
+    return [times.values() for times in events]
+
+
+def slow_wire_bytes(address, pids, env):
+    """Check the largest TCP receive counter while the slow readers still hold their responses."""
+    sockets = CAPTURE(["ss", "-H", "-O", "-tinp", "state", "established", "dst", address],
+                      env=env, timeout=5)
+    received = {}
+    for line in sockets.splitlines():
+        owners = {int(pid) for pid in re.findall(rb'\bpid=([0-9]+),', line)} & pids
+        if owners:
+            value = re.search(rb"\bbytes_received:([0-9]+)\b", line)
+            REQUIRE(len(owners) == 1 and owners.isdisjoint(received) and value is not None,
+                    "could not verify the TCP counters for every slow client")
+            received[owners.pop()] = int(value[1])
+    REQUIRE(received.keys() == pids, "could not verify the TCP counters for every slow client")
+    maximum = max(received.values())
+    REQUIRE(maximum < SLOW_BYTES, "TCP delivery to a slow client reached the full range size")
+    return maximum
+
+
+def upload_result(uploads, log):
+    """Require full PUT receipts and report curl's exit status and log tail on failure."""
+    child = uploads[0][0]
+    try:
+        details = http_load_result("uploads", [curl_receipt(transfer, 0) for transfer in uploads], len(uploads), None)
+        REQUIRE(child.poll() == 0, "could not complete the PUTs")
+        return details
+    except RuntimeError as error:
+        failure = subprocess.CalledProcessError(child.poll(), child.args)
+        with suppress(OSError):
+            failure.stderr = log.read_bytes()
+        raise LAB["command_failure"](str(error), failure) from None
+
+
+def measure_uploads(observation, server, uploads, log):
+    """Require full PUT receipts and check parallel upload overlap from verbose output."""
+    end = observation.wait([server], lambda: uploads[0][0].poll() is not None)
+    details = upload_result(uploads, log)
+    if len(uploads) > 1:
+        starts, ends = curl_times(log, len(uploads), (b"> PUT ",),
+                                 (b"* upload completely sent off", b"* We are completely uploaded and fine"),
+                                 line_order=True)
+        REQUIRE(max(starts) < min(ends), "could not verify upload overlap from PUT headers and upload completions")
+    return end, details
+
+
+def measure_slow_clients(observation, server, start_transfer, address, bin_url, work, count, env):
+    """Measure the cohort from verified in-flight responses to a shared cutoff."""
+    child, log = server
+    check_sample_process(child, log)
+    try:
+        baseline = sample_process(child)["RssAnon"]
+    except (OSError, ValueError) as error:
+        raise RuntimeError(f"could not sample RssAnon with the bin loaded and no readers: {error}") from error
+    check_sample_process(child, log)
+    observation.start = monotonic()
+    readers = []
+    safety_timeout = READY_TIMEOUT + SLOW_SECONDS + 5
+    for index in range(count):
+        body = work / f"read-{index}.body"
+        transfer = start_transfer(f"read-{index}", bin_url, "--range", f"0-{SLOW_BYTES - 1}",
+                                  "--limit-rate", str(SLOW_RATE), "--no-buffer", "--verbose", "--trace-time",
+                                  "--max-time", str(safety_timeout), body=body)
+        readers.append((transfer, body))
+
+    pids = {reader.pid for (reader, _, _), _ in readers}
+    before, downloaded = [], []
+    hold_started = held_seconds = probe = wire_max = None
+
+    def check_readers():
+        """Reject any reader exit through the final live sample."""
+        REQUIRE(all(transfer[0].poll() is None for transfer, _ in readers),
+                "a slow reader exited before the end of the held window")
+
+    def ready():
+        """Start the clock after all ranges are in flight and verify the cutoff."""
+        nonlocal hold_started, held_seconds, probe, wire_max
+        check_readers()
+        if hold_started is None:
+            REQUIRE(monotonic() - observation.start < READY_TIMEOUT,
+                    "could not verify every range response before the held window")
+            if not all(curl_response(headers, SLOW_BYTES) == (206, "2", True)
+                       and body.is_file() and body.stat().st_size > 0
+                       for (_, headers, _), body in readers):
+                return False
+            slow_wire_bytes(address, pids, env)
+            check_readers()
+            before.extend(body.stat().st_size for _, body in readers)
+            hold_started = monotonic()
+            probe = start_transfer("probe", bin_url, "--range", f"0-{PROBE_BYTES - 1}", "--max-time", "5")
+        if monotonic() - hold_started < SLOW_SECONDS:
+            return False
+        REQUIRE(probe[0].poll() is not None,
+                "the independent fast probe did not complete within the slow-client window")
+        wire_max = slow_wire_bytes(address, pids, env)
+        downloaded.extend(body.stat().st_size - initial for (_, body), initial in zip(readers, before, strict=True))
+        held_seconds = monotonic() - hold_started
+        return True
+
+    anon = []
+    end = observation.wait([server], ready, timeout=safety_timeout,
+                           sampled=lambda rows: anon.append(rows[child.pid]["RssAnon"]))
+    check_readers()
+    peak_anon = max(anon)
+    rows = []
+    for ((_, headers, trace), _), size in zip(readers, downloaded, strict=True):
+        (start,), (answer,) = curl_times(trace, 1, (b"*   Trying ",), (b"< HTTP/",))
+        delay_us = (answer - start) % 86_400_000_000  # The UTC time of day wraps at midnight.
+        REQUIRE(delay_us < READY_TIMEOUT * 1_000_000, "could not verify the slow reader's response delay")
+        status, version, range_ok = curl_response(headers, SLOW_BYTES)
+        rows.append(dict(returncode=None, status=status, http_version=version, range_ok=range_ok,
+                         held_seconds=held_seconds, downloaded=size, first_byte=delay_us / 1_000_000))
+    details = http_load_result("slow-clients", rows, count, curl_receipt(probe, PROBE_BYTES))
+    details["throughput_per_s"] = details["work_count"] / held_seconds
+    details["max_tcp_received_bytes_at_60_seconds"] = wire_max
+    details["sampled_peak_rss_anon_kib"] = peak_anon
+    details["bin_loaded_idle_rss_anon_kib"] = baseline
+    details["sampled_rss_anon_delta_divided_by_readers_kib"] = (peak_anon - baseline) / count
+    return end, details
+
+
+def server_load(case, work, count, env, groups, curl):
+    """Replay exact-size packed bins on a private server and measure the completed load."""
+    prepare = monotonic()
+    cert, key, _ = LAB["tls_keys"](work)
+    uploads = case == "uploads"
+    fixture_count = count if uploads else 1
+    digests = CAPTURE([BIN_FIXTURE, work, str(fixture_count)], env=env, timeout=90).decode().splitlines()
+    REQUIRE(len(set(digests)) == len(digests) == fixture_count
+            and all(re.fullmatch(r"[0-9a-f]{64}", digest) and (work / digest).stat().st_size == BIN_BYTES
+                    for digest in digests), "the bin fixture did not produce the exact distinct 64 MiB bins")
+    log = work / "origin.log"
+    with LAB["writable_server_process"](SERVER, log, env, cert, key) as (child, address):
+        origin = f"https://{address}/bin/"
+        transfers = []
+        curl_env = env | {"TZ": "UTC"}
+        with ExitStack() as processes:
+            def start_transfer(label, url, *options, **kwargs):
+                """Retain each transfer's paths for failure diagnostics."""
+                transfer = curl_transfer(processes, work, label, curl_env, curl, cert, url, *options, **kwargs)
+                transfers.append(transfer)
+                return transfer
+
+            try:
+                if not uploads:
+                    bin_url = origin + digests[0]
+                    seed = start_transfer("seed", bin_url, "--max-time", "30", "--upload-file", work / digests[0])
+                    with LAB["command_step"]("load the slow-client fixture bin"):
+                        seed[0].wait(timeout=35)
+                    upload_result([seed], seed[2])
+                fixture_seconds = monotonic() - prepare
+                observation = Observation(groups)
+                observation.start = monotonic()
+                if uploads:
+                    if len(digests) == 1:
+                        digest, = digests
+                        _, _, puts_log = start_transfer(
+                            "put-0", origin + digest, "--max-time", "60", "--upload-file", work / digest)
+                    else:
+                        puts_log = work / "puts.log"
+                        transfers.extend(curl_parallel_uploads(processes, work, curl_env, curl, cert, origin, digests, puts_log))
+                    end, details = measure_uploads(observation, (child, log), transfers, puts_log)
+                else:
+                    end, details = measure_slow_clients(
+                        observation, (child, log), start_transfer, address, bin_url, work, count, env)
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+                overload = curl_overloads(transfers)
+                if overload:
+                    refusal = "refusal" if overload == 1 else "refusals"
+                    raise RuntimeError(f"{overload} overload {refusal} observed. {error}") from error
+                raise
+        stop_server(child)
+    yield observation.result(end, details["work_count"], "MiB") | details | {
+        "phase": case, "fixture_seconds": fixture_seconds,
+    }
 
 
 def middle_and_range(values):
@@ -616,9 +1051,12 @@ def run_case(args, metadata, groups, scratch):
     rows = {}
     count = SIZES[args.case][args.size == "large"]
     ram = 6 * GIB if args.case == "mounts" else 2 * GIB
+    if args.case == "uploads":
+        ram = 3 * GIB
+    disk = {"kernel-names": GIB, "slow-clients": GIB, "uploads": 3 * GIB}.get(args.case, 2 * GIB)
     for repeat in range(1, args.repetitions + 1):
         check_resources(available_ram_bytes(STATUS(Path("/proc/meminfo")), groups),
-                        shutil.disk_usage(scratch).free, ram, 2 * GIB)
+                        shutil.disk_usage(scratch).free, ram, disk)
         work = Path(tempfile.mkdtemp(prefix="gran-memory-", dir=scratch)).resolve()
         try:
             env = dict(os.environ, HOME=str(work), TMPDIR=str(work))
@@ -628,6 +1066,8 @@ def run_case(args, metadata, groups, scratch):
                 runs = server_start(work, count, env, groups)
             elif args.case == "cache-start":
                 runs = cache_start(work, count, env, groups)
+            elif args.case in HTTP_CASES:
+                runs = server_load(args.case, work, count, env, groups, args.curl)
             else:
                 runs = mounted_case(args.case, work, count, env, groups)
             with ExitStack() as cleanup:
@@ -659,14 +1099,18 @@ def run_case(args, metadata, groups, scratch):
 
 
 def main(argv=None, *, private_mounts=False):
-    """Check the Linux venue and enter a private mount namespace when needed."""
+    """Check prerequisites and run the benchmark in the required Linux venue."""
     argv = sys.argv[1:] if argv is None else argv
     parser = argparse.ArgumentParser(
-        description=__doc__, epilog=f"Build the release programs first with {BUILD}")
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=f"Build the release programs first with\n  {BUILD}\n"
+               f"For uploads and slow-clients, also run\n  {BUILD_BIN}\n"
+               f"The cases {CURL_REQUIREMENT}.")
     parser.add_argument("case", nargs="?", choices=CASES, default="server-start")
     parser.add_argument("--size", choices=("small", "large"), default="small")
     parser.add_argument("--repetitions", type=FLEET["positive_count"], default=1)
     args = parser.parse_args(argv)
+    measuring_http = False
     try:
         if sys.platform != "linux":
             command = shlex.join(["python3", "-I", "scripts/measure-memory.py", *argv])
@@ -680,8 +1124,18 @@ def main(argv=None, *, private_mounts=False):
                                  "import runpy, sys; runpy.run_path(sys.argv[1])['main']("
                                  "sys.argv[2:], private_mounts=True)",
                                  str(Path(__file__).resolve()), *argv])
+        if args.case == "kernel-names":
+            required = SIZES[args.case][args.size == "large"] + 32
+            _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+            if hard != resource.RLIM_INFINITY and hard < required:
+                command = shlex.join(["sudo", "prlimit", f"--nofile={required}:{required}", "--",
+                                      "python3", "-I", "scripts/measure-memory.py", *argv])
+                raise ValueError(f"the driver needs RLIMIT_NOFILE of {required} and the ceiling is {hard}, "
+                                 f"so run {command}")
         if not all(os.access(path, os.X_OK) for path in (GRAN, SERVER)):
             raise ValueError(f"the release programs are missing; run {BUILD}")
+        if args.case in HTTP_CASES and not os.access(BIN_FIXTURE, os.X_OK):
+            raise ValueError(f"the release bin fixture is missing, so run {BUILD_BIN}")
         if args.case in MOUNT_CASES and not Path("/dev/fuse").exists():
             raise ValueError("this Linux host has no /dev/fuse")
         path = os.environ.get("PATH", os.defpath)
@@ -689,6 +1143,18 @@ def main(argv=None, *, private_mounts=False):
         os.environ.update(PATH=path, LC_ALL="C", GRANARY_STORE="memory:", RUST_LOG="info")
         os.umask(0o077)
         signal.signal(signal.SIGTERM, signal.default_int_handler)
+        measuring_http = args.case in HTTP_CASES
+        if measuring_http:
+            curl, build_info = shutil.which("curl"), b""
+            if curl is not None:
+                args.curl = str(Path(curl).absolute())
+                with suppress(OSError, subprocess.SubprocessError):
+                    build_info = CAPTURE([args.curl, "--disable", "--version"], timeout=5)
+            version = re.match(rb"curl (\d+)\.(\d+)\.(\d+)\b", build_info)
+            if (version is None or tuple(map(int, version.groups())) < (8, 3)
+                    or not re.search(rb"^Features: .*\bHTTP2\b", build_info, re.MULTILINE)):
+                command = shlex.join(["python3", "-I", "scripts/measure-memory.py", *argv])
+                parser.exit(1, f"memory baseline: {CURL_REQUIREMENT}. Install such a curl, then run {command}\n")
         scratch = Path("/var/tmp") if private_mounts else SCRATCH
         scratch.mkdir(parents=True, exist_ok=True)
         if args.case == "server-start":
@@ -705,6 +1171,8 @@ def main(argv=None, *, private_mounts=False):
             "ram_kib": memory_fields(STATUS(Path("/proc/meminfo")), ("MemTotal",))["MemTotal"],
             "binary_sha256": {path.name: LAB["file_hash"](path) for path in (GRAN, SERVER)},
         }
+        if measuring_http:
+            metadata["binary_sha256"][BIN_FIXTURE.name] = LAB["file_hash"](BIN_FIXTURE)
         run_case(args, metadata, memory_cgroups(), scratch)
     except KeyboardInterrupt:
         parser.exit(130, "memory baseline interrupted\n")
@@ -713,7 +1181,7 @@ def main(argv=None, *, private_mounts=False):
         failure = LAB["command_failure"]("benchmark command", error) if command_error else error
         retry = ""
         # The step wrapper retains the original timeout as its exception context.
-        if isinstance(error, subprocess.TimeoutExpired) or (
+        if measuring_http or isinstance(error, subprocess.TimeoutExpired) or (
                 isinstance(error, RuntimeError) and isinstance(error.__context__, subprocess.TimeoutExpired)):
             command = ["sudo"] if private_mounts else []
             command += ["python3", "-I", "scripts/measure-memory.py", *argv]
