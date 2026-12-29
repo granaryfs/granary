@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::io;
 
@@ -24,6 +25,18 @@ use crate::lists::validate::folder::tests::{
 use crate::lists::validate::tests::leaf_for_upper_cut;
 use crate::lists::validate::validate_folder;
 use crate::lists::{ListDecodeError, ListEncodeError};
+use crate::rng::{Rng, SeededRng};
+
+mod whole_list_first;
+
+thread_local! {
+    static PEAK_RETAINED_ROW_COUNT: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Records live list rows in a folder as the walk encounters a subfolder.
+pub(super) fn record_retained_row_count(rows: usize) {
+    PEAK_RETAINED_ROW_COUNT.set(PEAK_RETAINED_ROW_COUNT.get().max(rows));
+}
 
 type Parts = BTreeMap<GrainId, Vec<u8>>;
 const PROFILE: FolderProfile = FolderProfile::WORKING;
@@ -47,9 +60,19 @@ fn folder(
 }
 
 /// Wraps a folder in the requested number of single-entry ancestors.
-fn nest(parts: &mut Parts, mut root: FolderContent, depth: usize) -> FolderContent {
+fn nest(parts: &mut Parts, root: FolderContent, depth: usize) -> FolderContent {
+    nest_with_profile(parts, PROFILE, root, depth)
+}
+
+/// Builds a deep chain using the selected profile at every folder level.
+fn nest_with_profile(
+    parts: &mut Parts,
+    profile: FolderProfile,
+    mut root: FolderContent,
+    depth: usize,
+) -> FolderContent {
     for _ in 0..depth {
-        root = folder(parts, PROFILE, [named(0, FolderEntryKind::Folder(root))]);
+        root = folder(parts, profile, [named(0, FolderEntryKind::Folder(root))]);
     }
     root
 }
@@ -286,29 +309,214 @@ fn tree_refuses_a_premature_byte_cut_in_a_nested_folder() {
 
 #[test]
 fn tree_walks_deep_folders_on_a_small_stack() {
-    let mut parts = Parts::new();
-    let root = nest(&mut parts, FolderContent::Empty, 350);
     std::thread::Builder::new()
         .stack_size(128 * 1024)
-        .spawn(move || {
-            let mut calls = 0;
-            let checked = validate_tree(
-                root,
-                PROFILE,
-                Read,
-                |id, cap| {
-                    calls += 1;
-                    fetch(PROFILE, &parts)(id, cap)
-                },
-                |_| Ok(1),
-            )
-            .unwrap();
-            assert_eq!(checked.totals().name_count, 350);
-            assert_eq!(calls, 350);
+        .spawn(|| {
+            for profile in [PROFILE, FolderProfile::COMPATIBILITY] {
+                let mut parts = Parts::new();
+                let root = nest_with_profile(&mut parts, profile, FolderContent::Empty, 350);
+                let mut calls = 0;
+                let checked = validate_tree(
+                    root,
+                    profile,
+                    Read,
+                    |id, cap| {
+                        calls += 1;
+                        fetch(profile, &parts)(id, cap)
+                    },
+                    |_| Ok(1),
+                )
+                .unwrap();
+                assert_eq!(checked.totals().name_count, 350);
+                assert_eq!(calls, 350);
+            }
         })
         .unwrap()
         .join()
         .unwrap();
+}
+
+/// Checks live suspended rows independently of the number of distinct proofs.
+#[track_caller]
+fn check_wide_tree(distinct: usize) {
+    const WIDTH: usize = 10_000;
+    let mut parts = Parts::new();
+    let children: Vec<_> = (0..distinct)
+        .map(|i| {
+            folder(
+                &mut parts,
+                PROFILE,
+                [named(i, FolderEntryKind::Folder(FolderContent::Empty))],
+            )
+        })
+        .collect();
+    let root = folder(
+        &mut parts,
+        PROFILE,
+        (0..WIDTH).map(|i| named(i, FolderEntryKind::Folder(children[i % distinct]))),
+    );
+    let limit = (usize::from(folder_root(root).height) + 1) * PROFILE.row_limit();
+    PEAK_RETAINED_ROW_COUNT.set(0);
+    let mut fetched = BTreeMap::new();
+    let tree = validate_tree(
+        root,
+        PROFILE,
+        Read,
+        |id, cap| {
+            *fetched.entry(id).or_insert(0) += 1;
+            fetch(PROFILE, &parts)(id, cap)
+        },
+        |_| Ok(1),
+    )
+    .unwrap();
+    let peak = PEAK_RETAINED_ROW_COUNT.get();
+    assert!(
+        (1..=limit).contains(&peak),
+        "{distinct} distinct subfolders retained {peak} rows, limit {limit}"
+    );
+    assert_eq!(tree.totals().name_count, 20_000);
+    assert_eq!(fetched.len(), parts.len());
+    assert!(fetched.values().all(|&count| count == 1));
+}
+
+#[test]
+fn tree_suspends_a_wide_folder_of_shared_subfolders() {
+    check_wide_tree(3);
+}
+
+#[test]
+fn tree_suspends_a_wide_folder_of_distinct_subfolders() {
+    check_wide_tree(10_000);
+}
+
+#[test]
+fn tree_remembers_only_complete_folder_proofs() {
+    let mut parts = Parts::new();
+    let good = folder_root(nest(&mut parts, FolderContent::Empty, 1));
+    let bad = FolderRoot {
+        totals: FolderTotals {
+            name_count: 2,
+            ..good.totals
+        },
+        ..good
+    };
+    let root = folder_root(folder(
+        &mut parts,
+        PROFILE,
+        [
+            named(0, FolderEntryKind::Folder(FolderContent::List(good))),
+            named(1, FolderEntryKind::Folder(FolderContent::List(bad))),
+        ],
+    ));
+    let mut validator = TreeValidator {
+        profile: PROFILE,
+        operation: Read,
+        fetch: fetch(PROFILE, &parts),
+        piece_length: |_| Ok(1),
+        folders: BTreeMap::new(),
+        files: BTreeMap::new(),
+    };
+    assert!(matches!(
+        validator.visit(root),
+        Err(ListValidationError::Read(ListReadError::TotalsMismatch { id })) if id == bad.id
+    ));
+    assert_eq!(validator.folders, BTreeMap::from([(good.id, good)]));
+}
+
+#[test]
+fn tree_descends_before_checking_a_later_file_in_the_same_part() {
+    let mut parts = Parts::new();
+    let child = nest(&mut parts, FolderContent::Empty, 1);
+    let bad = FileContent::Piece {
+        id: row(b'a').id,
+        length: 2,
+    };
+    let tree = folder(
+        &mut parts,
+        PROFILE,
+        [named(0, FolderEntryKind::Folder(child)), file(1, bad)],
+    );
+    assert_eq!(folder_root(tree).height, 0);
+    let mut visited = Vec::new();
+    let error = validate_tree(
+        tree,
+        PROFILE,
+        Read,
+        |id, cap| {
+            visited.push(id);
+            fetch(PROFILE, &parts)(id, cap)
+        },
+        |_| Ok(1),
+    )
+    .unwrap_err();
+    assert!(matches!(error, ListValidationError::PieceLengthMismatch { id } if id == row(b'a').id));
+    assert_eq!(visited, [folder_root(tree).id, folder_root(child).id]);
+}
+
+#[test]
+fn tree_matches_the_previous_walk_on_seeded_valid_and_faulty_trees() {
+    let mut rng = SeededRng::new(0x7b);
+    for profile in [PROFILE, FolderProfile::COMPATIBILITY] {
+        for case in 0..32 {
+            let mut parts = Parts::new();
+            let (listed, trace) = build_file([row(b'a'), row(b'b')]);
+            parts.extend(trace);
+            let mut children = vec![FolderContent::Empty];
+            for i in 0..8 {
+                let child = children[usize::try_from(rng.below(children.len() as u64)).unwrap()];
+                let data = if rng.next_u64().is_multiple_of(2) {
+                    listed
+                } else {
+                    FileContent::Piece {
+                        id: row(b'c').id,
+                        length: 1,
+                    }
+                };
+                children.push(folder(
+                    &mut parts,
+                    profile,
+                    [named(0, FolderEntryKind::Folder(child)), file(1 + i, data)],
+                ));
+            }
+            let count = 2 + usize::try_from(rng.below(600)).unwrap();
+            let tree = folder(
+                &mut parts,
+                profile,
+                (0..count).map(|i| {
+                    let child =
+                        children[usize::try_from(rng.below(children.len() as u64)).unwrap()];
+                    named(i, FolderEntryKind::Folder(child))
+                }),
+            );
+            let root = folder_root(tree);
+            let expected = whole_list_first::validate(root, profile, &parts).unwrap();
+            assert_eq!(
+                validate_tree(tree, profile, Read, fetch(profile, &parts), |_| Ok(1))
+                    .unwrap()
+                    .totals(),
+                expected
+            );
+
+            let mut bad = folder_root(*children.last().unwrap());
+            match case % 3 {
+                0 => bad.totals.name_count += 1,
+                1 => bad.height += 1,
+                _ => {
+                    parts.remove(&bad.id).unwrap();
+                }
+            }
+            let tree = folder(
+                &mut parts,
+                profile,
+                [
+                    named(0, FolderEntryKind::Folder(tree)),
+                    named(1, FolderEntryKind::Folder(FolderContent::List(bad))),
+                ],
+            );
+            assert!(whole_list_first::validate(folder_root(tree), profile, &parts).is_err());
+            assert!(validate_tree(tree, profile, Read, fetch(profile, &parts), |_| Ok(1)).is_err());
+        }
+    }
 }
 
 /// Counts each reference even when its proof is fetched only once.
@@ -540,10 +748,63 @@ fn tree_refuses_conflicting_lengths_in_distant_inline_and_list_occurrences() {
 }
 
 #[test]
+fn tree_checks_leaf_name_order_after_subfolder_descent() {
+    let mut parts = Parts::new();
+    let child = nest(&mut parts, FolderContent::Empty, 1);
+    let mut left_entries: Vec<_> = natural_rows(27, 1).collect();
+    let right_entries = left_entries.split_off(25);
+    let last = left_entries.last_mut().unwrap();
+    let left_last_name = last.name.clone();
+    last.kind = FolderEntryKind::Folder(child);
+    let left = put(PROFILE, &mut parts, &FolderPart::Leaf(left_entries));
+    let right = put(
+        PROFILE,
+        &mut parts,
+        &FolderPart::Leaf(right_entries.clone()),
+    );
+    let tree = upper(PROFILE, &mut parts, 1, vec![left.clone(), right]);
+    validate_tree(tree, PROFILE, Read, fetch(PROFILE, &parts), |_| Ok(1)).unwrap();
+
+    // The new first name still sorts within the right leaf and after the left separator.
+    let inverted = name(47, 17, |n| !raw(0, n, PROFILE.divisor()));
+    let results = [left_last_name, inverted].map(|name| {
+        let mut entries = right_entries.clone();
+        entries[0].name = name;
+        let right = put(PROFILE, &mut parts, &FolderPart::Leaf(entries));
+        let tree = upper(PROFILE, &mut parts, 1, vec![left.clone(), right]);
+        validate_tree(tree, PROFILE, Read, fetch(PROFILE, &parts), |_| Ok(1))
+    });
+    let reasons = results.each_ref().map(|result| match result {
+        Err(ListValidationError::InvalidValue(ListEncodeError::Folder(
+            crate::encoding::DecodeError::Invalid { what },
+        ))) => Some(*what),
+        _ => None,
+    });
+    assert_eq!(
+        reasons,
+        [Some("duplicate folder name"), Some("folder row name order")],
+        "{results:?}"
+    );
+}
+
+#[test]
 fn tree_checks_cut_context_and_separators_in_nested_lists() {
     for height in [0, 1] {
         let stride = 25_usize.pow(u32::from(height));
-        let (nested, mut parts) = build(PROFILE, natural_rows(27 * stride, height + 1));
+        let mut parts = Parts::new();
+        let child = nest(&mut parts, FolderContent::Empty, 1);
+        let nested = folder(
+            &mut parts,
+            PROFILE,
+            natural_rows(27 * stride, height + 1)
+                .enumerate()
+                .map(|(i, mut row)| {
+                    if i == 0 {
+                        row.kind = FolderEntryKind::Folder(child);
+                    }
+                    row
+                }),
+        );
         let good = nest(&mut parts, nested, 4);
         validate_tree(good, PROFILE, Read, fetch(PROFILE, &parts), |_| Ok(1)).unwrap();
         let root = folder_root(nested);
@@ -589,10 +850,24 @@ fn tree_checks_cut_context_and_separators_in_nested_lists() {
         rows[0] = put(PROFILE, &mut parts, &left);
         let bad = upper(PROFILE, &mut parts, root.height, rows);
         let bad = nest(&mut parts, bad, 4);
-        let result = validate_tree(bad, PROFILE, Read, fetch(PROFILE, &parts), |_| Ok(1));
+        let mut visited = Vec::new();
+        let result = validate_tree(
+            bad,
+            PROFILE,
+            Read,
+            |id, cap| {
+                visited.push(id);
+                fetch(PROFILE, &parts)(id, cap)
+            },
+            |_| Ok(1),
+        );
         assert!(
             matches!(result, Err(ListValidationError::FolderUnexpectedCut { height: got }) if got == height),
             "{result:?}"
+        );
+        assert!(
+            visited.contains(&folder_root(child).id),
+            "subfolder must be checked before resuming at height {height}"
         );
     }
 }
@@ -655,61 +930,67 @@ fn tree_checks_extension_bits_deep_in_the_tree() {
 
 #[test]
 fn tree_checks_unchanged_root_again_and_retries_source_failures_next_call() {
-    let (content, trace) = build_file([row(b'a'), row(b'b')]);
-    let mut parts: Parts = trace.into_iter().collect();
-    let late = file_root(content).id;
-    let branch = folder(&mut parts, PROFILE, [file(0, content)]);
-    let branch = nest(&mut parts, branch, 10);
-    let (early, early_parts) = build(PROFILE, natural_rows(100, 1));
-    parts.extend(early_parts);
-    let tree = folder(
-        &mut parts,
-        PROFILE,
-        [
-            named(0, FolderEntryKind::Folder(early)),
-            named(1, FolderEntryKind::Folder(branch)),
-        ],
-    );
-    validate_tree(tree, PROFILE, Read, fetch(PROFILE, &parts), |_| Ok(1)).unwrap();
+    for fail_folder in [true, false] {
+        let (content, trace) = build_file([row(b'a'), row(b'b')]);
+        let mut parts: Parts = trace.into_iter().collect();
+        let branch = folder(&mut parts, PROFILE, [file(0, content)]);
+        let late = if fail_folder {
+            folder_root(branch).id
+        } else {
+            file_root(content).id
+        };
+        let branch = nest(&mut parts, branch, 10);
+        let (early, early_parts) = build(PROFILE, natural_rows(100, 1));
+        parts.extend(early_parts);
+        let tree = folder(
+            &mut parts,
+            PROFILE,
+            [
+                named(0, FolderEntryKind::Folder(early)),
+                named(1, FolderEntryKind::Folder(branch)),
+            ],
+        );
+        validate_tree(tree, PROFILE, Read, fetch(PROFILE, &parts), |_| Ok(1)).unwrap();
 
-    let mut failed = false;
-    let mut late_fetches = 0;
-    let mut source = |id, cap| {
-        if id == late {
-            late_fetches += 1;
-            if !failed {
-                failed = true;
-                return Err(io::Error::other("transient fixture error"));
+        let mut failed = false;
+        let mut late_fetches = 0;
+        let mut source = |id, cap| {
+            if id == late {
+                late_fetches += 1;
+                if !failed {
+                    failed = true;
+                    return Err(io::Error::other("transient fixture error"));
+                }
             }
-        }
-        fetch(PROFILE, &parts)(id, cap)
-    };
-    let error = validate_tree(tree, PROFILE, Read, &mut source, |_| Ok(1)).unwrap_err();
-    assert!(
-        matches!(error, ListValidationError::Read(ListReadError::Fetch { id, error })
-        if id == late && error.to_string() == "transient fixture error")
-    );
-    validate_tree(tree, PROFILE, Read, source, |_| Ok(1)).unwrap();
-    assert_eq!(late_fetches, 2);
-
-    parts.remove(&late).unwrap();
-    let mut visited = Vec::new();
-    let error = validate_tree(
-        tree,
-        PROFILE,
-        Read,
-        |id, cap| {
-            visited.push(id);
             fetch(PROFILE, &parts)(id, cap)
-        },
-        |_| Ok(1),
-    )
-    .unwrap_err();
-    assert!(
-        matches!(error, ListValidationError::Read(ListReadError::MissingPart { id }) if id == late)
-    );
-    assert!(visited.contains(&folder_root(early).id));
-    assert_eq!(visited.last(), Some(&late));
+        };
+        let error = validate_tree(tree, PROFILE, Read, &mut source, |_| Ok(1)).unwrap_err();
+        assert!(
+            matches!(error, ListValidationError::Read(ListReadError::Fetch { id, error })
+            if id == late && error.to_string() == "transient fixture error")
+        );
+        validate_tree(tree, PROFILE, Read, source, |_| Ok(1)).unwrap();
+        assert_eq!(late_fetches, 2);
+
+        parts.remove(&late).unwrap();
+        let mut visited = Vec::new();
+        let error = validate_tree(
+            tree,
+            PROFILE,
+            Read,
+            |id, cap| {
+                visited.push(id);
+                fetch(PROFILE, &parts)(id, cap)
+            },
+            |_| Ok(1),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(error, ListValidationError::Read(ListReadError::MissingPart { id }) if id == late)
+        );
+        assert!(visited.contains(&folder_root(early).id));
+        assert_eq!(visited.last(), Some(&late));
+    }
 }
 
 #[test]

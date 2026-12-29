@@ -13,7 +13,7 @@ pub use tree::{ValidatedTree, validate_tree};
 
 use crate::hash::GrainId;
 
-use super::build::{FILE_LIMITS, PartLimits};
+use super::build::FILE_LIMITS;
 use super::cut::{FILE_LOOK_BACK, NaturalEnds, file_raw_end};
 use super::fetch::{ListReadError, fetch_file_part};
 use super::file::{FileContent, FilePart, FileRoot, FileRow, FileTotals};
@@ -140,61 +140,6 @@ pub fn validate_file<E: std::error::Error + Send + Sync + 'static, B: AsRef<[u8]
         }
     }
     Ok(ValidatedFileList { content, totals })
-}
-
-/// Raw-end history and occupancy of the current folder part at one height.
-struct Cuts {
-    ends: NaturalEnds,
-    count: usize,
-    bytes: usize,
-    natural_end: bool,
-}
-
-impl Cuts {
-    /// Starts the cut history at the virtual raw end for this height.
-    fn new(look_back: u8) -> Self {
-        Self {
-            ends: NaturalEnds::new(look_back),
-            count: 0,
-            bytes: 0,
-            natural_end: false,
-        }
-    }
-
-    /// Checks a part against the incoming history, leaving EOF legal at its end.
-    fn validate<E>(
-        &mut self,
-        height: u8,
-        limits: &PartLimits,
-        rows: impl Iterator<Item = (Result<usize, ListEncodeError>, bool)>,
-    ) -> Result<(), ListValidationError<E>> {
-        for (index, (width, raw)) in rows.enumerate() {
-            let width = width.map_err(ListValidationError::InvalidValue)?;
-            let cut = limits
-                .cut_before(self.count, self.bytes, self.natural_end, width)
-                .map_err(ListValidationError::InvalidValue)?;
-            if index == 0 && self.count != 0 {
-                if !cut {
-                    return Err(ListValidationError::FolderUnexpectedCut { height });
-                }
-                self.count = 0;
-                self.bytes = 0;
-            } else if cut {
-                return Err(ListValidationError::FolderMissingCut { height });
-            }
-            self.count = index
-                .checked_add(1)
-                .ok_or(ListValidationError::InvalidValue(ListEncodeError::RowCount))?;
-            self.bytes = self
-                .bytes
-                .checked_add(width)
-                .ok_or(ListValidationError::InvalidValue(ListEncodeError::Record(
-                    crate::encoding::record::RecordDecodeError::LengthOverflow,
-                )))?;
-            self.natural_end = self.ends.push(raw);
-        }
-        Ok(())
-    }
 }
 
 const NO_CUT: u8 = FILE_LOOK_BACK + 1;

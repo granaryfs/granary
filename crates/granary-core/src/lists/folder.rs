@@ -175,6 +175,42 @@ impl FolderChild {
     }
 }
 
+/// Pending upper rows on one path through a folder list.
+#[derive(Default)]
+pub(super) struct FolderParents(Vec<(FolderRoot, std::vec::IntoIter<FolderChild>)>);
+
+impl FolderParents {
+    /// Retains the unvisited rows of an upper part during descent.
+    pub(super) fn push(
+        &mut self,
+        parent: FolderRoot,
+        rows: std::vec::IntoIter<FolderChild>,
+    ) -> Result<(), ListDecodeError> {
+        self.0
+            .try_reserve(1)
+            .map_err(|_| ListDecodeError::FolderAllocationFailed)?;
+        self.0.push((parent, rows));
+        Ok(())
+    }
+
+    /// Takes the next child from the nearest ancestor with rows left.
+    pub(super) fn next_child(&mut self) -> Option<(FolderRoot, FolderChild)> {
+        while let Some((parent, rows)) = self.0.last_mut() {
+            if let Some(child) = rows.next() {
+                return Some((*parent, child));
+            }
+            self.0.pop();
+        }
+        None
+    }
+
+    /// Counts the live upper rows held across suspension.
+    #[cfg(test)]
+    pub(super) fn retained_row_count(&self) -> usize {
+        self.0.iter().map(|(_, rows)| rows.len()).sum()
+    }
+}
+
 /// A leaf of named occurrences or an upper part with children at height minus one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FolderPart {

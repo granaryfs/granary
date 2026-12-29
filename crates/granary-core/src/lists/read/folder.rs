@@ -7,9 +7,8 @@ use std::iter::{Enumerate, Skip, from_fn};
 use std::vec::IntoIter;
 
 use crate::hash::GrainId;
-use crate::lists::ListDecodeError;
 use crate::lists::fetch::child_root;
-use crate::lists::folder::{FolderChild, FolderEntry, FolderPart, FolderRoot};
+use crate::lists::folder::{FolderEntry, FolderParents, FolderPart, FolderRoot};
 use crate::lists::validate::ValidatedFolderList;
 use crate::manifest::Name;
 
@@ -94,7 +93,7 @@ impl Leaf {
 struct FolderWalk<'a, F> {
     folder: &'a ValidatedFolderList,
     fetch: F,
-    upper: Vec<(FolderRoot, IntoIter<FolderChild>)>,
+    upper: FolderParents,
     leaf: Option<Leaf>,
 }
 
@@ -108,7 +107,7 @@ where
         Self {
             folder,
             fetch,
-            upper: Vec::new(),
+            upper: FolderParents::default(),
             leaf: None,
         }
     }
@@ -138,10 +137,7 @@ where
                         .nth(index)
                         .ok_or(ListReadError::TotalsMismatch { id: root.id })?;
                     let reference = child_root(root, &child)?;
-                    self.upper.try_reserve(1).map_err(|_| {
-                        ListReadError::Decode(ListDecodeError::FolderAllocationFailed)
-                    })?;
-                    self.upper.push((root, rows));
+                    self.upper.push(root, rows).map_err(ListReadError::Decode)?;
                     root = reference;
                 }
             }
@@ -155,15 +151,10 @@ where
                 return Ok(Some(entry));
             }
             self.leaf = None;
-            let Some((parent, rows)) = self.upper.last_mut() else {
+            let Some((parent, child)) = self.upper.next_child() else {
                 return Ok(None);
             };
-            if let Some(child) = rows.next() {
-                let root = child_root(*parent, &child)?;
-                self.descend(root, None)?;
-            } else {
-                self.upper.pop();
-            }
+            self.descend(child_root(parent, &child)?, None)?;
         }
     }
 }
