@@ -683,6 +683,7 @@ jobs:
       - run: python3 -I "$GITHUB_WORKSPACE/scripts/test-artifact-gateway-lab.py"
       # Checks the committed benchmark result again. It measures nothing.
       - run: python3 -I "$GITHUB_WORKSPACE/scripts/test-shield-benchmark.py"
+      - run: python3 -I "$GITHUB_WORKSPACE/scripts/test-measure-memory.py"
       # Its ProbeTest needs root, /dev/fuse and built binaries, so it is run by hand.
       - run: python3 -I "$GITHUB_WORKSPACE/scripts/test-mount-capability-probe.py" MountTableTest ClockTest
       # ShellCheck over every tracked shell script (scripts/check-shellcheck.sh's
