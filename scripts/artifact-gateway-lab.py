@@ -48,10 +48,14 @@ def clear_stale_socket(sock):
     sock.unlink()
 
 
-def run(*args, data=None, ok=True):
+def run(*args, data=None, ok=True, show_failure_stdout=False):
+    """Run a fixture command and optionally show its stdout on an unexpected exit."""
     result = subprocess.run(args, input=data, capture_output=True, timeout=30)
-    require((result.returncode == 0) == ok,
-            f"unexpected exit {result.returncode} from {args[0]}: {result.stderr!r}")
+    if (result.returncode == 0) != ok:
+        detail = f"{result.stderr!r}"
+        if show_failure_stdout:
+            detail += f"\n{result.stdout.decode(errors='replace').rstrip()}"
+        raise RuntimeError(f"unexpected exit {result.returncode} from {args[0]}: {detail}")
     return result.stdout
 
 
@@ -528,14 +532,16 @@ def previous_root(results, sequence):
     return report["completion"]["id"]
 
 
-def publish(args, private, stage, sequence, connection):
+def publish(args, private, stage, sequence, connection, *, show_failure_stdout=False):
     """Publish STAGE as version SEQUENCE and return its root id.
 
-    Writes the report to publish-SEQUENCE.json in the results directory.
+    Writes the report to publish-SEQUENCE.json in the results directory. A caller can
+    opt into showing the JSON refusal on stdout when publish exits unsuccessfully.
     """
     stdout = run(args.gran, "publish", private / "writer", stage, "artifact-releases",
                  "--publish-mode", "legacy-server", "--key-seed", private / "publisher", "--json",
-                 "--expect-root", previous_root(args.results, sequence), *connection)
+                 "--expect-root", previous_root(args.results, sequence), *connection,
+                 show_failure_stdout=show_failure_stdout)
     report, = [json.loads(line) for line in stdout.splitlines() if line.startswith(b'{"schema_version"')]
     require(report["outcome"] == "landed" and report["completion"]["seq"] == sequence,
             "fixture publication did not land")

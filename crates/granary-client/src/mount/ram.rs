@@ -35,6 +35,7 @@ impl RetainedGrains {
         self.entries.iter().any(|(key, _)| key == id)
     }
 
+    /// Checks and promotes a retained grain, or records a miss for the disk probe.
     pub(super) fn get(
         &mut self,
         id: &GrainId,

@@ -28,7 +28,7 @@ use granary_net::config::SIGNING_KEY_LEN;
 use granary_vfs::{AttrPolicy, GrainSlice, GrainUnavailable, Snapshot, SnapshotError};
 
 use crate::cache::{Cache, CacheError, CacheOrigin, InsertOutcome};
-use crate::fetcher::{FetchState, Fetcher, Origin, Probe, TouchingPair, Want, backoff};
+use crate::fetcher::{CacheProbe, FetchState, Fetcher, Origin, Probe, TouchingPair, Want, backoff};
 use crate::http_store::pair_timeout;
 use crate::resolve::{
     AnchorError, MetadataBudget, Preamble, ResolveError, RootVerifier, preamble, resolve_root,
@@ -507,7 +507,11 @@ async fn fetch_checked_grain_async<R: BinStore>(
     id: &GrainId,
     unpacked_len: u32,
 ) -> Result<(Vec<u8>, Option<InsertOutcome>), GrainUnavailable> {
-    let (delivery, origin) = fetcher.fetch_one(cache, want).await;
+    let mut cache = cache;
+    let (delivery, origin) = match fetcher.probe_one(cache.as_deref_mut(), want) {
+        CacheProbe::Complete(delivery) => (delivery, Origin::Cache),
+        CacheProbe::Miss(miss) => fetcher.fetch_one(cache, miss).await,
+    };
     let outcome = delivery
         .ok_or_else(|| GrainUnavailable::new(format!("{id}: the fetch produced no outcome")))?;
     let facts = fetcher.mount_facts();
@@ -2054,7 +2058,7 @@ impl<R: RootStore + BinStore> MountSession<R> {
 
         // `shutdown` takes the cache (`Cache::close` consumes it), so a
         // read after shutdown finds `None` here. Passing that through to
-        // `Fetcher::fetch_one` would silently allow a cacheless wire read,
+        // the fetcher would silently allow a cacheless wire read,
         // hiding a caller bug after `destroy`. Refuse before the RAM lookup
         // too, so a closed session serves nothing.
         let cache = self
