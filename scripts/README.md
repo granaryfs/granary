@@ -78,6 +78,11 @@ does not drive `cmd_unit`; the unit check runs only through `linux-container.sh 
 - **[`unit-check.sh`](unit-check.sh)** — the systemd unit check, run under sudo on a real
   systemd host by [`linux-container.sh unit`](linux-container.sh). Each case prints
   `UNIT: <case> PASS`.
+- **[`boot-check.sh`](boot-check.sh)** — the check of `gran-boot@.service`, run by CI's `fuse` job and by
+  hand as root on a systemd machine that you can throw away. It installs a package, follows the steps of
+  the guide with real mounts, and removes what it made. After a run that was killed, `boot-check.sh clean-up`
+  does that. It has no self-test. It shares its list of forbidden
+  settings, [`unit-lint.sh`](unit-lint.sh), with [`unit-check.sh`](unit-check.sh).
 - **[`stack.sh`](stack.sh)** (+ [`stack-self-check.sh`](stack-self-check.sh)) — the local object store, pinned-TLS
   server and publication stack.
 - **[`minio-harness.sh`](minio-harness.sh)** — MinIO for the conditional-write lane.

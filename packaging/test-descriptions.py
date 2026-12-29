@@ -76,7 +76,8 @@ def copy_source_tree(destination):
     """Copy the package scripts and the files they read to another source tree."""
     for name in ("LICENSE-APACHE", "LICENSE-AGPL", "LICENSING.md",
                  "packaging/build-deb.sh", "packaging/check-reproducible-deb.sh", "packaging/reproducible.sh",
-                 "packaging/debian-copyright"):
+                 "packaging/debian-copyright", "packaging/debian-postinst", "packaging/debian-postrm",
+                 "packaging/gran-boot@.service"):
         (destination / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(PACKAGING.parent / name, destination / name)
 
@@ -234,6 +235,7 @@ class PackageDescriptionTests(unittest.TestCase):
 
     def test_shipped_systemd_unit_descriptions(self):
         for path, description in (
+            (PACKAGING / "gran-boot@.service", "GranaryFS volume %I"),
             (PACKAGING / "gran-mount@.service", "GranaryFS read-only mount %i"),
             (SYSTEMD / "granary-artifact-gateway.service", "GranaryFS artifact authorization gateway"),
             (SYSTEMD / "granary-artifact-view@.service", "Verified GranaryFS artifact release %i"),
@@ -352,6 +354,20 @@ class DebianPackageReproducibilityTests(unittest.TestCase):
                     for name, _, _, uid, gid, owner, group, mtime in tar_entries(stream):
                         self.assertEqual((name, uid, gid, owner, group, mtime), (name, 0, 0, "root", "root", epoch))
                 self.assert_exact_modes(archive)
+
+    def test_package_holds_the_boot_unit_and_its_scripts(self):
+        _, archive = self.build()
+        for option, name, mode, source in (
+            ("--fsys-tarfile", "./usr/lib/systemd/system/gran-boot@.service", 0o644, "gran-boot@.service"),
+            ("--ctrl-tarfile", "./postinst", 0o755, "debian-postinst"),
+            ("--ctrl-tarfile", "./postrm", 0o755, "debian-postrm"),
+        ):
+            with self.subTest(name=name):
+                stream = subprocess.check_output([DPKG_DEB, option, archive], timeout=30)
+                with tarfile.open(fileobj=io.BytesIO(stream)) as data:
+                    member = data.getmember(name)
+                    self.assertEqual(oct(member.mode), oct(mode))
+                    self.assertEqual(data.extractfile(member).read(), (PACKAGING / source).read_bytes())
 
     def test_directory_modes_ignore_an_inherited_setgid_bit(self):
         directory = tempfile.TemporaryDirectory()

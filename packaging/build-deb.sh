@@ -54,11 +54,15 @@ release_dir="$build_dir/$rust_host/release"
 cd "$staging"
 package_dir=debian/granary
 docs_dir="$package_dir/usr/share/doc/granary"
-mkdir -p "$package_dir/DEBIAN" "$package_dir/usr/bin" "$docs_dir"
+unit_dir="$package_dir/usr/lib/systemd/system"
+mkdir -p "$package_dir/DEBIAN" "$package_dir/usr/bin" "$unit_dir" "$docs_dir"
 install -m 0755 "$release_dir/gran" "$release_dir/granary-server" "$package_dir/usr/bin"
 install -m 0644 "$source_dir/LICENSE-APACHE" "$source_dir/LICENSE-AGPL" \
     "$source_dir/LICENSING.md" "$docs_dir"
 install -m 0644 "$source_dir/packaging/debian-copyright" "$docs_dir/copyright"
+install -m 0644 "$source_dir/packaging/gran-boot@.service" "$unit_dir"
+install -m 0755 "$source_dir/packaging/debian-postinst" "$package_dir/DEBIAN/postinst"
+install -m 0755 "$source_dir/packaging/debian-postrm" "$package_dir/DEBIAN/postrm"
 
 cat > debian/control <<'CONTROL'
 Source: granary

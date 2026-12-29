@@ -82,6 +82,9 @@ ProtectClock=yes
 ProtectHostname=yes
 SystemCallArchitectures=native
 SystemCallFilter=@system-service @mount
+# A call that the filter does not allow gives an error instead of a kill. systemd 239
+# does not know faccessat2, for which the C library then uses an older call.
+SystemCallErrorNumber=ENOSYS
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 DevicePolicy=closed
 DeviceAllow=/dev/fuse rw

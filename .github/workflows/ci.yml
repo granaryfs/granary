@@ -1915,6 +1915,15 @@ jobs:
           fi
           [ "$failed" -eq 0 ] || exit 1
           echo "fuse suite as root: green, $summaries summary line(s), anchors present, 0 NOT EXECUTED, 0 SKIPPED-NO-DEV-FUSE, no leaked mount"
+      # gran-boot@.service with an installed package, real mounts and the steps
+      # of the guide. The script removes what it made, also after a failure. The
+      # teardown below does it after a run that was killed.
+      - name: mount volumes from their cards with the boot service
+        timeout-minutes: 10
+        run: |
+          unit="gran-ci-$GRAN_CI_ID"
+          sudo systemd-run --scope --quiet --unit="$unit-boot" --collect \
+            bash scripts/boot-check.sh target/debug/gran target/debug/granary-server
       - name: Pinned POSIX selection and unlink control
         id: posix-conformance
         if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.posix_conformance && steps.fuse-build.outcome == 'success' }}
@@ -1932,13 +1941,14 @@ jobs:
           path: ${{ runner.temp }}/fuse-convergence-suite.log
           if-no-files-found: warn
       # Teardown, in the order that works: every workload scope started for
-      # this run, in start order (the blocked-stderr probe, the suites, the
-      # bounded-unmount runs, the convergence suite and the POSIX passes),
-      # the daemon, its journal for the record, the stack (its own verified
+      # this run (the blocked-stderr probe, the suites, the bounded-unmount
+      # runs, the convergence suite, the POSIX passes and the boot check), what
+      # a killed boot check left, the daemon, its journal for the record, the stack (its own verified
       # stop, then the scope that held it), every mount under this run's
       # directory and any mount elsewhere with source `gran` and filesystem
       # type `fuse` or `fuse.*`, then the directory. No `set -e`:
-      # every line runs, and the gates below say whether it worked.
+      # every line runs, and the gates below say whether it worked. Only a failed
+      # boot clean-up that cannot leave its marker fails this step itself.
       - name: teardown
         if: ${{ always() && steps.workspace-guard.outcome == 'success' }}
         run: |
@@ -1958,6 +1968,10 @@ jobs:
           sudo systemctl stop "$unit-bounded-graduated.scope" || true
           sudo systemctl stop "$unit-convergence.scope" || true
           sudo systemctl stop "$unit-posix-baseline.scope" "$unit-posix-unlink-control.scope" 2>/dev/null || true
+          sudo systemctl stop "$unit-boot.scope" || true
+          # Removes what the list of a killed boot check names, and nothing without one.
+          boot_cleanup_unreported=0
+          sudo bash scripts/boot-check.sh clean-up || touch "$RUNNER_TEMP/boot-check-left" || boot_cleanup_unreported=1
           sudo systemctl stop "$unit.service" || true
           echo "== daemon journal"
           sudo journalctl -u "$unit" --no-pager || true
@@ -1969,26 +1983,28 @@ jobs:
           sudo ./scripts/ci-mounts.sh reap --under "$GRAN_CI_POSIX" || echo "the POSIX backing directory reap reported failure; the gate below decides" >&2
           sudo rm -rf "$GRAN_CI_RUN" || true
           sudo rm -rf "$GRAN_CI_POSIX" || true
+          exit "$boot_cleanup_unreported"
       # After the workspace guard passes, this gate checks teardown even
-      # if an earlier step failed. It reports three properties: no mount
-      # under the lane's directory or the POSIX backing directory and no
-      # mount elsewhere with source `gran` and filesystem type `fuse` or
-      # `fuse.*`; no gran-ci unit still loaded; and both of this run's
-      # directories gone. The mount helper exits 2 if it cannot read the
-      # table.
+      # if an earlier step failed. It reports four properties: no mount
+      # under the lane's directory, the POSIX backing directory or /gran and
+      # no mount elsewhere with source `gran` and filesystem type `fuse` or
+      # `fuse.*`; no gran-ci or gran-boot unit still loaded; both of this run's
+      # directories gone; and nothing left of the boot check. The mount helper
+      # exits 2 if it cannot read the table.
       - name: no mount or unit may survive this job
         if: ${{ always() && steps.workspace-guard.outcome == 'success' }}
         run: |
           set -euo pipefail
           sudo ./scripts/ci-mounts.sh check --under /run/gran-ci --gran
           sudo ./scripts/ci-mounts.sh check --under /var/tmp/gran-ci-posix
-          units="$(systemctl list-units --all --plain --no-legend 'gran-ci-*')" || exit $?
+          sudo ./scripts/ci-mounts.sh check --under /gran
+          units="$(systemctl list-units --all --plain --no-legend 'gran-ci-*' 'gran-boot@*')" || exit $?
           if [ -n "$units" ]; then
-            echo "a gran-ci unit survived teardown:" >&2
+            echo "a gran-ci or gran-boot unit survived teardown:" >&2
             printf '%s\n' "$units" >&2
             exit 1
           fi
-          echo "no gran-ci unit remains"
+          echo "no gran-ci or gran-boot unit remains"
           if [ -e "$GRAN_CI_RUN" ] || [ -L "$GRAN_CI_RUN" ]; then
             echo "this run's directory survived teardown: $GRAN_CI_RUN" >&2
             exit 1
@@ -1998,6 +2014,10 @@ jobs:
             exit 1
           fi
           echo "this run's directory is gone"
+          if [ -e "$RUNNER_TEMP/boot-check-left" ]; then
+            echo "the clean-up of the boot check failed; the teardown step shows what is left" >&2
+            exit 1
+          fi
       # The other thing a root step can leave behind: a root-owned entry in
       # the checkout, which the NEXT job's `git clean` cannot delete. Nothing
       # above writes there as root by construction; this step is the proof,

@@ -1,0 +1,21 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
+# SPDX-License-Identifier: Apache-2.0
+#
+# Makes the two base folders of gran-boot@.service. Starts, stops and enables nothing.
+set -e
+
+if [ "$1" = configure ]; then
+    for base in /gran /var/cache/granary; do
+        # Whatever has this name already stays as it is, also a dangling link.
+        if [ ! -e "$base" ] && [ ! -L "$base" ]; then
+            # Without the folder the service refuses to start and names the command
+            # that makes it, so the installation can go on.
+            mkdir -m 0755 -- "$base" || echo "granary: $base was not made" >&2
+        fi
+    done
+fi
+
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload || :
+fi

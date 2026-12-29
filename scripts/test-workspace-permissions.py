@@ -24,6 +24,7 @@ GUARD_NAME = FORK_GUARD["WORKSPACE_GUARD_NAME"]
 FUSE_MOUNT_TABLE_SELF_TEST = "the mount-table helper proves its own controls on this runner"
 FUSE_WORKLOADS = (FUSE_MOUNT_TABLE_SELF_TEST,
                   "stand the stack up, mount, read the sentinel, and run the fuse suite as root",
+                  "mount volumes from their cards with the boot service",
                   "Pinned POSIX selection and unlink control")
 FUSE_TEARDOWN = FORK_GUARD["FUSE_TEARDOWN"]
 FUSE_TEARDOWN_CHECK = FORK_GUARD["FUSE_MOUNT_GATE"]
@@ -39,6 +40,8 @@ FUSE_TEARDOWN_ACTIONS = (
     'sudo systemctl stop "$unit-bounded-graduated.scope"',
     'sudo systemctl stop "$unit-convergence.scope"',
     'sudo systemctl stop "$unit-posix-baseline.scope" "$unit-posix-unlink-control.scope" 2>/dev/null',
+    'sudo systemctl stop "$unit-boot.scope"',
+    'sudo bash scripts/boot-check.sh clean-up',
     'sudo systemctl stop "$unit.service"',
     'sudo journalctl -u "$unit" --no-pager',
     './scripts/stack.sh stop --state-dir "$RUNNER_TEMP/stack"',
@@ -50,10 +53,10 @@ FUSE_TEARDOWN_ACTIONS = (
 )
 FUSE_MOUNT_CHECKS = {
     path: f"sudo ./scripts/ci-mounts.sh check --under {path}{option}"
-    for path, option in (("/run/gran-ci", " --gran"), ("/var/tmp/gran-ci-posix", ""))
+    for path, option in (("/run/gran-ci", " --gran"), ("/var/tmp/gran-ci-posix", ""), ("/gran", ""))
 }
 FUSE_OWNERSHIP_REPAIR = 'sudo find "$GITHUB_WORKSPACE" ! -user "$(id -u)" -exec chown -h "$(id -u):$(id -g)" {} +'
-FUSE_UNIT_LOOKUP = '''units="$(systemctl list-units --all --plain --no-legend 'gran-ci-*')"'''
+FUSE_UNIT_LOOKUP = '''units="$(systemctl list-units --all --plain --no-legend 'gran-ci-*' 'gran-boot@*')"'''
 FUSE_OWNER_LOOKUP = 'owned="$(sudo find "$GITHUB_WORKSPACE" ! -user "$(id -u)" -print)"'
 FUSE_ACTION_PREFIX = "FUSE action: "
 FUSE_FINALIZERS = {
@@ -75,9 +78,10 @@ FUSE_FINALIZERS = {
 }
 FUSE_FAILURES = {
     FUSE_TEARDOWN_CHECK: {
-        "unit": "a gran-ci unit survived teardown",
+        "unit": "a gran-ci or gran-boot unit survived teardown",
         "run": "this run's directory survived teardown",
         "posix": "could not verify removal of the POSIX work directory",
+        "boot-check-left": "the clean-up of the boot check failed",
     },
     FUSE_OWNERSHIP_CHECK: {
         "owner": "entries in the workspace owned by someone other than",
@@ -103,7 +107,7 @@ systemctl() {
 }
 sudo() {
     case "$1:$2" in
-        systemctl:stop|journalctl:-u|./scripts/ci-mounts.sh:reap|rm:-rf)
+        systemctl:stop|journalctl:-u|./scripts/ci-mounts.sh:reap|rm:-rf|bash:scripts/boot-check.sh)
             record_fuse_action sudo "$@" ;;
         ./scripts/ci-mounts.sh:check)
             if [ "$FUSE_FIXTURE_FAILURE" = "$4" ]; then
@@ -257,16 +261,19 @@ class WorkspacePermissions(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(self.fuse_actions(result), expected,
                                  f"FUSE teardown actions (injected failure: {failure or 'none'})")
+                left = root / "boot-check-left"
+                self.assertEqual(left.exists(), "boot-check.sh" in failure, "FUSE boot check marker")
+                left.unlink(missing_ok=True)
 
     def run_fuse_finalizer(self, step, failure):
         with TemporaryDirectory() as directory:
             root = Path(directory)
             run, posix = root / "run", root / "posix"
-            if failure in ("run", "posix"):
+            if failure in ("run", "posix", "boot-check-left"):
                 (root / failure).mkdir()
             return self.run_workflow_step(
                 step, cwd=root, setup=FUSE_FIXTURE,
-                env={"GITHUB_WORKSPACE": str(root), "GRAN_CI_RUN": str(run),
+                env={"GITHUB_WORKSPACE": str(root), "GRAN_CI_RUN": str(run), "RUNNER_TEMP": str(root),
                      "GRAN_CI_POSIX": str(posix), "FUSE_FIXTURE_FAILURE": failure},
             )
 

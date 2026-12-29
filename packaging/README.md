@@ -49,16 +49,20 @@ gran --version
 ```
 
 The package installs `gran` and `granary-server` under `/usr/bin` and the
-Apache-2.0 and AGPL-3.0 licence texts under `/usr/share/doc/granary`.
-Installation is passive. Starting the server and creating a trusted
-connection profile are separate user actions.
+Apache-2.0 and AGPL-3.0 licence texts under `/usr/share/doc/granary`. It also
+installs `gran-boot@.service`, which mounts a volume from its card, and makes
+`/gran` and `/var/cache/granary` if nothing has that name.
+Installation starts and enables nothing. Starting the server, creating a trusted
+connection profile and [enabling a volume at boot](../docs/operating-a-mount.md#mount-at-boot)
+are separate user actions. Removing or purging the package leaves mounts, cards,
+caches and enabled services in place.
 
 For the optional systemd 219 mount drop-in, see [RHEL 7 (systemd 219)](../docs/operating-a-mount.md#rhel-7-systemd-219).
 
 ## Build the static client archive
 
-`granary-client-x86_64-linux.tar.gz` holds a static `gran`, the systemd unit
-and its drop-in for systemd 219, the mount guide, the Apache-2.0 license and the
+`granary-client-x86_64-linux.tar.gz` holds a static `gran`, the two systemd units
+and a drop-in for systemd 219, the mount guide, the Apache-2.0 license and the
 third-party notices. The
 [mount guide](../docs/operating-a-mount.md#install-the-static-client-archive) says
 how to install it.

@@ -1011,132 +1011,8 @@ c8_hostile_instance() {
 # Case 9 -- lint active unit assignments. Reject forbidden namespace directives
 # and check [Service] environment assignments that override the prefetch opt-out.
 # ===========================================================================
-FORBIDDEN_DIRECTIVES=(
-  'PrivateMounts=' 'ProtectSystem=' 'ProtectHome=' 'PrivateTmp='
-  'ReadOnlyPaths=' 'ReadWritePaths=' 'InaccessiblePaths=' 'ExecPaths='
-  'NoExecPaths=' 'BindPaths=' 'BindReadOnlyPaths=' 'TemporaryFileSystem='
-  'PrivateDevices=' 'ProtectKernelTunables=' 'ProtectKernelModules='
-  'ProtectKernelLogs=' 'ProtectControlGroups=' 'ProtectProc=' 'ProcSubset='
-  'MountAPIVFS=' 'RootDirectory=' 'RootImage=' 'DynamicUser=' 'PrivateUsers='
-  'PrivateNetwork=' 'MountFlags='
-)
-
-lint_forbidden() {
-  local file="$1" dirs names d
-  # FORBIDDEN_DIRECTIVES entries carry their own trailing '=' (e.g.
-  # 'PrivateMounts='), so a literal alternation built directly from them
-  # anchors "name immediately followed by =" --
-  # systemd itself strips whitespace around '=' before
-  # parsing, so 'PrivateMounts = yes' is LEGAL,
-  # ACTIVE systemd and this lint must not miss it. Strip the trailing '='
-  # off each name here and require it back explicitly as "optional
-  # whitespace, then =", rather than baking a zero-whitespace assumption
-  # into the alternation.
-  names=()
-  for d in "${FORBIDDEN_DIRECTIVES[@]}"; do
-    names+=("${d%=}")
-  done
-  dirs="$(printf '%s|' "${names[@]}")"
-  dirs="${dirs%|}"
-  awk -v dirs="$dirs" -v name="GRANARY_NO_MANIFEST_PREFETCH" '
-    BEGIN {
-      hex_width["x"] = 2
-      hex_width["u"] = 4
-      hex_width["U"] = 8
-    }
-
-    # Only printable ASCII escapes can contribute to an opt-out word.
-    function escaped_ascii(digits, width, base,    i, digit, code) {
-      if (!width || length(digits) != width) return ""
-      for (i = 1; i <= width; i++) {
-        digit = index("0123456789abcdef", tolower(substr(digits, i, 1))) - 1
-        if (digit < 0 || digit >= base) return ""
-        code = code * base + digit
-      }
-      return code >= 32 && code <= 126 ? sprintf("%c", code) : ""
-    }
-
-    function changes_prefetch(value, unset,    i, c, quote, word, kind, start, width, base, decoded) {
-      for (i = 1; i <= length(value) + 1; i++) {
-        c = substr(value, i, 1)
-        if (c == "\\" && i < length(value)) {
-          kind = substr(value, ++i, 1)
-          start = i + 1
-          width = hex_width[kind]
-          base = 16
-          if (kind ~ /^[0-7]$/) {
-            start = i
-            width = 3
-            base = 8
-          }
-          decoded = escaped_ascii(substr(value, start, width), width, base)
-          if (decoded != "") {
-            word = word decoded
-            i = start + width - 1
-          } else {
-            # Preserve token boundaries for escapes that cannot match.
-            word = word c kind
-          }
-        } else if (quote != "") {
-          if (c == quote) quote = ""
-          else word = word c
-        } else if (c == "\042" || c == "\047") {
-          quote = c
-        } else if (c == "" || c ~ /[ \t]/) {
-          if (word == name "=1" || (unset && word == name))
-            return 1
-          word = ""
-        } else {
-          word = word c
-        }
-      }
-      return 0
-    }
-
-    function check_line(text, nr,    value, directive) {
-      sub(/[ \t]+$/, "", text)
-      if (text ~ /^[ \t]*\[[^]]+\]$/) {
-        sub(/^[ \t]+/, "", text)
-        section = text
-        return
-      }
-      value = text
-      # The environment file supplies the service manifest prefetch opt-out.
-      # Compare whole words so an unrelated assignment can mention its name.
-      if (section == "[Service]") {
-        if (sub(/^[ \t]*UnsetEnvironment[ \t]*=/, "", value))
-          directive = "UnsetEnvironment"
-        else if (sub(/^[ \t]*Environment[ \t]*=/, "", value))
-          directive = "Environment"
-      }
-      # Assignment values can contain private data, including continued paths.
-      if (directive != "" && changes_prefetch(value, directive == "UnsetEnvironment")) {
-        print nr ": " directive "=" name
-        found = 1
-      } else if (match(text, "^[ \t]*(" dirs ")[ \t]*=")) {
-        directive = substr(text, RSTART, RLENGTH)
-        gsub(/[ \t=]/, "", directive)
-        print nr ": " directive
-        found = 1
-      }
-    }
-
-    /^[ \t\r]*([#;]|$)/ { next }
-    {
-      if (line == "") first = NR
-      sub(/[ \t\r]+$/, "")
-      line = line $0
-      # systemd replaces a trailing backslash with a space and joins the next line.
-      if (sub(/\\$/, " ", line)) next
-      check_line(line, first)
-      line = ""
-    }
-    END {
-      if (line != "") check_line(line, first)
-      exit(found ? 1 : 0)
-    }
-  ' "$file"
-}
+# shellcheck source=unit-lint.sh
+. "$REPO_ROOT/scripts/unit-lint.sh"
 
 c9_lint() {
   local out
@@ -1145,8 +1021,8 @@ c9_lint() {
   # cannot detect every partial shrink: a smaller array can
   # leave directives unchecked while those mutants still
   # fail as expected. The floor makes that shrink visible.
-  if [ "${#FORBIDDEN_DIRECTIVES[@]}" -lt 26 ]; then
-    die "case9: refused -- FORBIDDEN_DIRECTIVES holds ${#FORBIDDEN_DIRECTIVES[@]} entries, want at least 26; every assertion in this case iterates that array, so a shrunken set would pass while missing the directives it dropped"
+  if [ "${#FORBIDDEN_DIRECTIVES[@]}" -lt 27 ]; then
+    die "case9: refused -- FORBIDDEN_DIRECTIVES holds ${#FORBIDDEN_DIRECTIVES[@]} entries, want at least 27; every assertion in this case iterates that array, so a shrunken set would pass while missing the directives it dropped"
   fi
   out="$(mktemp)"
   if lint_forbidden "$UNIT_FILE" >"$out" 2>&1; then
@@ -1327,6 +1203,7 @@ REQUIRED_PINS=(
   'ProtectHostname=yes'
   'SystemCallArchitectures=native'
   'SystemCallFilter=@system-service @mount'
+  'SystemCallErrorNumber=ENOSYS'
   'RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX'
   'DevicePolicy=closed'
   'DeviceAllow=/dev/fuse rw'
@@ -1338,7 +1215,7 @@ REQUIRED_PIN_SECTIONS=(
   '[Service]' '[Service]' '[Service]' '[Service]' '[Service]' '[Service]'
   '[Service]' '[Service]' '[Service]' '[Service]' '[Service]' '[Service]'
   '[Service]' '[Service]' '[Service]' '[Service]' '[Service]' '[Service]'
-  '[Service]' '[Service]' '[Service]'
+  '[Service]' '[Service]' '[Service]' '[Service]'
   '[Install]'
 )
 
@@ -1385,8 +1262,8 @@ c10_static_pins() {
   # PASS having checked nothing. The floor is asserted BEFORE the set is used,
   # and it is a floor rather than an equality so adding a pin stays cheap while
   # losing one is loud; the floor includes the [Unit] pins.
-  if [ "${#REQUIRED_PINS[@]}" -lt 25 ]; then
-    echo "unit-check: refused -- REQUIRED_PINS holds ${#REQUIRED_PINS[@]} entries, want at least 25; every assertion in this case iterates that array, so a shrunken set would pass vacuously" >&2
+  if [ "${#REQUIRED_PINS[@]}" -lt 26 ]; then
+    echo "unit-check: refused -- REQUIRED_PINS holds ${#REQUIRED_PINS[@]} entries, want at least 26; every assertion in this case iterates that array, so a shrunken set would pass vacuously" >&2
     return 1
   fi
   # The two arrays must stay in exact lockstep by index, or a pin gets
