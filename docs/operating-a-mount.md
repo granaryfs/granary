@@ -934,8 +934,9 @@ tree's entries takes, with a folder that the tree names at several paths counted
 at each. When that count passes the workspace, the mount also emits
 `sync.workspace_exhausted`. It does not try that head again; it tries the next
 one another writer publishes. If the 30-second limit for adopting a head ends
-first, the refusal is not recorded and the head can be tried again. Mount with a
-larger `--construction-workspace-mib` value to follow larger trees.
+first, the refusal is not recorded and the head can be tried again. See
+[Refused versions and failed loads](#refused-versions-and-failed-loads) for
+what the mount reports and how to respond.
 
 The start of a writable mount counts the tree it starts on in the same way, and
 so does `gran recover` for the trees whose entries it loads to replay and check
@@ -1003,6 +1004,43 @@ creating a file, a directory or a symbolic link fail with `ETIMEDOUT`. Renaming 
 is not refused. Descriptors
 already open keep reading what they read before, and writes through them are kept and committed as on any
 mount. `EIO` still means a closed view or corrupt content.
+
+### Refused versions and failed loads
+
+When the mount refuses a newer version, its local warning names that version,
+the version it still serves, and the reason. It skips the refused version and
+can take over a newer one. A number outside the range a writable mount can use
+may be reported again after another out-of-range refusal. Check that the
+authority is reporting the current version.
+
+If metadata is missing or damaged, restore the objects from a backup. Restoring
+them alone does not make this running mount take over the refused version. If
+the published metadata is invalid, have its publisher publish a corrected newer
+version. Unsupported entries and timestamps outside the mount's range also
+need a corrected newer version.
+
+For a workspace refusal the warning gives the value of
+`--construction-workspace-mib` and the largest accepted value, 16384. When
+there is memory to spare, change that setting for the existing mount or its
+service and follow the [orderly stop instructions](#stopping-a-writable-mount)
+before restarting it. At startup the same limit covers only one copy of the
+expanded files and folders. Opening and checking the metadata can need much
+more memory. At the maximum, or when memory is uncertain, publish a version
+with fewer files and folders or split the volume. This workspace is independent
+of the readers' 256 MiB metadata budget.
+
+The mount warns about a failed load once while it serves the same version,
+even if later failures concern different candidates. Serving any new version,
+including the mount's own publication, allows another warning.
+The mount can try again at a later view check if the authority lists a head that
+is newer than the served version, is eligible for adoption and can be picked up
+without disturbing local work. A load that reported its 30-second deadline
+can still finish if installation was already running. With `--view strict`,
+opens can fail with `ETIMEDOUT` while the view remains unconfirmed. A confirmed
+refusal can still serve the old view. A head answer with no version gives no new
+warning. A journal path limit keeps its own warning.
+After the 30-second deadline warning, the journal's own path warning can
+still follow because installation was already running.
 
 ### File times on a writable mount
 

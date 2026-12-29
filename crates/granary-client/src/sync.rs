@@ -296,6 +296,9 @@ pub(crate) use engine::{
 pub use engine::{
     LiveEnd, RetainedCommit, SyncContent, SyncEngine, SyncOptions, SyncRemote, SyncWaiter,
 };
+#[cfg(test)]
+pub(crate) use head::Observation;
+pub(crate) use head::ViewAttemptWarning;
 pub(crate) use head::{Begin, HeadObserver, Observed, VIEW_PROBE_DEADLINE};
 pub(crate) mod rebase;
 mod runtime;

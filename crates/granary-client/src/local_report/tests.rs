@@ -387,3 +387,152 @@ fn a_path_limit_report_escapes_the_path_and_cuts_it_to_whole_folders() {
         )
     );
 }
+
+/// Workspace advice distinguishes the default from the CLI maximum.
+#[test]
+fn view_attempt_workspace_warning_uses_the_configured_limit() {
+    let cause = crate::sync::refused("SyncWorkspaceExhausted");
+    let (seq, served) = (42, 41);
+    for (mib, restart, remedy) in [
+        (
+            1024,
+            "A larger value, up to 16384, may help after a restart, if the version can also be read at startup.",
+            "If memory is uncertain, publish a version with fewer files and folders, or split the volume.",
+        ),
+        (
+            16384,
+            "This is the largest value of this option, so a restart does not help.",
+            "Publish a version with fewer files and folders, or split the volume.",
+        ),
+        (
+            16385,
+            "The option accepts at most 16384, so a restart does not help.",
+            "Publish a version with fewer files and folders, or split the volume.",
+        ),
+    ] {
+        let report = LocalReport::view_attempt(
+            volume(),
+            seq,
+            served,
+            mib * 1_048_576,
+            crate::ViewMode::Strict,
+            ViewAttemptWarning::head_refused(seq, &cause),
+        );
+        assert_eq!(
+            text(&report),
+            format!(
+                "gran mount: warning: volume \"synthetic-volume\": version 42 is not taken over because its files and folders need more memory than --construction-workspace-mib {mib} allows. This mount stays on version 41. It does not try version 42 again, but takes a newer one if it can. {restart} At startup the same limit covers only one copy of the expanded files and folders. Opening and checking the metadata can need much more memory. {remedy}\n"
+            )
+        );
+    }
+}
+
+/// The refusal reason selects only its own remedy, even in strict mode.
+#[test]
+fn view_attempt_refusal_warning_uses_safe_reasons() {
+    for (code, reason, remedy) in [
+        (
+            "ViewUnservable",
+            "the mount cannot serve one of its entry types or symbolic link targets",
+            " Have its publisher publish a corrected newer version.",
+        ),
+        (
+            "ViewTimeUnrepresentable",
+            "its timestamp is outside the range the mount can use",
+            " Have its publisher publish a corrected newer version.",
+        ),
+        (
+            "ViewHeadRefused",
+            "it is below a version already recorded in the local cache",
+            " Check that the authority is reporting the current version.",
+        ),
+        ("unknown cause", "the mount cannot serve its view", ""),
+    ] {
+        let report = LocalReport::view_attempt(
+            volume(),
+            42,
+            41,
+            0,
+            crate::ViewMode::Strict,
+            ViewAttemptWarning::head_refused(42, &crate::sync::refused(code)),
+        );
+        assert_eq!(
+            text(&report),
+            format!(
+                "gran mount: warning: volume \"synthetic-volume\": version 42 is not taken over because {reason}. This mount stays on version 41. It does not try version 42 again, but takes a newer one if it can.{remedy}\n"
+            )
+        );
+    }
+}
+
+/// Each failed-load reason has closed wording, with an extra sentence in strict mode.
+#[test]
+fn view_attempt_failed_load_warning_omits_raw_errors_and_ids() {
+    use crate::sync::refused;
+    use crate::{CoordinationError, OverlayError, PublishError, RecoveryError, ViewMode};
+    use granary_core::rootstore::RootStoreError;
+
+    for (error, reason) in [
+        (
+            refused("ViewRootUnpublished"),
+            "its version record was missing",
+        ),
+        (
+            refused("ViewRootUnavailable"),
+            "its version record could not be read",
+        ),
+        (
+            refused("SyncCommitReadback"),
+            "its version record could not be read",
+        ),
+        (
+            refused("SyncCommitSignature"),
+            "its version record did not verify",
+        ),
+        (
+            CoordinationError::Overlay(OverlayError::ContentUnavailable),
+            "its metadata could not be read",
+        ),
+        (
+            CoordinationError::Recovery(RecoveryError::Preparation(PublishError::Remote(
+                RootStoreError::Backend(format!("failed object {}", GrainId::of(b"private"))),
+            ))),
+            "its metadata could not be read",
+        ),
+        (
+            refused("SyncDeadline"),
+            "the load reached its 30-second deadline",
+        ),
+        (
+            refused("SyncLocalTransactionLost"),
+            "the mount could not finish loading its view",
+        ),
+        (
+            refused("SyncInjectedFault"),
+            "the mount could not finish loading its view",
+        ),
+    ] {
+        for (mode, strict) in [
+            (ViewMode::Default, ""),
+            (
+                ViewMode::Strict,
+                " With --view strict, opening files can fail with ETIMEDOUT while the mount cannot confirm its view.",
+            ),
+        ] {
+            let report = LocalReport::view_attempt(
+                volume(),
+                42,
+                41,
+                0,
+                mode,
+                ViewAttemptWarning::load_failed(&error).unwrap(),
+            );
+            assert_eq!(
+                text(&report),
+                format!(
+                    "gran mount: warning: volume \"synthetic-volume\": could not load version 42 while serving version 41 because {reason}. The mount can try again at a later check.{strict}\n"
+                )
+            );
+        }
+    }
+}

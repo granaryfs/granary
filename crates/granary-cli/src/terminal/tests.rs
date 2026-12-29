@@ -936,3 +936,27 @@ fn damaged_saved_work_has_no_disk_io_retry() {
         assert!(mount.ends_with(&format!(" ({mount_label}).")), "{mount}");
     }
 }
+
+/// Checks the operating guide for the two live view reports and their remedies.
+#[test]
+fn writable_mount_guide_explains_view_reports() {
+    let guide = mount_guide();
+    let (_, tail) = guide
+        .split_once("### Refused versions and failed loads\n")
+        .unwrap();
+    let section = tail.split("\n### ").next().unwrap();
+    for required in [
+        "corrected newer version",
+        "backup",
+        "--construction-workspace-mib",
+        "16384",
+        "256 MiB",
+        "later view check",
+        "ETIMEDOUT",
+        "once while it serves the same version",
+        "After the 30-second deadline warning, the journal's own path warning can",
+        "still follow because installation was already running.",
+    ] {
+        assert!(section.contains(required), "missing {required:?}");
+    }
+}

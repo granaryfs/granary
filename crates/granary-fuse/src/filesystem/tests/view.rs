@@ -1202,6 +1202,8 @@ struct RecordingBoundary {
     answer: Mutex<Option<crate::OverlayNode>>,
     outcome: Mutex<Option<crate::BoundaryOutcome>>,
     label: Mutex<Option<Result<Vec<u8>, crate::MountError>>>,
+    reporting_ended: std::sync::atomic::AtomicBool,
+    backend_present_at_report_end: std::sync::atomic::AtomicBool,
     unconfirmed: std::sync::atomic::AtomicBool,
     gate: std::sync::OnceLock<std::sync::Weak<Mutex<Option<MountInner<MutableBackend>>>>>,
 }
@@ -1233,6 +1235,15 @@ impl crate::ViewBoundary for RecordingBoundary {
         self.label.lock().unwrap().clone()
     }
 
+    /// Records whether reporting ended with the backend still in the slot.
+    fn end_reporting(&self) {
+        let gate = self.gate.get().and_then(std::sync::Weak::upgrade).unwrap();
+        let backend_present = gate.try_lock().unwrap().is_some();
+        self.backend_present_at_report_end
+            .store(backend_present, Ordering::SeqCst);
+        self.reporting_ended.store(true, Ordering::SeqCst);
+    }
+
     fn unconfirmed(&self) -> bool {
         self.unconfirmed.load(Ordering::SeqCst)
     }
@@ -1253,6 +1264,26 @@ fn boundary_adapter(
     );
     boundary.gate.set(Arc::downgrade(&fs.inner)).unwrap();
     fs
+}
+
+/// Session end stops reporting before taking the backend or waking installers.
+#[test]
+fn destroy_ends_reporting_before_waking_view_installers() {
+    let boundary = Arc::new(RecordingBoundary::default());
+    let mut fs = boundary_adapter(true, &boundary);
+    let (send, receive) = mpsc::channel();
+    let at_wake = boundary.clone();
+    assert!(fs.view_handle().on_slot_returned(Arc::new(move || {
+        send.send(at_wake.reporting_ended.load(Ordering::SeqCst))
+            .unwrap();
+    })));
+    fuser::Filesystem::destroy(&mut fs);
+    assert_eq!(receive.try_recv(), Ok(true));
+    assert!(
+        boundary
+            .backend_present_at_report_end
+            .load(Ordering::SeqCst)
+    );
 }
 
 // Catches each dropped wait, a wait under the gate, a LOOKUP re-run on every

@@ -691,35 +691,11 @@ fn metadata_warning_follows_the_mount_owned_observer() {
         (65_536, BoundaryOutcome::Served),
         (1_048_576, BoundaryOutcome::Installed),
     ] {
-        let paths = Paths::new();
-        let tree = mounted_operation_tree();
-        let cfg = WritableStart {
-            construction_workspace_bytes: workspace,
-            ..input(&tree, &paths)
-        };
-        let (ready, state, _) = attempt(&cfg, &tree, "valid", &Events::default());
-        let EngineMount {
-            ready,
-            engine,
-            runtime,
-            faults,
-            state,
-            metrics,
-            tree,
-            paths,
-        } = EngineMount::attached(ready.unwrap(), state, multi_thread(), tree, paths);
-        let (fixture, binding) = BoundMount::from_engine_mount(
-            ready, engine, runtime, faults, state, metrics, tree, paths,
-        );
-        let (boundary, start) = fixture
-            .with_mount(|mount| {
-                let start = mount.reserve_start_report();
-                mount.set_metadata_offset_for_test(192 * 1_048_576);
-                (mount.view_boundary().unwrap(), start)
-            })
+        let fixture = reporting_mount(workspace, crate::ViewMode::Default, Some(192 * 1_048_576));
+        let boundary = fixture
+            .with_mount(|mount| mount.view_boundary())
+            .flatten()
             .unwrap();
-        binding.bind(fixture.view_handle(), |mount| mount).unwrap();
-        start();
         publish_head(&fixture.tree, &fixture.runtime, FILE_CONTENT, |path| {
             nest_directories(path, 8);
         });
@@ -1291,4 +1267,445 @@ fn a_store_that_dies_under_a_held_writer_closes_at_the_next_boundary() {
         "(first boundary, next boundary with the writer still held, view pending, revoked, \
          op.failed view events, probes the next boundary sent)"
     );
+}
+
+/// Starts a view with its configured workspace and binds the mount-owned observer.
+/// An optional metadata offset applies to later installs after the start reservation.
+fn reporting_mount(
+    workspace: u64,
+    view: crate::ViewMode,
+    metadata_offset: Option<u64>,
+) -> BoundMount {
+    let paths = Paths::new();
+    let tree = mounted_operation_tree();
+    let cfg = WritableStart {
+        construction_workspace_bytes: workspace,
+        view,
+        ..input(&tree, &paths)
+    };
+    let (ready, state, _) = attempt(&cfg, &tree, "valid", &Events::default());
+    let EngineMount {
+        ready,
+        engine,
+        runtime,
+        faults,
+        state,
+        metrics,
+        tree,
+        paths,
+    } = EngineMount::attached(ready.unwrap(), state, multi_thread(), tree, paths);
+    let (fixture, binding) =
+        BoundMount::from_engine_mount(ready, engine, runtime, faults, state, metrics, tree, paths);
+    let start = fixture
+        .with_mount(|mount| {
+            let start = mount.reserve_start_report();
+            if let Some(offset) = metadata_offset {
+                mount.set_metadata_offset_for_test(offset);
+            }
+            start
+        })
+        .unwrap();
+    binding.bind(fixture.view_handle(), |mount| mount).unwrap();
+    start();
+    fixture
+}
+
+impl BoundMount {
+    /// Overrides the listed head and pauses its next numbered root read before it answers.
+    fn pause_view_load(&self, head: u64) -> Arc<RangeReadPause> {
+        let pause = RangeReadPause::armed();
+        let mut state = self.state.lock().unwrap();
+        state.next_root_pause = Some((head, pause.clone()));
+        state.listed_head_override = Some(head);
+        pause
+    }
+
+    /// Waits for the mount's own boundary with no adapter slot held.
+    fn wait_for_view(&self) -> granary_fuse::BoundaryOutcome {
+        use granary_fuse::MountBackend as _;
+
+        let boundary = self
+            .with_mount(|mount| mount.view_boundary())
+            .flatten()
+            .unwrap();
+        boundary.wait(granary_fuse::BoundaryKind::Open, &|| false)
+    }
+
+    /// Runs one observation of the bound mount through its answer and report.
+    fn observe_mounted_view(&self) -> crate::sync::Observation {
+        let observation = (self.start_observation)().expect("premise: the bound observer starts");
+        self.runtime.block_on(observation)
+    }
+}
+
+/// Releases the numbered read even if its test panics.
+struct ReleaseReadOnDrop<'a>(&'a RangeReadPause);
+
+impl Drop for ReleaseReadOnDrop<'_> {
+    /// Unblocks the read before the thread scope joins on unwind.
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+/// A failed load during the mount's own switch reports the pin already serving.
+#[test]
+fn live_view_reports_use_the_pin_before_own_switch_returns() {
+    if !crate::test_child::in_test_child(
+        "mount::tests::writable::commit_lane::view_install::binding::observer::live_view_reports_use_the_pin_before_own_switch_returns",
+        |_| {},
+    ) {
+        return;
+    }
+    let reports = crate::local_report::local_capture();
+    let fixture = reporting_mount(1_048_576, crate::ViewMode::Default, None);
+    let served = fixture.tree.seq + 1;
+    let head = served + 1;
+    let pause = fixture.pause_view_load(head);
+    let baseline = reports.len();
+    let facts = fixture.metrics.mount_facts().unwrap();
+    let lines = std::thread::scope(|scope| {
+        let release = ReleaseReadOnDrop(&pause);
+        let observation = scope.spawn(|| fixture.observe_mounted_view());
+        assert!(
+            pause.wait_entered(),
+            "the observation reached the root read"
+        );
+        fixture.state.lock().unwrap().listed_head_override = None;
+        fixture.write_path(b"f.txt", b"own version", false);
+        let lane = fixture.construct(63);
+        fixture.faults.arm(
+            "fuse.view.install",
+            "after_switch",
+            1,
+            crate::FaultAction::Block,
+        );
+        let mount = &fixture;
+        let landing = scope.spawn(move || mount.drive(&lane, 64));
+        let _resume = ResumeOnDrop(&fixture.faults);
+        assert!(
+            fixture
+                .faults
+                .wait_sync_fired("fuse.view.install", "after_switch", BOUND),
+            "the landing reached after_switch"
+        );
+        assert_eq!(facts.served_version(), Some(served));
+        let (_, root_reads, _) = fixture.reads();
+        drop(release);
+        let answer = observation.join().unwrap();
+        assert_eq!(fixture.reads().1, root_reads + 1, "the root read resumed");
+        assert!(
+            matches!(
+                answer,
+                Ok(Err(crate::CoordinationError::Refused(
+                    "ViewRootUnpublished"
+                )))
+            ),
+            "{answer:?}"
+        );
+        let lines = reports.since(baseline);
+        fixture.faults.resume();
+        assert!(landed(&landing.join().unwrap()));
+        lines
+    });
+    assert_eq!(
+        lines,
+        [format!(
+            "gran mount: warning: volume \"{}\": could not load version {head} while serving version {served} because its version record was missing. The mount can try again at a later check.\n",
+            fixture.tree.volume.as_str(),
+        )]
+    );
+}
+
+/// Refusals preserve the old view, emit their existing events, and allow a later head.
+#[test]
+fn live_view_reports_metadata_refusal_once_in_strict_mode() {
+    use granary_fuse::BoundaryOutcome::{Installed, Served};
+
+    if !crate::test_child::in_test_child(
+        "mount::tests::writable::commit_lane::view_install::binding::observer::live_view_reports_metadata_refusal_once_in_strict_mode",
+        |_| {},
+    ) {
+        return;
+    }
+    let reports = crate::local_report::local_capture();
+    let fixture = reporting_mount(1_048_576, crate::ViewMode::Strict, None);
+    let initial = fixture.tree.seq;
+    let (base_id, doc) = root_doc(&fixture.tree, &fixture.runtime, initial);
+    let refused = publish_without(&fixture.tree, &fixture.runtime, initial, doc.manifest_root);
+    let mut valid = doc.clone();
+    valid.seq = refused + 1;
+    valid.parent = Some(base_id);
+    let baseline = reports.len();
+    let events = Events::default();
+    let installed = tracing::subscriber::with_default(events.subscriber(), || {
+        assert_eq!(fixture.wait_for_view(), Served);
+        assert_eq!(fixture.wait_for_view(), Served);
+        assert_eq!(fixture.pin_seq(), Some(initial));
+        let installed = sign_and_put(&fixture.tree, &fixture.runtime, valid);
+        assert_eq!(fixture.wait_for_view(), Installed);
+        assert_eq!(fixture.wait_for_view(), Served);
+        fixture.state.lock().unwrap().listed_head_override = Some(initial);
+        assert_eq!(fixture.wait_for_view(), Served);
+        installed
+    });
+    assert_eq!(fixture.pin_seq(), Some(installed));
+    assert_eq!(
+        view_event_fields(&events),
+        [
+            (
+                "WARN".into(),
+                "adopted".into(),
+                "refused".into(),
+                refused.to_string()
+            ),
+            (
+                "INFO".into(),
+                "adopted".into(),
+                "installed".into(),
+                installed.to_string()
+            ),
+        ]
+    );
+    assert_eq!(
+        reports.since(baseline),
+        [format!(
+            "gran mount: warning: volume \"{}\": version {refused} is not taken over because its metadata is missing, damaged or invalid. This mount stays on version {initial}. It does not try version {refused} again, but takes a newer one if it can. Restore missing or damaged objects from a backup. Restoring objects alone does not make this mount take over version {refused}. If the published metadata itself is wrong, have its publisher publish a corrected newer version.\n",
+            fixture.tree.volume.as_str()
+        )]
+    );
+}
+
+/// The first failed load is reported once per pin, across different candidate versions.
+#[test]
+fn live_view_reports_failed_load_again_after_foreign_and_own_switches() {
+    use granary_fuse::BoundaryOutcome::{Installed, Served};
+
+    if !crate::test_child::in_test_child(
+        "mount::tests::writable::commit_lane::view_install::binding::observer::live_view_reports_failed_load_again_after_foreign_and_own_switches",
+        |_| {},
+    ) {
+        return;
+    }
+    let reports = crate::local_report::local_capture();
+    let fixture = reporting_mount(
+        crate::SyncOptions::default().workspace_bytes,
+        crate::ViewMode::Default,
+        None,
+    );
+    let first = fixture.tree.seq;
+    let baseline = reports.len();
+    let fail = |seq| {
+        fixture.state.lock().unwrap().listed_head_override = Some(seq);
+        assert_eq!(fixture.wait_for_view(), Served);
+        fixture.state.lock().unwrap().listed_head_override = None;
+    };
+    fail(first + 1);
+    fail(first + 1);
+    fail(first + 2);
+    disjoint_head(&fixture.tree, &fixture.runtime);
+    assert_eq!(fixture.wait_for_view(), Installed);
+    fail(first + 2);
+    fixture.write_path(b"f.txt", b"own version", false);
+    let lane = fixture.construct(63);
+    assert!(landed(&fixture.drive(&lane, 64)));
+    assert_eq!(fixture.pin_seq(), Some(first + 2));
+    assert_eq!(fixture.wait_for_view(), Served);
+    fail(first + 3);
+    assert_eq!(
+        reports.since(baseline),
+        [first, first + 1, first + 2].map(|served| format!(
+            "gran mount: warning: volume \"{}\": could not load version {} while serving version {served} because its version record was missing. The mount can try again at a later check.\n",
+            fixture.tree.volume.as_str(),
+            served + 1,
+        ))
+    );
+}
+
+/// A non-integral library workspace displays the next whole MiB.
+#[test]
+fn live_view_reports_rounded_workspace_refusal() {
+    if !crate::test_child::in_test_child(
+        "mount::tests::writable::commit_lane::view_install::binding::observer::live_view_reports_rounded_workspace_refusal",
+        |_| {},
+    ) {
+        return;
+    }
+    let reports = crate::local_report::local_capture();
+    let fixture = reporting_mount(65_536, crate::ViewMode::Default, None);
+    publish_head(&fixture.tree, &fixture.runtime, FILE_CONTENT, |path| {
+        nest_directories(path, 8);
+    });
+    let served = fixture.tree.seq;
+    let head = served + 1;
+    let baseline = reports.len();
+    assert_eq!(
+        fixture.wait_for_view(),
+        granary_fuse::BoundaryOutcome::Served
+    );
+    assert_eq!(
+        fixture.wait_for_view(),
+        granary_fuse::BoundaryOutcome::Served
+    );
+    assert_eq!(fixture.pin_seq(), Some(served));
+    assert_eq!(
+        reports.since(baseline),
+        [format!(
+            "gran mount: warning: volume \"{}\": version {head} is not taken over because its files and folders need more memory than --construction-workspace-mib 1 allows. This mount stays on version {served}. It does not try version {head} again, but takes a newer one if it can. A larger value, up to 16384, may help after a restart, if the version can also be read at startup. At startup the same limit covers only one copy of the expanded files and folders. Opening and checking the metadata can need much more memory. If memory is uncertain, publish a version with fewer files and folders, or split the volume.\n",
+            fixture.tree.volume.as_str()
+        )]
+    );
+}
+
+/// The above-range memo suppresses repeats until a different number displaces it.
+#[test]
+fn live_view_reports_above_range_refusal_again_after_displacement() {
+    if !crate::test_child::in_test_child(
+        "mount::tests::writable::commit_lane::view_install::binding::observer::live_view_reports_above_range_refusal_again_after_displacement",
+        |_| {},
+    ) {
+        return;
+    }
+    let reports = crate::local_report::local_capture();
+    let fixture = reporting_mount(1_048_576, crate::ViewMode::Default, None);
+    let first = u64::MAX - 1;
+    let second = u64::MAX;
+    let served = fixture.tree.seq;
+    let baseline = reports.len();
+    for head in [first, first, second, second, first] {
+        fixture.state.lock().unwrap().listed_head_override = Some(head);
+        assert_eq!(
+            fixture.wait_for_view(),
+            granary_fuse::BoundaryOutcome::Served
+        );
+    }
+    fixture.state.lock().unwrap().listed_head_override = None;
+    disjoint_head(&fixture.tree, &fixture.runtime);
+    assert_eq!(
+        fixture.wait_for_view(),
+        granary_fuse::BoundaryOutcome::Installed
+    );
+    assert_eq!(
+        reports.since(baseline),
+        [first, second, first].map(|head| format!(
+            "gran mount: warning: volume \"{}\": version {head} is not taken over because its version number is outside the range a writable mount can use. This mount stays on version {served}. Check that the authority is reporting the current version.\n",
+            fixture.tree.volume.as_str()
+        ))
+    );
+}
+
+/// The existing journal path warning stands alone and leaves the load latch free.
+#[test]
+fn live_view_reports_journal_path_limit_only_once() {
+    if !crate::test_child::in_test_child(
+        "mount::tests::writable::commit_lane::view_install::binding::observer::live_view_reports_journal_path_limit_only_once",
+        |_| {},
+    ) {
+        return;
+    }
+    let reports = crate::local_report::local_capture();
+    let fixture = reporting_mount(
+        crate::SyncOptions::default().workspace_bytes,
+        crate::ViewMode::Default,
+        None,
+    );
+    let [(folders, limit), _] = past_a_journal_limit();
+    let head = publish_nested_head(&fixture.tree, &fixture.runtime, &folders);
+    let baseline = reports.len();
+    assert_eq!(
+        fixture.wait_for_view(),
+        granary_fuse::BoundaryOutcome::Served
+    );
+    let lines = reports.since(baseline);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains(&limit), "{lines:?}");
+    let mut state = fixture.state.lock().unwrap();
+    state.listed_head_override = Some(head + 1);
+    drop(state);
+    assert_eq!(
+        fixture.wait_for_view(),
+        granary_fuse::BoundaryOutcome::Served
+    );
+    let lines = reports.since(baseline);
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(
+        lines[1].contains(&format!("could not load version {}", head + 1)),
+        "{lines:?}"
+    );
+}
+
+/// A numbered load completing after a terminal view transition reserves no warning.
+#[test]
+fn live_view_reports_stop_when_a_pending_observation_outlives_the_view() {
+    use granary_fuse::MountBackend as _;
+
+    if !crate::test_child::in_test_child(
+        "mount::tests::writable::commit_lane::view_install::binding::observer::live_view_reports_stop_when_a_pending_observation_outlives_the_view",
+        |_| {},
+    ) {
+        return;
+    }
+    let reports = crate::local_report::local_capture();
+    for ending in ["serving", "close", "base mismatch", "abandon"] {
+        let fixture = reporting_mount(1_048_576, crate::ViewMode::Default, None);
+        let pause = fixture.pause_view_load(fixture.tree.seq + 3);
+        let baseline = reports.len();
+        std::thread::scope(|scope| {
+            let release = ReleaseReadOnDrop(&pause);
+            let observation = scope.spawn(|| fixture.observe_mounted_view());
+            assert!(
+                pause.wait_entered(),
+                "the observation reached the root read"
+            );
+            let (_, root_reads, _) = fixture.reads();
+            fixture
+                .with_mount(|mount| match ending {
+                    "serving" => {}
+                    "close" => mount.close_view_for_test(),
+                    "base mismatch" => {
+                        mount.set_pinned_base_for_test(fixture.tree.seq + 1);
+                        assert_eq!(
+                            mount.observe_engine_view(),
+                            Err(granary_fuse::MountError::Io)
+                        );
+                    }
+                    "abandon" => mount.abandon(),
+                    _ => unreachable!(),
+                })
+                .unwrap();
+            assert_eq!(
+                fixture.reads().1,
+                root_reads,
+                "{ending}: the root read is still paused"
+            );
+            drop(release);
+            let answer = observation.join().unwrap();
+            assert_eq!(
+                fixture.reads().1,
+                root_reads + 1,
+                "{ending}: the root read resumed"
+            );
+            assert!(
+                matches!(
+                    answer,
+                    Ok(Err(crate::CoordinationError::Refused(
+                        "ViewRootUnpublished"
+                    )))
+                ),
+                "{ending}: {answer:?}"
+            );
+        });
+        let warnings = reports.since(baseline);
+        assert_eq!(
+            warnings
+                .iter()
+                .filter(|line| line.contains("could not load version"))
+                .count(),
+            usize::from(ending == "serving"),
+            "{ending}: {warnings:?}"
+        );
+        if ending == "serving" {
+            assert!(warnings[0].contains("because its version record was missing"));
+        }
+    }
 }

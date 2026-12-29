@@ -120,6 +120,7 @@ impl ViewGate<Authority, OverlayDisk> for TestGate {
 /// hook bound to that adapter through a [`TestGate`].
 struct BoundMount {
     gate: Arc<TestGate>,
+    start_observation: crate::writable_start::StartObservation,
     /// The test's own way to the adapter state.
     handle: ViewHandle<Mount>,
     engine: Arc<CommitEngine>,
@@ -209,6 +210,7 @@ impl BoundMount {
         } = EngineMount::with_profile(Paths::new(), mounted_operation_tree(), runtime, profile);
         Self::from_engine_mount(ready, engine, runtime, faults, state, metrics, tree, paths)
     }
+    /// Wraps an attached engine in the adapter and retains its observer starter.
     #[expect(
         clippy::too_many_arguments,
         reason = "the fixture keeps the attached engine's independent test seams explicit"
@@ -251,6 +253,7 @@ impl BoundMount {
         });
         let fixture = Self {
             gate,
+            start_observation: Arc::clone(&binding.start_observation_for_test),
             handle: fs.view_handle(),
             engine,
             faults,

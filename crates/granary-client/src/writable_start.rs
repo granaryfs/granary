@@ -41,7 +41,9 @@ pub(crate) mod shared_finish;
 #[cfg(test)]
 pub(crate) use shared_finish::finish_future_sizes_for_test;
 mod sync;
-pub(crate) use sync::AdoptionWalk;
+#[cfg(test)]
+pub(crate) use sync::StartObservation;
+pub(crate) use sync::{AdoptionWalk, ReportState};
 #[cfg(test)]
 pub(crate) use sync::{
     GateAction, GateOutcome, KernelTime, Projected, ViewGate, ViewInstallError, adoption_verdict,
@@ -2552,6 +2554,8 @@ where
     mediator.start_times(std::sync::Arc::new(clock.clone()), start_time);
     // Nothing below can fail: only a start that succeeds warns.
     mediator.warn_if_tree_above_cap();
+    let report_state =
+        sync::ReportState::new(session.pre.doc.seq, input.construction_workspace_bytes);
     Ok(WritableReadiness {
         mount: WritableMount {
             session,
@@ -2560,7 +2564,7 @@ where
             owner,
             view_state: sync::MountViewState::Direct,
             initial_metadata_size,
-            report_state: std::sync::Arc::default(),
+            report_state: std::sync::Arc::new(std::sync::Mutex::new(report_state)),
             view_binding: None,
             view_boundary: None,
             sync_profile: input.sync_profile,

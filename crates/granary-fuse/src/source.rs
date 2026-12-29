@@ -338,6 +338,9 @@ pub trait ViewBoundary: Send + Sync + std::fmt::Debug {
         None
     }
 
+    /// Ends local view reporting before adapter destruction wakes pending installs.
+    fn end_reporting(&self) {}
+
     /// Whether a strict writable mount is in the unreachable state and
     /// therefore refuses new names without waiting.
     fn unconfirmed(&self) -> bool {

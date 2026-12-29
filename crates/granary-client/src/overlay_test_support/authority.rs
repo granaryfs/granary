@@ -113,13 +113,16 @@ pub(crate) struct AuthorityState {
     /// The store error a root read at each seq answers; every other seq is
     /// served.
     pub(crate) root_fault: BTreeMap<u64, RootStoreError>,
+    /// Pauses the next root read at this sequence before answering it.
+    #[cfg(test)]
+    pub(crate) next_root_pause: Option<(u64, Arc<RangeReadPause>)>,
     /// Numbered root bodies returned by `probe_root_once` in place of the published record.
     #[cfg(test)]
     pub(crate) numbered_root_override: BTreeMap<u64, Vec<u8>>,
     /// Pauses the numbered recovery probe at the specified sequence.
     #[cfg(test)]
     pub(crate) numbered_root_delay: BTreeMap<u64, std::time::Duration>,
-    /// Lists an older head while numbered roots remain available.
+    /// Overrides the listed head independently of which numbered roots exist.
     #[cfg(test)]
     pub(crate) listed_head_override: Option<u64>,
     /// The store error a head probe answers while set.
@@ -413,11 +416,24 @@ impl RootStore for Authority {
         self.state.lock().unwrap().calls[3] += 1;
         panic!("startup must not publish")
     }
+    /// Reads a numbered root, honoring the fixture's pause and faults.
     #[expect(
         clippy::unwrap_used,
         reason = "the fixture authority state is unpoisoned before a generated root read"
     )]
     async fn get_root(&self, volume: &str, seq: u64) -> Result<Option<Vec<u8>>, RootStoreError> {
+        #[cfg(test)]
+        {
+            let pause = self
+                .state
+                .lock()
+                .unwrap()
+                .next_root_pause
+                .take_if(|(target, _)| *target == seq);
+            if let Some((_, pause)) = pause {
+                pause.wait_for_release().await;
+            }
+        }
         {
             let mut state = self.state.lock().unwrap();
             state.root_reads += 1;
