@@ -9,8 +9,8 @@ use std::fmt;
 
 use granary_core::binfmt::decode_frame_header;
 use granary_core::binmap::{
-    BINMAP_FIXED_HEADER_LEN, BINMAP_INDEX_FIXED_HEADER_LEN, SHARD_ENTRY_LEN, decode_bin_table,
-    decode_binmap_index, decode_shard, validate_ordinals, validate_routing,
+    BINMAP_FIXED_HEADER_LEN, BINMAP_INDEX_FIXED_HEADER_LEN, SHARD_ENTRY_LEN, ShardEntry,
+    decode_bin_table, decode_binmap_index, decode_shard, validate_ordinals, validate_routing,
 };
 use granary_core::binstore::BinStore;
 use granary_core::encoding::DecodeError;
@@ -18,11 +18,47 @@ use granary_core::hash::{DIGEST_LEN, GRAIN_ID_BINARY_LEN, GrainId, HashAlgorithm
 use granary_core::manifest::{
     GrainRef, MANIFEST_NODE_MAX_BYTES, Step, TreeCursor, TreeSource, ValidateError,
 };
+use granary_core::root::RootDoc;
 use granary_core::rootstore::{RootStore, RootStoreError};
 
-use super::{Key, ShieldBuilder, ShieldedStore, Verification};
+use super::{Charge, FrameProofs, Key, ShieldBuilder, ShieldedStore, Verification};
+
+#[cfg(feature = "backend")]
+mod follow;
 use crate::codec::{CodecError, GrainCodec};
 use crate::crypto::{HeadError, TrustedKeys, check_head};
+#[cfg(feature = "backend")]
+use follow::FollowWalk;
+#[cfg(feature = "backend")]
+pub(super) use follow::verify_content;
+
+/// The identity, content IDs and stored bytes of an authenticated root.
+#[derive(Debug)]
+pub(super) struct SignedRoot {
+    pub(super) seq: u64,
+    pub(super) hash: GrainId,
+    pub(super) index: GrainId,
+    pub(super) manifest: GrainId,
+    #[cfg(feature = "backend")]
+    pub(super) bytes: Vec<u8>,
+}
+
+impl SignedRoot {
+    /// Binds a verified document to the exact bytes authenticated by its caller.
+    pub(super) fn new(doc: &RootDoc, bytes: Vec<u8>) -> Self {
+        let hash = GrainId::of(&bytes);
+        #[cfg(not(feature = "backend"))]
+        drop(bytes);
+        Self {
+            seq: doc.seq,
+            hash,
+            index: doc.binmap_index,
+            manifest: doc.manifest_root,
+            #[cfg(feature = "backend")]
+            bytes,
+        }
+    }
+}
 
 /// An artifact read during shield release verification.
 #[derive(Debug)]
@@ -71,6 +107,15 @@ pub enum VerificationError {
     Codec(CodecError),
     /// The next read or validation step exceeds the work limit.
     WorkExhausted,
+    /// The following check cannot reserve more memory for authenticated data.
+    #[cfg(feature = "backend")]
+    MemoryExhausted,
+    /// A read, decode or resource check failed before authentication of an object.
+    #[cfg(feature = "backend")]
+    UnauthenticatedRead,
+    /// The following check was cancelled.
+    #[cfg(feature = "backend")]
+    Interrupted,
 }
 
 impl fmt::Display for VerificationError {
@@ -88,6 +133,12 @@ impl fmt::Display for VerificationError {
             Self::Walk(e) => write!(f, "manifest: {e}"),
             Self::Codec(e) => write!(f, "codec: {e}"),
             Self::WorkExhausted => f.write_str("verification work exhausted"),
+            #[cfg(feature = "backend")]
+            Self::MemoryExhausted => f.write_str("verification memory exhausted"),
+            #[cfg(feature = "backend")]
+            Self::UnauthenticatedRead => f.write_str("object could not be read and authenticated"),
+            #[cfg(feature = "backend")]
+            Self::Interrupted => f.write_str("verification interrupted"),
         }
     }
 }
@@ -148,7 +199,7 @@ impl<B: BinStore + RootStore> ShieldBuilder<B> {
             refill_attempts,
         )
         .await
-        .map(|proof| self.finish_verified(proof))
+        .map(|(proof, _)| self.finish_verified(proof))
         .map_err(|error| match error {
             VerificationError::ArtifactRead { source, .. } => VerificationError::Store(source),
             other => other,
@@ -175,7 +226,7 @@ impl<B: BinStore + RootStore> ShieldBuilder<B> {
         max_work: u64,
         refill_attempts: u8,
     ) -> Result<ShieldedStore<B>, VerificationError> {
-        let proof = verify_release(
+        let (proof, _) = verify_release(
             &self.inner,
             volume,
             seq,
@@ -189,7 +240,7 @@ impl<B: BinStore + RootStore> ShieldBuilder<B> {
     }
 }
 
-/// Authenticates a release and returns its frame proofs after a complete walk.
+/// Returns the authenticated root and frame proofs after a complete walk.
 ///
 /// # Cancellation safety
 /// Dropping the future discards the partial walk.
@@ -201,42 +252,34 @@ pub(super) async fn verify_release<B: BinStore + RootStore>(
     expected_root: Option<GrainId>,
     max_work: u64,
     refill_attempts: u8,
-) -> Result<Verification, VerificationError> {
+) -> Result<(Verification, SignedRoot), VerificationError> {
     let bytes = store
         .get_root(volume, seq)
         .await
         .map_err(VerificationError::Store)?
         .ok_or(VerificationError::MissingRoot)?;
     let doc = check_head(&bytes, volume, seq, keys).map_err(VerificationError::Root)?;
-    let verified = GrainId::of(&bytes);
+    let root = SignedRoot::new(&doc, bytes);
     if let Some(expected) = expected_root
-        && expected != verified
+        && expected != root.hash
     {
-        return Err(VerificationError::RootHashMismatch { expected, verified });
+        return Err(VerificationError::RootHashMismatch {
+            expected,
+            verified: root.hash,
+        });
     }
-    let mut source = Source {
-        store,
-        extents: BTreeMap::new(),
-        lengths: BTreeMap::new(),
-        remaining: max_work,
-        error: None,
-    };
-    source.read_map(volume, doc.binmap_index).await?;
-    let mut cursor = TreeCursor::new(doc.manifest_root);
-    let step = cursor.resume_with(&mut source).await;
-    if let Some(error) = source.error {
-        return Err(error);
-    }
-    if let Step::Need(id) = step.map_err(VerificationError::Walk)? {
-        return Err(VerificationError::Walk(ValidateError::MissingObject { id }));
-    }
-    Ok(Verification {
-        frames: source.into_frames(),
-        release: (volume.to_owned(), seq, verified),
+    let mut source = Source::new(store, max_work);
+    source.walk(volume, root.index, root.manifest).await?;
+    let proof = Verification {
+        frames: FrameProofs::Map(source.into_frames()),
+        release: (volume.to_owned(), root.seq, root.hash),
+        #[cfg(feature = "backend")]
+        signed_root: None,
         refill_attempts,
         #[cfg(test)]
         raw: false,
-    })
+    };
+    Ok((proof, root))
 }
 
 struct Source<'a, B> {
@@ -245,6 +288,20 @@ struct Source<'a, B> {
     lengths: BTreeMap<GrainId, Option<u32>>,
     remaining: u64,
     error: Option<VerificationError>,
+    #[cfg(feature = "backend")]
+    follow: Option<FollowWalk<'a>>,
+}
+
+/// Reserves the bin decoder's temporary set of distinct digests in followed walks.
+const fn follow_bin_set_row() -> usize {
+    #[cfg(feature = "backend")]
+    {
+        follow::map_row_bytes(DIGEST_LEN)
+    }
+    #[cfg(not(feature = "backend"))]
+    {
+        0
+    }
 }
 
 fn row_steps(bytes: &[u8], header: usize, row: usize) -> u64 {
@@ -252,7 +309,20 @@ fn row_steps(bytes: &[u8], header: usize, row: usize) -> u64 {
     u64::try_from(bytes.len().saturating_sub(header) / row).unwrap_or(u64::MAX)
 }
 
-impl<B: BinStore> Source<'_, B> {
+impl<'a, B: BinStore> Source<'a, B> {
+    /// Starts a walk with empty extent and length maps.
+    fn new(store: &'a B, max_work: u64) -> Self {
+        Self {
+            store,
+            extents: BTreeMap::new(),
+            lengths: BTreeMap::new(),
+            remaining: max_work,
+            error: None,
+            #[cfg(feature = "backend")]
+            follow: None,
+        }
+    }
+
     fn spend(&mut self, steps: u64) -> Result<(), VerificationError> {
         self.remaining = self
             .remaining
@@ -266,63 +336,133 @@ impl<B: BinStore> Source<'_, B> {
         ValidateError::SourceInterrupted
     }
 
+    /// Walks authenticated release metadata and returns only a complete traversal.
+    ///
     /// # Cancellation safety
-    /// Dropping the read leaves `extents` and `lengths` untouched.
-    async fn meta(
+    /// Discard the source if cancelled during the walk.
+    async fn walk(
+        &mut self,
+        volume: &str,
+        index: GrainId,
+        manifest: GrainId,
+    ) -> Result<(), VerificationError> {
+        self.read_map(volume, index).await?;
+        #[cfg(feature = "backend")]
+        let _decode = self
+            .follow
+            .as_ref()
+            .map(FollowWalk::reserve_cursor_decode)
+            .transpose()?;
+        let mut cursor = TreeCursor::new(manifest);
+        let step = cursor.resume_with(self).await;
+        #[cfg(feature = "backend")]
+        if let Some(follow) = &mut self.follow {
+            drop(cursor);
+            follow.finish_cursor();
+        }
+        if let Some(error) = self.error.take() {
+            return Err(error);
+        }
+        if let Step::Need(id) = step.map_err(VerificationError::Walk)? {
+            return Err(VerificationError::Walk(ValidateError::MissingObject { id }));
+        }
+        Ok(())
+    }
+
+    /// Reads and decodes one binmap object.
+    ///
+    /// # Cancellation safety
+    /// Dropping the read leaves the release's maps untouched.
+    async fn meta<T>(
         &mut self,
         volume: &str,
         id: GrainId,
         header: usize,
         row: usize,
-    ) -> Result<Vec<u8>, VerificationError> {
-        self.spend(1)?;
-        let bytes = self.store.get_meta(volume, &id).await.map_err(|source| {
-            VerificationError::ArtifactRead {
+        #[cfg_attr(
+            not(feature = "backend"),
+            expect(unused_variables, reason = "following accounts for decoded rows")
+        )]
+        decoded_row: usize,
+        decode: impl FnOnce(&[u8]) -> Result<T, DecodeError>,
+    ) -> Result<(T, Option<Charge>), VerificationError> {
+        let work = self.spend(1);
+        #[cfg(feature = "backend")]
+        if self.follow.is_some() {
+            work.map_err(|_| VerificationError::UnauthenticatedRead)?;
+            return self
+                .follow_meta(
+                    id,
+                    header,
+                    row,
+                    decoded_row,
+                    decode,
+                    self.store.get_meta(volume, &id),
+                )
+                .await;
+        }
+        work?;
+        let read = self.store.get_meta(volume, &id);
+        let bytes = read
+            .await
+            .map_err(|source| VerificationError::ArtifactRead {
                 artifact: VerificationArtifact::BinmapMetadata(id),
                 source,
-            }
-        })?;
+            })?;
         self.spend(row_steps(&bytes, header, row))?;
         if GrainId::of(&bytes) != id {
             return Err(VerificationError::MetadataHashMismatch { id });
         }
-        Ok(bytes)
+        Ok((decode(&bytes).map_err(VerificationError::Metadata)?, None))
     }
 
+    /// Reads the bin table and its shards in index order.
+    ///
     /// # Cancellation safety
-    /// Discard the source if cancelled during the walk.
+    /// Discard the source if cancelled while building its map.
     async fn read_map(&mut self, volume: &str, index: GrainId) -> Result<(), VerificationError> {
-        let index = decode_binmap_index(
-            &self
-                .meta(
-                    volume,
-                    index,
-                    BINMAP_INDEX_FIXED_HEADER_LEN + GRAIN_ID_BINARY_LEN,
-                    GRAIN_ID_BINARY_LEN,
-                )
-                .await?,
-        )
-        .map_err(VerificationError::Metadata)?;
-        let bins = decode_bin_table(
-            &self
-                .meta(volume, index.bin_table, BINMAP_FIXED_HEADER_LEN, DIGEST_LEN)
-                .await?,
-        )
-        .map_err(VerificationError::Metadata)?;
+        let (index, _index_charge) = self
+            .meta(
+                volume,
+                index,
+                BINMAP_INDEX_FIXED_HEADER_LEN + GRAIN_ID_BINARY_LEN,
+                GRAIN_ID_BINARY_LEN,
+                size_of::<GrainId>(),
+                decode_binmap_index,
+            )
+            .await?;
+        let (bins, _bins_charge) = self
+            .meta(
+                volume,
+                index.bin_table,
+                BINMAP_FIXED_HEADER_LEN,
+                DIGEST_LEN,
+                DIGEST_LEN + follow_bin_set_row(),
+                decode_bin_table,
+            )
+            .await?;
         let count = u32::try_from(bins.len())
             .map_err(|_| VerificationError::Metadata(DecodeError::Invalid { what: "bin count" }))?;
         for (position, id) in index.shards.into_iter().enumerate() {
-            let shard = decode_shard(
-                &self
-                    .meta(volume, id, BINMAP_FIXED_HEADER_LEN, SHARD_ENTRY_LEN)
-                    .await?,
-            )
-            .map_err(VerificationError::Metadata)?;
+            let (shard, _shard_charge) = self
+                .meta(
+                    volume,
+                    id,
+                    BINMAP_FIXED_HEADER_LEN,
+                    SHARD_ENTRY_LEN,
+                    size_of::<ShardEntry>(),
+                    decode_shard,
+                )
+                .await?;
             validate_ordinals(&shard, count).map_err(VerificationError::Metadata)?;
             validate_routing(&shard, index.prefix_bits, position)
                 .map_err(VerificationError::Metadata)?;
             // Strict ordering within each shard and routing across shards
             // give each grain at most one binmap entry.
+            #[cfg(feature = "backend")]
+            if let Some(follow) = &mut self.follow {
+                follow.reserve_extents(shard.len())?;
+            }
             for entry in shard {
                 let digest = *usize::try_from(entry.bin_ordinal)
                     .ok()
@@ -343,9 +483,21 @@ impl<B: BinStore> Source<'_, B> {
         Ok(())
     }
 
-    // A conflict is permanent, even when the same grain is both a file
-    // grain and a structure node or a later edge repeats the first length.
-    fn record(&mut self, grain: GrainRef) {
+    /// Records a length claim, preserving conflicts across later claims.
+    #[cfg_attr(
+        not(feature = "backend"),
+        expect(
+            clippy::unnecessary_wraps,
+            reason = "only the followed walk charges new rows"
+        )
+    )]
+    fn record(&mut self, grain: GrainRef) -> Result<(), VerificationError> {
+        #[cfg(feature = "backend")]
+        if let Some(follow) = &mut self.follow
+            && !self.lengths.contains_key(&grain.id)
+        {
+            follow.reserve_length()?;
+        }
         let slot = self
             .lengths
             .entry(grain.id)
@@ -353,8 +505,10 @@ impl<B: BinStore> Source<'_, B> {
         if *slot != Some(grain.unpacked_len) {
             *slot = None;
         }
+        Ok(())
     }
 
+    /// Joins fixed-release extents with the manifest's length claims.
     fn into_frames(self) -> BTreeMap<Key, GrainRef> {
         let mut frames = BTreeMap::new();
         for (id, key) in self.extents {
@@ -386,6 +540,13 @@ impl<B: BinStore> TreeSource for Source<'_, B> {
             .get(&id)
             .copied()
             .ok_or(ValidateError::MissingObject { id })?;
+        #[cfg(feature = "backend")]
+        if self.follow.is_some() {
+            return self
+                .follow_node(id, key)
+                .await
+                .map_err(|e| self.interrupt(e));
+        }
         let frame = self
             .store
             .get_bin_range(&key.digest, key.offset, key.len)
@@ -417,21 +578,31 @@ impl<B: BinStore> TreeSource for Source<'_, B> {
         self.record(GrainRef {
             id,
             unpacked_len: header.unpacked_len,
-        });
+        })
+        .map_err(|e| self.interrupt(e))?;
         Ok(decoded)
     }
 
     async fn charge(&mut self, steps: u64) -> Result<(), ValidateError> {
-        self.spend(steps).map_err(|e| self.interrupt(e))
+        self.spend(steps).map_err(|e| self.interrupt(e))?;
+        #[cfg(feature = "backend")]
+        if let Some(follow) = &mut self.follow {
+            follow.reserve_steps(steps).map_err(|e| self.interrupt(e))?;
+        }
+        Ok(())
     }
 
     async fn file_ref(&mut self, grain: GrainRef) -> Result<(), ValidateError> {
-        self.charge(1).await?;
+        // Checking this reference only grows the source's claim map.
+        self.spend(1).map_err(|e| self.interrupt(e))?;
+        #[cfg(feature = "backend")]
+        if let Some(follow) = &self.follow {
+            follow.check().map_err(|e| self.interrupt(e))?;
+        }
         if !self.extents.contains_key(&grain.id) {
             return Err(ValidateError::MissingObject { id: grain.id });
         }
-        self.record(grain);
-        Ok(())
+        self.record(grain).map_err(|e| self.interrupt(e))
     }
 }
 

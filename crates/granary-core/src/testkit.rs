@@ -12,6 +12,12 @@ use std::future::Future;
 
 use crate::hash::GrainId;
 
+#[cfg(feature = "test-root-decodes")]
+thread_local! {
+    /// Counts calls to the root decoder on the current thread.
+    pub static ROOT_DECODE_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Poll a future to completion without an executor. For a fake whose
 /// futures are `ready`-shaped (no body ever truly awaits), one poll
 /// always finishes them; a `Pending` here means the fake grew a real

@@ -30,7 +30,7 @@ thread_local! {
 const SHARED: &[u8] = b"shared";
 const OLD: &[u8] = b"before";
 const NEW: &[u8] = b"after!";
-const VOLUME: &str = "test";
+pub(super) const VOLUME: &str = "test";
 
 fn reference(grain: &[u8]) -> GrainRef {
     GrainRef {
@@ -57,15 +57,15 @@ fn node(content: &[u8], conflict: bool) -> Vec<u8> {
     .unwrap_or_else(|e| panic!("{e}"))
 }
 
-struct Release {
-    origin: Origin,
-    keys: TrustedKeys,
+pub(super) struct Release {
+    pub(super) origin: Origin,
+    pub(super) keys: TrustedKeys,
     seq: u64,
     root: GrainId,
     shared: Key,
     old: Key,
     new: Key,
-    node: Key,
+    pub(super) node: Key,
 }
 
 impl Release {
@@ -99,7 +99,7 @@ impl Release {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Layout {
+pub(super) enum Layout {
     Normal,
     Conflict,
     Duplicate,
@@ -112,7 +112,7 @@ enum Layout {
 
 // Both releases use the same bin. Only the signed manifest selects
 // which of the two file versions the shield may share.
-fn release(seq: u64, layout: Layout) -> Release {
+pub(super) fn release(seq: u64, layout: Layout) -> Release {
     release_with_parent(seq, layout, (seq > 1).then(|| GrainId::of(b"parent")))
 }
 
@@ -799,3 +799,6 @@ fn check_frame_accepts_exactly_the_named_grain() -> Result<(), CodecError> {
     assert!(!check_frame(expected, &joined)?);
     Ok(())
 }
+
+#[cfg(feature = "backend")]
+mod following;

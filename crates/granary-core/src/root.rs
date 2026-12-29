@@ -688,6 +688,8 @@ pub fn signed_prefix(bytes: &[u8]) -> Result<&[u8], DecodeError> {
 /// # Errors
 /// The [`DecodeError`] naming the violated rule.
 pub fn decode_root(bytes: &[u8]) -> Result<RootDoc, DecodeError> {
+    #[cfg(feature = "test-root-decodes")]
+    crate::testkit::ROOT_DECODE_COUNT.with(|count| count.set(count.get().saturating_add(1)));
     let (h, mut c) = decode_header(bytes)?;
     let sig_count = c.u8()?;
     if sig_count == 0 {
@@ -869,14 +871,24 @@ pub fn check_link(
     volume: &str,
     prev: u64,
 ) -> Result<RootDoc, LinkError> {
-    let expected = GrainId::of(bytes);
+    check_parent(parent, GrainId::of(bytes))?;
+    decode_expected(bytes, volume, prev).map_err(LinkError::Identity)
+}
+
+/// Checks that a child names the id of the exact stored ancestor bytes.
+///
+/// The caller supplies that id and checks the ancestor's volume and sequence.
+///
+/// # Errors
+/// [`LinkError::ParentMismatch`] if the named parent differs or is absent.
+pub fn check_parent(parent: Option<GrainId>, expected: GrainId) -> Result<(), LinkError> {
     if parent != Some(expected) {
         return Err(LinkError::ParentMismatch {
             expected,
             found: parent,
         });
     }
-    decode_expected(bytes, volume, prev).map_err(LinkError::Identity)
+    Ok(())
 }
 
 #[cfg(test)]

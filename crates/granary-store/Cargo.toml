@@ -28,14 +28,15 @@ granary-core = { path = "../granary-core" }
 zstd = { workspace = true, optional = true }
 aws-lc-rs = { workspace = true, optional = true }
 object_store = { workspace = true, optional = true }
-# The conditional-write probe uses deadlines on the caller's runtime.
-tokio = { workspace = true, optional = true, features = ["time"] }
+# The conditional-write probe uses time. Release checks also use sync and the workspace's rt feature.
+tokio = { workspace = true, optional = true, features = ["time", "sync"] }
 # `http_client`: object_store builds its reqwest client with reqwest's default
 # redirect policy and has no switch for it, so this crate builds the client.
 # The features are the ones object_store itself enables.
 reqwest = { workspace = true, optional = true, features = ["rustls", "http2"] }
 
 [dev-dependencies]
+granary-core = { path = "../granary-core", features = ["test-root-decodes"] }
 # The tests create their own runtime and coordinate requests with barriers.
 tokio = { workspace = true, features = ["sync", "test-util"] }
 # The bounded-read tests need a DISHONEST backend, which means fabricating
