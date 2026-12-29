@@ -214,7 +214,7 @@ pub(crate) fn load_or_create_key_with_identity(
     if created {
         let hex = crate::publication_report::hex(loaded.key.public_key());
         let message = format!(
-            "generated publishing key: {hex}\n  seed  {} (0600 — this is the private key)\n  pub   {}\n",
+            "generated publishing key: ed25519:{hex}\n  seed  {} (0600 — this is the private key)\n  pub   {}\n",
             paths.seed().display(),
             paths.public().display()
         );

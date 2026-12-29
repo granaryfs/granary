@@ -29,12 +29,12 @@
 # ever reaching the degraded path this script exists to demonstrate.
 #
 # The publishing key-seed DOES persist across runs, deliberately: `gran
-# publish`'s `load_or_create_key` prints the raw public key hex to STDOUT
-# only on first generation, so a second run against an existing seed
-# file would have nothing to scrape even if this script still tried —
-# which is exactly why the `--root-key` hex below is read back off the
-# `.pub` sidecar's raw bytes, never off `gran publish`'s stdout — see
-# the note at the read site below.
+# publish` prints the public key, as `ed25519:` and its hex, to STDOUT only
+# on first generation, so a second run against an existing seed file would
+# have nothing to scrape even if this script still tried — which is exactly
+# why the `--root-key` hex below is read back off the `.pub` sidecar's raw
+# bytes, never off `gran publish`'s stdout — see the note at the read site
+# below.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -166,9 +166,9 @@ if [ ! -f "${KEY_SEED}.pub" ]; then
   exit 1
 fi
 # The raw 32 public-key bytes come off the `.pub` sidecar, hex
-# encoded — NEVER scraped from `gran publish`'s stdout (which prints the
-# hex only on FIRST key generation, so a re-run against an existing
-# key-seed file would scrape nothing).
+# encoded — NEVER scraped from `gran publish`'s stdout (which prints
+# `ed25519:` and the hex only on FIRST key generation, so a re-run
+# against an existing key-seed file would scrape nothing).
 # `command -v` gates the choice, so `set -e` never aborts on a missing
 # `xxd` before the POSIX `od` fallback is even reached —
 # the fallback was unreachable when it hung off a post-hoc length check

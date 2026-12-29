@@ -192,6 +192,7 @@ def check_mount(engine, image, server, pin, root_key):
 
 
 def check_server(engine, image, fuse):
+    """Publish and read a signed sample through the image's server, then drain it."""
     with TemporaryDirectory(prefix='granary-container-smoke-') as temp:
         tls = Path(temp) / 'tls'
         tls.mkdir()
@@ -212,11 +213,11 @@ def check_server(engine, image, fuse):
             run(engine, 'start', name)
             wait_for_listener(engine, name)
             publication = run(engine, 'exec', name, 'sh', '-ec', PUBLISH, 'sh', ENDPOINT, pin)
-            key = re.search(rb'^generated publishing key: ([0-9a-f]{64})$',
+            key = re.search(rb'^generated publishing key: (ed25519:[0-9a-f]{64})$',
                             publication.stdout + publication.stderr, re.MULTILINE)
             if key is None:
                 raise ValueError('sample publish did not report its public key')
-            root_key = 'ed25519:' + key[1].decode('ascii')
+            root_key = key[1].decode('ascii')
             fetched = run(engine, 'exec', name, 'gran', 'cat', 'example', 'hello',
                           '--endpoint', ENDPOINT, '--pin', pin, '--root-key', root_key).stdout
             if fetched != SAMPLE:

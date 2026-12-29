@@ -247,7 +247,7 @@ publish() {
         { cat "$work/publish.log" >&2; exit 1; }
 }
 publish
-key=$(sed -n 's/^generated publishing key: \([0-9a-f]\{64\}\)$/\1/p' "$work/publish.log")
+key=$(sed -n 's/^generated publishing key: \(ed25519:[0-9a-f]\{64\}\)$/\1/p' "$work/publish.log")
 
 mkdir "$view" "$work/cache"
 # Mounts the volume, waits until it is in the mount table and reports how long
@@ -261,7 +261,7 @@ start_mount() {
     # mount keeps the default startup prefetch the profile measures.
     env -u GRANARY_LOG_FILE -u GRANARY_LOG_CONFIG -u GRANARY_NO_MANIFEST_PREFETCH "$gran" --log-format text \
         --log-filter warn,granary_client::event=info mount example "$view" --endpoint "$endpoint" --pin "$pin" \
-        --root-key "ed25519:$key" --cache-dir "$work/cache" --foreground > "$work/mount.log" 2>&1 &
+        --root-key "$key" --cache-dir "$work/cache" --foreground > "$work/mount.log" 2>&1 &
     mount_pid=$!
     for _ in $(seq 300); do
         mount_options "$view" > "$work/options" && break

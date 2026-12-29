@@ -92,11 +92,12 @@ exec sleep 60
 class DemoShutdown(unittest.TestCase):
     def run_demo(self, exit_after, server_script="ready\n", *, readback_status=0, removal_status=0,
                  stderr="read"):
+        """Run the demo with stand-in commands and check what its shutdown leaves behind."""
         with TemporaryDirectory() as directory:
             commands = {
                 "openssl": ":\n",
                 "timeout": r"""case "$4" in
-    publish) printf 'generated publishing key: %064d\n' 0 ;;
+    publish) printf 'generated publishing key: ed25519:%064d\n' 0 ;;
     *)
         printf '%s\n' "${HOME%/home}" > "$TMPDIR/demo-work"
         if [ "$GRANARY_SELFTEST_DEMO_READBACK_STATUS" -ne 0 ]; then
