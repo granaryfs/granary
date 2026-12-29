@@ -2120,34 +2120,51 @@ disk and the kernel log.
 
 ## What blocks a mount
 
-The Linux mount daemon normally runs four workers for a read-only mount. A
-writable mount or a read-only mount using the touching-range benchmark runs one
-worker. On an ordinary read-only mount:
+The Linux mount daemon normally runs four FUSE workers and eight download
+workers for a read-only mount. A writable mount or a read-only mount using the
+touching-range benchmark serves requests on one FUSE worker. On an ordinary
+read-only mount:
 
 - **The adapter state.** Lookups, attributes, listings and opens use this state.
-  A read releases it before fetching. A worker that is free can answer `ls` or
-  `stat` while a read waits for the server.
+  A read releases it before checking the content cache. A FUSE worker answers
+  a local cache hit and queues a miss with its reply.
 - **The content cache.** Reads take turns probing and updating the local caches.
   A download releases the cache lock during the store request and grain
   verification. Other workers can serve cached reads or download different
-  grains. Reads that need the same grain from the same range and expect the same
-  length share one download. Each waiting read still occupies a worker.
+  grains. On its first turn, a read that needs a grain already being downloaded
+  parks without a worker. When the download ends, the read goes to the back of
+  the queue. Waiting reads hold no file data. A failed download gives the
+  waiting read an I/O error. After a successful download, the resumed read
+  checks the caches again. It downloads any missing grain or waits for an
+  active download on its worker and uses that result directly.
 
-Four reads waiting on slow downloads can occupy every worker, even if some
-share a request. Cached reads, lookups and listings then wait for a worker.
+The queue serves waiting reads in arrival order and has no separate length
+limit. If all eight download workers are busy, new cache misses wait in the
+queue. Cached reads, lookups and listings can still use the FUSE workers.
 Local disk operations, including cache journal compaction, hold the cache lock
 and can delay other reads. A free worker can still consult the file tree. A
 support bundle can report the cache as `timed-out` while a local operation holds
 the lock. Take it again when the mount is quiet.
 
 When a stop signal or `gran umount` reaches the daemon, it signals pending
-read-only fetches to stop before trying to unmount. A synchronous cache operation
-can finish before its fetch observes the stop. If a FUSE request callback panics,
-it signals read-only fetches to stop while the worker unwinds. The daemon tries
-to unmount and leaves the cache's unclean-close marker, if this mount wrote one.
-The daemon logs the warning `client.mount.worker_panic`, which a log filter for
-errors only leaves out. A read-only mount exits 1; a writable mount that is
-already stopping can report its own exit code.
+read-only fetches to stop before trying to unmount and attempts to reply to
+waiting reads with an I/O error. A separate thread started with the download
+workers makes those reply attempts. The kernel can disconnect before a reply
+reaches its caller. A synchronous cache operation can finish before its fetch
+observes the stop.
+
+A recorded panic in a FUSE callback, download or stop reply stops read-only
+fetches and logs the warning `client.mount.worker_panic` when warnings are
+enabled. The daemon tries to unmount and leaves the cache's unclean-close
+marker if this mount wrote one. A read-only mount exits 1 after a worker panic.
+A writable mount that is already stopping can report its own exit code.
+
+When the adapter enters `destroy`, it can tell the daemon to end its unmount
+grace before draining reads or closing the cache. The mount can still be
+listed. If the five-second drain deadline expires, the daemon abandons the
+cache and leaves any existing unclean-close marker. For a read-only mount
+with a clean kernel session end, a drain timeout yields exit 3 if no worker
+panic was recorded. A recorded worker panic takes precedence and yields exit 1.
 
 When a program uses the library directly, shutdown signals reads to stop and
 uses a one-second budget to wait for downloads to retire and for the cache lock.

@@ -24,7 +24,7 @@
 //! `NoPinsRemedy::MountHasNoSecondRoute`.
 //! In the crate root, `cmd_mount_gran` forwards to `cmd_mount_gran_with_support`.
 //! That dispatch writes the `mount.gran` usage diagnostic on parse failure.
-// @file-disposition-lines: 6041
+// @file-disposition-lines: 6078
 // @file-disposition: SPLIT — The kernel's mount table is a second subject and lives in attach/mount_table.rs, whose one production reach back into this file is MountPreflightError. WHAT REMAINS THE SUBJECT HERE is the attachment LIFECYCLE — parsing, preflight, attachment, shutdown and detachment, whose ORDERING decides whether an attachment is stranded, an unrelated filesystem is detached, or shutdown is misreported. The mount_table child holds the OBSERVATION and this file holds the POLICY: TargetRows reports what the kernel's rows say, and umount_preflight_verdict and umount_postcheck_verdict decide what that permits, deliberately disagreeing about AllGran. The stop_signals child owns SIGHUP, SIGINT and SIGTERM from the start of the command, says which coordinator gets them, and lets a SIGINT or SIGTERM end a wait for a mount helper that hangs. The control child owns endpoint custody, the saved record of every mount, authenticated wire exchange and bounded result delivery. The dead_mount child owns the evidence on which gran umount removes a mount by name whose serving process has ended. The boot child owns the directories of a mount that a service starts from its card, and the command that makes them. The status child owns what gran status can find out about the mounts of this machine without touching a mountpoint. This file owns control startup, coordinator ordering, outcome classification and command policy. The evidence functions live in the children and their callers, which fix the ordering, stay in this file. check-file-dispositions.sh reads this directive at EVERY size, and the line-count assertion above is the half it can check; the subject sentences here are maintained by hand, because whether they are true is not a machine question.
 
 use std::borrow::Cow;
@@ -1854,8 +1854,8 @@ pub(crate) fn mount_exit_code(outcome: MountOutcome) -> ExitCode {
 ///   alone**. The session thread's guard sends it on a panic too.
 /// - `Signal(name)`: the signal thread took a SIGINT or SIGTERM; it sends one
 ///   per delivery. `name` is `"SIGINT"` or `"SIGTERM"`.
-/// - `Teardown`: the kernel session has ended and `destroy` is running; the
-///   first statement of the daemon backend's shutdown sends it.
+/// - `Teardown`: the adapter entered `destroy`. The daemon backend sends it
+///   from `begin_teardown` before the read drain and cache close.
 /// - `Outcome(report)`: a pre-unmount shutdown thread answered; each such thread
 ///   sends exactly one (`OutcomeGuard`).
 /// - `ControlUmount`: an authenticated owner requested shutdown; the control
@@ -1880,8 +1880,8 @@ pub(crate) fn mount_exit_code(outcome: MountOutcome) -> ExitCode {
 )]
 enum Exit {
     SessionEnded,
-    /// A callback panicked. The other workers may still be serving, so the
-    /// coordinator unmounts instead of waiting for `run` to notice.
+    /// A mount worker panicked. The coordinator unmounts while other workers
+    /// may still be serving.
     WorkerPanicked,
     Signal(&'static str),
     /// SIGHUP: a stop request that never cuts a running shutdown.
@@ -1898,10 +1898,9 @@ enum Exit {
 }
 
 /// How long a daemon waits, after its unmount, for the kernel to begin
-/// tearing its session down. Once [`Exit::Teardown`] has arrived the wait is
-/// for `destroy` itself, whose cache close may compact, and has no bound of
-/// the daemon's own; a further signal, or the service manager's stop
-/// timeout, ends it.
+/// tearing its session down. [`Exit::Teardown`] arrives before the bounded
+/// read drain and the cache close. The cache close may compact, so a further
+/// signal or the service manager's stop timeout bounds that wait.
 #[cfg_attr(
     not(target_os = "linux"),
     expect(
@@ -1947,7 +1946,7 @@ enum SessionVerdict {
     Refused,
     /// The session thread was joined, and its end classified.
     Joined(granary_fuse::SessionEnd),
-    /// The session thread or a FUSE request callback panicked.
+    /// The session thread or a mount worker panicked.
     Panicked,
     /// The daemon stopped waiting without joining it, with whether the mount
     /// was still in the table then.
@@ -2129,7 +2128,7 @@ fn report_control_error(kind: std::io::ErrorKind, fatal: bool) {
 /// the clean end the classifier names, recorded at debug level; a clean
 /// event-loop end with the mount gone emits nothing; every other verdict is
 /// warned about. A daemon that did not join reports both the mount table
-/// and fusectl observations. A recorded callback panic is reported even
+/// and fusectl observations. A recorded worker panic is reported even
 /// if the session could not be joined.
 #[cfg_attr(
     not(any(test, target_os = "linux")),
@@ -2426,8 +2425,9 @@ struct EngineStop<S, X> {
 /// unmount; `destroy` then runs the sequence on the session-end path, and
 /// its outcome is read from the handle after the join. A `SessionEnded`
 /// goes through the same path checks, even after an external unmount.
-/// A `WorkerPanicked` starts no engine either and unmounts, which is what
-/// makes the remaining workers leave and `run` return its error.
+/// A `WorkerPanicked` starts no engine either and unmounts, which makes the
+/// remaining workers leave. The recorded panic decides the exit even when
+/// `run` returns without an error.
 ///
 /// **Stopping.** Every later `Signal` calls `expire` to request a cut.
 /// Controls only subscribe, a `Hangup` is ignored, and `Teardown` and `SessionEnded` are noted.
@@ -2447,10 +2447,10 @@ struct EngineStop<S, X> {
 /// **Draining.** So the join waits for `SessionEnded` on the channel, never
 /// blindly: a join that follows one returns as soon as the session thread's
 /// closure ends. Before `Teardown` an absolute `grace` deadline on `now` covers
-/// only the kernel's teardown after an unmount with nothing held; when it
+/// the wait for `destroy` after an unmount with nothing held. When it
 /// runs out the daemon exits without the join, and the process exit closes
-/// `/dev/fuse`. Once `Teardown` has arrived the wait is for `destroy`,
-/// whose cache close is not the daemon's to cut. A SIGTERM or SIGINT while
+/// `/dev/fuse`. Once `Teardown` has arrived the wait covers the adapter's read
+/// drain and cache close. A SIGTERM or SIGINT while
 /// draining ends the wait, except where an engine's sequence may still be running
 /// in `destroy` (no report yet): it is expired instead, and the wait goes on
 /// after `Teardown` until session end or a further signal.
@@ -2515,8 +2515,8 @@ where
     // Serving: no shutdown thread runs yet, so no outcome can arrive.
     let arm = loop {
         match rx.recv().unwrap_or(Exit::SessionEnded) {
-            // The kernel ended the mount. The backend shuts down on its own now,
-            // which can take long, while the mount can still be listed.
+            // The adapter entered destroy. Draining reads and closing the cache
+            // can take time, and the mount can still be listed.
             Exit::Teardown => {
                 ending();
                 teardown = true;
@@ -3896,6 +3896,10 @@ fn read_only_mount_attempt(
             Some((cache_dir, margs.cache_size)),
             session.watch(std::sync::Arc::new(WallClock)),
         );
+        let reads = DaemonReads {
+            stop: std::sync::Arc::new(read_stop),
+            content: session.clone_read_content(),
+        };
         Ok(run_fuse_daemon::<MountSession<HttpStore>>(
             session,
             snapshot,
@@ -3910,7 +3914,7 @@ fn read_only_mount_attempt(
             None,
             || {},
             None,
-            Some(read_stop),
+            Some(reads),
             support,
             export,
             DaemonControl {
@@ -5184,12 +5188,8 @@ fn detach_umount_linux(mountpoint: &Path, real: &Path) -> MountOutcome {
 // the store/cache/session/snapshot construction) in the ungated,
 // testable region above.
 
-/// The "shared exit slot" `granary_fuse::MountBackend::shutdown`'s own
-/// doc requires: `Filesystem::destroy`
-/// calls `inner.backend.shutdown()` and DISCARDS the `Result` (that
-/// method returns `()`, and `granary-fuse` depends on neither `tracing`
-/// nor this slot). This wrapper is what lets the failure reach `main`
-/// anyway.
+/// Shares the cache close result with `main` because `Filesystem::destroy`
+/// returns `()`.
 ///
 /// `GrainFetch` delegates straight to the [`MountSession`] this type
 /// owns; `MountBackend::shutdown` calls the SAME inner method, then
@@ -5200,16 +5200,16 @@ fn detach_umount_linux(mountpoint: &Path, real: &Path) -> MountOutcome {
 /// **Why the write is visible to `main`'s later read.**
 /// After a session with no worker panic, `Filesystem::destroy` runs on the
 /// session's own OS thread, inside `Session::run`, before `run` returns
-/// (after a panic nothing is written: see `abandon`); after a join, `main` reads
+/// (the read pool timeout also writes a failure); after a join, `main` reads
 /// `cache_close` only once `session_thread.join()` has returned. A
 /// `JoinHandle::join` happens-after everything the joined thread did before
 /// exiting, so the write below is ordered before the read. A daemon that
 /// stopped waiting reads the slot without a join, under the same `Mutex`,
 /// and may find it empty.
 ///
-/// `exit` tells the coordinator that the kernel session has ended and
-/// `destroy` is running, which lifts its grace: the cache close that
-/// follows may take longer than the kernel's teardown.
+/// `exit` tells the coordinator when the adapter enters `destroy`,
+/// including if fuser drops it after a session error. This ends the
+/// coordinator's unmount grace so the read drain and cache close can run.
 #[cfg(any(test, target_os = "linux"))]
 struct DaemonBackend<B> {
     session: B,
@@ -5394,22 +5394,26 @@ impl<B: granary_fuse::MountBackend> granary_fuse::MountBackend for DaemonBackend
     fn content(&mut self) -> Option<Box<dyn granary_vfs::GrainFetch>> {
         self.session.content()
     }
-    fn shutdown(&mut self) -> Result<(), String> {
+    fn begin_teardown(&mut self) {
         let _ = self.exit.send(Exit::Teardown);
+    }
+
+    fn shutdown(&mut self) -> Result<(), String> {
         let result = granary_fuse::MountBackend::shutdown(&mut self.session);
         write_cache_close_slot(&self.cache_close, result.clone());
         result
     }
 
+    fn read_pool_drain_timed_out(&mut self) {
+        write_cache_close_slot(&self.cache_close, Err("mount read drain timed out".into()));
+        self.session.read_pool_drain_timed_out();
+    }
+
     fn abandon(&mut self) {
         granary_fuse::MountBackend::abandon(&mut self.session);
-        // Nothing goes into `cache_close`: a crash was detected, so
-        // there is no close outcome to report, and `None` in that slot
-        // already means "destroy reported none", which is the truth
-        // here. The exit code does not depend on it: a worker panic is a
-        // failed session in `mount_shutdown_outcome`, joined or not. It
-        // must not, because `run` can return before the last worker drops
-        // the adapter and calls this.
+        // This path attempts no cache close. The daemon reports a recorded
+        // worker panic through the session verdict even if `destroy` has
+        // yet to run.
     }
 }
 
@@ -5518,6 +5522,13 @@ fn left_mount_diagnostic(target: &Path) -> String {
     )
 }
 
+/// Stop signal and optional pooled content for the read-only daemon.
+#[cfg(target_os = "linux")]
+struct DaemonReads {
+    stop: std::sync::Arc<tokio::sync::watch::Sender<bool>>,
+    content: Option<Box<dyn granary_fuse::ReadContent>>,
+}
+
 /// The daemon body proper: build the channel and the adapter, point the
 /// stop signals at the channel (`signals`; production passes
 /// [`stop_signals::arm`]) before ever mounting, take the unmounter
@@ -5559,7 +5570,7 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
     bind: Option<BindView<B>>,
     start_report: impl FnOnce() + Send + 'static,
     stop: Option<DaemonStopping<'_>>,
-    read_stop: Option<tokio::sync::watch::Sender<bool>>,
+    mut read_resources: Option<DaemonReads>,
     support: Option<SupportOwners>,
     metrics: Option<granary_net::metrics_listener::Listener>,
     served: DaemonControl,
@@ -5614,11 +5625,12 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
     // This cannot go through `DaemonBackend`'s own sender: the panicking
     // fetch holds or has poisoned the locks in front of it.
     let worker_panicked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let read_stop = read_stop.map(std::sync::Arc::new);
     fs.on_worker_panic(Box::new({
         let (tx, panicked) = (tx.clone(), std::sync::Arc::clone(&worker_panicked));
         // Keep the sender owned by the daemon so an unwind closes the channel.
-        let read_stop = read_stop.as_ref().map(std::sync::Arc::downgrade);
+        let read_stop = read_resources
+            .as_ref()
+            .map(|reads| std::sync::Arc::downgrade(&reads.stop));
         move || {
             panicked.store(true, std::sync::atomic::Ordering::Release);
             // fuser can unmount as soon as it joins this worker.
@@ -5628,6 +5640,29 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
             let _ = tx.send(Exit::WorkerPanicked);
         }
     }));
+    let stop_reads = if let Some(reads) = &mut read_resources
+        && let Some(content) = reads.content.take()
+    {
+        let stop = std::sync::Arc::downgrade(&reads.stop);
+        match fs.start_read_pool(
+            content,
+            Box::new(move || {
+                if let Some(stop) = stop.upgrade() {
+                    stop.send_replace(true);
+                }
+            }),
+        ) {
+            Ok(stop) => Some(stop),
+            Err(error) => {
+                crate::terminal::write_line(format_args!(
+                    "gran mount: cannot start download workers: {error}"
+                ));
+                return MountOutcome::RuntimeFailure;
+            }
+        }
+    } else {
+        None
+    };
     // Arm the mount and print the grepped banner BEFORE
     // `fuser::Session::new` below ever takes `fs` — a feature build
     // with no `--breakage` never reaches this function at all (the
@@ -5771,7 +5806,7 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
     // This shares fuser's mount slot. Session::run also takes it on drop,
     // including on error or unwind, before SessionEnded reaches us. A
     // callback panic signals read stop before that worker exits. When all
-    // workers return normally, no callback is still fetching. fuser offers
+    // workers return normally, destroy has drained the pool or abandoned it. fuser offers
     // no hook for checking the path on its own unmount route.
     let mut unmounter = fuser_session.unmount_callable();
     // Captured now, while the mount is fresh at the resolved path and before
@@ -5921,8 +5956,10 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
         || {
             // Wake reads before the coordinator checks or removes the
             // mount, even if it was notified that the session already ended.
-            if let Some(stop) = &read_stop {
-                stop.send_replace(true);
+            if let Some(stop) = &stop_reads {
+                stop();
+            } else if let Some(reads) = &read_resources {
+                reads.stop.send_replace(true);
             }
             check()
         },

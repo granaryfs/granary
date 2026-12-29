@@ -312,14 +312,30 @@ impl<B: MountBackend> MountBackend for SharedBackend<B> {
         }
     }
 
-    /// Refuses later fetches and abandons the backend even after poison.
+    fn begin_teardown(&mut self) {
+        if let Ok(mut backend) = self.lock() {
+            backend.begin_teardown();
+        }
+    }
+
+    fn read_pool_drain_timed_out(&mut self) {
+        self.abandon_with(B::read_pool_drain_timed_out);
+    }
+
     fn abandon(&mut self) {
+        self.abandon_with(B::abandon);
+    }
+}
+
+impl<B: crate::MountBackend> SharedBackend<B> {
+    /// Refuses later fetches and abandons the backend even after poison.
+    fn abandon_with(&self, abandon: impl FnOnce(&mut B)) {
         let mut backend = self
             .0
             .backend
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.0.closed.store(true, Ordering::Relaxed);
-        backend.abandon();
+        abandon(&mut backend);
     }
 }

@@ -284,6 +284,11 @@ pub(super) fn probe_mount_reads(
             !probe.expected_touching,
             "a read-only session lends a content handle only with parallel workers"
         );
+        assert_eq!(
+            session.clone_read_content().is_some(),
+            !probe.expected_touching,
+            "the touching-range benchmark must not start the download pool"
+        );
         assert!(matches!(
             session.bundle_cache(),
             Ok(BundleCache::Writer { quota_bytes, .. }) if quota_bytes == probe.expected_cache_bytes
@@ -6004,6 +6009,8 @@ struct LiveBackend {
     close_gate: Option<PathBuf>,
     #[cfg(target_os = "linux")]
     read_probe: Option<Arc<daemon_linux::ReadProbe>>,
+    /// Optional real cache for lifecycle tests that check its crash marker.
+    cache: Option<Cache>,
     /// Each `shutdown` and `abandon`, in order.
     endings: std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>,
 }
@@ -6364,6 +6371,9 @@ impl granary_fuse::MountBackend for LiveBackend {
     /// Simulates a cache close that takes time or waits for the fixture.
     fn shutdown(&mut self) -> Result<(), String> {
         self.endings.lock().unwrap().push("shutdown");
+        if let Some(cache) = self.cache.take() {
+            Cache::close(cache).map_err(|error| error.to_string())?;
+        }
         #[cfg(target_os = "linux")]
         if let Some(directory) = &self.close_gate {
             std::fs::write(directory.join("closing"), b"").unwrap();
@@ -6381,6 +6391,9 @@ impl granary_fuse::MountBackend for LiveBackend {
     }
     fn abandon(&mut self) {
         self.endings.lock().unwrap().push("abandon");
+        if let Some(cache) = self.cache.take() {
+            cache.abandon();
+        }
     }
 }
 #[test]
@@ -6498,6 +6511,56 @@ fn daemon_view_binding_reaches_the_session_and_keeps_shutdown_reporting() {
     assert_eq!(
         (installed, seen, cache_close.lock().unwrap().clone()),
         (true, Some(Ok(9)), Some(Ok(())))
+    );
+}
+
+/// A drain failure leaves the cache guard and an observed panic takes exit precedence.
+#[test]
+fn read_pool_drain_timeout_is_a_failed_mount_end() {
+    use granary_fuse::MountBackend as _;
+
+    let scratch = MountScratchDir::new();
+    let origin = cache_origin("https://example.com", &[], None);
+    let cache = Cache::open(&scratch.0, CacheSize::default().bytes(), &origin).unwrap();
+    let (exit, notices) = std::sync::mpsc::channel();
+    let mut backend = DaemonBackend {
+        session: LiveBackend {
+            cache: Some(cache),
+            ..LiveBackend::default()
+        },
+        cache_close: Arc::default(),
+        exit,
+    };
+    backend.begin_teardown();
+    assert!(matches!(notices.try_recv(), Ok(Exit::Teardown)));
+    backend.read_pool_drain_timed_out();
+    assert_eq!(*backend.session.endings.lock().unwrap(), ["abandon"]);
+    assert!(scratch.0.join("guard").exists());
+    assert_eq!(
+        mount_shutdown_outcome(
+            None,
+            false,
+            &SessionVerdict::Joined(granary_fuse::SessionEnd::Clean),
+            read_cache_close_slot(&backend.cache_close),
+        ),
+        MountOutcome::CacheCloseFailed
+    );
+    let (session, records) = emitted_records(|| {
+        session_verdict(false, true, Ok(()), Some(Ok(Ok(()))), || Ok(false), || None)
+    });
+    assert_eq!(
+        mount_shutdown_outcome(
+            None,
+            false,
+            &session,
+            read_cache_close_slot(&backend.cache_close),
+        ),
+        MountOutcome::RuntimeFailure
+    );
+    assert!(
+        records
+            .iter()
+            .any(|line| line.contains("gran mount: a mount worker panicked"))
     );
 }
 

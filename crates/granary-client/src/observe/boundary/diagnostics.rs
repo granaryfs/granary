@@ -121,7 +121,7 @@ use crate::observe::{FuseConnection, MountFetchCounters, MountListing, MountRamC
 
 const SESSION_DID_NOT_END_MESSAGE: &str =
     "gran mount: stopped waiting for the FUSE session to end after its unmount";
-const WORKER_PANIC_MESSAGE: &str = "gran mount: a FUSE worker panicked";
+const WORKER_PANIC_MESSAGE: &str = "gran mount: a mount worker panicked";
 const JOURNAL_BUFFER_DROPPED_MESSAGE: &str = "cache journal buffer dropped after sustained free-space refusal. The on-disk index may be incomplete. A writer can adopt unlisted objects on verified hits after reopen.";
 const OBJECT_TOO_LARGE_TO_INDEX_MESSAGE: &str =
     "cache insert refused an object whose size exceeds the index format limit";
@@ -1678,7 +1678,7 @@ impl OperatorDiagnostic {
             inner: Diagnostic::GranMountTheFuseSessionThreadPanicked,
         }
     }
-    /// Reports an unwinding FUSE request callback.
+    /// Reports a panic in a callback, download or stop reply.
     #[must_use]
     pub fn mount_worker_panic() -> Self {
         Self {

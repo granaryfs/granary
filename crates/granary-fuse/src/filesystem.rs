@@ -89,7 +89,7 @@ const ENTRY_TTL: Duration = Duration::from_mins(1);
 /// and CI denies warnings.
 #[derive(Debug)]
 pub struct GranaryFs<B: MountBackend> {
-    snapshot: Snapshot,
+    snapshot: Arc<Snapshot>,
     writability: crate::MountWritability,
     observer: Option<Arc<dyn crate::CallbackObserver>>,
     /// Where a writable mount looks for another writer's head.
@@ -103,7 +103,8 @@ pub struct GranaryFs<B: MountBackend> {
     /// view reports this time for every path no install has moved.
     mount_time: SystemTime,
     inner: Arc<Mutex<Option<MountInner<B>>>>,
-    worker_panic: WorkerPanic,
+    worker_panic: Arc<WorkerPanic>,
+    read_pool: Option<read_pool::ReadPool>,
     /// The slot protocol between preparations and a view install.
     view_slot: Arc<view::ViewSlot>,
     /// The armed fault, if any. `None` on every
@@ -131,6 +132,7 @@ struct MountInner<B> {
     object_handles: std::collections::BTreeMap<u64, u64>,
     view: view::WritableView,
     directory_cursors: std::collections::BTreeMap<u64, live::DirectoryListing>,
+    read_files: std::collections::BTreeMap<u64, std::sync::Weak<read_pool::ReadFile>>,
 }
 
 /// Why [`GranaryFs::new`] refused to admit a [`Snapshot`].
@@ -302,7 +304,7 @@ impl<B: MountBackend> GranaryFs<B> {
         let view_boundary = backend.view_boundary();
         let snapshot_fixture = backend.snapshot_fixture();
         Ok(Self {
-            snapshot,
+            snapshot: Arc::new(snapshot),
             writability,
             observer,
             view_boundary,
@@ -316,16 +318,18 @@ impl<B: MountBackend> GranaryFs<B> {
                 object_handles: std::collections::BTreeMap::new(),
                 view: view::WritableView::new(mount_time),
                 directory_cursors: std::collections::BTreeMap::new(),
+                read_files: std::collections::BTreeMap::new(),
             }))),
-            worker_panic: WorkerPanic::default(),
+            worker_panic: Arc::default(),
+            read_pool: None,
             view_slot: Arc::default(),
             #[cfg(feature = "conformance-breakage")]
             breakage: None,
         })
     }
 
-    /// Calls `notify` the first time a callback panics, on the worker that is
-    /// unwinding, so `notify` must not panic, wait for a request or take
+    /// Calls `notify` on the thread that first reports a callback or read pool panic.
+    /// The notification must not panic, wait for a request or take
     /// a lock that a request can hold while it fetches. Set it before
     /// `fuser::Session::new` takes this filesystem.
     ///
@@ -334,6 +338,35 @@ impl<B: MountBackend> GranaryFs<B> {
     /// A panic in `fuser` itself, outside a callback, is not reported.
     pub fn on_worker_panic(&mut self, notify: Box<dyn Fn() + Send + Sync>) {
         self.worker_panic.set_notify(notify);
+    }
+
+    /// Starts the read-only adapter's download and stop-reply workers and returns its stop hook.
+    ///
+    /// `stop_downloads` signals active downloads. It must be safe to call repeatedly
+    /// and concurrently, without waiting for any reply or download.
+    ///
+    /// # Errors
+    /// Returns an error if the adapter is already pooled, is writable, or a
+    /// worker thread cannot start.
+    pub fn start_read_pool(
+        &mut self,
+        content: Box<dyn crate::ReadContent>,
+        stop_downloads: Box<dyn Fn() + Send + Sync>,
+    ) -> io::Result<impl Fn() + Send + Sync + use<B>> {
+        if self.writability != crate::MountWritability::ReadOnly || self.read_pool.is_some() {
+            return Err(io::Error::other(
+                "download workers require a read-only mount without a pool",
+            ));
+        }
+        let pool = read_pool::ReadPool::new(
+            self.snapshot.clone(),
+            content,
+            self.worker_panic.clone(),
+            stop_downloads,
+        )?;
+        let stop = pool.stop_hook();
+        self.read_pool = Some(pool);
+        Ok(stop)
     }
 
     /// Arms one [`crate::Breakage`] variant for this mount's remaining
@@ -552,11 +585,11 @@ impl<B: MountBackend> GranaryFs<B> {
     /// avoids a `usize`-to-`u64` cast this crate's lints have no
     /// `#[allow]` for.
     #[cfg(feature = "conformance-breakage")]
-    fn truncate_read_if_armed(&self, mut bytes: Vec<u8>, covers_final_byte: bool) -> Vec<u8> {
-        if covers_final_byte && self.breakage == Some(crate::Breakage::TruncateRead) {
-            bytes.pop();
-        }
-        bytes
+    fn truncate_read_if_armed(&self, bytes: Vec<u8>, covers_final_byte: bool) -> Vec<u8> {
+        truncate_read(
+            bytes,
+            covers_final_byte && self.breakage == Some(crate::Breakage::TruncateRead),
+        )
     }
 
     #[cfg(not(feature = "conformance-breakage"))]
@@ -1134,6 +1167,9 @@ impl<B: MountBackend> GranaryFs<B> {
         let _ = self.with_inner(|inner| {
             let ino = u64::from(ino);
             inner.inodes.forget(ino, nlookup);
+            if !inner.inodes.attached(ino) {
+                inner.read_files.remove(&ino);
+            }
             inner.view.prune(&inner.inodes, ino);
             Ok(())
         });
@@ -1170,6 +1206,9 @@ impl<B: MountBackend> GranaryFs<B> {
                     Ok(())
                 };
                 inner.inodes.release(released_ino);
+                if !inner.inodes.attached(released_ino) {
+                    inner.read_files.remove(&released_ino);
+                }
                 inner.view.prune(&inner.inodes, released_ino);
                 return result;
             }
@@ -1302,6 +1341,7 @@ mod bent {
 }
 use bent::Bent;
 mod live;
+mod read_pool;
 mod sync;
 mod view;
 mod worker_panic;
@@ -1577,14 +1617,15 @@ impl<B: MountBackend> Filesystem for GranaryFs<B> {
         //
         // `std::thread::panicking()` only describes the dropping thread.
         // Two records also cover a panic on a different thread.
-        // `worker_panic` is set by a panic in any callback that opens a
+        // `worker_panic` is set by a panic in any read worker or callback that opens a
         // guard, with or without a lock held: a read-only read fetches
         // after it releases `inner`, and replies are mostly sent after it
         // too. A poisoned `inner` covers a panic under the lock on any
         // other thread, such as a deferred completion. On either, decline
         // the clean shutdown and leave the crash guard on disk. A panic
-        // in fuser outside a callback, or one caught inside the backend,
-        // sets neither record.
+        // caught inside the backend sets `worker_panic` only if the
+        // backend reports it through `ReadContent::set_panic_notify`.
+        // A panic in fuser outside a callback sets neither record.
         //
         // The `MutexGuard` is dropped BEFORE any backend method is
         // called: backend code must never run under a lock recovered
@@ -1603,17 +1644,16 @@ impl<B: MountBackend> Filesystem for GranaryFs<B> {
         let Some(mut inner) = inner else {
             return;
         };
-        if crashed {
+        if !crashed {
+            inner.backend.begin_teardown();
+        }
+        let drained = self.read_pool.take().is_none_or(|mut pool| pool.drain());
+        if !drained {
+            inner.backend.read_pool_drain_timed_out();
+        } else if crashed || self.worker_panic.seen() {
             inner.backend.abandon();
         } else {
-            // `shutdown`'s `Err` has no reporting channel reachable
-            // from inside `Filesystem::destroy`: this method returns
-            // `()`, and granary-fuse depends on neither `tracing` nor
-            // the "shared exit slot" `source.rs`'s own doc names,
-            // which `granary-client` owns. Calling it and discarding
-            // a failure is the most this crate can honestly do
-            // without inventing that slot; it must not panic, and
-            // there is nowhere else here to hand the error to.
+            // `destroy` returns `()`. The CLI's `DaemonBackend` records the close result.
             let _ = inner.backend.shutdown();
         }
     }
@@ -1676,6 +1716,13 @@ impl<B: MountBackend> Filesystem for GranaryFs<B> {
         _lock_owner: Option<LockOwner>,
         reply: ReplyData,
     ) {
+        if let Some(pool) = &self.read_pool {
+            self.dispatch_read(pool, ino, fh, offset, size, move |result| match result {
+                Ok(bytes) => reply.data(&bytes),
+                Err(error) => reply.error(error),
+            });
+            return;
+        }
         let _scope = self.begin(crate::Callback::Read);
         match self.completed(
             crate::Callback::Read,
@@ -2264,6 +2311,15 @@ impl<B: MountBackend> Filesystem for GranaryFs<B> {
     fn getxtimes(&self, _req: &Request, _ino: INodeNo, reply: ReplyXTimes) {
         self.unimplemented(crate::Callback::Getxtimes, |error| reply.error(error));
     }
+}
+
+/// Applies the final-byte read fault in builds with `conformance-breakage`.
+#[cfg(feature = "conformance-breakage")]
+fn truncate_read(mut bytes: Vec<u8>, truncate: bool) -> Vec<u8> {
+    if truncate {
+        bytes.pop();
+    }
+    bytes
 }
 
 #[cfg(test)]

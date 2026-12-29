@@ -82,13 +82,17 @@ pub use session_end::{
 pub use shared::SharedBackend;
 pub use source::{
     BoundaryKind, BoundaryOutcome, CallbackObserver, CallbackScope, DeferredCallbackScope,
-    MountBackend, MountError, MountShrinkRequest, MountSyncError, MountSyncJob, MountSyncRequest,
-    MountWritability, OverlayCapacity, OverlayChildren, OverlayDirectory, OverlayMetadata,
-    OverlayMutation, OverlayNode, SyncCompletion, ViewBoundary, WriteError,
+    GrainCompletion, MountBackend, MountError, MountShrinkRequest, MountSyncError, MountSyncJob,
+    MountSyncRequest, MountWritability, OverlayCapacity, OverlayChildren, OverlayDirectory,
+    OverlayMetadata, OverlayMutation, OverlayNode, READ_DOWNLOAD_WORKERS, ReadContent, ReadGrain,
+    ReadPass, SyncCompletion, ViewBoundary, WriteError,
 };
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 #[doc(hidden)]
 pub use test_support::expire_once;
+#[cfg(all(target_os = "linux", feature = "test-support"))]
+#[doc(hidden)]
+pub use test_support::spawn_filesystem;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use test_support::within_wall_bound;

@@ -1456,7 +1456,7 @@ fn node_kind_of_maps_every_representable_entry_kind() {
 // actual source bytes rather than coincidentally-equal padding.
 
 /// Builds the single-grain `leaf` shared by the read tests.
-fn read_snapshot(content: &[u8]) -> Snapshot {
+pub(super) fn read_snapshot(content: &[u8]) -> Snapshot {
     let grain_ref = GrainRef {
         id: GrainId::of(content),
         unpacked_len: u32::try_from(content.len()).expect("fixture length fits"),

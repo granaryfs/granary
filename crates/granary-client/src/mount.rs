@@ -1062,7 +1062,20 @@ impl<R> MountSession<R> {
             bins: Arc::clone(&self.bins),
             read_stop: self.read_stop.clone(),
             teardown_stop: self.teardown_stop.subscribe(),
+            panic_notify: None,
         })
+    }
+
+    /// Shares verified read-only content with the mount's download pool.
+    #[must_use]
+    pub fn clone_read_content(&self) -> Option<Box<dyn granary_fuse::ReadContent>>
+    where
+        R: BinStore + 'static,
+    {
+        if self.merge_exact_reads {
+            return None;
+        }
+        Some(Box::new(self.clone_content()?))
     }
 
     /// Copy the cache's retained counters without filesystem access.
