@@ -102,7 +102,7 @@ pub(super) fn fetch_folder_part<E, B: AsRef<[u8]>>(
 }
 
 /// Fetches under the cap, checks identity before decode, then verifies the summary.
-fn fetch_part<E, B: AsRef<[u8]>, P, T: Copy + Eq>(
+pub(super) fn fetch_part<E, B: AsRef<[u8]>, P, T: Copy + Eq>(
     id: GrainId,
     cap: usize,
     expected: (u8, T),

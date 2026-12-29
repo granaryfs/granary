@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-//! Streaming construction of canonical file and folder lists.
+//! Streaming construction of canonical lists and shared builder operations.
 
 use std::{fmt, mem};
 
@@ -11,10 +11,11 @@ pub use folder::build_folder;
 
 use crate::encoding::record::{RecordDecodeError, hash_record};
 use crate::hash::GrainId;
+use crate::manifest::Name;
 
 use super::cut::{FILE_LOOK_BACK, NaturalEnds, file_raw_end};
 use super::file::{FileChild, FileContent, FilePart, FileRoot, FileRow, MAX_PART_BYTES, MAX_ROWS};
-use super::{ListEncodeError, MAX_HEIGHT};
+use super::{ListEncodeError, MAX_HEIGHT, copy_bytes};
 
 /// Failure to consume the input, form a list or deliver a part.
 #[derive(Debug, PartialEq, Eq)]
@@ -333,8 +334,22 @@ fn emit_file<E>(
     Ok(FileChild { id, totals })
 }
 
+/// Retains a compact name or copies it into storage reserved for its byte length.
+pub(super) fn into_bounded_name(
+    name: Name,
+    allocation_error: ListEncodeError,
+) -> Result<Name, ListEncodeError> {
+    if name.capacity() > name.as_bytes().len() {
+        let bytes = copy_bytes(name.as_bytes()).map_err(|_| allocation_error.clone())?;
+        // The copied bytes already satisfy the name invariants.
+        Name::new(bytes).map_err(|_| allocation_error)
+    } else {
+        Ok(name)
+    }
+}
+
 /// Hashes the complete frame and calls the sink once with that identity.
-fn deliver<E>(
+pub(super) fn deliver<E>(
     bytes: &[u8],
     cap: usize,
     sink: &mut impl FnMut(GrainId, &[u8]) -> Result<(), E>,
