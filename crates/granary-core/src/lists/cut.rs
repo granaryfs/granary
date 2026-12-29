@@ -59,6 +59,11 @@ impl NaturalEnds {
         }
     }
 
+    /// Returns the quiet length since the last raw end, capped at the window size.
+    pub(super) fn quiet_run_len(&self) -> u8 {
+        self.window.saturating_sub(self.remaining)
+    }
+
     /// Observes one raw-end decision and returns whether it is a natural end.
     pub(super) fn push(&mut self, raw: bool) -> bool {
         if raw {

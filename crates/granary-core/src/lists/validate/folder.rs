@@ -15,7 +15,7 @@ use crate::lists::folder::{
 };
 use crate::manifest::Name;
 
-use super::{Cuts, ListKind, ListValidationError};
+use super::{Cuts, ListValidationError};
 
 /// Proof of one folder list under its selected profile and operation.
 ///
@@ -154,7 +154,6 @@ where
                 cuts.validate(
                     0,
                     &self.limits,
-                    ListKind::Folder,
                     rows.iter()
                         .map(|row| (entry_width(row), folder_raw_end(profile, 0, &row.name))),
                 )?;
@@ -168,7 +167,6 @@ where
                 cuts.validate(
                     height,
                     &self.limits,
-                    ListKind::Folder,
                     rows.iter()
                         .map(|row| (profile.row_width(row), profile.raw_end(height, row))),
                 )?;

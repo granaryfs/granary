@@ -5,11 +5,12 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::io;
 
-use super::{ListValidationError, ValidatedFileList, validate_file};
+use super::{FileCuts, ListValidationError, ValidatedFileList, validate_file};
 use crate::encoding::record::HEADER_LEN;
 use crate::hash::GrainId;
-use crate::lists::build::tests::{build, row, with_raw};
+use crate::lists::build::tests::{build, cut_oracle, row, with_raw};
 use crate::lists::cut::{FILE_LOOK_BACK, file_raw_end};
+use crate::lists::fetch::fetch_file_part;
 use crate::lists::file::{FileChild, FileContent, FilePart, FileRoot, FileRow, MAX_ROWS};
 use crate::lists::read::ListReadError;
 use crate::lists::{ListDecodeError, ListEncodeError};
@@ -341,7 +342,7 @@ fn file_validation_carries_leaf_history_across_parents() {
     validate(rebuilt, &parts).unwrap();
 }
 
-/// Checks forced borders, repeated leaf visits, and look-back across leaves.
+/// Checks forced borders, shared leaf reads, and look-back across leaves.
 #[test]
 fn file_validation_checks_cuts_and_look_back() {
     let a = with_raw(row(b'a'), false);
@@ -372,7 +373,7 @@ fn file_validation_checks_cuts_and_look_back() {
         |_| Ok(1),
     )
     .unwrap();
-    assert_eq!(full_fetches, 2);
+    assert_eq!(full_fetches, 1);
     let swapped = put(
         &mut parts,
         &FilePart::Upper {
@@ -433,6 +434,441 @@ fn file_validation_checks_cuts_and_look_back() {
         validate(content(1, root), &parts),
         Err(ListValidationError::MissingCut { height: 0 })
     ));
+}
+
+/// A height-three file visits four distinct parts without expanding their repetitions.
+#[test]
+fn file_validation_reads_each_repeated_part_once() {
+    let a = with_raw(row(b'a'), false);
+    let b = with_raw(row(b'b'), false);
+    let mut parts = Parts::new();
+    let mut root = put(
+        &mut parts,
+        &FilePart::Leaf([a, b].into_iter().cycle().take(MAX_ROWS).collect()),
+    );
+    for height in 1..=3 {
+        root = put(
+            &mut parts,
+            &FilePart::Upper {
+                height,
+                rows: vec![root; MAX_ROWS],
+            },
+        );
+    }
+    let mut fetched = Vec::new();
+    let mut lengths = 0;
+    let result = validate_file(
+        content(3, root),
+        |id, _| {
+            fetched.push(id);
+            if fetched.len() > 4 {
+                return Err(io::Error::other("fetch budget exceeded"));
+            }
+            Ok(parts.get(&id).map(Vec::as_slice))
+        },
+        |_| {
+            lengths += 1;
+            Ok(1)
+        },
+    );
+    fetched.sort_unstable();
+    assert_eq!(fetched, parts.keys().copied().collect::<Vec<_>>());
+    assert_eq!(lengths, MAX_ROWS);
+    assert_eq!(result.unwrap().totals(), root.totals);
+}
+
+/// Rechecks the remembered leaf's first raw end under the actual predecessor.
+#[test]
+fn file_validation_rechecks_a_repeated_leafs_cut() {
+    let a = with_raw(row(b'a'), false);
+    let b = with_raw(row(b'b'), false);
+    let raw = with_raw(row(b'z'), true);
+    let mut parts = Parts::new();
+    let mut rows: Vec<_> = [a, b].into_iter().cycle().take(MAX_ROWS).collect();
+    rows[0] = raw;
+    let leaf = put(&mut parts, &FilePart::Leaf(rows));
+    validate(content(0, leaf), &parts).unwrap();
+    let root = put(
+        &mut parts,
+        &FilePart::Upper {
+            height: 1,
+            rows: vec![leaf, leaf],
+        },
+    );
+    assert!(matches!(
+        validate(content(1, root), &parts),
+        Err(ListValidationError::MissingCut { height: 0 })
+    ));
+}
+
+/// Reused upper parts recheck descendant cuts and leave their actual last leaf row.
+#[test]
+fn file_validation_rechecks_descendant_cuts_on_an_upper_hit() {
+    let a = with_raw(row(b'a'), false);
+    let b = with_raw(row(b'b'), false);
+    let raw = with_raw(row(b'z'), true);
+    let suppressed = with_raw(row(b'y'), true);
+    let mut parts = Parts::new();
+    let window = usize::from(FILE_LOOK_BACK);
+    let quiet: Vec<_> = [a, b].into_iter().cycle().take(MAX_ROWS).collect();
+    let full = leaf_for_upper_cut(&mut parts, &quiet, false);
+    let end = leaf_for_upper_cut(&mut parts, &quiet, true);
+    let reset = put(&mut parts, &FilePart::Leaf(vec![raw]));
+    let mut recent = quiet;
+    for offset in (window - 1..MAX_ROWS).step_by(window) {
+        recent[offset] = suppressed;
+    }
+    let recent = leaf_for_upper_cut(&mut parts, &recent, true);
+    let mut prefix = vec![full; window];
+    prefix.push(end);
+    let left = put(
+        &mut parts,
+        &FilePart::Upper {
+            height: 1,
+            rows: prefix.clone(),
+        },
+    );
+    // This natural leaf cut resets the history before the forced recent leaf.
+    prefix[window - 1] = reset;
+    prefix[window] = recent;
+    let middle = put(
+        &mut parts,
+        &FilePart::Upper {
+            height: 1,
+            rows: prefix.clone(),
+        },
+    );
+    prefix[0] = reset;
+    prefix[window - 1] = full;
+    prefix[window] = end;
+    let shared = put(
+        &mut parts,
+        &FilePart::Upper {
+            height: 1,
+            rows: prefix,
+        },
+    );
+    // At the second shared occurrence, the saved last row is b. The first
+    // descendant's last row is raw and would match the next shared part's first row.
+    for children in [[left, shared, left, shared], [left, shared, shared, shared]] {
+        let good = put(
+            &mut parts,
+            &FilePart::Upper {
+                height: 2,
+                rows: children.to_vec(),
+            },
+        );
+        validate(content(2, good), &parts).unwrap();
+    }
+    let bad = put(
+        &mut parts,
+        &FilePart::Upper {
+            height: 2,
+            rows: vec![left, shared, middle, shared],
+        },
+    );
+    let result = validate(content(2, bad), &parts);
+    assert!(
+        matches!(
+            result,
+            Err(ListValidationError::UnexpectedCut { height: 0 })
+        ),
+        "{result:?}"
+    );
+}
+
+/// Rechecks a remembered upper part's own cuts after its first occurrence fills the look-back.
+#[test]
+fn file_validation_rechecks_own_cut_on_an_upper_hit() {
+    let a = with_raw(row(b'a'), false);
+    let b = with_raw(row(b'b'), false);
+    let raw = with_raw(row(b'z'), true);
+    let rows: Vec<_> = [a, b]
+        .into_iter()
+        .cycle()
+        .take(usize::from(FILE_LOOK_BACK))
+        .chain([raw])
+        .collect();
+    let mut parts = Parts::new();
+    let natural = leaf_for_upper_cut(&mut parts, &rows, true);
+    let quiet = leaf_for_upper_cut(&mut parts, &rows, false);
+    let upper = put(
+        &mut parts,
+        &FilePart::Upper {
+            height: 1,
+            rows: [natural]
+                .into_iter()
+                .chain(std::iter::repeat_n(quiet, MAX_ROWS - 1))
+                .collect(),
+        },
+    );
+    validate(content(1, upper), &parts).unwrap();
+    let root = put(
+        &mut parts,
+        &FilePart::Upper {
+            height: 2,
+            rows: vec![upper, upper],
+        },
+    );
+    let file = content(2, root);
+    assert!(!validate_without_memory(file, &parts));
+    let result = validate(file, &parts);
+    assert!(
+        matches!(result, Err(ListValidationError::MissingCut { height: 1 })),
+        "{result:?}"
+    );
+}
+
+/// A span can end at its short quiet tail only if its initial raw end can cut.
+#[test]
+fn file_cuts_append_checks_eof_only_span() {
+    let mut cuts = FileCuts::summarize::<io::Error>(0, [true].into_iter()).unwrap();
+    let full = FileCuts::summarize::<io::Error>(0, [false; MAX_ROWS].into_iter()).unwrap();
+    let tail = FileCuts::summarize::<io::Error>(0, [false].into_iter()).unwrap();
+    cuts.append(full);
+    cuts.append(tail);
+
+    let mut quiet = Some(FILE_LOOK_BACK);
+    cuts.apply::<io::Error>(0, &mut quiet).unwrap();
+    assert_eq!(quiet, None);
+
+    let mut quiet = Some(FILE_LOOK_BACK - 1);
+    assert!(matches!(
+        cuts.apply::<io::Error>(0, &mut quiet),
+        Err(ListValidationError::UnexpectedCut { height: 0 })
+    ));
+}
+
+/// Checks an EOF-only tail, incoming height and totals, and the leaf boundary on cache hits.
+#[test]
+fn file_validation_rechecks_remembered_edges() {
+    let a = with_raw(row(b'a'), false);
+    let b = with_raw(row(b'b'), false);
+    let raw = with_raw(row(b'z'), true);
+    let mut parts = Parts::new();
+    let quiet: Vec<_> = [a, b].into_iter().cycle().take(MAX_ROWS).collect();
+    let full = leaf_for_upper_cut(&mut parts, &quiet, false);
+    let natural = put(&mut parts, &FilePart::Leaf(vec![raw]));
+    let tail = put(&mut parts, &FilePart::Leaf(vec![a]));
+    // The same raw row cuts the first time, but lands in look-back the second time.
+    // A forced leaf ending on a suppressed raw end leaves zero quiet rows.
+    let mut recent = quiet.clone();
+    let suppressed = with_raw(row(b'y'), true);
+    for offset in (usize::from(FILE_LOOK_BACK) - 1..MAX_ROWS).step_by(usize::from(FILE_LOOK_BACK)) {
+        recent[offset] = suppressed;
+    }
+    let recent = leaf_for_upper_cut(&mut parts, &recent, false);
+    let mut natural_tail = vec![full, natural, recent, natural];
+    let short_last = put(
+        &mut parts,
+        &FilePart::Upper {
+            height: 1,
+            rows: natural_tail.clone(),
+        },
+    );
+    validate(content(1, short_last), &parts).unwrap();
+    natural_tail.push(tail);
+    let short_middle = put(
+        &mut parts,
+        &FilePart::Upper {
+            height: 1,
+            rows: natural_tail,
+        },
+    );
+    assert!(matches!(
+        validate(content(1, short_middle), &parts),
+        Err(ListValidationError::UnexpectedCut { height: 0 })
+    ));
+
+    let mut same_piece = quiet.clone();
+    same_piece[MAX_ROWS - 1] = a;
+    same_piece[MAX_ROWS - 2] = with_raw(row(b'c'), false);
+    let same_piece = leaf_for_upper_cut(&mut parts, &same_piece, false);
+    let repeated = put(
+        &mut parts,
+        &FilePart::Upper {
+            height: 1,
+            rows: vec![full, same_piece, full],
+        },
+    );
+    assert!(matches!(
+        validate(content(1, repeated), &parts),
+        Err(ListValidationError::InvalidValue(
+            ListEncodeError::UnmergedRows
+        ))
+    ));
+
+    let mut other = quiet;
+    other[MAX_ROWS - 1] = with_raw(row(b'c'), false);
+    let other = put(&mut parts, &FilePart::Leaf(other));
+    let same_tail = put(&mut parts, &FilePart::Leaf(vec![b]));
+    let repeated_before_tail = put(
+        &mut parts,
+        &FilePart::Upper {
+            height: 1,
+            rows: vec![full, other, full, same_tail],
+        },
+    );
+    assert!(matches!(
+        validate(content(1, repeated_before_tail), &parts),
+        Err(ListValidationError::InvalidValue(
+            ListEncodeError::UnmergedRows
+        ))
+    ));
+
+    let mut wrong_totals = full;
+    wrong_totals.totals.byte_count += 1;
+    let totals_root = put(
+        &mut parts,
+        &FilePart::Upper {
+            height: 1,
+            rows: vec![full, wrong_totals],
+        },
+    );
+    assert!(matches!(
+        validate(content(1, totals_root), &parts),
+        Err(ListValidationError::Read(ListReadError::TotalsMismatch { id })) if id == full.id
+    ));
+    let upper = put(
+        &mut parts,
+        &FilePart::Upper {
+            height: 1,
+            rows: vec![full],
+        },
+    );
+    let height_root = put(
+        &mut parts,
+        &FilePart::Upper {
+            height: 2,
+            rows: vec![upper, full],
+        },
+    );
+    assert!(matches!(
+        validate(content(2, height_root), &parts),
+        Err(ListValidationError::Read(ListReadError::HeightMismatch { id })) if id == full.id
+    ));
+}
+
+/// Walks every reference and compares each level's boundaries with a flat cut scan.
+fn validate_without_memory(file: FileContent, parts: &Parts) -> bool {
+    type Levels = BTreeMap<u8, (Vec<bool>, Vec<usize>)>;
+
+    /// Expands references in row order while collecting each height's raw ends and part sizes.
+    fn walk(
+        root: FileRoot,
+        is_root: bool,
+        parts: &Parts,
+        levels: &mut Levels,
+        previous: &mut Option<FileRow>,
+    ) -> Option<()> {
+        let part = fetch_file_part(root, &mut |id, _| {
+            Ok::<_, io::Error>(parts.get(&id).map(Vec::as_slice))
+        })
+        .ok()?;
+        let (decisions, sizes) = levels.entry(root.height).or_default();
+        match part {
+            FilePart::Leaf(rows) => {
+                sizes.push(rows.len());
+                for row in rows {
+                    if row.length != 1 || previous.is_some_and(|prev| prev.id == row.id) {
+                        return None;
+                    }
+                    *previous = Some(row);
+                    decisions.push(file_raw_end(0, |hasher| {
+                        row.write(&mut |bytes| hasher.update(bytes));
+                    }));
+                }
+            }
+            FilePart::Upper { height, rows } => {
+                if is_root && rows.len() == 1 {
+                    return None;
+                }
+                sizes.push(rows.len());
+                decisions.extend(
+                    rows.iter().map(|row| {
+                        file_raw_end(height, |hasher| hasher.update(&row.id.to_bytes()))
+                    }),
+                );
+                for row in rows {
+                    walk(
+                        FileRoot {
+                            id: row.id,
+                            height: height - 1,
+                            totals: row.totals,
+                        },
+                        false,
+                        parts,
+                        levels,
+                        previous,
+                    )?;
+                }
+            }
+        }
+        Some(())
+    }
+
+    let FileContent::List(root) = file else {
+        panic!("expected list fixture")
+    };
+    let mut levels = Levels::new();
+    file.validate_totals().is_ok()
+        && walk(root, true, parts, &mut levels, &mut None).is_some()
+        && levels
+            .values()
+            .all(|(raw, sizes)| cut_oracle(raw) == *sizes)
+}
+
+/// Compares valid and faulty repeated leaves for every incoming quiet length.
+#[test]
+fn file_validation_matches_flat_oracle_at_all_quiet_lengths() {
+    let a = with_raw(row(b'a'), false);
+    let b = with_raw(row(b'b'), false);
+    let raw = with_raw(row(b'z'), true);
+    let suppressed = with_raw(row(b'y'), true);
+    let mut parts = Parts::new();
+    let quiet: Vec<_> = [a, b].into_iter().cycle().take(MAX_ROWS).collect();
+    let reset = put(&mut parts, &FilePart::Leaf(vec![raw]));
+    let window = usize::from(FILE_LOOK_BACK);
+    let random = crate::testkit::fill(0x7a, 4 * (window + 1));
+    let mut accepted = 0;
+    let mut refused = 0;
+    for incoming in 0..=window {
+        let mut prefix = quiet.clone();
+        if incoming < window {
+            let last = MAX_ROWS - 1 - incoming;
+            for index in (last % window..=last).step_by(window) {
+                prefix[index] = suppressed;
+            }
+        }
+        let prefix = put(&mut parts, &FilePart::Leaf(prefix));
+        for &byte in &random[4 * incoming..4 * (incoming + 1)] {
+            let mut rows = quiet.clone();
+            let offset = usize::from(byte) % window;
+            rows[offset] = raw;
+            let leaf = put(&mut parts, &FilePart::Leaf(rows));
+            let root = put(
+                &mut parts,
+                &FilePart::Upper {
+                    height: 1,
+                    rows: vec![leaf, reset, prefix, leaf],
+                },
+            );
+            let file = content(1, root);
+            let expected = validate_without_memory(file, &parts);
+            assert_eq!(expected, incoming + offset < window);
+            assert_eq!(
+                validate(file, &parts).is_ok(),
+                expected,
+                "quiet={incoming}, byte={byte}"
+            );
+            accepted += usize::from(expected);
+            refused += usize::from(!expected);
+        }
+    }
+    assert!(
+        accepted > 65 && refused > 65,
+        "{accepted} accepted, {refused} refused"
+    );
 }
 
 /// Checks root shape, child summaries, and hash and decode failures.
