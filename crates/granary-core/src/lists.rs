@@ -4,3 +4,156 @@
 //! Test-format list records and piece identities. No product caller uses them.
 
 pub mod file;
+pub mod folder;
+
+use std::fmt;
+
+use crate::encoding::record::RecordDecodeError;
+use crate::encoding::{Cursor, DecodeError};
+use crate::manifest::{NameError, SymlinkTargetError};
+
+const MAX_HEIGHT: u8 = 15;
+
+/// A failure to encode a list value or frame a piece.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ListEncodeError {
+    Height,
+    RowCount,
+    PieceLength,
+    ZeroRepeats,
+    UnmergedRows,
+    ConflictingLengths,
+    ChildTotals,
+    TotalsOverflow,
+    AllocationFailed,
+    Record(RecordDecodeError),
+    Folder(DecodeError),
+    FolderChildTotals,
+    FolderTotalsOverflow,
+    FolderAllocationFailed,
+    UnknownFolderTotals { tag: u8 },
+}
+
+impl fmt::Display for ListEncodeError {
+    /// Formats the diagnostic for the failed list invariant or operation.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Height => "invalid file part height",
+            Self::RowCount => "invalid file part row count",
+            Self::PieceLength => "invalid piece length",
+            Self::ZeroRepeats => "zero piece repeat count",
+            Self::UnmergedRows => "adjacent equal pieces must form one run",
+            Self::ConflictingLengths => "adjacent occurrences of a piece have conflicting lengths",
+            Self::ChildTotals => "invalid file child totals",
+            Self::TotalsOverflow => "file totals overflow",
+            Self::AllocationFailed => "could not reserve space for file part bytes",
+            Self::Record(error) => return error.fmt(f),
+            Self::Folder(error) => return error.fmt(f),
+            Self::FolderChildTotals => "invalid folder child totals",
+            Self::FolderTotalsOverflow => "folder totals overflow",
+            Self::FolderAllocationFailed => "could not reserve space for folder part bytes",
+            Self::UnknownFolderTotals { tag } => {
+                return write!(f, "unknown folder totals for extension 0x{tag:02x}");
+            }
+        })
+    }
+}
+
+impl std::error::Error for ListEncodeError {
+    /// Returns the underlying framing or field error, if any.
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Record(error) => Some(error),
+            Self::Folder(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+/// A failure to decode a list record or verify a piece.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ListDecodeError {
+    Record(RecordDecodeError),
+    Decode(DecodeError),
+    Name(NameError),
+    SymlinkTarget(SymlinkTargetError),
+    InvalidValue(ListEncodeError),
+    TotalsMismatch,
+    FolderTotalsMismatch,
+    RequiredFolderExtension { tag: u8, grammar: u8 },
+    PieceLengthMismatch,
+    PieceIdMismatch,
+    AllocationFailed,
+    FolderAllocationFailed,
+}
+
+impl fmt::Display for ListDecodeError {
+    /// Formats the diagnostic for the failed dispatch, field or invariant.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Record(error) => return error.fmt(f),
+            Self::Decode(error) => return error.fmt(f),
+            Self::Name(error) => return error.fmt(f),
+            Self::SymlinkTarget(error) => return error.fmt(f),
+            Self::InvalidValue(error) => return error.fmt(f),
+            Self::TotalsMismatch => "file part totals do not match its rows",
+            Self::FolderTotalsMismatch => "folder part totals do not match its rows",
+            Self::RequiredFolderExtension { tag, grammar } => {
+                return write!(
+                    f,
+                    "required folder extension 0x{tag:02x} (grammar 0x{grammar:02x})"
+                );
+            }
+            Self::PieceLengthMismatch => "piece length does not match its reference",
+            Self::PieceIdMismatch => "piece identity does not match its reference",
+            Self::AllocationFailed => "could not reserve space for file part rows",
+            Self::FolderAllocationFailed => "could not reserve space for folder part fields",
+        })
+    }
+}
+
+impl std::error::Error for ListDecodeError {
+    /// Returns the underlying framing, decode or validation error, if any.
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Record(error) => Some(error),
+            Self::Decode(error) => Some(error),
+            Self::Name(error) => Some(error),
+            Self::SymlinkTarget(error) => Some(error),
+            Self::InvalidValue(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<DecodeError> for ListDecodeError {
+    fn from(error: DecodeError) -> Self {
+        Self::Decode(error)
+    }
+}
+
+/// Checks the available row bytes before reserving the caller-bounded row count.
+fn take_rows<T>(
+    cursor: &mut Cursor<'_>,
+    count: usize,
+    min_width: usize,
+    allocation_error: ListDecodeError,
+    mut take: impl FnMut(&mut Cursor<'_>) -> Result<T, ListDecodeError>,
+) -> Result<Vec<T>, ListDecodeError> {
+    if cursor
+        .remaining()
+        .checked_div(min_width)
+        .is_none_or(|fit| count > fit)
+    {
+        return Err(DecodeError::Truncated.into());
+    }
+    let mut rows = Vec::new();
+    rows.try_reserve_exact(count)
+        .map_err(|_| allocation_error)?;
+    for _ in 0..count {
+        rows.push(take(cursor)?);
+    }
+    Ok(rows)
+}

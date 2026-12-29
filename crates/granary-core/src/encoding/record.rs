@@ -10,7 +10,7 @@ use crate::sheaf::take_id;
 
 pub(crate) const HEADER_LEN: usize = MAGIC.len() + 3 + size_of::<u64>();
 pub(crate) const TEST_VERSION: u8 = 3;
-const OPERATION_FLAGS: u8 = 7;
+pub(crate) const OPERATION_FLAGS: u8 = 7;
 const SIGNATURE_LEN: usize = 64;
 const MIN_DESCRIPTOR_LEN: usize = 1 + PRINCIPAL_ID_LEN + 1 + DIGEST_LEN + 1;
 
@@ -18,6 +18,7 @@ const MIN_DESCRIPTOR_LEN: usize = 1 + PRINCIPAL_ID_LEN + 1 + DIGEST_LEN + 1;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum RecordKind {
+    FolderPart = 0x0b,
     FilePart = 0x0c,
     PlainPiece = 0x0f,
     Birth = 0x10,
@@ -33,6 +34,7 @@ impl RecordKind {
     /// Resolves a tag in the record registry.
     fn from_tag(tag: u8) -> Result<Self, RecordDecodeError> {
         match tag {
+            0x0b => Ok(Self::FolderPart),
             0x0c => Ok(Self::FilePart),
             0x0f => Ok(Self::PlainPiece),
             0x10 => Ok(Self::Birth),
@@ -49,6 +51,15 @@ impl RecordKind {
     const fn is_signed(self) -> bool {
         matches!(self, Self::Birth | Self::Cover)
     }
+}
+
+/// Operation whose must-understand bit applies at an extension point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum RecordOperation {
+    Read = 1,
+    Decide = 2,
+    Delete = 4,
 }
 
 /// A borrowed frame whose body has been delimited.
@@ -185,6 +196,27 @@ fn check_record_len(body_len: u64, cap: usize) -> Result<usize, RecordDecodeErro
     Ok(body_len)
 }
 
+/// Takes a u64-length-prefixed byte field that fits the cap and remaining input.
+///
+/// # Errors
+/// Returns `CapExceeded` for a length over the cap or `Truncated` for missing bytes.
+pub(crate) fn take_bounded_bytes<'a>(
+    cursor: &mut Cursor<'a>,
+    cap: usize,
+    what: &'static str,
+) -> Result<&'a [u8], DecodeError> {
+    let got = cursor.u64()?;
+    if got > cap as u64 {
+        return Err(DecodeError::CapExceeded {
+            what,
+            got,
+            cap: cap as u64,
+        });
+    }
+    let len = usize::try_from(got).map_err(|_| DecodeError::Truncated)?;
+    cursor.take(len)
+}
+
 /// Writes the fixed header for a record with the declared body length.
 ///
 /// The caller bounds the completed object including its trailer.
@@ -212,9 +244,11 @@ pub fn record_envelope(
 ///
 /// Operation tags are 1 for read, 2 for decide and 4 for delete.
 ///
-/// The received grammar must be supported and match `expected_version`
-/// before the kind is checked. Use [`open_signed_record`] to check the signed
-/// trailer. Unsigned frames end exactly at the body.
+/// The cap is checked before reading any bytes. Within the cap, the received
+/// grammar must be supported and match `expected_version` before a different
+/// known kind is refused as [`RecordDecodeError::UnexpectedKind`].
+/// Use [`open_signed_record`] to check the signed trailer. Unsigned frames end
+/// exactly at the body.
 ///
 /// # Errors
 /// Refuses frames over the cap, malformed envelopes, and unsupported dispatch.

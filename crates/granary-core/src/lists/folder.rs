@@ -1,0 +1,613 @@
+// SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
+// SPDX-License-Identifier: Apache-2.0
+
+//! Folder parts in the test record grammar.
+
+use std::num::NonZeroU64;
+
+use crate::encoding::record::{
+    HEADER_LEN, OPERATION_FLAGS, RecordDecodeError, RecordKind, RecordOperation, TEST_VERSION,
+    open_record_envelope, record_envelope, take_bounded_bytes,
+};
+use crate::encoding::{Cursor, DecodeError};
+use crate::hash::{GRAIN_ID_BINARY_LEN, GrainId};
+use crate::manifest::name::{NAME_MAX, SYMLINK_TARGET_MAX};
+use crate::manifest::node::check_strictly_sorted;
+use crate::manifest::{Name, SymlinkTarget};
+use crate::sheaf::{Timestamp, take_id, take_timestamp};
+
+use super::file::{FileContent, FileTotals};
+use super::{ListDecodeError, ListEncodeError, MAX_HEIGHT, take_rows};
+
+const LONG_LEN: usize = size_of::<u64>();
+const MIN_NAME_LEN: usize = LONG_LEN + 1;
+const MIN_LEAF_ROW_LEN: usize = MIN_NAME_LEN + 2 + 1;
+const MIN_UPPER_ROW_LEN: usize = GRAIN_ID_BINARY_LEN + MIN_NAME_LEN + 3 * LONG_LEN;
+const EXTENSION_PAYLOAD_MAX: usize = 4096;
+const POLICY: u8 = 1;
+const MTIME: u8 = 2;
+
+/// The cut parameters selected by a test birth or fixture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FolderProfile {
+    mean_rows: u64,
+    row_limit: usize,
+    divisor: u64,
+    look_back: u64,
+    byte_limit: usize,
+}
+
+impl FolderProfile {
+    /// The working test profile.
+    pub const WORKING: Self = Self {
+        mean_rows: 120,
+        row_limit: 480,
+        divisor: 92,
+        look_back: 24,
+        byte_limit: 131_072,
+    };
+
+    /// The earlier test profile retained for compatibility fixtures and births.
+    pub const COMPATIBILITY: Self = Self {
+        mean_rows: 128,
+        row_limit: 512,
+        divisor: 100,
+        ..Self::WORKING
+    };
+
+    /// Target mean number of rows per part.
+    #[must_use]
+    pub const fn mean_rows(self) -> u64 {
+        self.mean_rows
+    }
+
+    /// Maximum number of rows per part.
+    #[must_use]
+    pub const fn row_limit(self) -> usize {
+        self.row_limit
+    }
+
+    /// Divisor used by the folder cut predicate.
+    #[must_use]
+    pub const fn divisor(self) -> u64 {
+        self.divisor
+    }
+
+    /// Number of preceding rows considered for a natural cut.
+    #[must_use]
+    pub const fn look_back(self) -> u64 {
+        self.look_back
+    }
+
+    /// Maximum complete part length in bytes.
+    #[must_use]
+    pub const fn byte_limit(self) -> usize {
+        self.byte_limit
+    }
+
+    /// Checks the common part bounds before row allocation or encoding.
+    fn validate_shape(self, height: u8, count: usize) -> Result<(), ListEncodeError> {
+        if height > MAX_HEIGHT {
+            return Err(invalid("folder part height"));
+        }
+        if count == 0 || count > self.row_limit() {
+            return Err(invalid("folder part row count"));
+        }
+        Ok(())
+    }
+}
+
+/// The number of descendant names, file bytes and piece occurrences.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct FolderTotals {
+    pub name_count: u64,
+    pub byte_count: u64,
+    pub piece_count: u64,
+}
+
+/// A declared folder list root and its summary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FolderRoot {
+    pub id: GrainId,
+    pub height: u8,
+    pub totals: FolderTotals,
+}
+
+/// Contents of a folder occurrence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FolderContent {
+    Empty,
+    List(FolderRoot),
+}
+
+/// A named occurrence with optional policy and modification time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderEntry {
+    pub name: Name,
+    pub policy: Option<NonZeroU64>,
+    pub mtime: Option<Timestamp>,
+    pub kind: FolderEntryKind,
+}
+
+/// An entry's locally framed content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FolderEntryKind {
+    Folder(FolderContent),
+    File {
+        executable: bool,
+        content: FileContent,
+    },
+    Symlink(SymlinkTarget),
+    /// A framed extension carrying its tag, grammar, flags and exact opaque payload.
+    Unknown {
+        tag: u8,
+        grammar: u8,
+        flags: u8,
+        payload: Vec<u8>,
+    },
+}
+
+/// An upper row with the full first name and declared totals of its child.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderChild {
+    pub id: GrainId,
+    pub first_name: Name,
+    pub totals: FolderTotals,
+}
+
+/// A leaf of named occurrences or an upper part with children at height minus one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FolderPart {
+    Leaf(Vec<FolderEntry>),
+    Upper { height: u8, rows: Vec<FolderChild> },
+}
+
+impl FolderPart {
+    /// Encodes a locally valid folder part under the selected test profile.
+    ///
+    /// # Errors
+    /// Refuses invalid part shape, order, fields, totals or byte length,
+    /// and reports allocation failure.
+    pub fn encode(&self, profile: FolderProfile) -> Result<Vec<u8>, ListEncodeError> {
+        let (height, count) = match self {
+            Self::Leaf(rows) => (0, rows.len()),
+            Self::Upper { height, rows } if *height != 0 => (*height, rows.len()),
+            Self::Upper { .. } => return Err(invalid("upper folder part height")),
+        };
+        profile.validate_shape(height, count)?;
+        let totals = self.validate_totals()?;
+
+        // Measure the same field sequence that is emitted below.
+        let mut body_len = Some(0usize);
+        self.write_body(height, totals, count, &mut |field| {
+            body_len = body_len.and_then(|len| len.checked_add(field.len()));
+        });
+        let body_len =
+            body_len.ok_or(ListEncodeError::Record(RecordDecodeError::LengthOverflow))?;
+        let header = record_envelope(
+            RecordKind::FolderPart,
+            TEST_VERSION,
+            body_len as u64,
+            profile.byte_limit(),
+        )
+        .map_err(ListEncodeError::Record)?;
+        let capacity = HEADER_LEN
+            .checked_add(body_len)
+            .ok_or(ListEncodeError::FolderAllocationFailed)?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(capacity)
+            .map_err(|_| ListEncodeError::FolderAllocationFailed)?;
+        out.extend_from_slice(&header);
+        self.write_body(height, totals, count, &mut |field| {
+            out.extend_from_slice(field);
+        });
+        Ok(out)
+    }
+
+    /// Decodes one folder part under the selected test profile and operation.
+    ///
+    /// Checks local fields, ordering and declared totals. Child references
+    /// and cross-part order require evidence outside this part.
+    ///
+    /// # Errors
+    /// Refuses malformed fields, unsupported operations on extensions,
+    /// unverifiable or mismatched totals, and failed allocation.
+    pub fn decode(
+        bytes: &[u8],
+        profile: FolderProfile,
+        operation: RecordOperation,
+    ) -> Result<Self, ListDecodeError> {
+        let envelope = open_record_envelope(
+            bytes,
+            RecordKind::FolderPart,
+            TEST_VERSION,
+            operation as u8,
+            profile.byte_limit(),
+        )
+        .map_err(ListDecodeError::Record)?;
+        let mut cursor = Cursor::new(envelope.body());
+        let height = cursor.u8()?;
+        let declared = FolderTotals::take(&mut cursor)?;
+        let count = usize::try_from(cursor.u64()?)
+            .map_err(|_| ListDecodeError::InvalidValue(invalid("folder part row count")))?;
+        profile
+            .validate_shape(height, count)
+            .map_err(ListDecodeError::InvalidValue)?;
+        let part = if height == 0 {
+            Self::Leaf(take_rows(
+                &mut cursor,
+                count,
+                MIN_LEAF_ROW_LEN,
+                ListDecodeError::FolderAllocationFailed,
+                |cursor| FolderEntry::take(cursor, operation),
+            )?)
+        } else {
+            Self::Upper {
+                height,
+                rows: take_rows(
+                    &mut cursor,
+                    count,
+                    MIN_UPPER_ROW_LEN,
+                    ListDecodeError::FolderAllocationFailed,
+                    |cursor| {
+                        Ok(FolderChild {
+                            id: take_id(cursor, "folder child id")?,
+                            first_name: take_name(cursor)?,
+                            totals: FolderTotals::take(cursor)?,
+                        })
+                    },
+                )?,
+            }
+        };
+        cursor.finish()?;
+        if part
+            .validate_totals()
+            .map_err(ListDecodeError::InvalidValue)?
+            != declared
+        {
+            return Err(ListDecodeError::FolderTotalsMismatch);
+        }
+        Ok(part)
+    }
+
+    /// Emits the body in field order for both sizing and encoding.
+    fn write_body(
+        &self,
+        height: u8,
+        totals: FolderTotals,
+        count: usize,
+        write: &mut impl FnMut(&[u8]),
+    ) {
+        write(&[height]);
+        totals.write(write);
+        write(&(count as u64).to_be_bytes());
+        match self {
+            Self::Leaf(rows) => {
+                for row in rows {
+                    row.write(write);
+                }
+            }
+            Self::Upper { rows, .. } => {
+                for row in rows {
+                    write(&row.id.to_bytes());
+                    write_bytes(row.first_name.as_bytes(), write);
+                    row.totals.write(write);
+                }
+            }
+        }
+    }
+
+    /// Checks local row order and fields, then recomputes the part summary.
+    fn validate_totals(&self) -> Result<FolderTotals, ListEncodeError> {
+        let mut totals = FolderTotals::default();
+        match self {
+            Self::Leaf(rows) if check_strictly_sorted(rows, |row| &row.name) => {
+                for row in rows {
+                    totals = totals.checked_add(row.validate_totals()?)?;
+                }
+            }
+            Self::Upper { rows, .. } if check_strictly_sorted(rows, |row| &row.first_name) => {
+                for row in rows {
+                    row.totals.validate(1)?;
+                    totals = totals.checked_add(row.totals)?;
+                }
+            }
+            _ => return Err(invalid("folder row name order")),
+        }
+        Ok(totals)
+    }
+}
+
+impl FolderTotals {
+    /// Reads all three declared counts in wire order.
+    fn take(cursor: &mut Cursor<'_>) -> Result<Self, DecodeError> {
+        let name_count = cursor.u64()?;
+        let FileTotals {
+            byte_count,
+            piece_count,
+        } = FileTotals::take(cursor)?;
+        Ok(Self {
+            name_count,
+            byte_count,
+            piece_count,
+        })
+    }
+
+    /// Emits the name count followed by the two file counts.
+    fn write(self, write: &mut impl FnMut(&[u8])) {
+        write(&self.name_count.to_be_bytes());
+        self.file_totals().write(write);
+    }
+
+    /// Checks the summary of a subtree with at least the given number of names.
+    fn validate(self, min_names: u64) -> Result<(), ListEncodeError> {
+        if self.name_count < min_names {
+            return Err(invalid("folder subtree name count"));
+        }
+        if self.byte_count != 0 || self.piece_count != 0 {
+            self.file_totals()
+                .validate()
+                .map_err(|_| ListEncodeError::FolderChildTotals)?;
+        }
+        Ok(())
+    }
+
+    /// Sums the counts without wrapping.
+    fn checked_add(self, other: Self) -> Result<Self, ListEncodeError> {
+        let FileTotals {
+            byte_count,
+            piece_count,
+        } = self
+            .file_totals()
+            .checked_add(other.file_totals())
+            .map_err(|_| ListEncodeError::FolderTotalsOverflow)?;
+        let name_count = self
+            .name_count
+            .checked_add(other.name_count)
+            .ok_or(ListEncodeError::FolderTotalsOverflow)?;
+        Ok(Self {
+            name_count,
+            byte_count,
+            piece_count,
+        })
+    }
+
+    /// Projects the file byte and piece counts.
+    fn file_totals(self) -> FileTotals {
+        FileTotals {
+            byte_count: self.byte_count,
+            piece_count: self.piece_count,
+        }
+    }
+}
+
+impl FolderEntry {
+    /// Takes one entry. For extensions, borrows the name and reads the kind,
+    /// option mask, any policy and mtime, and the grammar before checking
+    /// flags. It checks flags before testing the operation bit or copying the
+    /// name or payload.
+    fn take(cursor: &mut Cursor<'_>, operation: RecordOperation) -> Result<Self, ListDecodeError> {
+        let name_bytes = take_bounded_bytes(cursor, NAME_MAX, "folder name length")?;
+        let tag = cursor.u8();
+        // Ordinary entries report name errors before other row errors.
+        let name = match tag {
+            Ok(0x80..=0xff) => None,
+            _ => Some(decode_name(name_bytes)?),
+        };
+        let tag = tag?;
+        let mask = cursor.u8()?;
+        if mask & !(POLICY | MTIME) != 0 {
+            return Err(DecodeError::Invalid {
+                what: "folder entry option mask",
+            }
+            .into());
+        }
+        let policy = if mask & POLICY != 0 {
+            Some(NonZeroU64::new(cursor.u64()?).ok_or(DecodeError::Invalid {
+                what: "folder entry policy",
+            })?)
+        } else {
+            None
+        };
+        let mtime = if mask & MTIME != 0 {
+            Some(take_timestamp(cursor)?)
+        } else {
+            None
+        };
+        let kind = match tag {
+            1 => FolderEntryKind::Folder(match cursor.u8()? {
+                0 => FolderContent::Empty,
+                1 => FolderContent::List(FolderRoot {
+                    id: take_id(cursor, "folder root id")?,
+                    height: cursor.u8()?,
+                    totals: FolderTotals::take(cursor)?,
+                }),
+                _ => {
+                    return Err(DecodeError::Invalid {
+                        what: "folder content tag",
+                    }
+                    .into());
+                }
+            }),
+            2 | 3 => FolderEntryKind::File {
+                executable: tag == 3,
+                content: FileContent::take(cursor)?,
+            },
+            4 => FolderEntryKind::Symlink(
+                SymlinkTarget::new(take_bytes(
+                    cursor,
+                    SYMLINK_TARGET_MAX,
+                    "symlink target length",
+                )?)
+                .map_err(ListDecodeError::SymlinkTarget)?,
+            ),
+            0x80..=0xff => {
+                let grammar = cursor.u8()?;
+                let flags = cursor.u8()?;
+                validate_extension_flags(flags).map_err(ListDecodeError::InvalidValue)?;
+                if flags & operation as u8 != 0 {
+                    return Err(ListDecodeError::RequiredFolderExtension { tag, grammar });
+                }
+                FolderEntryKind::Unknown {
+                    tag,
+                    grammar,
+                    flags,
+                    payload: take_bytes(cursor, EXTENSION_PAYLOAD_MAX, "folder extension length")?,
+                }
+            }
+            _ => {
+                return Err(DecodeError::Invalid {
+                    what: "folder entry kind",
+                }
+                .into());
+            }
+        };
+        Ok(Self {
+            name: name.map_or_else(|| decode_name(name_bytes), Ok)?,
+            policy,
+            mtime,
+            kind,
+        })
+    }
+
+    /// Emits the fields of a locally validated entry.
+    fn write(&self, write: &mut impl FnMut(&[u8])) {
+        let tag = match self.kind {
+            FolderEntryKind::Folder(_) => 1,
+            FolderEntryKind::File { executable, .. } => {
+                if executable {
+                    3
+                } else {
+                    2
+                }
+            }
+            FolderEntryKind::Symlink(_) => 4,
+            FolderEntryKind::Unknown { tag, .. } => tag,
+        };
+        let mask =
+            (u8::from(self.policy.is_some()) * POLICY) | (u8::from(self.mtime.is_some()) * MTIME);
+        write_bytes(self.name.as_bytes(), write);
+        write(&[tag, mask]);
+        if let Some(policy) = self.policy {
+            write(&policy.get().to_be_bytes());
+        }
+        if let Some(mtime) = self.mtime {
+            write(&mtime.secs.to_be_bytes());
+            write(&mtime.nanos.to_be_bytes());
+        }
+        match &self.kind {
+            FolderEntryKind::Folder(FolderContent::Empty) => write(&[0]),
+            FolderEntryKind::Folder(FolderContent::List(root)) => {
+                write(&[1]);
+                write(&root.id.to_bytes());
+                write(&[root.height]);
+                root.totals.write(write);
+            }
+            FolderEntryKind::File { content, .. } => content.write(write),
+            FolderEntryKind::Symlink(target) => write_bytes(target.as_bytes(), write),
+            FolderEntryKind::Unknown {
+                grammar,
+                flags,
+                payload,
+                ..
+            } => {
+                write(&[*grammar, *flags]);
+                write_bytes(payload, write);
+            }
+        }
+    }
+
+    /// Validates the occurrence and counts its name and declared contents.
+    fn validate_totals(&self) -> Result<FolderTotals, ListEncodeError> {
+        if self.mtime.is_some_and(|mtime| !mtime.is_valid()) {
+            return Err(invalid("folder entry mtime"));
+        }
+        let mut totals = FolderTotals {
+            name_count: 1,
+            ..FolderTotals::default()
+        };
+        match &self.kind {
+            FolderEntryKind::Folder(FolderContent::List(root)) => {
+                if root.height > MAX_HEIGHT {
+                    return Err(invalid("folder root height"));
+                }
+                root.totals.validate(if root.height == 0 { 1 } else { 2 })?;
+                totals = totals.checked_add(root.totals)?;
+            }
+            FolderEntryKind::File { content, .. } => {
+                let file = content.validate_totals()?;
+                totals.byte_count = file.byte_count;
+                totals.piece_count = file.piece_count;
+            }
+            FolderEntryKind::Unknown {
+                tag,
+                flags,
+                payload,
+                ..
+            } => {
+                if *tag < 0x80 || payload.len() > EXTENSION_PAYLOAD_MAX {
+                    return Err(invalid("folder extension framing"));
+                }
+                validate_extension_flags(*flags)?;
+                if flags & RecordOperation::Read as u8 != 0 {
+                    return Err(ListEncodeError::UnknownFolderTotals { tag: *tag });
+                }
+            }
+            FolderEntryKind::Folder(FolderContent::Empty) | FolderEntryKind::Symlink(_) => {}
+        }
+        Ok(totals)
+    }
+}
+
+/// Checks that the extension flags contain only defined operation bits.
+fn validate_extension_flags(flags: u8) -> Result<(), ListEncodeError> {
+    if flags & !OPERATION_FLAGS != 0 {
+        return Err(invalid("folder extension framing"));
+    }
+    Ok(())
+}
+
+/// Emits a u64 byte count and the exact bytes.
+fn write_bytes(bytes: &[u8], write: &mut impl FnMut(&[u8])) {
+    write(&(bytes.len() as u64).to_be_bytes());
+    write(bytes);
+}
+
+/// Reads one long field, bounding its allocation by the field cap and available bytes.
+fn take_bytes(
+    cursor: &mut Cursor<'_>,
+    cap: usize,
+    what: &'static str,
+) -> Result<Vec<u8>, ListDecodeError> {
+    copy_bytes(take_bounded_bytes(cursor, cap, what)?)
+}
+
+/// Copies already bounded field bytes into fallibly reserved storage.
+fn copy_bytes(source: &[u8]) -> Result<Vec<u8>, ListDecodeError> {
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(source.len())
+        .map_err(|_| ListDecodeError::FolderAllocationFailed)?;
+    bytes.extend_from_slice(source);
+    #[cfg(test)]
+    tests::COPIED_FIELD_BYTES.set(true);
+    Ok(bytes)
+}
+
+/// Reads a long-form name and applies the shared byte-level name rules.
+fn take_name(cursor: &mut Cursor<'_>) -> Result<Name, ListDecodeError> {
+    decode_name(take_bounded_bytes(cursor, NAME_MAX, "folder name length")?)
+}
+
+/// Copies and validates a bounded name field.
+fn decode_name(bytes: &[u8]) -> Result<Name, ListDecodeError> {
+    Name::new(copy_bytes(bytes)?).map_err(ListDecodeError::Name)
+}
+
+/// Reports a locally invalid folder value.
+fn invalid(what: &'static str) -> ListEncodeError {
+    ListEncodeError::Folder(DecodeError::Invalid { what })
+}
+
+#[cfg(test)]
+mod tests;

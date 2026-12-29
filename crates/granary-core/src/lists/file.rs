@@ -6,16 +6,15 @@
 //! A file part body starts with its height, byte count, piece count and row
 //! count. Each row is a tagged hash followed by two big-endian u64 fields.
 
-use std::fmt;
-
 use crate::encoding::record::{
-    HEADER_LEN, RecordDecodeError, RecordKind, TEST_VERSION, open_record_envelope, record_envelope,
+    HEADER_LEN, RecordKind, TEST_VERSION, open_record_envelope, record_envelope,
 };
 use crate::encoding::{Cursor, DecodeError};
 use crate::hash::{GRAIN_ID_BINARY_LEN, GrainId, GrainIdHasher, HashAlgorithm};
 use crate::sheaf::take_id;
 
-const MAX_HEIGHT: u8 = 15;
+pub use super::{ListDecodeError, ListEncodeError};
+use super::{MAX_HEIGHT, take_rows};
 const MAX_ROWS: usize = 2_048;
 const MAX_PIECE_LENGTH: usize = 2_097_152;
 const MAX_PIECE_BYTES: usize = HEADER_LEN + MAX_PIECE_LENGTH;
@@ -30,6 +29,22 @@ const _: () = assert!(crate::thresh::MAX_GRAIN <= MAX_PIECE_LENGTH);
 pub struct FileTotals {
     pub byte_count: u64,
     pub piece_count: u64,
+}
+
+/// Contents of a file occurrence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileContent {
+    Empty,
+    Piece { id: GrainId, length: u64 },
+    List(FileRoot),
+}
+
+/// A declared file list root and its summary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileRoot {
+    pub id: GrainId,
+    pub height: u8,
+    pub totals: FileTotals,
 }
 
 /// A run of adjacent occurrences of one plain piece.
@@ -54,97 +69,9 @@ pub enum FilePart {
     Upper { height: u8, rows: Vec<FileChild> },
 }
 
-/// A failure to encode a list value or frame a piece.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum ListEncodeError {
-    Height,
-    RowCount,
-    PieceLength,
-    ZeroRepeats,
-    UnmergedRows,
-    ConflictingLengths,
-    ChildTotals,
-    TotalsOverflow,
-    AllocationFailed,
-    Record(RecordDecodeError),
-}
-
-impl fmt::Display for ListEncodeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Height => "invalid file part height",
-            Self::RowCount => "invalid file part row count",
-            Self::PieceLength => "invalid piece length",
-            Self::ZeroRepeats => "zero piece repeat count",
-            Self::UnmergedRows => "adjacent equal pieces must form one run",
-            Self::ConflictingLengths => "adjacent occurrences of a piece have conflicting lengths",
-            Self::ChildTotals => "invalid file child totals",
-            Self::TotalsOverflow => "file totals overflow",
-            Self::AllocationFailed => "could not reserve space for file part bytes",
-            Self::Record(error) => return error.fmt(f),
-        })
-    }
-}
-
-impl std::error::Error for ListEncodeError {
-    /// Returns the record framing error, if this error wraps one.
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Record(error) => Some(error),
-            _ => None,
-        }
-    }
-}
-
-/// A failure to decode a list record or verify a piece.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum ListDecodeError {
-    Record(RecordDecodeError),
-    Decode(DecodeError),
-    InvalidValue(ListEncodeError),
-    TotalsMismatch,
-    PieceLengthMismatch,
-    PieceIdMismatch,
-    AllocationFailed,
-}
-
-impl fmt::Display for ListDecodeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Record(error) => return error.fmt(f),
-            Self::Decode(error) => return error.fmt(f),
-            Self::InvalidValue(error) => return error.fmt(f),
-            Self::TotalsMismatch => "file part totals do not match its rows",
-            Self::PieceLengthMismatch => "piece length does not match its reference",
-            Self::PieceIdMismatch => "piece identity does not match its reference",
-            Self::AllocationFailed => "could not reserve space for file part rows",
-        })
-    }
-}
-
-impl std::error::Error for ListDecodeError {
-    /// Returns the underlying framing, decode or validation error, if any.
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Record(error) => Some(error),
-            Self::Decode(error) => Some(error),
-            Self::InvalidValue(error) => Some(error),
-            _ => None,
-        }
-    }
-}
-
-impl From<DecodeError> for ListDecodeError {
-    fn from(error: DecodeError) -> Self {
-        Self::Decode(error)
-    }
-}
-
 impl FileTotals {
     /// Reads the byte count followed by the piece occurrence count.
-    fn take(cursor: &mut Cursor<'_>) -> Result<Self, DecodeError> {
+    pub(super) fn take(cursor: &mut Cursor<'_>) -> Result<Self, DecodeError> {
         Ok(Self {
             byte_count: cursor.u64()?,
             piece_count: cursor.u64()?,
@@ -153,12 +80,28 @@ impl FileTotals {
 
     /// Appends the byte and piece occurrence counts in wire order.
     fn push(self, out: &mut Vec<u8>) {
-        out.extend_from_slice(&self.byte_count.to_be_bytes());
-        out.extend_from_slice(&self.piece_count.to_be_bytes());
+        self.write(&mut |bytes| out.extend_from_slice(bytes));
+    }
+
+    /// Emits the byte and piece occurrence counts in wire order.
+    pub(super) fn write(self, write: &mut impl FnMut(&[u8])) {
+        write(&self.byte_count.to_be_bytes());
+        write(&self.piece_count.to_be_bytes());
+    }
+
+    /// Checks the summary of a nonempty list against the possible piece lengths.
+    pub(super) fn validate(self) -> Result<(), ListEncodeError> {
+        if self.piece_count == 0
+            || self.byte_count < self.piece_count
+            || self.byte_count > self.piece_count.saturating_mul(MAX_PIECE_LENGTH as u64)
+        {
+            return Err(ListEncodeError::ChildTotals);
+        }
+        Ok(())
     }
 
     /// Adds counts without wrapping either total.
-    fn checked_add(self, other: Self) -> Result<Self, ListEncodeError> {
+    pub(super) fn checked_add(self, other: Self) -> Result<Self, ListEncodeError> {
         Ok(Self {
             byte_count: self
                 .byte_count
@@ -169,6 +112,69 @@ impl FileTotals {
                 .checked_add(other.piece_count)
                 .ok_or(ListEncodeError::TotalsOverflow)?,
         })
+    }
+}
+
+impl FileContent {
+    /// Reads the inline content tag and its selected fields.
+    pub(super) fn take(cursor: &mut Cursor<'_>) -> Result<Self, DecodeError> {
+        match cursor.u8()? {
+            0 => Ok(Self::Empty),
+            1 => Ok(Self::Piece {
+                id: take_id(cursor, "piece id")?,
+                length: cursor.u64()?,
+            }),
+            2 => Ok(Self::List(FileRoot {
+                id: take_id(cursor, "file root id")?,
+                height: cursor.u8()?,
+                totals: FileTotals::take(cursor)?,
+            })),
+            _ => Err(DecodeError::Invalid {
+                what: "file content tag",
+            }),
+        }
+    }
+
+    /// Emits the inline representation after its totals have been validated.
+    pub(super) fn write(self, write: &mut impl FnMut(&[u8])) {
+        match self {
+            Self::Empty => write(&[0]),
+            Self::Piece { id, length } => {
+                write(&[1]);
+                write(&id.to_bytes());
+                write(&length.to_be_bytes());
+            }
+            Self::List(root) => {
+                write(&[2]);
+                write(&root.id.to_bytes());
+                write(&[root.height]);
+                root.totals.write(write);
+            }
+        }
+    }
+
+    /// Checks the canonical inline arm and returns its declared file totals.
+    pub(super) fn validate_totals(self) -> Result<FileTotals, ListEncodeError> {
+        match self {
+            Self::Empty => Ok(FileTotals::default()),
+            Self::Piece { length, .. } => {
+                validate_piece_length(length)?;
+                Ok(FileTotals {
+                    byte_count: length,
+                    piece_count: 1,
+                })
+            }
+            Self::List(root) => {
+                if root.height > MAX_HEIGHT {
+                    return Err(ListEncodeError::Height);
+                }
+                root.totals.validate()?;
+                if root.totals.piece_count < 2 {
+                    return Err(ListEncodeError::ChildTotals);
+                }
+                Ok(root.totals)
+            }
+        }
     }
 }
 
@@ -242,26 +248,35 @@ impl FilePart {
         let count = usize::try_from(cursor.u64()?)
             .map_err(|_| ListDecodeError::InvalidValue(ListEncodeError::RowCount))?;
         validate_part_shape(height, count).map_err(ListDecodeError::InvalidValue)?;
-        if count > cursor.remaining() / ROW_LEN {
-            return Err(DecodeError::Truncated.into());
-        }
         let part = if height == 0 {
-            Self::Leaf(take_rows(&mut cursor, count, |cursor| {
-                Ok(FileRow {
-                    id: take_id(cursor, "piece id")?,
-                    length: cursor.u64()?,
-                    repeat_count: cursor.u64()?,
-                })
-            })?)
+            Self::Leaf(take_rows(
+                &mut cursor,
+                count,
+                ROW_LEN,
+                ListDecodeError::AllocationFailed,
+                |cursor| {
+                    Ok(FileRow {
+                        id: take_id(cursor, "piece id")?,
+                        length: cursor.u64()?,
+                        repeat_count: cursor.u64()?,
+                    })
+                },
+            )?)
         } else {
             Self::Upper {
                 height,
-                rows: take_rows(&mut cursor, count, |cursor| {
-                    Ok(FileChild {
-                        id: take_id(cursor, "file child id")?,
-                        totals: FileTotals::take(cursor)?,
-                    })
-                })?,
+                rows: take_rows(
+                    &mut cursor,
+                    count,
+                    ROW_LEN,
+                    ListDecodeError::AllocationFailed,
+                    |cursor| {
+                        Ok(FileChild {
+                            id: take_id(cursor, "file child id")?,
+                            totals: FileTotals::take(cursor)?,
+                        })
+                    },
+                )?,
             }
         };
         cursor.finish()?;
@@ -307,13 +322,7 @@ impl FilePart {
             Self::Upper { rows, .. } => {
                 for row in rows {
                     let child = row.totals;
-                    if child.piece_count == 0
-                        || child.byte_count < child.piece_count
-                        || child.byte_count
-                            > child.piece_count.saturating_mul(MAX_PIECE_LENGTH as u64)
-                    {
-                        return Err(ListEncodeError::ChildTotals);
-                    }
+                    child.validate()?;
                     totals = totals.checked_add(child)?;
                 }
             }
@@ -331,21 +340,6 @@ fn validate_part_shape(height: u8, count: usize) -> Result<(), ListEncodeError> 
         return Err(ListEncodeError::RowCount);
     }
     Ok(())
-}
-
-/// Reserves the already byte-bounded row count and decodes exactly that many rows.
-fn take_rows<T>(
-    cursor: &mut Cursor<'_>,
-    count: usize,
-    mut take: impl FnMut(&mut Cursor<'_>) -> Result<T, DecodeError>,
-) -> Result<Vec<T>, ListDecodeError> {
-    let mut rows = Vec::new();
-    rows.try_reserve_exact(count)
-        .map_err(|_| ListDecodeError::AllocationFailed)?;
-    for _ in 0..count {
-        rows.push(take(cursor)?);
-    }
-    Ok(rows)
 }
 
 /// Checks the logical payload length of a plain piece.
