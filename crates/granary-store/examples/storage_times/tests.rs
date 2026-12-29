@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
+use std::net::SocketAddr;
 use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -387,13 +388,39 @@ impl object_store::client::HttpService for MissingPutEtag {
     }
 }
 
-/// The first timed create needs a revision from PUT even when GET has one.
-#[tokio::test]
+/// The check, cleanup and late-key notes leave the full budget for timing the writes.
+/// The first timed create requires an acknowledged revision.
+#[tokio::test(start_paused = true)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "simulates check, cleanup and late-key output time on the paused Tokio clock"
+)]
 async fn first_timed_create_requires_acknowledged_revision() {
     let store = MissingPutEtag::client(false);
     let prefix = Path::from("scratch/timing");
     let writes = Arc::new(Mutex::new(ScratchWrites::default()));
-    let error = measure_all(&store, &prefix, &writes, 1, now() + RUN_TIMEOUT)
+    let mut reported_late_keys = false;
+    let ((), deadline) = timing_deadline_after_check(
+        async {
+            tokio::time::sleep(Duration::from_mins(5)).await;
+            // The check future stays pending until cleanup finishes.
+            tokio::time::sleep(Duration::from_secs(15)).await;
+            Ok(())
+        },
+        async |()| {
+            // The caller cannot start timing until the late-key notes have been printed.
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            reported_late_keys = true;
+        },
+    )
+    .await
+    .unwrap();
+    assert!(reported_late_keys, "late-key reporting did not finish");
+    assert_eq!(
+        deadline.saturating_duration_since(now()),
+        Duration::from_secs(295)
+    );
+    let error = measure_all(&store, &prefix, &writes, 1, deadline)
         .await
         .err()
         .unwrap();
@@ -574,10 +601,12 @@ struct Requests {
     next: Arc<AtomicUsize>,
     calls: Arc<std::sync::Mutex<Vec<(usize, Method, String)>>>,
     client: usize,
+    refuse_connection: bool,
+    timeout_after_create: bool,
 }
 
 impl HttpConnector for Requests {
-    // Assigns an identity and checks that only the two checked clients disable pooling.
+    // Assigns a client identity and checks the idle pool and connect timeout settings.
     fn connect(&self, options: &ClientOptions) -> object_store::Result<HttpClient> {
         let client = self.next.fetch_add(1, Ordering::Relaxed);
         assert_eq!(
@@ -587,6 +616,16 @@ impl HttpConnector for Requests {
             if client == 0 { None } else { Some("0") },
             "unexpected idle pool setting for client {client}"
         );
+        let expected = if client == 0 {
+            ClientOptions::default()
+        } else {
+            ClientOptions::default().with_connect_timeout(Duration::from_millis(1500))
+        };
+        assert_eq!(
+            options.get_config_value(&ClientConfigKey::ConnectTimeout),
+            expected.get_config_value(&ClientConfigKey::ConnectTimeout),
+            "unexpected connect timeout for client {client}"
+        );
         Ok(HttpClient::new(Self {
             client,
             ..self.clone()
@@ -595,7 +634,7 @@ impl HttpConnector for Requests {
 }
 
 impl HttpService for Requests {
-    // The first create commits before its 503, and the cleanup DELETE fails.
+    // The first create commits before its error, and the cleanup DELETE fails.
     fn call<'a, 'f>(
         &'a self,
         request: HttpRequest,
@@ -609,8 +648,20 @@ impl HttpService for Requests {
         let repeated = calls.iter().any(|(_, called, _)| called == method);
         let path = request.uri().path();
         calls.push((self.client, method.clone(), path.to_owned()));
+        if self.refuse_connection {
+            return Box::pin(std::future::ready(Err(HttpError::new(
+                object_store::client::HttpErrorKind::Connect,
+                std::io::Error::other("private diagnostic fixture"),
+            ))));
+        }
         let (parent, name) = path.rsplit_once('/').unwrap();
         let run = parent.rsplit('/').next().unwrap();
+        if self.timeout_after_create && method == Method::PUT && name == "create" && !repeated {
+            return Box::pin(std::future::ready(Err(HttpError::new(
+                object_store::client::HttpErrorKind::Timeout,
+                std::io::Error::from(std::io::ErrorKind::TimedOut),
+            ))));
+        }
         if method == Method::GET && name == "create" {
             let response = s3_get_response(format!("{run}/original").into_bytes());
             return Box::pin(std::future::ready(Ok(response)));
@@ -624,6 +675,49 @@ impl HttpService for Requests {
         };
         Box::pin(std::future::ready(Ok(response)))
     }
+}
+
+/// The final connection diagnostic prints only the help command and redacts store details.
+#[tokio::test(start_paused = true)]
+async fn probe_connection_error_omits_rerun_command() {
+    let options = parse_args(
+        [
+            "--prefix=--json",
+            "--endpoint=https://fixture.invalid/private-path-fixture",
+            "--bucket=scratch",
+        ]
+        .map(str::to_owned),
+        |_| None,
+    )
+    .unwrap()
+    .unwrap();
+    let builder = s3_client(&options, |_| Ok("private-secret-fixture".to_owned()))
+        .unwrap()
+        .with_http_connector(Requests {
+            refuse_connection: true,
+            ..Requests::default()
+        });
+    let mut message = String::new();
+    let exit = invoke(&options, Ok(builder), |diagnostic| {
+        message = diagnostic.to_string();
+    })
+    .await;
+    assert_eq!(exit, ExitCode::FAILURE);
+    assert!(
+        message.contains("check the network and store address"),
+        "{message}"
+    );
+    assert!(!message.contains("private diagnostic fixture"), "{message}");
+    assert!(!message.contains("private-secret-fixture"), "{message}");
+    assert!(!message.contains("fixture.invalid"), "{message}");
+    assert!(!message.contains("private-path-fixture"), "{message}");
+    assert_eq!(message.matches("cargo run").count(), 1, "{message}");
+    assert!(
+        message.ends_with(
+            "\nRun cargo run --locked -p granary-store --example storage_times -- --help"
+        ),
+        "{message}"
+    );
 }
 
 /// The example sends a create once and reports failure from the separate cleanup client.
@@ -663,7 +757,7 @@ async fn probe_clients_send_once_and_cleanup_reports_remaining_keys() {
     let has_guidance = error.contains("check scratch delete permissions and store availability");
     assert_eq!(
         (puts, deletes.len(), distinct_cleanup, has_guidance),
-        (2, 2, true, true),
+        (2, 1, true, true),
         "{calls:?}\n{error}"
     );
     let (_, _, path) = deletes.first().unwrap();
@@ -671,25 +765,190 @@ async fn probe_clients_send_once_and_cleanup_reports_remaining_keys() {
     assert!(error.lines().any(|line| line == key), "{error}");
 }
 
-/// The first checked client sends its PUT and cleanup verification GET on separate sockets.
-#[tokio::test]
+/// A client-reported timeout skips the check's read-back and goes straight to cleanup.
+#[tokio::test(start_paused = true)]
+async fn probe_stops_on_client_timeout_after_first_create() {
+    let options = parse_args(
+        [
+            "--prefix=scratch",
+            "--endpoint=https://example.invalid",
+            "--bucket=scratch",
+        ]
+        .map(str::to_owned),
+        |_| None,
+    )
+    .unwrap()
+    .unwrap();
+    let requests = Requests {
+        timeout_after_create: true,
+        ..Requests::default()
+    };
+    let builder = s3_client(&options, |_| Ok("synthetic".to_owned()))
+        .unwrap()
+        .with_http_connector(requests.clone());
+    let error = run(&options, builder).await.unwrap_err();
+    let calls = requests.calls.lock().unwrap();
+    assert!(error.starts_with("create timed out"), "{error}\n{calls:?}");
+    assert_eq!(
+        calls
+            .iter()
+            .map(|(client, method, _)| (*client, method))
+            .collect::<Vec<_>>(),
+        [
+            (1, &Method::PUT),
+            (1, &Method::GET),
+            (3, &Method::DELETE),
+            (1, &Method::GET)
+        ],
+        "{calls:?}"
+    );
+}
+
+#[derive(Clone, Debug, Default)]
+struct StalledResolver(Arc<AtomicUsize>);
+
+impl reqwest::dns::Resolve for StalledResolver {
+    /// Leaves resolution pending without performing DNS or opening a socket.
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        assert_eq!(name.as_str(), "fixture.invalid");
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Box::pin(std::future::pending())
+    }
+}
+
+impl HttpConnector for StalledResolver {
+    /// Installs the in-process resolver on a client with a short connect timeout.
+    fn connect(&self, _: &ClientOptions) -> object_store::Result<HttpClient> {
+        Ok(HttpClient::new(
+            reqwest::Client::builder()
+                .no_proxy()
+                .connect_timeout(Duration::from_millis(100))
+                .dns_resolver(Arc::new(self.clone()))
+                .build()
+                .unwrap(),
+        ))
+    }
+}
+
+/// A real reqwest connect timeout can exhaust all three probe attempts without a socket.
+#[tokio::test(start_paused = true)]
+async fn probe_retries_typed_connect_timeout() {
+    let resolver = StalledResolver::default();
+    let store = AmazonS3Builder::new()
+        .with_endpoint("https://fixture.invalid")
+        .with_bucket_name("scratch")
+        .with_region("us-east-1")
+        .with_access_key_id("synthetic")
+        .with_secret_access_key("synthetic")
+        .with_http_connector(resolver.clone())
+        .with_retry(RetryConfig {
+            max_retries: 0,
+            ..RetryConfig::default()
+        })
+        .build()
+        .unwrap();
+    let error = check_conditional_writes(
+        &store,
+        &store,
+        &store,
+        &Path::from("scratch"),
+        NonZeroU32::MIN,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(resolver.0.load(Ordering::Relaxed), 3, "{error:?}");
+    assert!(
+        matches!(
+            error,
+            ConditionError::Connect {
+                operation: "create",
+                attempt_count: 3,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+}
+
+#[derive(Debug)]
+struct LoopbackResolver {
+    refused: SocketAddr,
+    listening: SocketAddr,
+    refusals: usize,
+    calls: AtomicUsize,
+}
+
+impl reqwest::dns::Resolve for LoopbackResolver {
+    /// Supplies one local address per connection so TCP cannot fall back on its own.
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        assert_eq!(name.as_str(), "fixture.invalid");
+        let attempt = self.calls.fetch_add(1, Ordering::Relaxed);
+        let addr = if attempt < self.refusals {
+            self.refused
+        } else {
+            self.listening
+        };
+        Box::pin(std::future::ready(Ok(Box::new(std::iter::once(addr)) as _)))
+    }
+}
+
+#[derive(Clone, Debug)]
+struct LoopbackConnector(Arc<LoopbackResolver>);
+
+impl HttpConnector for LoopbackConnector {
+    /// Builds an HTTP/1 client whose resolver only returns loopback addresses.
+    fn connect(&self, _: &ClientOptions) -> object_store::Result<HttpClient> {
+        Ok(HttpClient::new(
+            reqwest::Client::builder()
+                .no_proxy()
+                .http1_only()
+                .pool_max_idle_per_host(0)
+                .redirect(reqwest::redirect::Policy::none())
+                .dns_resolver(self.0.clone())
+                .build()
+                .unwrap(),
+        ))
+    }
+}
+
+/// Runs the example against a server that records each request after consuming its body.
 #[expect(
     clippy::disallowed_methods,
     reason = "drives real loopback connections outside the deterministic simulator"
 )]
-async fn probe_clients_open_new_connections() {
+async fn probe_loopback(
+    refusals: usize,
+    reset_put: bool,
+) -> (String, Vec<(String, String, SocketAddr)>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listening = listener.local_addr().unwrap();
+    let resolver = Arc::new(LoopbackResolver {
+        // Normally nothing listens on port 1. A port bound without listening
+        // would not do: macOS leaves such a connection unanswered.
+        refused: SocketAddr::from(([127, 0, 0, 1], 1)),
+        listening,
+        refusals,
+        calls: AtomicUsize::new(0),
+    });
+    let endpoint = if refusals == 0 {
+        format!("http://{listening}")
+    } else {
+        "http://fixture.invalid".to_owned()
+    };
     let options = parse_args(
         [
             "--prefix=scratch".to_owned(),
-            format!("--endpoint=http://{}", listener.local_addr().unwrap()),
+            format!("--endpoint={endpoint}"),
             "--bucket=scratch".to_owned(),
         ],
         |_| None,
     )
     .unwrap()
     .unwrap();
-    let builder = s3_client(&options, |_| Ok("synthetic".to_owned())).unwrap();
+    let mut builder = s3_client(&options, |_| Ok("synthetic".to_owned())).unwrap();
+    if refusals != 0 {
+        builder = builder.with_http_connector(LoopbackConnector(resolver.clone()));
+    }
     let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut serve = pin!(async {
         let mut connections = JoinSet::new();
@@ -726,7 +985,12 @@ async fn probe_clients_open_new_connections() {
                         "GET" => "404 Not Found",
                         _ => panic!("unexpected request method {method}"),
                     };
+                    let reset = reset_put && method == "PUT";
                     calls.lock().unwrap().push((method, path, peer));
+                    if reset {
+                        stream.get_ref().set_zero_linger().unwrap();
+                        return;
+                    }
                     let response = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n");
                     stream.write_all(response.as_bytes()).await.unwrap();
                     line.clear();
@@ -735,7 +999,7 @@ async fn probe_clients_open_new_connections() {
         }
     });
     let mut probe = pin!(run(&options, builder));
-    timeout(
+    let error = timeout(
         Duration::from_secs(10),
         poll_fn(|cx| {
             let _ = serve.as_mut().poll(cx);
@@ -745,7 +1009,18 @@ async fn probe_clients_open_new_connections() {
     .await
     .unwrap()
     .unwrap_err();
-    let calls = calls.lock().unwrap();
+    let calls = std::mem::take(&mut *calls.lock().unwrap());
+    assert!(
+        refusals == 0 || resolver.calls.load(Ordering::Relaxed) > refusals,
+        "{error}"
+    );
+    (error, calls)
+}
+
+/// The first checked client sends its PUT and cleanup verification GET on separate sockets.
+#[tokio::test]
+async fn probe_clients_open_new_connections() {
+    let (_, calls) = probe_loopback(0, false).await;
     let first_key: Vec<_> = calls
         .iter()
         .filter(|(_, path, _)| path.ends_with("/create"))
@@ -757,5 +1032,33 @@ async fn probe_clients_open_new_connections() {
     assert_ne!(
         put, cleanup_get,
         "the first client reused its PUT connection"
+    );
+}
+
+/// Two real TCP refusals are followed by one HTTP PUT that receives a response.
+#[tokio::test]
+async fn probe_retries_refused_tcp_connections() {
+    let (error, calls) = probe_loopback(2, false).await;
+    assert!(error.contains("check scratch permissions"), "{error}");
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|(method, _, _)| method == "PUT")
+            .count(),
+        1
+    );
+}
+
+/// A reset after the peer consumed the PUT is ambiguous and is never resent.
+#[tokio::test]
+async fn probe_does_not_retry_reset_after_put() {
+    let (error, calls) = probe_loopback(0, true).await;
+    assert!(error.contains("check scratch permissions"), "{error}");
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|(method, _, _)| method == "PUT")
+            .count(),
+        1
     );
 }

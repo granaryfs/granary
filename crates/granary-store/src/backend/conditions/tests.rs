@@ -4,13 +4,14 @@
 use super::*;
 use object_store::aws::{AmazonS3Builder, S3ConditionalPut};
 use object_store::client::{
-    HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpService,
+    HttpClient, HttpConnector, HttpError, HttpErrorKind, HttpRequest, HttpResponse, HttpService,
 };
 use object_store::memory::InMemory;
 use object_store::{
     ClientOptions, CopyOptions, Extensions, GetOptions, GetResult, ListResult, MultipartUpload,
     ObjectMeta, PutMultipartOptions, PutOptions, PutPayload, PutResult, RetryConfig,
 };
+use std::cell::Cell;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -43,6 +44,7 @@ enum Fault {
     DeleteReportedMissing,
     DeleteDeadline,
     DeleteThenError,
+    DeleteThenTimeout,
     CreateDeadline,
     ReplaceDeadline,
     LostCreateAndUnreadable,
@@ -58,7 +60,7 @@ enum Fault {
     DeleteError,
     EqualRevision,
     CleanupRefill,
-    RaceConflict,
+    RaceConflict { late: bool, replay_connect: bool },
     RaceCommitFirst { replace: bool, retry: bool },
     RaceCommitLast { replace: bool },
     CommitAndDeny,
@@ -73,8 +75,40 @@ enum Fault {
     RaceDeadline,
     ContradictoryRace,
     UnreadableRace,
-    SlowRequests,
+    SlowRequests(Duration),
+    Unresponsive,
     SlowCleanup,
+    Connect { failures: usize, delay: Duration },
+    ConnectRace,
+    ConnectReadAndDelete,
+    ConnectRaceEveryRound,
+    ConnectRaceAlways,
+    ConnectReplaceRace(ReplaceSetup),
+    LateReplaceSetupRead,
+    ConnectRaceSerialRetry,
+    ConnectDelete { after: usize },
+    SentTransportError(HttpErrorKind),
+}
+
+/// The store's response to reading the setup after an interrupted replace race.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReplaceSetup {
+    Unchanged,
+    Missing,
+    ChangedBody,
+    ChangedRevision,
+    ChangedVersion,
+}
+
+/// Models the typed error delivered when the HTTP connector fails before sending.
+fn connect_error() -> StoreError {
+    StoreError::Generic {
+        store: "fixture",
+        source: Box::new(HttpError::new(
+            HttpErrorKind::Connect,
+            std::io::Error::from(std::io::ErrorKind::ConnectionRefused),
+        )),
+    }
 }
 
 #[derive(Debug)]
@@ -199,7 +233,7 @@ type BoxFut<'a, T> = Pin<Box<dyn Future<Output = object_store::Result<T>> + Send
 type BoxStream<T> = Pin<Box<dyn futures_core::Stream<Item = object_store::Result<T>> + Send>>;
 
 impl ObjectStore for FaultStore {
-    // Change only the named operation. Delegate other operations to InMemory.
+    // Simulates conditional PUT outcomes and records attempted writes.
     #[expect(
         clippy::too_many_lines,
         reason = "keeps the independent PUT fault cases together"
@@ -208,6 +242,7 @@ impl ObjectStore for FaultStore {
         clippy::disallowed_methods,
         reason = "drives the paused Tokio clock in tests"
     )]
+    /// Applies fixture write faults around an in-memory PUT.
     fn put_opts<'a, 'b, 'f>(
         &'a self,
         path: &'b Path,
@@ -220,9 +255,31 @@ impl ObjectStore for FaultStore {
         Self: 'f,
     {
         Box::pin(async move {
-            self.put_count.fetch_add(1, Ordering::Relaxed);
-            if self.fault == Fault::SlowRequests {
-                tokio::time::sleep(Duration::from_secs(4)).await;
+            let attempt = self.put_count.fetch_add(1, Ordering::Relaxed);
+            if let Fault::SentTransportError(kind) = self.fault
+                && attempt == 0
+            {
+                return Err(StoreError::Generic {
+                    store: "fixture",
+                    source: Box::new(HttpError::new(
+                        kind,
+                        std::io::Error::from(std::io::ErrorKind::ConnectionReset),
+                    )),
+                });
+            }
+            if let Fault::Connect { failures, delay } = self.fault
+                && attempt < failures
+            {
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                return Err(connect_error());
+            }
+            if let Fault::SlowRequests(delay) = self.fault {
+                sleep(delay).await;
+            }
+            if self.fault == Fault::Unresponsive {
+                return std::future::pending().await;
             }
             let name = path.filename().unwrap();
             if name == "deleted" && opts.mode == PutMode::Create {
@@ -239,10 +296,49 @@ impl ObjectStore for FaultStore {
             };
             let race = create_race || replace_race;
             let repeat = race
-                && self.fault == Fault::RaceConflict
+                && matches!(self.fault, Fault::RaceConflict { .. })
                 && conflict_count.fetch_add(1, Ordering::Relaxed) != 0;
-            if race && !repeat {
+            if repeat
+                && matches!(
+                    self.fault,
+                    Fault::RaceConflict {
+                        replay_connect: true,
+                        ..
+                    }
+                )
+            {
+                return Err(connect_error());
+            }
+            let serial_retry =
+                self.fault == Fault::ConnectRaceSerialRetry && name == "create-race-0-retry-2";
+            if race && !repeat && !serial_retry {
                 self.race.wait().await;
+            }
+            if let Fault::ConnectReplaceRace(setup) = self.fault
+                && replace_race
+                && !name.contains("-retry-")
+            {
+                if !self.deleted_setup.swap(true, Ordering::Relaxed) {
+                    match setup {
+                        ReplaceSetup::Missing => self.inner.delete(path).await?,
+                        ReplaceSetup::ChangedBody => {
+                            self.stale
+                                .put(path, PutPayload::from_static(b"changed"))
+                                .await?;
+                        }
+                        _ => {}
+                    }
+                }
+                return Err(connect_error());
+            }
+            if race
+                && ((self.fault == Fault::ConnectRace
+                    && conflict_count.fetch_add(1, Ordering::Relaxed) == 0)
+                    || (self.fault == Fault::ConnectRaceEveryRound && !name.contains("-retry-"))
+                    || self.fault == Fault::ConnectRaceAlways
+                    || (self.fault == Fault::ConnectRaceSerialRetry && name == "create-race-0"))
+            {
+                return Err(connect_error());
             }
             let alias = self.alias(path);
             let path = alias.as_ref().unwrap_or(path);
@@ -290,8 +386,13 @@ impl ObjectStore for FaultStore {
                         extensions: Extensions::default(),
                     });
                 }
-                (_, Fault::RaceConflict, _) if race && !repeat => {
-                    return ConflictResponse::put(path, opts.mode).await;
+                (_, Fault::RaceConflict { late, .. }, _) if race && !repeat => {
+                    let result = ConflictResponse::put(path, opts.mode).await;
+                    if late {
+                        tokio::task::yield_now().await;
+                    }
+                    let _ = EXPIRE_AFTER_CONFLICT.try_with(|reads| reads.set(Some(1)));
+                    return result;
                 }
                 (PutMode::Create, Fault::CommitAndConflict, "create" | "create-retry") => {
                     self.inner.put_opts(path, payload, opts).await?;
@@ -502,6 +603,11 @@ impl ObjectStore for FaultStore {
                 // the version ID alongside a stable content ETag.
                 result.version = result.e_tag.replace("\"equal\"".to_owned());
             }
+            if self.fault == Fault::ConnectReplaceRace(ReplaceSetup::ChangedVersion)
+                && name == "replace-race-0"
+            {
+                result.version = None;
+            }
             if matches!(self.fault, Fault::MissingPutRevision | Fault::EmptyPutEtag) {
                 result.e_tag = (self.fault == Fault::EmptyPutEtag).then(String::new);
                 result.version = None;
@@ -512,9 +618,14 @@ impl ObjectStore for FaultStore {
 
     // Exposes the selected backend's stale body or revision metadata when requested.
     #[expect(
+        clippy::too_many_lines,
+        reason = "keeps the independent GET fault cases together"
+    )]
+    #[expect(
         clippy::disallowed_methods,
         reason = "drives the paused Tokio clock in tests"
     )]
+    /// Applies fixture read faults around an in-memory GET.
     fn get_opts<'a, 'b, 'f>(&'a self, path: &'b Path, opts: GetOptions) -> BoxFut<'f, GetResult>
     where
         'a: 'f,
@@ -522,7 +633,16 @@ impl ObjectStore for FaultStore {
         Self: 'f,
     {
         Box::pin(async move {
-            self.read_count.fetch_add(1, Ordering::Relaxed);
+            let attempt = self.read_count.fetch_add(1, Ordering::Relaxed);
+            if let Fault::SlowRequests(delay) = self.fault {
+                sleep(delay).await;
+            }
+            if self.fault == Fault::Unresponsive {
+                return std::future::pending().await;
+            }
+            if self.fault == Fault::ConnectReadAndDelete && attempt == 0 {
+                return Err(connect_error());
+            }
             if self.fault == Fault::SlowCleanup {
                 let reads = if path.filename() == Some("create-race-64") {
                     self.race_read_count.fetch_add(1, Ordering::Relaxed)
@@ -601,6 +721,29 @@ impl ObjectStore for FaultStore {
                 });
             }
             let mut result = self.inner.get_opts(path, opts).await?;
+            if path.filename() == Some("replace-race-0") {
+                let interrupted = self.deleted_setup.load(Ordering::Relaxed);
+                match self.fault {
+                    Fault::ConnectReplaceRace(ReplaceSetup::ChangedVersion) => {
+                        result.meta.version =
+                            Some(if interrupted { "v2" } else { "v1" }.to_owned());
+                    }
+                    Fault::ConnectReplaceRace(setup) if interrupted => match setup {
+                        ReplaceSetup::ChangedBody => {
+                            let changed = self.stale.get(path).await?;
+                            result.meta.size = changed.meta.size;
+                            result.range = changed.range;
+                            result.payload = changed.payload;
+                        }
+                        ReplaceSetup::ChangedRevision => {
+                            result.meta.e_tag = Some("changed".to_owned());
+                        }
+                        _ => {}
+                    },
+                    Fault::LateReplaceSetupRead => tokio::task::yield_now().await,
+                    _ => {}
+                }
+            }
             if self.fault == Fault::SizeRevision && path.filename() == Some("create") {
                 result.meta.e_tag = Some(result.meta.size.to_string());
             }
@@ -627,6 +770,17 @@ impl ObjectStore for FaultStore {
     // Counts calls at the handle boundary even when the fixture refuses to delete.
     fn delete_stream(&self, paths: BoxStream<Path>) -> BoxStream<Path> {
         let count = self.delete_count.fetch_add(1, Ordering::Relaxed);
+        if matches!(self.fault, Fault::ConnectDelete { after: 1 } if count == 1) {
+            return Box::pin(DeleteThenError(paths, || StoreError::PermissionDenied {
+                path: "fixture".to_owned(),
+                source: "delete refused".into(),
+            }));
+        }
+        if matches!(self.fault, Fault::ConnectDelete { after } if count >= after)
+            || (self.fault == Fault::ConnectReadAndDelete && count == 0)
+        {
+            return Box::pin(DeleteThenError(paths, connect_error));
+        }
         if self.fault == Fault::DeleteError {
             return Box::pin(DeleteReportedMissing(paths));
         }
@@ -638,7 +792,19 @@ impl ObjectStore for FaultStore {
             return Box::pin(DeleteThenPending(deleted));
         }
         if self.fault == Fault::DeleteThenError {
-            return Box::pin(DeleteThenError(deleted));
+            return Box::pin(DeleteThenError(deleted, || StoreError::Generic {
+                store: "fixture",
+                source: "delete response lost".into(),
+            }));
+        }
+        if self.fault == Fault::DeleteThenTimeout {
+            return Box::pin(DeleteThenError(deleted, || StoreError::Generic {
+                store: "fixture",
+                source: Box::new(HttpError::new(
+                    HttpErrorKind::Timeout,
+                    std::io::Error::from(std::io::ErrorKind::TimedOut),
+                )),
+            }));
         }
         if self.fault == Fault::DeleteReportedMissing {
             return Box::pin(DeleteReportedMissing(deleted));
@@ -699,8 +865,8 @@ impl futures_core::Stream for DeleteReportedMissing {
     }
 }
 
-/// Performs the DELETE and returns an ordinary store error.
-struct DeleteThenError(BoxStream<Path>);
+/// Replaces successful results from a key stream with a delete error.
+struct DeleteThenError(BoxStream<Path>, fn() -> StoreError);
 
 impl futures_core::Stream for DeleteThenError {
     type Item = object_store::Result<Path>;
@@ -711,10 +877,7 @@ impl futures_core::Stream for DeleteThenError {
         cx: &mut std::task::Context<'_>,
     ) -> Poll<Option<Self::Item>> {
         match self.0.as_mut().poll_next(cx) {
-            Poll::Ready(Some(Ok(_))) => Poll::Ready(Some(Err(StoreError::Generic {
-                store: "fixture",
-                source: "delete response lost".into(),
-            }))),
+            Poll::Ready(Some(Ok(_))) => Poll::Ready(Some(Err((self.1)()))),
             result => result,
         }
     }
@@ -1119,18 +1282,526 @@ async fn probe_deletes_only_through_cleanup_handle() {
     assert!(poll_fn(|cx| keys.as_mut().poll_next(cx)).await.is_none());
 }
 
-/// Many individually timely writes still stop at the whole-check deadline.
+/// A refused connection can be retried twice before the probe sends its first PUT.
 #[tokio::test(start_paused = true)]
-async fn check_deadline_bounds_slow_requests() {
-    let store = FaultStore::new(Fault::SlowRequests);
-    let error = timeout(
-        Duration::from_secs(121),
-        check_conditional_writes(
+async fn retries_unopened_connections() {
+    let store = FaultStore::new(Fault::Connect {
+        failures: 2,
+        delay: Duration::ZERO,
+    });
+    let report = check_conditional_writes(
+        &store,
+        &store,
+        &store,
+        &Path::from("tests"),
+        NonZeroU32::MIN,
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.overlapped_round_count, 2);
+    assert!(report.may_appear_later.is_empty());
+}
+
+/// No attempt starts before the 25 ms and 50 ms retry pauses elapse.
+#[tokio::test(start_paused = true)]
+async fn connect_retry_pauses_increase() {
+    let mut starts = Vec::new();
+    let path = Path::from("tests/key");
+    let result = request("create", &path, RequestAttempts::RetryConnect, || {
+        starts.push(now());
+        std::future::ready(Err::<(), _>(store_error("create", &path, connect_error())))
+    })
+    .await
+    .map_err(RequestError::into_error);
+    assert!(matches!(
+        result,
+        Err(ConditionError::Connect {
+            attempt_count: 3,
+            ..
+        })
+    ));
+    let [first, second, third] = starts.as_slice() else {
+        panic!("expected three attempts: {starts:?}");
+    };
+    assert_eq!(*second - *first, Duration::from_millis(25));
+    assert_eq!(*third - *second, Duration::from_millis(50));
+}
+
+/// Exhaustion reports the connection problem and counts only the attempted PUTs.
+#[tokio::test(start_paused = true)]
+async fn reports_exhausted_connections() {
+    let store = FaultStore::new(Fault::Connect {
+        failures: usize::MAX,
+        delay: Duration::ZERO,
+    });
+    let error = check_conditional_writes(
+        &store,
+        &store,
+        &store,
+        &Path::from("tests"),
+        NonZeroU32::MIN,
+    )
+    .await
+    .unwrap_err();
+    let message = error.to_string();
+    assert!(
+        message.contains("could not open a connection to the store after 3 attempts"),
+        "{message}"
+    );
+    assert!(
+        message.contains("check the network and store address"),
+        "{message}"
+    );
+    assert!(!message.contains("may appear later"), "{message}");
+    assert_eq!(store.put_count.load(Ordering::Relaxed), 3);
+    assert_eq!(store.read_count.load(Ordering::Relaxed), 0);
+}
+
+/// A timeout, reset or incomplete reply with no connector evidence remains ambiguous.
+#[tokio::test(start_paused = true)]
+async fn does_not_retry_ambiguous_transport_failures() {
+    for kind in [
+        HttpErrorKind::Timeout,
+        HttpErrorKind::Interrupted,
+        HttpErrorKind::Request,
+    ] {
+        let store = FaultStore::new(Fault::SentTransportError(kind));
+        let error = check_conditional_writes(
             &store,
             &store,
             &store,
             &Path::from("tests"),
-            NonZeroU32::MAX,
+            NonZeroU32::MIN,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("may appear later"), "{error}");
+        assert_eq!(store.put_count.load(Ordering::Relaxed), 1);
+    }
+}
+
+/// An unsent PUT whose retry pause expires leaves no key for cleanup or late-write reporting.
+#[tokio::test(start_paused = true)]
+async fn connect_retries_share_request_timeout() {
+    let store = FaultStore::new(Fault::Connect {
+        failures: usize::MAX,
+        delay: Duration::from_millis(4_990),
+    });
+    let error = check_conditional_writes(
+        &store,
+        &store,
+        &store,
+        &Path::from("tests"),
+        NonZeroU32::MIN,
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("create timed out"), "{error}");
+    assert_eq!(store.put_count.load(Ordering::Relaxed), 1);
+    assert_eq!(store.read_count.load(Ordering::Relaxed), 0);
+    assert!(matches!(error, ConditionError::Timeout { .. }), "{error}");
+}
+
+/// The original request deadline cuts off a second PUT attempt in progress.
+#[tokio::test(start_paused = true)]
+async fn request_deadline_cuts_off_second_attempt() {
+    let store = FaultStore::new(Fault::Connect {
+        failures: usize::MAX,
+        delay: Duration::from_secs(3),
+    });
+    let path = Path::from("tests/key");
+    let start = now();
+    let result = put(
+        &store,
+        &path,
+        "body",
+        PutMode::Create,
+        RequestAttempts::RetryConnect,
+    )
+    .await;
+    assert_eq!(store.put_count.load(Ordering::Relaxed), 2);
+    assert_eq!(start.elapsed(), Duration::from_secs(5));
+    assert!(matches!(
+        result,
+        Err(RequestError::Deadline(ConditionError::Timeout { .. }))
+    ));
+}
+
+/// A task that wakes after both timers must not start another request.
+#[tokio::test(start_paused = true)]
+async fn late_wake_does_not_retry_request() {
+    let store = FaultStore::new(Fault::Connect {
+        failures: usize::MAX,
+        delay: Duration::ZERO,
+    });
+    let prefix = Path::from("tests");
+    let (result, (), _) = poll_pair(
+        check_conditional_writes(&store, &store, &store, &prefix, NonZeroU32::MIN),
+        tokio::time::advance(REQUEST_TIMEOUT + Duration::from_millis(1)),
+    )
+    .await;
+    assert_eq!(store.put_count.load(Ordering::Relaxed), 1, "{result:?}");
+    assert!(result.unwrap_err().to_string().contains("create timed out"));
+}
+
+/// A task that wakes after the check deadline starts neither a new pair nor its setup.
+#[tokio::test(start_paused = true)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "schedules the late wake on the paused test clock"
+)]
+async fn late_wake_does_not_restart_races() {
+    for fault in [
+        Fault::ConnectRaceEveryRound,
+        Fault::ConnectReplaceRace(ReplaceSetup::Unchanged),
+    ] {
+        let store = FaultStore::new(fault);
+        let prefix = Path::from("tests");
+        let (result, puts, _) = poll_pair(
+            check_conditional_writes(&store, &store, &store, &prefix, NonZeroU32::MIN),
+            async {
+                // Register after the pair's barrier wake has been handled.
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                let puts = store.put_count.load(Ordering::Relaxed);
+                // One create and replace pair adds six seconds.
+                tokio::time::advance(Duration::from_secs(126)).await;
+                puts
+            },
+        )
+        .await;
+        assert_eq!(store.put_count.load(Ordering::Relaxed), puts, "{fault:?}");
+        assert!(
+            matches!(
+                result,
+                Err(ConditionError::Timeout {
+                    operation: "conditional-write checks",
+                    ..
+                })
+            ),
+            "{fault:?}: {result:?}"
+        );
+    }
+}
+
+/// A setup read that returns after the deadline leaves no unsettled race writes.
+#[tokio::test(start_paused = true)]
+async fn late_replace_setup_read_does_not_start_a_race() {
+    let store = FaultStore::new(Fault::LateReplaceSetupRead);
+    let mut probe = Probe::new(&store, &store, &Path::from("tests"));
+    let deadline = now() + REQUEST_TIMEOUT;
+    let (result, (), _) = poll_pair(
+        CHECK_DEADLINE.scope(deadline, probe.check_race(RaceKind::Replace, 0)),
+        tokio::time::advance(REQUEST_TIMEOUT + Duration::from_millis(1)),
+    )
+    .await;
+    assert_eq!(store.put_count.load(Ordering::Relaxed), 1);
+    assert_eq!(store.read_count.load(Ordering::Relaxed), 1);
+    assert_eq!(probe.pending.len(), 1);
+    assert_eq!(probe.inconclusive_round_count, 0);
+    assert!(probe.may_appear_later.is_empty());
+    assert!(matches!(
+        result,
+        Err(ConditionError::Timeout {
+            operation: "conditional-write checks",
+            ..
+        })
+    ));
+}
+
+/// A late conflict response leaves no unsettled replay when the pair has answered.
+#[tokio::test(start_paused = true)]
+async fn late_race_conflict_does_not_start_a_replay() {
+    let first = FaultStore::new(Fault::Healthy);
+    let second = FaultStore {
+        inner: first.inner.clone(),
+        race: first.race.clone(),
+        ..FaultStore::new(Fault::RaceConflict {
+            late: true,
+            replay_connect: false,
+        })
+    };
+    let mut probe = Probe::new(&first, &second, &Path::from("tests"));
+    let deadline = now() + REQUEST_TIMEOUT;
+    let (result, (), _) = poll_pair(
+        CHECK_DEADLINE.scope(deadline, probe.check_race(RaceKind::Create, 0)),
+        tokio::time::advance(REQUEST_TIMEOUT + Duration::from_millis(1)),
+    )
+    .await;
+    assert_eq!(first.put_count.load(Ordering::Relaxed), 1);
+    assert_eq!(second.put_count.load(Ordering::Relaxed), 1);
+    assert_eq!(probe.pending.len(), 1);
+    assert_eq!(probe.inconclusive_round_count, 0);
+    assert!(probe.may_appear_later.is_empty());
+    assert!(matches!(
+        result,
+        Err(ConditionError::Timeout {
+            operation: "conditional-write checks",
+            ..
+        })
+    ));
+}
+
+/// An unsent replay still leaves both writes settled when its retry pause cannot finish.
+#[tokio::test(start_paused = true)]
+async fn conflict_replay_unsent_at_check_deadline() {
+    let first = FaultStore::new(Fault::Healthy);
+    let second = FaultStore {
+        inner: first.inner.clone(),
+        race: first.race.clone(),
+        ..FaultStore::new(Fault::RaceConflict {
+            late: false,
+            replay_connect: true,
+        })
+    };
+    let mut probe = Probe::new(&first, &second, &Path::from("tests"));
+    let deadline = now() + Duration::from_millis(10);
+    let result = CHECK_DEADLINE
+        .scope(deadline, probe.check_race(RaceKind::Create, 0))
+        .await;
+    assert_eq!(now(), deadline);
+    assert_eq!(first.put_count.load(Ordering::Relaxed), 1);
+    assert_eq!(second.put_count.load(Ordering::Relaxed), 2);
+    assert_eq!(probe.pending.len(), 1);
+    assert!(probe.may_appear_later.is_empty(), "{result:?}");
+    assert_eq!(probe.inconclusive_round_count, 0, "{result:?}");
+    assert!(
+        matches!(
+            result,
+            Err(ConditionError::Connect {
+                operation: "create",
+                attempt_count: 1,
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+}
+
+tokio::task_local! {
+    static EXPIRE_AFTER_CONFLICT: Cell<Option<u8>>;
+}
+
+/// Returns the check deadline once the scoped clock reads are exhausted.
+pub(super) fn expired_conflict_replay_deadline() -> Option<Instant> {
+    EXPIRE_AFTER_CONFLICT
+        .try_with(|reads| match reads.get()? {
+            0 => Some(CHECK_DEADLINE.get()),
+            remaining => {
+                reads.set(Some(remaining - 1));
+                None
+            }
+        })
+        .ok()
+        .flatten()
+}
+
+/// A pair that expires before either PUT starts adds no cleanup or late-write key.
+#[tokio::test(start_paused = true)]
+async fn create_race_expires_before_either_request_send() {
+    let store = FaultStore::new(Fault::Healthy);
+    let mut probe = Probe::new(&store, &store, &Path::from("tests"));
+    let deadline = now() + REQUEST_TIMEOUT;
+    // Let the pair's guard pass and expire at each request's own guard.
+    let result = EXPIRE_AFTER_CONFLICT
+        .scope(
+            Cell::new(Some(1)),
+            CHECK_DEADLINE.scope(deadline, probe.check_race(RaceKind::Create, 0)),
+        )
+        .await;
+    assert_eq!(store.put_count.load(Ordering::Relaxed), 0);
+    assert!(probe.may_appear_later.is_empty(), "{result:?}");
+    assert!(probe.pending.is_empty(), "{result:?}");
+    assert!(matches!(result, Err(ConditionError::Timeout { .. })));
+}
+
+/// Expiry after the replay guard leaves the winning key settled and pending cleanup.
+#[tokio::test(start_paused = true)]
+async fn conflict_replay_expires_before_request_send() {
+    let first = FaultStore::new(Fault::Healthy);
+    let second = FaultStore {
+        inner: first.inner.clone(),
+        race: first.race.clone(),
+        ..FaultStore::new(Fault::RaceConflict {
+            late: false,
+            replay_connect: false,
+        })
+    };
+    let mut probe = Probe::new(&first, &second, &Path::from("tests"));
+    let deadline = now() + REQUEST_TIMEOUT;
+    let result = EXPIRE_AFTER_CONFLICT
+        .scope(
+            Cell::new(None),
+            CHECK_DEADLINE.scope(deadline, probe.check_race(RaceKind::Create, 0)),
+        )
+        .await;
+    assert_eq!(first.put_count.load(Ordering::Relaxed), 1);
+    assert_eq!(second.put_count.load(Ordering::Relaxed), 1);
+    assert_eq!(probe.pending.len(), 1);
+    assert!(probe.may_appear_later.is_empty(), "{result:?}");
+    assert_eq!(probe.inconclusive_round_count, 0);
+    assert!(
+        matches!(
+            result,
+            Err(ConditionError::Timeout {
+                operation: "create",
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+}
+
+/// Both unopened create connections leave only the fresh key for cleanup.
+#[tokio::test(start_paused = true)]
+async fn both_unopened_creates_skip_read_back() {
+    let store = FaultStore::new(Fault::ConnectRaceEveryRound);
+    let mut probe = Probe::new(&store, &store, &Path::from("tests"));
+    assert_eq!(probe.check_race(RaceKind::Create, 0).await.unwrap(), 1);
+    assert_eq!(store.read_count.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        probe.pending,
+        BTreeSet::from([probe.prefix.clone().join("create-race-0-retry-2")])
+    );
+    assert_eq!(probe.inconclusive_round_count, 0);
+    assert!(probe.may_appear_later.is_empty());
+}
+
+/// Three unsent pairs exhaust the race budget without read-backs or cleanup keys.
+#[tokio::test(start_paused = true)]
+async fn unopened_create_race_exhausts_attempts() {
+    let store = FaultStore::new(Fault::ConnectRaceAlways);
+    let mut probe = Probe::new(&store, &store, &Path::from("tests"));
+    let error = probe.check_race(RaceKind::Create, 0).await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            ConditionError::Connect {
+                operation: "create race",
+                attempt_count: 3,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    assert_eq!(store.put_count.load(Ordering::Relaxed), 6);
+    assert_eq!(store.read_count.load(Ordering::Relaxed), 0);
+    assert!(probe.pending.is_empty());
+    assert_eq!(probe.inconclusive_round_count, 0);
+}
+
+/// A fresh replace pair requires the original setup to survive both unopened connections.
+#[tokio::test(start_paused = true)]
+async fn both_unopened_replaces_require_setup() {
+    for setup in [
+        ReplaceSetup::Missing,
+        ReplaceSetup::ChangedBody,
+        ReplaceSetup::ChangedRevision,
+        ReplaceSetup::ChangedVersion,
+        ReplaceSetup::Unchanged,
+    ] {
+        let store = FaultStore::new(Fault::ConnectReplaceRace(setup));
+        let mut probe = Probe::new(&store, &store, &Path::from("tests"));
+        let result = probe.check_race(RaceKind::Replace, 0).await;
+        if setup == ReplaceSetup::Unchanged {
+            assert_eq!(result.unwrap(), 1);
+            assert_eq!(probe.pending.len(), 2);
+        } else {
+            assert!(
+                matches!(
+                    result,
+                    Err(ConditionError::Failed {
+                        condition: "replace race setup read-back differs",
+                        ..
+                    })
+                ),
+                "{setup:?}: {result:?}"
+            );
+            assert_eq!(store.put_count.load(Ordering::Relaxed), 3);
+        }
+    }
+}
+
+/// A serial retry contributes no overlap but another create round can supply it.
+#[tokio::test(start_paused = true)]
+async fn serial_retry_counts_like_any_other_round() {
+    let store = FaultStore::new(Fault::ConnectRaceSerialRetry);
+    let prefix = Path::from("tests");
+    let result = check_conditional_writes(&store, &store, &store, &prefix, NonZeroU32::MIN).await;
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("no racing creates overlapped"),
+    );
+    let report =
+        check_conditional_writes(&store, &store, &store, &prefix, NonZeroU32::new(2).unwrap())
+            .await
+            .unwrap();
+    assert_eq!(report.overlapped_round_count, 3);
+}
+
+/// A contender that never connected forces a fresh pair for both race modes.
+#[tokio::test(start_paused = true)]
+async fn repeats_races_after_connect_failure() {
+    let first = FaultStore::new(Fault::Healthy);
+    let second = FaultStore {
+        inner: first.inner.clone(),
+        race: first.race.clone(),
+        ..FaultStore::new(Fault::ConnectRace)
+    };
+    let report = check_conditional_writes(
+        &first,
+        &second,
+        &first,
+        &Path::from("tests"),
+        NonZeroU32::MIN,
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.overlapped_round_count, 2);
+    assert_eq!(report.inconclusive_round_count, 0);
+    assert_eq!(second.conflict_create_count.load(Ordering::Relaxed), 2);
+    assert_eq!(second.conflict_replace_count.load(Ordering::Relaxed), 2);
+    let mut keys = first.inner.list(None);
+    assert!(poll_fn(|cx| keys.as_mut().poll_next(cx)).await.is_none());
+}
+
+/// A GET or DELETE that never reached the store can recover inside the check.
+#[tokio::test(start_paused = true)]
+async fn retries_unopened_read_and_delete_connections() {
+    let store = FaultStore::new(Fault::ConnectReadAndDelete);
+    let report = check_conditional_writes(
+        &store,
+        &store,
+        &store,
+        &Path::from("tests"),
+        NonZeroU32::MIN,
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.overlapped_round_count, 2);
+    let mut keys = store.inner.list(None);
+    assert!(poll_fn(|cx| keys.as_mut().poll_next(cx)).await.is_none());
+}
+
+/// Retrying many interrupted pairs still observes the whole-check timer.
+#[tokio::test(start_paused = true)]
+async fn check_deadline_bounds_repeated_races() {
+    // Uninterrupted pairs fit with this delay, but repeating each pair does not.
+    let first = FaultStore::new(Fault::SlowRequests(Duration::from_secs(2)));
+    let second = FaultStore {
+        inner: first.inner.clone(),
+        race: first.race.clone(),
+        ..FaultStore::new(Fault::ConnectRaceEveryRound)
+    };
+    let error = timeout(
+        Duration::from_secs(232),
+        check_conditional_writes(
+            &first,
+            &second,
+            &first,
+            &Path::from("tests"),
+            NonZeroU32::new(16).unwrap(),
         ),
     )
     .await
@@ -1139,11 +1810,93 @@ async fn check_deadline_bounds_slow_requests() {
     assert!(
         error
             .to_string()
-            .contains("conditional-write checks timed out")
+            .contains("conditional-write checks timed out"),
+        "{error}"
     );
-    assert!(store.put_count.load(Ordering::Relaxed) <= 60);
-    assert!(store.read_count.load(Ordering::Relaxed) <= 120);
-    assert!(store.delete_count.load(Ordering::Relaxed) <= 30);
+}
+
+/// Many individually timely writes still stop at the whole-check deadline.
+#[tokio::test(start_paused = true)]
+async fn check_deadline_bounds_slow_requests() {
+    let store = FaultStore::new(Fault::SlowRequests(Duration::from_secs(4)));
+    let start = now();
+    let error = timeout(
+        Duration::from_secs(232),
+        check_conditional_writes(
+            &store,
+            &store,
+            &store,
+            &Path::from("tests"),
+            NonZeroU32::new(16).unwrap(),
+        ),
+    )
+    .await
+    .expect("the check must stop by its own deadline")
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("conditional-write checks timed out"),
+        "{error}"
+    );
+    // 120 seconds plus 16 × 6, and at most 15 seconds for cleanup.
+    let elapsed = start.elapsed();
+    assert!(
+        (Duration::from_secs(216)..=Duration::from_secs(231)).contains(&elapsed),
+        "{elapsed:?}"
+    );
+}
+
+/// A healthy store with 300 ms per PUT or GET completes both sets of 100 rounds.
+#[tokio::test(start_paused = true)]
+async fn check_deadline_allows_hundred_rounds_of_each_kind() {
+    let store = FaultStore::new(Fault::SlowRequests(Duration::from_millis(300)));
+    let report = check_conditional_writes(
+        &store,
+        &store,
+        &store,
+        &Path::from("tests"),
+        NonZeroU32::new(100).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(report.overlapped_round_count, 200);
+}
+
+/// An unanswered first PUT ends the check before it tries to read back the write.
+#[tokio::test(start_paused = true)]
+async fn unresponsive_store_stops_at_first_request_deadline() {
+    let store = FaultStore::new(Fault::Unresponsive);
+    let start = now();
+    let error = check_conditional_writes(
+        &store,
+        &store,
+        &store,
+        &Path::from("tests"),
+        NonZeroU32::new(100).unwrap(),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().starts_with("create timed out"), "{error}");
+    assert_eq!(store.put_count.load(Ordering::Relaxed), 1);
+    // Cleanup still tries one ownership read, which also times out.
+    assert_eq!(start.elapsed(), Duration::from_secs(10));
+    assert_eq!(store.read_count.load(Ordering::Relaxed), 1);
+}
+
+/// The largest round count keeps its full deadline without wrapping.
+#[tokio::test(start_paused = true)]
+async fn largest_round_count_keeps_whole_check_deadline() {
+    let store = FaultStore::new(Fault::CreateDeadline);
+    let prefix = Path::from("tests");
+    // One second before 120 + 6 × (2³² − 1).
+    let (result, (), _) = poll_pair(
+        check_conditional_writes(&store, &store, &store, &prefix, NonZeroU32::MAX),
+        tokio::time::advance(Duration::from_secs(25_769_803_889)),
+    )
+    .await;
+    let error = result.unwrap_err();
+    assert!(error.to_string().starts_with("create timed out"), "{error}");
 }
 
 /// An immediately ready store must still give the check timer a chance to expire.
@@ -1159,7 +1912,8 @@ async fn check_deadline_runs_with_immediately_ready_requests() {
             &prefix,
             NonZeroU32::new(1024).unwrap(),
         )),
-        tokio::time::advance(CHECK_TIMEOUT + Duration::from_secs(1)),
+        // One second beyond the budget for 1,024 rounds of each kind.
+        tokio::time::advance(Duration::from_secs(6_265)),
     )
     .await;
     let error = result.unwrap_err();
@@ -1456,7 +2210,10 @@ async fn race_repeats_s3_conflict_for_a_conditional_refusal() {
     let second = FaultStore {
         inner: first.inner.clone(),
         race: first.race.clone(),
-        ..FaultStore::new(Fault::RaceConflict)
+        ..FaultStore::new(Fault::RaceConflict {
+            late: false,
+            replay_connect: false,
+        })
     };
     let report = check_conditional_writes(
         &first,
@@ -1898,7 +2655,15 @@ async fn cleanup_leaves_objects_of_other_writers() {
     let absent = prefix.clone().join("absent");
     let mut pending = objects.iter().map(|(key, _)| key.clone()).collect();
     BTreeSet::insert(&mut pending, absent);
-    delete_objects(&store, &store, &prefix, &mut pending, Some("run-1/")).await;
+    delete_objects(
+        &store,
+        &store,
+        &prefix,
+        &mut pending,
+        Some("run-1/"),
+        &mut BTreeMap::new(),
+    )
+    .await;
     assert!(pending.is_empty(), "{pending:?}");
     // One read of each key, and one after the only DELETE.
     assert_eq!(store.read_count.load(Ordering::Relaxed), 5);
@@ -2043,24 +2808,108 @@ async fn recreation_skips_read_after_delete_error() {
     assert_eq!(store.read_count.load(Ordering::Relaxed), 0);
 }
 
-/// Cleanup clears a key when read-back proves absence after an ordinary DELETE error.
-#[tokio::test]
+/// Standalone cleanup verifies absence after a DELETE error or client timeout.
+/// Its own DELETE deadline leaves the key pending and skips read-back.
+#[tokio::test(start_paused = true)]
 async fn cleanup_accepts_delete_error_after_absent_read_back() {
-    let store = FaultStore::new(Fault::DeleteThenError);
-    let prefix = Path::from("tests");
-    let key = prefix.clone().join("key");
-    store
-        .inner
-        .put(&key, PutPayload::from_static(b"body"))
-        .await
-        .unwrap();
-    let mut pending = BTreeSet::from([key.clone()]);
-    delete_scratch_objects(&store, &prefix, &mut pending).await;
-    assert!(pending.is_empty(), "{pending:?}");
+    for (fault, get_count, remains_pending) in [
+        (Fault::DeleteThenError, 1, false),
+        (Fault::DeleteThenTimeout, 1, false),
+        (Fault::DeleteDeadline, 0, true),
+    ] {
+        let store = FaultStore::new(fault);
+        let prefix = Path::from("tests");
+        let key = prefix.clone().join("key");
+        store
+            .inner
+            .put(&key, PutPayload::from_static(b"body"))
+            .await
+            .unwrap();
+        let mut pending = BTreeSet::from([key.clone()]);
+        delete_scratch_objects(&store, &prefix, &mut pending).await;
+        assert_eq!(
+            store.read_count.load(Ordering::Relaxed),
+            get_count,
+            "{fault:?}"
+        );
+        assert_eq!(
+            pending.contains(&key),
+            remains_pending,
+            "{fault:?}: {pending:?}"
+        );
+        assert!(matches!(
+            store.inner.get(&key).await,
+            Err(StoreError::NotFound { .. })
+        ));
+    }
+}
+
+/// A cleanup DELETE that never connected leaves the key without an extra read.
+#[tokio::test(start_paused = true)]
+async fn cleanup_skips_read_after_unopened_delete() {
+    let store = FaultStore::new(Fault::ConnectDelete { after: 0 });
+    let key = Path::from("tests/key");
+    let (_, result) = delete(&store, &store, &key, DeletePurpose::Cleanup).await;
+    assert_eq!(store.read_count.load(Ordering::Relaxed), 0);
+    assert!(
+        matches!(
+            result,
+            Err(ConditionError::Connect {
+                operation: "delete",
+                attempt_count: 3,
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+}
+
+/// Cleanup displays general advice alongside the connection failure for its key.
+#[tokio::test(start_paused = true)]
+async fn cleanup_reports_connection_detail_with_general_advice() {
+    let store = FaultStore::new(Fault::ConnectDelete { after: 1 });
+    let error = check_conditional_writes(
+        &store,
+        &store,
+        &store,
+        &Path::from("tests"),
+        NonZeroU32::MIN,
+    )
+    .await
+    .unwrap_err();
+    let ConditionError::Cleanup {
+        check: None,
+        ref remaining,
+        ..
+    } = error
+    else {
+        panic!("expected unverified cleanup keys: {error:?}");
+    };
     assert!(matches!(
-        store.get(&key).await,
-        Err(StoreError::NotFound { .. })
+        error
+            .source()
+            .and_then(|source| source.downcast_ref::<ConditionError>()),
+        Some(ConditionError::Connect {
+            operation: "delete",
+            attempt_count: 3,
+            ..
+        })
     ));
+    let message = error.to_string();
+    assert!(
+        message.contains("check scratch delete permissions and store availability"),
+        "{message}"
+    );
+    assert_eq!(
+        remaining
+            .iter()
+            .filter(|key| {
+                message.contains(&format!("delete at {key} could not open a connection"))
+            })
+            .count(),
+        remaining.len() - 1,
+        "{message}"
+    );
 }
 
 /// A store can acknowledge an equal-body replacement and keep its validator.
