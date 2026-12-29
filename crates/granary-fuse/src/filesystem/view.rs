@@ -240,6 +240,11 @@ impl<B: MountBackend> ViewHandle<B> {
         self.notifier = Some(notifier);
     }
 
+    /// Takes ownership of the notifier for delivery outside the adapter gate.
+    pub fn take_notifier(&mut self) -> Option<Arc<dyn ViewNotifier>> {
+        self.notifier.take()
+    }
+
     /// Registers the waker called whenever a preparation returns or abandons
     /// the slot, and says whether it was registered. The first registration
     /// stands: a later one is refused, never a replacement.

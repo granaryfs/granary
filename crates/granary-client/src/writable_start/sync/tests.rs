@@ -236,7 +236,7 @@ fn sync_mount_error_engine_refusal_identifiers() {
         String::from_utf8_lossy(&coverage.stderr)
     );
     let rows = refusal_mappings::REFUSAL_MAPPINGS;
-    assert_eq!(rows.len(), 450);
+    assert_eq!(rows.len(), 451);
     let mut mismatches = Vec::new();
     for &(reason, expected) in rows {
         let expected_overlay = match reason {

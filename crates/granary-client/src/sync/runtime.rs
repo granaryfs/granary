@@ -12,7 +12,7 @@ pub struct SyncRuntimeError;
 /// handed to a scheduler and re-entered wherever that work later runs, so the
 /// work's events and requests carry the caller's operation id. Every
 /// `SyncRuntime` captures through this one type, once per hop.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct OperationContext {
     dispatch: tracing::Dispatch,
     span: tracing::Span,

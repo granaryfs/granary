@@ -7,7 +7,7 @@
 
 use super::*;
 use crate::overlay_test_support::current_thread_runtime;
-use crate::writable_start::{GateAction, GateOutcome, Projected, ViewGate, send_revocation};
+use crate::writable_start::{GateAction, GateOutcome, InstallEffect, Projected, ViewGate};
 use granary_fuse::{GranaryFs, SlotBusy, ViewHandle};
 use std::collections::VecDeque;
 use std::sync::atomic::AtomicUsize;
@@ -15,6 +15,7 @@ use std::sync::atomic::AtomicUsize;
 mod adoption;
 mod observer;
 mod profile;
+mod revocation;
 mod shutdown;
 
 /// How long a row waits for another thread before it names the hang.
@@ -40,10 +41,14 @@ struct TestGate {
     waker: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Each send waits here once armed.
     send_hold: Latch,
-    send_fails: AtomicBool,
-    engine: Mutex<std::sync::Weak<CommitEngine>>,
-    /// Whether engine admission was free when each send ran.
-    sends: Mutex<Vec<bool>>,
+    failed_inodes: Mutex<Vec<u64>>,
+    panicking_inode: Mutex<Option<u64>>,
+    /// Notice attempts that passed the hold point, including failures.
+    sends: Mutex<Vec<u64>>,
+    /// Inode lists substituted for close effects (the fixture has no kernel handles).
+    close_inodes: Mutex<VecDeque<Vec<u64>>>,
+    /// Each attempted inode, recorded before the notifier waits.
+    notices: Mutex<Vec<u64>>,
     /// The writer test's answer in place of the real adapter's, once set.
     writers: Mutex<Option<bool>>,
     /// Run once, on the install's blocking thread, before its first attempt.
@@ -90,45 +95,55 @@ impl ViewGate<Authority, OverlayDisk> for TestGate {
                 self.real.try_install(&mut panics)
             }
             None => {
-                if self.after_action.lock().unwrap().is_none() {
-                    return self.real.try_install(action);
+                let mut outcome = if self.after_action.lock().unwrap().is_none() {
+                    self.real.try_install(action)?
+                } else {
+                    self.real
+                        .handle
+                        .try_install(|mount, adapter| {
+                            let result = action.take().map(|action| action(mount, adapter));
+                            if let Some(after) = self.after_action.lock().unwrap().take() {
+                                after();
+                            }
+                            result
+                        })
+                        .map_err(|(busy, _)| busy)?
+                };
+                if let Some((_, Some(InstallEffect::Revoke(inodes)))) = &mut outcome {
+                    *inodes = self
+                        .close_inodes
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .unwrap_or_else(|| vec![1]);
                 }
-                self.real
-                    .handle
-                    .try_install(|mount, adapter| {
-                        let result = action.take().map(|action| action(mount, adapter));
-                        if let Some(after) = self.after_action.lock().unwrap().take() {
-                            after();
-                        }
-                        result
-                    })
-                    .map_err(|(busy, _)| busy)
+                Ok(outcome)
             }
         }
     }
     fn finish_install(&self) {
-        self.finished.fetch_add(1, Ordering::SeqCst);
         self.real.finish_install();
-    }
-    fn revoke(&self, inodes: &[u64]) -> std::io::Result<()> {
-        self.send_hold.hold();
-        let free = self
-            .engine
-            .lock()
-            .unwrap()
-            .upgrade()
-            .is_some_and(|engine| engine.admission_free_for_test());
-        self.sends.lock().unwrap().push(free);
-        if self.send_fails.load(Ordering::SeqCst) {
-            return Err(std::io::Error::other("the kernel refused the send"));
-        }
-        self.real.revoke(inodes)
+        self.finished.fetch_add(1, Ordering::SeqCst);
     }
     fn write_capable(&self, adapter: &granary_fuse::ViewAdapter<'_>) -> bool {
         self.writers
             .lock()
             .unwrap()
             .unwrap_or_else(|| self.real.write_capable(adapter))
+    }
+}
+
+impl granary_fuse::ViewNotifier for TestGate {
+    fn inval_inode(&self, ino: u64) -> std::io::Result<()> {
+        self.notices.lock().unwrap().push(ino);
+        self.send_hold.hold();
+        self.sends.lock().unwrap().push(ino);
+        let panicking_inode = *self.panicking_inode.lock().unwrap();
+        assert_ne!(panicking_inode, Some(ino), "injected notice panic");
+        if self.failed_inodes.lock().unwrap().contains(&ino) {
+            return Err(std::io::Error::other("the kernel refused the send"));
+        }
+        Ok(())
     }
 }
 
@@ -166,7 +181,11 @@ impl BoundMount {
     ) -> Self {
         let (fixture, binding) = Self::unbound(runtime);
         binding
-            .bind_gate(fixture.gate.clone(), kernel_time)
+            .bind_gate(
+                fixture.gate.clone(),
+                kernel_time,
+                Some(fixture.gate.clone()),
+            )
             .unwrap();
         fixture
     }
@@ -174,7 +193,11 @@ impl BoundMount {
     fn with_profile(profile: crate::SyncProfile) -> Self {
         let (fixture, binding) = Self::unbound_as(multi_thread(), profile);
         binding
-            .bind_gate(fixture.gate.clone(), granary_fuse::kernel_time)
+            .bind_gate(
+                fixture.gate.clone(),
+                granary_fuse::kernel_time,
+                Some(fixture.gate.clone()),
+            )
             .unwrap();
         fixture
     }
@@ -261,9 +284,11 @@ impl BoundMount {
             finished: AtomicUsize::new(0),
             waker: Mutex::default(),
             send_hold: Latch::default(),
-            send_fails: AtomicBool::new(false),
-            engine: Mutex::new(Arc::downgrade(&engine)),
+            failed_inodes: Mutex::default(),
+            panicking_inode: Mutex::default(),
             sends: Mutex::default(),
+            close_inodes: Mutex::default(),
+            notices: Mutex::default(),
             writers: Mutex::default(),
             before_attempt: Mutex::default(),
             after_action: Mutex::default(),
@@ -392,7 +417,11 @@ fn live_driver_starts_only_from_the_production_binding() {
     let gate_bound = BoundMount::unbound_live(multi_thread());
     gate_bound
         .1
-        .bind_gate(gate_bound.0.gate.clone(), granary_fuse::kernel_time)
+        .bind_gate(
+            gate_bound.0.gate.clone(),
+            granary_fuse::kernel_time,
+            Some(gate_bound.0.gate.clone()),
+        )
         .unwrap();
     gate_bound.0.write_path(b"f.txt", b"gate-bound", false);
     std::thread::sleep(std::time::Duration::from_millis(100));
@@ -538,11 +567,9 @@ fn install_waits_for_the_adapter_without_holding_the_state_lock() {
     );
 }
 
-/// A closed view's sends run on their own task once admission is released:
-/// the landing's caller is answered while a send is still held, and the
-/// send finds admission free. A refused send is reported once.
+/// A landing answers and releases admission while a notice is still held.
 #[test]
-fn revocation_sends_run_after_admission_is_released() {
+fn revocation_does_not_hold_admission_open() {
     let fixture = BoundMount::new();
     let lane = fixture.construct(70);
     fixture.plant_equivocation(2);
@@ -568,7 +595,7 @@ fn revocation_sends_run_after_admission_is_released() {
             entered,
             free_while_held,
             sent,
-            fixture.gate.sends.lock().unwrap().clone(),
+            fixture.gate.sends.lock().unwrap().len(),
             fixture.view_pending(),
         ),
         (
@@ -576,22 +603,11 @@ fn revocation_sends_run_after_admission_is_released() {
             true,
             true,
             true,
-            vec![true],
+            1,
             Some(true),
         ),
         "(caller answered while the send was held, send started, admission free, sent once)"
     );
-    fixture.gate.send_fails.store(true, Ordering::SeqCst);
-    let events = Events::default();
-    tracing::subscriber::with_default(events.subscriber(), || {
-        send_revocation(&*fixture.gate, &[1, 2]);
-    });
-    let failures = events
-        .lines_of("op.failed")
-        .iter()
-        .filter(|line| line.contains("\"kind\":\"view\"") && line.contains("\"class\":\"io\""))
-        .count();
-    assert_eq!(failures, 1);
 }
 
 /// Every way an install can end without reaching the mount's own install
@@ -874,7 +890,11 @@ fn a_refused_binding_leaves_the_slot_waker_free() {
     let (fixture, binding) = BoundMount::unbound(multi_thread());
     fixture.engine.set_view_hook(Arc::new(Bound)).unwrap();
     let refused = binding
-        .bind_gate(fixture.gate.clone(), granary_fuse::kernel_time)
+        .bind_gate(
+            fixture.gate.clone(),
+            granary_fuse::kernel_time,
+            Some(fixture.gate.clone()),
+        )
         .map_err(|error| error.to_string());
     let registered = fixture.gate.waker.lock().unwrap().is_some();
     let free = fixture.handle.on_slot_returned(Arc::new(|| ()));
@@ -933,7 +953,11 @@ fn a_binding_onto_a_bound_slot_leaves_the_engine_unhooked() {
         "premise: another waker holds the slot"
     );
     let refused = binding
-        .bind_gate(fixture.gate.clone(), granary_fuse::kernel_time)
+        .bind_gate(
+            fixture.gate.clone(),
+            granary_fuse::kernel_time,
+            Some(fixture.gate.clone()),
+        )
         .map_err(|error| error.to_string());
     // The engine takes a hook only if the refused binding set none.
     let unhooked = fixture.engine.set_view_hook(Arc::new(Spare)).is_ok();

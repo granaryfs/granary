@@ -42,12 +42,17 @@ pub(crate) mod shared_finish;
 pub(crate) use shared_finish::finish_future_sizes_for_test;
 mod sync;
 #[cfg(test)]
+thread_local! {
+    pub(crate) static FAIL_NOTICE_THREAD_START: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
 pub(crate) use sync::StartObservation;
 pub(crate) use sync::{AdoptionWalk, ReportState};
 #[cfg(test)]
 pub(crate) use sync::{
-    GateAction, GateOutcome, KernelTime, Projected, ViewGate, ViewInstallError, adoption_verdict,
-    rebuild_verdict, rebuild_view, send_revocation,
+    GateAction, GateOutcome, InstallEffect, KernelTime, Projected, ViewGate, ViewInstallError,
+    adoption_verdict, rebuild_verdict, rebuild_view,
 };
 pub use sync::{MountSyncContent, ViewBinding, ViewMode, sync_mount_error};
 
@@ -948,6 +953,7 @@ pub struct WritableMount<R, P: OverlayIo> {
     initial_metadata_size: crate::resolve::MetadataSize,
     report_state: std::sync::Arc<std::sync::Mutex<sync::ReportState>>,
     view_binding: Option<ViewBinding<R, P>>,
+    notices: Option<sync::notices::NoticeQueue>,
     /// Where the adapter looks for other writers' heads, once an engine is
     /// attached.
     view_boundary: Option<std::sync::Arc<dyn granary_fuse::ViewBoundary>>,
@@ -1243,15 +1249,16 @@ impl<
 {
     /// Start the sync supervisor before the daemon can serve requests.
     /// # Errors
-    /// Refuses when the executor or admitted engine cannot be installed.
+    /// Refuses when the executor, notice thread or admitted engine cannot start.
     pub fn start_sync<C: Clock + 'static>(
         &mut self,
         clock: std::sync::Arc<C>,
     ) -> Result<WritableSyncRuntime, WritableStartError> {
-        let attach_failed = || {
+        let failed = |name| {
             observe::op_failed(OperationKind::Session, FailureClass::Io);
-            WritableStartError::Refused("WritableSyncAttachFailed", FailureClass::Io)
+            WritableStartError::Refused(name, FailureClass::Io)
         };
+        let attach_failed = || failed("WritableSyncAttachFailed");
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -1274,7 +1281,10 @@ impl<
                 metrics,
                 granary_net::secure_random::OsSecureRandom::new(),
             ))
-            .map_err(|_| attach_failed())?;
+            .map_err(|error| match error {
+                CoordinationError::Refused(name @ "ViewNoticeThreadUnavailable") => failed(name),
+                _ => attach_failed(),
+            })?;
         let runtime = WritableSyncRuntime::serve(runtime).map_err(|_| attach_failed())?;
         self.backend.live_driver = true;
         Ok(runtime)
@@ -1896,6 +1906,7 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static>
     /// Ends reporting and finishes the writable session's coordination and cache.
     fn shutdown(&mut self) -> Result<(), String> {
         self.end_reporting();
+        drop(self.notices.take());
         if let Some(shutdown) = self.shutdown.clone() {
             // Close the cache after the controller answers, even if it lost
             // the sequence. The handle reports the outcome, so only the
@@ -1933,6 +1944,7 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static>
     /// Ends reporting and abandons the session without a clean cache close.
     fn abandon(&mut self) {
         self.end_reporting();
+        drop(self.notices.take());
         granary_fuse::MountBackend::abandon(&mut self.session);
     }
 }
@@ -2562,6 +2574,7 @@ where
             initial_metadata_size,
             report_state: std::sync::Arc::new(std::sync::Mutex::new(report_state)),
             view_binding: None,
+            notices: None,
             view_boundary: None,
             sync_profile: input.sync_profile,
             view: input.view,

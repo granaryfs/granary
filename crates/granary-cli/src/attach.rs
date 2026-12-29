@@ -4467,7 +4467,7 @@ fn writable_mount_attempt(
         let _sync_runtime = attachment
             .start_sync(std::sync::Arc::new(WallClock))
             .map_err(|error| {
-                report(format_args!("gran mount: {error}"));
+                report_writable_start_error(&error, args, connection, report);
                 MountRefusal::Writable
             })?;
         let export = if let Some(config) = metrics_config {
