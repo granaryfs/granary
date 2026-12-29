@@ -24,13 +24,19 @@ fn run_check(
     (exit, messages.into_inner())
 }
 
-/// The command distinguishes a missing or empty store from clean and conflicting cards.
+/// The system check distinguishes empty, clean and conflicting configuration trees.
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the checks follow one scratch store from empty through clean and conflicting configurations"
+)]
 #[expect(
     clippy::disallowed_methods,
     reason = "the fixture creates directories and non-card entries in its own scratch tree"
 )]
 fn check_all_cards_reports_empty_clean_and_shared_key_outcomes() {
+    use granary_core::encoding::hex;
+    use granary_net::connection_card::{decode, fixtures::other_key};
     use std::fs;
 
     let scratch = ScratchDir::new();
@@ -48,6 +54,18 @@ fn check_all_cards_reports_empty_clean_and_shared_key_outcomes() {
     );
 
     let volumes = scratch.0.join("granary/volumes");
+    let writers = scratch.0.join("granary/writers");
+    fs::create_dir_all(&writers).unwrap();
+    let (exit, messages) = check();
+    assert_eq!(exit, ExitCode::FAILURE);
+    assert!(
+        messages.contains(&format!(
+            "nothing to check in {},",
+            escaped_card_path(&volumes)
+        )),
+        "{messages}"
+    );
+    fs::remove_dir(&writers).unwrap();
     fs::create_dir_all(&volumes).unwrap();
     fs::write(volumes.join("notes\n\x1b"), "").unwrap();
     let (exit, messages) = check();
@@ -70,6 +88,70 @@ fn check_all_cards_reports_empty_clean_and_shared_key_outcomes() {
     assert_eq!(exit, ExitCode::SUCCESS);
     assert!(messages.contains("checked 1 card"), "{messages}");
     assert!(messages.contains("warning:"), "{messages}");
+    assert!(!messages.contains("writer settings"), "{messages}");
+
+    fs::create_dir(&writers).unwrap();
+    let org = writers.join("example.com");
+    fs::write(&org, "").unwrap();
+    for args in [&[][..], &["example.com/tools".into()][..]] {
+        let (exit, messages) = run_check(args, &cards, &credentials);
+        assert_eq!(exit, ExitCode::FAILURE, "{messages:?}");
+        assert!(
+            messages
+                .iter()
+                .any(|line| line.contains("writers/example.com: not a directory"))
+        );
+    }
+    fs::remove_file(&org).unwrap();
+    fs::create_dir(&org).unwrap();
+    let settings =
+        "credential-context='build'\nkey-seed='/seed'\nclient-cert='/cert'\nclient-key='/key'\n";
+    fs::write(org.join("tools.toml"), settings).unwrap();
+    let (exit, messages) = check();
+    assert_eq!(exit, ExitCode::SUCCESS, "{messages}");
+    assert!(messages.contains("checked 1 card(s)"), "{messages}");
+    assert!(
+        messages.contains("checked 1 writer settings file(s)"),
+        "{messages}"
+    );
+
+    let card = decode(encoded.as_bytes()).unwrap();
+    let key = hex(&card.card().publisher_key);
+    let unshared = hex(&other_key(card.card().clone()).publisher_key);
+    let overseas = writers.join("example.org");
+    fs::create_dir(&overseas).unwrap();
+    fs::write(
+        overseas.join("tools.toml"),
+        format!("{settings}key-seed = '/duplicate'\n"),
+    )
+    .unwrap();
+    let (exit, messages) = check();
+    assert_eq!(exit, ExitCode::FAILURE, "{messages}");
+    assert!(
+        messages.contains("example.org/tools.toml:5:1: invalid TOML syntax"),
+        "{messages}"
+    );
+
+    for keys in [
+        format!("'ed25519:{key}'"),
+        format!("'ed25519:{unshared}', 'ed25519:{key}'"),
+    ] {
+        fs::write(
+            overseas.join("tools.toml"),
+            format!("{settings}publisher-keys=[{keys}]\n"),
+        )
+        .unwrap();
+        let (exit, messages) = check();
+        assert_eq!(exit, ExitCode::FAILURE, "{keys}: {messages}");
+        for expected in [
+            "example.com/tools.card",
+            "example.org/tools.toml",
+            "shared by multiple organizations",
+        ] {
+            assert!(messages.contains(expected), "{messages}");
+        }
+    }
+    fs::remove_dir_all(&overseas).unwrap();
 
     install_mount_card(&scratch.0, "example.org/tools", |_| {});
     let (exit, messages) = check();
@@ -269,7 +351,7 @@ fn card_new_reuses_the_installed_card_by_name() {
 #[test]
 #[expect(
     clippy::disallowed_methods,
-    reason = "fixtures install a malformed card and a symlink in their private scratch tree"
+    reason = "fixtures install and rename cards and create a symlink in their private scratch tree"
 )]
 fn card_new_refuses_an_unusable_configured_source() {
     let scratch = ScratchDir::new();
@@ -289,22 +371,45 @@ fn card_new_refuses_an_unusable_configured_source() {
             .clone();
     });
     install_mount_card(&scratch.0, "example.com/shared", |_| {});
-    install_mount_card(&scratch.0, "example.org/shared", |_| {});
+    install_mount_card(&scratch.0, "example.org/tools", |_| {});
+    install_mount_card(&scratch.0, "example.net/other", |_| {});
+    let volumes = scratch.0.join("granary/volumes");
+    let listed = volumes.join("example.org/Tools.card");
+    let staged = volumes.join("example.org/staged");
+    std::fs::rename(volumes.join("example.org/tools.card"), &staged).unwrap();
+    std::fs::rename(&staged, &listed).unwrap();
+    let shared_refusal = format!(
+        "{}: another organization uses the same publisher key: {}, {}. Run gran check cards example.com/shared",
+        escaped_card_path(&volumes.join("example.com/shared.card")),
+        escaped_card_path(&volumes.join("example.net/other.card")),
+        escaped_card_path(&listed),
+    );
     install_mount_card(&scratch.0, "example.com/malformed", |_| {});
     std::fs::write(
         scratch.0.join("granary/volumes/example.com/malformed.card"),
         b"invalid",
     )
     .unwrap();
+    install_mount_card(&scratch.0, "example.com/bad-settings", |_| {});
+    let writer = scratch
+        .0
+        .join("granary/writers/example.com/bad-settings.toml");
+    std::fs::create_dir_all(writer.parent().unwrap()).unwrap();
+    std::fs::write(
+        &writer,
+        "credential-context='build'\nkey-seed='/seed'\nclient-cert='/cert'\nclient-key='/key'\nunknown='hidden'\n",
+    )
+    .unwrap();
+    let writer_refusal = format!(
+        "{}:5:1: unknown: unknown setting, so correct the named writer settings and run gran check cards example.com/bad-settings",
+        escaped_card_path(&writer)
+    );
     let unsafe_card = scratch.0.join("granary/volumes/example.com/unsafe.card");
     std::os::unix::fs::symlink("shared.card", &unsafe_card).unwrap();
     let credentials = process_credentials();
     for (source, reason) in [
         ("example.com/missing", "configured volume card not found"),
-        (
-            "example.com/shared",
-            "another organization uses the same publisher key",
-        ),
+        ("example.com/shared", shared_refusal.as_str()),
         (
             "example.com/wrong-org",
             "configured volume card names another organization",
@@ -325,6 +430,7 @@ fn card_new_refuses_an_unusable_configured_source() {
             "example.com/unsafe",
             "cannot load the configured volume card safely",
         ),
+        ("example.com/bad-settings", writer_refusal.as_str()),
     ] {
         let args = parse(&[target.into(), "--from".into(), source.into()]).unwrap();
         let mut out = Vec::new();
@@ -545,4 +651,90 @@ fn card_new_keeps_the_refusal_when_a_source_directory_cannot_be_listed() {
             "gran card new: --from: configured volume card not found. Available --from sources: example.com/alpha. To reuse one, run: gran card new 'example.com/tools' --from 'example.com/alpha'"
         ]
     );
+}
+
+/// The system scan compares writers even when the volumes tree is absent.
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the fixture installs files in a private scratch tree"
+)]
+fn check_all_cards_compares_writer_settings_without_volumes() {
+    use std::fs;
+
+    let scratch = ScratchDir::new();
+    let credentials = process_credentials();
+    let cards = VolumeCards::new(scratch.0.clone(), credentials.euid);
+    let settings = "credential-context='build'\nkey-seed='/seed'\nclient-cert='/cert'\nclient-key='/key'\n\
+        publisher-keys=['ed25519:d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a',\n\
+        'ed25519:d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a']\n";
+    for org in ["example.com", "example.org"] {
+        let directory = scratch.0.join("granary/writers").join(org);
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(directory.join("tools.toml"), settings).unwrap();
+        if org == "example.com" {
+            let (exit, messages) = run_check(&[], &cards, &credentials);
+            assert_eq!(exit, ExitCode::SUCCESS, "{messages:?}");
+            assert_eq!(
+                messages,
+                ["gran check cards: checked 1 writer settings file(s)"]
+            );
+        }
+    }
+    let (exit, messages) = run_check(&[], &cards, &credentials);
+    assert_eq!(exit, ExitCode::FAILURE);
+    let messages = messages.join("\n");
+    for expected in [
+        "example.com/tools.toml",
+        "example.org/tools.toml",
+        "shared by multiple organizations",
+    ] {
+        assert!(messages.contains(expected), "{messages}");
+    }
+    for org in ["example.com", "example.org"] {
+        assert_eq!(messages.matches(&format!("{org}/tools.toml")).count(), 1);
+    }
+    assert!(fs::symlink_metadata(scratch.0.join("granary/volumes")).is_err());
+
+    // A refused volumes root must leave the writer conflict visible.
+    let volumes = scratch.0.join("granary/volumes");
+    fs::write(&volumes, "").unwrap();
+    let (exit, messages) = run_check(&[], &cards, &credentials);
+    assert_eq!(exit, ExitCode::FAILURE);
+    let messages = messages.join("\n");
+    assert!(
+        messages.contains("granary/volumes: not a directory"),
+        "{messages}"
+    );
+    assert!(
+        messages.contains("shared by multiple organizations"),
+        "{messages}"
+    );
+
+    // A refused writers root must leave the malformed card visible.
+    fs::remove_file(&volumes).unwrap();
+    let (_, _) = install_mount_card(&scratch.0, "example.com/tools", |_| {});
+    fs::write(volumes.join("example.com/tools.card"), "invalid").unwrap();
+    let writers = scratch.0.join("granary/writers");
+    let moved = scratch.0.join("moved");
+    fs::rename(&writers, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &writers).unwrap();
+    let (exit, messages) = run_check(&[], &cards, &credentials);
+    assert_eq!(exit, ExitCode::FAILURE);
+    let messages = messages.join("\n");
+    assert!(messages.contains("granary/writers: "), "{messages}");
+    assert!(messages.contains("symbolic link"), "{messages}");
+    assert!(messages.contains("example.com/tools.card:"), "{messages}");
+
+    // A failed scan with both roots refused reports both.
+    fs::remove_dir_all(&volumes).unwrap();
+    fs::write(&volumes, "").unwrap();
+    let (exit, messages) = run_check(&[], &cards, &credentials);
+    assert_eq!(exit, ExitCode::FAILURE);
+    let messages = messages.join("\n");
+    assert!(
+        messages.contains("granary/volumes: not a directory"),
+        "{messages}"
+    );
+    assert!(messages.contains("granary/writers: "), "{messages}");
 }

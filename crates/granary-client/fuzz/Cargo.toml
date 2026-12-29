@@ -115,3 +115,10 @@ path = "fuzz_targets/upload_progress_decode.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "writer_settings_decode"
+path = "fuzz_targets/writer_settings_decode.rs"
+test = false
+doc = false
+bench = false

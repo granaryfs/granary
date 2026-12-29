@@ -24,7 +24,7 @@
 //! `NoPinsRemedy::MountHasNoSecondRoute`.
 //! In the crate root, `cmd_mount_gran` forwards to `cmd_mount_gran_with_support`.
 //! That dispatch writes the `mount.gran` usage diagnostic on parse failure.
-// @file-disposition-lines: 6078
+// @file-disposition-lines: 6074
 // @file-disposition: SPLIT — The kernel's mount table is a second subject and lives in attach/mount_table.rs, whose one production reach back into this file is MountPreflightError. WHAT REMAINS THE SUBJECT HERE is the attachment LIFECYCLE — parsing, preflight, attachment, shutdown and detachment, whose ORDERING decides whether an attachment is stranded, an unrelated filesystem is detached, or shutdown is misreported. The mount_table child holds the OBSERVATION and this file holds the POLICY: TargetRows reports what the kernel's rows say, and umount_preflight_verdict and umount_postcheck_verdict decide what that permits, deliberately disagreeing about AllGran. The stop_signals child owns SIGHUP, SIGINT and SIGTERM from the start of the command, says which coordinator gets them, and lets a SIGINT or SIGTERM end a wait for a mount helper that hangs. The control child owns endpoint custody, the saved record of every mount, authenticated wire exchange and bounded result delivery. The dead_mount child owns the evidence on which gran umount removes a mount by name whose serving process has ended. The boot child owns the directories of a mount that a service starts from its card, and the command that makes them. The status child owns what gran status can find out about the mounts of this machine without touching a mountpoint. This file owns control startup, coordinator ordering, outcome classification and command policy. The evidence functions live in the children and their callers, which fix the ordering, stay in this file. check-file-dispositions.sh reads this directive at EVERY size, and the line-count assertion above is the half it can check; the subject sentences here are maintained by hand, because whether they are true is not a machine question.
 
 use std::borrow::Cow;
@@ -38,6 +38,7 @@ use std::process::ExitCode;
 
 #[cfg(target_os = "linux")]
 use granary_client::WireByteHandle;
+use granary_client::writer_settings::{self, CONSTRUCTION_WORKSPACE_MIB, SizeLimitError};
 use granary_client::{
     AmbientNetwork, Cache, HttpStore, MIN_OVERLAY_CAP_BYTES, MountError, MountOpenOptions,
     MountOptions, MountSession,
@@ -160,10 +161,14 @@ pub(crate) const MOUNT_HELP: &str = "gran mount <organization>/<volume> [mountpo
      \x20        or digit. Use xn-- spelling for international names. The domain may\n\
      \x20        use up to 253 bytes. The pair may use up to 226 bytes after systemd\n\
      \x20        escaping, where / counts as one byte and each hyphen as four.\n\
-     \x20        Keep each publisher key in one organization. GranaryFS checks only\n\
-     \x20        this machine's cards. Users who can list the volumes folder and read\n\
-     \x20        the card can mount it with their own mountpoint and cache. Root defaults\n\
-     \x20        to /gran/<organization>/<volume> and /var/cache/granary/<organization>/<volume>.\n\
+     \x20        Keep each publisher key in one organization. To mount by name, you must\n\
+     \x20        be able to list /etc/granary/volumes and read the card. If\n\
+     \x20        /etc/granary/writers exists, you must be able to list its root and read\n\
+     \x20        the volume's settings file if present. You must also be able to search\n\
+     \x20        (enter) the selected organization's directory under writers if it exists.\n\
+     \x20        Unreadable files and directories of other organizations give a warning\n\
+     \x20        and do not stop a mount by name.\n\
+     \x20        Root defaults to /gran/<organization>/<volume> and /var/cache/granary/<organization>/<volume>.\n\
      \x20        Other users name a mountpoint and default to granary/<organization>/<volume>\n\
      \x20        under absolute XDG_CACHE_HOME, or under HOME/.cache. Create the mountpoint\n\
      \x20        first. Use findmnt to distinguish mounts by path and user_id= in OPTIONS.\n\
@@ -463,22 +468,16 @@ fn parse_mount_u32_flag(flag: &str, value: &str) -> Result<u32, String> {
         .map_err(|_| format!("{flag}: {value:?} is not a u32"))
 }
 
-/// The sizes `--construction-workspace-mib` accepts.
-const CONSTRUCTION_WORKSPACE_MIB: std::ops::RangeInclusive<u32> =
-    1024..=granary_client::MAX_CONSTRUCTION_WORKSPACE_MIB;
-
+/// Parse the workspace limit with the command line's diagnostic wording.
 pub(crate) fn parse_construction_workspace(value: &str) -> Result<u64, String> {
-    let mib = parse_mount_u32_flag("--construction-workspace-mib", value)?;
-    if !CONSTRUCTION_WORKSPACE_MIB.contains(&mib) {
-        return Err(format!(
+    writer_settings::parse_construction_workspace(value).map_err(|error| match error {
+        SizeLimitError::Number => format!("--construction-workspace-mib: {value:?} is not a u32"),
+        SizeLimitError::Range => format!(
             "--construction-workspace-mib must be between {} and {} MiB",
             CONSTRUCTION_WORKSPACE_MIB.start(),
             CONSTRUCTION_WORKSPACE_MIB.end()
-        ));
-    }
-    u64::from(mib)
-        .checked_mul(1_048_576)
-        .ok_or_else(|| "--construction-workspace-mib overflows bytes".into())
+        ),
+    })
 }
 
 /// Says that a construction workspace of `bytes` was too small, and gives the
@@ -509,17 +508,14 @@ pub(crate) fn construction_workspace_input_remedy(command: &str, input: &str, mi
 /// `--overlay-cap-bytes` is not given.
 pub(crate) const DEFAULT_OVERLAY_CAP_BYTES: u64 = 134_217_728;
 
-/// Parses an `--overlay-cap-bytes` value and refuses one below the minimum.
+/// Parse the overlay limit with the command line's diagnostic wording.
 pub(crate) fn parse_overlay_cap(value: &str) -> Result<u64, String> {
-    let cap = value
-        .parse::<u64>()
-        .map_err(|_| format!("--overlay-cap-bytes: {value:?} is not a decimal u64"))?;
-    if cap < MIN_OVERLAY_CAP_BYTES {
-        return Err(format!(
-            "--overlay-cap-bytes must be at least {MIN_OVERLAY_CAP_BYTES} bytes"
-        ));
-    }
-    Ok(cap)
+    writer_settings::parse_overlay_cap(value).map_err(|error| match error {
+        SizeLimitError::Number => format!("--overlay-cap-bytes: {value:?} is not a decimal u64"),
+        SizeLimitError::Range => {
+            format!("--overlay-cap-bytes must be at least {MIN_OVERLAY_CAP_BYTES} bytes")
+        }
+    })
 }
 
 /// A writable shutdown's bound when `--shutdown-bound` is not given: inside
@@ -3282,9 +3278,9 @@ fn read_only_mount_options(
 /// writable lifecycle. Each startup gate reports its own diagnostic and
 /// returns a typed [`MountRefusal`] to [`cmd_mount`].
 ///
-/// `report` is the bounded direct terminal writer in production. It is separate
-/// from the queued `log`, so a refusal attempts delivery within a bound;
-/// tests can inject a blocked destination without touching process stderr.
+/// `report` writes bounded diagnostics separately from the queued `log`.
+/// After a stall, later warnings about other cards and settings are skipped.
+/// Tests can inject a blocked destination without touching process stderr.
 pub(crate) fn mount_attempt_with_credentials(
     margs: &MountArgs,
     credentials: &ProcessCredentials,

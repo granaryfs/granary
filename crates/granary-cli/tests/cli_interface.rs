@@ -156,15 +156,15 @@ fn mount_by_a_wrong_name_exits_with_status_2() {
 /// Check is discoverable and rejects wrong use before it reads system cards.
 #[test]
 fn check_cards_help_and_usage() {
-    let when = "Run gran check cards after installing new cards and before mounting again.";
+    let when = "Run gran check cards after installing cards or writer settings.";
     let overview = stdout(run(&["help"]));
-    let summary = "Check newly installed volume cards before mounting again";
+    let summary = "Check installed volume cards and writer settings";
     assert!(overview.contains(summary), "{overview}");
     let group = stdout(run(&["help", "check"]));
     assert_eq!(group, stdout(run(&["check", "--help"])));
     assert_eq!(
         group,
-        "gran check <command>\n\n   cards  Check one configured volume card or all system cards\n\nRun 'gran check cards --help'.\n"
+        "gran check <command>\n\n   cards  Check one configured volume or scan all system cards and writer settings\n\nRun 'gran check cards --help'.\n"
     );
     let help = stdout(run(&["help", "check", "cards"]));
     assert!(help.contains("gran check cards [NAME]"), "{help}");

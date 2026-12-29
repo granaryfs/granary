@@ -1,10 +1,11 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-//! A volume that is mounted at boot by its card alone.
+//! Preparing and mounting a configured volume at boot.
 //!
 //! `gran prepare-mount` makes the mountpoint and the cache, and
-//! `gran mount --systemd-instance` uses them. Both compare the mountpoint with
+//! `gran mount --systemd-instance` uses them. Both read and check the volume's
+//! card and its writer settings file if present. Both compare the mountpoint with
 //! the mount table before they touch it. A mount that is already there can be
 //! dead, and opening its path could then wait without end.
 

@@ -122,6 +122,46 @@ fn public_dir(path: &Path) {
     set_mode(path, 0o755);
 }
 
+/// The comparison releases one decoded file before opening the next.
+#[test]
+fn comparison_drops_decoded_files_between_loads() {
+    thread_local! {
+        static FILE_LIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    struct File;
+
+    impl Drop for File {
+        fn drop(&mut self) {
+            FILE_LIVE.set(false);
+        }
+    }
+
+    let machine = Machine::new();
+    machine.install("example.com", "other", &card("example.com", "other"));
+    let root = CardDirectory::open_granary(&machine.0.0, geteuid().as_raw())
+        .unwrap()
+        .open_volumes()
+        .unwrap();
+    let layout = CardTree {
+        load: |_, _, _, _, _| {
+            assert!(
+                !FILE_LIVE.replace(true),
+                "previous decoded file is still live"
+            );
+            Ok(File)
+        },
+        keys: |_| Vec::new(),
+        suffix: CARDS.suffix,
+        require_organization_directory: CARDS.require_organization_directory,
+    };
+    let mut checked = VolumeCardsCheck::default();
+    let count = check_tree(&root, &layout, &mut checked, &mut BTreeMap::new());
+    assert!(checked.refused.is_empty(), "{:?}", checked.refused);
+    assert_eq!(count, 2);
+    assert!(!FILE_LIVE.get());
+}
+
 /// Run `check` while `path` has `mode`, then restore its earlier mode.
 ///
 /// The descriptor is opened first, because an unreadable entry cannot be
@@ -616,8 +656,18 @@ fn refuses_a_granting_acl_at_every_level() {
         "granary/volumes",
         "granary/volumes/example.com",
         "granary/volumes/example.com/tools.card",
+        "granary/writers",
+        "granary/writers/example.com",
+        "granary/writers/example.com/tools.toml",
     ] {
         let machine = Machine::new();
+        let writers = machine.0.0.join("granary/writers");
+        public_dir(&writers);
+        public_dir(&writers.join("example.com"));
+        write(
+            &writers.join("example.com/tools.toml"),
+            b"credential-context='build'\nkey-seed='/seed'\nclient-cert='/cert'\nclient-key='/key'\n",
+        );
         let path = machine.0.0.join(relative);
         add_acl(&path, "everyone allow write");
         let error = machine.load("example.com/tools").unwrap_err();
@@ -630,6 +680,26 @@ fn refuses_a_granting_acl_at_every_level() {
             "{error:?}"
         );
     }
+}
+
+/// A named load can be debugged without including its writer settings values.
+#[test]
+fn loaded_volume_card_debug_omits_writer_settings_values() {
+    let machine = Machine::new();
+    let writers = machine.0.0.join("granary/writers");
+    public_dir(&writers);
+    public_dir(&writers.join("example.com"));
+    write(
+        &writers.join("example.com/tools.toml"),
+        b"credential-context='writer-marker'\nkey-seed='/seed-marker'\nclient-cert='/cert-marker'\nclient-key='/key-marker'\n",
+    );
+    let loaded = machine.load("example.com/tools").unwrap();
+    let debug = format!("{loaded:?}");
+    assert!(
+        debug.contains("writer_settings: Some(WriterSettings { .. })"),
+        "{debug}"
+    );
+    assert!(!debug.contains("-marker"), "{debug}");
 }
 
 #[test]
@@ -662,24 +732,302 @@ fn refuses_a_publisher_key_of_another_organization() {
 #[test]
 fn refuses_a_shared_key_in_a_card_with_an_uppercase_suffix() {
     let machine = Machine::new();
-    let installed = machine.install("example.org", "tools", &card("example.org", "tools"));
-    rename(&installed, &installed.with_extension("CARD"));
-    assert_eq!(
-        machine.refusal(),
-        "example.com/tools.card: another organization uses the same publisher key: \
-             example.org/tools.CARD"
+    let installed = machine.install("example.org", "other", &card("example.org", "other"));
+    let listed = installed.with_extension("CARD");
+    rename(&installed, &listed);
+    let result = machine.load("example.com/tools");
+    assert!(
+        matches!(
+            &result,
+            Err(VolumeCardError::SharedKey { others, skipped, .. })
+                if others.as_slice() == std::slice::from_ref(&listed) && skipped.is_empty()
+        ),
+        "{result:?}"
     );
 }
 
+/// Writer keys are compared under the listed spelling on every filesystem.
+#[test]
+fn named_checks_compare_writer_case_aliases_in_both_directions() {
+    let machine = Machine::new();
+    machine.install(
+        "example.org",
+        "tools",
+        &other_key(card("example.org", "tools")),
+    );
+    let writers = machine.0.0.join("granary/writers");
+    let org = writers.join("example.org");
+    public_dir(&writers);
+    public_dir(&org);
+    let key = granary_core::encoding::hex(&card("example.com", "tools").publisher_key);
+    let contents = format!(
+        "credential-context='build'\nkey-seed='/seed'\nclient-cert='/cert'\nclient-key='/key'\n\
+         publisher-keys=['ed25519:{key}']\n"
+    );
+    let canonical = org.join("tools.toml");
+    let source = configured("example.com/tools");
+    for spelling in ["toolſ.toml", "Tools.toml", "other.TOML"] {
+        let writer = org.join(spelling);
+        write(&writer, contents.as_bytes());
+        let checked = machine.cards().check().unwrap();
+        if spelling == "other.TOML" {
+            assert!(matches!(
+                checked.refused.as_slice(),
+                [VolumeCardError::InvalidSuffix { path, .. }] if *path == writer
+            ));
+        } else {
+            assert!(matches!(
+                checked.refused.as_slice(),
+                [VolumeCardError::InvalidName { path, .. }] if *path == writer
+            ));
+        }
+        let result = machine.load("example.com/tools");
+        let Err(VolumeCardError::SharedKey {
+            others, skipped, ..
+        }) = result
+        else {
+            panic!("{spelling}: {result:?}");
+        };
+        assert_eq!(others.as_slice(), std::slice::from_ref(&writer));
+        if spelling == "other.TOML" {
+            assert!(skipped.is_empty(), "{skipped:?}");
+        } else {
+            assert!(matches!(
+                skipped.as_slice(),
+                [VolumeCardError::InvalidName { path, .. }] if *path == writer
+            ));
+        }
+        assert_eq!(
+            machine.cards().list(source.organization(), 16).unwrap(),
+            (Vec::new(), false)
+        );
+        match canonical.symlink_metadata() {
+            Ok(_) => assert!(matches!(
+                machine.load("example.org/tools"),
+                Err(VolumeCardError::SharedKey { settings: Some(path), .. }) if path == canonical
+            )),
+            Err(error) => {
+                assert_eq!(error.kind(), io::ErrorKind::NotFound);
+                assert!(
+                    machine
+                        .load("example.org/tools")
+                        .unwrap()
+                        .writer_settings
+                        .is_none()
+                );
+            }
+        }
+        remove_file(&writer);
+    }
+
+    let wrong_org = writers.join("Example.org");
+    let staged = writers.join("staged");
+    write(&org.join("tools.TOML"), contents.as_bytes());
+    rename(&org, &staged);
+    rename(&staged, &wrong_org);
+    assert!(
+        machine
+            .load("example.org/tools")
+            .unwrap()
+            .writer_settings
+            .is_none()
+    );
+    assert!(matches!(
+        machine.cards().check().unwrap().refused.as_slice(),
+        [VolumeCardError::InvalidName { path, .. }] if *path == wrong_org
+    ));
+}
+
+/// Both local volume names are excluded when the other organization uses their key.
+#[test]
+fn named_checks_compare_card_case_aliases_in_both_directions() {
+    let machine = Machine::new();
+    machine.install("example.com", "films", &card("example.com", "films"));
+    let other = machine.install("example.org", "tools", &card("example.org", "tools"));
+    let staged = machine.path("example.org/tools.new");
+    rename(&other, &staged);
+    let source = configured("example.com/tools");
+    for spelling in ["Tools.card", "toolſ.card"] {
+        let variant = machine.path("example.org").join(spelling);
+        rename(&staged, &variant);
+        assert!(matches!(
+            machine.cards().check().unwrap().refused.as_slice(),
+            [VolumeCardError::InvalidName { path, .. }] if *path == variant
+        ));
+        for name in ["example.com/films", "example.com/tools"] {
+            let result = machine.load(name);
+            assert!(
+                matches!(
+                    &result,
+                    Err(VolumeCardError::SharedKey { others, skipped, .. })
+                        if others.as_slice() == std::slice::from_ref(&variant)
+                            && matches!(skipped.as_slice(),
+                                [VolumeCardError::InvalidName { path, .. }] if *path == variant)
+                ),
+                "{name}, {spelling}: {result:?}"
+            );
+        }
+        assert_eq!(
+            machine.cards().list(source.organization(), 16).unwrap(),
+            (Vec::new(), false)
+        );
+        match other.symlink_metadata() {
+            Ok(_) => assert!(matches!(
+                machine.load("example.org/tools"),
+                Err(VolumeCardError::SharedKey { .. })
+            )),
+            Err(error) => {
+                assert_eq!(error.kind(), io::ErrorKind::NotFound);
+                assert!(matches!(
+                    machine.load("example.org/tools"),
+                    Err(VolumeCardError::Missing { .. })
+                ));
+            }
+        }
+        rename(&variant, &staged);
+    }
+}
+
+/// A listed alias is a source only if the canonical request can load it.
+#[test]
+fn lists_a_source_when_its_canonical_name_opens() {
+    let machine = Machine::new();
+    let path = machine.path("example.com/tools.card");
+    let staged = machine.path("example.com/tools.new");
+    let alias = machine.path("example.com/Tools.card");
+    rename(&path, &staged);
+    rename(&staged, &alias);
+    let source = configured("example.com/tools");
+    match machine.load("example.com/tools") {
+        Ok(_) => assert_eq!(
+            machine.cards().list(source.organization(), 3).unwrap(),
+            (vec![source.clone()], false)
+        ),
+        Err(VolumeCardError::Missing { path: missing }) => {
+            assert_eq!(missing, path);
+            assert_eq!(
+                machine.cards().list(source.organization(), 3).unwrap(),
+                (Vec::new(), false)
+            );
+        }
+        Err(error) => panic!("{error}"),
+    }
+    assert_eq!(
+        machine.cards().list(source.organization(), 2).unwrap(),
+        (Vec::new(), true)
+    );
+}
+
+/// The bounded comparison charges for listed entries in other organizations.
+#[test]
+fn list_charges_only_for_listed_entries_in_other_organizations() {
+    let machine = Machine::new();
+    let source = configured("example.com/tools");
+    machine.install(
+        "example.org",
+        "other",
+        &other_key(card("example.org", "other")),
+    );
+    assert_eq!(
+        machine.cards().list(source.organization(), 3).unwrap(),
+        (Vec::new(), true)
+    );
+    assert_eq!(
+        machine.cards().list(source.organization(), 4).unwrap(),
+        (vec![source.clone()], false)
+    );
+
+    let writers = machine.0.0.join("granary/writers");
+    public_dir(&writers);
+    public_dir(&writers.join("example.org"));
+    assert_eq!(
+        machine.cards().list(source.organization(), 4).unwrap(),
+        (Vec::new(), true)
+    );
+    assert_eq!(
+        machine.cards().list(source.organization(), 5).unwrap(),
+        (vec![source], false)
+    );
+}
+
+/// Name and parse warnings use the listed path and stay in path order.
+#[test]
+fn comparison_warnings_are_sorted_by_listed_path() {
+    let machine = Machine::new();
+    let writers = machine.0.0.join("granary/writers");
+    let org = writers.join("example.org");
+    public_dir(&writers);
+    public_dir(&org);
+    let first = org.join("toolſ.toml");
+    let last = org.join("z.toml");
+    for path in [&first, &last] {
+        write(path, b"invalid");
+    }
+    let skipped = machine.load("example.com/tools").unwrap().skipped;
+    assert!(
+        skipped
+            .windows(2)
+            .all(|pair| pair[0].path() <= pair[1].path()),
+        "{skipped:?}"
+    );
+    assert!(
+        matches!(
+            skipped.as_slice(),
+            [VolumeCardError::InvalidName { path, .. },
+             VolumeCardError::InvalidWriterSettings { path: malformed, .. },
+             VolumeCardError::InvalidWriterSettings { path: later, .. }]
+                if *path == first && *malformed == first && *later == last
+        ),
+        "{skipped:?}"
+    );
+}
+
+/// One damaged uppercase-suffix card gives one parse warning at the listed path.
+#[test]
+fn comparison_reports_the_parse_error_for_a_misspelt_file() {
+    let machine = Machine::new();
+    let listed = machine.path("example.org/tools.CARD");
+    let path = machine.install_bytes("example.org", "tools", b"grancard-v1");
+    let staged = path.with_extension("new");
+    rename(&path, &staged);
+    rename(&staged, &listed);
+    let skipped = machine.load("example.com/tools").unwrap().skipped;
+    assert!(
+        matches!(
+            skipped.as_slice(),
+            [VolumeCardError::InvalidCard { path, .. }] if *path == listed
+        ),
+        "{skipped:?}"
+    );
+}
+
+/// A decodable card with a mismatched volume still contributes its key.
+#[test]
+fn comparison_counts_a_card_with_a_mismatched_volume() {
+    let machine = Machine::new();
+    let path = machine.install("example.org", "moved", &card("example.org", "tools"));
+    let result = machine.load("example.com/tools");
+    assert!(
+        matches!(
+            &result,
+            Err(VolumeCardError::SharedKey { others, skipped, .. })
+                if others.as_slice() == std::slice::from_ref(&path)
+                    && matches!(skipped.as_slice(), [VolumeCardError::WrongVolume { path: warning }] if warning == &path)
+        ),
+        "{result:?}"
+    );
+}
+
+/// Reports both identity mismatches and keeps checking the other listed cards.
 #[test]
 fn reports_refused_cards_of_other_organizations_and_goes_on() {
     let machine = Machine::new();
     let shared = |organization: &str| encode(&card(organization, "tools")).unwrap();
 
-    // None of these cards may count, so none of their keys is compared.
+    // The moved card contributes a distinct key. Every other entry is unusable.
     machine.install_bytes("a.example", "damaged", b"grancard-v1");
-    machine.install("a.example", "moved", &card("a.example", "tools"));
-    machine.install("a.example", "stray", &card("example.com", "stray"));
+    machine.install("a.example", "moved", &other_key(card("a.example", "tools")));
+    machine.install("a.example", "stray", &card("example.com", "tools"));
     let unnamed = ConnectionCard {
         organization: None,
         ..card("a.example", "unnamed")
@@ -690,7 +1038,7 @@ fn reports_refused_cards_of_other_organizations_and_goes_on() {
     symlink(&writable, &machine.path("a.example/link.card"));
     public_dir(&machine.path("a.example/directory.card"));
     mkfifo(&machine.path("a.example/pipe.card"));
-    write(&machine.path("a.example/Tools.card"), b"");
+    write(&machine.path("a.example/Too_ls.card"), b"");
     write(&machine.path("a.example/T\x1b\n.card"), b"");
     write(&machine.path("a.example/.card"), b"");
 
@@ -709,13 +1057,17 @@ fn reports_refused_cards_of_other_organizations_and_goes_on() {
         [
             "Example.org: organization name byte 0x45 (allowed: [a-z0-9.-])",
             "a.example/.card: empty volume name",
+            "a.example/.card: card is missing the bech32m separator",
             r"a.example/T\x1b\x0a.card: volume name byte 0x54 (DNS-1123: [a-z0-9-])",
-            "a.example/Tools.card: volume name byte 0x54 (DNS-1123: [a-z0-9-])",
+            r"a.example/T\x1b\x0a.card: card is missing the bech32m separator",
+            "a.example/Too_ls.card: volume name byte 0x54 (DNS-1123: [a-z0-9-])",
+            "a.example/Too_ls.card: card is missing the bech32m separator",
             "a.example/damaged.card: card has incomplete bech32m framing",
             "a.example/directory.card: not a regular file",
             "a.example/link.card: a symbolic link is not accepted",
             "a.example/moved.card: the card is for another volume than its file name",
             "a.example/pipe.card: not a regular file",
+            "a.example/stray.card: the card is for another volume than its file name",
             "a.example/stray.card: the card is for another organization than its directory",
             "a.example/unnamed.card: the card names no organization, get a card that names the \
              organization of its directory",
@@ -756,6 +1108,8 @@ fn reports_refused_cards_of_other_organizations_and_goes_on() {
         (
             VolumeCardError::SharedKey {
                 path: control_path,
+                settings: None,
+
                 others: vec![PathBuf::from("b.example/U\x1b\n.card")],
                 skipped: Vec::new(),
             },
@@ -767,20 +1121,34 @@ fn reports_refused_cards_of_other_organizations_and_goes_on() {
     }
 }
 
+/// An overlong name still participates in named admission and source filtering.
 #[test]
 fn a_pair_that_is_too_long_is_reported() {
     let machine = Machine::new();
     let label = "a".repeat(63);
     let long = format!("{label}.{label}.{label}.{}", "b".repeat(30));
     let installed = machine.install(&long, "tools", &card(&long, "tools"));
-    rename(&installed, &installed.with_extension("CARD"));
+    let listed = installed.with_extension("CARD");
+    rename(&installed, &listed);
+    let source = configured("example.com/tools");
+    let sources = machine.cards().list(source.organization(), 4).unwrap();
+    let Err(VolumeCardError::SharedKey {
+        others, skipped, ..
+    }) = machine.load("example.com/tools")
+    else {
+        panic!(
+            "named admission must refuse a shared key from the overlong name; sources: {sources:?}"
+        );
+    };
+    assert_eq!(others, [listed]);
     assert_eq!(
-        machine.skipped(),
+        machine.relative(&skipped),
         [format!(
             "{long}/tools.CARD: organization and volume need 228 bytes in a systemd unit name \
              (max 226, each '-' in a name counts as 4)"
         )]
     );
+    assert_eq!(sources, (Vec::new(), false));
 }
 
 #[test]
@@ -972,4 +1340,81 @@ fn compares_three_hundred_cards_in_one_organization() {
         "example.com/tools.card: another organization uses the same publisher key: \
          example.org/volume-299.card"
     );
+}
+
+/// The bounded list offers source cards that pass the writer comparison, and no others.
+#[test]
+fn list_omits_sources_refused_by_writer_settings() {
+    let machine = Machine::new();
+    let organization = configured("example.com/tools").organization;
+    let writers = machine.0.0.join("granary/writers");
+    let other = writers.join("example.org");
+    public_dir(&writers);
+    public_dir(&other);
+    let key = granary_core::encoding::hex(&card("example.com", "tools").publisher_key);
+    write(
+        &other.join("tools.toml"),
+        format!(
+            "credential-context='build'\nkey-seed='/seed'\nclient-cert='/cert'\nclient-key='/key'\n\
+             publisher-keys=['ed25519:{key}']\n"
+        )
+        .as_bytes(),
+    );
+    assert_eq!(
+        machine.cards().list(&organization, 16).unwrap(),
+        (Vec::new(), false)
+    );
+    assert_eq!(
+        machine.cards().list(&organization, 3).unwrap(),
+        (Vec::new(), true)
+    );
+
+    remove_file(&other.join("tools.toml"));
+    let selected = writers.join("example.com");
+    public_dir(&selected);
+    let settings = selected.join("tools.toml");
+    write(&settings, b"invalid settings");
+    assert_eq!(
+        machine.cards().list(&organization, 16).unwrap(),
+        (Vec::new(), false)
+    );
+    let neighbor = other_key(card("example.org", "tools"));
+    let neighbor_card = machine.install("example.org", "tools", &neighbor);
+    let key = granary_core::encoding::hex(&neighbor.publisher_key);
+    write(
+        &settings,
+        format!(
+            "credential-context='build'\nkey-seed='/seed'\nclient-cert='/cert'\nclient-key='/key'\n\
+             publisher-keys=['ed25519:{key}']\n"
+        )
+        .as_bytes(),
+    );
+    assert_eq!(
+        machine.cards().list(&organization, 16).unwrap(),
+        (Vec::new(), false)
+    );
+
+    remove_file(&neighbor_card);
+    assert_eq!(
+        machine.cards().list(&organization, 16).unwrap(),
+        (vec![configured("example.com/tools")], false)
+    );
+}
+
+/// Both scans refuse a file installed where a writer organization directory belongs.
+#[test]
+fn writer_settings_require_an_organization_directory() {
+    let machine = Machine::new();
+    let writers = machine.0.0.join("granary/writers");
+    public_dir(&writers);
+    let org = writers.join("example.com");
+    write(&org, b"misplaced settings");
+    assert!(matches!(
+        machine.load("example.com/tools"),
+        Err(VolumeCardError::Unsafe { path, .. }) if path == org
+    ));
+    assert!(matches!(
+        machine.cards().check().unwrap().refused.as_slice(),
+        [VolumeCardError::Unsafe { path, .. }] if *path == org
+    ));
 }

@@ -319,6 +319,9 @@ fn run(
     let (found, warnings) = find(&call, machine);
     // A stderr that takes no text must not use up the time for the answer.
     for warning in warnings {
+        if crate::terminal::stderr_stalled() {
+            break;
+        }
         report(format_args!("{warning}"));
     }
     match found {

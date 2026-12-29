@@ -268,3 +268,8 @@ fn assert_settings_redacted(error: &granary_net::settings::SettingsError, marker
     assert!(!error.to_string().contains(marker));
     assert!(!format!("{error:?}").contains(marker));
 }
+
+/// Parse arbitrary writer TOML bytes through the same parser as the card loader.
+pub fn writer_settings_decode_probe(data: &[u8]) {
+    let _ = crate::writer_settings::WriterSettings::parse(data, "writer.toml");
+}

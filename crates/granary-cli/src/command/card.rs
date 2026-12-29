@@ -36,11 +36,11 @@ mod tests;
 
 const NEW_HELP_COMMAND: &str = "gran card new --help";
 
-/// Help for checking the machine's configured volume cards.
+/// Help for checking the machine's volume cards and writer settings.
 pub(super) const CHECK_HELP: &str = "gran check cards [NAME]\n\
-         \x20        Check one configured volume (such as example.com/tools), or all cards\n\
-         \x20        in /etc/granary/volumes when NAME is omitted. The check only reads.\n\
-         \x20        Run gran check cards after installing new cards and before mounting again.\n\
+         \x20        Check one configured volume (such as example.com/tools), or scan system\n\
+         \x20        cards and writer settings under /etc/granary when NAME is omitted.\n\
+         \x20        Run gran check cards after installing cards or writer settings.\n\
          \x20        Exit status is 1 for a refusal or an empty scan and 2 for wrong use.";
 pub(super) const HELP: &str = "\
 gran card new <organization>/<volume> --endpoint <url> --pin sha256/... \
@@ -210,12 +210,18 @@ fn load_source(
         .map_err(|_| SourceError::Refused("cannot read the saved profile safely".to_owned()))?
         .ok_or(SourceError::Missing("saved profile not found")),
         Source::Configured(name) => cards.load(name).map(|loaded| loaded.card).map_err(|error| {
+            if matches!(
+                error,
+                VolumeCardError::SharedKey { .. } | VolumeCardError::InvalidWriterSettings { .. }
+            ) {
+                return SourceError::Refused(refused_card(cards, name, &error));
+            }
+            if involves_writer_settings(&error, &cards.writers_path()) {
+                return SourceError::Refused(format!("{error}. Run gran check cards {name}"));
+            }
             let reason = match error {
                 VolumeCardError::Missing { .. } => {
                     return SourceError::Missing("configured volume card not found");
-                }
-                VolumeCardError::SharedKey { .. } => {
-                    "another organization uses the same publisher key"
                 }
                 VolumeCardError::WrongOrganization { .. } => {
                     "configured volume card names another organization"
@@ -360,7 +366,7 @@ pub(crate) fn invoke_check(args: &[OsString]) -> ExitCode {
     }
 }
 
-/// Load the requested card and report comparison warnings before the outcome.
+/// Load the requested card and report comparison warnings until stderr stalls.
 pub(crate) fn load_configured(
     cards: &VolumeCards,
     name: &ConfiguredVolume,
@@ -374,18 +380,31 @@ pub(crate) fn load_configured(
         Err(_) => &[],
     };
     for warning in skipped {
+        if crate::terminal::stderr_stalled() {
+            break;
+        }
         report(format_args!("{command}: warning: {warning}"));
     }
     loaded
 }
 
-/// Say why the card of `name` was refused, and which file it is if the refusal
-/// names a directory above it.
+/// Render a named card refusal with the affected files and the check command.
 pub(crate) fn refused_card(
     cards: &VolumeCards,
     name: &ConfiguredVolume,
     error: &VolumeCardError,
 ) -> String {
+    if matches!(error, VolumeCardError::SharedKey { .. }) {
+        return format!("{error}. Run gran check cards {name}");
+    }
+    if matches!(error, VolumeCardError::InvalidWriterSettings { .. }) {
+        return invalid_writer_settings_refusal(error, Some(name));
+    }
+    if involves_writer_settings(error, &cards.writers_path()) {
+        return format!(
+            "{error}. A mount by name checks added publisher keys. Run gran check cards {name}"
+        );
+    }
     let path = cards.path_of(name);
     let card = if error.path() == path {
         String::new()
@@ -395,7 +414,7 @@ pub(crate) fn refused_card(
     format!("{error}.{card} Run gran check cards {name}")
 }
 
-/// Check cards without opening mountpoints, caches or network connections.
+/// Check cards and writer settings without opening mountpoints, caches or network connections.
 pub(crate) fn check_cards(
     args: &[OsString],
     cards: &VolumeCards,
@@ -437,11 +456,21 @@ pub(crate) fn check_cards(
     match load_configured(cards, &name, "gran check cards", report) {
         Ok(loaded) => {
             let path = escaped_card_path(&loaded.path);
-            report(format_args!("gran check cards: {path}: card checked"));
+            let checked = if loaded.writer_settings.is_some() {
+                "card and writer settings checked"
+            } else {
+                "card checked"
+            };
+            report(format_args!("gran check cards: {path}: {checked}"));
             ExitCode::SUCCESS
         }
         Err(error) => {
-            report_check_refusal(&error, report);
+            if matches!(error, VolumeCardError::SharedKey { .. }) {
+                let refusal = refused_card(cards, &name, &error);
+                report(format_args!("gran check cards: {refusal}"));
+            } else {
+                report_check_refusal(&error, &cards.writers_path(), Some(&name), report);
+            }
             ExitCode::FAILURE
         }
     }
@@ -454,8 +483,30 @@ fn escaped_card_path(path: &Path) -> String {
     out
 }
 
+/// Whether a refusal names any entry in the writer settings tree.
+fn involves_writer_settings(error: &VolumeCardError, writers: &Path) -> bool {
+    error.path().starts_with(writers)
+        || matches!(error, VolumeCardError::SharedKey { settings, others, .. }
+            if settings.is_some() || others.iter().any(|path| path.starts_with(writers)))
+}
+
+/// Renders a settings decoder refusal and the corresponding card check command.
+fn invalid_writer_settings_refusal(
+    error: &VolumeCardError,
+    name: Option<&ConfiguredVolume>,
+) -> String {
+    let operand = name.map_or_else(String::new, |name| format!(" {name}"));
+    format!("{error}, so correct the named writer settings and run gran check cards{operand}")
+}
+
 /// Give the next step for the affected path named in the refusal.
-fn report_check_refusal(error: &VolumeCardError, report: &dyn Fn(fmt::Arguments<'_>)) {
+fn report_check_refusal(
+    error: &VolumeCardError,
+    writers: &Path,
+    name: Option<&ConfiguredVolume>,
+    report: &dyn Fn(fmt::Arguments<'_>),
+) {
+    let writer_settings = involves_writer_settings(error, writers);
     let action = match error {
         VolumeCardError::Missing { .. } => "Restore the missing file or directory",
         VolumeCardError::Unsafe { .. } => {
@@ -463,34 +514,58 @@ fn report_check_refusal(error: &VolumeCardError, report: &dyn Fn(fmt::Arguments<
         }
         VolumeCardError::Unreadable { .. } => "Repair access to the named file or directory",
         VolumeCardError::InvalidName { .. } => "Correct the name of the file or directory",
-        VolumeCardError::InvalidSuffix { .. } => {
+        VolumeCardError::InvalidWriterSettings { .. } => {
+            report(format_args!(
+                "gran check cards: {}",
+                invalid_writer_settings_refusal(error, name)
+            ));
+            return;
+        }
+        VolumeCardError::InvalidSuffix { .. } if !writer_settings => {
             report(format_args!(
                 "gran check cards: {error}, so rename the file and run gran check cards"
             ));
             return;
         }
+        VolumeCardError::InvalidSuffix { .. } => "rename the file with a lowercase .toml suffix",
         VolumeCardError::InvalidCard { .. }
         | VolumeCardError::WrongVolume { .. }
         | VolumeCardError::MissingOrganization { .. }
         | VolumeCardError::WrongOrganization { .. } => {
             "Replace the named card with a valid card for its organization and volume"
         }
+        VolumeCardError::SharedKey { .. } if writer_settings => {
+            "Correct the named files so each publisher key belongs to one organization"
+        }
         VolumeCardError::SharedKey { .. } => {
             "Replace the conflicting cards so each publisher key belongs to one organization"
         }
     };
-    report(format_args!("gran check cards: {error}. {action}"));
+    if writer_settings {
+        let operand = name.map_or_else(String::new, |name| format!(" {name}"));
+        let separator = if matches!(error, VolumeCardError::InvalidSuffix { .. }) {
+            ", so "
+        } else {
+            ". "
+        };
+        report(format_args!(
+            "gran check cards: {error}{separator}{action} and run gran check cards{operand}"
+        ));
+    } else {
+        report(format_args!("gran check cards: {error}. {action}"));
+    }
 }
 
-/// Report the full scan and fail if it found any refusal or no usable card.
+/// Report the full scan and fail if it found any refusal or no usable file.
 fn check_all_cards(cards: &VolumeCards, report: &dyn Fn(fmt::Arguments<'_>)) -> ExitCode {
+    let writers = cards.writers_path();
     let checked = match cards.check() {
         Ok(checked) => checked,
         Err(error) => {
             if matches!(error, VolumeCardError::Missing { .. }) {
                 report(format_args!("gran check cards: nothing to check"));
             }
-            report_check_refusal(&error, report);
+            report_check_refusal(&error, &writers, None, report);
             return ExitCode::FAILURE;
         }
     };
@@ -501,35 +576,49 @@ fn check_all_cards(cards: &VolumeCards, report: &dyn Fn(fmt::Arguments<'_>)) -> 
         ));
     }
     for error in &checked.refused {
-        report_check_refusal(error, report);
+        report_check_refusal(error, &writers, None, report);
     }
     for shared in &checked.shared_keys {
         let fingerprint = profile::grouped_hex(&key_id(&shared.publisher_key));
+        let writer_settings = shared.paths.iter().any(|path| path.starts_with(&writers));
         let paths = shared
             .paths
             .iter()
             .map(|path| escaped_card_path(path))
             .collect::<Vec<_>>()
             .join(", ");
+        let action = if writer_settings {
+            "Correct the named files so each publisher key belongs to one organization and run gran check cards"
+        } else {
+            "Replace the named cards so each publisher key belongs to one organization"
+        };
         report(format_args!(
             "gran check cards: {paths}: publisher key fingerprint {fingerprint} is shared by \
-             multiple organizations. Replace the named cards so each publisher key belongs to one organization"
+             multiple organizations. {action}"
         ));
     }
     if !checked.refused.is_empty() || !checked.shared_keys.is_empty() {
         return ExitCode::FAILURE;
     }
-    if checked.card_count == 0 {
+    if checked.card_count == 0 && checked.writer_settings_count == 0 {
         let path = escaped_card_path(&checked.path);
         report(format_args!(
             "gran check cards: nothing to check in {path}, so install a card for a configured volume and run gran check cards"
         ));
         return ExitCode::FAILURE;
     }
-    report(format_args!(
-        "gran check cards: checked {} card(s)",
-        checked.card_count
-    ));
+    if checked.card_count > 0 {
+        report(format_args!(
+            "gran check cards: checked {} card(s)",
+            checked.card_count
+        ));
+    }
+    if checked.writer_settings_count > 0 {
+        report(format_args!(
+            "gran check cards: checked {} writer settings file(s)",
+            checked.writer_settings_count
+        ));
+    }
     ExitCode::SUCCESS
 }
 

@@ -151,6 +151,7 @@ mod profile_store;
 pub use profile_store::{ProfileLocation, ProfileMatches, ProfileStore, ProfileStoreError};
 pub(crate) mod published;
 mod volume_cards;
+pub mod writer_settings;
 pub use overlay_discard::{
     ArchiveReconciliation, DiscardError, OverlayExport, OverlayExportError, OverlayRefusal,
     ReconcileRow, discard_overlay, export_overlay,

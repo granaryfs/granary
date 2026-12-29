@@ -5,6 +5,17 @@ use std::fmt::Write as _;
 
 use super::*;
 
+/// Only an existing table is classified as a table.
+#[test]
+fn is_table_distinguishes_tables_from_values_and_missing_names() {
+    let data = b"size = '4GiB'\n[server]";
+    let settings = Settings::parse(data, data.len(), "test.toml").unwrap();
+    let table = settings.root();
+    assert!(table.is_table("server"));
+    assert!(!table.is_table("size"));
+    assert!(!table.is_table("missing"));
+}
+
 #[test]
 fn accepts_exactly_the_byte_limit() {
     let value = b"size = '4GiB'";
@@ -134,6 +145,65 @@ fn wrong_type_and_syntax_diagnostics_exclude_values() {
         assert!(!error.to_string().contains(MARKER));
         assert!(!format!("{error:?}").contains(MARKER));
     }
+}
+
+/// Schema refusals carry the caller's kind and position, and escape decoded names.
+#[test]
+fn setting_error_reports_schema_refusals() {
+    let settings = Settings::parse(b"", 0, "test.toml").unwrap();
+    let table = settings.root();
+    let position = Some(Position { line: 2, column: 3 });
+    for (kind, position, expected) in [
+        (
+            SettingsErrorKind::UnknownName,
+            position,
+            r"test.toml:2:3: a\u{1b}: unknown setting",
+        ),
+        (
+            SettingsErrorKind::Missing,
+            None,
+            r"test.toml: a\u{1b}: missing required setting",
+        ),
+        (
+            SettingsErrorKind::InvalidValue("expected an absolute path"),
+            position,
+            r"test.toml:2:3: a\u{1b}: expected an absolute path",
+        ),
+        (
+            SettingsErrorKind::InvalidSize(SizeError::Overflow),
+            position,
+            r"test.toml:2:3: a\u{1b}: size exceeds the maximum byte count",
+        ),
+    ] {
+        let error = table.setting_error("a\x1b", position, kind);
+        assert_eq!(error.kind(), kind);
+        assert_eq!(error.position(), position);
+        assert_eq!(error.setting(), Some(r"a\u{1b}"));
+        assert_eq!(error.to_string(), expected);
+    }
+}
+
+/// Reader and schema refusals retain the entire escaped file label.
+#[test]
+fn diagnostics_keep_the_full_escaped_file_label() {
+    let prefix = "x".repeat(100);
+    let file = format!("{prefix}\nsettings.toml");
+    let safe_file = format!(r"{prefix}\nsettings.toml");
+    let syntax = Settings::parse(b"]", 1, &file).unwrap_err();
+    let settings = Settings::parse(b"", 0, &file).unwrap();
+    let schema = settings
+        .root()
+        .setting_error("required", None, SettingsErrorKind::Missing);
+    assert_eq!(syntax.file(), safe_file);
+    assert_eq!(schema.file(), safe_file);
+    assert_eq!(
+        syntax.to_string(),
+        format!("{safe_file}:1:1: invalid TOML syntax")
+    );
+    assert_eq!(
+        schema.to_string(),
+        format!("{safe_file}: required: missing required setting")
+    );
 }
 
 #[test]
