@@ -12,17 +12,19 @@ use crate::lists::file::{
 };
 use crate::lists::folder::{
     FolderContent, FolderEntry, FolderEntryKind, FolderPart, FolderProfile, FolderRoot,
+    FolderTotals,
 };
 use crate::lists::read::{ListReadError, PieceAt, entries_from, piece_at};
-use crate::lists::validate::{ListValidationError, validate_file, validate_folder};
+use crate::lists::validate::{ListValidationError, validate_file, validate_folder, validate_tree};
 use crate::manifest::{Name, SymlinkTarget};
 
-/// Compares bounded file and folder walks with flat oracles and rehashed bad edges.
+/// Compares bounded list walks with flat oracles and checks rehashed edges in lists and trees.
 ///
 /// # Panics
-/// Panics when a built list fails validation, a read disagrees with the
-/// oracle, or validation fails to report the expected error for a rehashed
-/// edge (`TotalsMismatch` for files and `SeparatorMismatch` for folders).
+/// Panics when a built list fails validation, a read or the totals of the
+/// folder's tree disagree with the oracle, or validation fails to report
+/// the expected error for a rehashed edge (`TotalsMismatch` for files and
+/// `SeparatorMismatch` for folders).
 pub fn list_walk_probe(data: &[u8]) {
     match WalkInput::parse(data) {
         Some(WalkInput::File {
@@ -156,7 +158,7 @@ fn check_file_walk(sampled_offset: u8, rehash: bool, data: &[u8]) {
     }
 }
 
-/// Checks ordered folder reads and exercises a changed child under an old separator.
+/// Checks ordered folder reads, tree totals and a bad separator in a nested folder.
 fn check_folder_walk(flags: u8, data: &[u8]) {
     let profile = if flags & 2 == 0 {
         FolderProfile::WORKING
@@ -185,11 +187,7 @@ fn check_folder_walk(flags: u8, data: &[u8]) {
         })
         .collect();
     let mut parts = BTreeMap::new();
-    let content = build_folder(profile, rows.iter().cloned().map(Ok), |id, bytes| {
-        parts.insert(id, bytes.to_vec());
-        Ok::<_, Infallible>(())
-    })
-    .unwrap_or_else(|error| panic!("bounded folder must build: {error}"));
+    let content = build_folder_parts(profile, rows.iter().cloned(), &mut parts);
     let fetch = |id, cap| {
         let bytes = parts.get(&id).map(Vec::as_slice);
         assert!(bytes.is_none_or(|bytes| bytes.len() <= cap));
@@ -197,6 +195,18 @@ fn check_folder_walk(flags: u8, data: &[u8]) {
     };
     let folder = validate_folder(content, profile, operation, fetch)
         .unwrap_or_else(|error| panic!("builder output must validate: {error}"));
+    let tree = validate_tree(content, profile, operation, fetch, |_| {
+        panic!("folder probe has no pieces")
+    })
+    .unwrap_or_else(|error| panic!("built tree must validate: {error}"));
+    // These rows contain only empty folders and symlinks.
+    assert_eq!(
+        tree.totals(),
+        FolderTotals {
+            name_count: rows.len() as u64,
+            ..FolderTotals::default()
+        }
+    );
     let index = usize::from(flags >> 2 & 0x1f);
     for start in [None, rows.get(index).map(|row| &row.name)] {
         let actual = entries_from(&folder, start, fetch).map(|row| {
@@ -211,52 +221,85 @@ fn check_folder_walk(flags: u8, data: &[u8]) {
 
     if let FolderContent::List(root) = content
         && root.height == 1
+        && let Some(parent) = rows.first()
     {
-        let root_bytes = parts
-            .get(&root.id)
-            .unwrap_or_else(|| panic!("probe root missing"));
-        let FolderPart::Upper { height, mut rows } =
-            FolderPart::decode(root_bytes, profile, operation)
-                .unwrap_or_else(|error| panic!("probe root: {error}"))
-        else {
-            panic!("height one must be an upper part");
-        };
-        let child = rows
-            .first_mut()
-            .unwrap_or_else(|| panic!("upper part has no rows"));
-        let child_bytes = parts
-            .get(&child.id)
-            .unwrap_or_else(|| panic!("probe child missing"));
-        let FolderPart::Leaf(mut entries) = FolderPart::decode(child_bytes, profile, operation)
-            .unwrap_or_else(|error| panic!("probe child: {error}"))
-        else {
-            panic!("child of height one must be a leaf");
-        };
-        let first = entries
-            .first_mut()
-            .unwrap_or_else(|| panic!("leaf has no entries"));
-        let mut name = first.name.as_bytes().to_vec();
-        name.push(b'x');
-        first.name = Name::new(name).unwrap_or_else(|error| panic!("changed probe name: {error}"));
-        let child_bytes = FolderPart::Leaf(entries)
-            .encode(profile)
-            .unwrap_or_else(|error| panic!("re-encoded child: {error}"));
-        let child_id = GrainId::of(&child_bytes);
-        child.id = child_id;
-        let root_bytes = FolderPart::Upper { height, rows }
-            .encode(profile)
-            .unwrap_or_else(|error| panic!("re-encoded root: {error}"));
-        let id = GrainId::of(&root_bytes);
-        parts.insert(child_id, child_bytes);
-        parts.insert(id, root_bytes);
-        let forged = FolderContent::List(FolderRoot { id, ..root });
-        let result = validate_folder(forged, profile, operation, |id, _| {
-            Ok::<_, Infallible>(parts.get(&id).map(Vec::as_slice))
-        });
-        assert!(
-            matches!(result, Err(ListValidationError::SeparatorMismatch { id }) if id == child_id)
-        );
+        check_rehashed_folder_edge(root, profile, operation, parent.clone(), &mut parts);
     }
+}
+
+/// Builds a bounded probe folder and records its emitted parts.
+fn build_folder_parts(
+    profile: FolderProfile,
+    rows: impl IntoIterator<Item = FolderEntry>,
+    parts: &mut BTreeMap<GrainId, Vec<u8>>,
+) -> FolderContent {
+    build_folder(profile, rows.into_iter().map(Ok), |id, bytes| {
+        parts.insert(id, bytes.to_vec());
+        Ok::<_, Infallible>(())
+    })
+    .unwrap_or_else(|error| panic!("bounded folder must build: {error}"))
+}
+
+/// Checks one forged separator both directly and inside a containing folder.
+fn check_rehashed_folder_edge(
+    root: FolderRoot,
+    profile: FolderProfile,
+    operation: RecordOperation,
+    mut parent: FolderEntry,
+    parts: &mut BTreeMap<GrainId, Vec<u8>>,
+) {
+    let root_bytes = parts
+        .get(&root.id)
+        .unwrap_or_else(|| panic!("probe root missing"));
+    let FolderPart::Upper {
+        height,
+        rows: mut children,
+    } = FolderPart::decode(root_bytes, profile, operation)
+        .unwrap_or_else(|error| panic!("probe root: {error}"))
+    else {
+        panic!("height one must be an upper part");
+    };
+    let child = children
+        .first_mut()
+        .unwrap_or_else(|| panic!("upper part has no rows"));
+    let child_bytes = parts
+        .get(&child.id)
+        .unwrap_or_else(|| panic!("probe child missing"));
+    let FolderPart::Leaf(mut entries) = FolderPart::decode(child_bytes, profile, operation)
+        .unwrap_or_else(|error| panic!("probe child: {error}"))
+    else {
+        panic!("child of height one must be a leaf");
+    };
+    let first = entries
+        .first_mut()
+        .unwrap_or_else(|| panic!("leaf has no entries"));
+    let mut name = first.name.as_bytes().to_vec();
+    name.push(b'x');
+    first.name = Name::new(name).unwrap_or_else(|error| panic!("changed probe name: {error}"));
+    let child_bytes = FolderPart::Leaf(entries)
+        .encode(profile)
+        .unwrap_or_else(|error| panic!("re-encoded child: {error}"));
+    let child_id = GrainId::of(&child_bytes);
+    child.id = child_id;
+    let root_bytes = FolderPart::Upper {
+        height,
+        rows: children,
+    }
+    .encode(profile)
+    .unwrap_or_else(|error| panic!("re-encoded root: {error}"));
+    let id = GrainId::of(&root_bytes);
+    parts.insert(child_id, child_bytes);
+    parts.insert(id, root_bytes);
+    let forged = FolderContent::List(FolderRoot { id, ..root });
+    parent.kind = FolderEntryKind::Folder(forged);
+    let tree = build_folder_parts(profile, [parent], parts);
+    let fetch = |id, _| Ok::<_, Infallible>(parts.get(&id).map(Vec::as_slice));
+    let result = validate_folder(forged, profile, operation, fetch);
+    assert!(matches!(result, Err(ListValidationError::SeparatorMismatch { id }) if id == child_id));
+    let result = validate_tree(tree, profile, operation, fetch, |_| {
+        panic!("folder probe has no pieces")
+    });
+    assert!(matches!(result, Err(ListValidationError::SeparatorMismatch { id }) if id == child_id));
 }
 
 /// Asserts that a bad child total fails even when the parent has a fresh ID.

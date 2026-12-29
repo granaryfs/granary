@@ -1,12 +1,15 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-//! Full validation of individual file and folder lists.
+//! Full validation of file lists, folder lists and trees.
 
 use std::fmt;
 
 mod folder;
 pub use folder::{ValidatedFolderList, validate_folder};
+
+mod tree;
+pub use tree::{ValidatedTree, validate_tree};
 
 use crate::hash::GrainId;
 

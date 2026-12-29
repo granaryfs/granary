@@ -388,7 +388,7 @@ impl FolderTotals {
     }
 
     /// Sums the counts without wrapping.
-    fn checked_add(self, other: Self) -> Result<Self, ListEncodeError> {
+    pub(super) fn checked_add(self, other: Self) -> Result<Self, ListEncodeError> {
         let FileTotals {
             byte_count,
             piece_count,

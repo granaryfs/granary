@@ -11,7 +11,7 @@ use crate::lists::build::{PartLimits, UpperFormat};
 use crate::lists::cut::folder_raw_end;
 use crate::lists::fetch::{ListReadError, child_root, fetch_folder_part};
 use crate::lists::folder::{
-    FolderContent, FolderPart, FolderProfile, FolderRoot, check_name_order, invalid,
+    FolderContent, FolderEntry, FolderPart, FolderProfile, FolderRoot, check_name_order, invalid,
 };
 use crate::manifest::Name;
 
@@ -71,21 +71,10 @@ pub fn validate_folder<E: std::error::Error + Send + Sync + 'static, B: AsRef<[u
     content: FolderContent,
     profile: FolderProfile,
     operation: RecordOperation,
-    fetch: impl FnMut(GrainId, usize) -> Result<Option<B>, E>,
+    mut fetch: impl FnMut(GrainId, usize) -> Result<Option<B>, E>,
 ) -> Result<ValidatedFolderList, ListValidationError<E>> {
     if let FolderContent::List(root) = content {
-        root.validate().map_err(ListValidationError::InvalidValue)?;
-        let limits = folder_limits(profile).map_err(ListValidationError::InvalidValue)?;
-        let cuts = std::array::from_fn(|_| Cuts::new(limits.look_back));
-        FolderValidator {
-            profile,
-            operation,
-            fetch,
-            limits,
-            cuts,
-            previous: None,
-        }
-        .visit(root, None)?;
+        validate_folder_with_visitor(root, profile, operation, &mut fetch, |_, _| Ok(()))?;
     }
     Ok(ValidatedFolderList {
         content,
@@ -94,16 +83,43 @@ pub fn validate_folder<E: std::error::Error + Send + Sync + 'static, B: AsRef<[u
     })
 }
 
-struct FolderValidator<F> {
+/// Validates a nonempty folder list while visiting its leaf entries in order.
+/// The visitor can use the same fetch callback to validate referenced files.
+pub(super) fn validate_folder_with_visitor<F, E, B>(
+    root: FolderRoot,
     profile: FolderProfile,
     operation: RecordOperation,
-    fetch: F,
+    fetch: &mut F,
+    mut visit_entries: impl FnMut(&[FolderEntry], &mut F) -> Result<(), ListValidationError<E>>,
+) -> Result<(), ListValidationError<E>>
+where
+    F: FnMut(GrainId, usize) -> Result<Option<B>, E>,
+    B: AsRef<[u8]>,
+{
+    root.validate().map_err(ListValidationError::InvalidValue)?;
+    let limits = folder_limits(profile).map_err(ListValidationError::InvalidValue)?;
+    let cuts = std::array::from_fn(|_| Cuts::new(limits.look_back));
+    FolderValidator {
+        profile,
+        operation,
+        fetch,
+        limits,
+        cuts,
+        previous: None,
+    }
+    .visit(root, None, &mut visit_entries)
+}
+
+struct FolderValidator<'a, F> {
+    profile: FolderProfile,
+    operation: RecordOperation,
+    fetch: &'a mut F,
     limits: PartLimits,
     cuts: [Cuts; MAX_HEIGHT as usize + 1],
     previous: Option<Name>,
 }
 
-impl<F, E, B> FolderValidator<F>
+impl<F, E, B> FolderValidator<'_, F>
 where
     F: FnMut(GrainId, usize) -> Result<Option<B>, E>,
     B: AsRef<[u8]>,
@@ -113,8 +129,9 @@ where
         &mut self,
         root: FolderRoot,
         separator: Option<&Name>,
+        visit_entries: &mut impl FnMut(&[FolderEntry], &mut F) -> Result<(), ListValidationError<E>>,
     ) -> Result<(), ListValidationError<E>> {
-        let part = fetch_folder_part(root, self.profile, self.operation, &mut self.fetch)
+        let part = fetch_folder_part(root, self.profile, self.operation, self.fetch)
             .map_err(ListValidationError::Read)?;
         let first = match &part {
             FolderPart::Leaf(rows) => rows.first().map(|row| &row.name),
@@ -141,6 +158,7 @@ where
                     rows.iter()
                         .map(|row| (entry_width(row), folder_raw_end(profile, 0, &row.name))),
                 )?;
+                visit_entries(&rows, self.fetch)?;
                 self.previous = rows.pop().map(|row| row.name);
             }
             FolderPart::Upper { height, rows } => {
@@ -156,7 +174,7 @@ where
                 )?;
                 for child in &rows {
                     let reference = child_root(root, child).map_err(ListValidationError::Read)?;
-                    self.visit(reference, Some(&child.first_name))?;
+                    self.visit(reference, Some(&child.first_name), visit_entries)?;
                 }
             }
         }
@@ -165,4 +183,4 @@ where
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

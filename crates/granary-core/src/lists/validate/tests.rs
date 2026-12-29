@@ -149,7 +149,7 @@ fn file_validation_rejects_nonadjacent_length_conflicts() {
 
 /// Varies a quiet first run until the leaf ID has the desired upper cut decision.
 #[track_caller]
-fn leaf_for_upper_cut(parts: &mut Parts, rows: &[FileRow], raw: bool) -> FileChild {
+pub(super) fn leaf_for_upper_cut(parts: &mut Parts, rows: &[FileRow], raw: bool) -> FileChild {
     (1..20_000)
         .find_map(|repeat_count| {
             let mut leaf = rows.to_vec();
