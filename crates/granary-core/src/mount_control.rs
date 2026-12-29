@@ -205,6 +205,48 @@ pub struct ReadFailure {
     pub at: i64,
 }
 
+/// Why the writable mount's live commit loop ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum CommitStopReason {
+    /// The authority refused writer ownership.
+    OwnershipRefused = 1,
+    /// The local writable store cannot continue.
+    StoreFailed = 2,
+    /// The served view is closed.
+    ViewClosed = 3,
+}
+
+/// A failed commit step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommitFailure {
+    /// The Linux error number the mount's sync mapping gives this failure.
+    pub code: u16,
+    /// Seconds since 1970.
+    pub at: i64,
+}
+
+/// Work and commit health relative to the version in this answer.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PublicationStatus {
+    /// Seconds since 1970 when the slow commit retry schedule began.
+    pub stalled_since: Option<i64>,
+    /// The reason a live commit loop ended prematurely.
+    pub stopped: Option<CommitStopReason>,
+    /// The last failed step since a landing.
+    pub last_failure: Option<CommitFailure>,
+    /// Whether a retained publication might have landed without confirmation.
+    pub unsettled: bool,
+    /// The number of named files with pending content or length edits.
+    pub unpublished_files: u64,
+    /// The sum of their current logical sizes.
+    pub unpublished_bytes: u64,
+    /// Whether the journal retains edits relative to the served version.
+    pub unpublished_changes: bool,
+    /// Whether the amount of unpublished work is unknown. All three work fields are then zero or false.
+    pub unpublished_unknown: bool,
+}
+
 /// The cache folder of a mount.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CacheStatus {
@@ -234,14 +276,17 @@ pub struct Status {
     /// Only for a writable mount, which looks for newer versions.
     pub unreachable_since: Option<i64>,
     pub read_failure: Option<ReadFailure>,
+    /// Present when the process reports writable publication facts.
+    pub publication: Option<PublicationStatus>,
 }
 impl Status {
-    /// Check the version, and the limits of the texts and lists, so that every
-    /// status fits into one body.
+    /// Check the status fields and the limits that keep the status in one body.
     ///
     /// # Errors
     /// Refuses an empty or overlong text or path, a control character in a
-    /// text, NUL in a path, too many pins, and version 0, which no volume has.
+    /// text, NUL in a path, too many pins, version 0, and publication facts
+    /// without a served version, inconsistent work counts, or a zero commit
+    /// failure code.
     pub fn validate(&self) -> Result<(), Error> {
         let text = |text: &str, limit| {
             (1..=limit).contains(&text.len()) && !text.contains(|c: char| c.is_control())
@@ -260,6 +305,25 @@ impl Status {
         }
         if self.version == Some(0) {
             return Err(invalid("mount control status version"));
+        }
+        if let Some(publication) = self.publication {
+            if self.version.is_none() {
+                return Err(invalid(
+                    "mount control publication without a served version",
+                ));
+            }
+            if (publication.unpublished_files == 0 && publication.unpublished_bytes != 0)
+                || (publication.unpublished_files != 0 && !publication.unpublished_changes)
+                || (publication.unpublished_unknown && publication.unpublished_changes)
+            {
+                return Err(invalid("mount control unpublished work"));
+            }
+            if publication
+                .last_failure
+                .is_some_and(|failure| failure.code == 0)
+            {
+                return Err(invalid("mount control commit failure"));
+            }
         }
         Ok(())
     }

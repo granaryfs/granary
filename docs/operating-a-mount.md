@@ -2874,10 +2874,30 @@ idle mount does not raise one for ever. Every other reason counts until a read s
 because someone has to act: a wrong certificate, refused access, or content that is
 missing or damaged. A later timeout does not hide such a reason.
 
+For a writable mount, status also reports work against the version the mount serves.
+It counts named files with pending content or length edits and adds their current
+logical sizes. A newly created empty file counts as one file and zero bytes. A large
+file with one changed byte counts in full. Writing identical bytes also counts because
+the mount does not compare content. A default fsync can prepare a file for publication
+while its edits still count against the served version.
+
+When there are zero files, status can still show changes to names or permissions.
+Look at both `unpublished_changes` and `publication_unsettled` in JSON. A durably
+recorded publication attempt can leave the mount unsettled even when both counts
+are zero and the journal has no edits to report. The mount records the attempt
+before sending the request.
+
+Status also shows when the commit loop began retrying slowly, the last failed commit
+step, and why commits stopped if the loop ended early, including when adoption
+closes the view. A landing clears the stall and last failure. When normal shutdown
+closes the mount to mutations, it clears the stall, last failure and stop reason.
+The [CLI guide](cli.md#showing-the-mounts-of-this-machine) describes each field.
+
 ### Use it for monitoring
 
-The exit code is 1 if a mount has a problem, and 0 otherwise. A mount whose process works
-can have one too, such as a failed read. An unknown mount counts as none. So this line is
+The exit code is 1 if a mount has a problem, and 0 otherwise. Pending files or journal
+edits alone are ordinary work. A commit stall, stop, failure or unsettled publication
+counts as a problem even while the mount answers. An unknown mount counts as none. So this line is
 enough for a check that runs as the user of the mounts:
 
 ```sh

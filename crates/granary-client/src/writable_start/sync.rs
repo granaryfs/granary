@@ -2162,6 +2162,7 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static> Wr
     /// before the session raises its private floor. Engine admission and
     /// the adapter gate exclude writers until the commit. The replacement
     /// compares the live journal to the proved bytes before clearing stage marks.
+    /// Terminal closure stops live commits before returning to the gate.
     ///
     /// # Errors
     /// `Deferred` when the mount holds work of its own or its live journal
@@ -2172,6 +2173,24 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static> Wr
     /// failed part way; `ClosedAfterLanding` when it is closed after the
     /// commit completed.
     pub(crate) fn adopt_view(
+        &mut self,
+        root: &PublishedRoot,
+        verdict: AdoptionVerdict,
+        adoption: crate::sync::AdoptionCommit,
+        writers: bool,
+    ) -> Result<crate::ViewChange, ViewInstallError> {
+        let result = self.adopt_view_inner(root, verdict, adoption, writers);
+        if matches!(
+            result,
+            Err(ViewInstallError::Closed(_) | ViewInstallError::ClosedAfterLanding)
+        ) {
+            self.mediator.close_mount_view();
+        }
+        result
+    }
+
+    /// Checks and installs an adoption under the caller's admission and gate.
+    fn adopt_view_inner(
         &mut self,
         root: &PublishedRoot,
         verdict: AdoptionVerdict,
@@ -2265,13 +2284,10 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static> Wr
         }
         let change = match commit() {
             Ok(change) => {
-                // Keep warning reservations out until status has the new pin.
+                // Reserve metadata warnings from the new pin onward.
                 let mut reports = self.report_state.lock().ok();
                 if let Some(reports) = &mut reports {
                     reports.serves(root.seq());
-                }
-                if let Some(facts) = &self.facts {
-                    facts.serves(root.seq());
                 }
                 change
             }
@@ -2650,10 +2666,6 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static> Wr
         }
         let (view, pin) = self.check_sync_binding(true)?;
         self.completion_tokens.admit_generation(view.generation);
-        self.facts = metrics.mount_facts().cloned();
-        if let Some(facts) = &self.facts {
-            facts.serves(pin.base_seq);
-        }
         let trusted = TrustedKeys::new([self.signer.public]).map_err(|_| refused("SyncBase"))?;
         let view_remote = remote.clone();
         let volume = self

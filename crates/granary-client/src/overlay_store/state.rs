@@ -3,7 +3,9 @@
 
 //! Private namespace fold; no disk mutation occurs during provisional replay.
 
+use super::replacement::{RecordEffect, record_effect};
 use super::{OverlayEntry, OverlayError, OverlayKind, PathChange, ViewChange};
+use crate::mount_facts::UnpublishedWork;
 use granary_core::hash::GrainId;
 use granary_core::manifest::Name;
 use granary_core::overlay_journal::{CreateKind, DeleteKind, Record, RecreateAnchor, SyncedMark};
@@ -11,6 +13,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod indexes;
 use indexes::{DirectoryIndex, Transition};
+#[cfg(test)]
+mod tests;
 
 #[derive(Debug, Clone)]
 pub(super) struct Stage {
@@ -29,6 +33,7 @@ pub(super) struct Stage {
     pub zeros: Vec<(u64, u64)>,
     pub handles: u64,
     pub captures: BTreeMap<u64, u64>,
+    unpublished: bool,
 }
 
 /// Half-open byte ranges of a stage.
@@ -79,6 +84,7 @@ impl Stage {
             zeros: Vec::new(),
             handles: 0,
             captures: BTreeMap::new(),
+            unpublished: false,
         }
     }
 
@@ -273,6 +279,10 @@ pub(super) struct Namespace {
     inverse: BTreeMap<u64, Vec<Name>>,
     parents: BTreeMap<Vec<Name>, DirectoryIndex>,
     next_inode: u64,
+    unpublished_file_count: u64,
+    unpublished_bytes: u128,
+    /// Namespace and permission changes, tracked independently of payload edits.
+    unpublished_changes: bool,
 }
 
 #[cfg(test)]
@@ -301,6 +311,9 @@ impl Clone for Namespace {
             inverse: self.inverse.clone(),
             parents: self.parents.clone(),
             next_inode: self.next_inode,
+            unpublished_file_count: self.unpublished_file_count,
+            unpublished_bytes: self.unpublished_bytes,
+            unpublished_changes: self.unpublished_changes,
         }
     }
 }
@@ -316,6 +329,27 @@ pub(super) fn path(at: &granary_core::overlay_journal::Location) -> Vec<Name> {
 }
 
 impl Namespace {
+    /// Counts for this image, including synced edits until the base covers them.
+    pub(super) fn unpublished_work(&self) -> UnpublishedWork {
+        UnpublishedWork {
+            file_count: self.unpublished_file_count,
+            bytes: u64::try_from(self.unpublished_bytes).unwrap_or(u64::MAX),
+            changes: self.unpublished_changes || self.unpublished_file_count != 0,
+        }
+    }
+
+    /// Replaces one named file's contribution to the unpublished totals.
+    fn update_unpublished_size(&mut self, before: Option<u64>, after: Option<u64>) {
+        self.unpublished_file_count = self
+            .unpublished_file_count
+            .saturating_sub(u64::from(before.is_some()))
+            .saturating_add(u64::from(after.is_some()));
+        self.unpublished_bytes = self
+            .unpublished_bytes
+            .saturating_sub(u128::from(before.unwrap_or_default()))
+            .saturating_add(u128::from(after.unwrap_or_default()));
+    }
+
     pub(super) fn remaining_inodes(&self) -> u64 {
         u64::MAX.saturating_sub(self.next_inode)
     }
@@ -479,6 +513,7 @@ impl Namespace {
         }
         Ok(())
     }
+    /// Binds a stage to a name and updates the size of a new file.
     fn bind(
         &mut self,
         id: u64,
@@ -497,9 +532,20 @@ impl Namespace {
             return Err(OverlayError::refused("bind type or stage conflict"));
         }
         entry.stage_id = Some(id);
+        let before =
+            matches!(entry.kind, OverlayKind::File { content: None }).then_some(entry.size);
         entry.size = size;
         let inode = entry.inode;
-        self.insert_stage(id, inode, Some(p), size, base)
+        self.insert_stage(id, inode, Some(p), size, base)?;
+        if before.is_some() {
+            let stage = self
+                .stages
+                .get_mut(&id)
+                .ok_or_else(OverlayError::poisoned)?;
+            stage.unpublished = true;
+            self.update_unpublished_size(before, Some(size));
+        }
+        Ok(())
     }
     /// A stage with no extents yet, named at `path` or detached.
     fn insert_stage(
@@ -529,6 +575,7 @@ impl Namespace {
             return Err(OverlayError::refused("create destination exists"));
         }
         let inode = self.inode()?;
+        let unpublished = matches!(kind, OverlayKind::File { content: None });
         self.entries.insert(
             p.to_vec(),
             OverlayEntry {
@@ -540,26 +587,36 @@ impl Namespace {
                 exec,
             },
         );
-        self.insert_index_entry(p)
+        self.insert_index_entry(p)?;
+        self.update_unpublished_size(None, unpublished.then_some(0));
+        Ok(())
     }
+    /// Removes a name and its contribution even when a handle keeps the stage.
     fn detach(&mut self, p: &[Name]) -> Result<(), OverlayError> {
         self.remove_index_entry(p)?;
         let entry = self
             .entries
             .remove(p)
             .ok_or_else(|| OverlayError::refused("name missing"))?;
-        if let Some(id) = entry.stage_id {
-            self.stages
+        let unpublished = if let Some(id) = entry.stage_id {
+            let stage = self
+                .stages
                 .get_mut(&id)
-                .ok_or_else(|| OverlayError::refused("stage missing"))?
-                .path = None;
-        }
+                .ok_or_else(|| OverlayError::refused("stage missing"))?;
+            stage.path = None;
+            stage.unpublished
+        } else {
+            matches!(entry.kind, OverlayKind::File { content: None })
+        };
+        self.update_unpublished_size(unpublished.then_some(entry.size), None);
         Ok(())
     }
+    /// Folds one record and validates the affected namespace indexes.
     pub(super) fn fold(&mut self, record: &Record) -> Result<(), OverlayError> {
         let before = Transition::capture(self, record)?;
         self.fold_record(record)?;
         before.validate(self)?;
+        self.unpublished_changes |= record_effect(record) == RecordEffect::Namespace;
         #[cfg(test)]
         self.check_indexes().map_err(|_| OverlayError::poisoned())?;
         Ok(())
@@ -569,6 +626,7 @@ impl Namespace {
         clippy::too_many_lines,
         reason = "the exhaustive record fold keeps namespace transitions together"
     )]
+    /// Applies the record to the image and updates any affected stage totals.
     fn fold_record(&mut self, record: &Record) -> Result<(), OverlayError> {
         match record {
             Record::Create { at, kind } => {
@@ -630,12 +688,24 @@ impl Namespace {
                     .stages
                     .get_mut(stage_id)
                     .ok_or_else(|| OverlayError::refused("stage missing"))?;
+                let size = stage.size;
+                let before = stage.unpublished.then_some(size);
                 stage.fold(record)?;
                 if let Some(p) = &stage.path {
-                    self.entries
+                    let entry = self
+                        .entries
                         .get_mut(p)
-                        .ok_or_else(|| OverlayError::refused("stage name missing"))?
-                        .size = stage.size;
+                        .ok_or_else(|| OverlayError::refused("stage name missing"))?;
+                    entry.size = stage.size;
+                    if let Record::StageRollback { .. } = record {
+                        stage.unpublished =
+                            matches!(entry.kind, OverlayKind::File { content: None })
+                                || stage.rollback != Some((stage.base, stage.base_size));
+                    } else {
+                        stage.unpublished |= super::recovery::dirty_record(record, |_| Some(size));
+                    }
+                    let after = stage.unpublished.then_some(stage.size);
+                    self.update_unpublished_size(before, after);
                 }
             }
             Record::Move { from, to } | Record::Replace { from, to } => {

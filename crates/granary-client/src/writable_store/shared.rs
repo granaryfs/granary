@@ -135,6 +135,14 @@ impl<P: OverlayIo> SharedWritableStore<P> {
         self.with(WritableStore::check_readiness)
     }
 
+    /// Latches a terminal adoption while the blocking worker holds the view gate.
+    pub(crate) fn close_mount_view(&self) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .close_mount_view();
+    }
+
     pub(crate) fn check_quiescent(&self) -> Result<(), CoordinationError> {
         self.with(WritableStore::check_quiescent)
     }

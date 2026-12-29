@@ -861,7 +861,7 @@ async fn commit_definitive_rule8_refusal_is_terminal_like_invalid_candidate() {
             first.response.as_ref().map(PublishResponse::identification),
             boundary_open,
             workspace_held,
-            matches!(again, Err(CoordinationError::Fenced { .. })),
+            matches!(again, Err((CoordinationError::Fenced { .. }, _))),
             f.remote.publication_sends.lock().unwrap().len(),
         ));
         expected.push((
@@ -955,7 +955,7 @@ async fn commit_live_loop_reports_rule8_refusal_as_refusal_not_outage() {
             &mut Entropy(80),
         )
         .await;
-    let error = result.as_ref().err();
+    let error = result.as_ref().err().map(|(error, _)| error);
     assert_eq!(
         (
             error.map(crate::sync::failure_class),

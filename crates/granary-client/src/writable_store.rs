@@ -524,6 +524,7 @@ pub struct WritableStore<P: OverlayIo> {
     pub(crate) reference_repair: bool,
     /// The only holder of the mount's pinned view; `None` until a mount binds one.
     mount_pin: Option<std::sync::Arc<ViewContext>>,
+    mount_view_closed: bool,
     commit_lane: Option<u64>,
     commit_conflict: bool,
     fenced_publication: Option<[u8; 16]>,
@@ -668,6 +669,7 @@ impl<P: OverlayIo> WritableStore<P> {
             engine_attached: false,
             reference_repair: false,
             mount_pin: None,
+            mount_view_closed: false,
             commit_lane: None,
             commit_conflict: false,
             fenced_publication: None,
@@ -766,12 +768,14 @@ impl<P: OverlayIo> WritableStore<P> {
     pub(crate) fn observe_commit(&mut self, result: crate::CommitResult) {
         self.contention.record(result, self.metrics.as_ref());
     }
+    /// Attaches the recorder and seeds mount status from the current image.
     pub fn set_metrics(&mut self, metrics: ClientMetrics) {
         if self.metrics.is_none() {
             metrics.reset_contention();
         }
         self.contention.publish(&metrics);
         self.metrics = Some(metrics);
+        self.publish_mount_status(false);
     }
     #[must_use]
     pub fn writer_uuid(&self) -> [u8; 16] {
@@ -1088,10 +1092,22 @@ impl<P: OverlayIo> WritableStore<P> {
     /// Close the serving mount to user mutations: the write seams, the
     /// mutation pre-check, the adapter's two sync admissions (an fsync's and
     /// a shrink retry's) and a waiting shrink refuse from here on. The
-    /// engine's own syncs and records, which the shutdown runs, are not
-    /// affected.
+    /// engine's own syncs and records can still run during shutdown. The stall,
+    /// last failure and stop are cleared while unsettled evidence is retained.
     pub(crate) fn close_mutations(&mut self) {
         self.mutations_closed = true;
+        if let Some(facts) = self
+            .metrics
+            .as_ref()
+            .and_then(crate::ClientMetrics::mount_facts)
+        {
+            facts.update_commit_status(|status| {
+                *status = crate::CommitStatus {
+                    publication_unsettled: status.publication_unsettled,
+                    ..crate::CommitStatus::default()
+                };
+            });
+        }
     }
     /// Admits user mutations as startup hands a new mount its registered store.
     pub(crate) fn admit_mount_mutations(mut self) -> Result<Self, CoordinationError> {
@@ -1130,6 +1146,7 @@ impl<P: OverlayIo> WritableStore<P> {
     pub(crate) fn publication_unsettled(&mut self) -> Result<bool, CoordinationError> {
         Ok(self.unsettled_publication_reason()?.is_some())
     }
+
     /// Reports the reason a publication is still unsettled, apart from an acknowledged refusal.
     /// Like `PublicationStore::load`, this takes a fresh generation barrier.
     fn unsettled_publication_reason(&mut self) -> Result<Option<&'static str>, CoordinationError> {
@@ -1150,7 +1167,18 @@ impl<P: OverlayIo> WritableStore<P> {
         self.check()?;
         Ok(Arc::clone(self.store.history()))
     }
+    /// Checks store health and reports any refusal.
     fn check(&self) -> Result<(), CoordinationError> {
+        self.check_health().inspect_err(|error| match error {
+            CoordinationError::Refused(reason) => {
+                observe::op_failed(OperationKind::Session, refusal_class(reason));
+            }
+            _ => observe::op_failed(OperationKind::IntentRegister, FailureClass::Conflict),
+        })
+    }
+
+    /// Checks for poison or a fence without emitting a report.
+    fn check_health(&self) -> Result<(), CoordinationError> {
         if self.poisoned
             || self.store.publication_poisoned
             || self
@@ -1158,10 +1186,9 @@ impl<P: OverlayIo> WritableStore<P> {
                 .as_ref()
                 .is_some_and(|o| o.readiness() == OverlayReadiness::Poisoned)
         {
-            return Err(refused("IntentPersistencePoisoned"));
+            return Err(CoordinationError::Refused("IntentPersistencePoisoned"));
         }
         if self.commit_conflict || self.carrier.phase == Phase::Fenced {
-            observe::op_failed(OperationKind::IntentRegister, FailureClass::Conflict);
             if let Some(publication) = self.fenced_publication {
                 return Err(CoordinationError::CommitFenced { publication });
             }
@@ -1284,6 +1311,7 @@ impl<P: OverlayIo> WritableStore<P> {
         let permission = self.permission()?;
         self.overlay_transaction_with(permission, local)
     }
+    /// Runs a mutation and reports the image left installed, including after a refusal.
     fn overlay_transaction_with<R>(
         &mut self,
         permission: OwnershipStatus,
@@ -1306,6 +1334,7 @@ impl<P: OverlayIo> WritableStore<P> {
         };
         let result = local(&mut transaction);
         self.retain_overlay_bundle(result.as_ref().err());
+        self.publish_mount_status(false);
         Ok(result?)
     }
     fn pending(&self, operation: Operation, body: Vec<u8>) -> PendingIntent {

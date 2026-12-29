@@ -420,14 +420,16 @@ where
         self.take_over_inner(options, deadline, drive, secure, false)
             .await
             .map(|_| ())
+            .map_err(|(error, _)| error)
     }
 
+    /// Takes over live lanes and returns refusals with their step's landing count.
     pub(crate) async fn take_over_latched(
         self: &Arc<Self>,
         options: SyncOptions,
         deadline: tokio::time::Instant,
         secure: &mut (dyn SecureRandom + Send),
-    ) -> Result<Resumed, CoordinationError> {
+    ) -> Result<Resumed, (CoordinationError, u64)> {
         self.take_over_inner(
             options,
             deadline,
@@ -438,6 +440,7 @@ where
         .await
     }
 
+    /// Drives or waits for successive lanes, sampling each at admission.
     async fn take_over_inner(
         self: &Arc<Self>,
         options: SyncOptions,
@@ -445,13 +448,13 @@ where
         drive: super::CommitDrive,
         secure: &mut (dyn SecureRandom + Send),
         latched: bool,
-    ) -> Result<Resumed, CoordinationError> {
+    ) -> Result<Resumed, (CoordinationError, u64)> {
         let mut held_landings = None;
         loop {
             let wake = self.floor_changed.notified();
             tokio::pin!(wake);
             wake.as_mut().enable();
-            let serial = match self.read_live_admission(latched)? {
+            let (serial, landings) = match self.read_live_admission(latched)? {
                 crate::writable_store::sync_engine::LiveAdmission::Latched => {
                     return Ok(Resumed::Latched);
                 }
@@ -461,7 +464,7 @@ where
                         // A retry may act only on answers newer than this resume.
                         self.take_answered();
                     }
-                    serial
+                    (serial, landings)
                 }
                 crate::writable_store::sync_engine::LiveAdmission::Open { landings } => {
                     return Ok(held_landings.map_or(Resumed::Open, |held| Resumed::Ended {
@@ -470,7 +473,7 @@ where
                 }
             };
             match self.recover_commit(options) {
-                Ok(lane) => {
+                Ok(lane) if lane.serial == serial => {
                     #[cfg(test)]
                     if latched
                         && let Some(hook) = self
@@ -491,12 +494,25 @@ where
                             },
                             secure,
                         )
-                        .await?
+                        .await
+                        .map_err(|error| (error, landings))?
                     {
-                        self.landed(&result)?;
+                        self.landed(&result)
+                            .map_err(|(error, failed_at)| (error, failed_at.unwrap_or(landings)))?;
+                        #[cfg(test)]
+                        if latched
+                            && let Some(hook) = self
+                                .after_live_takeover_landing
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .take()
+                        {
+                            hook();
+                        }
                         continue;
                     }
                 }
+                Ok(_) => continue,
                 Err(CoordinationError::Refused("SyncCommitConstructionPending")) => {}
                 // A lane that settled since the check above is no error.
                 Err(error) => {
@@ -521,23 +537,25 @@ where
                         crate::writable_store::sync_engine::LiveAdmission::Held {
                             serial: current,
                             ..
-                        } if current == serial => return Err(error),
+                        } if current == serial => return Err((error, landings)),
                         crate::writable_store::sync_engine::LiveAdmission::Held { .. } => continue,
                     }
                 }
             }
+            // The deadline belongs to the admission that started this wait.
             self.runtime
                 .timeout_at(deadline, wake)
                 .await
-                .map_err(|_| refused("SyncDeadline"))?;
+                .map_err(|_| (refused("SyncDeadline"), landings))?;
         }
     }
 
-    fn read_live_admission(
+    /// Reads lane admission and tags any refusal with its landing count.
+    pub(super) fn read_live_admission(
         &self,
         latched: bool,
-    ) -> Result<crate::writable_store::sync_engine::LiveAdmission, CoordinationError> {
-        self.local(|local| {
+    ) -> Result<crate::writable_store::sync_engine::LiveAdmission, (CoordinationError, u64)> {
+        self.live_step(|local| {
             if latched {
                 local.live_admission()
             } else {
@@ -583,7 +601,7 @@ where
                 )
                 .await?
             {
-                return self.landed(&result);
+                return self.landed(&result).map_err(|(error, _)| error);
             }
             self.runtime
                 .timeout_at(deadline, wake)
@@ -625,18 +643,22 @@ where
             .is_some_and(|retained| retained.publication == lane.publication))
     }
 
-    /// A drive's outcome as this call's answer: only a landing succeeds.
-    fn landed(&self, result: &crate::PublicationResult) -> Result<(), CoordinationError> {
+    /// Resolves a drive's outcome, tagging a refusal from the subsequent admission check.
+    fn landed(
+        &self,
+        result: &crate::PublicationResult,
+    ) -> Result<(), (CoordinationError, Option<u64>)> {
         if matches!(result.outcome, PublicationOutcome::Landed(_)) {
             return Ok(());
         }
         if let Some(error) = result.admission_error() {
-            return Err(error);
+            return Err((error, None));
         }
         // Preserve any fence established by the drive before treating the
         // remaining outcomes as unresolved.
-        self.local(|local| local.sync_admission_open())?;
-        Err(refused("SyncCommitUnresolved"))
+        self.live_step(|local| local.sync_admission_open())
+            .map_err(|(error, landings)| (error, Some(landings)))?;
+        Err((refused("SyncCommitUnresolved"), None))
     }
 
     /// Retain a projected capture's signed root as its lane's candidate,

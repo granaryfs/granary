@@ -354,7 +354,7 @@ With `--json`, the answer is one line on stdout, also for an error, as for
 [`gran newest`](#showing-the-newest-version-of-a-volume):
 
 ```json
-{"schema_version":1,"mounts":[{"path":"/mnt/tools","path_hex":null,"volume":"example.com/tools","name_confirmed":true,"owner":0,"state":"working","reason":null,"problem":false,"next_command":null,"mode":"read-only","version":41,"started":"2026-12-28T11:00:00Z","server":"https://granary.example.com:8443","cache_path":"/var/cache/granary/example.com/tools","cache_limit_bytes":10737418240,"cache_used_bytes":48128,"store_path":null,"server_unreachable_since":null,"last_failed_read":null,"commits_stalled_since":null,"commits_stopped":null,"unpublished_files":null,"unpublished_bytes":null,"publication_unsettled":null,"last_failed_commit":null}],"error":null}
+{"schema_version":1,"mounts":[{"path":"/mnt/tools","path_hex":null,"volume":"example.com/tools","name_confirmed":true,"owner":0,"state":"working","reason":null,"problem":false,"next_command":null,"mode":"read-only","version":41,"started":"2026-12-28T11:00:00Z","server":"https://granary.example.com:8443","cache_path":"/var/cache/granary/example.com/tools","cache_limit_bytes":10737418240,"cache_used_bytes":48128,"store_path":null,"server_unreachable_since":null,"last_failed_read":null,"commits_stalled_since":null,"commits_stopped":null,"unpublished_files":null,"unpublished_bytes":null,"unpublished_changes":null,"publication_unsettled":null,"last_failed_commit":null}],"error":null}
 {"schema_version":1,"mounts":[],"error":{"kind":"no-such-mount","message":"…"}}
 ```
 
@@ -370,7 +370,7 @@ the mount process, that is everything from `mode` on.
 | `owner` | the user ID of the mount process |
 | `state` | `working`, `not-answering`, `process-gone` or `unknown` |
 | `reason` | `null` for `working`, `no-answer` or `process-ended` for the next two. For `unknown`: `other-user`, `starting`, `closing`, `no-record`, `other-record-form`, `not-recorded`, `changed`, `covered` or `runtime-folder` |
-| `problem` | whether this mount makes the exit code 1. This can be `true` for `working` too, after a failed read or without the server |
+| `problem` | whether this mount makes the exit code 1. A working process can also report failed reads, server trouble or a publication problem |
 | `next_command` | the command to run next |
 | `mode` | `read-only` or `writable` |
 | `version` | the version that the mount serves now |
@@ -378,7 +378,20 @@ the mount process, that is everything from `mode` on.
 | `cache_used_bytes` | the size of the cached objects. `null` if this mount does not write the cache |
 | `server_unreachable_since` | since when a writable mount has not reached the server |
 | `last_failed_read` | an object with `at` and `reason`: `unreachable`, `busy`, `wrong-pin`, `denied`, `missing`, `damaged` or `server`. The first two do not replace one of the others |
-| `commits_stalled_since` to `last_failed_commit` | always `null` in this version |
+| `commits_stalled_since` | when repeated refusals moved the commit loop onto its slow retry schedule. Cleared on landing or when shutdown closes the mount to mutations |
+| `commits_stopped` | why the commit loop ended early, one of `ownership-refused`, `store-failed` or `view-closed`. Cleared when normal shutdown closes the mount to mutations |
+| `unpublished_files` | named files with pending content or length edits, including newly created empty files |
+| `unpublished_bytes` | the sum of their current logical sizes in bytes. A large file with one changed byte counts in full. Writing the same bytes also counts because the mount does not compare the content |
+| `unpublished_changes` | whether the journal retains edits against the served version, including edits to names or permissions |
+| `publication_unsettled` | whether publication evidence leaves the outcome uncertain. It can become true when the mount durably records a send attempt, before sending the request |
+| `last_failed_commit` | an object with `at` and the Linux error number `code` that mount sync assigns to the error. Cleared on landing or when shutdown closes the mount to mutations |
+
+The publication fields are `null` for read-only mounts and when the process does not
+report them. A mount can report a commit problem while the amount of unpublished
+work is unknown. Then `unpublished_files`, `unpublished_bytes` and
+`unpublished_changes` are `null`. Zero unpublished files can coexist with retained
+edits or an unsettled publication. Check both `unpublished_changes` and
+`publication_unsettled`.
 
 Times are in UTC. Accept fields and reasons that you do not know, because later versions
 add some.
@@ -389,6 +402,7 @@ add some.
 | 1 | a mount does not answer, or its process has ended |
 | 1 | a read failed. If the server gave no usable answer or was too busy, only for five minutes |
 | 1 | a writable mount cannot reach the server |
+| 1 | stalled or stopped commits, a failed commit since the last landing, or an unsettled publication |
 | 1 | `no-such-mount`: nothing is mounted at the given path or with the given name |
 | 1 | `mount-table`: the mount table cannot be read. `credentials`: `gran` runs with set-ID |
 | 2 | `usage`: wrong arguments |

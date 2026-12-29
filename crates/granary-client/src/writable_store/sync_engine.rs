@@ -182,8 +182,8 @@ impl<P: OverlayIo> WritableStore<P> {
         }
         Ok(())
     }
-    /// Admits the local evidence and reconstructs any retained commit lane before attachment.
-    pub(crate) fn attach_sync_engine(&mut self) -> Result<(), CoordinationError> {
+    /// Admits the local evidence, reconstructs the lane, and reports decision uncertainty.
+    pub(crate) fn attach_sync_engine(&mut self) -> Result<bool, CoordinationError> {
         self.check()?;
         if self.engine_attached || !self.capture_queue.is_empty() {
             return Err(refused("SyncEngineAlreadyAttached"));
@@ -262,7 +262,9 @@ impl<P: OverlayIo> WritableStore<P> {
             return Err(refused("SyncRecoveryRequired"));
         }
         self.engine_attached = true;
-        Ok(())
+        Ok(retained
+            .as_ref()
+            .is_some_and(crate::recovery::publication_uncertain))
     }
 
     /// Clear the attachment of an engine that has ended, so another may
@@ -294,10 +296,44 @@ impl<P: OverlayIo> WritableStore<P> {
         Ok(())
     }
 
+    /// Counts installed commit landings in this store.
+    pub(crate) const fn commit_landing_count(&self) -> u64 {
+        self.commit_landings
+    }
+
+    /// Marks the view closed by adoption and wakes the live commit loop.
+    pub(super) fn close_mount_view(&mut self) {
+        self.mount_view_closed = true;
+        self.record_commit_stop(crate::CommitStopReason::ViewClosed);
+        self.floor_changed.notify_waiters();
+    }
+
+    /// Whether adoption closed the served view.
+    pub(crate) const fn mount_view_closed(&self) -> bool {
+        self.mount_view_closed
+    }
+
+    /// Retains the first commit stop before shutdown closes the store.
+    pub(crate) fn record_commit_stop(&self, reason: crate::CommitStopReason) {
+        if !self.mutations_closed
+            && let Some(facts) = self
+                .metrics
+                .as_ref()
+                .and_then(crate::ClientMetrics::mount_facts)
+        {
+            facts.update_commit_status(|status| {
+                status.stopped.get_or_insert(reason);
+            });
+        }
+    }
+
+    /// Returns live admission, refusing a closed view even when the store is clean.
     pub(crate) fn live_admission(&self) -> Result<LiveAdmission, CoordinationError> {
         self.check()?;
         if self.mutations_closed {
             Ok(LiveAdmission::Latched)
+        } else if self.mount_view_closed {
+            Err(refused("ViewPending"))
         } else {
             Ok(self.lane_admission())
         }
@@ -566,6 +602,15 @@ impl<P: OverlayIo> WritableStore<P> {
         } else {
             false
         }
+    }
+
+    /// Records a live capacity refusal only with open, healthy admission.
+    /// The health check is silent. Remeasuring the overlay can emit `op.failed`
+    /// while the mediator is held.
+    pub(crate) fn note_live_capacity_refusal(&mut self, error: &CoordinationError) -> bool {
+        self.commit_lane.is_none()
+            && self.check_health().is_ok()
+            && self.note_capacity_refusal(error)
     }
 
     pub(crate) fn capture_commit(
@@ -1374,17 +1419,16 @@ impl<P: OverlayIo> WritableStore<P> {
         }
     }
 
+    /// Reads the live loop's coalescing state for an open view.
     pub(crate) fn live_state(
         &mut self,
         options: &crate::SyncOptions,
         now: tokio::time::Instant,
     ) -> Result<LiveState, CoordinationError> {
-        self.check()?;
-        if self.mutations_closed {
-            return Ok(LiveState::Latched);
-        }
-        if self.commit_lane.is_some() {
-            return Ok(LiveState::LaneHeld);
+        match self.live_admission()? {
+            LiveAdmission::Latched => return Ok(LiveState::Latched),
+            LiveAdmission::Held { .. } => return Ok(LiveState::LaneHeld),
+            LiveAdmission::Open { .. } => {}
         }
         Ok(match self.coalesce_state(options, now)? {
             CoalesceState::Clean => LiveState::Clean,

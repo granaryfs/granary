@@ -3,16 +3,15 @@
 
 //! What a serving process knows about its mount and can say at any time.
 //!
-//! `gran status` also asks a mount that is busy or stuck. So every value here is
-//! one atomic number that the place which changes it stores, and reading one
-//! waits for no lock of the mount. Values that were stored one after the other
-//! can be read as if they were not.
+//! `gran status` also asks a mount that is busy or stuck. Readers use atomics
+//! and a lock held only to copy or update publication facts in memory.
 
 use std::panic::AssertUnwindSafe;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use granary_core::clock::Clock;
+pub use granary_core::mount_control::CommitStopReason;
 use granary_core::mount_control::{ReadFailure, ReadFailureCode};
 
 /// Stands for no time. [`Clock`] never gives a time that far back.
@@ -24,11 +23,54 @@ const TIME_BITS: u32 = 56;
 #[derive(Clone)]
 pub struct MountFacts(Arc<Facts>);
 
+/// The most recent failed step of the live commit loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommitFailure {
+    /// The error class also used by mount sync.
+    pub code: granary_fuse::MountSyncError,
+    /// Seconds since 1970.
+    pub at: i64,
+}
+
+/// What the mount knows about the progress of its live commit loop.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CommitStatus {
+    /// Seconds since 1970 when the live loop started its slow refusal schedule.
+    pub stalled_since: Option<i64>,
+    /// The terminal reason, if the live commit loop stopped unexpectedly.
+    pub stopped: Option<CommitStopReason>,
+    /// The last failed commit step since a landing.
+    pub last_failure: Option<CommitFailure>,
+    /// Whether a retained publication could have landed without confirmation.
+    pub publication_unsettled: bool,
+}
+
+/// Work in the overlay relative to the mount's served version.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct UnpublishedWork {
+    /// Named files with pending content or length edits.
+    pub file_count: u64,
+    /// The sum of the logical sizes of those files.
+    pub bytes: u64,
+    /// Whether the journal retains edits.
+    pub changes: bool,
+}
+
+/// The publication facts relative to one served version.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct MountPublicationStatus {
+    /// The version this mount serves.
+    pub version: Option<u64>,
+    /// Work against that version, when a writable overlay is attached.
+    pub unpublished: Option<UnpublishedWork>,
+    /// Progress of the live commit loop.
+    pub commits: CommitStatus,
+}
+
 struct Facts {
     /// It is only read, so a panic elsewhere cannot leave it half changed.
     clock: AssertUnwindSafe<Arc<dyn Clock>>,
-    /// Zero is a reserved number and stands for no version.
-    served: AtomicU64,
+    publication: Mutex<MountPublicationStatus>,
     unreachable_since: AtomicI64,
     /// Zero stands for no failure. Otherwise the code is in the first byte and
     /// the time in the others, so both always belong together.
@@ -48,6 +90,16 @@ impl std::fmt::Debug for MountFacts {
 }
 
 impl MountFacts {
+    /// The served version and its publication facts in one snapshot.
+    #[must_use]
+    pub fn publication_status(&self) -> MountPublicationStatus {
+        *self
+            .0
+            .publication
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// The facts of a mount that serves version `seq` first.
     pub(crate) fn new(
         clock: Arc<dyn Clock>,
@@ -56,17 +108,54 @@ impl MountFacts {
     ) -> Self {
         Self(Arc::new(Facts {
             clock: AssertUnwindSafe(clock),
-            served: AtomicU64::new(seq),
+            publication: Mutex::new(MountPublicationStatus {
+                version: Some(seq).filter(|&seq| seq != 0),
+                ..MountPublicationStatus::default()
+            }),
             unreachable_since: AtomicI64::new(NEVER),
             read_failure: AtomicU64::new(0),
             cache_used_bytes,
         }))
     }
 
+    /// Apply an in-memory change to the commit status. The update must do no I/O.
+    pub(crate) fn update_commit_status(&self, update: impl FnOnce(&mut CommitStatus)) {
+        update(
+            &mut self
+                .0
+                .publication
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .commits,
+        );
+    }
+
+    /// Publishes a writable view and its known work.
+    /// A landing clears its stall, last failure and unsettled flag.
+    pub(crate) fn serves_with_unpublished_work(
+        &self,
+        seq: u64,
+        work: Option<UnpublishedWork>,
+        landed: bool,
+    ) {
+        let mut status = self
+            .0
+            .publication
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        status.version = Some(seq);
+        status.unpublished = work;
+        if landed {
+            status.commits.stalled_since = None;
+            status.commits.last_failure = None;
+            status.commits.publication_unsettled = false;
+        }
+    }
+
     /// The version that the mount serves now.
     #[must_use]
     pub fn served_version(&self) -> Option<u64> {
-        Some(self.0.served.load(Ordering::Relaxed)).filter(|&seq| seq != 0)
+        self.publication_status().version
     }
 
     /// When a writable mount lost the server, in seconds since 1970. `None`
@@ -98,8 +187,14 @@ impl MountFacts {
             .map(|used| used.load(Ordering::Relaxed))
     }
 
+    /// Changes the served version in a mount-facts test.
+    #[cfg(test)]
     pub(crate) fn serves(&self, seq: u64) {
-        self.0.served.store(seq, Ordering::Relaxed);
+        self.0
+            .publication
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .version = Some(seq).filter(|&seq| seq != 0);
     }
 
     pub(crate) fn lost_server(&self, since: i64) {

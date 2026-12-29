@@ -598,6 +598,86 @@ async fn control_answers_a_question_and_stops_nothing() {
     assert_eq!(cases, 4);
 }
 
+/// The service sends pending work while the writable attachment's mediator is held.
+#[cfg(feature = "overlay-fault-tests")]
+#[test]
+fn control_answers_with_facts_from_a_writable_attachment() {
+    use super::super::testkit::frame;
+    use granary_client::{SyncProfile, overlay_test_support::writable_daemon_parts};
+    use granary_fuse::{MountBackend as _, OverlayMutation};
+    let mut parts =
+        writable_daemon_parts(SyncProfile::DurablePrepared, Duration::from_secs(30)).unwrap();
+    parts
+        .attachment
+        .backend
+        .overlay_mutate(OverlayMutation::Create {
+            path: &[granary_core::manifest::Name::new(b"status-created".to_vec()).unwrap()],
+            kind: granary_vfs::NodeKind::File,
+            exec: false,
+        })
+        .unwrap();
+    let mut served = serving();
+    let mut expected = status();
+    Arc::get_mut(&mut served).unwrap().status = MountStatus::new(
+        expected.started,
+        "tools".to_owned(),
+        "https://granary.example",
+        &[],
+        None,
+        None,
+        parts.facts.take(),
+    );
+    expected.version = Some(1);
+    expected.publication = Some(granary_core::mount_control::PublicationStatus {
+        unpublished_files: 1,
+        unpublished_changes: true,
+        ..granary_core::mount_control::PublicationStatus::default()
+    });
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mediator = parts.attachment.backend.shared_mediator().clone_arc();
+    std::thread::scope(|threads| {
+        let busy = mediator.lock().unwrap();
+        let (answered, reply) = mpsc::channel();
+        let worker = threads.spawn(move || {
+            runtime.block_on(async {
+                let (publish, state) = watch::channel(State::Serving(served));
+                let (stream, script) = ScriptedStream::new(frame(&ask_status()));
+                let listener = ScriptedListener::default();
+                listener.streams.lock().unwrap().push_back(stream);
+                let (send, _) = mpsc::channel();
+                let mut service = pin!(serve(&listener, state, send, 0, &TokioSyncRuntime, || ()));
+                for _ in 0..POLLS {
+                    assert!(
+                        poll_fn(|cx| Poll::Ready(service.as_mut().poll(cx)))
+                            .await
+                            .is_pending()
+                    );
+                }
+                answered
+                    .send(script.lock().unwrap().output.clone())
+                    .unwrap();
+                publish.send_replace(State::Closing);
+                service.await.unwrap();
+            });
+        });
+        let output = reply.recv_timeout(Duration::from_secs(5));
+        drop(busy);
+        worker.join().unwrap();
+        assert_eq!(
+            output.expect("status answered while the mediator was held"),
+            [
+                frame(&Message::Hello(hello())),
+                frame(&Message::Status(Box::new(expected)))
+            ]
+            .concat()
+        );
+    });
+}
+
 /// Once the shutdown has started, `gran status` hears that the mount is closing,
 /// also on a connection from before. A client that wants to stop the mount sees
 /// no difference.

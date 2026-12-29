@@ -138,7 +138,11 @@ async fn question<R: SyncRuntime, S: Stream>(
         .await
         .map_err(|_| malformed("status deadline"))??
     {
-        Message::Status(status) if status.instance == hello.instance => {
+        Message::Status(status)
+            if status.instance == hello.instance
+                && (status.publication.is_none()
+                    || matches!(hello.mode, Mode::Writable { .. })) =>
+        {
             Ok(Reply::Status(hello.mode, status))
         }
         Message::Reject(Reject::Closing) => Ok(Reply::Closing),

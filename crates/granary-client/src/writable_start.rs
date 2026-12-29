@@ -954,8 +954,6 @@ pub struct WritableMount<R, P: OverlayIo> {
     sync_profile: SyncProfile,
     view: ViewMode,
     live_driver: bool,
-    /// The facts that the attached engine keeps up to date.
-    facts: Option<crate::MountFacts>,
     #[cfg(test)]
     live_options: crate::SyncOptions,
     sync_jobs: Option<sync::SyncJobs<P>>,
@@ -2568,7 +2566,6 @@ where
             sync_profile: input.sync_profile,
             view: input.view,
             live_driver: false,
-            facts: None,
             #[cfg(test)]
             live_options: crate::SyncOptions::default(),
             sync_jobs: None,

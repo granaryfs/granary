@@ -10,8 +10,8 @@ use crate::sync::engine::{
 };
 use crate::writable_store::sync_engine::LiveAdmission;
 use crate::{
-    AuthorityTransport, BackoffCause, BackoffOutcome, CommitStopCause, OverlayError,
-    PublicationOutcome, RecoveryIntent,
+    AuthorityTransport, BackoffCause, BackoffOutcome, CommitFailure, CommitStopCause,
+    CommitStopReason, OverlayError, PublicationOutcome, RecoveryIntent, WritableStore,
 };
 use granary_core::{rng::Rng, secure_random::SecureRandom};
 use std::{future::Future as _, sync::Arc, time::Duration};
@@ -42,10 +42,9 @@ impl From<LiveEnd> for Option<CommitStopCause> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Woken {
     Latched,
-    Fenced,
+    Fenced(CoordinationError, u64),
     Answered,
     LaneEnded { landed: bool, answered: bool },
     Elapsed { answered: bool },
@@ -53,7 +52,10 @@ enum Woken {
 
 enum Verdict {
     Stop(LiveEnd),
-    Retry(Pause),
+    Retry {
+        pause: Pause,
+        entered: Option<BackoffCause>,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -72,29 +74,31 @@ struct Schedule {
 }
 
 impl Schedule {
-    fn outage(&mut self, rng: &mut impl Rng) -> Pause {
-        if self.outage_attempts.is_none() {
-            crate::observe::commit_backoff(BackoffCause::Outage, BackoffOutcome::Entered);
-        }
+    /// Schedules an outage retry and reports whether it starts an outage episode.
+    fn outage(&mut self, rng: &mut impl Rng) -> (Pause, bool) {
+        let entered = self.outage_attempts.is_none();
         *self.outage_attempts.get_or_insert(0) += 1;
         let base_ms = OUTAGE_BASES_MS
             .get(self.outage_step)
             .copied()
             .unwrap_or(OUTAGE_CAP_MS);
         self.outage_step = self.outage_step.saturating_add(1);
-        Pause {
-            base: Duration::from_millis(base_ms),
-            drawn: Duration::from_millis(base_ms * (800 + rng.below(401)) / 1_000),
-            interrupt_after: Some(Duration::from_secs(1)),
-        }
+        (
+            Pause {
+                base: Duration::from_millis(base_ms),
+                drawn: Duration::from_millis(base_ms * (800 + rng.below(401)) / 1_000),
+                interrupt_after: Some(Duration::from_secs(1)),
+            },
+            entered,
+        )
     }
 
+    /// Schedules a refusal retry and reports whether it enters the slow schedule.
     fn stall(&mut self, rng: &mut impl Rng) -> (Pause, bool) {
         self.refused_streak += 1;
         let entered = self.refused_streak == crate::STARTUP_ATTEMPTS;
         if entered {
             self.stall_attempts = Some(u64::from(self.refused_streak));
-            crate::observe::commit_backoff(BackoffCause::Stall, BackoffOutcome::Entered);
         } else if let Some(attempts) = &mut self.stall_attempts {
             *attempts += 1;
         }
@@ -172,10 +176,13 @@ where
                 .await
                 .is_err()
         {
+            self.status_store()
+                .record_commit_stop(CommitStopReason::ViewClosed);
             return LiveEnd::Closed;
         }
         let mut schedule = Schedule::default();
-        let end = loop {
+        let mut landings = self.commit_landing_count();
+        let end = 'live: loop {
             #[cfg(test)]
             if let Some(hook) = self
                 .before_live_drive
@@ -184,6 +191,11 @@ where
                 .take()
             {
                 hook();
+            }
+            let current = self.commit_landing_count();
+            if current != landings {
+                schedule.landed();
+                landings = current;
             }
             let drive_options = background_options(options);
             let step = match self.deadline(drive_options) {
@@ -203,7 +215,7 @@ where
                         Err(error) => Some(error),
                     }
                 }
-                Err(error) => Some(error),
+                Err(error) => Some((error, self.commit_landing_count())),
             };
             let step = if let Some(error) = step {
                 Some(error)
@@ -212,13 +224,18 @@ where
                     Ok(Waited::Latched) => break LiveEnd::Latched,
                     Ok(Waited::LaneRetained) => continue,
                     Ok(Waited::Construct) => {
+                        let current = self.commit_landing_count();
+                        if current != landings {
+                            schedule.landed();
+                            landings = current;
+                        }
                         // A retry may act only on answers newer than this construction.
                         self.take_answered();
                         #[cfg(any(test, feature = "overlay-fault-tests"))]
                         self.live_constructions
                             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         match self.construct_latched(options, &mut secure).await {
-                            Ok(lane) => {
+                            Ok(lane) => 'drive: {
                                 #[cfg(test)]
                                 if let Some(hook) = self
                                     .before_live_commit_drive
@@ -228,6 +245,16 @@ where
                                 {
                                     hook();
                                 }
+                                let drive_landings = match self.read_live_admission(true) {
+                                    Ok(LiveAdmission::Latched) => break 'live LiveEnd::Latched,
+                                    Ok(LiveAdmission::Held { serial, landings })
+                                        if serial == lane.serial =>
+                                    {
+                                        landings
+                                    }
+                                    Ok(_) => continue 'live,
+                                    Err(failure) => break 'drive Some(failure),
+                                };
                                 let mut delay = RuntimeSeams(self.runtime.as_ref());
                                 let result = match self.deadline(drive_options) {
                                     Ok(deadline) => {
@@ -253,33 +280,65 @@ where
                                         ) =>
                                     {
                                         schedule.landed();
-                                        continue;
+                                        continue 'live;
                                     }
-                                    Ok(result) => result.admission_error(),
+                                    Ok(result) => {
+                                        let error = result.admission_error();
+                                        if error.is_none()
+                                            && result.outcome != PublicationOutcome::Pending
+                                        {
+                                            let _ = self.live_verdict(
+                                                &result.unresolved_error(),
+                                                None,
+                                                drive_landings,
+                                            );
+                                        }
+                                        error.map(|error| (error, drive_landings))
+                                    }
                                     Err(CoordinationError::Refused("SyncCommitInFlight")) => {
-                                        continue;
+                                        continue 'live;
                                     }
-                                    Err(error) => Some(error),
+                                    Err(error) => Some((error, drive_landings)),
                                 }
                             }
-                            Err(CoordinationError::Overlay(OverlayError::MutationsClosed)) => {
+                            Err((CoordinationError::Overlay(OverlayError::MutationsClosed), _)) => {
                                 break LiveEnd::Latched;
                             }
-                            Err(CoordinationError::Refused("SyncCommitInFlight")) => continue,
-                            Err(error) => Some(error),
+                            Err((CoordinationError::Refused("SyncCommitInFlight"), _)) => continue,
+                            Err(failure) => Some(failure),
                         }
                     }
                     Err(error) => Some(error),
                 }
             };
-            let Some(error) = step else { continue };
-            let pause = match self.live_verdict(&error, &mut schedule) {
-                Verdict::Stop(end) => break end,
-                Verdict::Retry(pause) => pause,
+            let Some((error, failed_at)) = step else {
+                continue;
             };
-            match self.retry_wait(pause).await {
+            #[cfg(test)]
+            if let Some(hook) = self
+                .before_live_failure
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            {
+                hook();
+            }
+            if failed_at != landings {
+                schedule.landed();
+                landings = failed_at;
+            }
+            let pause = match self.live_verdict(&error, Some(&mut schedule), failed_at) {
+                Some(Verdict::Stop(end)) => break end,
+                Some(Verdict::Retry { pause, .. }) => pause,
+                None => continue,
+            };
+            match self.retry_wait(pause, landings).await {
                 Woken::Latched => break LiveEnd::Latched,
-                Woken::Fenced => break LiveEnd::Fenced,
+                Woken::Fenced(error, observed_at) => {
+                    if let Some(Verdict::Stop(end)) = self.live_verdict(&error, None, observed_at) {
+                        break end;
+                    }
+                }
                 Woken::Answered => schedule.answered(),
                 Woken::LaneEnded { landed, answered } => {
                     if landed {
@@ -303,92 +362,193 @@ where
         end
     }
 
+    /// Pairs a local step's refusal with the landing count observed at its start.
+    pub(super) fn live_step<T>(
+        &self,
+        step: impl FnOnce(&mut WritableStore<P>) -> Result<T, CoordinationError>,
+    ) -> Result<T, (CoordinationError, u64)> {
+        let mut landings = None;
+        self.local(|local| {
+            landings = Some(local.commit_landing_count());
+            step(local)
+        })
+        .map_err(|error| {
+            (
+                error,
+                landings.unwrap_or_else(|| self.commit_landing_count()),
+            )
+        })
+    }
+
+    /// Retains a failure and any new stall while the caller holds the mediator.
+    fn record_commit_failure(&self, error: &CoordinationError, stalled: bool) {
+        let Some(facts) = self.metrics.mount_facts() else {
+            return;
+        };
+        let failure = CommitFailure {
+            code: crate::sync_mount_error(error),
+            at: self.wall.now().secs,
+        };
+        facts.update_commit_status(|status| {
+            status.last_failure = Some(failure);
+            if stalled {
+                status.stalled_since = Some(failure.at);
+            }
+        });
+    }
+
     /// Report a live-loop end unless shutdown already owns the store.
     pub(crate) fn report_live_end(&self, end: LiveEnd) {
         let Some(cause) = Option::from(end) else {
             return;
         };
         // A loop that ended after shutdown closed the store is part of that
-        // shutdown, whatever stopped it; an unreadable store is not closed.
-        if matches!(self.local(|local| Ok(local.mutations_closed())), Ok(true)) {
+        // shutdown, whatever stopped it.
+        if self.status_store().mutations_closed() {
             return;
         }
         crate::observe::commit_stopped(cause);
         crate::LocalReport::commit_stopped(&self.volume, cause).emit();
     }
 
+    /// Exercises the verdict after a landing has superseded the refusal.
+    #[cfg(test)]
+    pub(crate) fn stale_live_refusal_for_test(
+        &self,
+        error: &CoordinationError,
+        refused_streak: u32,
+    ) {
+        let mut schedule = Schedule {
+            refused_streak,
+            ..Schedule::default()
+        };
+        let _ = self.live_verdict(
+            error,
+            Some(&mut schedule),
+            self.commit_landing_count().wrapping_sub(1),
+        );
+    }
+
+    /// Returns the initial retry interval for a current refusal.
     #[cfg(test)]
     pub(crate) fn live_refusal_pause_for_test(
         &self,
         error: &CoordinationError,
     ) -> Option<Duration> {
-        match self.live_verdict(error, &mut Schedule::default()) {
-            Verdict::Retry(pause) => Some(pause.base),
-            Verdict::Stop(_) => None,
+        match self.live_verdict(
+            error,
+            Some(&mut Schedule::default()),
+            self.commit_landing_count(),
+        ) {
+            Some(Verdict::Retry { pause, .. }) => Some(pause.base),
+            _ => None,
         }
     }
 
-    fn live_verdict(&self, error: &CoordinationError, schedule: &mut Schedule) -> Verdict {
+    /// Applies a live failure and emits any resulting retry events after releasing the mediator.
+    fn live_verdict(
+        &self,
+        error: &CoordinationError,
+        schedule: Option<&mut Schedule>,
+        landings: u64,
+    ) -> Option<Verdict> {
+        let verdict = self.apply_live_verdict(error, schedule, landings)?;
+        if let Verdict::Retry { pause, entered } = &verdict {
+            if let Some(cause) = entered {
+                crate::observe::commit_backoff(*cause, BackoffOutcome::Entered);
+                if matches!(cause, BackoffCause::Stall) {
+                    crate::LocalReport::commit_stalled(&self.volume).emit();
+                }
+            }
+            #[cfg(any(test, feature = "overlay-fault-tests"))]
+            self.live_pauses
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((pause.base, pause.drawn));
+            #[cfg(not(any(test, feature = "overlay-fault-tests")))]
+            let _ = pause.base;
+        }
+        Some(verdict)
+    }
+
+    /// Applies a current failure and decides any retry effects under one mediator acquisition.
+    fn apply_live_verdict(
+        &self,
+        error: &CoordinationError,
+        schedule: Option<&mut Schedule>,
+        landings: u64,
+    ) -> Option<Verdict> {
+        let mut local = self.status_store();
+        if local.mutations_closed()
+            || matches!(
+                error,
+                CoordinationError::Overlay(OverlayError::MutationsClosed)
+            )
+        {
+            return Some(Verdict::Stop(LiveEnd::Latched));
+        }
+        if local.mount_view_closed() {
+            return Some(Verdict::Stop(LiveEnd::Closed));
+        }
+        if local.commit_landing_count() != landings {
+            return None;
+        }
         if matches!(
             error,
             CoordinationError::Fenced { .. }
                 | CoordinationError::CommitFenced { .. }
-                | CoordinationError::Refused("IntentPersistencePoisoned")
+                | CoordinationError::Refused("IntentPersistencePoisoned" | "SyncMediatorPoisoned")
                 | CoordinationError::Overlay(OverlayError::Poisoned)
         ) {
-            return Verdict::Stop(LiveEnd::Fenced);
+            let ownership = match error {
+                CoordinationError::Fenced {
+                    recorded_generation,
+                } => {
+                    recorded_generation.is_some()
+                        || local.snapshot().phase == granary_core::overlay_ownership::Phase::Fenced
+                }
+                _ => false,
+            };
+            self.record_commit_failure(error, false);
+            local.record_commit_stop(if ownership {
+                CommitStopReason::OwnershipRefused
+            } else {
+                CommitStopReason::StoreFailed
+            });
+            return Some(Verdict::Stop(LiveEnd::Fenced));
         }
         if matches!(
             error,
-            CoordinationError::Overlay(OverlayError::MutationsClosed)
+            CoordinationError::Refused("ViewPending" | "ViewAdapterLost")
         ) {
-            return Verdict::Stop(LiveEnd::Latched);
+            if matches!(error, CoordinationError::Refused("ViewAdapterLost")) {
+                self.record_commit_failure(error, false);
+            }
+            local.record_commit_stop(CommitStopReason::ViewClosed);
+            return Some(Verdict::Stop(LiveEnd::Closed));
         }
-        if matches!(error, CoordinationError::Refused("ViewPending"))
-            || matches!(error, CoordinationError::Refused("ViewAdapterLost"))
-        {
-            return Verdict::Stop(LiveEnd::Closed);
-        }
+        let Some(schedule) = schedule else {
+            self.record_commit_failure(error, false);
+            return None;
+        };
         let mut rng = RuntimeRng(self.runtime.as_ref());
-        let mut pause = if failure_class(error) == crate::FailureClass::Unavailable {
-            schedule.outage(&mut rng)
+        let (mut pause, entered) = if failure_class(error) == crate::FailureClass::Unavailable {
+            let (pause, entered) = schedule.outage(&mut rng);
+            (pause, entered.then_some(BackoffCause::Outage))
         } else {
             let (pause, entered) = schedule.stall(&mut rng);
-            if entered && let Ok(volume) = self.local(|local| Ok(local.snapshot().volume.clone())) {
-                crate::LocalReport::commit_stalled(&volume).emit();
-            }
-            pause
+            (pause, entered.then_some(BackoffCause::Stall))
         };
-        if matches!(
-            error,
-            CoordinationError::Refused("SyncWorkspaceExhausted")
-                | CoordinationError::Overlay(
-                    OverlayError::NoSpace | OverlayError::Refused("OverlayCapacityExhausted")
-                )
-        ) && self
-            .local(|local| local.sync_admission_open())
-            .unwrap_or(false)
-        {
-            let recorded = self
-                .local(|local| Ok(local.note_capacity_refusal(error)))
-                .unwrap_or(false);
-            // Only a recorded refusal leaves the wait to the coalescer and
-            // its room/floor wakes; otherwise keep the ordinary stall pause.
-            if recorded {
-                pause.drawn = Duration::ZERO;
-            }
+        if !self.store.is_poisoned() && local.note_live_capacity_refusal(error) {
+            // Only a recorded capacity refusal leaves the wait to the coalescer.
+            pause.drawn = Duration::ZERO;
         }
-        #[cfg(any(test, feature = "overlay-fault-tests"))]
-        self.live_pauses
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push((pause.base, pause.drawn));
-        #[cfg(not(any(test, feature = "overlay-fault-tests")))]
-        let _ = pause.base;
-        Verdict::Retry(pause)
+        self.record_commit_failure(error, matches!(entered, Some(BackoffCause::Stall)));
+        Some(Verdict::Retry { pause, entered })
     }
 
-    async fn retry_wait(&self, pause: Pause) -> Woken {
+    /// Waits for a retry or for a landing newer than the refused step.
+    async fn retry_wait(&self, pause: Pause, landings_at_failure: u64) -> Woken {
         let started = self.runtime.now();
         let Some(deadline) = started.checked_add(pause.drawn) else {
             return Woken::Elapsed { answered: false };
@@ -396,7 +556,6 @@ where
         let interrupt_at = pause
             .interrupt_after
             .and_then(|minimum| started.checked_add(minimum));
-        let mut first_landings = None;
         let mut held_serial = None;
         let mut answered = false;
         loop {
@@ -404,23 +563,20 @@ where
             tokio::pin!(wake);
             wake.as_mut().enable();
             answered |= self.take_answered();
-            let Ok(admission) = self.local(|local| local.live_admission()) else {
-                return Woken::Fenced;
+            let admission = match self.live_step(|local| local.live_admission()) {
+                Ok(admission) => admission,
+                Err((error, landings)) => return Woken::Fenced(error, landings),
             };
             let (landings, serial) = match admission {
                 LiveAdmission::Latched => return Woken::Latched,
                 LiveAdmission::Held { serial, landings } => (landings, Some(serial)),
                 LiveAdmission::Open { landings } => (landings, None),
             };
-            if let Some(initial) = first_landings {
-                if landings > initial {
-                    return Woken::LaneEnded {
-                        landed: true,
-                        answered,
-                    };
-                }
-            } else {
-                first_landings = Some(landings);
+            if landings != landings_at_failure {
+                return Woken::LaneEnded {
+                    landed: true,
+                    answered,
+                };
             }
             match serial {
                 Some(serial) => {

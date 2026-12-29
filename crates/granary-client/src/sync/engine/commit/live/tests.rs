@@ -2,27 +2,23 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
-use crate::test_events::Events;
 
 #[test]
 fn live_driver_slows_after_eight_refusals_and_keeps_driving() {
-    let events = Events::default();
     let mut schedule = Schedule::default();
     let mut rng = granary_core::rng::SeededRng::new(2);
-    let first: Vec<_> = tracing::subscriber::with_default(events.subscriber(), || {
-        (0..10).map(|_| schedule.stall(&mut rng).0).collect()
-    });
+    let first: Vec<_> = (0..10).map(|_| schedule.stall(&mut rng)).collect();
     assert_eq!(
         first
             .iter()
-            .map(|pause| pause.base.as_millis())
+            .map(|(pause, _)| pause.base.as_millis())
             .collect::<Vec<_>>(),
         vec![
             40, 80, 160, 320, 640, 1_280, 2_560, 600_000, 600_000, 600_000
         ],
         "seven fast pauses followed by three slow passes"
     );
-    for pause in &first[7..] {
+    for (pause, _) in first.iter().skip(7) {
         let low = Duration::from_mins(8);
         let high = Duration::from_mins(12);
         assert!(
@@ -41,8 +37,13 @@ fn live_driver_slows_after_eight_refusals_and_keeps_driving() {
         "an authority answer does not reset a refused streak; a landing does"
     );
     assert_eq!(
-        events.lines_of("commit.backoff").len(),
-        1,
-        "one stall transition is emitted for the episode, not one per pass"
+        first
+            .iter()
+            .map(|(_, entered)| *entered)
+            .collect::<Vec<_>>(),
+        [
+            false, false, false, false, false, false, false, true, false, false
+        ],
+        "only entry into the slow schedule produces a stall transition"
     );
 }

@@ -119,6 +119,11 @@ pub(crate) fn waiting_result(record: &Submission) -> PublicationResult {
     coordinator::result(record, PublicationOutcome::Pending, None, None)
 }
 
+/// Whether the retained evidence still allows a decision without a known landing.
+pub(crate) fn publication_uncertain(record: &Submission) -> bool {
+    !record.is_complete() && probe::possibly_written_candidates(record).next().is_some()
+}
+
 /// Whether the record is landed or refused, so that a drive sends nothing more.
 pub(crate) fn sends_nothing(record: &Submission) -> bool {
     record.is_complete() || coordinator::saved_admission_refusal(record).is_some()

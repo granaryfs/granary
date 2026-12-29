@@ -228,6 +228,15 @@ fields and unknown values of `state`, `reason` and `error.kind`, take `problem` 
 and `mount_json` in [`status.rs`][status-rs]; documented under [Showing the mounts of this
 machine][status-guide]). It has the same status as the publication report.
 
+The private mount-control socket uses message kind 7 for the original status
+reply and kind 8 for the reply with writable publication facts. Kind 8 carries
+the same fields and then one flags byte (bits 0, 1 and 2 for retained changes,
+unsettled publication and unknown work), two big-endian u64 counts (files,
+bytes), an optional stall time, one stop reason byte (0 absent, 1 ownership,
+2 store, 3 view), and an optional failure (u16 Linux error number and i64
+time). Times are seconds since 1970. When bit 2 is set, both counts and bit 0
+are zero. The reader accepts both kinds.
+
 The pinned mount report line (`gran mount: pinned volume=… seq=… root=…`,
 parsed by `check_report` in [`mount.rs`][mount-rs]) is an explicit candidate
 that must gain a version before it can join; it carries none today. The Nix

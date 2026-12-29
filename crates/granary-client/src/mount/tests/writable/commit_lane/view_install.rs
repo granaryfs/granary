@@ -530,12 +530,82 @@ struct HookedMount {
     runtime: tokio::runtime::Runtime,
     faults: crate::FaultControl,
     state: Arc<Mutex<AuthorityState>>,
+    metrics: crate::ClientMetrics,
     tree: PublishedTree,
     paths: Paths,
     hooked: Arc<Hooked>,
 }
 
 type Base = (GrainId, u64);
+
+/// Check the file totals and their version without opening the mediator.
+#[track_caller]
+fn assert_unpublished(
+    fixture: &HookedMount,
+    version: u64,
+    file_count: u64,
+    bytes: u64,
+    changes: bool,
+) {
+    let status = fixture.metrics.mount_facts().unwrap().publication_status();
+    assert_eq!(status.version, Some(version));
+    assert_eq!(
+        status.unpublished,
+        Some(crate::UnpublishedWork {
+            file_count,
+            bytes,
+            changes
+        }),
+    );
+}
+
+#[test]
+fn unpublished_work_survives_refusal_and_a_same_size_write_after_the_cut() {
+    use granary_fuse::{MountBackend as _, OverlayMutation as M};
+
+    for rejected in [true, false] {
+        let fixture = HookedMount::new();
+        let start = fixture.tree.seq;
+        let object = fixture.dirty();
+        let completion = shutdown::start(prepare_file_sync(&fixture, object));
+        assert_eq!(
+            completion
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap(),
+            Ok(())
+        );
+        let size = FILE_CONTENT.len().max(b"commit-route".len()) as u64;
+        let lane = fixture.construct(70).unwrap();
+        fixture
+            .mount()
+            .overlay_mutate(M::BoundWrite {
+                object,
+                offset: 0,
+                bytes: b"X",
+                append: false,
+            })
+            .unwrap();
+        assert_unpublished(&fixture, start, 1, size, true);
+        fixture.state.lock().unwrap().reject_publications = rejected;
+        assert_eq!(landed(&fixture.drive(&lane, 80)), !rejected);
+        if rejected {
+            assert_unpublished(&fixture, start, 1, size, true);
+        } else {
+            fixture
+                .mount()
+                .shared_mediator()
+                .with(|_| {
+                    assert_unpublished(&fixture, start + 1, 1, size, true);
+                    Ok(())
+                })
+                .unwrap();
+            let lane = fixture.construct(71).unwrap();
+            assert!(landed(&fixture.drive(&lane, 81)));
+            assert_unpublished(&fixture, start + 2, 0, 0, false);
+            fixture.close(object);
+        }
+    }
+}
 
 /// Prepares an fsync of the open file `object`.
 fn prepare_file_sync(fixture: &HookedMount, object: u64) -> Box<dyn granary_fuse::MountSyncJob> {
@@ -566,7 +636,7 @@ impl HookedMount {
             runtime,
             faults,
             state,
-            metrics: _,
+            metrics,
             tree,
             paths,
         } = fixture;
@@ -591,6 +661,7 @@ impl HookedMount {
             runtime,
             faults,
             state,
+            metrics,
             tree,
             paths,
             hooked,
@@ -610,6 +681,7 @@ impl HookedMount {
             self.engine
                 .construct_latched(crate::SyncOptions::default(), &mut Entropy(entropy))
                 .await
+                .map_err(|(error, _)| error)
         })
     }
     fn take_over_latched(&self, entropy: u8) -> crate::sync::Resumed {
@@ -1085,6 +1157,10 @@ fn a_refused_node_range_stalls_the_live_driver() {
 /// The eighth refusal enters a slow pause that incidental wakes cannot end,
 /// then the running loop drives and lands a later pass.
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one running loop witnesses the stall and recovery"
+)]
 fn live_driver_slows_after_eight_refusals_and_keeps_driving() {
     let fixture = HookedMount::new();
     let object = fixture.dirty();
@@ -1105,6 +1181,20 @@ fn live_driver_slows_after_eight_refusals_and_keeps_driving() {
     );
     let pauses = drive_to_eighth_refusal(&fixture, &driver);
     driver.assert_running("the loop stopped when its eighth refusal entered");
+    let facts = fixture.metrics.mount_facts().unwrap();
+    let stalled = facts.publication_status().commits;
+    assert!(
+        stalled.stalled_since.is_some(),
+        "the eighth refusal starts the stall"
+    );
+    assert!(
+        stalled.last_failure.is_some(),
+        "the refusal is retained for status"
+    );
+    assert!(
+        !stalled.publication_unsettled,
+        "construction failed before sending"
+    );
 
     let slow_started = driver.elapsed();
     let slow_drawn = pauses[7].1;
@@ -1167,6 +1257,10 @@ fn live_driver_slows_after_eight_refusals_and_keeps_driving() {
     fixture.latch_live();
     driver.finish(crate::LiveEnd::Latched);
     assert_eq!(
+        facts.publication_status().commits,
+        crate::CommitStatus::default()
+    );
+    assert_eq!(
         (
             fixture.pin().1,
             backoff_count(&events, "stall", "entered"),
@@ -1174,6 +1268,101 @@ fn live_driver_slows_after_eight_refusals_and_keeps_driving() {
         ),
         (3, 1, 1),
         "(installed sequence after one landing per dirty record, stall entered, stall recovered)"
+    );
+}
+
+/// The event writer can take the mediator as the live loop enters backoff.
+#[test]
+fn live_backoff_writer_can_read_the_store() {
+    #[derive(Clone)]
+    struct Writer {
+        mediator: crate::SharedWritableStore<OverlayDisk>,
+        results: Arc<Mutex<Vec<bool>>>,
+    }
+
+    impl crate::RecordWriter for Writer {
+        fn write_record(&self, record: &crate::LogRecord) {
+            let line = std::str::from_utf8(record.as_bytes()).unwrap();
+            if crate::observability_fixtures::has_identity(line, "commit.backoff") {
+                let available = self.mediator.try_overlay_bundle().is_ok();
+                self.results.lock().unwrap().push(available);
+            }
+        }
+    }
+
+    let fixture = HookedMount::new();
+    let results = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = crate::subscriber(
+        crate::LogFormat::Json,
+        tracing_subscriber::EnvFilter::new("trace"),
+        Writer {
+            mediator: fixture.mount().shared_mediator().clone(),
+            results: results.clone(),
+        },
+    );
+    tracing::subscriber::with_default(subscriber, || {
+        assert!(
+            fixture
+                .engine
+                .live_refusal_pause_for_test(&crate::OverlayError::ContentUnavailable.into())
+                .is_some()
+        );
+    });
+    assert_eq!(
+        *results.lock().unwrap(),
+        vec![true],
+        "backoff writer's store read"
+    );
+}
+
+/// Entering the slow schedule emits the local stall report without mount facts.
+#[test]
+fn live_stall_reports_without_mount_facts() {
+    let identity = concat!(module_path!(), "::live_stall_reports_without_mount_facts");
+    let identity = identity
+        .strip_prefix(concat!(env!("CARGO_CRATE_NAME"), "::"))
+        .unwrap_or(identity);
+    if !crate::test_child::in_test_child(identity, |_| {}) {
+        return;
+    }
+    let paths = Paths::new();
+    let tree = mounted_operation_tree();
+    let (ready, state, _) = attempt(&input(&tree, &paths), &tree, "valid", &Events::default());
+    let fixture = HookedMount::from_engine_mount(EngineMount::attached_with_metrics(
+        ready.unwrap(),
+        state,
+        multi_thread(),
+        tree,
+        paths,
+        crate::ClientMetrics::new(&mut Entropy(35)),
+    ));
+    assert!(fixture.metrics.mount_facts().is_none());
+    fixture.close(fixture.dirty());
+    let anchor = fixture.anchor();
+    std::fs::remove_file(&anchor).unwrap();
+    std::fs::create_dir(&anchor).unwrap();
+    let reports = crate::local_report::local_capture();
+    let baseline = reports.len();
+    let mut driver = RunningLoop::start(
+        fixture.engine.clone(),
+        crate::SyncOptions {
+            quiesce_delay: std::time::Duration::ZERO,
+            max_coalesce_delay: std::time::Duration::ZERO,
+            ..crate::SyncOptions::default()
+        },
+        104,
+        Events::default(),
+    );
+    drive_to_eighth_refusal(&fixture, &driver);
+    fixture.latch_live();
+    driver.finish(crate::LiveEnd::Latched);
+    assert_eq!(
+        reports
+            .since(baseline)
+            .iter()
+            .filter(|line| line.contains("COMMIT STALLED"))
+            .count(),
+        1
     );
 }
 
@@ -1478,6 +1667,396 @@ fn live_driver_counts_progress_as_landings() {
     );
     fixture.latch_live();
     driver.finish(crate::LiveEnd::Latched);
+}
+
+/// A refusal that comes back after another driver lands cannot restore commit health errors.
+#[test]
+fn live_refusal_older_than_a_landing_does_not_set_failure_or_stall() {
+    use std::time::Duration;
+
+    let fixture = HookedMount::new();
+    let object = fixture.dirty();
+    fixture.close(object);
+    let facts = fixture.metrics.mount_facts().unwrap();
+    let before_failure = Arc::new(Latch::default());
+    before_failure.arm();
+    fixture.engine.before_live_failure_for_test({
+        let before_failure = before_failure.clone();
+        move || before_failure.hold()
+    });
+    let mut driver = RunningLoop::start(
+        fixture.engine.clone(),
+        crate::SyncOptions {
+            quiesce_delay: Duration::ZERO,
+            max_coalesce_delay: Duration::ZERO,
+            workspace_bytes: 0,
+            ..crate::SyncOptions::default()
+        },
+        113,
+        Events::default(),
+    );
+    let _release = ReleaseOnDrop(&before_failure);
+    assert!(
+        before_failure.entered(),
+        "the refusal reached the status boundary"
+    );
+    let lane = fixture.construct(114).unwrap();
+    assert!(matches!(
+        fixture.drive(&lane, 115).unwrap().outcome,
+        crate::PublicationOutcome::Landed(_)
+    ));
+    before_failure.release();
+    driver.turn();
+    assert_eq!(
+        facts.publication_status().commits,
+        crate::CommitStatus::default()
+    );
+    fixture.latch_live();
+    driver.finish(crate::LiveEnd::Latched);
+}
+
+/// A stale refusal cannot start a capacity hold.
+#[test]
+fn stale_live_refusal_verdict_keeps_capacity_open() {
+    use std::time::Duration;
+
+    let fixture = HookedMount::new();
+    let first = fixture.dirty();
+    fixture.close(first);
+    let lane = fixture.construct(114).unwrap();
+    let later = fixture.dirty_with(b"after-capacity-landing");
+    fixture.close(later);
+    assert!(landed(&fixture.drive(&lane, 115)));
+    let mediator = fixture.mount().shared_mediator().clone();
+    let options = crate::SyncOptions {
+        quiesce_delay: Duration::ZERO,
+        max_coalesce_delay: Duration::ZERO,
+        ..crate::SyncOptions::default()
+    };
+    let ready = || {
+        let now = fixture.engine.runtime_for_mount().now();
+        mediator
+            .with(|local| local.coalesce_state(&options, now))
+            .unwrap()
+    };
+    assert_eq!(
+        ready(),
+        crate::writable_store::sync_engine::CoalesceState::Ready
+    );
+    fixture
+        .engine
+        .stale_live_refusal_for_test(&crate::sync::refused("SyncWorkspaceExhausted"), 0);
+    assert_eq!(
+        ready(),
+        crate::writable_store::sync_engine::CoalesceState::Ready
+    );
+}
+
+/// A stale refusal at the slow-retry threshold cannot mark a stall.
+#[test]
+fn stale_live_refusal_verdict_keeps_stall_clear() {
+    let fixture = HookedMount::new();
+    let first = fixture.dirty();
+    fixture.close(first);
+    let lane = fixture.construct(114).unwrap();
+    assert!(landed(&fixture.drive(&lane, 115)));
+    fixture.engine.stale_live_refusal_for_test(
+        &crate::sync::refused("test refusal"),
+        crate::STARTUP_ATTEMPTS - 1,
+    );
+    let facts = fixture.metrics.mount_facts().unwrap();
+    assert_eq!(facts.publication_status().commits.stalled_since, None);
+}
+
+/// A fence first seen after a landing during a retry is a new failure.
+#[test]
+fn live_retry_records_a_fence_after_a_landing() {
+    use std::time::Duration;
+
+    use crate::CommitStopReason::{OwnershipRefused, StoreFailed};
+
+    for (poison, stop) in [
+        (false, StoreFailed),
+        (true, StoreFailed),
+        (false, OwnershipRefused),
+    ] {
+        let fixture = HookedMount::new();
+        let object = fixture.dirty();
+        fixture.close(object);
+        let facts = fixture.metrics.mount_facts().unwrap();
+        let retry = Arc::new(Latch::default());
+        retry.arm();
+        fixture.engine.after_live_retry_read_for_test({
+            let retry = retry.clone();
+            move || retry.hold()
+        });
+        let mut driver = RunningLoop::start(
+            fixture.engine.clone(),
+            crate::SyncOptions {
+                quiesce_delay: Duration::ZERO,
+                max_coalesce_delay: Duration::ZERO,
+                workspace_bytes: 0,
+                ..crate::SyncOptions::default()
+            },
+            113,
+            Events::default(),
+        );
+        let _release = ReleaseOnDrop(&retry);
+        assert!(
+            retry.entered(),
+            "premise: the live loop reached its retry wait"
+        );
+        let lane = fixture.construct(114).unwrap();
+        assert!(landed(&fixture.drive(&lane, 115)));
+        assert!(facts.publication_status().commits.last_failure.is_none());
+        let mediator = fixture.mount().shared_mediator().clone();
+        let expected = if stop == OwnershipRefused {
+            assert!(fixture.state.lock().unwrap().row.take().is_some());
+            let (error, _) = fixture.runtime.block_on(async {
+                let bound = Duration::from_secs(30);
+                let deadline = crate::TokioSyncRuntime.now() + bound;
+                let release = fixture
+                    .engine
+                    .prepare_release(bound, deadline)
+                    .await
+                    .unwrap();
+                fixture
+                    .engine
+                    .release(&release, deadline)
+                    .await
+                    .unwrap_err()
+            });
+            assert!(matches!(
+                error,
+                crate::CoordinationError::Fenced {
+                    recorded_generation: None
+                }
+            ));
+            error
+        } else if poison {
+            let lock = mediator.clone_arc();
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _guard = lock.lock().unwrap();
+                    panic!("poison the mediator after a landing");
+                }))
+                .is_err()
+            );
+            crate::sync::refused("SyncMediatorPoisoned")
+        } else {
+            mediator
+                .with(|local| Ok(local.fence_commit_conflict()))
+                .unwrap()
+        };
+        fixture.engine.floor_changed_for_test().notify_waiters();
+        retry.release();
+        driver.finish(crate::LiveEnd::Fenced);
+        let commits = facts.publication_status().commits;
+        assert_eq!(commits.stopped, Some(stop));
+        assert_eq!(
+            commits.last_failure.map(|failure| failure.code),
+            Some(crate::sync_mount_error(&expected)),
+            "expected stop: {stop:?}, mediator poisoned: {poison}"
+        );
+    }
+}
+
+/// A takeover can land one lane and then fail while driving the next.
+#[test]
+fn live_takeover_records_a_failure_in_the_lane_after_a_landing() {
+    use std::time::Duration;
+
+    let fixture = HookedMount::new();
+    let first = fixture.dirty();
+    fixture.close(first);
+    fixture.construct(114).unwrap();
+    let later = fixture.dirty_with(b"after-first-lane");
+    fixture.close(later);
+    let landing = Arc::new(Latch::default());
+    landing.arm();
+    fixture.engine.after_live_takeover_landing_for_test({
+        let landing = landing.clone();
+        move || landing.hold()
+    });
+    let mut driver = RunningLoop::start(
+        fixture.engine.clone(),
+        crate::SyncOptions {
+            resolution_bound: Duration::from_secs(31),
+            ..crate::SyncOptions::default()
+        },
+        115,
+        Events::default(),
+    );
+    let _release = ReleaseOnDrop(&landing);
+    assert!(landing.entered(), "premise: takeover landed the first lane");
+    fixture.construct(116).unwrap();
+    fixture.state.lock().unwrap().publish_delay = Some(Duration::from_mins(15));
+    let refused = Arc::new(Latch::default());
+    refused.arm();
+    fixture.engine.before_live_failure_for_test({
+        let refused = refused.clone();
+        move || refused.hold()
+    });
+    let _release_refusal = ReleaseOnDrop(&refused);
+    landing.release();
+    assert!(within_five_seconds(|| fixture
+        .state
+        .lock()
+        .unwrap()
+        .publish_delay
+        .is_none()));
+    drop(driver.begin_advance(Duration::from_secs(31)));
+    assert!(
+        refused.entered(),
+        "premise: the second lane reached its deadline"
+    );
+    refused.release();
+    assert!(
+        within_five_seconds(|| !fixture.engine.live_pauses_for_test().is_empty()),
+        "the fresh failure entered its retry pause"
+    );
+    let facts = fixture.metrics.mount_facts().unwrap();
+    assert_eq!(
+        facts
+            .publication_status()
+            .commits
+            .last_failure
+            .map(|failure| failure.code),
+        Some(granary_fuse::MountSyncError::Backend(
+            granary_fuse::MountError::Unavailable
+        ))
+    );
+    fixture.latch_live();
+    driver.finish(crate::LiveEnd::Latched);
+}
+
+/// Takeover and hook registration recover a hook mutex poisoned by a panicking callback.
+#[test]
+fn live_takeover_recovers_from_a_poisoned_landing_hook() {
+    let fixture = HookedMount::new();
+    fixture.close(fixture.dirty());
+    fixture.construct(114).unwrap();
+    fixture
+        .engine
+        .after_live_takeover_landing_for_test(|| panic!("poison the landing hook"));
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            fixture.take_over_latched(115)
+        }))
+        .is_err()
+    );
+    assert_eq!(fixture.pin().1, fixture.tree.seq + 1);
+    fixture.close(fixture.dirty_with(b"second landing"));
+    fixture.construct(116).unwrap();
+    assert!(matches!(
+        fixture.take_over_latched(117),
+        crate::sync::Resumed::Ended { landed: true }
+    ));
+    fixture.engine.after_live_takeover_landing_for_test(|| {});
+}
+
+/// A workspace refusal belongs to the base visible when the constructor is admitted.
+#[test]
+fn live_construction_records_a_refusal_after_another_lane_lands() {
+    use std::time::Duration;
+
+    let fixture = HookedMount::new();
+    fixture.close(fixture.dirty());
+    let waiting = Arc::new(Latch::default());
+    waiting.arm();
+    fixture.engine.before_live_construction_admission_for_test({
+        let waiting = waiting.clone();
+        move || waiting.hold()
+    });
+    let mut driver = RunningLoop::start(
+        fixture.engine.clone(),
+        crate::SyncOptions {
+            quiesce_delay: Duration::ZERO,
+            max_coalesce_delay: Duration::ZERO,
+            workspace_bytes: 0,
+            ..crate::SyncOptions::default()
+        },
+        113,
+        Events::default(),
+    );
+    let _release = ReleaseOnDrop(&waiting);
+    assert!(waiting.entered(), "premise: live construction started");
+    let lane = fixture.construct(114).unwrap();
+    fixture.close(fixture.dirty_with(b"changes after the other lane was cut"));
+    assert!(landed(&fixture.drive(&lane, 115)));
+    let facts = fixture.metrics.mount_facts().unwrap();
+    assert!(facts.publication_status().commits.last_failure.is_none());
+    waiting.release();
+    assert!(within_five_seconds(|| !fixture
+        .engine
+        .live_pauses_for_test()
+        .is_empty()));
+    assert_eq!(
+        fixture.engine.live_constructions_for_test(),
+        1,
+        "the first refusal must set the capacity hold"
+    );
+    assert_eq!(
+        facts
+            .publication_status()
+            .commits
+            .last_failure
+            .map(|failure| failure.code),
+        Some(granary_fuse::MountSyncError::Backend(
+            granary_fuse::MountError::NoSpace
+        ))
+    );
+    fixture.latch_live();
+    driver.finish(crate::LiveEnd::Latched);
+}
+
+/// Shutdown during an active failed step leaves neither a failure nor a stop.
+#[test]
+fn live_failure_during_normal_shutdown_is_cleared() {
+    use std::time::Duration;
+
+    for active_step in [true, false] {
+        let fixture = HookedMount::new();
+        let object = fixture.dirty();
+        fixture.close(object);
+        let facts = fixture.metrics.mount_facts().unwrap();
+        if active_step {
+            let mediator = fixture.mount().shared_mediator().clone();
+            fixture.engine.before_live_failure_for_test(move || {
+                mediator
+                    .with(|store| {
+                        store.close_mutations();
+                        Ok(())
+                    })
+                    .unwrap();
+            });
+        }
+        let mut driver = RunningLoop::start(
+            fixture.engine.clone(),
+            crate::SyncOptions {
+                quiesce_delay: Duration::ZERO,
+                max_coalesce_delay: Duration::ZERO,
+                workspace_bytes: 0,
+                ..crate::SyncOptions::default()
+            },
+            114,
+            Events::default(),
+        );
+        if !active_step {
+            assert!(within_five_seconds(|| facts
+                .publication_status()
+                .commits
+                .last_failure
+                .is_some()));
+            fixture.latch_live();
+        }
+        driver.finish(crate::LiveEnd::Latched);
+        assert_eq!(
+            facts.publication_status().commits,
+            crate::CommitStatus::default(),
+            "active step: {active_step}"
+        );
+    }
 }
 
 /// Losing the lane's driver after construction costs one pass and no retry
@@ -2000,6 +2579,85 @@ fn live_driver_drives_a_lane_a_cancelled_fsync_left() {
     });
 }
 
+/// A publishing fsync can lose its reply while the background loop is paused.
+#[test]
+fn a_projected_fsync_reports_an_unanswered_publication() {
+    use crate::MonotonicClock as _;
+    use std::time::Duration;
+
+    let fixture = HookedMount::from_engine_mount(EngineMount::with_profile(
+        Paths::new(),
+        mounted_operation_tree(),
+        crate::overlay_test_support::paused_runtime(),
+        crate::SyncProfile::Published,
+    ));
+    let object = fixture.dirty();
+    let facts = fixture.metrics.mount_facts().unwrap();
+    let retry_read = Arc::new(Latch::default());
+    retry_read.arm();
+    fixture.engine.after_live_retry_read_for_test({
+        let retry_read = retry_read.clone();
+        move || retry_read.hold()
+    });
+    let mut driver = RunningLoop::start(
+        fixture.engine.clone(),
+        crate::SyncOptions {
+            quiesce_delay: Duration::ZERO,
+            max_coalesce_delay: Duration::ZERO,
+            workspace_bytes: 0,
+            ..crate::SyncOptions::default()
+        },
+        116,
+        Events::default(),
+    );
+    let _release = ReleaseOnDrop(&retry_read);
+    assert!(
+        retry_read.entered(),
+        "the background loop is parked in its retry wait"
+    );
+    fixture.state.lock().unwrap().reply_delay = Some(Duration::from_mins(15));
+    fixture.runtime.block_on(async {
+        let done = shutdown::start(prepare_file_sync(&fixture, object));
+        let store = remote_handle(&fixture.tree.mem);
+        let next = fixture.tree.seq + 1;
+        let clock = crate::InstantClock::default();
+        let started = clock.start().unwrap();
+        while store
+            .get_root(fixture.tree.volume.as_str(), next)
+            .await
+            .unwrap()
+            .is_none()
+        {
+            assert!(
+                clock
+                    .elapsed(&started)
+                    .is_some_and(|elapsed| elapsed < Duration::from_secs(10)),
+                "the fsync did not land at the authority"
+            );
+            // Keep the test clock from advancing before the send.
+            tokio::task::yield_now().await;
+        }
+        assert!(facts.publication_status().commits.publication_unsettled);
+        tokio::time::advance(crate::DEFAULT_RESOLUTION_BOUND).await;
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(result) = done.try_recv() {
+                    break result;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the fsync deadline was reached");
+        assert!(result.is_err(), "{result:?}");
+        assert!(facts.publication_status().commits.publication_unsettled);
+    });
+    fixture.close(object);
+    fixture.latch_live();
+    retry_read.release();
+    driver.finish(crate::LiveEnd::Latched);
+}
+
 /// A live loop waits for the current lane's driver, then coalesces work that
 /// arrived behind it without surfacing an in-flight construction.
 #[test]
@@ -2049,36 +2707,164 @@ fn live_driver_waits_for_another_driver_then_coalesces() {
     assert_eq!(fixture.engine.live_constructions_for_test(), 1);
 }
 
+/// Totals follow a truncate installed before a later step poisons the overlay.
+#[test]
+fn a_partial_overlay_transaction_reports_its_installed_size() {
+    let fixture = HookedMount::new();
+    let object = fixture.dirty();
+    let mediator = fixture.mount().shared_mediator().clone();
+    assert_unpublished(
+        &fixture,
+        fixture.tree.seq,
+        1,
+        FILE_CONTENT.len() as u64,
+        true,
+    );
+    let result = mediator.overlay_transaction(|overlay| {
+        let crate::overlay_store::OverlayQuery::Found(found) =
+            overlay.query_path(&handler_path(b"f.txt"))?
+        else {
+            panic!("the dirty file exists");
+        };
+        let stage = found.entry.unwrap().stage_id.unwrap();
+        overlay.truncate(stage, 1)?;
+        fixture.faults.arm(
+            "overlay.stage.truncate",
+            "before",
+            1,
+            crate::FaultAction::Fail,
+        );
+        overlay.truncate(stage, 1)
+    });
+    assert!(result.is_err(), "premise: the second truncate failed");
+    assert!(matches!(
+        mediator.with(|local| local.mount_base().map(|_| ())),
+        Err(crate::CoordinationError::Refused(
+            "IntentPersistencePoisoned"
+        ))
+    ));
+    assert_unpublished(&fixture, fixture.tree.seq, 1, 1, true);
+    fixture.close(object);
+}
+
+/// A refused transaction also publishes the installed truncate while the overlay is usable.
+#[test]
+fn a_refused_overlay_transaction_reports_its_installed_size() {
+    let fixture = HookedMount::new();
+    let object = fixture.dirty();
+    let mediator = fixture.mount().shared_mediator().clone();
+    assert_unpublished(
+        &fixture,
+        fixture.tree.seq,
+        1,
+        FILE_CONTENT.len() as u64,
+        true,
+    );
+    let result: Result<(), _> = mediator.overlay_transaction(|overlay| {
+        let crate::overlay_store::OverlayQuery::Found(found) =
+            overlay.query_path(&handler_path(b"f.txt"))?
+        else {
+            panic!("the dirty file exists");
+        };
+        overlay.truncate(found.entry.unwrap().stage_id.unwrap(), 1)?;
+        Err(crate::OverlayError::NoSpace)
+    });
+    assert!(matches!(
+        result,
+        Err(crate::CoordinationError::Overlay(
+            crate::OverlayError::NoSpace
+        ))
+    ));
+    assert!(mediator.with(|local| local.mount_base()).is_ok());
+    assert_unpublished(&fixture, fixture.tree.seq, 1, 1, true);
+    fixture.close(object);
+}
+
 /// Shutdown takes over a lane after the live driver's deadline cut and retry
 /// pause; the live loop holds no driver guard across that pause.
 #[test]
 fn shutdown_drains_a_live_drivers_lane() {
-    let fixture = HookedMount::new();
-    let object = fixture.dirty();
-    fixture.close(object);
-    fixture.state.lock().unwrap().publish_delay = Some(std::time::Duration::from_millis(500));
-    let options = crate::SyncOptions {
-        resolution_bound: std::time::Duration::from_millis(50),
-        quiesce_delay: std::time::Duration::ZERO,
-        max_coalesce_delay: std::time::Duration::ZERO,
-        ..crate::SyncOptions::default()
-    };
-    std::thread::scope(|threads| {
-        let _latch = LatchLiveOnUnwind(&fixture);
-        let engine = fixture.engine.clone();
-        let driver = threads.spawn(|| {
+    use std::time::Duration;
+
+    for before_landing in [true, false] {
+        let fixture = HookedMount::new();
+        let object = fixture.dirty();
+        fixture.close(object);
+        let bound = Duration::from_secs(31);
+        {
+            let mut authority = fixture.state.lock().unwrap();
+            let delayed = if before_landing {
+                &mut authority.publish_delay
+            } else {
+                &mut authority.reply_delay
+            };
+            *delayed = Some(Duration::from_mins(15));
+        }
+        let facts = fixture.metrics.mount_facts().unwrap();
+        let mut driver = RunningLoop::start(
+            fixture.engine.clone(),
+            crate::SyncOptions {
+                resolution_bound: bound,
+                quiesce_delay: Duration::ZERO,
+                max_coalesce_delay: Duration::ZERO,
+                ..crate::SyncOptions::default()
+            },
+            74,
+            Events::default(),
+        );
+        let next = fixture.tree.seq + 1;
+        let authority_root = || {
             fixture
                 .runtime
-                .block_on(engine.drive_live(options, Entropy(74)))
-        });
+                .block_on(
+                    remote_handle(&fixture.tree.mem).get_root(fixture.tree.volume.as_str(), next),
+                )
+                .unwrap()
+        };
         assert!(
-            eventually(|| !fixture.engine.live_pauses_for_test().is_empty()),
+            within_five_seconds(|| if before_landing {
+                fixture.state.lock().unwrap().publish_delay.is_none()
+            } else {
+                authority_root().is_some()
+            }),
+            "the authority reached the delay"
+        );
+        assert_eq!(authority_root().is_some(), !before_landing);
+        assert!(
+            facts.publication_status().commits.publication_unsettled,
+            "the authority has not answered the send"
+        );
+        driver.advance(bound);
+        assert!(
+            within_five_seconds(|| !fixture.engine.live_pauses_for_test().is_empty()),
             "premise: the live drive was cut and entered its outage pause"
         );
-        let outcome = fixture.shut_down();
-        assert_eq!(outcome, crate::sync::Outcome::Committed(2));
-        assert_eq!(driver.join().unwrap(), crate::LiveEnd::Latched);
-    });
+        fixture
+            .mount()
+            .shared_mediator()
+            .with(|_| {
+                let status = facts.publication_status().commits;
+                assert!(
+                    status.publication_unsettled,
+                    "the sent commit has no answer"
+                );
+                assert_eq!(
+                    status.last_failure.map(|failure| failure.code),
+                    Some(granary_fuse::MountSyncError::Backend(
+                        granary_fuse::MountError::Unavailable
+                    )),
+                );
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(authority_root().is_some(), !before_landing);
+        assert_eq!(fixture.shut_down(), crate::sync::Outcome::Committed(next));
+        driver.finish(crate::LiveEnd::Latched);
+        assert_eq!(
+            facts.publication_status().commits,
+            crate::CommitStatus::default()
+        );
+    }
 }
 
 /// A refused construction enters the retry policy instead of spinning or
@@ -2403,6 +3189,16 @@ fn live_driver_reports_each_non_shutdown_end_once() {
     let events = Events::default();
     let mut driver = RunningLoop::start(fenced.engine.clone(), options, 103, events.clone());
     let end = driver.wait_end(std::time::Duration::ZERO, "fenced");
+    assert_eq!(
+        fenced
+            .metrics
+            .mount_facts()
+            .unwrap()
+            .publication_status()
+            .commits
+            .stopped,
+        Some(crate::CommitStopReason::StoreFailed),
+    );
     let baseline = reports.len();
     report(&fenced.engine, &events, end);
     let stopped = events.commit_stopped();
@@ -2426,6 +3222,26 @@ fn live_driver_reports_each_non_shutdown_end_once() {
         "a fenced loop reports once with the fenced cause, rather than on every pass or with the closed cause"
     );
 
+    let owner = HookedMount::new();
+    let object = owner.dirty();
+    owner.close(object);
+    owner.state.lock().unwrap().engine_register_absent_once = true;
+    let mut driver = RunningLoop::start(owner.engine.clone(), options, 109, Events::default());
+    assert_eq!(
+        driver.wait_end(std::time::Duration::ZERO, "owner refused"),
+        crate::LiveEnd::Fenced
+    );
+    assert_eq!(
+        owner
+            .metrics
+            .mount_facts()
+            .unwrap()
+            .publication_status()
+            .commits
+            .stopped,
+        Some(crate::CommitStopReason::OwnershipRefused)
+    );
+
     let closed = HookedMount::new();
     let object = closed.dirty();
     closed.close(object);
@@ -2433,6 +3249,16 @@ fn live_driver_reports_each_non_shutdown_end_once() {
     let events = Events::default();
     let mut driver = RunningLoop::start(closed.engine.clone(), options, 104, events.clone());
     let end = driver.wait_end(std::time::Duration::from_secs(10), "closed-view");
+    assert_eq!(
+        closed
+            .metrics
+            .mount_facts()
+            .unwrap()
+            .publication_status()
+            .commits
+            .stopped,
+        Some(crate::CommitStopReason::ViewClosed),
+    );
     let baseline = reports.len();
     report(&closed.engine, &events, end);
     let stopped = events.commit_stopped();
@@ -2515,6 +3341,16 @@ fn live_driver_reports_each_non_shutdown_end_once() {
     let events = Events::default();
     let mut driver = RunningLoop::start(poisoned.engine.clone(), options, 106, events.clone());
     let end = driver.wait_end(std::time::Duration::ZERO, "poisoned");
+    assert_eq!(
+        poisoned
+            .metrics
+            .mount_facts()
+            .unwrap()
+            .publication_status()
+            .commits
+            .stopped,
+        Some(crate::CommitStopReason::StoreFailed),
+    );
     let baseline = reports.len();
     report(&poisoned.engine, &events, end);
     let stopped = events.commit_stopped();
@@ -3971,22 +4807,27 @@ fn install_fault_points_split_transient_from_terminal() {
                 ("landed".to_owned(), true, vec![true]),
                 "{name}/{phase}"
             ),
-            ("overlay.replace.switched", _) => assert_eq!(
-                (
-                    result.is_err(),
-                    after.err().map(|error| error.to_string()),
-                    observed.3,
-                    observed.5
-                ),
-                (
-                    true,
-                    Some("intent refused: IntentPersistencePoisoned".to_owned()),
-                    true,
-                    vec![true]
-                ),
-                "{name}/{phase}: premise, the install's post-commit base read refuses; got {}",
-                observed.0
-            ),
+            ("overlay.replace.switched", _) => {
+                assert_eq!(
+                    (
+                        result.is_err(),
+                        after.err().map(|error| error.to_string()),
+                        observed.3,
+                        observed.5
+                    ),
+                    (
+                        true,
+                        Some("intent refused: IntentPersistencePoisoned".to_owned()),
+                        true,
+                        vec![true]
+                    ),
+                    "{name}/{phase}: premise, the install's post-commit base read refuses; got {}",
+                    observed.0
+                );
+                let status = fixture.metrics.mount_facts().unwrap().publication_status();
+                assert_eq!(status.version, Some(pin.1));
+                assert_eq!(status.unpublished, None);
+            }
             _ => assert_eq!(
                 (
                     observed.0.as_str(),

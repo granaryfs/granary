@@ -627,7 +627,13 @@ where
                         t.record_commit_attempt(self.lane.boundary, self.lane.publication, attempt)
                     })?;
                 }
-                local.publication_transaction(|j| j.replace(generation, record))
+                local.publication_transaction(|j| j.replace(generation, record))?;
+                // A durable send marker can outlive this drive and its caller.
+                if let Some(facts) = self.engine.metrics.mount_facts() {
+                    let uncertain = crate::recovery::publication_uncertain(record);
+                    facts.update_commit_status(|status| status.publication_unsettled = uncertain);
+                }
+                Ok(())
             })
             .map_err(journal_error)?;
         if repair {
@@ -730,8 +736,9 @@ where
     }
 
     /// Seal, materialize, accept and sign a complete candidate using the captured
-    /// base and persisted writer. Dropping this wait leaves supervised construction
-    /// running; `recover_commit` selects its retained result without recapturing.
+    /// base and persisted writer. Store access starts when the future is polled.
+    /// Dropping this wait leaves supervised construction running; `recover_commit`
+    /// selects its retained result without recapturing.
     /// # Errors
     /// Entropy, admission, capacity, object acceptance or durable retention.
     pub fn construct_commit(
@@ -740,38 +747,45 @@ where
         secure: &mut (impl SecureRandom + ?Sized),
     ) -> impl std::future::Future<Output = Result<RetainedCommit, CoordinationError>> + Send + 'static
     {
-        self.construct_commit_inner(options, secure, false)
+        let construction = commit_identities(secure)
+            .map(|identities| self.construct_commit_inner(options, identities, false));
+        async move { construction?.await.map_err(|(error, _)| error) }
     }
 
+    /// Supervises live construction and carries its admission count with any failure.
     pub(crate) fn construct_latched(
         self: &Arc<Self>,
         options: SyncOptions,
         secure: &mut (impl SecureRandom + ?Sized),
-    ) -> impl std::future::Future<Output = Result<RetainedCommit, CoordinationError>> + Send + 'static
-    {
-        self.construct_commit_inner(options, secure, true)
+    ) -> impl std::future::Future<Output = Result<RetainedCommit, (CoordinationError, u64)>>
+    + Send
+    + 'static {
+        let construction = commit_identities(secure)
+            .map(|identities| self.construct_commit_inner(options, identities, true));
+        let engine = self.clone();
+        async move {
+            construction
+                .map_err(|error| (error, engine.commit_landing_count()))?
+                .await
+        }
     }
 
-    /// Supervises commit construction and reports its result to the caller.
+    /// Supervises commit construction and pairs a failure with its admission count.
     fn construct_commit_inner(
         self: &Arc<Self>,
         options: SyncOptions,
-        secure: &mut (impl SecureRandom + ?Sized),
+        identities: CommitIdentities,
         latched: bool,
-    ) -> impl std::future::Future<Output = Result<RetainedCommit, CoordinationError>> + Send + 'static
-    {
+    ) -> impl std::future::Future<Output = Result<RetainedCommit, (CoordinationError, u64)>>
+    + Send
+    + 'static {
         use tracing::instrument::WithSubscriber as _;
-        let identities = commit_identities(secure);
-        let span = identities
-            .as_ref()
-            .ok()
-            .and_then(|(_, _, id)| *id)
-            .map_or_else(tracing::Span::none, |id| {
-                crate::operation_span(crate::OperationKind::Commit, &id)
-            });
+        let (publication, operation, operation_id) = identities;
+        let span = operation_id.map_or_else(tracing::Span::none, |id| {
+            crate::operation_span(crate::OperationKind::Commit, &id)
+        });
         let engine = self.clone();
         async move {
-            let (publication, operation, operation_id) = identities?;
             let worker = engine.clone();
             // Supervised construction reports its own failure, so the report
             // survives a caller that stopped waiting.
@@ -784,6 +798,7 @@ where
             let owner = Arc::new(super::ConstructionOwner {
                 operation,
                 serial: std::sync::OnceLock::new(),
+                landings: std::sync::OnceLock::new(),
             });
             let lost = owner.clone();
             let unmonitored = owner.clone();
@@ -799,7 +814,8 @@ where
                         .await;
                     #[cfg(test)]
                     worker.disarm_retention_panics();
-                    if let Err(error) = &result {
+                    let result = result.map_err(|error| worker.construction_failure(&owner, error));
+                    if let Err((error, failed_at)) = &result {
                         let mutations_closed = latched
                             && matches!(
                                 error,
@@ -807,20 +823,28 @@ where
                             );
                         if !mutations_closed {
                             report(error);
-                            // Best effort: an unrecorded refusal is retried sooner.
-                            let _ = worker.local(|local| {
-                                local.note_capacity_refusal(error);
-                                Ok(())
-                            });
+                            // The live loop records its own capacity refusals with retry health.
+                            if !latched && owner.landings.get().is_some() {
+                                let _ = worker.local(|local| {
+                                    if local.commit_landing_count() == *failed_at
+                                        && !local.mutations_closed()
+                                        && !local.mount_view_closed()
+                                    {
+                                        local.note_capacity_refusal(error);
+                                    }
+                                    Ok(())
+                                });
+                            }
                         }
                     }
                     result
                 });
                 let result = construction.await.unwrap_or_else(|_| {
-                    monitor.release_lost_construction(&lost);
                     let error = refused("SyncSupervisorLost");
-                    report(&error);
-                    Err(error)
+                    let failure = monitor.construction_failure(&lost, error);
+                    monitor.release_lost_construction(&lost);
+                    report(&failure.0);
+                    Err(failure)
                 });
                 // Nothing holds the engine once the result is delivered.
                 drop(monitor);
@@ -828,14 +852,29 @@ where
             }));
             // A lost monitor is answered as its join-error arm would answer.
             receiver.await.unwrap_or_else(|_| {
-                engine.release_lost_construction(&unmonitored);
                 let error = refused("SyncSupervisorLost");
-                report(&error);
-                Err(error)
+                let failure = engine.construction_failure(&unmonitored, error);
+                engine.release_lost_construction(&unmonitored);
+                report(&failure.0);
+                Err(failure)
             })
         }
         .instrument(span)
         .with_current_subscriber()
+    }
+
+    /// Uses the construction's admission count, or reads the count for a failure without admission.
+    fn construction_failure(
+        &self,
+        owner: &super::ConstructionOwner,
+        error: CoordinationError,
+    ) -> (CoordinationError, u64) {
+        let landings = owner
+            .landings
+            .get()
+            .copied()
+            .unwrap_or_else(|| self.commit_landing_count());
+        (error, landings)
     }
 
     /// Constructs and retains a candidate under the supervisor's ownership.
@@ -1426,7 +1465,7 @@ where
         options: SyncOptions,
         secure: &mut (dyn SecureRandom + Send),
     ) -> Result<PublicationResult, CoordinationError> {
-        match self.live_wait(options).await? {
+        match self.live_wait(options).await.map_err(|(error, _)| error)? {
             Waited::Construct => {}
             Waited::LaneRetained => return Err(refused("SyncCommitInFlight")),
             Waited::Latched => return Err(crate::OverlayError::MutationsClosed.into()),
@@ -1437,10 +1476,11 @@ where
             .await
     }
 
+    /// Waits for a live coalescing decision or a refusal with its landing count.
     pub(super) async fn live_wait(
         &self,
         options: SyncOptions,
-    ) -> Result<Waited, CoordinationError> {
+    ) -> Result<Waited, (CoordinationError, u64)> {
         loop {
             let floor = self.floor_changed.notified();
             tokio::pin!(floor);
@@ -1458,7 +1498,7 @@ where
                 hook();
             }
             let now = self.runtime.now();
-            let state = self.local(|local| local.live_state(&options, now))?;
+            let state = self.live_step(|local| local.live_state(&options, now))?;
             #[cfg(test)]
             if let Some(hook) = self
                 .after_live_read
@@ -1516,11 +1556,13 @@ where
         &self,
         options: SyncOptions,
     ) -> Result<&'static str, CoordinationError> {
-        Ok(match self.live_wait(options).await? {
-            Waited::Latched => "latched",
-            Waited::LaneRetained => "lane_retained",
-            Waited::Construct => "construct",
-        })
+        Ok(
+            match self.live_wait(options).await.map_err(|(error, _)| error)? {
+                Waited::Latched => "latched",
+                Waited::LaneRetained => "lane_retained",
+                Waited::Construct => "construct",
+            },
+        )
     }
 }
 

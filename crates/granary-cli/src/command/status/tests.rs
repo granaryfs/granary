@@ -6,7 +6,9 @@
 use std::cell::{Cell, RefCell};
 use std::ffi::OsStr;
 
-use granary_core::mount_control::CacheStatus;
+use granary_core::mount_control::{
+    CacheStatus, CommitFailure, CommitStopReason, PublicationStatus,
+};
 
 use super::*;
 use crate::attach::status::Reason;
@@ -31,6 +33,7 @@ fn status() -> Status {
         }),
         unreachable_since: None,
         read_failure: None,
+        publication: None,
     }
 }
 
@@ -321,6 +324,7 @@ fn every_mount_has_every_field() {
         "commits_stopped",
         "unpublished_files",
         "unpublished_bytes",
+        "unpublished_changes",
         "publication_unsettled",
         "last_failed_commit",
     ];
@@ -350,11 +354,200 @@ fn the_json_of_a_mount_is_complete() {
         r#""server_unreachable_since":"2026-12-28T11:58:00Z","#,
         r#""last_failed_read":{"reason":"unreachable","at":"2026-12-28T11:59:00Z"},"#,
         r#""commits_stalled_since":null,"commits_stopped":null,"unpublished_files":null,"#,
-        r#""unpublished_bytes":null,"publication_unsettled":null,"last_failed_commit":null}],"#,
+        r#""unpublished_bytes":null,"unpublished_changes":null,"publication_unsettled":null,"last_failed_commit":null}],"#,
         r#""error":null}"#,
         "\n"
     );
     assert_eq!(json.stdout, expected);
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the text, JSON and exit cases share the same publication rows"
+)]
+fn writable_publication_status_distinguishes_pending_work_from_problems() {
+    for (publication, problem, text) in [
+        (
+            PublicationStatus {
+                unpublished_files: 3,
+                unpublished_bytes: 12_000_000,
+                unpublished_changes: true,
+                ..PublicationStatus::default()
+            },
+            false,
+            "3 files (12000000 bytes) not published",
+        ),
+        (
+            PublicationStatus {
+                unpublished_files: 1,
+                unpublished_changes: true,
+                ..PublicationStatus::default()
+            },
+            false,
+            "1 file (0 bytes) not published",
+        ),
+        (
+            PublicationStatus {
+                last_failure: Some(CommitFailure { code: 116, at: NOW }),
+                ..PublicationStatus::default()
+            },
+            true,
+            "a commit failed at 2026-12-28 12:00:00 UTC: the mount lost writer ownership",
+        ),
+        (
+            PublicationStatus {
+                unpublished_changes: true,
+                ..PublicationStatus::default()
+            },
+            false,
+            "changes to names or permissions not published",
+        ),
+        (
+            PublicationStatus {
+                unsettled: true,
+                ..PublicationStatus::default()
+            },
+            true,
+            "publication unsettled",
+        ),
+        (
+            PublicationStatus {
+                stopped: Some(CommitStopReason::StoreFailed),
+                ..PublicationStatus::default()
+            },
+            true,
+            "commits stopped",
+        ),
+        (
+            PublicationStatus {
+                stopped: Some(CommitStopReason::OwnershipRefused),
+                ..PublicationStatus::default()
+            },
+            true,
+            "commits stopped: the server refused writer ownership",
+        ),
+        (
+            PublicationStatus {
+                stopped: Some(CommitStopReason::ViewClosed),
+                stalled_since: Some(NOW),
+                last_failure: Some(CommitFailure { code: 13, at: NOW }),
+                ..PublicationStatus::default()
+            },
+            true,
+            "commits stopped: the served view is closed",
+        ),
+        (
+            PublicationStatus {
+                stalled_since: Some(NOW),
+                last_failure: Some(CommitFailure { code: 13, at: NOW }),
+                ..PublicationStatus::default()
+            },
+            true,
+            "commits stalled since 2026-12-28 12:00:00 UTC: access was refused",
+        ),
+    ] {
+        let said = Status {
+            publication: Some(publication),
+            ..status()
+        };
+        let listed = call(&[], Ok(vec![mount("/mnt/tools", writable(said.clone()))]));
+        assert!(listed.stdout.contains(text), "{}", listed.stdout);
+        let json = call(&["--json"], Ok(vec![mount("/mnt/tools", writable(said))]));
+        assert_eq!(
+            json.exit,
+            if problem {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            }
+        );
+        assert_eq!(listed.exit, json.exit);
+        if publication.stopped.is_some() {
+            assert!(!listed.stdout.contains("commits stalled since"));
+            assert!(!listed.stdout.contains("access was refused"));
+        }
+        if let Some(failure) = publication.last_failure {
+            assert!(
+                json.stdout.contains(&format!(
+                    r#""last_failed_commit":{{"code":{},"at":"2026-12-28T12:00:00Z"}}"#,
+                    failure.code
+                )),
+                "{}",
+                json.stdout
+            );
+        }
+        if publication.stalled_since.is_some() {
+            assert!(
+                json.stdout
+                    .contains(r#""commits_stalled_since":"2026-12-28T12:00:00Z""#)
+            );
+        }
+        if let Some(reason) = publication.stopped {
+            let name = match reason {
+                CommitStopReason::OwnershipRefused => "ownership-refused",
+                CommitStopReason::StoreFailed => "store-failed",
+                CommitStopReason::ViewClosed => "view-closed",
+            };
+            assert!(
+                json.stdout
+                    .contains(&format!(r#""commits_stopped":"{name}""#))
+            );
+        }
+        let command = if problem {
+            "\"gran newest example.com/tools\""
+        } else {
+            "null"
+        };
+        assert!(json.stdout.contains(&format!("\"next_command\":{command}")));
+        assert!(json.stdout.contains(&format!(
+            "\"unpublished_files\":{}",
+            publication.unpublished_files
+        )));
+        assert!(json.stdout.contains(&format!(
+            "\"unpublished_bytes\":{}",
+            publication.unpublished_bytes
+        )));
+        assert!(json.stdout.contains(&format!(
+            "\"unpublished_changes\":{}",
+            publication.unpublished_changes
+        )));
+        assert!(json.stdout.contains(&format!(
+            "\"publication_unsettled\":{}",
+            publication.unsettled
+        )));
+    }
+}
+
+#[test]
+fn commit_failure_text_includes_an_unknown_number() {
+    assert_eq!(super::commit_failure_text(65535), "error 65535");
+}
+
+/// Reports a commit problem with an unknown amount in text, JSON and the exit code.
+#[test]
+fn an_unsettled_publication_with_unknown_work_is_a_problem() {
+    let said = Status {
+        publication: Some(PublicationStatus {
+            unsettled: true,
+            unpublished_unknown: true,
+            ..PublicationStatus::default()
+        }),
+        ..status()
+    };
+    let listed = call(&[], Ok(vec![mount("/mnt/tools", writable(said.clone()))]));
+    assert_eq!(listed.exit, ExitCode::FAILURE);
+    assert!(
+        listed
+            .stdout
+            .contains("publication unsettled, amount of unpublished work unknown")
+    );
+    let json = call(&["--json"], Ok(vec![mount("/mnt/tools", writable(said))]));
+    assert_eq!(json.exit, ExitCode::FAILURE);
+    assert!(json.stdout.contains(concat!(
+        r#""unpublished_files":null,"unpublished_bytes":null,"#,
+        r#""unpublished_changes":null,"publication_unsettled":true"#
+    )));
 }
 
 /// Paths can hold every byte except NUL. The text shows them on one line, and

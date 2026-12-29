@@ -804,6 +804,9 @@ pub struct SyncEngine<P: OverlayIo, R, S, C, M, E = TokioSyncRuntime> {
     /// Run after the construction state lock and before the mediator closure.
     #[cfg(test)]
     before_close_for_construction: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Run before live construction waits for engine admission.
+    #[cfg(test)]
+    before_live_construction_admission: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Run after the live wait subscribes and before it reads state.
     #[cfg(test)]
     before_live_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -813,9 +816,15 @@ pub struct SyncEngine<P: OverlayIo, R, S, C, M, E = TokioSyncRuntime> {
     /// Run after takeover recovery fails, before admission is read again.
     #[cfg(test)]
     after_recover_error: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    /// Run after a live pass clears the old answer mark and before takeover.
+    /// Runs at the beginning of a live pass, before takeover.
     #[cfg(test)]
     before_live_drive: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Runs after a live step refuses, before the loop records its effects.
+    #[cfg(test)]
+    before_live_failure: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Runs after takeover lands a lane, before it reads admission again.
+    #[cfg(test)]
+    after_live_takeover_landing: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Run after the live loop clears the answer mark, before a drive.
     #[cfg(test)]
     before_live_commit_drive: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -1424,8 +1433,11 @@ where
                 Some(owner) => Some(local.check_mount_binding(owner)?.generation),
                 None => None,
             };
-            local.attach_sync_engine()?;
+            let uncertain = local.attach_sync_engine()?;
             local.set_metrics(metrics.clone());
+            if let Some(facts) = metrics.mount_facts() {
+                facts.update_commit_status(|status| status.publication_unsettled = uncertain);
+            }
             let clock = crate::overlay_store::CoalesceClock(Arc::new(move || clock_runtime.now()));
             let coalesce_wake = local.install_coalescer(clock);
             (
@@ -1483,6 +1495,8 @@ where
                 #[cfg(test)]
                 before_close_for_construction: Mutex::new(None),
                 #[cfg(test)]
+                before_live_construction_admission: Mutex::new(None),
+                #[cfg(test)]
                 before_live_read: Mutex::new(None),
                 #[cfg(test)]
                 after_live_read: Mutex::new(None),
@@ -1490,6 +1504,10 @@ where
                 after_recover_error: Mutex::new(None),
                 #[cfg(test)]
                 before_live_drive: Mutex::new(None),
+                #[cfg(test)]
+                before_live_failure: Mutex::new(None),
+                #[cfg(test)]
+                after_live_takeover_landing: Mutex::new(None),
                 #[cfg(test)]
                 before_live_commit_drive: Mutex::new(None),
                 #[cfg(test)]
@@ -1659,6 +1677,18 @@ where
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(hook));
     }
 
+    /// Runs a hook before the live constructor acquires engine admission.
+    #[cfg(test)]
+    pub(crate) fn before_live_construction_admission_for_test(
+        &self,
+        hook: impl FnOnce() + Send + 'static,
+    ) {
+        *self
+            .before_live_construction_admission
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(hook));
+    }
+
     #[cfg(test)]
     pub(crate) fn set_start_dispatch_floor_for_test(&self, floor: Duration) {
         assert!(self.start_dispatch_floor.set(floor).is_ok());
@@ -1791,11 +1821,32 @@ where
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(hook));
     }
 
-    /// Run `hook` after a live pass clears the old answer mark.
+    /// Runs `hook` at the beginning of a live pass.
     #[cfg(test)]
     pub(crate) fn before_live_drive_for_test(&self, hook: impl FnOnce() + Send + 'static) {
         *self
             .before_live_drive
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(hook));
+    }
+
+    /// Run `hook` after a live step fails and before recording its failure.
+    #[cfg(test)]
+    pub(crate) fn before_live_failure_for_test(&self, hook: impl FnOnce() + Send + 'static) {
+        *self
+            .before_live_failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(hook));
+    }
+
+    /// Installs a one-shot hook after a live takeover lands a lane.
+    #[cfg(test)]
+    pub(crate) fn after_live_takeover_landing_for_test(
+        &self,
+        hook: impl FnOnce() + Send + 'static,
+    ) {
+        *self
+            .after_live_takeover_landing
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(hook));
     }
