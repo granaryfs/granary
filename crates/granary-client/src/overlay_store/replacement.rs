@@ -2190,25 +2190,38 @@ fn append_image(
 /// are not; [`scan_adoption_clean`] admits certain stage records. A residual
 /// disposition holds a choice that must survive until replacement executes it.
 pub(super) fn clean_record(record: &Record) -> bool {
+    record_effect(record) == RecordEffect::Bookkeeping
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) enum RecordEffect {
+    Namespace,
+    Stage,
+    Bookkeeping,
+}
+
+/// Classifies journal records by the state they can change.
+pub(super) fn record_effect(record: &Record) -> RecordEffect {
     match record {
         Record::Create { .. }
-        | Record::StageBind { .. }
-        | Record::WriteExtent { .. }
-        | Record::Truncate { .. }
-        | Record::StageRollback { .. }
         | Record::Move { .. }
         | Record::Replace { .. }
         | Record::Delete { .. }
         | Record::SetattrExec { .. }
+        | Record::RecreateFile { at: Some(_), .. } => RecordEffect::Namespace,
+        Record::RecreateFile { at: None, .. }
+        | Record::StageBind { .. }
+        | Record::WriteExtent { .. }
+        | Record::Truncate { .. }
+        | Record::StageRollback { .. }
         | Record::FileSynced { .. }
-        | Record::RecreateFile { .. }
-        | Record::ResidualDisposition(_) => false,
+        | Record::ResidualDisposition(_) => RecordEffect::Stage,
         Record::IntentRegistered { .. }
         | Record::CommitBoundary { .. }
         | Record::LandedCommit { .. }
         | Record::CommitAttempt { .. }
         | Record::CommitFence { .. }
-        | Record::ProjectedBoundary { .. } => true,
+        | Record::ProjectedBoundary { .. } => RecordEffect::Bookkeeping,
     }
 }
 

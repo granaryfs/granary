@@ -308,6 +308,25 @@ impl<P: OverlayIo> WritableStore<P> {
         self.mount_pin = Some(context);
     }
 
+    /// Publishes the pinned overlay's installed totals.
+    /// Work is unknown when the header is unreadable or a poisoned overlay has switched bases.
+    pub(crate) fn publish_mount_status(&self, landed: bool) {
+        if let Some(facts) = self
+            .metrics
+            .as_ref()
+            .and_then(crate::ClientMetrics::mount_facts)
+            && let Some(pin) = &self.mount_pin
+            && let Some(overlay) = &self.overlay
+        {
+            let work = match overlay.sync_base() {
+                Ok(base) if base == (pin.base_id, pin.base_seq) => Some(overlay.unpublished_work()),
+                Ok(_) if overlay.readiness() != crate::OverlayReadiness::Poisoned => return,
+                Ok(_) | Err(_) => None,
+            };
+            facts.serves_with_unpublished_work(pin.base_seq, work, landed);
+        }
+    }
+
     /// Refuse a view-dependent effect once an attached engine has moved the
     /// admitted base away from the pinned one. Without a pin nothing is
     /// guarded, as a store no mount has bound serves no view.

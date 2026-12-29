@@ -763,18 +763,46 @@ async fn commit_lifecycle_missing_correlation_entropy_reports_without_changing_t
     );
 }
 
+/// A source that cannot supply commit or correlation identities.
+struct Dry;
+impl granary_core::secure_random::SecureRandom for Dry {
+    fn fill(
+        &mut self,
+        _: &mut [u8],
+    ) -> Result<(), granary_core::secure_random::EntropyUnavailable> {
+        Err(granary_core::secure_random::EntropyUnavailable)
+    }
+}
+
+/// Without entropy, building and polling the public future answers while the
+/// same thread holds the mediator.
+#[tokio::test]
+async fn construct_commit_without_entropy_returns_while_holding_the_mediator() {
+    let f = Fixture::new().await;
+    let (send, receive) = std::sync::mpsc::channel();
+    let (store, engine) = (f.store.clone(), f.engine.clone());
+    let worker = std::thread::spawn(move || {
+        let local = store.lock().unwrap();
+        let construction = engine.construct_commit(SyncOptions::default(), &mut Dry);
+        let mut construction = std::pin::pin!(construction);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let answer = construction.as_mut().poll(&mut cx);
+        drop(local);
+        send.send(()).unwrap();
+        assert!(matches!(
+            answer,
+            std::task::Poll::Ready(Err(CoordinationError::Refused("IntentEntropyUnavailable")))
+        ));
+    });
+    receive
+        .recv_timeout(Duration::from_secs(5))
+        .expect("construct_commit blocked while holding its mediator");
+    worker.join().unwrap();
+}
+
 #[tokio::test]
 async fn commit_lifecycle_recovered_lane_missing_correlation_entropy_reports_and_drives_without_an_id()
  {
-    struct Dry;
-    impl granary_core::secure_random::SecureRandom for Dry {
-        fn fill(
-            &mut self,
-            _: &mut [u8],
-        ) -> Result<(), granary_core::secure_random::EntropyUnavailable> {
-            Err(granary_core::secure_random::EntropyUnavailable)
-        }
-    }
     let f = Fixture::new().await;
     f.create("private-name", b"sealed");
     f.engine

@@ -154,6 +154,7 @@ async fn takeover_does_not_return_an_older_lanes_recovery_error_for_a_newer_lane
                 .take_over_latched(options, deadline, &mut Entropy(70))
                 .await
                 .map(|answer| format!("{answer:?}"))
+                .map_err(|(error, _)| error)
         } else {
             f.engine
                 .take_over(
@@ -185,6 +186,53 @@ async fn takeover_does_not_return_an_older_lanes_recovery_error_for_a_newer_lane
         ],
         "a changed serial continues past the stale no-space error"
     );
+}
+
+/// An expired takeover reports the waiting lane's count while the mediator is still held.
+#[tokio::test(start_paused = true)]
+async fn takeover_deadline_answers_while_the_mediator_is_held() {
+    let f = Fixture::new().await;
+    f.create("landed", b"earlier work");
+    let landed = tree_commit(&f, 60).await;
+    assert!(landed.is_ok(), "premise: {landed:?}");
+    let options = SyncOptions::default();
+    let capture = f.engine.begin_commit(options).await.unwrap();
+    let landings = f.store.lock().unwrap().commit_landing_count();
+    assert_ne!(landings, 0, "premise: a count that no default can match");
+    let deadline = TokioSyncRuntime.now() + Duration::from_secs(5);
+    let mut entropy = Entropy(70);
+    let mut takeover = Box::pin(f.engine.take_over_latched(options, deadline, &mut entropy));
+    let waiting = std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(std::future::Future::poll(takeover.as_mut(), cx).is_pending())
+    })
+    .await;
+    assert!(waiting, "premise: takeover waits for the construction");
+    tokio::time::advance(Duration::from_secs(6)).await;
+    let (locked, ready) = std::sync::mpsc::channel();
+    let (answered, result) = std::sync::mpsc::channel();
+    let store = f.store.clone();
+    let holder = std::thread::spawn(move || {
+        let local = store.lock().unwrap();
+        locked.send(()).unwrap();
+        let before_unlock = result.recv_timeout(Duration::from_secs(5)).is_ok();
+        drop(local);
+        before_unlock
+    });
+    ready.recv_timeout(Duration::from_secs(5)).unwrap();
+    let answer = takeover.await;
+    let _ = answered.send(());
+    assert!(
+        holder.join().unwrap(),
+        "the timeout waited for the mediator"
+    );
+    assert!(
+        matches!(
+            answer,
+            Err((CoordinationError::Refused("SyncDeadline"), count)) if count == landings
+        ),
+        "{answer:?}"
+    );
+    f.engine.discard_commit(capture).unwrap();
 }
 
 /// A latch-aware takeover reports a lane another driver landed, distinguishes

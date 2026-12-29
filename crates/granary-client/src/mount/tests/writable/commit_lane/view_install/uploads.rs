@@ -329,7 +329,10 @@ fn a_refused_second_construction_discards_retry_progress() {
             ));
             assert!(matches!(
                 refused,
-                Err(crate::CoordinationError::Refused("SyncWorkspaceExhausted"))
+                Err((
+                    crate::CoordinationError::Refused("SyncWorkspaceExhausted"),
+                    _
+                ))
             ));
         }
         assert_eq!(
@@ -547,11 +550,14 @@ fn capacity_fallback_fits_the_same_mount_workspace_as_fresh_packing() {
         trace(&fixture, cut.then_some((0, BinPutFault::Unavailable)));
         fixture.close(fixture.dirty_with(&bytes));
         let construct = |seed| {
-            fixture.runtime.block_on(
-                fixture
-                    .engine
-                    .construct_latched(options, &mut Entropy(seed)),
-            )
+            fixture
+                .runtime
+                .block_on(
+                    fixture
+                        .engine
+                        .construct_latched(options, &mut Entropy(seed)),
+                )
+                .map_err(|(error, _)| error)
         };
         if cut {
             assert!(matches!(

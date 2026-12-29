@@ -610,9 +610,9 @@ fn a_bound_hooks_refresh_clears_the_unreachable_state() {
             receive.recv_timeout(BOUND).ok()
         };
         assert_eq!(facts.unreachable_since(), None);
-        // Without an adapter, nobody is served.
-        let served = if unattended { fixture.tree.seq } else { seq };
-        assert_eq!(facts.served_version(), Some(served));
+        // Both installs bind the rebuilt pin. Only the gated install runs
+        // the adapter callback checked below.
+        assert_eq!(facts.served_version(), Some(seq));
         let rendered = fixture
             .metrics
             .snapshot()

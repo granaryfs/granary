@@ -48,6 +48,8 @@ struct TestGate {
     writers: Mutex<Option<bool>>,
     /// Run once, on the install's blocking thread, before its first attempt.
     before_attempt: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Run once after the action while the adapter gate is still held.
+    after_action: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl ViewGate<Authority, OverlayDisk> for TestGate {
@@ -87,7 +89,21 @@ impl ViewGate<Authority, OverlayDisk> for TestGate {
                     }));
                 self.real.try_install(&mut panics)
             }
-            None => self.real.try_install(action),
+            None => {
+                if self.after_action.lock().unwrap().is_none() {
+                    return self.real.try_install(action);
+                }
+                self.real
+                    .handle
+                    .try_install(|mount, adapter| {
+                        let result = action.take().map(|action| action(mount, adapter));
+                        if let Some(after) = self.after_action.lock().unwrap().take() {
+                            after();
+                        }
+                        result
+                    })
+                    .map_err(|(busy, _)| busy)
+            }
         }
     }
     fn finish_install(&self) {
@@ -250,6 +266,7 @@ impl BoundMount {
             sends: Mutex::default(),
             writers: Mutex::default(),
             before_attempt: Mutex::default(),
+            after_action: Mutex::default(),
         });
         let fixture = Self {
             gate,

@@ -61,11 +61,13 @@ fn startup_retry_ceiling(attempt: u32) -> u64 {
     (40_u64 << attempt.min(7)).min(5_000)
 }
 
-/// The operation a supervised construction runs as, and the serial of the
-/// lane it opens, which its monitor releases if the construction is lost.
+/// The supervised operation and its admission.
+/// The monitor uses the serial to release a lost construction and the landing
+/// count to report its failure against the base it was admitted under.
 struct ConstructionOwner {
     operation: [u8; 16],
     serial: std::sync::OnceLock<u64>,
+    landings: std::sync::OnceLock<u64>,
 }
 
 struct LandingRefresh<P: OverlayIo> {
@@ -591,6 +593,18 @@ where
         self.begin_commit_inner(options, false, None, false).await
     }
 
+    /// Reads the landing generation used to order commit health updates.
+    fn commit_landing_count(&self) -> u64 {
+        self.status_store().commit_landing_count()
+    }
+
+    /// Locks status bookkeeping even if a panic closed normal store admission.
+    fn status_store(&self) -> std::sync::MutexGuard<'_, WritableStore<P>> {
+        self.store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Closes admission and captures the commit once the sync queue drains.
     async fn begin_commit_inner(
         self: &Arc<Self>,
@@ -600,6 +614,16 @@ where
         latched: bool,
     ) -> Result<CommitCapture, CoordinationError> {
         let deadline = self.deadline(options)?;
+        #[cfg(test)]
+        if latched
+            && let Some(hook) = self
+                .before_live_construction_admission
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+        {
+            hook();
+        }
         let admission = self
             .runtime
             .timeout_at(deadline, self.admission.lock())
@@ -690,8 +714,8 @@ where
         Err(error)
     }
 
-    /// Close the commit lane for a construction, recording a supervised
-    /// construction's `owner`. The state lock spans the closure, so a
+    /// Close the commit lane under engine admission, recording the admission's
+    /// count and the supervised construction's `owner`. The state lock spans the closure, so a
     /// takeover that finds the lane closed also finds it constructing, and
     /// no lane is closed for a supervised construction without its record.
     fn close_for_construction(
@@ -700,6 +724,9 @@ where
         latched: bool,
         workspace: u64,
     ) -> Result<u64, CoordinationError> {
+        if let Some(owner) = owner {
+            let _ = owner.landings.set(self.commit_landing_count());
+        }
         let mut state = self.state.lock().map_err(|mut poisoned| {
             poisoned.get_mut().settle_construction_uploads(None);
             refused("SyncStatePoisoned")
@@ -1737,6 +1764,7 @@ where
             let mut change = local.replace_adopted(published.id(), published.seq(), entries)?;
             local.stamp_view_change(&mut change, published.doc().timestamp);
             local.bind_mount(pin);
+            local.publish_mount_status(false);
             Ok(change)
         })?;
         *self.base.lock().map_err(|_| refused("SyncBasePoisoned"))? = adopted;
@@ -1767,6 +1795,7 @@ where
                 local.stamp_view_change(&mut change, signed);
                 local.bind_mount(pin);
             }
+            local.publish_mount_status(true);
             Ok(change)
         });
         if change.is_ok()

@@ -1195,6 +1195,19 @@ pub struct WritableDaemonParts {
 }
 
 #[cfg(feature = "overlay-fault-tests")]
+impl WritableDaemonParts {
+    /// Sets the commit and work facts used to exercise a daemon status reply.
+    pub fn set_publication_status_for_test(&self, status: crate::MountPublicationStatus) {
+        if let Some(facts) = &self.facts {
+            if let Some(version) = status.version {
+                facts.serves_with_unpublished_work(version, status.unpublished, false);
+            }
+            facts.update_commit_status(|commits| *commits = status.commits);
+        }
+    }
+}
+
+#[cfg(feature = "overlay-fault-tests")]
 impl std::fmt::Debug for WritableDaemonParts {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter

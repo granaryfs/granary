@@ -893,11 +893,7 @@ pub(super) fn result(
             volume: record.volume.clone(),
             publication_id: record.publication_id,
         },
-        uncertain: !record.is_complete()
-            && record
-                .candidates
-                .iter()
-                .any(|c| !c.evidence.never_decided()),
+        uncertain: super::publication_uncertain(record),
         outcome,
         response,
         diagnostic,

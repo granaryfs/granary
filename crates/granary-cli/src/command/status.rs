@@ -16,7 +16,9 @@ use std::process::ExitCode;
 
 use granary_client::ConfiguredVolume;
 use granary_core::clock::Clock as _;
-use granary_core::mount_control::{Mode, ReadFailure, ReadFailureCode, Status};
+use granary_core::mount_control::{
+    CommitStopReason, Mode, PublicationStatus, ReadFailure, ReadFailureCode, Status,
+};
 use granary_core::root::VolumeName;
 use granary_core::sheaf::Timestamp;
 
@@ -201,6 +203,7 @@ fn counts(failure: ReadFailure, now: i64) -> bool {
     !failure.code.is_transient() || now.saturating_sub(failure.at) < LOST_READ_COUNTS
 }
 
+/// Whether this mount makes the command exit with status 1.
 fn has_problem(mount: &Mount, now: i64) -> bool {
     match &mount.state {
         State::Working(_, status) => {
@@ -208,6 +211,12 @@ fn has_problem(mount: &Mount, now: i64) -> bool {
                 || status
                     .read_failure
                     .is_some_and(|failure| counts(failure, now))
+                || status.publication.is_some_and(|publication| {
+                    publication.stalled_since.is_some()
+                        || publication.stopped.is_some()
+                        || publication.unsettled
+                        || publication.last_failure.is_some()
+                })
         }
         State::NotAnswering | State::ProcessGone { .. } => true,
         State::Unknown(_) => false,
@@ -266,6 +275,73 @@ fn failure_name(code: ReadFailureCode) -> &'static str {
         ReadFailureCode::Damaged => "damaged",
         ReadFailureCode::Server => "server",
         ReadFailureCode::Busy => "busy",
+    }
+}
+
+/// The stable JSON label and the explanation for a stopped commit loop.
+fn commit_stop(reason: CommitStopReason) -> (&'static str, &'static str) {
+    match reason {
+        CommitStopReason::OwnershipRefused => {
+            ("ownership-refused", "the server refused writer ownership")
+        }
+        CommitStopReason::StoreFailed => {
+            ("store-failed", "the local store cannot continue committing")
+        }
+        CommitStopReason::ViewClosed => ("view-closed", "the served view is closed"),
+    }
+}
+
+/// Describes the Linux error number carried by the status reply.
+pub(crate) fn commit_failure_text(code: u16) -> String {
+    match code {
+        4 => "publishing was interrupted",
+        5 => "a commit step failed",
+        9 => "the sync handle was invalid",
+        11 => "publishing is temporarily unavailable",
+        13 => "access was refused",
+        22 => "the sync request was invalid",
+        28 => "the local store ran out of space",
+        30 => "the mount stopped accepting writes",
+        110 => "the authority did not answer in time",
+        116 => "the mount lost writer ownership",
+        122 => "the quota was exhausted",
+        _ => return format!("error {code}"),
+    }
+    .to_owned()
+}
+
+/// Adds commit problems and the amount of unpublished work to the status line.
+fn publication_text(parts: &mut Vec<String>, publication: PublicationStatus) {
+    let failure = publication.last_failure;
+    if let Some(stopped) = publication.stopped {
+        parts.push(format!("commits stopped: {}", commit_stop(stopped).1));
+    } else if let Some(since) = publication.stalled_since {
+        let mut text = format!("commits stalled since {}", time(since));
+        if let Some(failure) = failure {
+            let _ = write!(text, ": {}", commit_failure_text(failure.code));
+        }
+        parts.push(text);
+    } else if let Some(failure) = failure {
+        parts.push(format!(
+            "a commit failed at {}: {}",
+            time(failure.at),
+            commit_failure_text(failure.code)
+        ));
+    }
+    if publication.unsettled {
+        parts.push("publication unsettled".to_owned());
+    }
+    if publication.unpublished_unknown {
+        parts.push("amount of unpublished work unknown".to_owned());
+    } else if publication.unpublished_files > 0 {
+        let files = publication.unpublished_files;
+        let noun = if files == 1 { "file" } else { "files" };
+        parts.push(format!(
+            "{files} {noun} ({} bytes) not published",
+            publication.unpublished_bytes
+        ));
+    } else if publication.unpublished_changes {
+        parts.push("changes to names or permissions not published".to_owned());
     }
 }
 
@@ -341,6 +417,9 @@ fn state_text(mount: &Mount) -> String {
                     time(failure.at),
                     failure_text(failure.code)
                 ));
+            }
+            if let Some(publication) = status.publication {
+                publication_text(&mut parts, publication);
             }
             if parts.is_empty() {
                 parts.push("working".to_owned());
@@ -490,12 +569,19 @@ fn answer_json(mounts: &[Mount], error: Option<(Kind, &str)>, now: i64) -> Strin
     ])
 }
 
-/// Every mount has every field. The last ones wait for the facts about commits.
+/// Renders the mount's status, with null work fields when the amount is unknown.
+/// Every mount has every field. Facts missing from the answer are null.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the ordered fields define one JSON schema"
+)]
 fn mount_json(mount: &Mount, now: i64) -> String {
     let path = mount.path.as_os_str().as_bytes();
     let (state, reason) = state_name(&mount.state);
     let (mode, status) = answered(mount).unzip();
     let cache = status.and_then(|status| status.cache.as_ref());
+    let publication = status.and_then(|status| status.publication);
+    let work = publication.filter(|publication| !publication.unpublished_unknown);
     let store = mode.and_then(|mode| match mode {
         Mode::Writable { store, .. } => Some(text(store)),
         Mode::ReadOnly => None,
@@ -555,11 +641,44 @@ fn mount_json(mount: &Mount, now: i64) -> String {
             time_json(status.and_then(|status| status.unreachable_since)),
         ),
         ("last_failed_read", failure),
-        ("commits_stalled_since", null()),
-        ("commits_stopped", null()),
-        ("unpublished_files", null()),
-        ("unpublished_bytes", null()),
-        ("publication_unsettled", null()),
-        ("last_failed_commit", null()),
+        (
+            "commits_stalled_since",
+            time_json(publication.and_then(|p| p.stalled_since)),
+        ),
+        (
+            "commits_stopped",
+            optional(
+                publication
+                    .and_then(|p| p.stopped)
+                    .map(|reason| commit_stop(reason).0),
+            ),
+        ),
+        (
+            "unpublished_files",
+            number(work.map(|p| p.unpublished_files)),
+        ),
+        (
+            "unpublished_bytes",
+            number(work.map(|p| p.unpublished_bytes)),
+        ),
+        (
+            "unpublished_changes",
+            work.map_or_else(null, |p| p.unpublished_changes.to_string()),
+        ),
+        (
+            "publication_unsettled",
+            publication.map_or_else(null, |p| p.unsettled.to_string()),
+        ),
+        (
+            "last_failed_commit",
+            publication
+                .and_then(|p| p.last_failure)
+                .map_or_else(null, |failure| {
+                    object(&[
+                        ("code", number(Some(u64::from(failure.code)))),
+                        ("at", time_json(Some(failure.at))),
+                    ])
+                }),
+        ),
     ])
 }

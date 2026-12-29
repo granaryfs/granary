@@ -697,10 +697,24 @@ impl PublishedTree {
 #[test]
 fn adoption_closes_and_revokes_on_equivocation() {
     let fixture = BoundMount::new();
+    let mut driver = RunningLoop::start(
+        fixture.engine.clone(),
+        crate::SyncOptions::default(),
+        67,
+        Events::default(),
+    );
+    driver.turn();
     disjoint_head(&fixture.tree, &fixture.runtime);
     let head = fixture.tree.seq + 1;
     fixture.plant_equivocation(head);
     let result = fixture.adopt(head);
+    let facts = fixture.metrics.mount_facts().unwrap();
+    assert_eq!(
+        facts.publication_status().commits.stopped,
+        Some(crate::CommitStopReason::ViewClosed)
+    );
+    driver.finish(crate::LiveEnd::Closed);
+    assert_eq!(facts.publication_status().commits.last_failure, None);
     let sent = eventually(|| fixture.sends().len() == 1);
     assert_eq!(
         (
@@ -711,6 +725,44 @@ fn adoption_closes_and_revokes_on_equivocation() {
         ),
         (outcome(&Ok(Adopted::Closed)), Some(true), true, vec![true]),
         "(outcome, view pending, revoked, admission free at each send)"
+    );
+}
+
+/// The worker records the stop before returning the gate, keeping an earlier failure.
+#[test]
+fn adoption_records_the_stop_under_the_gate() {
+    let fixture = BoundMount::new();
+    let facts = fixture.metrics.mount_facts().unwrap().clone();
+    let failure = crate::CommitFailure {
+        code: granary_fuse::MountSyncError::Backend(granary_fuse::MountError::Access),
+        at: 1,
+    };
+    facts.update_commit_status(|status| status.last_failure = Some(failure));
+    let mut driver = RunningLoop::start(
+        fixture.engine.clone(),
+        crate::SyncOptions::default(),
+        68,
+        Events::default(),
+    );
+    driver.turn();
+    let (send, receive) = std::sync::mpsc::channel();
+    let worker_facts = facts.clone();
+    *fixture.gate.after_action.lock().unwrap() = Some(Box::new(move || {
+        send.send(worker_facts.publication_status().commits.stopped)
+            .unwrap();
+    }));
+    disjoint_head(&fixture.tree, &fixture.runtime);
+    let head = fixture.tree.seq + 1;
+    fixture.plant_equivocation(head);
+    assert!(matches!(fixture.adopt(head), Ok(Adopted::Closed)));
+    assert_eq!(
+        receive.recv_timeout(BOUND).unwrap(),
+        Some(crate::CommitStopReason::ViewClosed)
+    );
+    driver.finish(crate::LiveEnd::Closed);
+    assert_eq!(
+        facts.publication_status().commits.last_failure,
+        Some(failure)
     );
 }
 
@@ -1002,9 +1054,13 @@ fn adoption_defers_unpublished_work_beside_a_published_stage() {
         let input = input(&fixture.tree, &fixture.paths);
         let before = captured_records(&fixture.paths, &input);
         let local = fixture.read_path(b"f.txt");
+        let facts = fixture.metrics.mount_facts().unwrap();
+        let before_status = facts.publication_status();
+        assert!(before_status.unpublished.unwrap().changes, "{case}");
         let result = fixture.runtime.block_on(fixture.engine.adopt_head(head));
         assert_eq!(outcome(&result), outcome(&Ok(Adopted::Deferred)), "{case}");
         assert_eq!(captured_records(&fixture.paths, &input), before, "{case}");
+        assert_eq!(facts.publication_status(), before_status, "{case}");
         let lane = fixture.construct(90).unwrap();
         assert!(landed(&fixture.drive(&lane, 91)), "{case}");
         assert_eq!(fixture.pin().1, head + 1, "{case}");
@@ -1013,6 +1069,7 @@ fn adoption_defers_unpublished_work_beside_a_published_stage() {
             Ok(FOREIGN_CONTENT.to_vec())
         );
         assert_eq!(fixture.read_path(b"f.txt"), local, "{case}");
+        assert_unpublished(&fixture, head + 1, 0, 0, false);
         match case {
             "create" | "mkdir" => {
                 let kind = fixture.mount().overlay_path(&new).unwrap().node.kind;
@@ -1038,6 +1095,14 @@ fn adoption_defers_unpublished_work_beside_a_published_stage() {
             "replace" => assert_eq!(fixture.read_path(b"sub/g.txt"), Ok(dirty_bytes())),
             "exec" => assert!(fixture.mount().overlay_path(&file).unwrap().node.exec),
             _ => {}
+        }
+        if case == "create" {
+            let next = publish_source(&fixture.tree, &fixture.runtime, |source| {
+                write_operation_source(source, &dirty_bytes());
+            });
+            let adopted = fixture.runtime.block_on(fixture.engine.adopt_head(next));
+            assert_eq!(outcome(&adopted), outcome(&Ok(Adopted::Installed)));
+            assert_unpublished(&fixture, next, 0, 0, false);
         }
     }
 }

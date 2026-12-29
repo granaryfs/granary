@@ -4,9 +4,9 @@
 //! Symmetric, bounded body codec and frame-prefix validation.
 
 use super::{
-    CacheStatus, Error, FailureClass, Hello, Instance, MAGIC, MAX_BODY, Message, Mode, MountKey,
-    ReadFailure, ReadFailureCode, Reject, Report, ReportKind, Residue, ResultKind, Status, VERSION,
-    invalid,
+    CacheStatus, CommitFailure, CommitStopReason, Error, FailureClass, Hello, Instance, MAGIC,
+    MAX_BODY, Message, Mode, MountKey, PublicationStatus, ReadFailure, ReadFailureCode, Reject,
+    Report, ReportKind, Residue, ResultKind, Status, VERSION, invalid,
 };
 use crate::encoding::{Cursor, DecodeError};
 
@@ -133,7 +133,41 @@ fn read_failure(c: &mut Cursor<'_>) -> Result<ReadFailure, Error> {
         .ok_or_else(|| invalid("mount control read failure"))?;
     Ok(ReadFailure { code, at: time(c)? })
 }
-fn status(c: &mut Cursor<'_>) -> Result<Status, Error> {
+
+/// Reads the publication fields in an extended writable status.
+fn publication_status(c: &mut Cursor<'_>) -> Result<PublicationStatus, Error> {
+    let flags = c.u8()?;
+    let unpublished_files = c.u64()?;
+    let unpublished_bytes = c.u64()?;
+    if flags > 7 {
+        return Err(invalid("mount control unpublished work"));
+    }
+    let stalled_since = optional(c, time)?;
+    let stopped = match c.u8()? {
+        0 => None,
+        1 => Some(CommitStopReason::OwnershipRefused),
+        2 => Some(CommitStopReason::StoreFailed),
+        3 => Some(CommitStopReason::ViewClosed),
+        _ => return Err(invalid("mount control commit stop")),
+    };
+    let last_failure = optional(c, |c| {
+        let code = c.u16()?;
+        Ok(CommitFailure { code, at: time(c)? })
+    })?;
+    Ok(PublicationStatus {
+        stalled_since,
+        stopped,
+        last_failure,
+        unsettled: flags & 2 != 0,
+        unpublished_files,
+        unpublished_bytes,
+        unpublished_changes: flags & 1 != 0,
+        unpublished_unknown: flags & 4 != 0,
+    })
+}
+
+/// Decodes the mount's status and validates the complete answer.
+fn status(c: &mut Cursor<'_>, has_publication: bool) -> Result<Status, Error> {
     let status = Status {
         instance: instance(c)?,
         started: time(c)?,
@@ -151,6 +185,7 @@ fn status(c: &mut Cursor<'_>) -> Result<Status, Error> {
         })?,
         unreachable_since: optional(c, time)?,
         read_failure: optional(c, read_failure)?,
+        publication: has_publication.then(|| publication_status(c)).transpose()?,
     };
     status.validate()?;
     Ok(status)
@@ -231,7 +266,7 @@ pub fn decode(bytes: &[u8]) -> Result<Message, Error> {
             key: key(&mut c)?,
             mark: c.u32()?,
         },
-        7 => Message::Status(Box::new(status(&mut c)?)),
+        kind @ (7 | 8) => Message::Status(Box::new(status(&mut c, kind == 8)?)),
         _ => return Err(invalid("mount control kind")),
     };
     c.finish()?;
@@ -303,6 +338,7 @@ fn put_read_failure(out: &mut Vec<u8>, failure: ReadFailure) {
     out.push(failure.code.number());
     put_time(out, failure.at);
 }
+/// Encodes a validated status with the optional writable publication fields.
 fn put_status(out: &mut Vec<u8>, status: &Status) {
     out.extend_from_slice(&status.instance);
     put_time(out, status.started);
@@ -325,6 +361,21 @@ fn put_status(out: &mut Vec<u8>, status: &Status) {
     });
     put_optional(out, status.unreachable_since, put_time);
     put_optional(out, status.read_failure, put_read_failure);
+    if let Some(publication) = status.publication {
+        out.push(
+            u8::from(publication.unpublished_changes)
+                | (u8::from(publication.unsettled) << 1)
+                | (u8::from(publication.unpublished_unknown) << 2),
+        );
+        put_number(out, publication.unpublished_files);
+        put_number(out, publication.unpublished_bytes);
+        put_optional(out, publication.stalled_since, put_time);
+        out.push(publication.stopped.map_or(0, |reason| reason as u8));
+        put_optional(out, publication.last_failure, |out, failure| {
+            out.extend_from_slice(&failure.code.to_be_bytes());
+            put_time(out, failure.at);
+        });
+    }
 }
 
 /// Encode a body, applying the decoder's exact field validation.
@@ -412,7 +463,7 @@ pub fn encode(message: &Message) -> Result<Vec<u8>, Error> {
             out.extend_from_slice(&mark.to_be_bytes());
         }
         Message::Status(status) => {
-            out.push(7);
+            out.push(if status.publication.is_some() { 8 } else { 7 });
             put_status(&mut out, status);
         }
     }

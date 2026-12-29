@@ -200,6 +200,136 @@ pub(super) fn status() -> wire::Status {
         cache: None,
         unreachable_since: None,
         read_failure: None,
+        publication: None,
+    }
+}
+
+/// The status wire projects the same sync failures to Linux numbers on every host.
+#[test]
+fn commit_failure_codes_are_nonzero_linux_errnos() {
+    use granary_fuse::{MountError as M, MountSyncError as S};
+    let io = "a commit step failed";
+    for (error, linux, text) in [
+        (S::Cancelled, 4, "publishing was interrupted"),
+        (S::Backend(M::Io), 5, io),
+        (S::Backend(M::Corrupt), 5, io),
+        (S::Backend(M::Unavailable), 5, io),
+        (S::ViewPending, 5, io),
+        (S::InvalidHandle, 9, "the sync handle was invalid"),
+        (
+            S::Backend(M::PlanningExhausted),
+            11,
+            "publishing is temporarily unavailable",
+        ),
+        (S::Backend(M::Access), 13, "access was refused"),
+        (S::InvalidRequest, 22, "the sync request was invalid"),
+        (
+            S::Backend(M::NoSpace),
+            28,
+            "the local store ran out of space",
+        ),
+        (
+            S::Backend(M::Closing),
+            30,
+            "the mount stopped accepting writes",
+        ),
+        (
+            S::Backend(M::Unreachable),
+            110,
+            "the authority did not answer in time",
+        ),
+        (S::Backend(M::Stale), 116, "the mount lost writer ownership"),
+        (S::Backend(M::Quota), 122, "the quota was exhausted"),
+    ] {
+        let code = commit_failure_code(error);
+        assert_eq!(code, linux, "{error:?}");
+        let message = wire::Message::Status(Box::new(wire::Status {
+            version: Some(41),
+            publication: Some(wire::PublicationStatus {
+                last_failure: Some(wire::CommitFailure { code, at: 1_000 }),
+                ..wire::PublicationStatus::default()
+            }),
+            ..status()
+        }));
+        let wire::Message::Status(decoded) =
+            wire::decode(&wire::encode(&message).unwrap()).unwrap()
+        else {
+            panic!("expected a status reply");
+        };
+        let failure = decoded.publication.unwrap().last_failure.unwrap();
+        assert_eq!(
+            failure,
+            wire::CommitFailure {
+                code: linux,
+                at: 1_000
+            }
+        );
+        assert_eq!(
+            crate::command::status::commit_failure_text(failure.code),
+            text,
+            "{error:?}"
+        );
+    }
+}
+
+/// A status reply retains each commit problem when the unpublished work is unknown.
+#[cfg(feature = "overlay-fault-tests")]
+#[test]
+fn status_reports_commit_problems_with_unknown_work() {
+    use granary_client::{CommitFailure, CommitStatus, MountPublicationStatus, SyncProfile};
+    use granary_fuse::{MountError, MountSyncError};
+    let parts = granary_client::overlay_test_support::writable_daemon_parts(
+        SyncProfile::DurablePrepared,
+        std::time::Duration::from_secs(30),
+    )
+    .unwrap();
+    let mount = MountStatus::new(
+        1_000,
+        "tools".to_owned(),
+        "https://granary.example",
+        &[],
+        None,
+        None,
+        parts.facts.clone(),
+    );
+    let failure = wire::CommitFailure {
+        code: 28,
+        at: 1_000,
+    };
+    let stopped = wire::CommitStopReason::StoreFailed;
+    for (stall, stop, failed, unsettled) in [
+        (Some(1_000), None, None, false),
+        (None, Some(stopped), None, false),
+        (None, None, Some(failure), false),
+        (None, None, None, true),
+    ] {
+        parts.set_publication_status_for_test(MountPublicationStatus {
+            version: Some(1),
+            unpublished: None,
+            commits: CommitStatus {
+                stalled_since: stall,
+                stopped: stop,
+                last_failure: failed.map(|failure| CommitFailure {
+                    code: MountSyncError::Backend(MountError::NoSpace),
+                    at: failure.at,
+                }),
+                publication_unsettled: unsettled,
+            },
+        });
+        let message = wire::Message::Status(Box::new(mount.now(hello().instance)));
+        let wire::Message::Status(decoded) =
+            wire::decode(&wire::encode(&message).unwrap()).unwrap()
+        else {
+            panic!("expected a status reply");
+        };
+        let publication = decoded
+            .publication
+            .expect("commit problem with unknown work");
+        assert_eq!(publication.stalled_since, stall);
+        assert_eq!(publication.stopped, stop);
+        assert_eq!(publication.last_failure, failed);
+        assert_eq!(publication.unsettled, unsettled);
+        assert!(publication.unpublished_unknown);
     }
 }
 
@@ -223,7 +353,7 @@ fn a_status_leaves_out_what_does_not_fit() {
         )
         .now([7; 16])
     };
-    let most = status(
+    let mut most = status(
         wire::MAX_STATUS_SERVER,
         wire::MAX_STATUS_PINS,
         wire::MAX_STATUS_CACHE,
@@ -240,7 +370,25 @@ fn a_status_leaves_out_what_does_not_fit() {
             Some(wire::MAX_STATUS_CACHE)
         )
     );
-    wire::encode(&wire::Message::Status(Box::new(most))).unwrap();
+    most.version = Some(97);
+    let legacy = wire::Message::Status(Box::new(most.clone()));
+    let legacy_bytes = wire::encode(&legacy).unwrap();
+    assert_eq!(wire::decode(&legacy_bytes).unwrap(), legacy);
+    most.publication = Some(wire::PublicationStatus {
+        stalled_since: Some(500),
+        stopped: Some(wire::CommitStopReason::StoreFailed),
+        last_failure: Some(wire::CommitFailure { code: 5, at: 999 }),
+        unsettled: true,
+        unpublished_files: 3,
+        unpublished_bytes: 12_000_000,
+        unpublished_changes: true,
+        unpublished_unknown: false,
+    });
+    let extended = wire::Message::Status(Box::new(most));
+    let extended_bytes = wire::encode(&extended).unwrap();
+    assert_eq!(wire::decode(&extended_bytes).unwrap(), extended);
+    assert!(wire::decode(&extended_bytes[..legacy_bytes.len()]).is_err());
+    assert!(wire::decode(&extended_bytes[..extended_bytes.len() - 1]).is_err());
     let over = status(
         wire::MAX_STATUS_SERVER + 1,
         wire::MAX_STATUS_PINS + 1,

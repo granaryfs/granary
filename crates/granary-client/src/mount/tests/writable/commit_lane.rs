@@ -348,11 +348,29 @@ impl EngineMount {
     }
     /// The engine mount over a mount already started, its engine driven by `runtime`.
     fn attached(
+        ready: crate::WritableReadiness<Authority, OverlayDisk>,
+        state: Arc<Mutex<AuthorityState>>,
+        runtime: tokio::runtime::Runtime,
+        tree: PublishedTree,
+        paths: Paths,
+    ) -> Self {
+        let metrics = crate::ClientMetrics::new(&mut Entropy(35));
+        metrics.watch_mount(crate::MountFacts::new(
+            Arc::new(Time(state.clone())),
+            None,
+            1,
+        ));
+        Self::attached_with_metrics(ready, state, runtime, tree, paths, metrics)
+    }
+
+    /// Attaches the engine with the supplied metrics, which may have no mount facts.
+    fn attached_with_metrics(
         mut ready: crate::WritableReadiness<Authority, OverlayDisk>,
         state: Arc<Mutex<AuthorityState>>,
         runtime: tokio::runtime::Runtime,
         tree: PublishedTree,
         paths: Paths,
+        metrics: crate::ClientMetrics,
     ) -> Self {
         let remote = Arc::new(Authority::new(&tree, &state).with_publication());
         let content = Arc::new(
@@ -361,12 +379,6 @@ impl EngineMount {
                 .sync_content(remote.clone())
                 .unwrap(),
         );
-        let metrics = crate::ClientMetrics::new(&mut Entropy(35));
-        metrics.watch_mount(crate::MountFacts::new(
-            Arc::new(Time(state.clone())),
-            None,
-            1,
-        ));
         let engine = runtime
             .block_on(ready.backend_for_test().attach_sync_with_runtime(
                 remote,

@@ -1326,6 +1326,11 @@ impl<P: OverlayIo> OverlayStore<P> {
             .fold(0u64, |a, s| a.saturating_add(160 + s.size));
     }
 
+    /// The work retained against the installed base.
+    pub(crate) fn unpublished_work(&self) -> crate::mount_facts::UnpublishedWork {
+        self.namespace.unpublished_work()
+    }
+
     fn refresh_commit_requested(&mut self) {
         let projected_seal = self
             .summary
@@ -1739,8 +1744,9 @@ impl<P: OverlayIo> OverlayStore<P> {
     /// reopen can declare a smaller cap. Neither undoes recorded work. The
     /// overlay stays readable, every admission keeps refusing `NoSpace`, and a
     /// commit is requested so a landing can retire stages.
-    /// Unlike an admission, it records no failed operation: an observation
-    /// answers above the cap as often as it is asked.
+    /// Unlike an admission, it records no failed operation for work above the cap:
+    /// an observation answers that as often as it is asked. A measurement that
+    /// fails is still reported.
     fn settle_summary(&mut self) -> Result<(), OverlayError> {
         let result = (|| {
             let (length, completion) = {

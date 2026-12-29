@@ -751,6 +751,45 @@ async fn control_question_takes_only_the_answer_of_its_mount() {
     }
 }
 
+/// Publication facts require a writable greeting. Both modes accept old replies.
+#[tokio::test]
+async fn control_question_requires_a_writable_mount_for_publication_status() {
+    use super::super::testkit::{ScriptedStream, frame};
+    for read_only in [true, false] {
+        for extended in [true, false] {
+            let mut hello = hello();
+            if read_only {
+                hello.mode = Mode::ReadOnly;
+            }
+            let mut status = mount_status();
+            status.version = Some(1);
+            status.publication =
+                extended.then(granary_core::mount_control::PublicationStatus::default);
+            let bytes = [
+                frame(&Message::Hello(hello.clone())),
+                frame(&Message::Status(Box::new(status))),
+            ]
+            .concat();
+            let (stream, _) = ScriptedStream::new(bytes);
+            let reply = question(
+                stream,
+                hello.key,
+                MARK,
+                0,
+                0,
+                TokioSyncRuntime.now() + HANDSHAKE_BOUND,
+                &TokioSyncRuntime,
+            )
+            .await;
+            if read_only && extended {
+                assert!(reply.is_err());
+            } else {
+                assert!(matches!(reply, Ok(Reply::Status(mode, _)) if mode == hello.mode));
+            }
+        }
+    }
+}
+
 /// Both steps have one limit together: a late greeting leaves only the rest of it
 /// for the answer.
 #[tokio::test(start_paused = true)]

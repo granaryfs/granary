@@ -121,16 +121,37 @@ impl MountStatus {
                     .filter(|cache| cache.path.len() <= wire::MAX_STATUS_CACHE),
                 unreachable_since: None,
                 read_failure: None,
+                publication: None,
             },
             facts,
         }
     }
 
+    /// Copies the live facts into a status answer without entering the mount backend.
     pub(super) fn now(&self, instance: wire::Instance) -> wire::Status {
         let mut status = self.fixed.clone();
         status.instance = instance;
         if let Some(facts) = &self.facts {
-            status.version = facts.served_version();
+            let publication = facts.publication_status();
+            status.version = publication.version;
+            let unpublished_unknown = publication.unpublished.is_none();
+            let work = publication.unpublished.unwrap_or_default();
+            let commits = publication.commits;
+            status.publication = (!unpublished_unknown
+                || commits != granary_client::CommitStatus::default())
+            .then(|| wire::PublicationStatus {
+                stalled_since: commits.stalled_since,
+                stopped: commits.stopped,
+                last_failure: commits.last_failure.map(|failure| wire::CommitFailure {
+                    code: commit_failure_code(failure.code),
+                    at: failure.at,
+                }),
+                unsettled: commits.publication_unsettled,
+                unpublished_files: work.file_count,
+                unpublished_bytes: work.bytes,
+                unpublished_changes: work.changes,
+                unpublished_unknown,
+            });
             status.unreachable_since = facts.unreachable_since();
             status.read_failure = facts.read_failure();
             if let Some(cache) = &mut status.cache {
@@ -138,6 +159,24 @@ impl MountStatus {
             }
         }
         status
+    }
+}
+
+/// Converts a mount sync failure to its nonzero Linux errno on the wire.
+fn commit_failure_code(error: granary_fuse::MountSyncError) -> u16 {
+    use granary_fuse::{MountError as M, MountSyncError as S};
+    match error {
+        S::Cancelled => 4,
+        S::Backend(M::Io | M::Corrupt | M::Unavailable) | S::ViewPending => 5,
+        S::InvalidHandle => 9,
+        S::Backend(M::PlanningExhausted) => 11,
+        S::Backend(M::Access) => 13,
+        S::InvalidRequest => 22,
+        S::Backend(M::NoSpace) => 28,
+        S::Backend(M::Closing) => 30,
+        S::Backend(M::Unreachable) => 110,
+        S::Backend(M::Stale) => 116,
+        S::Backend(M::Quota) => 122,
     }
 }
 

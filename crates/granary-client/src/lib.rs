@@ -140,7 +140,10 @@ pub(crate) mod lock;
 pub(crate) mod metrics;
 pub(crate) mod mount;
 mod mount_facts;
-pub use mount_facts::MountFacts;
+pub use mount_facts::{
+    CommitFailure, CommitStatus, CommitStopReason, MountFacts, MountPublicationStatus,
+    UnpublishedWork,
+};
 pub(crate) mod netid;
 pub(crate) mod observe;
 pub(crate) mod overlay_discard;

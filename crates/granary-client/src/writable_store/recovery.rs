@@ -533,6 +533,7 @@ impl<P: OverlayIo> WritableStore<P> {
             engine_attached: false,
             reference_repair: false,
             mount_pin: None,
+            mount_view_closed: false,
             commit_lane: None,
             commit_conflict: false,
             fenced_publication: None,

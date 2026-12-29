@@ -178,20 +178,7 @@ fn witness_proof_uses_operation_clock() {
 
 #[test]
 fn witness_proof_checks_inherited_read_length() {
-    let stage = Stage {
-        inode: 1,
-        path: None,
-        size: 3,
-        base: Some(GrainId::of(b"old")),
-        base_size: 3,
-        mark: None,
-        rollback: None,
-        checkpoint_boundary: None,
-        extents: BTreeMap::new(),
-        zeros: Vec::new(),
-        handles: 0,
-        captures: BTreeMap::new(),
-    };
+    let stage = Stage::new(1, None, 3, Some(GrainId::of(b"old")));
     let now = TokioSyncRuntime.now();
     let budget = ProofBudget {
         remaining: Cell::new(0),
@@ -239,24 +226,13 @@ fn overlapping_extents_block_the_witness_check() {
 fn torn_stage_witness_checks_checkpoint_gaps() {
     let base = GrainId::of(b"old-base");
     let checkpoint = GrainId::of(b"synced!!");
-    let stage = Stage {
-        inode: 1,
-        path: None,
-        size: 4,
-        base: Some(base),
-        base_size: 8,
-        mark: Some(codec::SyncedMark {
-            synced_size: 8,
-            content: checkpoint,
-            generation: 1,
-        }),
-        rollback: None,
-        checkpoint_boundary: None,
-        extents: BTreeMap::new(),
-        zeros: Vec::new(),
-        handles: 0,
-        captures: BTreeMap::new(),
-    };
+    let mut stage = Stage::new(1, None, 8, Some(base));
+    stage.size = 4;
+    stage.mark = Some(codec::SyncedMark {
+        synced_size: 8,
+        content: checkpoint,
+        generation: 1,
+    });
     let check = |witness: &[u8]| {
         stage_matches(
             &stage,

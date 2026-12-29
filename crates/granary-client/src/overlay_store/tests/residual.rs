@@ -179,6 +179,102 @@ fn namespace_rows(f: &Fixture) -> Vec<(Vec<Name>, Option<u64>, u64)> {
         .collect()
 }
 
+/// Compare the retained counters with the sizes of the affected names in the image.
+#[track_caller]
+fn assert_unpublished(f: &Fixture, edited: &[&str], changes: bool) {
+    let (file_count, bytes) = f
+        .overlay
+        .namespace
+        .entries
+        .values()
+        .filter(|entry| {
+            entry.path.len() == 1
+                && edited
+                    .iter()
+                    .any(|path| entry.path.first() == Some(&name(path)))
+        })
+        .fold((0, 0), |(count, bytes), entry| {
+            (count + 1, bytes + entry.size)
+        });
+    assert_eq!(file_count, edited.len() as u64, "the expected files exist");
+    assert_eq!(
+        f.overlay.unpublished_work(),
+        crate::mount_facts::UnpublishedWork {
+            file_count,
+            bytes,
+            changes
+        },
+        "{edited:?}"
+    );
+}
+
+#[test]
+fn unpublished_work_follows_mutations_and_replay() {
+    let mut f = with_files(&[("base", b"base")]);
+    let base = f
+        .overlay
+        .copy_up(&mut f.store, &f.owner, at("base"), &mut f.source)
+        .unwrap();
+    f.overlay.truncate(&mut f.store, &f.owner, base, 4).unwrap();
+    assert_unpublished(&f, &[], false);
+    ns(
+        &mut f,
+        Record::SetattrExec {
+            at: at("base"),
+            exec: true,
+        },
+    );
+    assert_unpublished(&f, &[], true);
+    let created = create_at(&mut f, at("new"), b"");
+    assert_unpublished(&f, &["new"], true);
+    f.write(base, b"b");
+    assert_unpublished(&f, &["base", "new"], true);
+    for size in [4, 8, 0] {
+        f.overlay
+            .truncate(&mut f.store, &f.owner, base, size)
+            .unwrap();
+        assert_unpublished(&f, &["base", "new"], true);
+    }
+    ns(
+        &mut f,
+        Record::Move {
+            from: at("base"),
+            to: at("moved"),
+        },
+    );
+    assert_unpublished(&f, &["moved", "new"], true);
+    ns(
+        &mut f,
+        Record::Replace {
+            from: at("new"),
+            to: at("moved"),
+        },
+    );
+    assert_unpublished(&f, &["moved"], true);
+    hold(&mut f, &[name("moved")]);
+    unlink(&mut f, "moved", created);
+    assert_unpublished(&f, &[], true);
+    f.write(created, b"still open");
+    assert_unpublished(&f, &[], true);
+    let kept = create_at(&mut f, at("kept"), b"keep these bytes");
+    f.reopen_after_kill(kept).unwrap();
+    assert_unpublished(&f, &["kept"], true);
+}
+
+/// A payload rollback to the published base leaves no pending work after replay.
+#[test]
+fn unpublished_work_clears_after_rolling_back_to_the_base() {
+    let mut f = with_files(&[("base", b"base")]);
+    let stage = f
+        .overlay
+        .copy_up(&mut f.store, &f.owner, at("base"), &mut f.source)
+        .unwrap();
+    f.write(stage, b"new");
+    assert_unpublished(&f, &["base"], true);
+    Step::Rollback.apply(&mut f, stage, &mut 0);
+    assert_unpublished(&f, &[], false);
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Op {
     Write(u64, &'static [u8]),
@@ -352,6 +448,7 @@ fn a_selected_file_retires_its_prefix_or_keeps_only_its_later_writes() {
             write_model(&mut want, 0, b"late");
         }
         let retired = install(&mut f, boundary).unwrap();
+        assert_unpublished(&f, if held { &["x", "y"] } else { &["y"] }, true);
         let records = journal_records(&f);
         let rebinds: Vec<_> = records
             .iter()

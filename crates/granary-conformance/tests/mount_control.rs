@@ -6,6 +6,11 @@
 use granary_core::{hash::GrainId, mount_control::*};
 use proptest::prelude::*;
 
+/// Builds legal legacy, read-only and writable control bodies for round-trip checks.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the full fixtures pin the wire fields together"
+)]
 fn messages(instance: Instance, key: MountKey, seq: u64, elapsed_ms: u64) -> Vec<Message> {
     let mut messages = vec![
         Message::Hello(Hello {
@@ -80,6 +85,7 @@ fn messages(instance: Instance, key: MountKey, seq: u64, elapsed_ms: u64) -> Vec
         cache: None,
         unreachable_since: None,
         read_failure: None,
+        publication: None,
     };
     let full = Status {
         volume: "example.com/tools".to_owned(),
@@ -99,7 +105,27 @@ fn messages(instance: Instance, key: MountKey, seq: u64, elapsed_ms: u64) -> Vec
         }),
         ..quiet.clone()
     };
-    messages.extend([quiet, full].map(|status| Message::Status(Box::new(status))));
+    let writable = Status {
+        publication: Some(PublicationStatus {
+            stalled_since: Some(elapsed_ms.cast_signed()),
+            stopped: Some(match seq % 3 {
+                0 => CommitStopReason::OwnershipRefused,
+                1 => CommitStopReason::StoreFailed,
+                _ => CommitStopReason::ViewClosed,
+            }),
+            last_failure: Some(CommitFailure {
+                code: 13,
+                at: seq.cast_signed(),
+            }),
+            unsettled: elapsed_ms.is_multiple_of(2),
+            unpublished_files: seq,
+            unpublished_bytes: elapsed_ms,
+            unpublished_changes: true,
+            unpublished_unknown: false,
+        }),
+        ..full.clone()
+    };
+    messages.extend([quiet, full, writable].map(|status| Message::Status(Box::new(status))));
     messages
 }
 /// A status with every text and list at its limit.
@@ -122,6 +148,7 @@ fn largest_status() -> Status {
             code: ReadFailureCode::Server,
             at: i64::MAX,
         }),
+        publication: None,
     }
 }
 fn key() -> MountKey {
@@ -209,7 +236,38 @@ fn mount_control_vectors() {
         cases += 1;
     }
     assert_eq!(cases, expected.len());
-    assert_eq!(cases, 30);
+    assert_eq!(cases, 31);
+}
+
+/// In-memory validation checks the same publication invariants as decoding.
+#[test]
+fn publication_status_validation_matches_the_codec() {
+    for publication in [
+        PublicationStatus {
+            unpublished_bytes: 5,
+            ..PublicationStatus::default()
+        },
+        PublicationStatus {
+            unpublished_files: 1,
+            ..PublicationStatus::default()
+        },
+        PublicationStatus {
+            unpublished_unknown: true,
+            unpublished_changes: true,
+            ..PublicationStatus::default()
+        },
+        PublicationStatus {
+            last_failure: Some(CommitFailure { code: 0, at: 0 }),
+            ..PublicationStatus::default()
+        },
+    ] {
+        let status = Status {
+            publication: Some(publication),
+            ..largest_status()
+        };
+        assert!(status.validate().is_err(), "{publication:?}");
+        assert!(encode(&Message::Status(Box::new(status))).is_err());
+    }
 }
 
 /// Pin wire refusals and check writable modes independently of the encoder's decode.
@@ -229,7 +287,7 @@ fn mount_control_reject_vectors() {
         assert_eq!(decode(&malformed).unwrap_err().to_string(), reason);
         cases += 1;
     }
-    assert_eq!(cases, 25);
+    assert_eq!(cases, 32);
     assert_eq!(
         (MAX_BODY, MAX_STORE_PATH, VERSION, MAGIC),
         (8192, 4096, 1, *b"GRNUMCTL")
@@ -473,6 +531,27 @@ fn mount_control_status_limits() {
     assert_eq!(bytes.len(), 7_095);
     assert!(bytes.len() <= MAX_BODY);
 
+    let extended = Message::Status(Box::new(Status {
+        publication: Some(PublicationStatus {
+            stalled_since: Some(i64::MIN),
+            stopped: Some(CommitStopReason::ViewClosed),
+            last_failure: Some(CommitFailure {
+                code: 116,
+                at: i64::MAX,
+            }),
+            unsettled: true,
+            unpublished_files: u64::MAX,
+            unpublished_bytes: u64::MAX,
+            unpublished_changes: true,
+            unpublished_unknown: false,
+        }),
+        ..largest.clone()
+    }));
+    let bytes = encode(&extended).unwrap();
+    assert_eq!(bytes.len(), 7_133);
+    assert!(bytes.len() <= MAX_BODY);
+    assert_eq!(decode(&bytes), Ok(extended));
+
     let cache = |path: Vec<u8>| {
         Some(CacheStatus {
             path,
@@ -608,7 +687,7 @@ fn mount_control_rejects_and_properties() {
     for (offset, byte, reason) in [
         (0, 0, "bad mount control magic"),
         (9, 2, "unknown mount control version 2"),
-        (10, 8, "invalid mount control kind"),
+        (10, 9, "invalid mount control kind"),
     ] {
         let mut malformed = encode(&values[2]).unwrap();
         malformed[offset] = byte;
@@ -666,7 +745,7 @@ proptest! {
             prop_assert_eq!(encode(&decode(&bytes).unwrap()).unwrap(),bytes);
             cases+=1;
         }
-        prop_assert_eq!(cases,24);
+        prop_assert_eq!(cases,25);
     }
     #[test]
     fn mount_control_raw_paths_and_residue(instance in any::<[u8;16]>(),bound_seconds in 1..=3600_u32,store in prop::collection::vec(1..=255_u8,1..=4096),elapsed_ms in any::<u64>(),files in any::<u64>(),bytes in any::<u64>(),operations in any::<u64>()) {
