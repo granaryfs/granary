@@ -15,12 +15,12 @@ use crate::sheaf::take_id;
 
 pub use super::{ListDecodeError, ListEncodeError};
 use super::{MAX_HEIGHT, take_rows};
-const MAX_ROWS: usize = 2_048;
+pub(super) const MAX_ROWS: usize = 2_048;
 const MAX_PIECE_LENGTH: usize = 2_097_152;
 const MAX_PIECE_BYTES: usize = HEADER_LEN + MAX_PIECE_LENGTH;
 const PART_HEADER_LEN: usize = size_of::<u8>() + 3 * size_of::<u64>();
 const ROW_LEN: usize = GRAIN_ID_BINARY_LEN + 2 * size_of::<u64>();
-const MAX_PART_BYTES: usize = HEADER_LEN + PART_HEADER_LEN + MAX_ROWS * ROW_LEN;
+pub(super) const MAX_PART_BYTES: usize = HEADER_LEN + PART_HEADER_LEN + MAX_ROWS * ROW_LEN;
 
 const _: () = assert!(crate::thresh::MAX_GRAIN <= MAX_PIECE_LENGTH);
 
@@ -178,12 +178,54 @@ impl FileContent {
     }
 }
 
+impl FileRow {
+    /// Compares piece IDs and refuses conflicting lengths for the same piece.
+    pub(super) fn same_piece(self, other: Self) -> Result<bool, ListEncodeError> {
+        if self.id == other.id && self.length != other.length {
+            return Err(ListEncodeError::ConflictingLengths);
+        }
+        Ok(self.id == other.id)
+    }
+
+    /// Checks the piece length and that the run represents an occurrence.
+    pub(super) fn validate(self) -> Result<(), ListEncodeError> {
+        validate_piece_length(self.length)?;
+        if self.repeat_count == 0 {
+            return Err(ListEncodeError::ZeroRepeats);
+        }
+        Ok(())
+    }
+
+    /// Computes the counts of a validated run without wrapping.
+    pub(super) fn checked_totals(self) -> Result<FileTotals, ListEncodeError> {
+        Ok(FileTotals {
+            byte_count: self
+                .length
+                .checked_mul(self.repeat_count)
+                .ok_or(ListEncodeError::TotalsOverflow)?,
+            piece_count: self.repeat_count,
+        })
+    }
+
+    /// Emits the exact leaf row in part and cut-hash wire order.
+    pub(super) fn write(self, write: &mut impl FnMut(&[u8])) {
+        write(&self.id.to_bytes());
+        write(&self.length.to_be_bytes());
+        write(&self.repeat_count.to_be_bytes());
+    }
+}
+
 impl FilePart {
     /// Encodes a locally valid file part.
     ///
     /// # Errors
     /// Refuses invalid heights, row counts, runs and totals, or failed allocation.
     pub fn encode(&self) -> Result<Vec<u8>, ListEncodeError> {
+        self.encode_with_totals().map(|(bytes, _)| bytes)
+    }
+
+    /// Encodes a part and returns the validated totals written in its header.
+    pub(super) fn encode_with_totals(&self) -> Result<(Vec<u8>, FileTotals), ListEncodeError> {
         let (height, count) = match self {
             Self::Leaf(rows) => (0, rows.len()),
             Self::Upper { height, rows } if *height != 0 => (*height, rows.len()),
@@ -216,9 +258,7 @@ impl FilePart {
         match self {
             Self::Leaf(rows) => {
                 for row in rows {
-                    out.extend_from_slice(&row.id.to_bytes());
-                    out.extend_from_slice(&row.length.to_be_bytes());
-                    out.extend_from_slice(&row.repeat_count.to_be_bytes());
+                    row.write(&mut |bytes| out.extend_from_slice(bytes));
                 }
             }
             Self::Upper { rows, .. } => {
@@ -228,7 +268,7 @@ impl FilePart {
                 }
             }
         }
-        Ok(out)
+        Ok((out, totals))
     }
 
     /// Decodes one complete file part and checks its local invariants.
@@ -297,25 +337,13 @@ impl FilePart {
             Self::Leaf(rows) => {
                 let mut previous: Option<&FileRow> = None;
                 for row in rows {
-                    validate_piece_length(row.length)?;
-                    if row.repeat_count == 0 {
-                        return Err(ListEncodeError::ZeroRepeats);
+                    row.validate()?;
+                    if let Some(previous) = previous
+                        && previous.same_piece(*row)?
+                    {
+                        return Err(ListEncodeError::UnmergedRows);
                     }
-                    if let Some(previous) = previous.filter(|previous| previous.id == row.id) {
-                        return Err(if previous.length == row.length {
-                            ListEncodeError::UnmergedRows
-                        } else {
-                            ListEncodeError::ConflictingLengths
-                        });
-                    }
-                    let byte_count = row
-                        .length
-                        .checked_mul(row.repeat_count)
-                        .ok_or(ListEncodeError::TotalsOverflow)?;
-                    totals = totals.checked_add(FileTotals {
-                        byte_count,
-                        piece_count: row.repeat_count,
-                    })?;
+                    totals = totals.checked_add(row.checked_totals()?)?;
                     previous = Some(row);
                 }
             }
