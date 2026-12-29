@@ -2286,7 +2286,7 @@ fn check_status_commit(commit: StatusCommit) {
 
     eprint!("{STATUS_SETTLED}");
     assert!(matches!(
-        session.event(true).unwrap(),
+        session.event(false).unwrap(),
         Event::Key(Key::Escape)
     ));
     assert_eq!(
