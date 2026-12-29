@@ -659,6 +659,11 @@ impl RecoverRunError {
             Self::Command(RecoveryCommandError::JournalBlocked { reason }) => {
                 terminal::recovery_remedy(error_text, Some(reason))
             }
+            Self::Command(RecoveryCommandError::Coordination(CoordinationError::Recovery(
+                granary_client::RecoveryError::Preparation(
+                    granary_client::PublishError::LocalObjectChanged { .. },
+                ),
+            ))) => Some((error_text.to_owned(), true)),
             Self::Command(RecoveryCommandError::Coordination(error)) => {
                 terminal::coordination_remedy(error, None)
             }

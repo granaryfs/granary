@@ -69,6 +69,20 @@ When `gran publish` creates a signing key, it now shows the public key with the
 `generated publishing key` line must expect the prefix and must not add it
 again. See [Connection cards for readers](operating-the-server.md#connection-cards-for-readers).
 
+`gran publish` packs one bin at a time for direct and authority-backed publication,
+including when a saved publication needs to be packed again. So does `gran recover`
+when it prepares a replacement for a retained publication or rebases a selected
+prepared root. Writable-mount sync and
+recovery that finishes the writable journal through the sync engine keep all compressed
+objects until upload.
+
+Bin-by-bin packing reads the new data once to check it and compute an upper bound on
+the number of bins in the new table, then again to pack it. If the upper bound exceeds
+the table limit or the readers refuse it, one more read and compression pass gives the
+exact bin count. The table limit is checked against that count before the readers see it.
+If a later read finds that a local object is gone or damaged, the message names it and
+this attempt publishes no version.
+
 `gran status` shows what the mounts of this machine are doing, also when one hangs or its
 process was killed, and names the next command. With `--json` and its exit code it can feed
 a monitoring system. Mounts of an earlier version are shown as unknown. See

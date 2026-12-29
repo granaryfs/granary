@@ -4329,6 +4329,7 @@ impl crate::MountMetrics for Remote {
     }
 }
 impl crate::WritableAuthority for Remote {
+    /// Shares the fixture's remote data and bin upload controls with recovery.
     fn read_facade(&self) -> Self {
         Self {
             offline: AtomicBool::new(self.offline.load(Ordering::Relaxed)),
@@ -4353,15 +4354,15 @@ impl crate::WritableAuthority for Remote {
             hold_first: self.hold_first.clone(),
             unknown: self.unknown.clone(),
             backend_once: AtomicBool::new(false),
-            hold_upload: AtomicBool::new(false),
+            hold_upload: self.hold_upload.clone(),
             hold_meta: AtomicBool::new(false),
             panic_register: AtomicBool::new(false),
             panic_status: AtomicBool::new(false),
             fail_status: AtomicBool::new(false),
             entered: self.entered.clone(),
             release: self.release.clone(),
-            upload_entered: Notify::new(),
-            upload_release: Notify::new(),
+            upload_entered: self.upload_entered.clone(),
+            upload_release: self.upload_release.clone(),
             attempts: self.attempts.clone(),
             published: self.published.clone(),
             publication_plan: self.publication_plan.clone(),

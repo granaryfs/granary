@@ -190,7 +190,7 @@ pub(super) fn selection(prepared: &[u8]) -> (Scratch, crate::SelectedRecovery, A
 
 /// A fresh store that took over `WRITER`'s row registering `prepared`,
 /// granted, with the authority that granted it.
-fn granted(prepared: &[u8]) -> (Scratch, SimIo, WritableStore<SimIo>, Authority) {
+pub(super) fn granted(prepared: &[u8]) -> (Scratch, SimIo, WritableStore<SimIo>, Authority) {
     let (scratch, io, mut client, request, mut authority) = selected(prepared);
     client.dispatch(&request, &Tick(10)).unwrap();
     let answer = authority.send(&request);

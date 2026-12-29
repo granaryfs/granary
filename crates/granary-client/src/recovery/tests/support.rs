@@ -76,6 +76,8 @@ pub(crate) struct Remote {
     pub(super) range_overdeclared: bool,
     /// How long each root probe takes.
     pub(super) probe_time: Duration,
+    /// The bin upload, counted from the first one, that never ends.
+    pub(super) hang_bin_upload: Option<usize>,
 }
 pub(super) enum Plan {
     Reply(PublishResponse),
@@ -101,6 +103,8 @@ pub(super) struct Journal {
     pub(super) poisoned: bool,
     pub(super) reads: Mutex<BTreeMap<GrainId, usize>>,
     pub(super) read_fault: Option<(GrainId, ReadFault)>,
+    /// An object that is gone once this remote had so many bin uploads.
+    pub(super) lost_after: Option<(GrainId, usize, Arc<Mutex<Remote>>)>,
     pub(super) recovered: Option<crate::RecoveredObjects>,
     /// The saved history point; `None` keeps none.
     pub(super) history: Option<SavedPoint>,
@@ -125,6 +129,7 @@ impl Journal {
             poisoned: false,
             reads: Mutex::new(BTreeMap::new()),
             read_fault: None,
+            lost_after: None,
             recovered: None,
             history: None,
             history_saves: Vec::new(),
@@ -137,17 +142,26 @@ impl Journal {
         id
     }
     pub(super) fn tree(&mut self) -> GrainId {
-        let body = b"frozen grain".to_vec();
-        let id = self.put(body.clone());
+        self.tree_of([b"frozen grain".to_vec()])
+    }
+    /// A folder with one file of these pieces.
+    pub(super) fn tree_of(&mut self, pieces: impl IntoIterator<Item = Vec<u8>>) -> GrainId {
+        let pieces: Vec<_> = pieces
+            .into_iter()
+            .map(|bytes| manifest::GrainRef {
+                unpacked_len: u32::try_from(bytes.len()).unwrap(),
+                id: self.put(bytes),
+            })
+            .collect();
         let bytes = manifest::encode_dir_leaf(&[manifest::DirEntry {
             name: manifest::Name::new(b"file".to_vec()).unwrap(),
             kind: manifest::EntryKind::File {
                 exec: false,
-                size: body.len() as u64,
-                grains: manifest::FileGrains::Inline(vec![manifest::GrainRef {
-                    id,
-                    unpacked_len: u32::try_from(body.len()).unwrap(),
-                }]),
+                size: pieces
+                    .iter()
+                    .map(|piece| u64::from(piece.unpacked_len))
+                    .sum(),
+                grains: manifest::FileGrains::Inline(pieces),
             },
         }])
         .unwrap();
@@ -180,6 +194,12 @@ impl GrainSource for Journal {
                     Err(GrainSourceError::Backend("injected read failure".into()))
                 }
             };
+        }
+        if let Some((lost, uploads, remote)) = &self.lost_after
+            && id == lost
+            && remote.lock().unwrap().bin_uploads >= *uploads
+        {
+            return Err(GrainSourceError::Missing(*id));
         }
         let bytes = self.objects.get(id).ok_or(GrainSourceError::Missing(*id))?;
         if GrainId::of(bytes) != *id {
@@ -315,9 +335,14 @@ impl RootStore for Transport {
 }
 impl BinStore for Transport {
     async fn put_bin(&self, delay: &[u8; 32], b: Vec<u8>) -> Result<bool, RootStoreError> {
-        let mut r = self.remote.lock().unwrap();
-        r.bin_uploads += 1;
-        Ok(r.bins.insert(*delay, b).is_none())
+        {
+            let mut r = self.remote.lock().unwrap();
+            r.bin_uploads += 1;
+            if r.hang_bin_upload != Some(r.bin_uploads) {
+                return Ok(r.bins.insert(*delay, b).is_none());
+            }
+        }
+        std::future::pending().await
     }
     async fn put_meta(&self, _v: &str, id: &GrainId, b: Vec<u8>) -> Result<bool, RootStoreError> {
         let mut remote = self.remote.lock().unwrap();

@@ -173,6 +173,7 @@ fn two_reinitialisations_keep_a_and_b_when_a_lands_late() {
 }
 
 mod admission;
+mod cut_off;
 mod frozen;
 mod history_point;
 mod lost;

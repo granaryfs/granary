@@ -902,6 +902,7 @@ pub(super) fn result(
         response,
         diagnostic,
         overtaken_by: None,
+        lost_object: None,
     }
 }
 /// Whether the active candidate of a whole-tree publication has another parent
@@ -2010,12 +2011,21 @@ async fn drive<T: AuthorityTransport, J: PublicationJournal>(
                 ) if lost_store => return Err(error),
                 Err(error @ RecoveryError::Journal(_)) if attempts.is_some() => return Err(error),
                 Err(e) => {
-                    return Ok(result(
-                        record,
-                        PublicationOutcome::Unresolved,
-                        response,
-                        Some(e.to_string()),
-                    ));
+                    let lost_object = match &e {
+                        RecoveryError::Preparation(crate::PublishError::LocalObjectChanged {
+                            id,
+                        }) => Some(*id),
+                        _ => None,
+                    };
+                    return Ok(PublicationResult {
+                        lost_object,
+                        ..result(
+                            record,
+                            PublicationOutcome::Unresolved,
+                            response,
+                            Some(e.to_string()),
+                        )
+                    });
                 }
             };
             let number = record.next_rebase_candidate_number()?;

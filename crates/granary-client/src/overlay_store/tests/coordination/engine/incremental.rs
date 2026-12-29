@@ -176,7 +176,7 @@ fn damage_commit_grain(fixture: &Fixture, data: GrainId, corrupt: bool) {
     if corrupt {
         super::super::local_content::corrupt_object(&fixture._scratch, data);
     } else {
-        super::super::local_content::remove_object(&fixture._scratch, data);
+        super::super::local_content::remove_object(&fixture._scratch, data).unwrap();
     }
 }
 

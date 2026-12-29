@@ -77,7 +77,7 @@ fn selected_anchor_loss_does_not_hide_other_stage_damage() {
             let Fixture {
                 _scratch: scratch, ..
             } = &f;
-            remove_object(scratch, grain);
+            remove_object(scratch, grain).unwrap();
             let error = selected_content_error(&mut f);
             let expected = if damaged {
                 ContentDamaged
@@ -330,7 +330,7 @@ fn selected_history_damage_survives_a_missing_checkpoint() {
         let Fixture {
             _scratch: scratch, ..
         } = &f;
-        remove_object(scratch, grain);
+        remove_object(scratch, grain).unwrap();
         assert!(matches!(
             selected_content_error(&mut f),
             OverlayError::SelectedProof(ContentMissing)
@@ -342,7 +342,7 @@ fn selected_history_damage_survives_a_missing_checkpoint() {
         let Fixture {
             _scratch: scratch, ..
         } = &f;
-        remove_object(scratch, grain);
+        remove_object(scratch, grain).unwrap();
         let before = f.io.tree();
         let result = super::super::rollback::reopen_with_selection(
             &mut f,
@@ -427,6 +427,7 @@ fn assert_lifecycle_cache_loss(
     );
 }
 
+/// Checks that journal replay discards warmed verified ranges.
 fn warm_replay(local: bool) {
     let mut cases = 0;
     for corrupt in [false, true] {
@@ -436,7 +437,7 @@ fn warm_replay(local: bool) {
         if corrupt {
             corrupt_object(&scratch, data);
         } else {
-            remove_object(&scratch, data);
+            remove_object(&scratch, data).unwrap();
         }
         let mut h = header();
         h.writer = client.writer_uuid();
@@ -468,6 +469,7 @@ fn mediated_warm_local_replay_discards_verified_ranges() {
     warm_replay(true);
 }
 
+/// Checks that replacing a commit discards warmed verified ranges.
 fn warm_replacement(landed: bool) {
     let mut cases = 0;
     for corrupt in [false, true] {
@@ -505,7 +507,7 @@ fn warm_replacement(landed: bool) {
         if corrupt {
             corrupt_object(&scratch, data);
         } else {
-            remove_object(&scratch, data);
+            remove_object(&scratch, data).unwrap();
         }
         assert_lifecycle_cache_loss(&mut client, &entry, generation, corrupt);
         cases += 1;
@@ -1732,7 +1734,7 @@ fn mediated_verified_range_eviction_refuses_missing_and_corrupt_disk_bytes() {
         if corrupt {
             corrupt_object(&scratch, data);
         } else {
-            remove_object(&scratch, data);
+            remove_object(&scratch, data).unwrap();
         }
         let (resident, resident_work) =
             crate::overlay_store::local_content::measure_local_reads(|| {
@@ -1770,13 +1772,13 @@ fn mediated_verified_range_eviction_refuses_missing_and_corrupt_disk_bytes() {
     );
 }
 
+/// Unlinks the named object in test scratch and returns the filesystem result.
 #[expect(
     clippy::disallowed_methods,
     reason = "remove only an immutable CAS leaf in exclusively owned scratch to exercise checked cache misses"
 )]
-pub(super) fn remove_object(scratch: &Scratch, id: GrainId) {
-    let digest = id.digest_hex();
-    std::fs::remove_file(scratch.0.join("objects").join(&digest[..2]).join(digest)).unwrap();
+pub(super) fn remove_object(scratch: &Scratch, id: GrainId) -> std::io::Result<()> {
+    std::fs::remove_file(crate::cache::object_path(&scratch.0, &id))
 }
 
 #[test]

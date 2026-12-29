@@ -476,6 +476,10 @@ pub struct PublicationResult {
     pub diagnostic: Option<String>,
     /// What replaced the parent of this publication, if that stopped it.
     pub overtaken_by: Option<Overtaken>,
+    /// The object that was gone from the local store or damaged when it was
+    /// packed again, if that stopped the publication. See
+    /// [`PublishError::LocalObjectChanged`](crate::PublishError::LocalObjectChanged).
+    pub lost_object: Option<GrainId>,
 }
 /// The state of a volume whose newest version is no longer a publication's
 /// parent.
@@ -493,10 +497,14 @@ impl PublicationResult {
         )
     }
 
-    /// The refusal for a publication that recovery could not land: the
-    /// construction workspace if the merge exceeded it, otherwise
-    /// `RecoveryPublicationUnresolved`.
+    /// Reports a lost object or construction workspace exhaustion from
+    /// recovery, with `RecoveryPublicationUnresolved` for other outcomes.
     pub(crate) fn unresolved_error(&self) -> crate::CoordinationError {
+        if let Some(id) = self.lost_object {
+            return crate::CoordinationError::Recovery(RecoveryError::Preparation(
+                crate::PublishError::LocalObjectChanged { id },
+            ));
+        }
         // The refusal itself, or as the publication journal reports it. The
         // whole text is compared, because a remote's error text can end
         // with any words.
@@ -529,6 +537,7 @@ impl PublicationResult {
             uncertain,
             diagnostic,
             overtaken_by: None,
+            lost_object: None,
         }
     }
 }

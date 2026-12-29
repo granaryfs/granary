@@ -421,7 +421,12 @@ impl From<WritableStartError> for RecoveryCommandError {
 }
 impl From<RecoveryError> for RecoveryCommandError {
     fn from(error: RecoveryError) -> Self {
-        Self::Publication(error)
+        match error {
+            RecoveryError::Preparation(crate::PublishError::LocalObjectChanged { .. }) => {
+                Self::Coordination(CoordinationError::Recovery(error))
+            }
+            _ => Self::Publication(error),
+        }
     }
 }
 
@@ -1080,6 +1085,11 @@ impl<
                                     None,
                                 ),
                             )?;
+                            if let Ok(result) = &resumed
+                                && result.lost_object.is_some()
+                            {
+                                return Err(result.unresolved_error().into());
+                            }
                             // A failed merge can leave a proved refusal live.
                             // The retained record still has to prove non-landing.
                             let left_out = match &resumed {
@@ -1156,7 +1166,9 @@ impl<
                                 SelectedPublication::Driven(result)
                                     if !matches!(result.outcome, PublicationOutcome::Landed(_)) =>
                                 {
-                                    if let Some(error) = result.admission_error() {
+                                    if result.lost_object.is_none()
+                                        && let Some(error) = result.admission_error()
+                                    {
                                         return Err(error.into());
                                     }
                                     return Err(result.unresolved_error().into());

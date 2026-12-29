@@ -1471,7 +1471,8 @@ impl UploadRetry {
         }
     }
 
-    /// Starts measuring on the first PUT, after local preparation.
+    /// Starts measuring on the first PUT of an object, after its local
+    /// preparation.
     fn started(&self) {
         self.state
             .lock()
@@ -1480,12 +1481,13 @@ impl UploadRetry {
             .get_or_insert_with(|| TokioSyncRuntime.now());
     }
 
-    /// Renews the budget on either a new or an already stored object.
+    /// Renews the budget on either a new or an already stored object. It counts
+    /// again from the next PUT, so that packing the next bin takes none of it.
     fn stored(&self) {
         self.state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .progress_at = Some(TokioSyncRuntime.now());
+            .progress_at = None;
     }
 
     /// Returns the time without progress recorded when waiting stopped the upload.

@@ -2630,16 +2630,18 @@ where
                     self.wall.now(),
                     Policy::default(),
                     |error| budget.publication_error(error),
-                    crate::publish::uploads::UploadContext {
-                        access: upload_serial
-                            .map(|_| &update as crate::publish::uploads::UploadAccess<'_>),
-                        progress: self.upload_progress.get().map(Box::as_ref),
-                        retry_small: self
-                            .reference_repair
-                            .get()
-                            .is_some_and(|repair| repair.budget.used()),
-                        check_put: self.upload_progress.get().map(|_| &check_put as _),
-                    },
+                    crate::publish::uploads::UploadMode::KeepAll(
+                        crate::publish::uploads::UploadContext {
+                            access: upload_serial
+                                .map(|_| &update as crate::publish::uploads::UploadAccess<'_>),
+                            progress: self.upload_progress.get().map(Box::as_ref),
+                            retry_small: self
+                                .reference_repair
+                                .get()
+                                .is_some_and(|repair| repair.budget.used()),
+                            check_put: self.upload_progress.get().map(|_| &check_put as _),
+                        },
+                    ),
                 )
                 .await
             } else {

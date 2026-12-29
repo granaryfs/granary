@@ -898,7 +898,7 @@ impl RebaseInput {
         self,
         remote: &impl granary_core::binstore::BinStore,
         local: &impl GrainSource,
-        uploads: publish::uploads::UploadContext<'_>,
+        uploads: publish::uploads::UploadMode<'_>,
     ) -> Result<AcceptedManifest, PublishError> {
         publish::accept_from_state(
             remote,
@@ -959,7 +959,7 @@ pub(super) async fn prepare<T: AuthorityTransport, J: PublicationJournal>(
                 .accept(
                     p.transport,
                     &*p.journal,
-                    publish::uploads::UploadContext::default(),
+                    publish::uploads::UploadMode::BinByBin,
                 )
                 .await?
         };

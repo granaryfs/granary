@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::WritableAuthority;
+use crate::overlay_store::tests::coordination::local_content::remove_object;
 use crate::overlay_test_support::current_thread_runtime;
 
 /// An exhausted publication whose verified landing is durable, but whose
@@ -751,27 +752,71 @@ fn explicit_recovery_refuses_a_persistently_short_extent_as_remote_integrity() {
     );
 }
 
+/// Leaves a no-op file recreation and preserves the journal's selection receipts.
+/// The fixture must have created stage 1 before this rewrites the journal.
+fn record_noop_recreation(io: &SimIo) {
+    published::settle_disk(io);
+    io.mutate_recovered("journal", |bytes| {
+        let mut records = vec![Record::RecreateFile {
+            at: None,
+            exec: false,
+            stage_id: 1,
+            anchor: None,
+        }];
+        let mut header = codec::scan_journal_with(bytes, |_, record| {
+            if matches!(record, Record::IntentRegistered { .. }) {
+                records.push(record.clone());
+            }
+        })
+        .unwrap()
+        .header;
+        header.next_stage_id = 2;
+        *bytes = codec::encode_journal(&header, &records).unwrap();
+    });
+}
+
+/// Finishes an ordinary owned journal through the writable-start path.
+fn finish_owned_journal(
+    runtime: &tokio::runtime::Runtime,
+    remote: &Arc<Remote>,
+    local: WritableStore<SimIo>,
+) -> Result<(WritableStore<SimIo>, bool), crate::WritableStartError> {
+    let key = selected::signer();
+    crate::writable_start::shared_finish::finish_bound_store(
+        crate::writable_start::shared_finish::FinishInputs {
+            reference_repair: crate::recovery::ReferenceRepairBudget::new(None),
+            remote: remote.clone(),
+            runtime,
+            key: &key,
+            spare: selected::signer(),
+            clock: remote.time.clone(),
+            metrics: crate::ClientMetrics::new(&mut Entropy(80)),
+            view_mode: crate::ViewMode::default(),
+            deadline: TokioSyncRuntime.now() + Duration::from_secs(30),
+            send_budget: None,
+            landing: None,
+            after_landing: || {},
+            keys: trusted(),
+            may_publish: true,
+            selection_transport: None,
+            local_proof: local.verify_local_selected(),
+            refuse: |error, _| crate::WritableStartError::Coordination(error),
+        },
+        local,
+        &mut Entropy(81),
+        &mut SeededRng::new(2),
+        |_, _, _, _| {},
+        || Ok(()),
+    )
+}
+
 #[test]
 fn ordinary_finish_refuses_an_unproved_same_writer_sibling() {
     let runtime = current_thread_runtime();
     let fixture = runtime.block_on(Fixture::new());
     fixture.create("local", b"older acknowledged bytes");
     runtime.block_on(authenticate_registration(&fixture));
-    published::settle_disk(&fixture.io);
-    fixture.io.mutate_recovered("journal", |bytes| {
-        let mut header = codec::scan_journal(bytes).unwrap().header;
-        header.next_stage_id = 2;
-        *bytes = codec::encode_journal(
-            &header,
-            &[Record::RecreateFile {
-                at: None,
-                exec: false,
-                stage_id: 1,
-                anchor: None,
-            }],
-        )
-        .unwrap();
-    });
+    record_noop_recreation(&fixture.io);
     let writer = fixture.store.lock().unwrap().writer_uuid();
     let landed = runtime.block_on(super::super::selected::one_file(
         &fixture.remote,
@@ -799,35 +844,9 @@ fn ordinary_finish_refuses_an_unproved_same_writer_sibling() {
     );
     let selected = local.snapshot().root.clone();
     let before = remote.authority.lock().unwrap().sends.len();
-    let key = SigningKey::from_seed(&[39; 32]).unwrap();
     let events = super::super::selected::Events::default();
     let _events = events.guard();
-    let result = crate::writable_start::shared_finish::finish_bound_store(
-        crate::writable_start::shared_finish::FinishInputs {
-            reference_repair: crate::recovery::ReferenceRepairBudget::new(None),
-            remote: remote.clone(),
-            runtime: &runtime,
-            key: &key,
-            spare: SigningKey::from_seed(&[39; 32]).unwrap(),
-            clock: remote.time.clone(),
-            metrics: crate::ClientMetrics::new(&mut Entropy(80)),
-            view_mode: crate::ViewMode::default(),
-            deadline: TokioSyncRuntime.now() + Duration::from_secs(10),
-            send_budget: None,
-            landing: None,
-            after_landing: || {},
-            keys: TrustedKeys::new([*key.public_key()]).unwrap(),
-            may_publish: true,
-            selection_transport: None,
-            local_proof: local.verify_local_selected(),
-            refuse: |error, _| crate::WritableStartError::Coordination(error),
-        },
-        local,
-        &mut Entropy(81),
-        &mut SeededRng::new(2),
-        |_, _, _, _| {},
-        || Ok(()),
-    );
+    let result = finish_owned_journal(&runtime, &remote, local);
     assert_eq!(
         (
             result.is_err(),
@@ -851,4 +870,254 @@ fn ordinary_finish_refuses_an_unproved_same_writer_sibling() {
     );
     drop(result);
     drop(start(&scratch, &io, 170));
+}
+
+/// Prepares a selection that needs two bins when merged onto a disjoint head.
+/// Installs that head after preparing the selection.
+async fn selection_requiring_two_bins(remote: &Remote, writer: [u8; 16]) -> (Vec<u8>, GrainId) {
+    let last = b"last local grain";
+    let files: Vec<_> = (b'a'..=b'i')
+        .map(|name| {
+            (
+                [name],
+                granary_core::testkit::fill(u64::from(name), 8 * 1024 * 1024),
+            )
+        })
+        .collect();
+    let mut entries: Vec<(&[u8], &[u8])> = files
+        .iter()
+        .map(|(name, body)| (name.as_slice(), body.as_slice()))
+        .collect();
+    entries.push((b"z", last));
+    let prepared = selected::files(remote, &entries, writer).await;
+    let foreign = selected::one_file(remote, b"other", b"foreign bytes", [77; 16]).await;
+    remote.published.lock().unwrap().insert(2, foreign);
+    (prepared, GrainId::of(last))
+}
+
+/// Attempts to remove a local grain, then releases the parked bin upload.
+fn lose_object_on_upload(
+    runtime: &tokio::runtime::Runtime,
+    remote: &Arc<Remote>,
+    scratch: &Arc<Scratch>,
+    id: GrainId,
+) -> impl Future<Output = Result<std::io::Result<()>, crate::SyncRuntimeError>> + use<> {
+    let _entered = runtime.enter();
+    remote.hold_upload.store(true, Ordering::Relaxed);
+    let remote = Arc::clone(remote);
+    let scratch = Arc::clone(scratch);
+    TokioSyncRuntime.spawn(async move {
+        remote.upload_entered.notified().await;
+        let removal = TokioSyncRuntime
+            .blocking(move || remove_object(&scratch, id))
+            .await;
+        remote.hold_upload.store(false, Ordering::Relaxed);
+        remote.upload_release.notify_one();
+        removal.expect("run the local object removal")
+    })
+}
+
+/// Checks the final diagnostic and the retained, unsent selection after the loss.
+#[track_caller]
+fn assert_lost_selection(
+    error: &CoordinationError,
+    local: &mut WritableStore<SimIo>,
+    remote: &Remote,
+    prepared: &[u8],
+    id: GrainId,
+) {
+    assert!(
+        matches!(
+            error,
+            CoordinationError::Recovery(crate::RecoveryError::Preparation(
+                crate::PublishError::LocalObjectChanged { id: lost }
+            )) if *lost == id
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "object {id} is gone from the local store or damaged. This run published no version, \
+             but may have stored some data. Restore the object before the next try"
+        )
+    );
+    let record = selected::retained(local).expect("keep the rebasing submission");
+    assert_eq!(
+        record.phase,
+        granary_core::retained_submission::Phase::Rebase
+    );
+    assert_eq!(record.frozen.initial_root, prepared);
+    assert!(matches!(
+        record.candidates.as_slice(),
+        [candidate] if candidate.root == prepared && candidate.evidence.started == 0
+    ));
+    assert_eq!(local.snapshot().root, prepared);
+    assert!(remote.publication_sends.lock().unwrap().is_empty());
+    assert!(matches!(
+        remote.authority.lock().unwrap().row,
+        Some(row) if row.state == (intent::ReceiptState::Live {
+            prepared_root_id: GrainId::of(prepared),
+        })
+    ));
+}
+
+/// Runs the same report-delivering recovery entry point as the CLI.
+fn recover_with_refusal_reports(
+    scratch: &Scratch,
+    io: &SimIo,
+    remote: &Remote,
+    runtime: &tokio::runtime::Runtime,
+    writer: [u8; 16],
+) -> Result<crate::RecoveryOutcome, crate::RecoveryCommandError> {
+    with_recovery_command(
+        scratch,
+        io,
+        remote,
+        runtime,
+        writer,
+        FaultControl::default(),
+        |command, key, mut entropy, rng| {
+            command
+                .run_with_refusal_reports(&remote.time, key, &mut entropy, rng, |reports, _| {
+                    (reports.len(), None)
+                })
+                .0
+        },
+    )
+}
+
+/// Standalone recovery returns the lost ID and keeps its rebasing submission.
+#[test]
+fn recovery_command_keeps_the_selection_after_an_object_is_lost() {
+    let runtime = current_thread_runtime();
+    let fx = runtime.block_on(Fixture::new());
+    let (prepared, id) =
+        runtime.block_on(selection_requiring_two_bins(&fx.remote, selected::WRITER));
+    let (scratch, io, local, authority) = selected::granted(&prepared);
+    let scratch = Arc::new(scratch);
+    drop(local);
+    io.crash();
+    *fx.remote.authority.lock().unwrap() = authority;
+    let loss = lose_object_on_upload(&runtime, &fx.remote, &scratch, id);
+
+    let result =
+        recover_with_refusal_reports(&scratch, &io, &fx.remote, &runtime, selected::WRITER);
+    assert!(
+        !fx.remote.hold_upload.load(Ordering::Relaxed),
+        "recovery did not reach the held bin upload: {result:?}"
+    );
+    runtime
+        .block_on(loss)
+        .unwrap()
+        .expect("remove the local object during upload");
+    let error = result.unwrap_err();
+    let crate::RecoveryCommandError::Coordination(error) = error else {
+        panic!("recovery replaced the lost-object reason: {error:?}");
+    };
+    assert_lost_selection(
+        &error,
+        &mut start(&scratch, &io, 170),
+        &fx.remote,
+        &prepared,
+        id,
+    );
+}
+
+/// Journal recovery returns the lost ID through the command before normalization.
+#[test]
+fn journal_finish_keeps_the_selection_after_an_object_is_lost() {
+    assert_journal_finish_preserves_lost_selection(true);
+}
+
+/// Writable startup returns the lost ID before normalizing the journal.
+#[test]
+fn writable_start_keeps_the_selection_after_an_object_is_lost() {
+    assert_journal_finish_preserves_lost_selection(false);
+}
+
+/// Checks either journal finish entry point against the same interrupted upload.
+#[track_caller]
+fn assert_journal_finish_preserves_lost_selection(standalone_recovery: bool) {
+    let runtime = current_thread_runtime();
+    let fixture = runtime.block_on(Fixture::new());
+    fixture.create("local", b"unreferenced staging");
+    let writer = fixture.store.lock().unwrap().writer_uuid();
+    let (prepared, id) = runtime.block_on(selection_requiring_two_bins(&fixture.remote, writer));
+    register_bytes(
+        &mut fixture.store.lock().unwrap(),
+        &fixture.remote,
+        &prepared,
+        fixture.remote.time.as_ref(),
+    );
+    record_noop_recreation(&fixture.io);
+    let (scratch, io, remote, local) = fixture.reload_carrier();
+    let scratch = Arc::new(scratch);
+    let mut local = open_owned_boundary(local, &io, &remote);
+    assert!(local.finish_normalization_required().unwrap());
+    assert!(local.selection_registration().unwrap().is_some());
+    let journal = io.recovered_bytes("journal").unwrap();
+    let loss = lose_object_on_upload(&runtime, &remote, &scratch, id);
+
+    let result = if standalone_recovery {
+        drop(local);
+        recover_with_refusal_reports(&scratch, &io, &remote, &runtime, writer)
+            .map(|_| ())
+            .map_err(|error| match error {
+                crate::RecoveryCommandError::Coordination(error) => error,
+                other => panic!("journal recovery replaced the lost-object reason: {other:?}"),
+            })
+    } else {
+        finish_owned_journal(&runtime, &remote, local)
+            .map(|_| ())
+            .map_err(|error| match error {
+                crate::WritableStartError::Coordination(error) => error,
+                other => panic!("writable start replaced the lost-object reason: {other:?}"),
+            })
+    };
+    assert!(
+        !remote.hold_upload.load(Ordering::Relaxed),
+        "journal finish did not reach the held bin upload: {result:?}"
+    );
+    runtime
+        .block_on(loss)
+        .unwrap()
+        .expect("remove the local object during upload");
+    let error = result.expect_err("journal finish must stop at the lost object");
+    assert_lost_selection(
+        &error,
+        &mut start(&scratch, &io, 170),
+        &remote,
+        &prepared,
+        id,
+    );
+    assert_eq!(
+        io.recovered_bytes("journal").as_deref(),
+        Some(journal.as_slice())
+    );
+}
+
+/// A failed unlink still resumes the parked bin upload.
+#[test]
+fn failed_object_removal_releases_the_upload() {
+    use std::task::{Context, Poll, Waker};
+
+    let runtime = current_thread_runtime();
+    let fixture = runtime.block_on(Fixture::new());
+    let scratch = Arc::new(Scratch::new());
+    let missing = GrainId::of(b"object absent from the local store");
+    let loss = lose_object_on_upload(&runtime, &fixture.remote, &scratch, missing);
+    let bytes = b"bin contents".to_vec();
+    let bin = GrainId::of(&bytes);
+    let mut upload = std::pin::pin!(fixture.remote.put_bin(bin.digest(), bytes));
+    let mut cx = Context::from_waker(Waker::noop());
+
+    assert!(upload.as_mut().poll(&mut cx).is_pending());
+    let removal = runtime.block_on(loss);
+    assert!(
+        matches!(upload.as_mut().poll(&mut cx), Poll::Ready(Ok(true))),
+        "the bin upload is still parked after the unlink failed"
+    );
+    let error = removal.unwrap().expect_err("the local object is absent");
+    assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
 }

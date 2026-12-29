@@ -77,7 +77,7 @@ fn finished_source_options() {
 }
 
 /// Records the current fixture arguments so retry messages carry the real inputs.
-fn record_words(args: &mut PublishArgs) {
+pub(super) fn record_words(args: &mut PublishArgs) {
     let mut words = PublishWords::default();
     for word in [
         args.store_dir.as_os_str().to_owned(),
@@ -177,16 +177,7 @@ fn assert_finished_refusal(
         (&parsed.store_dir, &parsed.source, &parsed.volume),
         (&args.store_dir, &args.source, &args.volume)
     );
-    assert_eq!(parsed.key_seed, args.key_seed);
-    assert_eq!(
-        parsed.configuration.certificate,
-        args.configuration.certificate
-    );
-    assert_eq!(parsed.configuration.key, args.configuration.key);
-    assert_eq!(
-        parsed.configuration.publishers.explicit_keys(),
-        args.configuration.publishers.explicit_keys(),
-    );
+    assert_publish_connection(&parsed, args);
     assert_eq!(scope(&parsed).unwrap(), scope(args).unwrap());
     assert!(!step.contains("generated key test material"));
     assert!(!report.json().contains("generated key test material"));
