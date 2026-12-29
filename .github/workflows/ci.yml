@@ -515,7 +515,7 @@ jobs:
       - run: ./scripts/check-licence-boundary.sh
   gates:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     permissions: { contents: read }
     steps:
       # `fetch-depth: 0` is LOAD-BEARING for check-citations.py. It verifies a
