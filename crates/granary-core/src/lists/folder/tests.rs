@@ -881,7 +881,7 @@ fn file_part_reports_file_allocation_and_known_other_kind() {
     );
     assert_eq!(
         ListEncodeError::AllocationFailed.to_string(),
-        "could not reserve space for file part bytes"
+        "could not reserve space for file list data"
     );
     assert_eq!(
         ListDecodeError::AllocationFailed.to_string(),

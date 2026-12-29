@@ -3,6 +3,8 @@
 
 //! Test-format list records and piece identities. No product caller uses them.
 
+pub mod build;
+mod cut;
 pub mod file;
 pub mod folder;
 
@@ -47,7 +49,7 @@ impl fmt::Display for ListEncodeError {
             Self::ConflictingLengths => "adjacent occurrences of a piece have conflicting lengths",
             Self::ChildTotals => "invalid file child totals",
             Self::TotalsOverflow => "file totals overflow",
-            Self::AllocationFailed => "could not reserve space for file part bytes",
+            Self::AllocationFailed => "could not reserve space for file list data",
             Self::Record(error) => return error.fmt(f),
             Self::Folder(error) => return error.fmt(f),
             Self::FolderChildTotals => "invalid folder child totals",
