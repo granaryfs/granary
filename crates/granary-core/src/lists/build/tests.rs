@@ -10,10 +10,10 @@ use crate::lists::file::hash_piece;
 
 const LEAF: &[u8] = include_bytes!("../../../fuzz/corpus/list_parts_decode/leaf-repeat");
 const UPPER: &[u8] = include_bytes!("../../../fuzz/corpus/list_parts_decode/upper-built");
-type Trace = Vec<(GrainId, Vec<u8>)>;
+pub(in crate::lists) type Trace = Vec<(GrainId, Vec<u8>)>;
 
 /// Forms a single one-byte occurrence using the plain-piece identity.
-fn row(byte: u8) -> FileRow {
+pub(in crate::lists) fn row(byte: u8) -> FileRow {
     FileRow {
         id: hash_piece(&[byte]).unwrap(),
         length: 1,
@@ -21,8 +21,23 @@ fn row(byte: u8) -> FileRow {
     }
 }
 
+/// Varies a row's repeat count until its raw-end decision matches.
+#[track_caller]
+pub(in crate::lists) fn with_raw(mut candidate: FileRow, raw: bool) -> FileRow {
+    candidate.repeat_count = (1..10_000)
+        .find(|&repeat_count| {
+            let probe = FileRow {
+                repeat_count,
+                ..candidate
+            };
+            file_raw_end(0, |hasher| probe.write(&mut |bytes| hasher.update(bytes))) == raw
+        })
+        .unwrap();
+    candidate
+}
+
 /// Gives the complete sink trace, in delivery order.
-fn build(rows: impl IntoIterator<Item = FileRow>) -> (FileContent, Trace) {
+pub(in crate::lists) fn build(rows: impl IntoIterator<Item = FileRow>) -> (FileContent, Trace) {
     let mut trace = Vec::new();
     let content = build_file(rows.into_iter().map(Ok), |id, bytes| {
         trace.push((id, bytes.to_vec()));

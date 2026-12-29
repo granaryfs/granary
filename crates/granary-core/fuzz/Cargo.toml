@@ -246,3 +246,10 @@ path = "fuzz_targets/list_parts_decode.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "list_walk"
+path = "fuzz_targets/list_walk.rs"
+test = false
+doc = false
+bench = false

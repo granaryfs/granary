@@ -5,8 +5,11 @@
 
 pub mod build;
 mod cut;
+mod fetch;
 pub mod file;
 pub mod folder;
+pub mod read;
+pub mod validate;
 
 use std::fmt;
 
