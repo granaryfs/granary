@@ -199,6 +199,7 @@ serde v1.0.230
 serde_core v1.0.230
 serde_derive v1.0.230 (proc-macro)
 serde_json v1.0.157
+serde_spanned v1.1.3
 serde_urlencoded v0.7.1
 sharded-slab v0.1.7
 shlex v1.3.0
@@ -228,9 +229,10 @@ tokio v1.53.3
 tokio-macros v2.7.2 (proc-macro)
 tokio-rustls v0.26.4
 tokio-util v0.7.19
-toml_datetime v1.1.1+spec-1.1.0
+toml v1.2.3+spec-1.1.0
+toml_datetime v1.1.3+spec-1.1.0
 toml_edit v0.25.13+spec-1.1.0
-toml_parser v1.1.3+spec-1.1.0
+toml_parser v1.1.7+spec-1.1.0
 tower v0.5.3
 tower-http v0.6.11
 tower-layer v0.3.3

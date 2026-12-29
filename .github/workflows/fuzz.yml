@@ -12,9 +12,9 @@ concurrency:
 jobs:
   fuzz:
     runs-on: ubuntu-24.04
-    # 17 targets at 420 seconds, 17 at 120 and three at 60 require
-    # 9,360 seconds of fuzzing. The store corpus-replay suite checks the
-    # sum plus a 20-minute build reserve: 9,360 + 1,200 = 10,560 < 10,860.
+    # 17 targets at 420 seconds, 17 at 120 and four at 60 require
+    # 9,420 seconds of fuzzing. The store corpus-replay suite checks the
+    # sum plus a 20-minute build reserve: 9,420 + 1,200 = 10,620 < 10,860.
     timeout-minutes: 181
     permissions: { contents: read }
     env:
@@ -101,6 +101,8 @@ jobs:
       - run: cd crates/granary-client && cargo fuzz run authority_validate --target x86_64-unknown-linux-gnu -- -max_total_time=420 -max_len=157
       # Public connection cards, including one byte beyond the raw input cap.
       - run: cd crates/granary-client && cargo fuzz run connection_card_decode --target x86_64-unknown-linux-gnu -- -max_total_time=120 -max_len=1786
+      # Settings TOML and binary-unit sizes, including one byte beyond the probe's limit.
+      - run: cd crates/granary-client && cargo fuzz run settings_decode --target x86_64-unknown-linux-gnu -- -max_total_time=60 -max_len=16385
       # The access list of a directory for a mount at boot, up to the most bytes that
       # Linux allows for one attribute.
       - run: cd crates/granary-client && cargo fuzz run access_list_decode --target x86_64-unknown-linux-gnu -- -max_total_time=60 -max_len=65536

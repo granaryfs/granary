@@ -1,0 +1,2 @@
+[server.volumes]
+'granary-fuzz-value-608' = 'probe'

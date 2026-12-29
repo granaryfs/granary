@@ -18,6 +18,8 @@ publish = false
 # Exact pins per dependency-policy rule 4. Add entries ONLY at the
 # milestone that uses them (cargo-shear flags unused workspace deps).
 rustls = "=0.23.46"
+toml = { version = "=1.2.3", default-features = false, features = ["parse"] }
+toml_parser = { version = "=1.1.7", default-features = false }  # tokens and grammar events for the settings structure check
 tracing = { version = "=0.1.44", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "=0.3.23", features = ["env-filter", "fmt", "json"] }
 blake3 = "=1.8.7"     # grain identity (spec §4); its named core-gate exceptions are in deny.core.toml

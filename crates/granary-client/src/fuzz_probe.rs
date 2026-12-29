@@ -174,3 +174,97 @@ pub const UPLOAD_PROGRESS_FUZZ_MAX_BYTES: usize = 8192;
 pub fn upload_progress_decode_probe(data: &[u8]) {
     crate::overlay_store::upload_progress::fuzz_decode(data);
 }
+
+/// The settings probe's byte limit plus one for the oversize path.
+pub const SETTINGS_DECODE_MAX_BYTES: usize = 16 * 1024 + 1;
+
+/// Checks bounded settings parsing, typed access and diagnostic redaction.
+///
+/// # Panics
+/// If parsing accepts oversize or overdeep data, or a diagnostic contains the probe value.
+pub fn settings_decode_probe(data: &[u8]) {
+    use granary_net::settings::{Settings, parse_size_bytes};
+
+    const LIMIT: usize = SETTINGS_DECODE_MAX_BYTES - 1;
+    const MARKER: &str = "granary-fuzz-value-608";
+    match Settings::parse(data, LIMIT, "fuzz.toml") {
+        Ok(settings) => {
+            assert!(data.len() <= LIMIT);
+            assert!(settings.depth() <= 32);
+            assert!(!format!("{settings:?}").contains(MARKER));
+            walk_settings(settings.root(), MARKER);
+        }
+        Err(error) => assert_settings_redacted(&error, MARKER),
+    }
+    if data.len() > LIMIT {
+        return;
+    }
+    if let Ok(text) = std::str::from_utf8(data) {
+        let _ = parse_size_bytes(text);
+        if let Err(error) = parse_size_bytes(&format!("{MARKER}{text}")) {
+            assert!(!error.to_string().contains(MARKER));
+            assert!(!format!("{error:?}").contains(MARKER));
+        }
+    }
+
+    // Surround the input with a list that contains the probe value.
+    let mut marked_list = format!("publisher-keys = ['{MARKER}', ").into_bytes();
+    marked_list.extend_from_slice(data);
+    marked_list.extend_from_slice(b"]\n");
+    match Settings::parse(&marked_list, LIMIT, "fuzz.toml") {
+        Ok(settings) => {
+            assert!(marked_list.len() <= LIMIT);
+            assert!(settings.depth() <= 32);
+            walk_settings(settings.root(), MARKER);
+        }
+        Err(error) => assert_settings_redacted(&error, MARKER),
+    }
+}
+
+/// Walks named tables and exercises typed lookups for known settings.
+fn walk_settings(table: granary_net::settings::SettingsTable<'_>, marker: &str) {
+    const KNOWN: &[&str] = &["cache-size", "key-seed", "publisher-keys", "volumes"];
+    assert!(!format!("{table:?}").contains(marker));
+    for name in table.unknown_names(KNOWN) {
+        assert!(!format!("{:?}", name.value).contains(marker));
+        assert_eq!(
+            name.value.to_string().lines().count(),
+            usize::from(!name.value.as_str().is_empty())
+        );
+    }
+    for key in table.keys() {
+        assert!(key.position.line > 0 && key.position.column > 0);
+        assert!(!format!("{key:?}").contains(marker));
+        match table.get_table_with_label(key.value, "table") {
+            Ok(Some(child)) => walk_settings(child.value, marker),
+            Ok(None) => panic!("a listed key must be present"),
+            Err(error) => assert_settings_redacted(&error, marker),
+        }
+    }
+    for name in ["cache-size", "key-seed"] {
+        let result = table.get_string(name);
+        assert!(!format!("{result:?}").contains(marker));
+        if let Err(error) = result {
+            assert_settings_redacted(&error, marker);
+        }
+    }
+    let result = table.get_strings("publisher-keys");
+    assert!(!format!("{result:?}").contains(marker));
+    match result {
+        Ok(Some(strings)) => {
+            for item in strings.value {
+                assert!(item.position.line > 0 && item.position.column > 0);
+                assert!(!format!("{item:?}").contains(marker));
+            }
+        }
+        Ok(None) => {}
+        Err(error) => assert_settings_redacted(&error, marker),
+    }
+}
+
+/// Checks both standard diagnostic renderings and their structured label.
+fn assert_settings_redacted(error: &granary_net::settings::SettingsError, marker: &str) {
+    assert!(!error.setting().is_some_and(|label| label.contains(marker)));
+    assert!(!error.to_string().contains(marker));
+    assert!(!format!("{error:?}").contains(marker));
+}

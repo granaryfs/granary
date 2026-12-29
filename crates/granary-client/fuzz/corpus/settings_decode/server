@@ -1,0 +1,5 @@
+[mount]
+cache-size = "4GiB"
+
+[server.volumes.tools]
+publisher-keys = ["first", "second"]

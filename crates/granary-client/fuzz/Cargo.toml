@@ -89,6 +89,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "settings_decode"
+path = "fuzz_targets/settings_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "access_list_decode"
 path = "fuzz_targets/access_list_decode.rs"
 test = false
