@@ -167,6 +167,7 @@ pub(super) const REFUSAL_MAPPINGS: &[(&str, S)] = &[
     ("ViewAdapterLost", S::Backend(M::Io)),
     ("ViewHeadRefused", S::Backend(M::Io)),
     ("ViewHookBound", S::Backend(M::Io)),
+    ("ViewNoticeThreadUnavailable", S::Backend(M::Io)),
     ("ViewHookUnbound", S::Backend(M::Io)),
     ("ViewPending", S::ViewPending),
     ("ViewRootEquivocation", S::Backend(M::Io)),

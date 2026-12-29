@@ -115,6 +115,7 @@ CLIENT_HELPERS = {
     "writable_start/sync.rs": {"attach_sync", "observe_engine_view"},
     "writable_start/sync/metadata_warning.rs": {"emit_metadata_warning"},
     "writable_start/sync/metadata_warning/tests.rs": {"metadata_warning_compares_bytes_before_rounding"},
+    "writable_start/sync/notices.rs": {"NoticeQueue::start", "NoticeQueue::drop", "Notices::set_notifier", "Notices::enqueue", "Notices::wait_next", "catch_notice_unwind"},
     "writable_start/sync/tests.rs": {"sync_mount_error_table_rows"},
     "writable_start/sync/tests/refusal_mappings.rs": set(),
 }
@@ -533,6 +534,8 @@ def scan():
             if name == "writable_start/sync.rs":
                 expected_modules.append(unique(source.t, "mod metadata_warning;", "sync metadata warning module"))
                 need("writable_start/sync/metadata_warning.rs" in CLIENT_HELPERS, "sync metadata warning missing from common helper inventory")
+                expected_modules.append(unique(source.t, "mod notices;", "sync notices module"))
+                need("writable_start/sync/notices.rs" in CLIENT_HELPERS, "sync notices missing from common helper inventory")
             need(modules == sorted(expected_modules), f"unlisted {subject} helper module")
             need(f"{name[:-3]}/tests.rs" in CLIENT_HELPERS, f"{subject} tests missing from common helper inventory")
         elif name == "writable_start/sync/tests.rs":

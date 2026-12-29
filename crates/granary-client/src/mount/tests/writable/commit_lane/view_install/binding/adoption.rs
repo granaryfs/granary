@@ -116,7 +116,8 @@ impl BoundMount {
             read
         })
     }
-    pub(super) fn sends(&self) -> Vec<bool> {
+    /// Returns notice attempts that passed the fixture's hold point.
+    pub(super) fn sends(&self) -> Vec<u64> {
         self.gate.sends.lock().unwrap().clone()
     }
 }
@@ -317,16 +318,15 @@ fn a_refused_first_write_does_not_hold_the_mount_behind_a_head() {
 }
 
 /// A head whose time the kernel cannot hold is refused, and the view stays
-/// open on its pin: the pin is still verified and served, so nothing closes
-/// and nothing is revoked.
+/// open on its pin: the pin is still verified and served, with no notice attempted.
 #[test]
 fn adoption_refuses_a_root_whose_time_the_kernel_cannot_hold() {
     let fixture = BoundMount::bound(multi_thread(), |_| None);
     disjoint_head(&fixture.tree, &fixture.runtime);
     let (pin, floor) = (fixture.pin(), fixture.floor());
     let result = fixture.adopt(fixture.tree.seq + 1);
-    // A revocation is sent on its own task once admission is released, which
-    // is before the adoption returns: give a sent one time to land.
+    // The notice thread sends independently of admission. Give any
+    // unexpected revocation time to reach the fake notifier.
     std::thread::sleep(std::time::Duration::from_millis(100));
     let sent = !fixture.sends().is_empty();
     assert_eq!(
@@ -346,7 +346,7 @@ fn adoption_refuses_a_root_whose_time_the_kernel_cannot_hold() {
             true,
             false,
         ),
-        "(outcome, view pending, pin unchanged, floor unchanged, revoked)"
+        "(outcome, view pending, pin unchanged, floor unchanged, notice attempted)"
     );
 }
 
@@ -417,7 +417,7 @@ fn adoption_answers_err_for_a_failed_node_read_and_refused_for_a_bad_one() {
 }
 
 /// A store that refuses the check under the gate serves nothing more, so
-/// the adoption closes the view and revokes it, once admission is released.
+/// the adoption closes the view and the worker attempts a notice for the fixture's inode.
 /// The private floor never moved.
 #[test]
 fn adoption_closes_on_a_store_that_refuses_its_check() {
@@ -458,10 +458,10 @@ fn adoption_closes_on_a_store_that_refuses_its_check() {
             outcome(&Ok(Adopted::Closed)),
             Some(true),
             true,
-            vec![true],
+            vec![1],
             true
         ),
-        "(outcome, view pending, revoked, admission free at each send, floor unchanged)"
+        "(outcome, view pending, notice attempted, attempted inodes, floor unchanged)"
     );
 }
 
@@ -692,8 +692,8 @@ impl PublishedTree {
     }
 }
 
-/// An equivocating cached root at the head's seq closes the view, and the
-/// revocation is sent once admission is released.
+/// An equivocating cached root at the head's seq closes the view and the
+/// worker attempts a notice for the fixture's inode.
 #[test]
 fn adoption_closes_and_revokes_on_equivocation() {
     let fixture = BoundMount::new();
@@ -723,8 +723,8 @@ fn adoption_closes_and_revokes_on_equivocation() {
             sent,
             fixture.sends()
         ),
-        (outcome(&Ok(Adopted::Closed)), Some(true), true, vec![true]),
-        "(outcome, view pending, revoked, admission free at each send)"
+        (outcome(&Ok(Adopted::Closed)), Some(true), true, vec![1]),
+        "(outcome, view pending, notice attempted, attempted inodes)"
     );
 }
 

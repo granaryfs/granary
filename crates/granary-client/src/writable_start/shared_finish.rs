@@ -1222,10 +1222,12 @@ where
         sync_runtime.clone(),
         observer,
         None,
+        None,
     )
     .bind_gate(
         Arc::new(super::sync::UnattendedGate::default()),
         granary_fuse::kernel_time,
+        None,
     )?;
     engine.install_locally();
     // Step 6a: a retained lane driven under explicit recovery to its end. A

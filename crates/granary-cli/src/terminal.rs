@@ -272,6 +272,7 @@ fn writable_start_remedy(name: &str) -> Option<(&'static str, bool)> {
             "A writable mount is private to its owner, so remove the sharing option.",
             false,
         ),
+        "ViewNoticeThreadUnavailable" => ("The kernel notice thread could not start.", true),
         "WritableSeqRefused" => (
             "A writable mount discovers its own base version, so remove --seq.",
             true,

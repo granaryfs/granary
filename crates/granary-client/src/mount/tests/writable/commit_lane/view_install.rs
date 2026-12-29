@@ -3375,6 +3375,25 @@ fn live_driver_reports_each_non_shutdown_end_once() {
     );
 }
 
+/// A failed notice thread start refuses before installing any binding or shutdown.
+#[test]
+fn revocation_thread_start_failure_refuses_attachment() {
+    let paths = Paths::new();
+    let tree = mounted_operation_tree();
+    let (ready, state, _) = attempt(&input(&tree, &paths), &tree, "valid", &Events::default());
+    let mut attachment = ready.unwrap().attach();
+    crate::writable_start::FAIL_NOTICE_THREAD_START.with(|fail| fail.set(true));
+    let result = attachment.start_sync(Arc::new(Time(state)));
+    crate::writable_start::FAIL_NOTICE_THREAD_START.with(|fail| fail.set(false));
+    assert_eq!(
+        result.err().map(|error| error.name()),
+        Some("ViewNoticeThreadUnavailable")
+    );
+    assert!(attachment.backend.take_view_binding().is_none());
+    assert!(attachment.backend.shutdown_for_test().is_none());
+    assert!(!attachment.backend.live_driver_for_test());
+}
+
 /// The production start enables the live binding, while the explicit harness
 /// attachment leaves both the mount and binding non-live.
 #[test]

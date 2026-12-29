@@ -31,6 +31,7 @@ use std::{
 };
 
 mod metadata_warning;
+pub(super) mod notices;
 pub(crate) use metadata_warning::ReportState;
 use metadata_warning::{MetadataWarning, emit_metadata_warning};
 
@@ -1119,7 +1120,7 @@ pub(crate) type GateOutcome = (
     Option<InstallEffect>,
 );
 
-/// Work reserved by an install to run after engine admission is released.
+/// Work returned by an install after it releases the adapter gate.
 pub(crate) enum InstallEffect {
     Revoke(Vec<u64>),
     Report(VolumeName, MetadataWarning),
@@ -1145,8 +1146,6 @@ pub(crate) trait ViewGate<R, P: OverlayIo>: Send + Sync {
     ) -> Result<Option<GateOutcome>, granary_fuse::SlotBusy>;
     /// Release the preparations waiting for this install.
     fn finish_install(&self);
-    /// Invalidate `inodes` in the kernel, stopping at the first refusal.
-    fn revoke(&self, inodes: &[u64]) -> std::io::Result<()>;
     /// Whether `adapter`, reached under this gate, holds a write-capable
     /// descriptor.
     fn write_capable(&self, adapter: &granary_fuse::ViewAdapter<'_>) -> bool;
@@ -1186,9 +1185,6 @@ where
     fn finish_install(&self) {
         self.handle.finish_install();
     }
-    fn revoke(&self, inodes: &[u64]) -> std::io::Result<()> {
-        self.handle.revoke(inodes)
-    }
     fn write_capable(&self, adapter: &granary_fuse::ViewAdapter<'_>) -> bool {
         adapter.write_capable()
     }
@@ -1218,9 +1214,6 @@ impl<R, P: OverlayIo> ViewGate<R, P> for UnattendedGate {
         Err(granary_fuse::SlotBusy::Abandoned)
     }
     fn finish_install(&self) {}
-    fn revoke(&self, _: &[u64]) -> std::io::Result<()> {
-        Ok(())
-    }
     fn write_capable(&self, _: &granary_fuse::ViewAdapter<'_>) -> bool {
         false
     }
@@ -1277,13 +1270,14 @@ impl LiveStart {
     }
 }
 
-/// Sets the engine's hook over a gate, woken by a returned slot, with the
-/// conversion of a root's time to the kernel's.
+/// Sets the engine's hook with the gate and slot notification, and hands
+/// the adapter's notifier to the notice queue. `bind_gate` registers the waker.
 type BindHook<R, P> = Box<
     dyn FnOnce(
             Arc<dyn ViewGate<R, P>>,
             Arc<tokio::sync::Notify>,
             KernelTime,
+            Option<Arc<dyn granary_fuse::ViewNotifier>>,
         ) -> Result<(), CoordinationError>
         + Send,
 >;
@@ -1313,6 +1307,7 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static> Vi
         runtime: Arc<E>,
         observer: Arc<HeadObserver<Rem, E>>,
         live: Option<LiveStart>,
+        notices: Option<&notices::NoticeQueue>,
     ) -> Self
     where
         Rem: SyncRemote + RootStore + 'static,
@@ -1323,16 +1318,21 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static> Vi
     {
         #[cfg(test)]
         let test_observer = observer.clone();
+        let notices = notices.map(|queue| queue.shared.clone());
         Self {
-            bind: Box::new(move |gate, returned, kernel_time| {
+            bind: Box::new(move |gate, returned, kernel_time, notifier| {
                 engine.set_view_hook(Arc::new(BoundHook {
                     gate,
                     returned,
                     content,
                     runtime,
                     kernel_time,
+                    notices: notices.clone(),
                     observer: Arc::downgrade(&observer),
                 }))?;
+                if let Some(notices) = notices {
+                    notices.set_notifier(notifier);
+                }
                 // A refused hook arms nothing; a set hook is never replaced,
                 // so neither is the observer's engine.
                 observer.arm(Arc::new(engine));
@@ -1360,7 +1360,7 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static> Vi
     /// `ViewHookBound` when the handle or the engine is already bound.
     pub fn bind<X: granary_fuse::MountBackend + Send + 'static>(
         self,
-        handle: granary_fuse::ViewHandle<X>,
+        mut handle: granary_fuse::ViewHandle<X>,
         project: fn(&mut X) -> &mut WritableMount<R, P>,
     ) -> Result<(), CoordinationError> {
         let Self {
@@ -1369,10 +1369,12 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static> Vi
             #[cfg(test)]
                 start_observation_for_test: _,
         } = self;
+        let notifier = handle.take_notifier();
         bind_gate(
             bind,
             Arc::new(Projected { handle, project }),
             granary_fuse::kernel_time,
+            notifier,
         )?;
         if let Some(LiveStart { handle, spawn }) = live {
             let _entered = handle.as_ref().map(tokio::runtime::Handle::enter);
@@ -1381,12 +1383,14 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static> Vi
         Ok(())
     }
 
+    /// Binds an explicit gate for an unattended finish or a test.
     pub(crate) fn bind_gate(
         self,
         gate: Arc<dyn ViewGate<R, P>>,
         kernel_time: KernelTime,
+        notifier: Option<Arc<dyn granary_fuse::ViewNotifier>>,
     ) -> Result<(), CoordinationError> {
-        bind_gate(self.bind, gate, kernel_time)
+        bind_gate(self.bind, gate, kernel_time, notifier)
     }
 
     #[cfg(test)]
@@ -1401,14 +1405,17 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static> Vi
         self.bind_gate(
             Arc::new(UnattendedGate::default()),
             granary_fuse::kernel_time,
+            None,
         )
     }
 }
 
+/// Installs the hook and registers its slot waker.
 fn bind_gate<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static>(
     bind: BindHook<R, P>,
     gate: Arc<dyn ViewGate<R, P>>,
     kernel_time: KernelTime,
+    notifier: Option<Arc<dyn granary_fuse::ViewNotifier>>,
 ) -> Result<(), CoordinationError> {
     let returned = Arc::new(tokio::sync::Notify::new());
     let waker = returned.clone();
@@ -1419,7 +1426,7 @@ fn bind_gate<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'st
         return Err(refused("ViewHookBound"));
     }
     let slot = gate.clone();
-    bind(gate, returned, kernel_time)?;
+    bind(gate, returned, kernel_time, notifier)?;
     if !slot.on_slot_returned(Arc::new(move || waker.notify_waiters())) {
         return Err(refused("ViewHookBound"));
     }
@@ -1427,8 +1434,8 @@ fn bind_gate<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'st
 }
 
 /// The production view hook: it rebuilds the view, waits for the adapter's
-/// slot, and installs and re-keys under the gate. It returns any report
-/// or inode revocation for the engine to run after releasing admission.
+/// slot, and installs and re-keys under the gate. It queues kernel notices
+/// under admission and returns metadata reports for later emission.
 struct BoundHook<R, P: OverlayIo, Rem, E> {
     gate: Arc<dyn ViewGate<R, P>>,
     /// Signalled whenever a preparation returns or abandons the slot.
@@ -1436,6 +1443,7 @@ struct BoundHook<R, P: OverlayIo, Rem, E> {
     content: MountSyncContent<Rem, P>,
     runtime: Arc<E>,
     kernel_time: KernelTime,
+    notices: Option<Arc<notices::Notices>>,
     // Weak: the observer holds the engine once armed, and the engine holds
     // this hook, so a strong edge would keep the engine past the finish.
     observer: Weak<HeadObserver<Rem, E>>,
@@ -1448,7 +1456,7 @@ where
     Rem: BinStore + Send + Sync + 'static,
     E: SyncRuntime + 'static,
 {
-    /// Installs this landing and returns any work reserved under the gate.
+    /// Installs this landing, queues notices and returns any metadata report.
     fn install(
         &self,
         root: PublishedRoot,
@@ -1493,7 +1501,7 @@ where
         })
     }
 
-    /// Adopts the head under the gate and returns any reserved work.
+    /// Adopts the head, queues notices and returns any metadata report.
     fn adopt(
         &self,
         root: PublishedRoot,
@@ -1504,8 +1512,8 @@ where
             let _finish = FinishInstall(&*self.gate);
             match self.adopt_gated(root, deadline, adoption).await {
                 // A close returns the inodes to revoke, whatever closed it.
-                Ok((_, Some(InstallEffect::Revoke(inodes)))) => {
-                    (Ok(Adopted::Closed), self.revocation(inodes))
+                Ok((_, effect @ Some(InstallEffect::Revoke(_)))) => {
+                    (Ok(Adopted::Closed), self.defer_install_effect(effect))
                 }
                 Ok((result, effect)) => (result, self.defer_install_effect(effect)),
                 Err(error) => (Err(error), crate::sync::PostAdmission::none()),
@@ -1513,7 +1521,7 @@ where
         })
     }
 
-    /// Closes the view under the gate and defers the inode invalidations.
+    /// Closes the view under the gate and queues its inode invalidations.
     fn close(
         &self,
         error: CoordinationError,
@@ -1657,28 +1665,18 @@ where
         }
     }
 
-    /// Carries the deferred effect through the engine's post-admission callback.
+    /// Queues notices now and returns metadata reporting for after admission.
     fn defer_install_effect(&self, effect: Option<InstallEffect>) -> crate::sync::PostAdmission {
-        match effect {
-            Some(InstallEffect::Report(volume, warning)) => {
+        match (effect, &self.notices) {
+            (Some(InstallEffect::Report(volume, warning)), _) => {
                 crate::sync::PostAdmission::new(move || emit_metadata_warning(volume, warning))
             }
-            Some(InstallEffect::Revoke(inodes)) => self.revocation(inodes),
-            None => crate::sync::PostAdmission::none(),
+            (Some(InstallEffect::Revoke(inodes)), Some(notices)) => {
+                notices.enqueue(inodes);
+                crate::sync::PostAdmission::none()
+            }
+            _ => crate::sync::PostAdmission::none(),
         }
-    }
-
-    /// Send the invalidations on a detached task: nothing waits for them.
-    fn revocation(&self, inodes: Vec<u64>) -> crate::sync::PostAdmission {
-        let (gate, runtime) = (self.gate.clone(), self.runtime.clone());
-        crate::sync::PostAdmission::new(move || {
-            let sends = runtime.clone();
-            drop(runtime.spawn(async move {
-                sends
-                    .blocking(move || send_revocation(&*gate, &inodes))
-                    .await
-            }));
-        })
     }
 }
 
@@ -1900,13 +1898,6 @@ fn gate_outcome(
         ),
         Err(ViewInstallError::Deferred) => (Ok(Adopted::Deferred), None),
         Err(ViewInstallError::HeadRefused(error)) => (Ok(Adopted::Refused { cause: error }), None),
-    }
-}
-
-/// Invalidate a closed view's held inodes; a refused send is reported once.
-pub(crate) fn send_revocation<R, P: OverlayIo>(gate: &dyn ViewGate<R, P>, inodes: &[u64]) {
-    if gate.revoke(inodes).is_err() {
-        crate::observe::op_failed(crate::OperationKind::View, crate::FailureClass::Io);
     }
 }
 
@@ -2531,7 +2522,7 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static> Wr
     /// # Errors
     /// Refuses if a view change is already pending, an engine is already attached,
     /// the admitted `(base_id, base_seq)` or `(W, E, T)` no longer matches, or
-    /// engine startup validation fails.
+    /// the kernel notice worker cannot start or engine startup validation fails.
     #[cfg(test)]
     pub(crate) async fn attach_sync<Rem, S, C, M>(
         &mut self,
@@ -2602,7 +2593,7 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static> Wr
     /// # Errors
     /// Refuses if a view change is already pending, an engine is already attached,
     /// the admitted `(base_id, base_seq)` or `(W, E, T)` no longer matches, or
-    /// engine startup validation fails.
+    /// the kernel notice worker cannot start or engine startup validation fails.
     #[cfg(test)]
     #[expect(
         clippy::too_many_arguments,
@@ -2632,6 +2623,7 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static> Wr
         .await
     }
 
+    /// Starts the notice worker and attaches the engine before the adapter serves.
     #[expect(
         clippy::too_many_arguments,
         reason = "explicit independent storage, timing, metrics, runtime, entropy and live-driver seams"
@@ -2664,6 +2656,8 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static> Wr
         if self.signer.key.is_none() {
             return Err(refused("SyncEngineAlreadyAttached"));
         }
+        let notices =
+            notices::NoticeQueue::start().map_err(|_| refused("ViewNoticeThreadUnavailable"))?;
         let (view, pin) = self.check_sync_binding(true)?;
         self.completion_tokens.admit_generation(view.generation);
         let trusted = TrustedKeys::new([self.signer.public]).map_err(|_| refused("SyncBase"))?;
@@ -2744,7 +2738,9 @@ impl<R: RootStore + BinStore + Send + 'static, P: OverlayIo + Send + 'static> Wr
             runtime,
             observer,
             live,
+            Some(&notices),
         ));
+        self.notices = Some(notices);
         self.view_state = MountViewState::SyncAttached;
         Ok(engine)
     }

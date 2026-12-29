@@ -189,21 +189,28 @@ fn revoked_read(fixture: &SyncMount, route: &str) -> (bool, String, bool, Result
         .as_ref()
         .err()
         .map_or_else(|| "landed".to_owned(), ToString::to_string);
-    // The sends are detached: read until one reaches the daemon.
+    let (reached, answer) = read_after_revocation(fixture, &file);
+    (cached, outcome, reached, answer)
+}
+
+/// Reads a cached descriptor until invalidation brings its READ to the daemon.
+fn read_after_revocation(
+    fixture: &SyncMount,
+    file: &std::fs::File,
+) -> (bool, Result<(), Option<i32>>) {
     let deadline = std::time::Instant::now() + REVOKE_BOUND;
-    let (reached, answer) = loop {
+    let mut buffer = [0_u8; 8];
+    loop {
         let reads = daemon_reads(fixture);
         let answer = errno(file.read_at(&mut buffer, 0));
         if daemon_reads(fixture) > reads {
-            break (true, answer);
+            return (true, answer);
         }
         if std::time::Instant::now() >= deadline {
-            break (false, answer);
+            return (false, answer);
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
-    };
-    drop(file);
-    (cached, outcome, reached, answer)
+    }
 }
 
 #[test]
@@ -234,6 +241,16 @@ fn writable_linux_view_closed_view_revokes_held_pages() {
         ("equivocation", "intent refused: ViewRootEquivocation"),
     ] {
         let fixture = SyncMount::new(deadline);
+        let second = std::fs::File::open(fixture.paths.mountpoint.join("sub/g.txt")).unwrap();
+        let mut buffer = [0_u8; 8];
+        second.read_exact_at(&mut buffer, 0).unwrap();
+        let before = daemon_reads(&fixture);
+        second.read_exact_at(&mut buffer, 0).unwrap();
+        assert_eq!(
+            daemon_reads(&fixture),
+            before,
+            "{route}: second inode is cached"
+        );
         let observed = revoked_read(&fixture, route);
         assert_eq!(
             observed,
@@ -241,6 +258,12 @@ fn writable_linux_view_closed_view_revokes_held_pages() {
             "{route}: (premise: a cached read sent no READ; the landing's outcome; the held \
              read reached the daemon; its answer)"
         );
+        assert_eq!(
+            read_after_revocation(&fixture, &second),
+            (true, Err(Some(5))),
+            "{route}: the second held inode must also lose its cached pages"
+        );
+        drop(second);
         fixture.finish();
         cases += 1;
     }

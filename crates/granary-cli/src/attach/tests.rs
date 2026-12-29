@@ -7763,6 +7763,55 @@ fn writable_start_diagnostic_ends_with_the_mkdir_command() {
     );
 }
 
+/// A notice thread startup refusal offers the same mount without `--force`.
+#[test]
+fn writable_notice_thread_refusal_ends_with_the_mount_retry() {
+    let words = mount_argv_at(
+        Path::new("/mnt/release tree"),
+        &[
+            "--writable",
+            "--root-key",
+            &root_key_str(),
+            "--store-dir",
+            "/srv/work's store",
+            "--cache-dir",
+            "/srv/cache",
+            "--key-seed",
+            "/keys/signing seed",
+            "--client-cert",
+            "/keys/client cert",
+            "--client-key",
+            "/keys/client key",
+            "--credential-context",
+            "writer",
+        ],
+    );
+    let mut forced = words.clone();
+    forced.push("--force".into());
+    let error = granary_client::WritableStartError::Refused(
+        "ViewNoticeThreadUnavailable",
+        granary_client::FailureClass::Io,
+    );
+    for (given, force) in [(&words, false), (&forced, true)] {
+        let args = parse_mount(given).unwrap();
+        let diagnostic = writable_start_diagnostic(&error, &args, args.explicit());
+        assert!(
+            diagnostic.starts_with(
+                "The kernel notice thread could not start (ViewNoticeThreadUnavailable)."
+            ),
+            "{diagnostic}"
+        );
+        assert_eq!(
+            diagnostic.contains("The retry needs an empty mountpoint."),
+            force
+        );
+        assert_eq!(
+            crate::terminal::shell_command_args(&diagnostic, "mount"),
+            words
+        );
+    }
+}
+
 /// A journal path refusal ends with the same writable mount invocation.
 #[test]
 fn writable_start_path_limit_ends_with_the_mount_retry() {
