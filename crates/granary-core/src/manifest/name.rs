@@ -83,6 +83,12 @@ impl Name {
         &self.0
     }
 
+    /// Returns the capacity of the name's backing byte vector.
+    #[must_use]
+    pub(crate) fn capacity(&self) -> usize {
+        self.0.capacity()
+    }
+
     /// Length as the u8 the wire encoding carries (invariant 1..=255).
     #[must_use]
     #[expect(
@@ -147,6 +153,12 @@ impl SymlinkTarget {
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
+    }
+
+    /// Returns the capacity of the target's backing byte vector.
+    #[must_use]
+    pub(crate) fn capacity(&self) -> usize {
+        self.0.capacity()
     }
 
     /// Length as the u16 the wire encoding carries (1..=4096).

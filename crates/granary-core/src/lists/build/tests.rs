@@ -12,6 +12,21 @@ const LEAF: &[u8] = include_bytes!("../../../fuzz/corpus/list_parts_decode/leaf-
 const UPPER: &[u8] = include_bytes!("../../../fuzz/corpus/list_parts_decode/upper-built");
 pub(in crate::lists) type Trace = Vec<(GrainId, Vec<u8>)>;
 
+/// A failed reservation leaves the rows and their byte count intact.
+#[test]
+fn level_push_preserves_bytes_on_reserve_failure() {
+    let mut level = Level::new();
+    // Zero-sized rows reach the capacity-overflow path without allocating.
+    level.rows = vec![(); usize::MAX];
+    level.bytes = 5;
+    assert_eq!(
+        level.push((), 1, false, &FILE_LIMITS),
+        Err(ListEncodeError::AllocationFailed)
+    );
+    assert_eq!(level.rows.len(), usize::MAX);
+    assert_eq!(level.bytes, 5);
+}
+
 /// Forms a single one-byte occurrence using the plain-piece identity.
 pub(in crate::lists) fn row(byte: u8) -> FileRow {
     FileRow {

@@ -169,6 +169,14 @@ impl FolderPart {
     /// Refuses invalid part shape, order, fields, totals or byte length,
     /// and reports allocation failure.
     pub fn encode(&self, profile: FolderProfile) -> Result<Vec<u8>, ListEncodeError> {
+        self.encode_with_totals(profile).map(|(bytes, _)| bytes)
+    }
+
+    /// Encodes a part and returns the validated totals written in its header.
+    pub(super) fn encode_with_totals(
+        &self,
+        profile: FolderProfile,
+    ) -> Result<(Vec<u8>, FolderTotals), ListEncodeError> {
         let (height, count) = match self {
             Self::Leaf(rows) => (0, rows.len()),
             Self::Upper { height, rows } if *height != 0 => (*height, rows.len()),
@@ -201,7 +209,7 @@ impl FolderPart {
         self.write_body(height, totals, count, &mut |field| {
             out.extend_from_slice(field);
         });
-        Ok(out)
+        Ok((out, totals))
     }
 
     /// Decodes one folder part under the selected test profile and operation.
@@ -471,7 +479,7 @@ impl FolderEntry {
     }
 
     /// Emits the fields of a locally validated entry.
-    fn write(&self, write: &mut impl FnMut(&[u8])) {
+    pub(super) fn write(&self, write: &mut impl FnMut(&[u8])) {
         let tag = match self.kind {
             FolderEntryKind::Folder(_) => 1,
             FolderEntryKind::File { executable, .. } => {
@@ -518,7 +526,7 @@ impl FolderEntry {
     }
 
     /// Validates the occurrence and counts its name and declared contents.
-    fn validate_totals(&self) -> Result<FolderTotals, ListEncodeError> {
+    pub(super) fn validate_totals(&self) -> Result<FolderTotals, ListEncodeError> {
         if self.mtime.is_some_and(|mtime| !mtime.is_valid()) {
             return Err(invalid("folder entry mtime"));
         }
@@ -583,7 +591,7 @@ fn take_bytes(
 }
 
 /// Copies already bounded field bytes into fallibly reserved storage.
-fn copy_bytes(source: &[u8]) -> Result<Vec<u8>, ListDecodeError> {
+pub(super) fn copy_bytes(source: &[u8]) -> Result<Vec<u8>, ListDecodeError> {
     let mut bytes = Vec::new();
     bytes
         .try_reserve_exact(source.len())
@@ -600,12 +608,12 @@ fn take_name(cursor: &mut Cursor<'_>) -> Result<Name, ListDecodeError> {
 }
 
 /// Copies and validates a bounded name field.
-fn decode_name(bytes: &[u8]) -> Result<Name, ListDecodeError> {
+pub(super) fn decode_name(bytes: &[u8]) -> Result<Name, ListDecodeError> {
     Name::new(copy_bytes(bytes)?).map_err(ListDecodeError::Name)
 }
 
 /// Reports a locally invalid folder value.
-fn invalid(what: &'static str) -> ListEncodeError {
+pub(super) fn invalid(what: &'static str) -> ListEncodeError {
     ListEncodeError::Folder(DecodeError::Invalid { what })
 }
 
