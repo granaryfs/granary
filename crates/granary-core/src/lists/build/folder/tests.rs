@@ -28,7 +28,7 @@ const HEADER_BYTES: usize = 52;
 type Trace = super::super::tests::Trace;
 
 /// Computes the folder cut predicate from the wire specification.
-fn raw(height: u8, name: &Name, divisor: u64) -> bool {
+pub(in crate::lists) fn raw(height: u8, name: &Name, divisor: u64) -> bool {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"granary-folder-list-cut\0");
     hasher.update(&[height]);
@@ -37,7 +37,7 @@ fn raw(height: u8, name: &Name, divisor: u64) -> bool {
 }
 
 /// Picks a sorted name by varying bytes after the fixed-width ordinal.
-fn name(index: usize, width: usize, accept: impl Fn(&Name) -> bool) -> Name {
+pub(in crate::lists) fn name(index: usize, width: usize, accept: impl Fn(&Name) -> bool) -> Name {
     for salt in 0..=u32::MAX {
         let mut bytes = format!("{index:08x}{salt:08x}").into_bytes();
         bytes.resize(width, 0x80);
@@ -50,7 +50,7 @@ fn name(index: usize, width: usize, accept: impl Fn(&Name) -> bool) -> Name {
 }
 
 /// Forms an empty folder occurrence or a link with maximum optional fields.
-fn entry(name: Name, target_len: usize) -> FolderEntry {
+pub(in crate::lists) fn entry(name: Name, target_len: usize) -> FolderEntry {
     let kind = if target_len == 0 {
         FolderEntryKind::Folder(FolderContent::Empty)
     } else {

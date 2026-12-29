@@ -4,23 +4,72 @@
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 
+use crate::encoding::record::RecordOperation;
 use crate::hash::GrainId;
-use crate::lists::build::build_file;
+use crate::lists::build::{build_file, build_folder};
 use crate::lists::file::{
     FileChild, FileContent, FilePart, FileRoot, FileRow, FileTotals, hash_piece,
 };
-use crate::lists::read::{ListReadError, PieceAt, piece_at};
-use crate::lists::validate::{ListValidationError, validate_file};
+use crate::lists::folder::{
+    FolderContent, FolderEntry, FolderEntryKind, FolderPart, FolderProfile, FolderRoot,
+};
+use crate::lists::read::{ListReadError, PieceAt, entries_from, piece_at};
+use crate::lists::validate::{ListValidationError, validate_file, validate_folder};
+use crate::manifest::{Name, SymlinkTarget};
 
-/// Compares bounded file-list walks with a flat oracle and a rehashed bad edge.
+/// Compares bounded file and folder walks with flat oracles and rehashed bad edges.
 ///
 /// # Panics
-/// Panics if the builder output cannot validate, a point read disagrees with
-/// the oracle, or validation fails to identify the mismatched child totals.
+/// Panics when a built list fails validation, a read disagrees with the
+/// oracle, or validation fails to report the expected error for a rehashed
+/// edge (`TotalsMismatch` for files and `SeparatorMismatch` for folders).
 pub fn list_walk_probe(data: &[u8]) {
-    let Some((&flags, data)) = data.split_first() else {
-        return;
-    };
+    match WalkInput::parse(data) {
+        Some(WalkInput::File {
+            offset,
+            rehash,
+            rows,
+        }) => check_file_walk(offset, rehash, rows),
+        Some(WalkInput::Folder { flags, rows }) => check_folder_walk(flags, rows),
+        None => {}
+    }
+}
+
+enum WalkInput<'a> {
+    File {
+        offset: u8,
+        rehash: bool,
+        rows: &'a [u8],
+    },
+    Folder {
+        flags: u8,
+        rows: &'a [u8],
+    },
+}
+
+impl<'a> WalkInput<'a> {
+    /// Uses the low bit of the first byte to select a walk, then decodes its controls.
+    fn parse(data: &'a [u8]) -> Option<Self> {
+        let [mode, flags, rows @ ..] = data else {
+            return None;
+        };
+        Some(if mode & 1 == 0 {
+            Self::File {
+                offset: flags >> 1,
+                rehash: flags & 1 != 0,
+                rows,
+            }
+        } else {
+            Self::Folder {
+                flags: *flags,
+                rows,
+            }
+        })
+    }
+}
+
+/// Checks file reads against expanded piece runs and optionally checks a rehashed edge.
+fn check_file_walk(sampled_offset: u8, rehash: bool, data: &[u8]) {
     let rows: Vec<_> = data
         .iter()
         .take(64)
@@ -46,7 +95,6 @@ pub fn list_walk_probe(data: &[u8]) {
 
     let mut points = Vec::new();
     let mut lengths = BTreeMap::new();
-    let sampled_offset = flags >> 1;
     let sampled_run = usize::from(sampled_offset).checked_rem(rows.len());
     let mut run_start = None;
     for (index, row) in rows.iter().enumerate() {
@@ -103,10 +151,111 @@ pub fn list_walk_probe(data: &[u8]) {
         assert_eq!(actual, expected);
     }
 
-    if flags & 1 == 1
-        && let FileContent::List(root) = content
-    {
+    if rehash && let FileContent::List(root) = content {
         check_rehashed_edge(root, fetch, piece_length);
+    }
+}
+
+/// Checks ordered folder reads and exercises a changed child under an old separator.
+fn check_folder_walk(flags: u8, data: &[u8]) {
+    let profile = if flags & 2 == 0 {
+        FolderProfile::WORKING
+    } else {
+        FolderProfile::COMPATIBILITY
+    };
+    let operation = RecordOperation::Read;
+    let rows: Vec<_> = (0x80..0xc0)
+        .zip(data)
+        .map(|(ordinal, &byte)| {
+            let name = Name::new(vec![ordinal, 0x80 | byte])
+                .unwrap_or_else(|error| panic!("probe name: {error}"));
+            let kind = if flags & 1 == 0 {
+                FolderEntryKind::Folder(FolderContent::Empty)
+            } else {
+                let target = SymlinkTarget::new(vec![byte.max(1); 4096])
+                    .unwrap_or_else(|error| panic!("probe link: {error}"));
+                FolderEntryKind::Symlink(target)
+            };
+            FolderEntry {
+                name,
+                kind,
+                policy: None,
+                mtime: None,
+            }
+        })
+        .collect();
+    let mut parts = BTreeMap::new();
+    let content = build_folder(profile, rows.iter().cloned().map(Ok), |id, bytes| {
+        parts.insert(id, bytes.to_vec());
+        Ok::<_, Infallible>(())
+    })
+    .unwrap_or_else(|error| panic!("bounded folder must build: {error}"));
+    let fetch = |id, cap| {
+        let bytes = parts.get(&id).map(Vec::as_slice);
+        assert!(bytes.is_none_or(|bytes| bytes.len() <= cap));
+        Ok::<_, Infallible>(bytes)
+    };
+    let folder = validate_folder(content, profile, operation, fetch)
+        .unwrap_or_else(|error| panic!("builder output must validate: {error}"));
+    let index = usize::from(flags >> 2 & 0x1f);
+    for start in [None, rows.get(index).map(|row| &row.name)] {
+        let actual = entries_from(&folder, start, fetch).map(|row| {
+            row.unwrap_or_else(|error| panic!("checked folder read: {error}"))
+                .entry
+        });
+        let expected = rows
+            .iter()
+            .filter(|row| start.is_none_or(|name| row.name >= *name));
+        assert!(actual.eq(expected.cloned()));
+    }
+
+    if let FolderContent::List(root) = content
+        && root.height == 1
+    {
+        let root_bytes = parts
+            .get(&root.id)
+            .unwrap_or_else(|| panic!("probe root missing"));
+        let FolderPart::Upper { height, mut rows } =
+            FolderPart::decode(root_bytes, profile, operation)
+                .unwrap_or_else(|error| panic!("probe root: {error}"))
+        else {
+            panic!("height one must be an upper part");
+        };
+        let child = rows
+            .first_mut()
+            .unwrap_or_else(|| panic!("upper part has no rows"));
+        let child_bytes = parts
+            .get(&child.id)
+            .unwrap_or_else(|| panic!("probe child missing"));
+        let FolderPart::Leaf(mut entries) = FolderPart::decode(child_bytes, profile, operation)
+            .unwrap_or_else(|error| panic!("probe child: {error}"))
+        else {
+            panic!("child of height one must be a leaf");
+        };
+        let first = entries
+            .first_mut()
+            .unwrap_or_else(|| panic!("leaf has no entries"));
+        let mut name = first.name.as_bytes().to_vec();
+        name.push(b'x');
+        first.name = Name::new(name).unwrap_or_else(|error| panic!("changed probe name: {error}"));
+        let child_bytes = FolderPart::Leaf(entries)
+            .encode(profile)
+            .unwrap_or_else(|error| panic!("re-encoded child: {error}"));
+        let child_id = GrainId::of(&child_bytes);
+        child.id = child_id;
+        let root_bytes = FolderPart::Upper { height, rows }
+            .encode(profile)
+            .unwrap_or_else(|error| panic!("re-encoded root: {error}"));
+        let id = GrainId::of(&root_bytes);
+        parts.insert(child_id, child_bytes);
+        parts.insert(id, root_bytes);
+        let forged = FolderContent::List(FolderRoot { id, ..root });
+        let result = validate_folder(forged, profile, operation, |id, _| {
+            Ok::<_, Infallible>(parts.get(&id).map(Vec::as_slice))
+        });
+        assert!(
+            matches!(result, Err(ListValidationError::SeparatorMismatch { id }) if id == child_id)
+        );
     }
 }
 
@@ -159,3 +308,6 @@ fn check_rehashed_edge<'a>(
         matches!(result, Err(ListValidationError::Read(ListReadError::TotalsMismatch { id })) if id == root.id)
     );
 }
+
+#[cfg(test)]
+mod tests;

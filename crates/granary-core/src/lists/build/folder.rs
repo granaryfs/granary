@@ -3,24 +3,20 @@
 
 //! Folder-specific rows and limits for streaming list construction.
 
-use std::cmp::Ordering;
-
 use crate::encoding::record::{HEADER_LEN, RecordDecodeError};
-use crate::hash::{GRAIN_ID_BINARY_LEN, GrainId};
+use crate::hash::GrainId;
 use crate::lists::ListEncodeError;
 use crate::lists::cut::folder_raw_end;
 use crate::lists::folder::{
     FolderChild, FolderContent, FolderEntry, FolderEntryKind, FolderPart, FolderProfile,
-    FolderRoot, copy_bytes, decode_name, invalid,
+    FolderRoot, check_name_order, copy_bytes, decode_name, invalid,
 };
 use crate::manifest::{Name, SymlinkTarget};
 
 use super::{Level, ListBuildError, PartLimits, UpperFormat, deliver, finish_upper, push_child};
 
-// Height, three totals, and row count follow the envelope. Each upper
-// row adds an ID, a length prefix and three totals to the bare name.
+// Height, three totals, and row count follow the envelope.
 const PART_HEADER_BYTES: usize = HEADER_LEN + 1 + 4 * size_of::<u64>();
-const UPPER_ROW_FIXED_BYTES: usize = GRAIN_ID_BINARY_LEN + 4 * size_of::<u64>();
 
 /// Builds a canonical folder list from entries sorted by unsigned name bytes.
 ///
@@ -54,11 +50,7 @@ pub fn build_folder<E: std::error::Error + Send + Sync + 'static>(
     for entry in entries {
         let entry = entry.map_err(ListBuildError::Input)?;
         if let Some(previous) = leaf.rows.last() {
-            match previous.name.cmp(&entry.name) {
-                Ordering::Less => {}
-                Ordering::Equal => return Err(invalid("duplicate folder name").into()),
-                Ordering::Greater => return Err(invalid("folder row name order").into()),
-            }
+            check_name_order(&previous.name, &entry.name)?;
         }
         entry.validate_totals()?;
         let width = entry_width(&entry)?;
@@ -87,7 +79,9 @@ pub fn build_folder<E: std::error::Error + Send + Sync + 'static>(
 }
 
 /// Derives the streaming limits and errors for a folder profile.
-fn folder_limits(profile: FolderProfile) -> Result<PartLimits, ListEncodeError> {
+pub(in crate::lists) fn folder_limits(
+    profile: FolderProfile,
+) -> Result<PartLimits, ListEncodeError> {
     Ok(PartLimits {
         rows: profile.row_limit(),
         row_bytes: profile
@@ -101,9 +95,14 @@ fn folder_limits(profile: FolderProfile) -> Result<PartLimits, ListEncodeError> 
 }
 
 /// Measures a leaf row with the field writer used by the part encoder.
-fn entry_width(entry: &FolderEntry) -> Result<usize, ListEncodeError> {
+pub(in crate::lists) fn entry_width(entry: &FolderEntry) -> Result<usize, ListEncodeError> {
+    row_width(|write| entry.write(&mut |field| write(field)))
+}
+
+/// Counts the bytes emitted by a folder row's field writer.
+fn row_width(write_row: impl FnOnce(&mut dyn FnMut(&[u8]))) -> Result<usize, ListEncodeError> {
     let mut width = Some(0usize);
-    entry.write(&mut |field| width = width.and_then(|n| n.checked_add(field.len())));
+    write_row(&mut |field| width = width.and_then(|n| n.checked_add(field.len())));
     width.ok_or(ListEncodeError::Record(RecordDecodeError::LengthOverflow))
 }
 
@@ -137,9 +136,7 @@ impl UpperFormat for FolderProfile {
     type Child = FolderChild;
 
     fn row_width(&self, row: &FolderChild) -> Result<usize, ListEncodeError> {
-        UPPER_ROW_FIXED_BYTES
-            .checked_add(row.first_name.as_bytes().len())
-            .ok_or(ListEncodeError::Record(RecordDecodeError::LengthOverflow))
+        row_width(|write| row.write(&mut |field| write(field)))
     }
 
     fn raw_end(&self, height: u8, row: &FolderChild) -> bool {
@@ -177,4 +174,4 @@ fn emit_folder<E>(
 }
 
 #[cfg(test)]
-mod tests;
+pub(in crate::lists) mod tests;

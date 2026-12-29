@@ -5,7 +5,7 @@
 
 use std::{fmt, mem};
 
-mod folder;
+pub(super) mod folder;
 
 pub use folder::build_folder;
 
@@ -86,15 +86,15 @@ pub fn build_file<E: std::error::Error + Send + Sync + 'static>(
 }
 
 /// Bounds and errors for the parts at each height.
-struct PartLimits {
+pub(super) struct PartLimits {
     rows: usize,
     row_bytes: usize,
-    look_back: u8,
+    pub(super) look_back: u8,
     allocation_error: ListEncodeError,
     height_error: ListEncodeError,
 }
 
-const FILE_LIMITS: PartLimits = PartLimits {
+pub(super) const FILE_LIMITS: PartLimits = PartLimits {
     rows: MAX_ROWS,
     // Fixed-width file rows reach their row cap at the byte cap.
     row_bytes: 0,
@@ -102,6 +102,25 @@ const FILE_LIMITS: PartLimits = PartLimits {
     allocation_error: ListEncodeError::AllocationFailed,
     height_error: ListEncodeError::Height,
 };
+
+impl PartLimits {
+    /// Reports whether the next row starts a new part.
+    pub(super) fn cut_before(
+        &self,
+        rows: usize,
+        bytes: usize,
+        natural_end: bool,
+        width: usize,
+    ) -> Result<bool, ListEncodeError> {
+        if width > self.row_bytes {
+            return Err(ListEncodeError::Record(RecordDecodeError::TooLarge));
+        }
+        let bytes = bytes
+            .checked_add(width)
+            .ok_or(ListEncodeError::Record(RecordDecodeError::LengthOverflow))?;
+        Ok(natural_end || rows == self.rows || bytes > self.row_bytes)
+    }
+}
 
 /// One part's rows and the history of that entire height.
 struct Level<R> {
@@ -129,14 +148,7 @@ impl<R> Level<R> {
 
     /// Reports whether the next row starts a new part.
     fn cut_before(&self, width: usize, limits: &PartLimits) -> Result<bool, ListEncodeError> {
-        if width > limits.row_bytes {
-            return Err(ListEncodeError::Record(RecordDecodeError::TooLarge));
-        }
-        let bytes = self
-            .bytes
-            .checked_add(width)
-            .ok_or(ListEncodeError::Record(RecordDecodeError::LengthOverflow))?;
-        Ok(self.natural_end || self.rows.len() == limits.rows || bytes > limits.row_bytes)
+        limits.cut_before(self.rows.len(), self.bytes, self.natural_end, width)
     }
 
     /// Adds a fitting row, updating its byte count and cut history after reservation.
@@ -270,7 +282,7 @@ where
 }
 
 /// Supplies the format-specific operations needed to promote an upper part.
-trait UpperFormat {
+pub(super) trait UpperFormat {
     type Child;
 
     /// Returns the encoded row width charged against the byte budget.
