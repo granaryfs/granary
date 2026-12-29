@@ -53,3 +53,7 @@ workspace = true
 name = "storage_times"
 required-features = ["backend"]
 test = true
+
+[[example]]
+name = "measure_memory_bin"
+required-features = ["codec"]

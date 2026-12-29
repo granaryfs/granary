@@ -7,12 +7,17 @@
 import io
 import json
 import os
+import re
 import runpy
+import select
+import shlex
+import shutil
 import signal
 import subprocess
 import sys
 import unittest
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout, suppress
+from itertools import groupby
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -643,6 +648,679 @@ class ReportTest(unittest.TestCase):
             with BENCH["LAB"]["process"](FAILING_COMMAND, Path(directory) / "child.log") as child:
                 self.assertEqual(child.wait(timeout=5), 7)
             install.assert_not_called()
+
+
+class KernelNamesTest(unittest.TestCase):
+    def test_sizes_and_mount_preflight(self):
+        """Check the two planned counts and both venue refusals."""
+        self.assertIn("kernel-names", BENCH["SIZES"])
+        self.assertEqual(BENCH["SIZES"]["kernel-names"], (5_000, 50_000))
+        for platform, message in (("darwin", "run on Linux with python3"),
+                                  ("linux", "run sudo python3")):
+            with (self.subTest(platform=platform), patch.object(sys, "platform", platform),
+                  patch.object(os, "geteuid", return_value=1000),
+                  redirect_stderr(io.StringIO()) as diagnostic,
+                  self.assertRaises(SystemExit) as refused):
+                BENCH["main"](["kernel-names", "--size", "large"])
+            self.assertEqual(refused.exception.code, 1)
+            self.assertIn(f"{message} -I scripts/measure-memory.py kernel-names --size large",
+                          diagnostic.getvalue())
+
+    def test_find_and_tar_check_every_name_and_its_content(self):
+        """Reject the wrong pathname even if the count matches, and reject changed bytes."""
+        self.assertIn("verify_names", BENCH)
+        with TemporaryDirectory() as directory:
+            work = Path(directory)
+            view = work / "view"
+            view.mkdir()
+            entry = view / "file-000000"
+            entry.write_bytes(BENCH["SENTINEL"])
+            (view / "sentinel").write_bytes(BENCH["SENTINEL"])
+            BENCH["verify_names"](view, work / "tree.tar", {"file-000000", "sentinel"}, os.environ)
+            with self.assertRaisesRegex(RuntimeError, "find did not list"):
+                BENCH["verify_names"](view, work / "tree.tar", {"file-000001", "sentinel"}, os.environ)
+            entry.write_bytes(b"wrong")
+            with self.assertRaisesRegex(RuntimeError, "tar content"):
+                BENCH["verify_names"](view, work / "tree.tar", {"file-000000", "sentinel"}, os.environ)
+
+    def test_a_short_tar_fails_after_a_complete_find(self):
+        """Refuse an archive that leaves out an expected regular file."""
+        self.assertIn("verify_names", BENCH)
+        with TemporaryDirectory() as directory:
+            work = Path(directory)
+            view = work / "view"
+            view.mkdir()
+            (view / "sentinel").write_bytes(BENCH["SENTINEL"])
+            with patch.dict(GLOBALS, CAPTURE=lambda command, **kwargs:
+                            (b".\x00./sentinel\x00./missing\x00" if command[0] == "find"
+                             else BENCH["CAPTURE"](command, **kwargs))):
+                with self.assertRaisesRegex(RuntimeError, "did not archive all"):
+                    BENCH["verify_names"](view, work / "tree.tar", {"sentinel", "missing"}, os.environ)
+
+    def test_low_descriptor_ceiling_prints_the_complete_retry(self):
+        """Name the ceiling, size and repetition count in the Linux retry."""
+        with (patch.object(sys, "platform", "linux"), redirect_stderr(io.StringIO()) as diagnostic,
+              patch.object(BENCH["resource"], "getrlimit", return_value=(1024, 4096)),
+              self.assertRaises(SystemExit) as refused):
+            BENCH["main"](["kernel-names", "--size", "large", "--repetitions", "3"], private_mounts=True)
+        self.assertEqual(refused.exception.code, 1)
+        self.assertIn("needs RLIMIT_NOFILE of 50032 and the ceiling is 4096", diagnostic.getvalue())
+        self.assertTrue(diagnostic.getvalue().rstrip().endswith(
+            "sudo prlimit --nofile=50032:50032 -- python3 -I scripts/measure-memory.py "
+            "kernel-names --size large --repetitions 3"))
+
+    def test_incomplete_or_exited_driver_cannot_return_a_number(self):
+        """Reject short work, a failed driver, and a mount that exits during traversal."""
+        self.assertIn("measure_kernel_names", BENCH)
+        for count, statuses, mount_exits, error in (
+                (1, [None, None], False, "opened 1 of 2"),
+                (2, [0], False, "exited with status 0"),
+                (2, [None, 0], False, "exited with status 0"),
+                (2, [None, None, 7], False, "exited with status 7"),
+                (2, [None, None, 0], True, "mount lost during traversal")):
+            with (self.subTest(error=error), TemporaryDirectory() as directory):
+                work = Path(directory)
+                child = Mock(pid=42, args=[sys.executable])
+                child.poll.side_effect = statuses
+                child.wait.return_value = statuses[-1]
+
+                @contextmanager
+                def process(command, log, env, **kwargs):
+                    """Send a receipt and track the child context on a failed run."""
+                    log.touch()
+                    if statuses[0] is None:
+                        (work / "names-ready.json").write_text(json.dumps({
+                            "work_count": count, "open_seconds": 0.4, "p95_open_ms": 5,
+                        }))
+                    try:
+                        yield child
+                    finally:
+                        log.unlink()
+
+                observation = Mock()
+                mount = Mock(pid=43, args=["gran"], **{"poll.return_value": 7})
+                mount_log = work / "mount.log"
+                mount_log.write_text("mount lost during traversal")
+                children = [(mount, mount_log)] if mount_exits else []
+
+                def wait(children, ready):
+                    """Model readiness succeeding only when the driver signals it is holding files."""
+                    if not ready():
+                        raise RuntimeError("timed out before receipt")
+                    return 1.0
+
+                observation.wait.side_effect = wait
+                with (patch.dict(BENCH["LAB"], process=process),
+                      self.assertRaisesRegex(RuntimeError, error)):
+                    BENCH["measure_kernel_names"](work, work / "view", 2, {}, observation, children)
+                if mount_exits:
+                    child.wait.assert_called_once_with(timeout=185)
+                    mount.poll.assert_called_once()
+                observation.result.assert_not_called()
+                self.assertFalse((work / "names-driver.log").exists())
+
+    def test_output_uses_verified_open_count_and_p95(self):
+        """Run the real name driver on an ordinary directory and check the result fields."""
+        self.assertIn("measure_kernel_names", BENCH)
+        with TemporaryDirectory() as directory:
+            work = Path(directory)
+            view = work / "view"
+            view.mkdir()
+            (view / "sentinel").write_bytes(BENCH["SENTINEL"])
+            (view / "file-000000").write_bytes(BENCH["SENTINEL"])
+            with (patch.dict(GLOBALS, page_cache_sample=lambda groups: {}),
+                  patch.dict(GLOBALS, READY_TIMEOUT=5)):
+                observation = BENCH["Observation"]([])
+                observation.peaks.record({42: {"VmHWM": 100, "VmRSS": 95}})
+                wait_for_receipt = observation.wait
+
+                def sample(children, ready):
+                    """Check the driver's real receipt before substituting exact timings."""
+                    end = wait_for_receipt(children, ready)
+                    receipt = work / "names-ready.json"
+                    info = json.loads(receipt.read_text())
+                    self.assertEqual(info["work_count"], 2)
+                    self.assertGreater(info["open_seconds"], 0)
+                    self.assertGreater(info["p95_open_ms"], 0)
+                    receipt.write_text(json.dumps(info | {"open_seconds": 0.25, "p95_open_ms": 7.5}))
+                    return end
+
+                with patch.object(observation, "wait", side_effect=sample):
+                    details = BENCH["measure_kernel_names"](work, view, 2, os.environ, observation, [])
+            self.assertEqual(details["work_count"], 2)
+            self.assertEqual(details["throughput_unit"], "opens/s")
+            self.assertEqual(details["throughput_per_s"], 8)
+            self.assertEqual(details["waiting_ms"], 7.5)
+            self.assertIsNone(details["first_limit"])
+
+    def test_interrupted_traversal_kills_descendant_that_ignores_term(self):
+        """Interrupt a real process group whose leader exits on TERM."""
+        with TemporaryDirectory() as directory:
+            work = Path(directory)
+            ready = work / "descendant"
+            start = subprocess.Popen
+            kill_group = os.killpg
+            leaders = []
+            read_fd, write_fd = os.pipe()
+            descendant = (
+                "import os, pathlib, signal, sys, time; "
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                "pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(30)"
+            )
+
+            def launch(command, **kwargs):
+                """Run a leader and a TERM-resistant descendant in the driver's session."""
+                if command[0] != sys.executable:
+                    return start(command, **kwargs)
+                child = start([sys.executable, "-I", "-c",
+                               "import subprocess, sys; "
+                               "subprocess.Popen(sys.argv[2:], pass_fds=(int(sys.argv[1]),)).wait()",
+                               str(write_fd), sys.executable, "-I", "-c", descendant, ready],
+                              pass_fds=(write_fd,), **kwargs)
+                leaders.append(child)
+                os.close(write_fd)
+                return child
+
+            def group_rows(command, **kwargs):
+                """Supply the group state from the inherited pipe even where ps is sandboxed."""
+                self.assertEqual(command, ["ps", "-axo", "pgid=,stat="])
+                return b"" if select.select([read_fd], [], [], 0)[0] else f"{leaders[0].pid} S\n".encode()
+
+            capture_group = Mock(side_effect=group_rows)
+
+            def signal_group(pgid, signum):
+                """Send real signals and let the pipe stand in for the sandboxed existence probe."""
+                if signum != 0:
+                    kill_group(pgid, signum)
+
+            def interrupt(children, predicate):
+                """Interrupt only after the descendant installs its handler."""
+                BENCH["LAB"]["wait_for"](leaders[0], lambda: ready.exists() and ready.stat().st_size,
+                                         work / "names-driver.log")
+                raise KeyboardInterrupt
+
+            try:
+                with (patch.object(subprocess, "Popen", side_effect=launch),
+                      patch.object(os, "killpg", side_effect=signal_group),
+                      patch.dict(BENCH["POSIX"]["wait_case_group"].__globals__, capture=capture_group),
+                      self.assertRaises(KeyboardInterrupt)):
+                    BENCH["measure_kernel_names"](work, work, 1, os.environ, Mock(wait=interrupt), [])
+                capture_group.assert_called()
+                self.assertTrue(select.select([read_fd], [], [], 0)[0], "descendant still live")
+            finally:
+                os.close(read_fd)
+                if not leaders:
+                    os.close(write_fd)
+                for leader in leaders:
+                    with suppress(ProcessLookupError, PermissionError):
+                        os.killpg(leader.pid, signal.SIGKILL)
+
+
+class ServerLoadTest(unittest.TestCase):
+    def test_help_and_missing_bin_name_the_complete_build_command(self):
+        """Show the codec build in help and in the missing-fixture refusal."""
+        with redirect_stdout(io.StringIO()) as output, self.assertRaises(SystemExit) as helped:
+            BENCH["main"](["--help"])
+        self.assertEqual(helped.exception.code, 0)
+        with (patch.object(sys, "platform", "linux"),
+              patch.object(os, "access", side_effect=lambda path, mode: path != BENCH["BIN_FIXTURE"]),
+              redirect_stderr(io.StringIO()) as diagnostic, self.assertRaises(SystemExit) as refused):
+            BENCH["main"](["slow-clients"])
+        self.assertEqual(refused.exception.code, 1)
+        self.assertTrue(diagnostic.getvalue().rstrip().endswith(BENCH["BUILD_BIN"]))
+        self.assertIn(BENCH["BUILD_BIN"], " ".join(output.getvalue().split()))
+        self.assertIn("need curl 8.3 or later with HTTP/2 support", output.getvalue())
+
+    def test_planned_concurrency_and_venue(self):
+        """Keep the two planned sizes and refuse both cases outside Linux."""
+        for case, sizes in (("uploads", (1, 10)), ("slow-clients", (8, 80))):
+            with self.subTest(case=case):
+                self.assertEqual(BENCH["SIZES"].get(case), sizes)
+                with (patch.object(sys, "platform", "darwin"),
+                      redirect_stderr(io.StringIO()) as diagnostic,
+                      self.assertRaises(SystemExit) as refused):
+                    BENCH["main"]([case, "--size", "large"])
+                self.assertEqual(refused.exception.code, 1)
+                self.assertIn(f"run on Linux with python3 -I scripts/measure-memory.py {case} --size large",
+                              diagnostic.getvalue())
+
+    @contextmanager
+    def http_main_fixture(self, capture, run_case):
+        """Run the HTTP CLI with fixture program checks and capture its diagnostic."""
+        with (patch.object(sys, "platform", "linux"), patch.dict(os.environ),
+              patch.object(shutil, "which", return_value="tools/link/../bin/curl"),
+              patch.object(os, "access", return_value=True), patch.object(os, "umask"),
+              patch.object(signal, "signal"), patch.dict(BENCH["LAB"], file_hash=lambda path: "hash"),
+              patch.dict(GLOBALS, CAPTURE=capture,
+                         STATUS=lambda path: {"MemTotal": "8192 kB"}, memory_cgroups=lambda: (),
+                         run_case=run_case), redirect_stderr(io.StringIO()) as diagnostic):
+            yield diagnostic
+
+    def test_failed_http_measurement_names_the_retry(self):
+        """Preserve the user's case, size and repetition count in the retry."""
+        args = ["slow-clients", "--size", "large", "--repetitions", "3"]
+        failure = "could not sample RssAnon with the bin loaded and no readers"
+        capture = Mock(return_value=b"curl 8.3.0 (test)\nFeatures: HTTP2\n")
+        with (self.http_main_fixture(capture, Mock(side_effect=RuntimeError(failure)))
+              as diagnostic, self.assertRaises(SystemExit) as refused):
+            BENCH["main"](args)
+        self.assertEqual(refused.exception.code, 1)
+        self.assertIn(failure, diagnostic.getvalue())
+        self.assertTrue(diagnostic.getvalue().rstrip().endswith(
+            "python3 -I scripts/measure-memory.py slow-clients --size large --repetitions 3"))
+
+    def test_http_cases_check_curl_once_before_repetitions(self):
+        """Require a curl with HTTP/2 and the needed output for every HTTP case."""
+        for case, size, version, features, works in (
+                ("uploads", "large", "8.2.1", "HTTP2", False),
+                ("uploads", "large", "8.3.0", "HTTPS-proxy", False),
+                ("uploads", "large", "8.3.0", "HTTP2 HTTPS-proxy", True),
+                ("uploads", "large", None, "", False),
+                ("uploads", "small", "8.2.1", "HTTP2", False),
+                ("slow-clients", "large", "8.2.1", "HTTP2", False),
+                ("slow-clients", "large", "8.3.0", "HTTP2", True),
+                ("slow-clients", "small", "8.3.0", "HTTPS-proxy", False),
+                ("slow-clients", "small", "missing", "", False)):
+            with self.subTest(case=case, size=size, version=version, features=features):
+                def capture_version(command, **kwargs):
+                    """Return the curl build information or simulate a missing curl."""
+                    if command[-1] != "--version":
+                        return b"commit"
+                    if version is None:
+                        raise FileNotFoundError("curl")
+                    return f"curl {version} (test) libcurl/{version}\nFeatures: {features}\n".encode()
+
+                capture = Mock(side_effect=capture_version)
+                run = Mock()
+                with self.http_main_fixture(capture, run) as diagnostic:
+                    args = [case, "--size", size, "--repetitions", "3"]
+                    if version == "missing":
+                        shutil.which.return_value = None
+                    if works:
+                        BENCH["main"](args)
+                        run.assert_called_once()
+                    else:
+                        with self.assertRaises(SystemExit) as refused:
+                            BENCH["main"](args)
+                        self.assertEqual(refused.exception.code, 1)
+                        self.assertIn("need curl 8.3 or later with HTTP/2 support",
+                                      diagnostic.getvalue())
+                        self.assertNotIn("Retry with", diagnostic.getvalue())
+                        self.assertTrue(diagnostic.getvalue().endswith(
+                            f"Install such a curl, then run python3 -I scripts/measure-memory.py {shlex.join(args)}\n"))
+                        run.assert_not_called()
+                checks = [call.args[0] for call in capture.call_args_list if call.args[0][-1] == "--version"]
+                expected = [] if version == "missing" else [[os.getcwd() + "/tools/link/../bin/curl", "--disable", "--version"]]
+                self.assertEqual(checks, expected)
+
+    def test_uploads_only_count_distinct_full_created_puts(self):
+        """Require the upload count and all 64 MiB on every newly created object."""
+        result = BENCH.get("http_load_result")
+        self.assertIsNotNone(result, "missing server load result validation")
+        good = dict(status=201, uploaded=64 << 20, downloaded=0, first_byte=0.1,
+                    total=0.4, http_version="2", returncode=0)
+        summary = result("uploads", [good], 1, None)
+        self.assertEqual(summary["work_count"], 64)
+        self.assertEqual(summary["waiting_ms"], 400)
+        self.assertEqual(summary["overload_refusals"], 0)
+        self.assertIsNone(summary["first_limit"])
+        for changes in ({"uploaded": 1}, {"status": 200}, {"returncode": 28}):
+            with self.subTest(changes=changes), self.assertRaisesRegex(RuntimeError, "completed 0 of 1"):
+                result("uploads", [good | changes], 1, None)
+        with self.assertRaisesRegex(RuntimeError, r"completed 1 of 2.*\[201, 503\]"):
+            result("uploads", [good, good | {"status": 503}], 2, None)
+        with self.assertRaisesRegex(RuntimeError, "completed 1 of 2"):
+            result("uploads", [good], 2, None)
+
+    def test_slow_clients_require_a_full_held_window_and_a_fast_probe(self):
+        """Reject short, fast, malformed and early responses even if they answered 206."""
+        result = BENCH.get("http_load_result")
+        self.assertIsNotNone(result, "missing server load result validation")
+        good = dict(status=206, uploaded=0, downloaded=62 * 16384, first_byte=0.1,
+                    held_seconds=62, http_version="2", returncode=None, range_ok=True)
+        probe = good | {"returncode": 0, "downloaded": 4096, "total": 0.3}
+        summary = result("slow-clients", [good] * 8, 8, probe)
+        self.assertEqual(summary["clients"], 8)
+        self.assertEqual(summary["work_count"], 8 * good["downloaded"] / (1 << 20))
+        self.assertEqual(summary["waiting_ms"], 100)
+        self.assertEqual(summary["fast_probe_ms"], 300)
+        self.assertEqual(summary["first_limit"], "60-second observation window")
+        at_floor = good | {"held_seconds": 60, "downloaded": 884_736}
+        self.assertEqual(result("slow-clients", [at_floor] * 80, 80, probe)["clients"], 80)
+        for changes in ({"held_seconds": 59.9}, {"held_seconds": 61}, {"downloaded": 884_735}, {"downloaded": 8 << 20},
+                        {"http_version": "1.1"}, {"returncode": 0}, {"range_ok": False}):
+            with self.subTest(changes=changes), self.assertRaisesRegex(RuntimeError, "completed 0 of 1"):
+                result("slow-clients", [at_floor | changes], 1, probe)
+        with self.assertRaisesRegex(RuntimeError, "fast probe did not complete"):
+            result("slow-clients", [good], 1, probe | {"returncode": 7})
+
+    def test_server_load_emits_only_live_complete_cells_and_cleans_up(self):
+        """Drive command dispatch, curl receipts, probing, sampling and scratch cleanup."""
+        for case, failure, expected in (
+                ("uploads", None, ""),
+                ("uploads", "early-success", ""),
+                ("uploads", "overlap", ""),
+                ("uploads", "old-curl", ""),
+                ("uploads", "tied-overlap", ""),
+                ("uploads", "tied-serial", "overlap"),
+                ("uploads", "serial", "overlap"),
+                ("uploads", "midnight", ""),
+                ("uploads", "no-put-header", "> PUT "),
+                ("uploads", "no-upload-end", "upload completely sent off"),
+                ("uploads", "no-transfer-id", "> PUT "),
+                ("uploads", "missing-receipt", "completed 9 of 10 uploads"),
+                ("uploads", "unreadable-receipt", "completed 9 of 10 uploads"),
+                ("uploads", "failed-transfer", "completed 9 of 10 uploads"),
+                ("uploads", "broken-and-overload", "1 overload refusal"),
+                ("uploads", "broken-and-header-overload", "1 overload refusal"),
+                ("slow-clients", None, ""),
+                ("slow-clients", "seed-failure", "completed 0 of 1 uploads"),
+                ("slow-clients", "staggered", "held window"),
+                ("slow-clients", "staggered-success", ""),
+                ("slow-clients", "slow-launch", ""),
+                ("slow-clients", "no-first-answer", "< HTTP/"),
+                ("slow-clients", "stalled", "completed 0 of 8"),
+                ("slow-clients", "failed-probe", "fast probe did not complete"),
+                ("slow-clients", "probe-overload", "1 overload refusal"),
+                ("slow-clients", "missing-baseline", "could not sample RssAnon with the bin loaded and no readers"),
+                ("uploads", "server", "server stopped unexpectedly"),
+                ("uploads", "fixture", "did not produce the exact distinct"),
+                ("slow-clients", "probe", "fast probe did not complete"),
+                ("slow-clients", "wire", "could not verify TCP delivery")):
+            with (self.subTest(case=case, failure=failure),
+                  TemporaryDirectory() as directory, patch.dict(os.environ),
+                  redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO())):
+                scratch = Path(directory)
+                tick = 0
+                idle_sampled = False
+                readers = []
+                bodies = []
+                pending_responses = []
+                wire_times = []
+                stopped = []
+                server = Mock(pid=42, args=["granary-server"])
+                server.poll.side_effect = (lambda: 7) if failure == "server" else lambda: None
+                server.wait.return_value = 0
+
+                @contextmanager
+                def serve(program, log, env, cert, key):
+                    """Stand in for the loopback server and expose its exit diagnostic."""
+                    log.write_text("the server stopped unexpectedly")
+                    yield server, "127.0.0.1:4444"
+
+                def build(command, **kwargs):
+                    """Supply CLI metadata and leave distinct, sparse fixture objects."""
+                    if command[-1] == "--version":
+                        checked_curl.append(command[0])
+                        return b"curl 8.3.0 (test) libcurl/8.3.0\nFeatures: HTTP2\n"
+                    if command[0] == "git":
+                        return b"commit"
+                    _, work, count = command
+                    digests = [f"{index:064x}" for index in range(int(count))]
+                    for digest in digests:
+                        with (work / digest).open("wb") as stream:
+                            stream.truncate(100 if failure == "fixture" else 64 << 20)
+                    return "\n".join(digests).encode()
+
+                @contextmanager
+                def transfer(command, log, env, *, cwd=None):
+                    """Write the curl wire evidence for creation, held responses and the probe."""
+                    self.assertEqual(command[0], curl)
+                    headers = Path(command[command.index("--dump-header") + 1])
+                    outputs = {}
+                    log.touch()
+                    if "--upload-file" in command:
+                        if "--parallel" in command:
+                            self.assertNotIn("--trace-ascii", command)
+                            self.assertIn("--verbose", command)
+                            self.assertIn("--trace-ids", command)
+                            self.assertIn("--trace-time", command)
+                            lines = []
+                            before, after = (("23:59:59", "00:00:00") if failure == "midnight"
+                                             else ("12:00:00", "12:00:00"))
+                            self.assertEqual(command.count("--next"), 9)
+                            groups = [list(group) for separator, group in groupby(command, lambda arg: arg == "--next")
+                                      if not separator]
+                            self.assertEqual(len(groups), 10)
+                            for index, options in enumerate(groups):
+                                for option in ("--output", "--dump-header", "--write-out", "--upload-file"):
+                                    self.assertEqual(options.count(option), 1)
+                                urls = [value for value in options if str(value).startswith("https://")]
+                                self.assertEqual(len(urls), 1)
+                                self.assertTrue(urls[0].endswith(f"/{index:064x}"))
+                                head = Path(options[options.index("--dump-header") + 1])
+                                format_ = options[options.index("--write-out") + 1]
+                                receipt = cwd / format_.split("}", 1)[0].removeprefix("%output{")
+                                self.assertEqual(head, cwd / f"put-{index}.headers")
+                                self.assertEqual(receipt, cwd / f"put-{index}.log")
+                                status = 201
+                                if failure == "broken-and-overload" and index == 0:
+                                    status = 503
+                                    outputs[receipt] = "\nreceipt 503 0 0 0.400000 2 0\n"
+                                elif failure == "broken-and-header-overload" and index == 0:
+                                    status = 429
+                                elif failure == "failed-transfer" and index == 0:
+                                    outputs[receipt] = "\nreceipt 201 67108864 0 0.400000 2 28\n"
+                                elif index == 0 and failure in ("missing-receipt", "unreadable-receipt"):
+                                    if failure == "unreadable-receipt":
+                                        receipt.mkdir()
+                                elif failure not in ("broken-and-overload", "broken-and-header-overload") or index != 1:
+                                    outputs[receipt] = "\nreceipt 201 67108864 0 0.400000 2 0\n"
+                                if failure != "broken-and-overload" or index != 0:
+                                    outputs[head] = f"HTTP/2 {status}\r\n\r\n"
+                                first, last = f"{before}.0{index}0000", f"{after}.300000"
+                                if failure == "serial":
+                                    first, last = f"{before}.2{index}0000", f"{after}.2{index}5000"
+                                if failure in ("tied-overlap", "tied-serial"):
+                                    if index == 9:
+                                        first = f"{before}.200000"
+                                    if index == 0:
+                                        last = f"{after}.200000"
+                                identity = "" if failure == "no-transfer-id" and index == 0 else f" [{index}-{index}]"
+                                if failure != "no-put-header" or index != 0:
+                                    lines.append(f"{first}{identity} > PUT /bin/{index:064x} HTTP/2\n")
+                                if failure != "no-upload-end" or index != 0:
+                                    completion = ("We are completely uploaded and fine" if failure == "old-curl"
+                                                  else "upload completely sent off: 67108864 bytes")
+                                    lines.append(f"{last}{identity} * {completion}\n")
+                                lines.append(f"{after}.400000{identity} < HTTP/2 {status}\n")
+                            lines.sort(key=lambda line: (line.startswith("00:"), line))
+                            if failure == "tied-overlap":
+                                tied = next(i for i, line in enumerate(lines) if line.startswith("12:00:00.200000"))
+                                lines[tied], lines[tied + 1] = lines[tied + 1], lines[tied]
+                            if failure in ("missing-receipt", "unreadable-receipt"):
+                                lines.extend(["curl: earlier diagnostic\n"] * 200 + ["curl: final diagnostic\n"])
+                            log.write_text("".join(lines))
+                        elif failure == "seed-failure":
+                            outputs[log] = "curl: earlier diagnostic\n" * 200 + "curl: seed diagnostic\n"
+                        else:
+                            outputs[headers] = "HTTP/2 201\r\n\r\n"
+                            outputs[log] = "\nreceipt 201 67108864 0 0.400000 2 0\n"
+                        code = {"failed-transfer": 28, "seed-failure": 35}.get(failure, 0)
+                        done_at = int(case == "uploads" and failure != "early-success")
+                    elif "--limit-rate" in command:
+                        self.assertIn("16384", command)
+                        self.assertIn("--verbose", command)
+                        self.assertIn("--trace-time", command)
+                        head = b"HTTP/2 206\r\ncontent-range: bytes 0-8388607/*\r\ncontent-length: 8388608\r\n\r\n"
+                        readers.append(headers)
+                        body = Path(command[command.index("--output") + 1])
+                        if body != Path(os.devnull):
+                            bodies.append(body)
+                            with body.open("wb") as stream:
+                                stream.truncate(512)
+                        start = f"12:00:{len(readers):02d}.000000"
+                        answer = f"12:00:{len(readers):02d}.100000"
+                        if len(readers) == 1:
+                            start, answer = "23:59:59.900000", "00:00:00.025000"
+                        log.write_text(f"{start} *   Trying 127.0.0.1:4444...\n")
+                        response_line = b"" if failure == "no-first-answer" else f"{answer} < HTTP/2 206\n".encode()
+                        if failure in ("staggered", "staggered-success") and len(readers) > 1:
+                            pending_responses.extend(((headers, head), (log, response_line)))
+                        else:
+                            headers.write_bytes(head)
+                            with log.open("ab") as stream:
+                                stream.write(response_line)
+                        code, done_at = 28, 3 if failure == "staggered" else 6
+                    else:
+                        status = {"probe-overload": 503, "failed-probe": 0}.get(failure, 206)
+                        exitcode = 7 if failure == "failed-probe" else 0
+                        outputs[log] = f"\nreceipt {status:03d} 0 4096 0.300000 2 {exitcode}\n"
+                        if status and failure != "probe":
+                            outputs[headers] = (f"HTTP/2 {status}\r\ncontent-range: bytes 0-4095/*\r\n"
+                                                "content-length: 4096\r\n\r\n")
+                        code, done_at = exitcode, 6 if failure == "probe" else tick
+                    child = SimpleNamespace(pid=100 + len(list(log.parent.glob("*.log"))),
+                                            args=command)
+
+                    def poll():
+                        """Publish available receipts before reporting that curl has exited."""
+                        if tick < done_at:
+                            return None
+                        for path, contents in outputs.items():
+                            with path.open("ab") as stream:
+                                stream.write(contents.encode())
+                        outputs.clear()
+                        return code
+
+                    def wait(timeout):
+                        """Reject waiting for a slow reader's timer after the cutoff."""
+                        self.assertFalse("--limit-rate" in command, "waited for the slow reader's receipt")
+                        return poll()
+
+                    child.poll = poll
+                    child.wait = wait
+                    try:
+                        yield child
+                    finally:
+                        if "--limit-rate" in command:
+                            stopped.append(clock())
+
+                def sample(child):
+                    """Advance the fake clients as the real observation samples their server."""
+                    nonlocal idle_sampled, tick
+                    if case == "slow-clients" and not idle_sampled:
+                        idle_sampled = True
+                        return BENCH["sample_process"](child)
+                    tick += 1
+                    if failure != "stalled":
+                        elapsed = clock() - (len(readers) if failure == "slow-launch" else 0)
+                        for body in bodies:
+                            with body.open("r+b") as stream:
+                                stream.truncate(512 + elapsed * 16384)
+                    for path, contents in pending_responses:
+                        with path.open("ab") as stream:
+                            stream.write(contents)
+                    pending_responses.clear()
+                    return {"VmRSS": 90, "VmHWM": 120, "RssAnon": 50 if tick == 2 else 30,
+                            "RssFile": 60}
+
+                def wire(*args):
+                    """Record which sample had TCP evidence for every reader."""
+                    wire_times.append(clock())
+                    if failure == "wire" and len(wire_times) == 2:
+                        raise RuntimeError("could not verify TCP delivery")
+                    return 2000000
+
+                def clock():
+                    """Model staggered headers and a cohort that takes time to launch."""
+                    delay = len(readers) if failure == "slow-launch" else 0
+                    return delay + (0, 4, 60, 63, 64, 65, 66, 67)[tick]
+
+                checked_curl = []
+                curl = os.getcwd() + "/tools/link/../bin/curl"
+                args = SimpleNamespace(case=case, size="large" if failure in
+                                       ("overlap", "old-curl", "tied-overlap", "tied-serial",
+                                        "serial", "midnight", "no-put-header", "no-upload-end", "no-transfer-id",
+                                        "missing-receipt", "unreadable-receipt", "failed-transfer",
+                                        "broken-and-overload", "broken-and-header-overload")
+                                       else "small", repetitions=1, curl=curl)
+                fails = bool(expected)
+                with (patch.dict(BENCH["LAB"], writable_server_process=serve, process=transfer,
+                                 tls_keys=lambda work: (None, None, "pin")),
+                      patch.dict(GLOBALS, CAPTURE=build, STATUS=lambda path: (
+                          {"VmHWM": "120 kB", "VmRSS": "90 kB", "RssFile": "60 kB", "RssShmem": "0 kB"}
+                          | ({} if failure == "missing-baseline" else {"RssAnon": "14 kB"})),
+                                 available_ram_bytes=lambda *args: 8 << 30,
+                                 page_cache_sample=lambda groups: {}, sample_process=sample,
+                                 slow_wire_bytes=wire, monotonic=clock,
+                                 sleep=lambda seconds: None)):
+                    if fails:
+                        with self.assertRaisesRegex(RuntimeError, re.escape(expected)) as refused:
+                            BENCH["run_case"](args, {}, (), scratch)
+                        self.assertEqual(output.getvalue(), "")
+                        if failure in ("missing-receipt", "unreadable-receipt"):
+                            self.assertTrue(str(refused.exception).endswith("curl: final diagnostic"))
+                            self.assertLessEqual(len(str(refused.exception).splitlines()), 11)
+                        if failure == "seed-failure":
+                            self.assertIn("exited with status 35", str(refused.exception))
+                            self.assertTrue(str(refused.exception).endswith("curl: seed diagnostic"))
+                            self.assertLessEqual(len(str(refused.exception).splitlines()), 11)
+                        if failure == "staggered":
+                            self.assertEqual(wire_times, [4])
+                    else:
+                        if failure == "overlap":
+                            with (self.http_main_fixture(build, BENCH["run_case"]),
+                                  patch.dict(GLOBALS, SCRATCH=scratch),
+                                  patch.object(shutil, "which", return_value="tools/link/../bin/curl") as find):
+                                BENCH["main"](["uploads", "--size", "large"])
+                            find.assert_called_once_with("curl")
+                            self.assertEqual(checked_curl, [curl])
+                        else:
+                            BENCH["run_case"](args, {}, (), scratch)
+                        row = json.loads(output.getvalue())
+                        self.assertEqual(row["case"], case)
+                        self.assertEqual(row["throughput_unit"], "MiB/s")
+                        self.assertEqual(row["process_kernel_peak_rss_kib"], 120)
+                        if case == "slow-clients":
+                            expected_wire = {"staggered-success": [4, 64], "slow-launch": [8, 68]}
+                            self.assertEqual(wire_times, expected_wire.get(failure, [0, 60]))
+                            self.assertEqual(row["max_tcp_received_bytes_at_60_seconds"], 2000000)
+                            self.assertEqual(row["work_count"], 7.5)
+                            self.assertEqual(row["throughput_per_s"], 0.125)
+                            self.assertEqual(row["bin_loaded_idle_rss_anon_kib"], 14)
+                            self.assertEqual(row["sampled_peak_rss_anon_kib"], 50)
+                            self.assertEqual(row["sampled_rss_anon_delta_divided_by_readers_kib"], 4.5)
+                            self.assertEqual(row["waiting_ms"], 125)
+                        rss = row["processes"]["42"]["sampled_at_peak_rss_kib"]
+                        self.assertEqual((rss["RssAnon"], rss["RssFile"]), (30, 60))
+                if failure in (None, "probe-overload", "failed-probe", "stalled") and case == "slow-clients":
+                    self.assertEqual(stopped, [63] * 8)
+                self.assertEqual(list(scratch.iterdir()), [])
+
+    def test_slow_wire_check_requires_each_client_and_an_incomplete_tcp_delivery(self):
+        """Require a TCP counter from each exact curl PID and reject a fully delivered range."""
+        check = BENCH.get("slow_wire_bytes")
+        self.assertIsNotNone(check, "missing the TCP receive-counter check")
+        socket_rows = (
+            b'0 0 127.0.0.1:10000 127.0.0.1:12345 users:(("curl",pid=20,fd=5))'
+            b' cubic bytes_received:1000000 segs_out:50\n'
+            b'0 0 127.0.0.1:10001 127.0.0.1:12345 users:(("curl",pid=21,fd=5))'
+            b' cubic bytes_received:2000000 segs_out:50\n'
+        )
+        with patch.dict(GLOBALS, CAPTURE=lambda *args, **kwargs: socket_rows):
+            self.assertEqual(check("127.0.0.1:12345", {20, 21}, {}), 2000000)
+            with self.assertRaisesRegex(RuntimeError, "could not verify the TCP counters"):
+                check("127.0.0.1:12345", {20, 22}, {})
+        with patch.dict(GLOBALS, CAPTURE=lambda *args, **kwargs:
+                        socket_rows.replace(b"2000000", b"8388608")):
+            with self.assertRaisesRegex(RuntimeError, "reached the full range size"):
+                check("127.0.0.1:12345", {20, 21}, {})
+
+    def test_curl_range_receipt_refuses_a_short_declared_body(self):
+        """A matching Content-Range cannot make a shorter declared response count."""
+        with TemporaryDirectory() as directory:
+            work = Path(directory)
+            headers, log = work / "headers", work / "curl.log"
+            log.write_text("receipt 206 0 1015808 62.000000 2 28\n")
+            child = SimpleNamespace(poll=lambda: 28)
+            for size in (1 << 20, 8 << 20):
+                with self.subTest(size=size):
+                    headers.write_bytes(
+                        f"HTTP/2 206\r\ncontent-range: bytes 0-8388607/*\r\n"
+                        f"content-length: {size}\r\n\r\n".encode())
+                    row = BENCH["curl_receipt"]((child, headers, log), 8 << 20)
+                    self.assertEqual(row["range_ok"], size == 8 << 20)
 
 
 class PublicationTest(unittest.TestCase):

@@ -20,7 +20,7 @@ import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 from urllib.request import urlopen
 
@@ -98,8 +98,12 @@ def own(path, uid, mode):
 
 
 @contextmanager
-def process(command, log, environment=None):
-    """Launch a fixture child in its own session and reap it on context exit."""
+def process(command, log, environment=None, *, wait_group=None, cwd=None):
+    """Run a child in its own session and reap it on exit.
+
+    Start in cwd if given. With wait_group, kill any remaining group members
+    and wait for them to exit.
+    """
     child = None
     interrupted = None
 
@@ -119,7 +123,7 @@ def process(command, log, environment=None):
                             handlers.callback(signal.signal, signum, previous)
                             signal.signal(signum, defer)
                 child = subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT,
-                                         start_new_session=True, env=environment)
+                                         start_new_session=True, env=environment, cwd=cwd)
         finally:
             if interrupted is not None:
                 if signal.getsignal(interrupted) == signal.SIG_DFL:
@@ -127,13 +131,21 @@ def process(command, log, environment=None):
                 signal.raise_signal(interrupted)
         yield child
     finally:
-        if child is not None and child.poll() is None:
-            os.killpg(child.pid, signal.SIGTERM)
+        if child is not None:
             try:
-                child.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                os.killpg(child.pid, signal.SIGKILL)
-                child.wait(timeout=5)
+                if child.poll() is None:
+                    os.killpg(child.pid, signal.SIGTERM)
+                    try:
+                        child.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        os.killpg(child.pid, signal.SIGKILL)
+                        child.wait(timeout=5)
+            finally:
+                if wait_group is not None:
+                    # The leader can exit on TERM while its descendants still hold files.
+                    with suppress(ProcessLookupError):
+                        os.killpg(child.pid, signal.SIGKILL)
+                    wait_group(child.pid, log.stem)
 
 
 def wait_for(child, condition, log):
@@ -552,12 +564,19 @@ def granary_server(program, log, environment, cert, key):
 
 
 @contextmanager
-def writable_server(program, log, store, cert, key, pin):
-    """Run a server that `publish` can write to. Yields the connection arguments of gran."""
+def writable_server_process(program, log, store, cert, key):
+    """Yield the loopback process and address with fixture writes enabled."""
     # This loopback origin has no authority, so the labs' legacy-server publishes
     # need the opt-in; without it the server answers storage writes with 405.
     config = store | {"GRANARY_ALLOW_UNAUTHENTICATED_WRITES": "true"}
-    with granary_server(program, log, config, cert, key) as (_, address):
+    with granary_server(program, log, config, cert, key) as server:
+        yield server
+
+
+@contextmanager
+def writable_server(program, log, store, cert, key, pin):
+    """Run a server that `publish` can write to. Yields the connection arguments of gran."""
+    with writable_server_process(program, log, store, cert, key) as (_, address):
         yield ["--endpoint", f"https://{address}", "--pin", pin]
 
 

@@ -68,6 +68,7 @@ def capture(command, *, cwd=None, env=None, timeout=35):
 
 
 def wait_case_group(pgid, case):
+    """Wait for every live member of a case group to release its resources."""
     # wait() reaps the leader only. A descendant in a FUSE syscall can still
     # hold the mount after SIGKILL is sent. Zombies have already closed it.
     deadline = time.monotonic() + 10
