@@ -53,11 +53,15 @@ fn check(
         store: Arc::clone(&following.identity),
         base,
         verification: Verification {
-            frames: raw_frames(&store.inner, extents),
+            frames: crate::shield::FrameProofs::Map(raw_frames(&store.inner, extents)),
             refill_attempts: 0,
             release: (VOLUME.into(), seq, root),
+            #[cfg(feature = "backend")]
+            signed_root: None,
             raw: true,
         },
+        #[cfg(feature = "backend")]
+        deadline: None,
     }
 }
 

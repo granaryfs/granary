@@ -144,6 +144,59 @@ impl std::fmt::Display for CodecError {
 
 impl std::error::Error for CodecError {}
 
+/// Decodes a single grain frame with the caller's bulk decoder and output buffer.
+pub(crate) fn decompress_frame_into<'out>(
+    frame: &[u8],
+    out: &'out mut Vec<u8>,
+    decompress: impl FnOnce(&[u8], &mut [u8]) -> Option<usize>,
+) -> Result<&'out [u8], CodecError> {
+    let header = decode_frame_header(frame).map_err(CodecError::Header)?;
+    let payload = frame
+        .get(FRAME_HEADER_LEN..)
+        .ok_or(CodecError::FrameInvalid)?;
+    // Law 2: the payload must be exactly ONE zstd frame, checked
+    // structurally BEFORE decompression — `bulk::decompress` is a
+    // multi-frame API and would otherwise consume concatenated and
+    // skippable frames silently. A parse
+    // failure here (no legal frame header at byte 0, truncation)
+    // is the opaque FrameInvalid; a parsed first frame that does
+    // not span the whole payload is the typed canonicality refusal.
+    let frame_len = zstd::zstd_safe::find_frame_compressed_size(payload)
+        .map_err(|_| CodecError::FrameInvalid)?;
+    if frame_len != payload.len() {
+        return Err(CodecError::PayloadNotSingleFrame {
+            frame_len,
+            payload_len: payload.len(),
+        });
+    }
+    // Law 1: declared is already <= 8 MiB (header validation), so
+    // the grow below is bounded by the frame cap and not by the
+    // frame's own claim about itself.
+    let declared = header.unpacked_len;
+    let declared_len = declared as usize;
+    if out.len() < declared_len {
+        out.resize(declared_len, 0);
+    }
+    // Law 3: the destination is EXACTLY the declaration wide. The
+    // slice is taken through `get_mut` — the resize above makes the
+    // `None` arm unreachable, and it is written rather than
+    // asserted because this runs on untrusted input.
+    let destination = out
+        .get_mut(..declared_len)
+        .ok_or(CodecError::FrameInvalid)?;
+    let written = decompress(payload, destination).ok_or(CodecError::FrameInvalid)?;
+    // Law 4: exact-length assertion (also closes the
+    // over-allocation contract hazard, and refuses a payload
+    // that is one lone zero-output frame).
+    if written != declared_len {
+        return Err(CodecError::DeclaredLengthMismatch {
+            declared,
+            actual: written,
+        });
+    }
+    out.get(..declared_len).ok_or(CodecError::FrameInvalid)
+}
+
 impl GrainCodec {
     /// Build a codec at [`ZSTD_LEVEL`].
     ///
@@ -233,54 +286,11 @@ impl GrainCodec {
         frame: &[u8],
         out: &'out mut Vec<u8>,
     ) -> Result<&'out [u8], CodecError> {
-        let header = decode_frame_header(frame).map_err(CodecError::Header)?;
-        let payload = frame
-            .get(FRAME_HEADER_LEN..)
-            .ok_or(CodecError::FrameInvalid)?;
-        // Law 2: the payload must be exactly ONE zstd frame, checked
-        // structurally BEFORE decompression — `bulk::decompress` is a
-        // multi-frame API and would otherwise consume concatenated and
-        // skippable frames silently. A parse
-        // failure here (no legal frame header at byte 0, truncation)
-        // is the opaque FrameInvalid; a parsed first frame that does
-        // not span the whole payload is the typed canonicality refusal.
-        let frame_len = zstd::zstd_safe::find_frame_compressed_size(payload)
-            .map_err(|_| CodecError::FrameInvalid)?;
-        if frame_len != payload.len() {
-            return Err(CodecError::PayloadNotSingleFrame {
-                frame_len,
-                payload_len: payload.len(),
-            });
-        }
-        // Law 1: declared is already <= 8 MiB (header validation), so
-        // the grow below is bounded by the frame cap and not by the
-        // frame's own claim about itself.
-        let declared = header.unpacked_len;
-        let declared_len = declared as usize;
-        if out.len() < declared_len {
-            out.resize(declared_len, 0);
-        }
-        // Law 3: the destination is EXACTLY the declaration wide. The
-        // slice is taken through `get_mut` — the resize above makes the
-        // `None` arm unreachable, and it is written rather than
-        // asserted because this runs on untrusted input.
-        let destination = out
-            .get_mut(..declared_len)
-            .ok_or(CodecError::FrameInvalid)?;
-        let written = self
-            .decompressor
-            .decompress_to_buffer(payload, destination)
-            .map_err(|_| CodecError::FrameInvalid)?;
-        // Law 4: exact-length assertion (also closes the
-        // over-allocation contract hazard, and refuses a payload
-        // that is one lone zero-output frame).
-        if written != declared_len {
-            return Err(CodecError::DeclaredLengthMismatch {
-                declared,
-                actual: written,
-            });
-        }
-        out.get(..declared_len).ok_or(CodecError::FrameInvalid)
+        decompress_frame_into(frame, out, |payload, destination| {
+            self.decompressor
+                .decompress_to_buffer(payload, destination)
+                .ok()
+        })
     }
 
     /// Is `stored_frame` the frame this codec would have written for

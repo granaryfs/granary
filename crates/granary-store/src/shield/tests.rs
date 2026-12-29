@@ -78,6 +78,14 @@ pub(super) struct Origin {
     park_refill: AtomicBool,
     pub(super) fault: Option<ReadFault>,
     pub(super) root: Option<Vec<u8>>,
+    #[cfg(all(feature = "backend", feature = "codec", feature = "crypto"))]
+    pub(super) follow_roots: BTreeMap<u64, Vec<u8>>,
+    #[cfg(all(feature = "backend", feature = "codec", feature = "crypto"))]
+    pub(super) follow_root_fault: Option<u64>,
+    #[cfg(all(feature = "backend", feature = "codec", feature = "crypto"))]
+    pub(super) follow_root_advance: Option<(u64, std::time::Duration)>,
+    #[cfg(all(feature = "backend", feature = "codec", feature = "crypto"))]
+    pub(super) follow_root_reads: AtomicU64,
     pub(super) meta: BTreeMap<GrainId, Vec<u8>>,
 }
 
@@ -98,6 +106,14 @@ impl Origin {
             park_refill: AtomicBool::new(false),
             fault: None,
             root: None,
+            #[cfg(all(feature = "backend", feature = "codec", feature = "crypto"))]
+            follow_roots: BTreeMap::new(),
+            #[cfg(all(feature = "backend", feature = "codec", feature = "crypto"))]
+            follow_root_fault: None,
+            #[cfg(all(feature = "backend", feature = "codec", feature = "crypto"))]
+            follow_root_advance: None,
+            #[cfg(all(feature = "backend", feature = "codec", feature = "crypto"))]
+            follow_root_reads: AtomicU64::new(0),
             meta: BTreeMap::new(),
         }
     }
@@ -187,6 +203,20 @@ impl RootStore for Origin {
         }
         if self.fault == Some(ReadFault::RootError) {
             return Err(RootStoreError::Backend("injected root failure".into()));
+        }
+        #[cfg(all(feature = "backend", feature = "codec", feature = "crypto"))]
+        if !self.follow_roots.is_empty() {
+            self.follow_root_reads.fetch_add(1, Ordering::SeqCst);
+            if let Some((target, duration)) = self.follow_root_advance
+                && seq == target
+            {
+                tokio::task::yield_now().await;
+                tokio::time::advance(duration).await;
+            }
+            if self.follow_root_fault == Some(seq) {
+                return Err(RootStoreError::Backend("injected root failure".into()));
+            }
+            return Ok(self.follow_roots.get(&seq).cloned());
         }
         Ok(Some(
             self.root
@@ -847,11 +877,13 @@ fn ceilinged_with_cap(
         .memory_ceiling(ceiling)
         .delivery_pin_cap(cap)
         .finish_verified(Verification {
-            frames,
+            frames: super::FrameProofs::Map(frames),
             refill_attempts,
             raw: true,
             #[cfg(all(feature = "codec", feature = "crypto"))]
             release: ("fixture".into(), 1, GrainId::of(b"fixture")),
+            #[cfg(all(feature = "backend", feature = "codec", feature = "crypto"))]
+            signed_root: None,
         })
 }
 

@@ -367,6 +367,18 @@ fn try_charge(charged: &AtomicU64, peak: &AtomicU64, limit: u64, bytes: u64) -> 
 }
 
 impl Budget {
+    /// Creates an empty byte budget and its delivery-pin counters.
+    fn new(ceiling: u64, delivery_pin_cap: u64) -> Self {
+        Self {
+            ceiling,
+            charged: AtomicU64::new(0),
+            peak: AtomicU64::new(0),
+            delivery_pin_cap,
+            delivery_pinned: AtomicU64::new(0),
+            peak_delivery_pinned: AtomicU64::new(0),
+        }
+    }
+
     fn try_reserve(self: &Arc<Self>, bytes: u64) -> Option<Charge> {
         try_charge(&self.charged, &self.peak, self.ceiling, bytes)?;
         Some(Charge {
@@ -383,6 +395,29 @@ impl Budget {
 struct Charge {
     budget: Arc<Budget>,
     bytes: u64,
+}
+
+#[cfg(all(feature = "backend", feature = "codec", feature = "crypto"))]
+impl Charge {
+    /// Adds a reservation before growing a container already covered by this charge.
+    fn try_grow(&mut self, bytes: u64) -> Option<()> {
+        try_charge(
+            &self.budget.charged,
+            &self.budget.peak,
+            self.budget.ceiling,
+            bytes,
+        )?;
+        self.bytes += bytes;
+        Some(())
+    }
+
+    /// Releases the excess above the capacity that the caller still holds.
+    fn shrink_to(&mut self, bytes: u64) {
+        debug_assert!(bytes <= self.bytes);
+        let excess = self.bytes.saturating_sub(bytes);
+        self.bytes -= excess;
+        self.budget.charged.fetch_sub(excess, Ordering::AcqRel);
+    }
 }
 
 impl Drop for Charge {
@@ -451,12 +486,37 @@ impl std::fmt::Debug for Checked {
 #[cfg(any(test, all(feature = "codec", feature = "crypto")))]
 #[derive(Debug)]
 struct Verification {
-    frames: BTreeMap<Key, GrainRef>,
+    frames: FrameProofs,
     refill_attempts: u8,
     #[cfg(all(feature = "codec", feature = "crypto"))]
     release: (String, u64, GrainId),
+    #[cfg(all(feature = "backend", feature = "codec", feature = "crypto"))]
+    signed_root: Option<Arc<eligibility::SignedRoot>>,
     #[cfg(test)]
     raw: bool,
+}
+
+#[cfg(any(test, all(feature = "codec", feature = "crypto")))]
+#[derive(Debug)]
+enum FrameProofs {
+    Map(BTreeMap<Key, GrainRef>),
+    #[cfg(all(feature = "backend", feature = "codec", feature = "crypto"))]
+    Sorted(Vec<(Key, Option<GrainRef>)>),
+}
+
+#[cfg(any(test, all(feature = "codec", feature = "crypto")))]
+impl FrameProofs {
+    /// Looks up an exact place in the release's proof table.
+    fn get(&self, key: &Key) -> Option<GrainRef> {
+        match self {
+            Self::Map(frames) => frames.get(key).copied(),
+            #[cfg(all(feature = "backend", feature = "codec", feature = "crypto"))]
+            Self::Sorted(frames) => {
+                let i = frames.binary_search_by_key(key, |(place, _)| *place).ok()?;
+                frames.get(i)?.1
+            }
+        }
+    }
 }
 
 struct FrameCheck {
@@ -471,7 +531,7 @@ impl Verification {
     /// Copies the proof and verification parameters for a named place.
     fn check_for(&self, key: &Key) -> Option<FrameCheck> {
         Some(FrameCheck {
-            expected: *self.frames.get(key)?,
+            expected: self.frames.get(key)?,
             refill_attempts: self.refill_attempts,
             #[cfg(test)]
             raw: self.raw,
@@ -483,7 +543,7 @@ impl Verification {
     fn proves(&self, key: FrameKey) -> bool {
         self.frames
             .get(&key.place)
-            .is_some_and(|proof| Some(*proof) == key.proof)
+            .is_some_and(|proof| Some(proof) == key.proof)
     }
 }
 
@@ -829,16 +889,9 @@ impl<B> ShieldBuilder<B> {
         ShieldedStore {
             inner: self.inner,
             config: self.config,
-            budget: self.ceiling.map(|ceiling| {
-                Arc::new(Budget {
-                    ceiling,
-                    charged: AtomicU64::new(0),
-                    peak: AtomicU64::new(0),
-                    delivery_pin_cap: self.delivery_pin_cap,
-                    delivery_pinned: AtomicU64::new(0),
-                    peak_delivery_pinned: AtomicU64::new(0),
-                })
-            }),
+            budget: self
+                .ceiling
+                .map(|ceiling| Arc::new(Budget::new(ceiling, self.delivery_pin_cap))),
             policy,
             table: Mutex::new(Table::default()),
             counters: Counters {
@@ -1469,3 +1522,8 @@ pub use policy::{AdoptError, ReleaseCheck};
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(feature = "backend", feature = "codec", feature = "crypto"))]
+pub use policy::{
+    ReleaseCheckError, ReleaseCheckLimits, ReleaseCheckpoint, ReleaseSearch, ReleaseSearchEnd,
+};

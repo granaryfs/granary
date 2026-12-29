@@ -6,13 +6,13 @@
 #[cfg(all(feature = "codec", feature = "crypto"))]
 use {
     super::eligibility::{VerificationError, verify_release},
-    super::{ShieldBuilder, ShieldedStore, lock},
+    super::{ShieldBuilder, ShieldedStore, Table, lock},
     crate::crypto::TrustedKeys,
     granary_core::{binstore::BinStore, hash::GrainId, rootstore::RootStore},
     std::fmt,
     std::ops::Bound::{Excluded, Unbounded},
     std::sync::atomic::Ordering,
-    std::sync::{Mutex, PoisonError, RwLock},
+    std::sync::{Mutex, MutexGuard, PoisonError, RwLock},
 };
 
 #[cfg(any(test, all(feature = "codec", feature = "crypto")))]
@@ -103,6 +103,9 @@ pub(super) struct Following {
     keys: TrustedKeys,
     // Lock order: adoption, ShieldedStore::table, policy.
     adoption: Mutex<()>,
+    // Checks hold this permit across search and content, outside the adoption lock order.
+    #[cfg(feature = "backend")]
+    check_slot: Arc<tokio::sync::Semaphore>,
     policy: RwLock<Policy>,
 }
 
@@ -120,6 +123,8 @@ pub struct ReleaseCheck {
     store: Arc<()>,
     base: (u64, GrainId),
     verification: Verification,
+    #[cfg(feature = "backend")]
+    deadline: Option<tokio::time::Instant>,
 }
 
 /// Why a shield declined a completed release check.
@@ -138,6 +143,8 @@ pub enum AdoptError {
     WrongBase,
     /// The sequence does not advance the current release.
     SequenceNotHigher,
+    /// The followed release's content window expired before publication.
+    ContentExpired,
 }
 
 #[cfg(all(feature = "codec", feature = "crypto"))]
@@ -150,6 +157,7 @@ impl fmt::Display for AdoptError {
             Self::WrongVolume => "release check names a different volume",
             Self::WrongBase => "release check has a different base",
             Self::SequenceNotHigher => "release does not advance the sequence",
+            Self::ContentExpired => "release check content window expired",
         })
     }
 }
@@ -177,6 +185,8 @@ impl<B: BinStore + RootStore> ShieldBuilder<B> {
             configured: (seq, root),
             keys,
             adoption: Mutex::new(()),
+            #[cfg(feature = "backend")]
+            check_slot: Arc::new(tokio::sync::Semaphore::new(1)),
             policy: RwLock::new(Policy::Verified(None)),
         })))
     }
@@ -203,7 +213,7 @@ impl<B: BinStore + RootStore> ShieldedStore<B> {
             return Ok(None);
         };
         let (seq, root) = state.configured;
-        let verification = verify_release(
+        let (verification, signed_root) = verify_release(
             &self.inner,
             &state.volume,
             seq,
@@ -213,10 +223,19 @@ impl<B: BinStore + RootStore> ShieldedStore<B> {
             refill_attempts,
         )
         .await?;
+        #[cfg(not(feature = "backend"))]
+        let _ = signed_root;
+        #[cfg(feature = "backend")]
+        let verification = Verification {
+            signed_root: Some(Arc::new(signed_root)),
+            ..verification
+        };
         Ok(Some(ReleaseCheck {
             store: Arc::clone(&state.identity),
             base: state.configured,
             verification,
+            #[cfg(feature = "backend")]
+            deadline: None,
         }))
     }
 }
@@ -246,7 +265,8 @@ impl<B> ShieldedStore<B> {
     /// # Errors
     /// Refuses fixed or length-only shields, checks for another shield or
     /// volume, checks with a different base, and releases that do not advance
-    /// the sequence. The configured release can be installed as the first proof.
+    /// the sequence. Also refuses a followed check whose content window has
+    /// expired. The configured release can be installed as the first proof.
     pub fn adopt(&self, check: ReleaseCheck) -> Result<(), AdoptError> {
         let state = match &self.policy {
             PolicyState::Fixed(Policy::LengthOnly) => return Err(AdoptError::LengthOnly),
@@ -281,8 +301,15 @@ impl<B> ShieldedStore<B> {
         let active = Arc::new(check.verification);
         let published = Policy::Verified(Some(Arc::clone(&active)));
         let retired = {
-            let _table = lock(&self.table);
+            let _table = self.lock_publication_table();
             let mut policy = state.policy.write().unwrap_or_else(PoisonError::into_inner);
+            #[cfg(feature = "backend")]
+            if check
+                .deadline
+                .is_some_and(|deadline| check::now() >= deadline)
+            {
+                return Err(AdoptError::ContentExpired);
+            }
             let retired = std::mem::replace(&mut *policy, published);
             #[cfg(test)]
             run_test_hook(PolicyPoint::Publish);
@@ -294,6 +321,19 @@ impl<B> ShieldedStore<B> {
         run_test_hook(PolicyPoint::RetiredDrop);
         drop(retired);
         Ok(())
+    }
+
+    /// Locks the publication table, signalling contention in backend tests before blocking.
+    fn lock_publication_table(&self) -> MutexGuard<'_, Table> {
+        #[cfg(all(test, feature = "backend"))]
+        match self.table.try_lock() {
+            Ok(table) => return table,
+            Err(std::sync::TryLockError::Poisoned(error)) => return error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                run_test_hook(PolicyPoint::PublicationTableBlocked);
+            }
+        }
+        lock(&self.table)
     }
 
     /// Removes unproved retained entries, testing at most 64 entries per batch.
@@ -345,8 +385,10 @@ impl<B> ShieldedStore<B> {
 
 #[cfg(all(test, feature = "codec", feature = "crypto"))]
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum PolicyPoint {
+pub(super) enum PolicyPoint {
     AdoptionLock,
+    #[cfg(feature = "backend")]
+    PublicationTableBlocked,
     ProofLookup,
     Publish,
     RetentionCheck,
@@ -359,7 +401,7 @@ type PolicyHook = (PolicyPoint, Box<dyn FnOnce()>);
 
 #[cfg(all(test, feature = "codec", feature = "crypto"))]
 thread_local! {
-    static TEST_HOOK: std::cell::Cell<Option<PolicyHook>> = const { std::cell::Cell::new(None) };
+    pub(super) static TEST_HOOK: std::cell::Cell<Option<PolicyHook>> = const { std::cell::Cell::new(None) };
 }
 
 /// Calls the current thread's one-shot hook at its selected checkpoint.
@@ -373,3 +415,13 @@ fn run_test_hook(point: PolicyPoint) {
 
 #[cfg(all(test, feature = "codec", feature = "crypto"))]
 mod tests;
+
+#[cfg(all(feature = "backend", feature = "codec", feature = "crypto"))]
+mod check;
+
+#[cfg(all(feature = "backend", feature = "codec", feature = "crypto"))]
+pub(super) use check::CheckControl;
+#[cfg(all(feature = "backend", feature = "codec", feature = "crypto"))]
+pub use check::{
+    ReleaseCheckError, ReleaseCheckLimits, ReleaseCheckpoint, ReleaseSearch, ReleaseSearchEnd,
+};

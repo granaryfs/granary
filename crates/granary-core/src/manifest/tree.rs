@@ -276,6 +276,28 @@ impl TreeStats {
     }
 }
 
+/// Conservative heap bytes to reserve per successful work unit charged by
+/// [`TreeCursor::resume_with`]. Hold the reservations until the cursor drops.
+/// Node decoding and recursive frames need an additional depth-based reserve.
+///
+/// Each unit can fund one row apiece in the directory memo, spill set, leaf
+/// facts, worklist and shape arrays. Rust 1.97 B-trees have eleven row slots,
+/// twelve child pointers and a parent pointer per node. Charge two full
+/// internal nodes per row (including split/root headroom), plus six vector
+/// slots per row for minimum capacity, growth, copying and shape validation.
+pub const TREE_CURSOR_BYTES_PER_STEP: u64 = TREE_CURSOR_RETAINED_BYTES_PER_STEP
+    + (6 * (2 * size_of::<(u32, u64)>() + 3 * size_of::<u64>() + size_of::<Vec<u64>>())) as u64;
+
+// Cursor storage apart from the live shape and its validation scratch.
+const TREE_CURSOR_RETAINED_BYTES_PER_STEP: u64 = {
+    let memo_row = size_of::<GrainId>() + size_of::<TreeStats>();
+    let spill_row = size_of::<(GrainId, u64, u32)>();
+    let leaf_row = size_of::<GrainId>() + size_of::<LeafFacts>();
+    let btree = 2 * (11 * (memo_row + spill_row + leaf_row) + 3 * 16 * size_of::<usize>());
+    let vectors = 6 * (size_of::<DirFrame>() + size_of::<GrainId>());
+    (btree + vectors) as u64
+};
+
 /// Structure collector for ONE directory's own B-tree (rule 3): leaf
 /// entry-counts in traversal order plus each interior's
 /// `(depth, child_count)`. Every directory gets a fresh collector —
@@ -1620,6 +1642,8 @@ async fn validate_one_dir_with(
     };
     let (_span, total) = walk_dir(id, source, 1, &mut walk, &mut shape).await?;
     source.charge(shape.work()).await?;
+    #[cfg(test)]
+    memory_tests::observe_live_rows(&shape, Some(&walk));
     check_fill_canonical(
         &shape,
         total,
@@ -2016,6 +2040,8 @@ async fn validate_file_grains(
             // match the bottom-up grouping — a gratuitous extra index
             // level over canonically sized leaves is rejected.
             source.charge(shape.work()).await?;
+            #[cfg(test)]
+            memory_tests::observe_live_rows(&shape, None);
             check_fill_canonical(
                 &shape,
                 got_count,
@@ -2175,3 +2201,6 @@ async fn walk_grain_list(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod memory_tests;
