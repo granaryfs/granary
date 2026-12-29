@@ -5,6 +5,9 @@ use crate::encoding::record::RecordOperation;
 use crate::lists::file::FilePart;
 use crate::lists::folder::{FolderPart, FolderProfile};
 
+mod walk;
+pub use walk::list_walk_probe;
+
 /// Exercises file and folder part decoding and checks exact re-encoding of accepted input.
 ///
 /// # Panics

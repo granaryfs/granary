@@ -278,17 +278,7 @@ fn single_frame_alternatives_are_accepted_and_bounded() {
     let data = testkit::fill(13, 4096);
     let canonical = c.compress_grain(&data).unwrap_or_else(|e| panic!("{e}"));
 
-    // The same grain through a compressor with the content-checksum
-    // flag ON — one frame, so law 2 admits it.
-    let mut checksummed = zstd::bulk::Compressor::new(ZSTD_LEVEL).unwrap_or_else(|e| panic!("{e}"));
-    checksummed
-        .set_parameter(zstd::zstd_safe::CParameter::ChecksumFlag(true))
-        .unwrap_or_else(|e| panic!("{e}"));
-    let alt_payload = checksummed
-        .compress(&data)
-        .unwrap_or_else(|e| panic!("{e}"));
-    let mut alt = canonical[..FRAME_HEADER_LEN].to_vec();
-    alt.extend_from_slice(&alt_payload);
+    let alt = checksummed_frame(&data, &canonical);
 
     // DIFFERENT BYTES, SAME GRAIN, ACCEPTED — the honest statement
     // of the accept set. If a future change makes this Err, that is
@@ -308,6 +298,89 @@ fn single_frame_alternatives_are_accepted_and_bounded() {
         c.compress_grain(&data).unwrap_or_else(|e| panic!("{e}")),
         canonical
     );
+}
+
+/// Uses the canonical outer header and a single Zstandard checksummed payload.
+fn checksummed_frame(data: &[u8], canonical: &[u8]) -> Vec<u8> {
+    let mut compressor = zstd::bulk::Compressor::new(ZSTD_LEVEL).unwrap_or_else(|e| panic!("{e}"));
+    compressor
+        .set_parameter(zstd::zstd_safe::CParameter::ChecksumFlag(true))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let mut frame = canonical[..FRAME_HEADER_LEN].to_vec();
+    frame.extend_from_slice(&compressor.compress(data).unwrap_or_else(|e| panic!("{e}")));
+    frame
+}
+
+/// Checks raw and typed identities on canonical and checksummed piece frames.
+#[test]
+fn piece_frames_use_selected_identity() {
+    use granary_core::hash::GrainId;
+    use granary_core::lists::file::{ListDecodeError, hash_piece, verify_piece};
+
+    let mut codec = codec();
+    let plain = testkit::fill(13, 4096);
+    let length = plain.len() as u64;
+    let raw_id = GrainId::of(&plain);
+    let piece_id = hash_piece(&plain).unwrap_or_else(|e| panic!("{e}"));
+    assert_ne!(raw_id, piece_id);
+    let canonical = codec
+        .compress_grain(&plain)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let alternative = checksummed_frame(&plain, &canonical);
+    let mut buffer = Vec::new();
+    for frame in [&canonical, &alternative] {
+        assert_eq!(
+            u64::from(
+                decode_frame_header(frame)
+                    .unwrap_or_else(|e| panic!("{e}"))
+                    .unpacked_len
+            ),
+            length
+        );
+        let decoded = codec
+            .decompress_frame_into(frame, &mut buffer)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(GrainId::of(decoded), raw_id);
+        assert_ne!(GrainId::of(decoded), piece_id);
+        assert_eq!(verify_piece(decoded, piece_id, length), Ok(()));
+        assert_eq!(
+            verify_piece(decoded, raw_id, length),
+            Err(ListDecodeError::PieceIdMismatch)
+        );
+        assert_eq!(
+            verify_piece(decoded, piece_id, length + 1),
+            Err(ListDecodeError::PieceLengthMismatch)
+        );
+        assert_eq!(
+            codec
+                .recompress_matches(decoded, frame)
+                .unwrap_or_else(|e| panic!("{e}")),
+            frame == &canonical
+        );
+    }
+
+    let mut changed_plain = plain;
+    changed_plain[0] ^= 1;
+    let changed_frame = codec
+        .compress_grain(&changed_plain)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let decoded = codec
+        .decompress_frame_into(&changed_frame, &mut buffer)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_ne!(GrainId::of(decoded), raw_id);
+    assert_eq!(
+        verify_piece(decoded, piece_id, length),
+        Err(ListDecodeError::PieceIdMismatch)
+    );
+
+    let mut damaged = alternative;
+    *damaged
+        .last_mut()
+        .unwrap_or_else(|| panic!("missing frame payload")) ^= 1;
+    assert!(matches!(
+        codec.decompress_frame_into(&damaged, &mut buffer),
+        Err(CodecError::FrameInvalid)
+    ));
 }
 
 #[test]

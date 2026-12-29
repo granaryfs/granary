@@ -331,7 +331,7 @@ impl FilePart {
     }
 
     /// Checks row values and neighbours within the part and computes its totals.
-    fn validate_totals(&self) -> Result<FileTotals, ListEncodeError> {
+    pub(super) fn validate_totals(&self) -> Result<FileTotals, ListEncodeError> {
         let mut totals = FileTotals::default();
         match self {
             Self::Leaf(rows) => {

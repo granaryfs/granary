@@ -14,8 +14,8 @@
 //! the one such path in this file carries one extra `super`
 //! segment relative to the same body inline in the parent.
 
-use super::super::{CodecError, GrainCodec, ZSTD_LEVEL};
-use granary_core::binfmt::FRAME_HEADER_LEN;
+use super::super::CodecError;
+use super::{checksummed_frame, codec};
 use granary_core::hash::GrainId;
 use granary_core::testkit;
 
@@ -34,7 +34,7 @@ use granary_core::testkit;
 /// pinned as NOT canonical.
 #[test]
 fn recompress_matches_compares_frame_bytes_and_not_grain_digests() {
-    let mut codec = GrainCodec::new().unwrap_or_else(|e| panic!("{e}"));
+    let mut codec = codec();
     let data = testkit::fill(13, 4096);
     let canonical = codec
         .compress_grain(&data)
@@ -46,21 +46,7 @@ fn recompress_matches_compares_frame_bytes_and_not_grain_digests() {
         "the encoder's own output must match"
     );
 
-    // The same grain through a compressor with the content-checksum
-    // flag ON: one zstd frame (law 2 admits it), four bytes longer,
-    // and it decompresses to exactly the same grain.
-    let mut checksummed = zstd::bulk::Compressor::new(ZSTD_LEVEL).unwrap_or_else(|e| panic!("{e}"));
-    checksummed
-        .set_parameter(zstd::zstd_safe::CParameter::ChecksumFlag(true))
-        .unwrap_or_else(|e| panic!("{e}"));
-    let alt_payload = checksummed
-        .compress(&data)
-        .unwrap_or_else(|e| panic!("{e}"));
-    let mut alt = canonical
-        .get(..FRAME_HEADER_LEN)
-        .unwrap_or_default()
-        .to_vec();
-    alt.extend_from_slice(&alt_payload);
+    let alt = checksummed_frame(&data, &canonical);
 
     assert_ne!(alt, canonical, "the alternative must be distinct bytes");
     let decoded = codec
