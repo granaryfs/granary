@@ -7883,6 +7883,131 @@ fn writable_refusal_reports_pending_offers_recovery() {
     );
 }
 
+/// Captures the complete writable-start reference refusals as written to stderr.
+#[test]
+fn writable_mount_reference_refusals_end_with_the_retry() {
+    let (success, stderr) = crate::tests::test_probe_stderr(
+        "attach::tests::writable_mount_reference_refusal_output_probe",
+    );
+    assert!(success, "{stderr}");
+    let key = root_key_str();
+    let command = format!(
+        "gran mount 'vol' '/mnt/tree' --endpoint 'https://h' \
+         --pin 'sha256/q6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6s=' \
+         --writable --store-dir '/srv/work'\\''s store' --cache-dir '/srv/cache' \
+         --root-key '{key}' --key-seed 'seed' --client-cert 'client.crt' \
+         --client-key 'client.key' --credential-context 'operator'"
+    );
+    assert_eq!(
+        stderr,
+        format!(
+            "gran mount: The server could not find a publication reference and the store keeps your saved files, so fix the missing reference before retrying (missing-reference for publication 02020202020202020202020202020202).\nThe retry needs an empty mountpoint.\n{command}\n\
+             gran mount: The server could not validate a publication reference and the store keeps your saved files, so fix the invalid reference before retrying (invalid-reference (earlier attempts unresolved)).\nThe retry needs an empty mountpoint.\n{command}\n\
+             gran mount: publish-work-limit against this head\n\
+             gran mount: The server refused the publication because the work exceeded its limit and the store keeps your saved files, so inspect the publication work before retrying (publish-work-limit against this head (earlier attempts unresolved)).\nThe retry needs an empty mountpoint.\n{command}\n\
+             gran mount: The server could not validate a publication reference and the store keeps your saved files, so fix the invalid reference before retrying (invalid-reference).\n\
+             The retry needs an empty mountpoint.\n\
+             Supply --client-key when running gran mount; its value cannot be included in a terminal command.\n"
+        )
+    );
+}
+
+/// Emits the writable mount startup diagnostic for each typed refusal.
+#[test]
+fn writable_mount_reference_refusal_output_probe() {
+    use granary_client::{CoordinationError, SyncRefusalKind, WritableStartError};
+
+    let key = root_key_str();
+    let mut words = mount_argv_at(
+        Path::new("/mnt/tree"),
+        &[
+            "--writable",
+            "--force",
+            "--store-dir",
+            "/srv/work's store",
+            "--cache-dir",
+            "/srv/cache",
+            "--root-key",
+            &key,
+            "--key-seed",
+            "seed",
+            "--client-cert",
+            "client.crt",
+            "--client-key",
+            "client.key",
+            "--credential-context",
+            "operator",
+        ],
+    );
+    for kind in [
+        SyncRefusalKind::MissingReference {
+            publication: [2; 16],
+            uncertain: false,
+        },
+        SyncRefusalKind::InvalidReference { uncertain: true },
+        SyncRefusalKind::PublishWorkLimit { uncertain: false },
+        SyncRefusalKind::PublishWorkLimit { uncertain: true },
+        SyncRefusalKind::InvalidReference { uncertain: false },
+    ] {
+        if matches!(kind, SyncRefusalKind::InvalidReference { uncertain: false }) {
+            words.extend(["--client-key", "private\nkey"].map(osstr));
+        }
+        let args = parse_mount(&words).unwrap();
+        let error = WritableStartError::Coordination(CoordinationError::SyncRefusal(kind));
+        report_writable_start_error(&error, &args, args.explicit(), &crate::terminal::write_line);
+    }
+}
+
+/// Writable store retries warn before the command when the original mount used --force.
+#[test]
+fn writable_store_retries_report_empty_mountpoint_after_force() {
+    use granary_client::{CoordinationError, SyncRefusalKind, WritableStartError};
+
+    let dir = MountScratchDir::new();
+    let words = mount_argv_at(&dir.0, &["--writable", "--force"]);
+    let mut args = parse_mount(&words).unwrap();
+    let errors = [
+        WritableStartError::Coordination(CoordinationError::SyncRefusal(
+            SyncRefusalKind::InvalidReference { uncertain: true },
+        )),
+        WritableStartError::Coordination(CoordinationError::Refused("SyncDeadline")),
+        WritableStartError::Coordination(CoordinationError::Refused("path bounds")),
+        WritableStartError::UnpublishedCommit {
+            publication_id: [2; 16],
+            other_changes: false,
+        },
+    ];
+    let notice = "The retry needs an empty mountpoint.";
+    for force in [true, false] {
+        args.force = force;
+        let stderr: Vec<_> = errors
+            .iter()
+            .map(|error| {
+                let output = RefCell::new(String::new());
+                report_writable_start_error(error, &args, args.explicit(), &|line| {
+                    *output.borrow_mut() = line.to_string();
+                });
+                output.into_inner()
+            })
+            .collect();
+        for diagnostic in &stderr {
+            let words = crate::terminal::shell_command_args(diagnostic, "mount");
+            let retry = parse_mount(&words).unwrap();
+            assert!(!retry.force, "{diagnostic}");
+            assert_eq!(retry.explicit().mountpoint, dir.0);
+        }
+        assert!(
+            stderr.iter().all(|diagnostic| if force {
+                diagnostic.lines().rev().nth(1) == Some(notice)
+            } else {
+                !diagnostic.contains(notice)
+            }),
+            "wrong empty mountpoint guidance for force={force}\n{}",
+            stderr.join("\n")
+        );
+    }
+}
+
 /// A workspace refusal prints a retry with a larger workspace when available.
 #[test]
 fn workspace_refusal_names_the_mount_with_a_larger_workspace() {
@@ -8157,10 +8282,14 @@ fn writable_store_diagnostics_round_trip_mount() {
     };
     let diagnostic = writable_start_diagnostic(&replaced, &args, args.explicit());
     assert_eq!(
-        diagnostic.lines().rev().nth(1),
+        diagnostic.lines().rev().nth(2),
         Some(
             "GranaryFS stopped because the store directory changed while it was in use, so mount the disk with the original store before retrying (WritableStoreReplaced)."
         )
+    );
+    assert_eq!(
+        diagnostic.lines().rev().nth(1),
+        Some("The retry needs an empty mountpoint.")
     );
     let (flags, pasted) = crate::terminal::shell_command(&diagnostic, "mount");
     assert_eq!(

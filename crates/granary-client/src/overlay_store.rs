@@ -21,6 +21,7 @@ mod provenance;
 mod query;
 mod recovery;
 mod replacement;
+pub(crate) mod upload_progress;
 pub(crate) use replacement::{RecoveredSuffix, RecoveryPrefix};
 mod residual;
 #[cfg(test)]

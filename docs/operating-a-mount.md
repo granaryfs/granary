@@ -356,6 +356,11 @@ than systemd's default 90 s stop timeout. A stop that kills the start while its
 publish is in flight charges that attempt, so let a finishing start end on its own
 during an outage rather than stopping it.
 
+After a writable start reaches its time limit while uploading journal changes,
+run the same mount command again with the same store. It reuses the confirmed
+uploads saved there for pieces it still needs. An interrupted bin may be
+sent again.
+
 The attached session uses RW, nosuid, nodev and default_permissions, Owner ACL,
 no allow_other, one worker and no writeback cache. It currently attaches the existing
 filesystem adapter. Writable attachments report 0755 directories, 0644 regular
@@ -819,13 +824,37 @@ At eight charged attempts the mount is fenced, later writes and syncs fail with
 Extra attempt frames use ordinary overlay capacity. A capacity refusal leaves
 the commit retained and unfenced, with no new send.
 
-The authority tokens `missing-reference`, `invalid-reference`, and
-`publish-work-limit` stop automatic sends. A missing reference keeps the
-publication and names its ID. After repairing the missing objects, use
-`gran recover` with `--acknowledge-resend <publication-id>` for one exact
-resend. An invalid reference or a work-limit refusal against this head rejects
-the commit once the retained evidence rules out earlier decisions. Recovery
-reports the token and requires existing non-landing proof before archiving.
+On a serving mount, the authority tokens `missing-reference`, `invalid-reference`,
+and `publish-work-limit` stop automatic sends. On writable mount start or
+journal-backed `gran recover`, a reference refusal at a matched, unfenced boundary
+gets one repair per invocation when any required selection proof is already local.
+GranaryFS first looks for any unanswered attempt's landing. Repair then durably
+discards old upload confirmations, rebuilds with small bins, and saves the new
+version in the same submission. GranaryFS looks for a landing again after saving
+the new version and before sending it. Unanswered earlier attempts do not
+prevent repair, and their unresolved authority decisions stay in retained history.
+The publication ID, epoch, operation and attempt counts carry forward. Interrupted
+repair keeps its new confirmations. An unreserved replacement can continue
+without starting another repair. If an earlier saved version must be finished
+first, `gran recover` finishes it, then checks and retries the candidate as
+writable start does.
+
+With no earlier version to finish, `gran recover` checks a reserved send with
+no saved answer for landing or non-landing. An inconclusive probe stops with
+`RecoveryUnresolved`. A matching `--acknowledge-resend` permits an eligible exact
+resend. A second reference refusal keeps the live boundary and staging and
+returns the actual error.
+
+Repair uploads only novelty against the verified base; it does not restore
+missing inherited content. `unavailable` and `publish-work-limit` do not trigger
+repair. `--acknowledge-resend` selects exact resend for the named live candidate.
+If repair began and its replacement has never been reserved (including while it
+is still being built), a matching acknowledgement continues the pending repair
+instead of selecting an exact resend.
+Exact resend uploads no content and cannot resend an archive; other journal work
+follows normal recovery. See
+[disk-loss recovery](operating-disk-loss-recovery.md#command-and-flags) for the
+existing consent and unresolved-publication rules.
 
 On a ready mount with the default sync profile, an fsync that arrives while a commit
 is being built, uploaded or retried waits until the commit ends, for at most 30

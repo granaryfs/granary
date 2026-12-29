@@ -29,10 +29,12 @@ pub async fn settle_recovery_boundary<P: OverlayIo + Send + Sync, T: AuthorityTr
     keys: &TrustedKeys,
     acknowledge_resend: Option<[u8; 16]>,
 ) -> Result<bool, RecoveryCommandError> {
-    settle_recovery_boundary_with_conflicts(store, remote, keys, acknowledge_resend, None).await
+    settle_recovery_boundary_with_conflicts(store, remote, keys, acknowledge_resend, None, None)
+        .await
 }
 
 /// Settles a recovery boundary and reports conflicts when given an entropy source.
+/// A repair budget is supplied only when selection proof is already available.
 ///
 /// # Cancellation safety
 /// Archival precedes replacement, and resend reservations precede dispatch.
@@ -49,6 +51,7 @@ pub(crate) async fn settle_recovery_boundary_with_conflicts<
     keys: &TrustedKeys,
     acknowledge_resend: Option<[u8; 16]>,
     mut conflict_secure: Option<&mut (dyn granary_core::secure_random::SecureRandom + Send)>,
+    reference_repair: Option<&super::ReferenceRepairBudget>,
 ) -> Result<bool, RecoveryCommandError> {
     store.check_recovery_owner()?;
     if store.recovery_rule()? == RecoveryRule::BoundaryUnrecorded {
@@ -118,7 +121,19 @@ pub(crate) async fn settle_recovery_boundary_with_conflicts<
     let missing = admission.filter(|(answer, _)| {
         *answer == crate::PublishResponse::Refused(crate::PublishRefusal::MissingReference)
     });
-    let acknowledged = acknowledge_resend == Some(*publication_id);
+    // A pending repair has no reserved replacement to resend.
+    let acknowledged =
+        acknowledge_resend == Some(*publication_id) && !super::reference_repair_pending(&record);
+    // The shared finishing engine reconstructs only this matched live boundary.
+    // An explicit acknowledgement retains every existing selector and refusal below.
+    if !archived
+        && !acknowledged
+        && !progress.fenced
+        && (super::saved_reference_refusal(&record) || super::reference_repair_pending(&record))
+        && reference_repair.is_some_and(|budget| budget.permits(*publication_id))
+    {
+        return Ok(false);
+    }
     let missing_error = || {
         admission_error(false)
             .unwrap_or(CoordinationError::Refused("missing-reference"))
@@ -310,9 +325,14 @@ pub(crate) async fn settle_recovery_boundary_with_conflicts<
     Ok(conflict)
 }
 
-/// The two saved admission answers which owe a report after boundary removal.
+/// Finds an archive's saved refusal, including the source of a pending repair.
+/// Recovery saves the report before stripping the boundary and delivers it afterward.
 pub(crate) fn reportable_refusal(record: &Submission) -> Option<ReportRefusal> {
-    let (refusal, _) = super::coordinator::saved_admission_refusal(record)?;
+    let (refusal, _) = if super::reference_repair_pending(record) {
+        super::coordinator::saved_refusal_candidate(record)?
+    } else {
+        super::coordinator::saved_admission_refusal(record)?
+    };
     match refusal {
         crate::PublishRefusal::InvalidReference => Some(ReportRefusal::InvalidReference),
         crate::PublishRefusal::PublishWorkLimit => Some(ReportRefusal::PublishWorkLimit),

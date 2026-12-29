@@ -49,6 +49,13 @@ pub trait OverlayIo: std::fmt::Debug {
     /// # Errors
     /// Returns a custody or persistence error; never repairs permissions.
     fn modified(&mut self, path: &Path) -> io::Result<Option<(i64, i64)>>;
+    /// Identifies a checked file when the adapter provides stable identities.
+    ///
+    /// # Errors
+    /// Returns a custody or persistence error.
+    fn file_identity(&mut self, _path: &Path) -> io::Result<Option<(u64, u64)>> {
+        Ok(None)
+    }
     /// # Errors
     /// Returns a custody or persistence error; never repairs permissions.
     fn read_at(&mut self, path: &Path, offset: u64, length: usize) -> io::Result<Vec<u8>>;
@@ -199,6 +206,9 @@ impl OverlayIo for OverlayDisk {
         let meta = self.leaf(path, false)?.metadata()?;
         Ok(Some((meta.mtime(), meta.mtime_nsec())))
     }
+    fn file_identity(&mut self, path: &Path) -> io::Result<Option<(u64, u64)>> {
+        fsguard::file_identity(&self.leaf(path, false)?).map(Some)
+    }
     fn read_at(&mut self, path: &Path, offset: u64, length: usize) -> io::Result<Vec<u8>> {
         let mut file = self.leaf(path, false)?;
         file.seek(SeekFrom::Start(offset))?;
@@ -238,9 +248,10 @@ impl OverlayIo for OverlayDisk {
     fn sync(&mut self, path: &Path) -> io::Result<()> {
         self.leaf(path, false)?.sync_all()
     }
+    /// Checks custody, then syncs the directory's entries.
     fn sync_directory(&mut self, path: &Path) -> io::Result<()> {
         self.directory(path)?;
-        fsguard::open_directory(path)?.sync_all()
+        fsguard::at::sync_parent_all(&fsguard::open_directory(path)?)
     }
     #[expect(
         clippy::disallowed_methods,

@@ -1646,7 +1646,14 @@ pub(super) async fn send_once<T: AuthorityTransport, J: PublicationJournal>(
     }
 }
 
+/// Finds the refusal for the active candidate or a repair awaiting replacement.
 pub(super) fn saved_admission_refusal(record: &Submission) -> Option<(PublishRefusal, &Candidate)> {
+    saved_refusal_candidate(record)
+        .filter(|(_, candidate)| candidate.role == Role::Active || saved_reference_refusal(record))
+}
+
+/// Finds the candidate whose latest attempt received the saved admission refusal.
+pub(super) fn saved_refusal_candidate(record: &Submission) -> Option<(PublishRefusal, &Candidate)> {
     let answer = record.last_response.as_ref()?;
     let refusal = match (answer.status, answer.token.as_slice()) {
         (400, b"missing-reference") => PublishRefusal::MissingReference,
@@ -1654,12 +1661,67 @@ pub(super) fn saved_admission_refusal(record: &Submission) -> Option<(PublishRef
         (413, b"publish-work-limit") => PublishRefusal::PublishWorkLimit,
         _ => return None,
     };
-    let active = record.candidates.iter().find(|candidate| {
-        candidate.role == Role::Active
-            && candidate.number == answer.candidate
+    let candidate = record.candidates.iter().find(|candidate| {
+        candidate.number == answer.candidate
+            && candidate.evidence.started == answer.attempt
             && candidate.evidence.last_answered_attempt == answer.attempt
     })?;
-    Some((refusal, active))
+    Some((refusal, candidate))
+}
+
+/// Finds the current candidate named by the saved reference refusal, including history.
+pub(super) fn saved_reference_refusal_candidate(record: &Submission) -> Option<&Candidate> {
+    let (refusal, candidate) = saved_refusal_candidate(record)?;
+    (matches!(
+        refusal,
+        PublishRefusal::MissingReference | PublishRefusal::InvalidReference
+    ) && candidate.role != Role::Retired
+        && Some(candidate.request) == record.current)
+        .then_some(candidate)
+}
+
+/// Whether the saved refusal still applies to the active candidate or a repair awaiting one.
+pub(crate) fn saved_reference_refusal(record: &Submission) -> bool {
+    saved_reference_refusal_candidate(record).is_some_and(|candidate| {
+        candidate.role == Role::Active || !record.candidates.iter().any(|c| c.role == Role::Active)
+    })
+}
+
+/// Recognizes a begun reference repair whose replacement has never been reserved.
+/// The source refusal distinguishes it from an ordinary unsent rebase candidate.
+pub(crate) fn reference_repair_pending(record: &Submission) -> bool {
+    saved_reference_refusal_candidate(record).is_some_and(|source| {
+        source.role == Role::History
+            && record
+                .candidates
+                .iter()
+                .find(|c| c.role == Role::Active)
+                .is_none_or(|replacement| replacement.evidence.started == 0)
+    })
+}
+
+/// Invalidates upload hints before saving the no-active repair transition.
+async fn begin_reference_repair<J: PublicationJournal>(
+    journal: &mut J,
+    record: &mut Submission,
+) -> Result<bool, RecoveryError> {
+    let pending = reference_repair_pending(record);
+    if !saved_reference_refusal(record) {
+        return Ok(false);
+    }
+    if !journal.begin_reference_repair(pending).await? {
+        return Ok(false);
+    }
+    if !pending {
+        for candidate in &mut record.candidates {
+            if candidate.role == Role::Active {
+                candidate.role = Role::History;
+            }
+        }
+        record.phase = Phase::Rebase;
+        save_at(journal, record, None).await?;
+    }
+    Ok(true)
 }
 
 /// Continues a retained submission through its journal and dispatch barriers.
@@ -1682,6 +1744,8 @@ async fn drive<T: AuthorityTransport, J: PublicationJournal>(
     let mut bound = None;
     let mut response = None;
     let mut retry_reason = crate::RetryReason::Transient;
+    let mut repairing = false;
+    let repair_lane = !exact && writer.is_some();
     loop {
         if record.is_complete() {
             return Ok(result(record, PublicationOutcome::Pending, response, None));
@@ -1724,7 +1788,9 @@ async fn drive<T: AuthorityTransport, J: PublicationJournal>(
                     ));
                 }
                 Phase::ProbeStarted(_) | Phase::Unresolved(_) if !classification_owed => {
-                    record.phase = if saved_refusal.is_some() {
+                    record.phase = if record.candidates.iter().any(|c| c.role == Role::Active)
+                        && (saved_refusal.is_some() || reference_repair_pending(record))
+                    {
                         Phase::Ready
                     } else {
                         Phase::Rebase
@@ -1781,6 +1847,41 @@ async fn drive<T: AuthorityTransport, J: PublicationJournal>(
         };
         if record.is_complete() {
             continue;
+        }
+        // A saved, unreserved replacement needs only the ordinary send barrier.
+        let pending_repair = reference_repair_pending(record) && saved_reference_refusal(record);
+        let repair_allowed = p.journal.permits_reference_repair();
+        if repair_lane
+            && (pending_repair && !repairing
+                || !pending_repair && repair_allowed && saved_reference_refusal(record))
+        {
+            let full = record
+                .candidates
+                .iter()
+                .filter(|c| c.evidence.started != 0)
+                .count()
+                >= retained::MAX_CANDIDATES;
+            if full {
+                return Ok(result(
+                    record,
+                    PublicationOutcome::Unresolved,
+                    response.or(saved_refusal),
+                    Some("candidate capacity exhausted".into()),
+                ));
+            }
+            if !exhausted && repair_allowed {
+                p.journal
+                    .check_dispatch_deadline(record.frozen.initial_root.len() as u64)?;
+                repairing = begin_reference_repair(p.journal, record).await?;
+            }
+            if pending_repair && !repairing {
+                return Ok(result(
+                    record,
+                    PublicationOutcome::Unresolved,
+                    response.or(saved_refusal),
+                    None,
+                ));
+            }
         }
         if matches!(record.phase, Phase::Ready)
             && let Some((refusal, _)) = saved_admission_refusal(record)
@@ -2035,6 +2136,12 @@ async fn drive<T: AuthorityTransport, J: PublicationJournal>(
                     PublishResponse::Refused(_)
                         | PublishResponse::Conflict(CheckedConflict::VolumeDamaged)
                 ) {
+                    if repair_lane
+                        && p.journal.permits_reference_repair()
+                        && saved_reference_refusal(record)
+                    {
+                        continue;
+                    }
                     return Ok(result(record, PublicationOutcome::Refused, response, None));
                 }
             }

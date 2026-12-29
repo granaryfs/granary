@@ -444,14 +444,32 @@ fn refusal_diagnostic<'a>(
 /// The recovery step after the store could not be read or written.
 const RECOVERY_STORE_IO_REMEDY: &str = "GranaryFS could not read or write the saved work and the store keeps your saved files, so check that its disk is mounted, accessible and has free space before retrying.";
 
-/// Gives the terminal sentence and retry decision, using the startup identifier for damaged evidence when supplied.
+/// Gives the terminal sentence and retry decision for coordination errors.
+/// Damaged selected evidence uses the startup identifier when supplied.
 pub(crate) fn coordination_remedy(
     error: &granary_client::CoordinationError,
     damage_name: Option<&str>,
 ) -> Option<(String, bool)> {
-    use granary_client::{CoordinationError, OverlayError, RecoveryError, SelectedProofError};
+    use granary_client::{
+        CoordinationError, OverlayError, RecoveryError, SelectedProofError, SyncRefusalKind,
+    };
 
     match error {
+        CoordinationError::SyncRefusal(kind) => {
+            let sentence = match kind {
+                SyncRefusalKind::MissingReference { .. } => {
+                    "The server could not find a publication reference and the store keeps your saved files, so fix the missing reference before retrying."
+                }
+                SyncRefusalKind::InvalidReference { .. } => {
+                    "The server could not validate a publication reference and the store keeps your saved files, so fix the invalid reference before retrying."
+                }
+                SyncRefusalKind::PublishWorkLimit { uncertain: true } => {
+                    "The server refused the publication because the work exceeded its limit and the store keeps your saved files, so inspect the publication work before retrying."
+                }
+                _ => return None,
+            };
+            Some((named_refusal_sentence(sentence, &error.to_string()), true))
+        }
         CoordinationError::Overlay(OverlayError::Io(error))
             if error.kind() != io::ErrorKind::InvalidData =>
         {
@@ -557,6 +575,12 @@ pub(crate) fn writable_store_diagnostic<'a>(
     use granary_client::WritableStartError;
     use std::fmt::Write as _;
 
+    // These two formatters supply their own advice. Keep the extra notice
+    // directly above the command when they can render one.
+    let with_notice = |next| match retry_notice {
+        Some(notice) => format!("{notice}\n{next}"),
+        None => next,
+    };
     if let WritableStartError::UnpublishedCommit {
         publication_id,
         other_changes,
@@ -568,11 +592,12 @@ pub(crate) fn writable_store_diagnostic<'a>(
             None,
             None,
             command,
-            retry(None),
+            retry(None).map(with_notice),
         ));
     }
     if error.name() == "path bounds" {
-        return Some(path_limit_diagnostic(error, command, retry(None)));
+        let next = retry(None).map(with_notice);
+        return Some(path_limit_diagnostic(error, command, next));
     }
     if let WritableStartError::ReadView(_) = error
         && error.name() == "WritableReadViewRefused"

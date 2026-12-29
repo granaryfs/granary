@@ -56,6 +56,7 @@ pub(crate) struct FinishInputs<'a, R, C> {
     pub(crate) after_landing: fn(),
     pub(crate) keys: TrustedKeys,
     pub(crate) may_publish: bool,
+    pub(crate) reference_repair: crate::recovery::ReferenceRepairBudget,
     /// A transport for classifying a selected dirty-journal root.
     pub(crate) selection_transport: Option<&'a R>,
     /// The saved cut's proof from the replayed journal.
@@ -79,7 +80,7 @@ pub(crate) fn finish_bound_store<R, P, C>(
 ) -> Result<(WritableStore<P>, bool), WritableStartError>
 where
     R: WritableAuthority + SyncRemote + AuthorityTransport + Sync + 'static,
-    P: OverlayIo + Send + Sync + 'static,
+    P: OverlayIo + Clone + Send + Sync + 'static,
     C: Clock + 'static,
 {
     let FinishInputs {
@@ -96,6 +97,7 @@ where
         after_landing,
         keys,
         may_publish,
+        reference_repair,
         selection_transport,
         local_proof,
         refuse,
@@ -141,11 +143,16 @@ where
             && mediator.has_selected_ordinary_recovery_evidence()
             && matches!(commits.as_slice(), [RecoveryCommit::Boundary { .. }])
             && mediator.recovery_rule()? == crate::RecoveryRule::BoundaryArchived;
-        let refused_lane =
+        let repair_lane = lane
+            && record.as_ref().is_some_and(|r| {
+                reference_repair.permits(r.publication_id)
+                    && crate::recovery::saved_reference_refusal(r)
+            });
+        let terminal_lane =
             archived || (lane && record.is_some_and(|r| crate::sync::terminal_non_landing(&r)));
-        Ok::<_, WritableStartError>((base, lane, refused_lane, commits))
+        Ok::<_, WritableStartError>((base, lane, terminal_lane, repair_lane, commits))
     })();
-    let (mut base, mut lane, refused_lane, commits) = match steps {
+    let (mut base, mut lane, terminal_lane, repair_lane, commits) = match steps {
         Ok(state) => state,
         Err(error) => {
             report(
@@ -225,19 +232,17 @@ where
         report_failure(store, error)
     };
     let unsubmitted =
-        !lane && !refused_lane && matches!(commits.as_slice(), [RecoveryCommit::Boundary { .. }]);
-    if (unsubmitted || refused_lane && may_publish)
-        && marked
-        && !landed_selection
-        && !installed_selection
-        && proved_local.is_none()
-    {
-        selected_published = if let Some(transport) = selection_transport {
-            selected_is_published(&mut mediator, transport, runtime, &keys, deadline)
-                .map_err(|error| proof_failure(&mediator, error))?
-        } else {
-            false
-        };
+        !lane && !terminal_lane && matches!(commits.as_slice(), [RecoveryCommit::Boundary { .. }]);
+    let selection_unproved = !landed_selection && !installed_selection && proved_local.is_none();
+    let repair_needs_proof = selection_unproved && (marked || needs_proof);
+    let must_prove_selection =
+        (unsubmitted || terminal_lane && may_publish) && marked && selection_unproved;
+    if must_prove_selection {
+        selected_published = selection_transport
+            .map_or(Ok(false), |transport| {
+                selected_is_published(&mut mediator, transport, runtime, &keys, deadline)
+            })
+            .map_err(|error| proof_failure(&mediator, error))?;
         if !selected_published {
             return Err(proof_failure(
                 &mediator,
@@ -245,6 +250,8 @@ where
             ));
         }
     }
+    let repair_permitted = !repair_needs_proof;
+    let refused_lane = terminal_lane && !(repair_lane && repair_permitted);
     if unsubmitted {
         mediator
             .reconcile_unsubmitted_commit()
@@ -474,6 +481,7 @@ where
                         &reason,
                     )
                     .map_err(|error| report_failure(&store, error))?;
+                    let _ = store.remove_upload_progress();
                     report(Outcome::Clean, &store, false, reason.get());
                     close()?;
                     if let Some(event) = event {
@@ -677,6 +685,7 @@ where
                 mediator.archive_acknowledged_missing_commit(None)?;
             }
             mediator.retire_finished_journal_prefixes()?;
+            let _ = mediator.remove_upload_progress();
             report(Outcome::Clean, &mediator, false, reason.get());
             close()?;
             return Ok((mediator, publication_proved.get()));
@@ -692,6 +701,18 @@ where
         }
     };
     // One mount-less engine. Only a mount start gets the publish budget.
+    // An exact retry can receive its first checked refusal during finishing.
+    // Permit repair only with selection proof available without a remote lookup.
+    let reference_repair = repair_permitted.then_some(reference_repair);
+    mediator.reference_repair = reference_repair.as_ref().is_some_and(|budget| {
+        commits.iter().all(|commit| match commit {
+            RecoveryCommit::Boundary { publication_id, .. } => budget.permits(*publication_id),
+            RecoveryCommit::Landed { .. } => true,
+        })
+    });
+    let reference_repair =
+        reference_repair.map(|budget| (budget, mediator.prepare_upload_progress_removal()));
+    let upload_progress = mediator.upload_progress_file();
     let shared = SharedWritableStore::new(mediator);
     let engine_remote = remote.clone();
     let content = crate::MountSyncContent::for_recovery(shared.clone(), engine_remote.clone());
@@ -720,6 +741,12 @@ where
         )
         .await
         .map_err(|error| (error, true, false))?;
+        if let Some(file) = upload_progress {
+            engine.set_upload_progress(file);
+        }
+        if let Some((budget, remove)) = reference_repair {
+            engine.set_reference_repair(budget, remove);
+        }
         #[cfg(test)]
         if let Some(floor) = hooks.dispatch_floor {
             engine.set_start_dispatch_floor_for_test(floor);
@@ -853,6 +880,7 @@ where
         }
         publication_proved.set(true);
     }
+    let _ = store.remove_upload_progress();
     Ok((store, publication_proved.get()))
 }
 
@@ -984,6 +1012,7 @@ fn finish_step_error(
     }
 }
 
+/// Detaches a finishing engine and clears its invocation-only attachment policy.
 fn detach_finished<P: OverlayIo>(
     shared: SharedWritableStore<P>,
 ) -> Result<WritableStore<P>, WritableStartError> {
@@ -994,6 +1023,7 @@ fn detach_finished<P: OverlayIo>(
     if !store.detach_sync_engine() {
         return Err(leaked);
     }
+    store.reference_repair = false;
     Ok(store)
 }
 
@@ -1228,8 +1258,9 @@ where
         ))
         .await?;
         if !matches!(result.outcome, PublicationOutcome::Landed(_)) {
-            // A proven refusal or an exhausted budget has fenced the
-            // store, and that fence is the answer.
+            if let Some(error) = result.admission_error() {
+                return Err(error);
+            }
             shared.with(|store| store.sync_admission_open())?;
             return Err(crate::sync::refused("SyncCommitUnresolved"));
         }

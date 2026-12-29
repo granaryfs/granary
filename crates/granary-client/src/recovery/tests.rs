@@ -106,6 +106,33 @@ fn named_overlay_capacity_refusal_is_a_recovery_limit() {
     }
 }
 
+/// A probe of foreign occupancy keeps the refusal that identifies pending repair.
+#[test]
+fn reference_repair_history_survives_probe() {
+    for token in [b"missing-reference".as_slice(), b"invalid-reference"] {
+        let mut record = record();
+        let old = record.candidates.first_mut().unwrap();
+        old.role = Role::History;
+        old.evidence.proved_no_write = 1;
+        old.evidence.last_answered_attempt = 1;
+        record.last_response = Some(granary_core::retained_submission::LastResponse {
+            candidate: old.number,
+            attempt: 1,
+            status: 400,
+            token: token.to_vec(),
+            answer: Vec::new(),
+        });
+        record.phase = Phase::ProbeStarted(Probe {
+            cycle: record.generation,
+            seq: 1,
+            reason: ProbeReason::Started,
+        });
+        compare(&mut record, None, [(1, GrainId::of(b"foreign"))]);
+        assert_eq!(record.candidates.len(), 1, "probe erased repair history");
+        assert!(record.last_response.is_some());
+    }
+}
+
 #[test]
 fn two_reinitialisations_keep_a_and_b_when_a_lands_late() {
     let seed = 19307;

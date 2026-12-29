@@ -57,22 +57,34 @@ pub(crate) fn advance(
         }
         return Ok(next);
     }
-    let temporary = format!("{name}.tmp");
-    let path = root.join(&temporary);
-    if io.length(&path)?.is_some() {
-        io.remove(&path)?;
-    }
-    durable_file(
+    write_durable_sibling(
         io,
         faults,
         root,
-        &temporary,
         name,
         &next.encode(),
         "overlay.progress",
         next.installed_base_seq.max(next.armed.1),
     )?;
     Ok(next)
+}
+
+/// Replaces a control file and discards any temporary left by an earlier write.
+pub(super) fn write_durable_sibling(
+    io: &mut impl OverlayIo,
+    faults: &FaultControl,
+    root: &Path,
+    name: &str,
+    bytes: &[u8],
+    fault_name: &'static str,
+    seq: u64,
+) -> Result<(), OverlayError> {
+    let temporary = format!("{name}.tmp");
+    let path = root.join(&temporary);
+    if io.length(&path)?.is_some() {
+        io.remove(&path)?;
+    }
+    durable_file(io, faults, root, &temporary, name, bytes, fault_name, seq)
 }
 
 impl<P: OverlayIo> OverlayStore<P> {

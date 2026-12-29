@@ -112,7 +112,8 @@ fn verb_result(output: &Output, code: i32, stdout: &str, refusal: &str) {
     }
 }
 
-async fn provision(path: PathBuf) -> (Epoch, Vec<u8>) {
+/// Creates the volume and its intent state with the real `initialise` command.
+pub(super) async fn provision(path: PathBuf) -> (Epoch, Vec<u8>) {
     assert_eq!(std::fs::metadata(&path).unwrap().mode() & 0o777, 0o700);
     assert!(
         !path.join("alpha.log").exists(),

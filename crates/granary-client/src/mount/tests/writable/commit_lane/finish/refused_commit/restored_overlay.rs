@@ -66,7 +66,7 @@ fn run_with_missing_commit(
         recover_with_reports(
             stopped,
             writer,
-            (Some(writer), Some(id)),
+            (Some(writer), Some(id), None),
             130,
             crate::FaultControl::default(),
             (&stopped.tree.seed, &trusted(&stopped.tree)),
@@ -407,7 +407,7 @@ fn older_mount_state_requires_exact_consent_and_archives_after_checks() {
                 recover_with_reports(
                     &stopped,
                     record.frozen.writer_identity,
-                    (Some(record.frozen.writer_identity), consent),
+                    (Some(record.frozen.writer_identity), consent, None),
                     130,
                     faults,
                     (&stopped.tree.seed, &trusted(&stopped.tree)),
@@ -489,7 +489,7 @@ fn older_overlay_requires_both_consents_to_take_over() {
         recover_with_reports(
             &stopped,
             writer,
-            (takeover, omission),
+            (takeover, omission, None),
             130,
             crate::FaultControl::default(),
             (&stopped.tree.seed, &trusted(&stopped.tree)),

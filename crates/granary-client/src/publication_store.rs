@@ -599,12 +599,18 @@ impl PublicationStore<'_> {
     /// the record must not be acted on before a `load`.
     /// # Errors
     /// Poison, enumeration, scope or an unresolved record under another scope.
+    #[cfg_attr(test, track_caller)]
     pub fn observe(
         &self,
         scope: &Scope,
         volume: &VolumeName,
     ) -> Result<Option<Submission>, PublicationStoreError> {
         self.ready()?;
+        #[cfg(test)]
+        tracing::trace!(
+            caller = std::panic::Location::caller().file(),
+            "observe retained submission"
+        );
         self.inspect(scope, volume, archive_read_error, LoadSelection::Resume)
     }
 

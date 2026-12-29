@@ -6,7 +6,7 @@
 
 use super::shutdown::{
     HANG, PROFILES, ResumeOnDrop, controller, create, cut_while_held, fixture_with, run_clock_past,
-    unmount_lines, wait_fired, wait_until,
+    unmount_lines, wait_until,
 };
 use super::*;
 use crate::overlay_test_support::{
@@ -46,8 +46,13 @@ mod recovery;
 mod refused_commit;
 mod residual;
 mod saved_evidence;
+mod semantic_clean;
 mod tree_cap;
+mod upload_progress;
+
 mod workspace;
+
+use semantic_clean::{register_unpublished, semantic_clean_fixture, semantic_history};
 
 /// Replaces the saved answer status and token in a test submission file.
 fn write_saved_answer(path: &Path, record: &mut Submission, status: u16, token: &[u8]) {
@@ -137,7 +142,7 @@ fn recover_with_keys(
     recover_with_reports(
         stopped,
         writer,
-        (acknowledge, None),
+        (acknowledge, None, None),
         entropy,
         faults,
         (seed, keys),
@@ -146,10 +151,18 @@ fn recover_with_keys(
 }
 
 /// Runs the mount recovery fixture, optionally delivering reports through the command's sink.
+#[expect(
+    clippy::type_complexity,
+    reason = "keeps the command's three independent optional acknowledgements together in the fixture"
+)]
 fn recover_with_reports(
     stopped: &Stopped,
     writer: [u8; 16],
-    (acknowledge, acknowledge_missing_commit): (Option<[u8; 16]>, Option<[u8; 16]>),
+    (acknowledge, acknowledge_missing_commit, acknowledge_resend): (
+        Option<[u8; 16]>,
+        Option<[u8; 16]>,
+        Option<[u8; 16]>,
+    ),
     entropy: u8,
     faults: crate::FaultControl,
     (seed, keys): (&[u8; 32], &granary_store::crypto::TrustedKeys),
@@ -183,7 +196,7 @@ fn recover_with_reports(
         publisher_keys: keys,
         writer,
         acknowledge_takeover: acknowledge,
-        acknowledge_resend: None,
+        acknowledge_resend,
         acknowledge_missing_commit,
         faults,
     };
@@ -441,29 +454,40 @@ fn restart_on(
     result
 }
 
-/// Restarts with the finish's commit held at `phase` of `sync.commit` and
+/// Restarts with finishing held at the supplied fault point and phase and
 /// checks that it reports a cut within two ticks after `bound` on the paused
-/// clock. Returns the start's result and whether it returned before the hold
-/// was released.
+/// clock. Returns the start's result, whether it returned before the hold was
+/// released, and the observation made before advancing the clock.
 #[track_caller]
-fn restart_cut_while_held(
+fn restart_cut_while_held<T: Send + 'static>(
     stopped: &Stopped,
-    phase: &'static str,
+    (point, phase): (&'static str, &'static str),
     bound: std::time::Duration,
     events: &Events,
-) -> (Result<Readiness, WritableStartError>, bool) {
+    observe_held: impl FnOnce() -> T + Send + 'static,
+) -> (Result<Readiness, WritableStartError>, bool, T) {
     // Tokio can round the deadline up and the current time down to a
     // millisecond. Two ticks let the timer fire with the call still held.
     const TIMER_ROUNDING_MS: u64 = 2;
     let faults = crate::FaultControl::default();
-    faults.arm("sync.commit", phase, 1, crate::FaultAction::Block);
+    faults.arm(point, phase, 1, crate::FaultAction::Block);
     start_faults_for_test(faults.clone());
     let (returned, release) = std::sync::mpsc::channel::<()>();
     let runtime = paused_runtime();
     let start = runtime.handle().clone();
     let holder = std::thread::spawn(move || {
         let _resume = ResumeOnDrop(faults.clone());
-        wait_fired(&faults, "sync.commit", phase);
+        wait_until("held finishing fault", || {
+            faults
+                .sync_fired()
+                .iter()
+                .any(|event| event.name == point && event.phase == phase)
+                || faults
+                    .fired()
+                    .iter()
+                    .any(|event| event.name == point && event.phase == phase)
+        });
+        let observation = observe_held();
         {
             let _entered = start.enter();
             drop(crate::SyncRuntime::spawn::<()>(
@@ -473,12 +497,12 @@ fn restart_cut_while_held(
         }
         // A start that waits for the held call is released here, and fails
         // its row, instead of hanging.
-        release.recv_timeout(HANG).is_ok()
+        (release.recv_timeout(HANG).is_ok(), observation)
     });
     let result = restart_on(stopped, runtime, events);
     start_faults_for_test(crate::FaultControl::default());
     let _ = returned.send(());
-    let returned_while_held = holder.join().unwrap();
+    let (returned_while_held, observation) = holder.join().unwrap();
     let report = finish_report_for_test();
     let elapsed_ms = bound.as_millis()..=bound.as_millis() + u128::from(TIMER_ROUNDING_MS);
     assert_eq!(
@@ -490,7 +514,7 @@ fn restart_cut_while_held(
         Some((Outcome::Incomplete(Cause::Deadline), Some(Cut::Bound), true)),
         "held at {phase}: {report:?}"
     );
-    (result, returned_while_held)
+    (result, returned_while_held, observation)
 }
 
 /// Restarts the stopped mount with the supplied fault control.
@@ -1603,8 +1627,13 @@ fn a_phase_past_its_bound_refuses_and_keeps_everything() {
                 ..FinishHooks::default()
             });
             let events = Events::default();
-            let (result, returned_while_held) =
-                restart_cut_while_held(&stopped, phase, PHASE_BOUND, &events);
+            let (result, returned_while_held, ()) = restart_cut_while_held(
+                &stopped,
+                ("sync.commit", phase),
+                PHASE_BOUND,
+                &events,
+                || (),
+            );
             assert!(
                 returned_while_held,
                 "held at {phase}: the start waited for it"
@@ -2633,221 +2662,18 @@ fn a_cut_finish_returns_within_its_bound_and_slack() {
         ..FinishHooks::default()
     });
     let events = Events::default();
-    let (result, returned_while_held) =
-        restart_cut_while_held(&stopped, "landed_readback", CUT_BOUND, &events);
+    let (result, returned_while_held, ()) = restart_cut_while_held(
+        &stopped,
+        ("sync.commit", "landed_readback"),
+        CUT_BOUND,
+        &events,
+        || (),
+    );
     finish_hooks_for_test(FinishHooks::default());
     assert_eq!(
         (returned_while_held, outcome(&result)),
         (true, "WritableAuthorityUnavailable"),
         "held readback"
-    );
-}
-
-fn register_unpublished(fixture: &mut EngineMount, seq: u64) -> Vec<u8> {
-    let published = fixture
-        .runtime
-        .block_on(remote_handle(&fixture.tree.mem).get_root(fixture.tree.volume.as_str(), seq))
-        .unwrap()
-        .unwrap();
-    let doc = root::decode_root(&published).unwrap();
-    let seq = doc.seq + 1;
-    let prepared =
-        super::carry_forward::signed(&fixture.tree.key, doc, seq, Some(GrainId::of(&published)));
-    super::carry_forward::plant_registered_root(
-        &mut fixture.ready,
-        &fixture.state,
-        prepared.clone(),
-    );
-    prepared
-}
-
-fn semantic_clean_fixture(unpublished: bool) -> Stopped {
-    let mut fixture = fixture_with(crate::SyncProfile::DurablePrepared);
-    create(fixture.ready.backend_for_test(), "a", DIRTY);
-    let _object = fixture
-        .ready
-        .backend_for_test()
-        .overlay_open(&handler_path(b"a"))
-        .unwrap()
-        .unwrap();
-    let mut selected = None;
-    let (cut, stopped) = shut_down(
-        fixture,
-        crate::sync::DEFAULT_SHUTDOWN_BOUND,
-        |fixture, cut| {
-            if !unpublished {
-                return;
-            }
-            let Outcome::Committed(seq) = cut else {
-                panic!("premise: semantic-clean fixture shutdown committed: {cut:?}");
-            };
-            selected = Some(register_unpublished(fixture, seq));
-        },
-    );
-    let input = input(&stopped.tree, &stopped.paths);
-    if let Some(selected) = selected {
-        let mut store = Store::open(&stopped.paths.store).unwrap();
-        let retained = store
-            .publications(input.euid)
-            .unwrap()
-            .load(input.scope.as_ref().unwrap(), &input.volume)
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            (
-                retained.is_complete(),
-                retained.frozen.initial_root != selected,
-                stopped.state.lock().unwrap().root == selected,
-            ),
-            (true, true, true),
-            "premise: older Complete R beside unpublished selected P"
-        );
-    }
-    semantic_history(stopped, cut)
-}
-
-fn semantic_history(stopped: Stopped, cut: Outcome) -> Stopped {
-    let input = input(&stopped.tree, &stopped.paths);
-    let (header, mut records) = captured_records(&stopped.paths, &input);
-    let stage = records.iter().find_map(|record| match record {
-        Record::StageBind { stage_id, .. } => Some(*stage_id),
-        _ => None,
-    });
-    assert_eq!(
-        (cut, stage),
-        (Outcome::Committed(2), Some(1)),
-        "{records:?}"
-    );
-    records.push(Record::Truncate {
-        stage_id: stage.unwrap(),
-        new_size: DIRTY.len() as u64,
-    });
-    let area = overlay_area(&stopped.paths, &input);
-    std::fs::write(
-        area.join("journal"),
-        journal::encode_journal(&header, &records).unwrap(),
-    )
-    .unwrap();
-    stopped
-}
-
-fn check_semantic_clean_history(debts: &[&'static str]) {
-    use crate::writable_store::sync_engine::FINISH_DEBT;
-    let mut cases = 0;
-    for &debt in debts {
-        let stopped = semantic_clean_fixture(true);
-        let input = input(&stopped.tree, &stopped.paths);
-        let area = overlay_area(&stopped.paths, &input);
-        let before = evidence(&stopped.paths, &stopped.tree);
-        FINISH_DEBT.set(debt);
-        let events = Events::default();
-        let mut result = restart(&stopped, &events);
-        FINISH_DEBT.set("");
-        let mut io = OverlayDisk::new(&stopped.paths.store, input.euid);
-        let journal_clean = crate::overlay_store::journal_condition(&mut io, &area)
-            .unwrap()
-            .unwrap()
-            .1;
-        let bytes = result.as_mut().ok().map(|ready| read_back(ready, b"a"));
-        if debt.is_empty() {
-            assert_eq!(
-                (
-                    outcome(&result),
-                    journal_clean,
-                    publications(&stopped),
-                    bytes,
-                    start_endings(&events)
-                ),
-                (
-                    "Ok",
-                    true,
-                    1,
-                    Some(Ok(DIRTY.to_vec())),
-                    clean(stopped.tree.seq + 1)
-                ),
-                "{debt}: {:?}",
-                result.as_ref().err()
-            );
-        } else {
-            assert_eq!(
-                (
-                    outcome(&result),
-                    journal_clean,
-                    publications(&stopped),
-                    evidence(&stopped.paths, &stopped.tree) == before
-                ),
-                ("WritableRecoveryRequired", false, 1, true),
-                "debt={debt}: {:?}",
-                result.as_ref().err()
-            );
-        }
-        cases += 1;
-    }
-    assert_eq!(cases, debts.len());
-    assert!(cases > 0);
-}
-
-#[test]
-fn semantic_clean_history_publication_and_requests() {
-    check_semantic_clean_history(&["", "publication", "request", "context"]);
-}
-
-#[test]
-fn semantic_clean_history_captures_and_handles() {
-    check_semantic_clean_history(&["", "capture", "handle", "retained"]);
-}
-
-#[test]
-fn semantic_clean_history_replay_and_readiness() {
-    check_semantic_clean_history(&["", "lane", "replay", "readiness"]);
-}
-
-#[test]
-fn semantic_clean_history_stages_and_completion() {
-    check_semantic_clean_history(&["", "snapshot", "stage", "completion"]);
-}
-
-#[test]
-fn semantic_clean_history_version_and_namespace() {
-    check_semantic_clean_history(&["", "version", "namespace"]);
-}
-
-#[test]
-fn semantic_clean_history_coalesced_selection_needs_no_new_publication() {
-    let stopped = semantic_clean_fixture(true);
-    let input = input(&stopped.tree, &stopped.paths);
-    let area = overlay_area(&stopped.paths, &input);
-    stopped.state.lock().unwrap().reject_publications = true;
-    let events = Events::default();
-    let mut result = restart(&stopped, &events);
-    let mut io = OverlayDisk::new(&stopped.paths.store, input.euid);
-    let journal_clean = crate::overlay_store::journal_condition(&mut io, &area)
-        .unwrap()
-        .unwrap()
-        .1;
-    assert_eq!(
-        (
-            outcome(&result),
-            journal_clean,
-            publications(&stopped),
-            result.as_mut().ok().map(|ready| read_back(ready, b"a")),
-            start_endings(&events),
-        ),
-        (
-            "Ok",
-            true,
-            1,
-            Some(Ok(DIRTY.to_vec())),
-            clean(stopped.tree.seq + 1),
-        ),
-        "verified parent manifest proves the selection despite refusal of new publications: {:?}",
-        result.as_ref().err()
-    );
-    let (bound, inner, timeout, selected) = crate::writable_start::finish_future_sizes_for_test();
-    assert_eq!(
-        (bound, inner, timeout, selected > 0, selected <= 16_384),
-        (0, 0, 0, true, true),
-        "production-HttpStore selected-publication future: bound={bound}, inner={inner}, timeout={timeout}, selected={selected}"
     );
 }
 

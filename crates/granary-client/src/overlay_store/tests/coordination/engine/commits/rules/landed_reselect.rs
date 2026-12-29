@@ -804,6 +804,7 @@ fn ordinary_finish_refuses_an_unproved_same_writer_sibling() {
     let _events = events.guard();
     let result = crate::writable_start::shared_finish::finish_bound_store(
         crate::writable_start::shared_finish::FinishInputs {
+            reference_repair: crate::recovery::ReferenceRepairBudget::new(None),
             remote: remote.clone(),
             runtime: &runtime,
             key: &key,

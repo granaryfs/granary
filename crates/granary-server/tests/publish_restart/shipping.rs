@@ -2,14 +2,18 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! A TLS tap forwards the fixture's enrolled identity to the shipping gateway.
-//! It observes requests/replies; only the binary decides or writes publications.
+//! It observes requests/replies and can replay captured requests at repair races.
 use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::process::Command;
 use std::sync::Arc;
 
+use granary_net::identity::ConnectionIdentity;
 use http_body_util::{BodyExt as _, Full};
-use hyper::{Request, Response, body::Incoming};
+use hyper::{
+    Request, Response,
+    body::{Body, Bytes},
+};
 use rustls_pki_types::pem::PemObject as _;
 use tokio::io::AsyncWriteExt as _;
 use tokio::net::TcpStream;
@@ -19,6 +23,8 @@ use super::*;
 use crate::readiness_event::listening_address;
 use crate::signal::send_signal;
 
+const MOUNTED_WRITER_CERT: &str = "client2";
+
 fn append(path: &std::path::Path, line: &str) -> std::io::Result<()> {
     OpenOptions::new()
         .create(true)
@@ -27,19 +33,71 @@ fn append(path: &std::path::Path, line: &str) -> std::io::Result<()> {
         .write_all(line.as_bytes())
 }
 
-async fn forward(
-    request: Request<Incoming>,
+/// Forwards requests through fixture gates and replays captured requests at selected races.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one tap preserves the order of gated requests, replayed races and recorded replies"
+)]
+async fn forward<B>(
+    request: Request<B>,
     address: std::net::SocketAddr,
     tls: Arc<rustls::ClientConfig>,
     dir: std::path::PathBuf,
-) -> std::io::Result<Response<Full<hyper::body::Bytes>>> {
+    mounted_writer: ConnectionIdentity,
+) -> std::io::Result<Response<Full<Bytes>>>
+where
+    B: Body<Data = Bytes>,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
     let (parts, body) = request.into_parts();
+    let path = parts.uri.path();
+    let bin_put = parts.method == "PUT" && path.starts_with("/bin/");
+    if bin_put && parts.extensions.get::<ConnectionIdentity>() == Some(&mounted_writer) {
+        // TLS fixes the writer identity for the connection. The file only
+        // delays the refusal, including when the request arrives before the kill.
+        let bin_gate = dir.join("hold-bin");
+        while bin_gate.exists() {
+            sleep(std::time::Duration::from_millis(10)).await;
+        }
+        return Response::builder()
+            .status(503)
+            .body(Full::new(hyper::body::Bytes::new()))
+            .map_err(std::io::Error::other);
+    }
     let body = body
         .collect()
         .await
         .map_err(std::io::Error::other)?
         .to_bytes();
-    let path = parts.uri.path();
+    // The controller can remove a bin after preparation but before admission.
+    if parts.method == "POST" && path == "/volume/alpha/publish" {
+        let gate = dir.join("hold-publication");
+        if gate.exists() {
+            std::fs::write(dir.join("publication-held"), &body)?;
+            while gate.exists() {
+                sleep(std::time::Duration::from_millis(10)).await;
+            }
+        } else {
+            let gate = dir.join("hold-replacement");
+            if gate.exists() {
+                assert_ne!(&std::fs::read(dir.join("publication-held"))?[..], &body[..]);
+                std::fs::write(dir.join("replacement-held"), &body)?;
+                while gate.exists() {
+                    sleep(std::time::Duration::from_millis(10)).await;
+                }
+            }
+        }
+    }
+    if parts.method == "PUT"
+        && path.starts_with("/volume/alpha/meta/")
+        && dir.join("refuse-meta").exists()
+    {
+        append(&dir.join("responses"), &format!("PUT {path} 403 - \n"))?;
+        return Response::builder()
+            .status(403)
+            .body(Full::new(hyper::body::Bytes::new()))
+            .map_err(std::io::Error::other);
+    }
     let mut target = path.to_owned();
     if let Some(query) = parts.uri.query() {
         target.push('?');
@@ -61,14 +119,37 @@ async fn forward(
     }
     raw.extend_from_slice(b"\r\n");
     raw.extend_from_slice(&body);
-    let socket = TcpStream::connect(address).await?;
-    let mut upstream = tokio_rustls::TlsConnector::from(tls)
-        .connect(
-            rustls_pki_types::ServerName::try_from("localhost").unwrap(),
-            socket,
-        )
-        .await?;
-    upstream.write_all(&raw).await?;
+    if bin_put {
+        append(&dir.join("notes"), &format!("PUT {path}\n"))?;
+        if dir.join("refuse-meta").exists() && !dir.join("first-bin").exists() {
+            std::fs::write(dir.join("first-bin"), &raw)?;
+        }
+    }
+    let publication = parts.method == "POST" && path == "/volume/alpha/publish";
+    let first = dir.join("first-publication");
+    if publication && dir.join("replay-before-post").exists() {
+        if first.exists() {
+            let old = exchange(address, tls.clone(), &std::fs::read(&first)?, false).await?;
+            let (reply, _, _) = gateway_response(&old)?;
+            assert_eq!(reply.status(), 202);
+            std::fs::remove_file(dir.join("replay-before-post"))?;
+        } else {
+            std::fs::write(&first, &raw)?;
+        }
+    }
+    if publication
+        && [
+            "replay-before-upload",
+            "replay-after-upload",
+            "replay-after-post",
+        ]
+        .iter()
+        .any(|gate| dir.join(gate).exists())
+        && !first.exists()
+    {
+        std::fs::write(&first, &raw)?;
+    }
+    let raw = exchange(address, tls.clone(), &raw, parts.method == "HEAD").await?;
     if parts.method == "POST" && path == "/volume/alpha/publish" {
         let header = |name| {
             parts
@@ -87,15 +168,36 @@ async fn forward(
             ),
         )?;
     }
-    let mut buffered = Vec::new();
-    let raw = super::super::backend::read_frame(
-        &mut upstream,
-        &mut buffered,
-        false,
-        parts.method == "HEAD",
-    )
-    .await?;
     let (response, token, body) = gateway_response(&raw)?;
+    if publication && dir.join("replay-before-upload").exists() && response.status() == 400 {
+        // Another writer restores the immutable object before this client can repair it.
+        let restored = exchange(
+            address,
+            tls.clone(),
+            &std::fs::read(dir.join("first-bin"))?,
+            false,
+        )
+        .await?;
+        assert!(gateway_response(&restored)?.0.status().is_success());
+        let old = exchange(address, tls.clone(), &std::fs::read(&first)?, false).await?;
+        assert_eq!(gateway_response(&old)?.0.status(), 202);
+        std::fs::remove_file(dir.join("replay-before-upload"))?;
+    }
+    if bin_put && dir.join("replay-after-upload").exists() && first.exists() {
+        let old = exchange(address, tls.clone(), &std::fs::read(&first)?, false).await?;
+        let (reply, _, _) = gateway_response(&old)?;
+        assert_eq!(reply.status(), 202);
+        std::fs::remove_file(dir.join("replay-after-upload"))?;
+    }
+    if publication && dir.join("replay-after-post").exists() && response.status() == 202 {
+        let old = exchange(address, tls, &std::fs::read(&first)?, false).await?;
+        let (reply, token, _) = gateway_response(&old)?;
+        assert_eq!(
+            (reply.status().as_u16(), token.as_str()),
+            (409, "operation-bound")
+        );
+        std::fs::remove_file(dir.join("replay-after-post"))?;
+    }
     append(
         &dir.join("responses"),
         &format!(
@@ -106,6 +208,62 @@ async fn forward(
         ),
     )?;
     Ok(response)
+}
+
+/// Sends one byte-identical captured request through the fixture's enrolled TLS connection.
+async fn exchange(
+    address: std::net::SocketAddr,
+    tls: Arc<rustls::ClientConfig>,
+    raw: &[u8],
+    head_only: bool,
+) -> std::io::Result<Vec<u8>> {
+    timeout(WAIT, async {
+        let socket = TcpStream::connect(address).await?;
+        let mut upstream = tokio_rustls::TlsConnector::from(tls)
+            .connect(
+                rustls_pki_types::ServerName::try_from("localhost").unwrap(),
+                socket,
+            )
+            .await?;
+        upstream.write_all(raw).await?;
+        super::super::backend::read_frame(&mut upstream, &mut Vec::new(), false, head_only).await
+    })
+    .await
+    .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?
+}
+
+/// The tap refuses a writer PUT first dispatched after the hold file is gone.
+#[tokio::test]
+async fn late_mounted_writer_bin_put_is_refused() {
+    let scratch = super::super::support::Scratch::new();
+    let mounted_writer = ConnectionIdentity::Verified(
+        granary_core::enrollment::ClientSpkiDigest::from_spki_der(b"mounted writer"),
+    );
+    let mut request = Request::put("/bin/late")
+        // Reaching body collection is already a failure, before any socket I/O.
+        .body(http_body_util::Limited::new(
+            Full::new(Bytes::from_static(b"bin")),
+            0,
+        ))
+        .unwrap();
+    request.extensions_mut().insert(mounted_writer);
+    let tls = rustls::ClientConfig::builder()
+        .with_root_certificates(rustls::RootCertStore::empty())
+        .with_no_client_auth();
+    let response = forward(
+        request,
+        ([127, 0, 0, 1], 0).into(),
+        Arc::new(tls),
+        scratch.0.clone(),
+        mounted_writer,
+    )
+    .await
+    .expect("late writer PUT reached forwarding");
+    assert_eq!(response.status(), 503);
+    observe(
+        "tails::shipping::late_mounted_writer_bin_put_is_refused",
+        &[],
+    );
 }
 
 type GatewayResponse = (Response<Full<hyper::body::Bytes>>, String, Vec<u8>);
@@ -270,11 +428,22 @@ fn gateway_response_controls() {
     observe("tails::shipping::gateway_response_controls", &[]);
 }
 
-/// Checks the shipping gateway's landing and saved-only CLI redisplay.
-pub(super) async fn run() {
-    let mut fx = Composition::new(false).await;
-    // Initialise through the real host API, then cleanly transfer that empty
-    // authority to the binary. No fabricated record or marker is installed.
+#[path = "shipping/mount_uploads.rs"]
+mod mount_uploads;
+
+type Tap = tokio::task::JoinHandle<std::io::Result<granary_net::accept::ShutdownOutcome>>;
+
+/// Starts the shipping authority and its request-observing TLS tap.
+async fn shipping_gateway() -> (Composition, Process, tokio::sync::watch::Sender<bool>, Tap) {
+    // Initialise with the real command: the test host creates no intent state,
+    // which a writable mount needs. Then cleanly transfer that empty authority
+    // from the host to the binary. No fabricated record or marker is installed.
+    let (mut fx, _) = Composition::with_setup(
+        "HostReply:4294967295:hold",
+        None,
+        super::super::retained::provision,
+    )
+    .await;
     fx.stop().await;
     assert!(fx.records().is_empty());
     let private = fx.client.scratch.0.join("private");
@@ -312,8 +481,10 @@ pub(super) async fn run() {
     })
     .await;
     let Ok(address) = ready else {
-        server.assert_or_kill(false, &format!("shipping server readiness: {ready:?}"));
-        return;
+        panic!(
+            "shipping server readiness: {ready:?}, {:?}",
+            server.stop_and_capture()
+        );
     };
     let certs = |name| {
         rustls_pki_types::CertificateDer::pem_file_iter(private.join(name))
@@ -345,8 +516,16 @@ pub(super) async fn run() {
     .unwrap();
     let listener = super::super::composition::host_listener(fx.addr).unwrap();
     let dir = fx.client.scratch.0.clone();
+    let writer_chain = certs(&format!("{MOUNTED_WRITER_CERT}.pem"));
+    let mounted_writer = ConnectionIdentity::from_peer_certificates(Some(&writer_chain)).unwrap();
     let service = hyper::service::service_fn(move |request| {
-        forward(request, address, client.clone(), dir.clone())
+        forward(
+            request,
+            address,
+            client.clone(),
+            dir.clone(),
+            mounted_writer,
+        )
     });
     let (stop, stopping) = tokio::sync::watch::channel(false);
     let tap = tokio::spawn(granary_net::accept::serve(
@@ -356,6 +535,12 @@ pub(super) async fn run() {
         stopping,
         granary_net::accept::AcceptConfig::default(),
     ));
+    (fx, server, stop, tap)
+}
+
+/// Checks the shipping gateway's landing and saved-only CLI redisplay.
+pub(super) async fn run() {
+    let (fx, server, stop, tap) = shipping_gateway().await;
     assert_shipping_landing(&fx, server).await;
     stop.send(true).unwrap();
     assert_eq!(

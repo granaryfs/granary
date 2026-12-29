@@ -12,9 +12,9 @@ concurrency:
 jobs:
   fuzz:
     runs-on: ubuntu-24.04
-    # 16 targets at 420 seconds, 16 at 120 and three at 60 require
-    # 8,820 seconds of fuzzing. The store corpus-replay suite checks the
-    # sum plus a 20-minute build reserve: 8,820 + 1,200 = 10,020 < 10,440.
+    # 16 targets at 420 seconds, 17 at 120 and three at 60 require
+    # 8,940 seconds of fuzzing. The store corpus-replay suite checks the
+    # sum plus a 20-minute build reserve: 8,940 + 1,200 = 10,140 < 10,440.
     timeout-minutes: 174
     permissions: { contents: read }
     env:
@@ -105,6 +105,8 @@ jobs:
       - run: cd crates/granary-client && cargo fuzz run access_list_decode --target x86_64-unknown-linux-gnu -- -max_total_time=60 -max_len=65536
       # The instance name of a service, with one byte beyond the longest one.
       - run: cd crates/granary-client && cargo fuzz run systemd_instance_decode --target x86_64-unknown-linux-gnu -- -max_total_time=60 -max_len=227
+      # The upload record probe also checks the supplied index with a valid checksum.
+      - run: cd crates/granary-client && cargo fuzz run upload_progress_decode --target x86_64-unknown-linux-gnu -- -max_total_time=120 -max_len=8192
       # Strict mountinfo bodies and byte-preserving mount-point queries.
       - run: cd crates/granary-fuse && cargo fuzz run mountinfo_body --target x86_64-unknown-linux-gnu -- -max_total_time=120 -max_len=65536
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

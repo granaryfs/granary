@@ -794,6 +794,26 @@ fn own_witness_crash_cuts_with_later_lost_answer_from_recovery_after_rename() {
     witness_crash_cuts(true, true, Some("lost answer"), 4..9);
 }
 
+/// Checks hint retirement on explicit recovery's clean witness path.
+#[test]
+fn recovered_witness_removes_upload_progress() {
+    let stopped = published_lost_sync(false, None);
+    let record = super::upload_progress::upload_record(&stopped);
+    let temporary = record.with_extension("tmp");
+    for path in [&record, &temporary] {
+        crate::overlay_discard::tests::put(path, b"left from the interrupted upload");
+    }
+    recover_stopped(&stopped, crate::FaultControl::default()).unwrap();
+    assert!(
+        !record.exists(),
+        "witness installation left the upload record"
+    );
+    assert!(
+        !temporary.exists(),
+        "witness installation left the temporary"
+    );
+}
+
 /// Restarts the other command at each witness handoff cut.
 fn witness_crash_cuts(
     own: bool,

@@ -8,7 +8,7 @@
 )]
 
 use super::*;
-use crate::tests::InventoryWriter;
+use crate::tests::{InventoryWriter, test_probe, test_probe_stderr};
 use std::os::unix::fs::PermissionsExt as _;
 
 /// Checks that the printed writer recovery uses the expected writer and pins
@@ -56,22 +56,6 @@ fn invoke_capturing_stdout(result: Result<RecoveryOutcome, String>) -> (ExitCode
         None,
     );
     (code, stdout)
-}
-
-fn recovery_probe_stderr(probe: &str) -> (bool, String) {
-    let output = recovery_probe(probe);
-    (
-        output.status.success(),
-        String::from_utf8(output.stderr).unwrap(),
-    )
-}
-
-/// One probe test run alone in a child test process.
-fn recovery_probe(probe: &str) -> std::process::Output {
-    std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", probe, "--nocapture"])
-        .output()
-        .unwrap()
 }
 
 #[test]
@@ -165,7 +149,7 @@ fn overlay_cap_recover_flag_is_runtime_only_and_checked() {
 /// Checks the terminal sentences and exit status through the recovery formatter.
 #[test]
 fn recovery_cli_and_event_contract_match_observed_completion() {
-    let (success, stderr) = recovery_probe_stderr("recover::tests::recovery_outcome_output_probe");
+    let (success, stderr) = test_probe_stderr("recover::tests::recovery_outcome_output_probe");
     assert!(success, "{stderr}");
     assert_eq!(
         stderr.lines().collect::<Vec<_>>(),
@@ -365,7 +349,7 @@ fn refusal_line_escapes_control_characters() {
 
 #[test]
 fn b5_conflict_reports_incomplete_inventory_output() {
-    let (success, stderr) = recovery_probe_stderr("recover::tests::b5_inventory_output_probe");
+    let (success, stderr) = test_probe_stderr("recover::tests::b5_inventory_output_probe");
     assert!(success, "{stderr}");
     let lines: Vec<_> = stderr.lines().collect();
     assert!(
@@ -395,7 +379,7 @@ fn b5_cut_conflict_separates_the_inventory_from_the_command() {
             "run: gran --log-paths 'full' recover",
         ),
     ] {
-        let (success, stderr) = recovery_probe_stderr(probe);
+        let (success, stderr) = test_probe_stderr(probe);
         assert!(success, "{stderr}");
         let cut: Vec<_> = stderr
             .lines()
@@ -990,7 +974,7 @@ fn recovery_damaged_evidence_output_probe() {
 #[test]
 fn recovery_damaged_evidence_does_not_offer_a_retry() {
     let (success, stderr) =
-        recovery_probe_stderr("recover::tests::recovery_damaged_evidence_output_probe");
+        test_probe_stderr("recover::tests::recovery_damaged_evidence_output_probe");
     assert!(success, "{stderr}");
     assert_eq!(
         stderr.lines().collect::<Vec<_>>(),
@@ -1002,10 +986,131 @@ fn recovery_damaged_evidence_does_not_offer_a_retry() {
     );
 }
 
+/// Captures the complete reference-refusal retry as written to stderr.
+#[test]
+fn recovery_reference_refusals_end_with_the_retry() {
+    let (success, stderr) =
+        test_probe_stderr("recover::tests::recovery_reference_refusal_output_probe");
+    assert!(success, "{stderr}");
+    let key = crate::tests::root_key_str();
+    let command = format!(
+        "gran recover 'publisher'\\''s store' 'v' --writer '01010101010101010101010101010101' \
+         --endpoint 'https://authority' --pin 'sha256/q6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6s=' \
+         --key-seed 'seed' --credential-context 'operator' --client-cert 'client.crt' \
+         --client-key 'client.key' --publisher-key '{key}'"
+    );
+    assert_eq!(
+        stderr,
+        format!(
+            "gran recover: The server could not find a publication reference and the store keeps your saved files, so fix the missing reference before retrying (missing-reference for publication 02020202020202020202020202020202).\n{command}\n\
+             gran recover: The server could not validate a publication reference and the store keeps your saved files, so fix the invalid reference before retrying (invalid-reference (earlier attempts unresolved)).\n{command}\n\
+             gran recover: publish-work-limit against this head\n\
+             gran recover: The server refused the publication because the work exceeded its limit and the store keeps your saved files, so inspect the publication work before retrying (publish-work-limit against this head (earlier attempts unresolved)).\n{command}\n\
+             gran recover: The server could not validate a publication reference and the store keeps your saved files, so fix the invalid reference before retrying (invalid-reference).\n\
+             If recovery asks for consent, give it again for the new call.\n\
+             Supply --key-seed when running gran recover; its value cannot be included in a terminal command.\n\
+             gran recover: The server could not find a publication reference and the store keeps your saved files, so run this exact resend after restoring the missing data (missing-reference for publication 04040404040404040404040404040404).\n\
+             {command} --acknowledge-resend '04040404040404040404040404040404'\n\
+             gran recover: The server could not find a publication reference and the store keeps your saved files, so run this exact resend after restoring the missing data (missing-reference for publication 04040404040404040404040404040404 (earlier attempts unresolved)).\n\
+             {command} --acknowledge-resend '04040404040404040404040404040404'\n"
+        )
+    );
+}
+
+/// Emits typed publication refusals through the recovery terminal path.
+#[test]
+fn recovery_reference_refusal_output_probe() {
+    use granary_client::SyncRefusalKind;
+
+    let key = crate::tests::root_key_str();
+    let mut words = arguments();
+    words.extend(
+        [
+            "--client-cert",
+            "client.crt",
+            "--client-key",
+            "client.key",
+            "--publisher-key",
+            &key,
+        ]
+        .map(OsString::from),
+    );
+    let mut args = parse(&words, &|_| None).unwrap();
+    args.store_dir = PathBuf::from("publisher's store");
+    let key_seed = args.key_seed.clone();
+    for kind in [
+        SyncRefusalKind::MissingReference {
+            publication: [2; 16],
+            uncertain: false,
+        },
+        SyncRefusalKind::InvalidReference { uncertain: true },
+        SyncRefusalKind::PublishWorkLimit { uncertain: false },
+        SyncRefusalKind::PublishWorkLimit { uncertain: true },
+        SyncRefusalKind::InvalidReference { uncertain: false },
+    ] {
+        if matches!(kind, SyncRefusalKind::InvalidReference { uncertain: false }) {
+            args.key_seed = PathBuf::from("private\nseed");
+            args.acknowledge_resend = Some([3; 16]);
+        }
+        let error = RecoveryCommandError::Coordination(CoordinationError::SyncRefusal(kind));
+        let mut stdout = Vec::new();
+        assert_eq!(
+            invoke_result(
+                Err(RecoverRunError::Command(error)),
+                None,
+                LogPaths::Redacted,
+                &mut stdout,
+                Some(&args),
+            ),
+            ExitCode::FAILURE
+        );
+        assert!(stdout.is_empty());
+    }
+    args.key_seed = key_seed;
+    args.acknowledge_resend = None;
+    for uncertain in [false, true] {
+        let mut stdout = Vec::new();
+        assert_eq!(
+            invoke_result(
+                Err(RecoverRunError::Command(
+                    RecoveryCommandError::MissingReferenceResend {
+                        publication_id: [4; 16],
+                        uncertain,
+                    }
+                )),
+                None,
+                LogPaths::Redacted,
+                &mut stdout,
+                Some(&args),
+            ),
+            ExitCode::FAILURE
+        );
+        assert!(stdout.is_empty());
+    }
+}
+
+/// An unprintable input must still identify the exact resend option and publication.
+#[test]
+fn recovery_resend_unprintable_input_keeps_consent() {
+    let mut args = parse(&arguments(), &|_| None).unwrap();
+    args.key_seed = PathBuf::from("private\nseed");
+    let error = RecoveryCommandError::MissingReferenceResend {
+        publication_id: [4; 16],
+        uncertain: false,
+    };
+    let diagnostic = resend_diagnostic(&args, &error, [4; 16]);
+    assert!(
+        diagnostic.contains("--acknowledge-resend '04040404040404040404040404040404'"),
+        "{diagnostic}"
+    );
+    assert!(diagnostic.contains("Supply --key-seed"), "{diagnostic}");
+    assert!(!diagnostic.contains("private\nseed"));
+}
+
 /// Recovery retries keep this call's values and leave consent out.
 #[test]
 fn recovery_release_refusals_end_with_the_retry() {
-    let (success, stderr) = recovery_probe_stderr("recover::tests::recovery_retry_output_probe");
+    let (success, stderr) = test_probe_stderr("recover::tests::recovery_retry_output_probe");
     assert!(success, "{stderr}");
     let mut lines = stderr.lines();
     let args = parse(&arguments(), &|_| None).unwrap();
@@ -1090,8 +1195,7 @@ fn recovery_workspace_output_probe() {
 /// command when safe and omits retry advice at the largest value.
 #[test]
 fn recovery_workspace_refusal_retries_with_a_larger_workspace() {
-    let (success, stderr) =
-        recovery_probe_stderr("recover::tests::recovery_workspace_output_probe");
+    let (success, stderr) = test_probe_stderr("recover::tests::recovery_workspace_output_probe");
     assert!(success, "{stderr}");
     let mut lines = stderr.lines();
     for (mib, next, unsafe_path) in WORKSPACE_RETRIES {
@@ -1143,7 +1247,7 @@ fn recovery_released_prints_its_completion_line() {
     // A probe that writes nothing itself: its stdout is the test harness's
     // own, the same for every probe once the name and timing are removed.
     let control = "recover::tests::recovery_silent_probe";
-    let control_stdout = recovery_probe(control).stdout;
+    let control_stdout = test_probe(control).stdout;
     for (probe, expected) in [
         (
             "recover::tests::recovery_released_after_publication_probe",
@@ -1159,7 +1263,7 @@ fn recovery_released_prints_its_completion_line() {
         ),
         ("recover::tests::recovery_nothing_owed_probe", vec![]),
     ] {
-        let output = recovery_probe(probe);
+        let output = test_probe(probe);
         let stderr = String::from_utf8(output.stderr).unwrap();
         assert_eq!(
             (
@@ -1216,7 +1320,7 @@ fn recovery_nothing_owed_probe() {
 /// A pending report keeps the completion line and prints a retry when it can help.
 #[test]
 fn recovery_pending_reports_preserve_completion_and_retry() {
-    let (success, stderr) = recovery_probe_stderr("recover::tests::recovery_pending_reports_probe");
+    let (success, stderr) = test_probe_stderr("recover::tests::recovery_pending_reports_probe");
     assert!(success, "{stderr}");
     let args = parse(&arguments(), &|_| None).unwrap();
     let mut lines = stderr.lines();
@@ -1411,7 +1515,7 @@ fn the_resend_remedy_distinguishes_an_attempt_from_a_probe_without_a_send() {
 /// An unpublished commit prints its ID and ends with retry instructions.
 #[test]
 fn unpublished_commit_prints_the_id_and_retry_command() {
-    let (success, stderr) = recovery_probe_stderr("recover::tests::unpublished_commit_probe");
+    let (success, stderr) = test_probe_stderr("recover::tests::unpublished_commit_probe");
     assert!(success, "{stderr}");
     let id = "000102030405060708090a0b0c0d0e0f";
     let refusal = format!(
@@ -2104,7 +2208,7 @@ fn recovery_replaced_store_pending_reports_probe() {
 #[test]
 fn recovery_replaced_store_retry_ends_stderr() {
     let (success, stderr) =
-        recovery_probe_stderr("recover::tests::recovery_replaced_store_pending_reports_probe");
+        test_probe_stderr("recover::tests::recovery_replaced_store_pending_reports_probe");
     assert!(success, "{stderr}");
     assert!(stderr.contains("Another process is using the store or delivering a saved report and the store keeps your saved files, so retry when that process finishes (WritableRefusalReportsPending: report store busy)."));
     let operands = terminal::shell_command_args(&stderr, "recover");

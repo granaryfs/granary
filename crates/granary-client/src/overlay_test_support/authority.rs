@@ -40,17 +40,20 @@ pub(crate) struct BinPut {
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum BinPutFault {
     Delay(std::time::Duration),
+    Expire(std::time::Duration),
     Unavailable,
     Refused,
     LoseAnswer,
 }
 
-/// Records bin PUTs and controls when they complete.
+/// Records bin and metadata PUTs and controls their responses.
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct BinPuts {
     pub(crate) attempts: Vec<BinPut>,
     pub(crate) meta: Vec<GrainId>,
+    /// Refuses metadata after tracing its PUT.
+    pub(crate) refuse_meta: bool,
     pub(crate) bytes_per_sec: Option<usize>,
     pub(crate) faults: BTreeMap<usize, BinPutFault>,
     /// Holds the next traced PUT before it reaches the backing store.
@@ -138,6 +141,12 @@ pub(crate) struct AuthorityState {
     /// Refuse this many publications as `503 enrollment-unavailable`, which
     /// proves no write and uses up an attempt, before answering any.
     pub(crate) publish_refusals: usize,
+    /// Checked reference refusals returned before attempting to store a root.
+    #[cfg(test)]
+    pub(crate) publish_reference_refusals: std::collections::VecDeque<&'static str>,
+    /// Names an earlier candidate in one checked open authority decision.
+    #[cfg(test)]
+    pub(crate) publish_bound: Option<GrainId>,
     /// Answer this many landings `202 accepted`, the root already stored for
     /// the client's next look.
     pub(crate) publish_accepted: usize,
@@ -505,6 +514,14 @@ impl BinStore for Authority {
                         Some(BinPutFault::Delay(delay)) => {
                             crate::TokioSyncRuntime.sleep(delay).await;
                         }
+                        Some(BinPutFault::Expire(duration)) => {
+                            // The deadline can close the runtime while advance yields.
+                            let _ = crate::TokioSyncRuntime
+                                .spawn(async move { tokio::time::advance(duration).await })
+                                .await;
+                            // Only cancellation can end this unanswered PUT.
+                            return std::future::pending().await;
+                        }
                         Some(BinPutFault::Unavailable) => {
                             return Err(RootStoreError::Unavailable {
                                 operation: "PUT bin",
@@ -549,6 +566,13 @@ impl BinStore for Authority {
             #[cfg(test)]
             if let Some(trace) = self.state.lock().unwrap().bin_puts.as_mut() {
                 trace.meta.push(*id);
+                if trace.refuse_meta {
+                    return Err(RootStoreError::UnexpectedStatus {
+                        operation: "PUT meta",
+                        status: 403,
+                        token: None,
+                    });
+                }
             }
             return remote_handle(&self.mem).put_meta(volume, id, bytes).await;
         }
@@ -1338,6 +1362,7 @@ impl Authority {
     }
 }
 impl AuthorityTransport for Authority {
+    /// Records an attempt and applies the fixture's configured answer before storing a root.
     #[expect(
         clippy::unwrap_used,
         reason = "the fixture store and authority codec receive only generated valid values"
@@ -1382,6 +1407,23 @@ impl AuthorityTransport for Authority {
             if state.publish_refusals > 0 {
                 state.publish_refusals -= 1;
                 return validate_publish_answer(request, 503, Some("enrollment-unavailable"), &[]);
+            }
+            #[cfg(test)]
+            if let Some(token) = state.publish_reference_refusals.pop_front() {
+                return validate_publish_answer(request, 400, Some(token), &[]);
+            }
+            #[cfg(test)]
+            if let Some(candidate_id) = state.publish_bound.take() {
+                let answer = PublishAnswer::OperationBound(authority_answer::Bound::Open {
+                    position: Position {
+                        epoch: request.epoch(),
+                        entry_seq: 91,
+                    },
+                    candidate_id,
+                });
+                let (status, token) = crate::authority_transport::answer_tuple(answer);
+                let bytes = authority_answer::encode(answer).unwrap();
+                return validate_publish_answer(request, status, token, &bytes);
             }
             if state.reject_publications {
                 return validate_publish_answer(request, 400, Some("invalid-candidate"), &[]);

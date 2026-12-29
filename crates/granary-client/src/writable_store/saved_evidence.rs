@@ -248,6 +248,10 @@ impl<P: OverlayIo> WritableStore<P> {
     pub(crate) fn verify_local_selected(
         &self,
     ) -> Result<VerifiedJournalPrefix, SelectedProofError> {
+        #[cfg(test)]
+        if self.faults.point("selected.proof", "before", 0).is_some() {
+            return Err(SelectedProofError::Damaged);
+        }
         if self.poisoned || self.store.publication_poisoned {
             return Err(SelectedProofError::Damaged);
         }

@@ -16,7 +16,11 @@ pub use reconcile::{ArchiveReconciliation, ReconcileRow};
 #[cfg(test)]
 pub(crate) use reconcile::{archive_publication_bindings, probe_archive_rows};
 
-use crate::{Store, StoreError, fsguard::at::native_no_replace};
+use crate::{
+    Store, StoreError,
+    fsguard::at::{native_no_replace, sync_parent_all, unlink_file},
+    overlay_store::upload_progress,
+};
 use granary_core::{
     overlay_discard::{DiscardName, Outcome, Row, hex, incarnation},
     root::VolumeName,
@@ -682,6 +686,15 @@ fn discard_selected(
         != *initial
     {
         return Err(CHANGED);
+    }
+    // The archive is durable. The locked root still owns these optional hints.
+    let hint = upload_progress::file_name(scope_text, volume);
+    let mut removed = false;
+    for name in [format!("{hint}.tmp"), hint] {
+        removed |= unlink_file(root.file, OsStr::new(&name)).is_ok();
+    }
+    if removed {
+        let _ = sync_parent_all(root.file);
     }
     row.outcome = if archived {
         Outcome::AlreadyArchived

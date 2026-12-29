@@ -211,6 +211,14 @@ fn discard_moves_a_journal_of_each_version() {
     for version in [JournalVersion::V1, JournalVersion::V2] {
         let (_scratch, root, area, volume, _) = fixture_at(version);
         let name = selected_name(&root, &area, [1; 32], &volume);
+        let record = root.join(upload_progress::file_name(&hex(&[1; 32]), &volume));
+        let temporary = record.with_extension("tmp");
+        put(&record, b"upload record");
+        put(&temporary, b"partial record");
+        discard_overlay(&root, [1; 32], &volume, None).unwrap();
+        for path in [&record, &temporary] {
+            assert!(fsguard::open_regular_read(path).is_ok());
+        }
         let row = discard_overlay(
             &root,
             [1; 32],
@@ -223,6 +231,13 @@ fn discard_moves_a_journal_of_each_version() {
             (name, Outcome::Moved),
             "{version:?}"
         );
+        for path in [&record, &temporary] {
+            assert_eq!(
+                fsguard::open_regular_read(path).unwrap_err().kind(),
+                io::ErrorKind::NotFound,
+                "discard left the upload record or its temporary"
+            );
+        }
     }
 }
 

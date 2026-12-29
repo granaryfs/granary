@@ -101,3 +101,10 @@ path = "fuzz_targets/systemd_instance_decode.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "upload_progress_decode"
+path = "fuzz_targets/upload_progress_decode.rs"
+test = false
+doc = false
+bench = false

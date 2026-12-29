@@ -9,7 +9,7 @@ use crate::{
     overlay_discard::tests::{Entry, claim_healthy_store, put, selected_name, snapshot},
 };
 use granary_core::{
-    overlay_discard::{Outcome as DiscardOutcome, parse_hex},
+    overlay_discard::{Outcome as DiscardOutcome, Row, parse_hex},
     overlay_ownership::{Operation, RefusalReport, ReportRefusal},
 };
 use std::path::{Path, PathBuf};
@@ -36,6 +36,15 @@ fn selection(
         input.volume.clone(),
         scope,
     )
+}
+
+/// Plans discard for the stopped mount without acknowledging a move.
+pub(in crate::mount::tests::writable::commit_lane::finish) fn plan_discard(
+    stopped: &Stopped,
+) -> Result<Row, DiscardError> {
+    let root = store_root(stopped);
+    let (scope, volume, _) = selection(stopped);
+    discard_overlay(&root, scope, &volume, None)
 }
 
 /// The journal's boundary and landing records, in order.
@@ -362,9 +371,7 @@ fn discard_plan_refuses_a_store_after_a_clean_shutdown() {
         assert_eq!(on_disk.phase, Phase::Released);
         assert_eq!(row(&stopped).state, ReceiptState::Released);
         assert_eq!(retained_complete(&stopped), Some(true));
-        let root = store_root(&stopped);
-        let (scope, volume, _) = selection(&stopped);
-        let plan = discard_overlay(&root, scope, &volume, None);
+        let plan = plan_discard(&stopped);
         seen.push((
             idle_cycle,
             on_disk

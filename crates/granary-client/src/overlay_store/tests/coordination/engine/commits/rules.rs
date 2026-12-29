@@ -776,6 +776,7 @@ fn recovery_after_outage_expiry_probes_landing_or_reports_acknowledged_refusal()
     );
 }
 
+/// A second missing-reference stops without another replacement or archival.
 #[test]
 fn recovery_reports_missing_reference_without_sending_or_archiving() {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -791,7 +792,7 @@ fn recovery_reports_missing_reference_without_sending_or_archiving() {
         .publication_plan
         .lock()
         .unwrap()
-        .push_back(PublishPlan::Land);
+        .push_back(PublishPlan::MissingReference);
 
     let result = recovery_outcome(
         &scratch,
@@ -820,30 +821,40 @@ fn recovery_reports_missing_reference_without_sending_or_archiving() {
                 .is_some_and(|e| e.contains("missing-reference") && e.contains(&publication)),
             remote.publication_sends.lock().unwrap().len(),
             retained.is_some_and(|r| r.publication_id == record.publication_id
-                && r.last_response == record.last_response),
+                && r.candidates.len() == record.candidates.len() + 1
+                && r.last_response.as_ref().is_some_and(
+                    |answer| answer.status == 400 && answer.token == b"missing-reference"
+                )),
             archived,
         ),
-        (true, 1, true, false),
-        "(refusal names token and publication, total sends, saved refusal retained, archived); recover={result:?}"
+        (true, 2, true, false),
+        "(refusal names token and publication, total sends, same submission repaired once, archived); recover={result:?}"
     );
 }
 
+/// Recovery installs an earlier winner or repairs while keeping the first candidate's evidence.
 #[test]
 #[expect(
     clippy::too_many_lines,
-    reason = "all three probe outcomes use the same saved refusal and recovery command"
+    reason = "the probe and second-refusal rows share one fixture"
 )]
 fn recovery_probes_uncertain_missing_reference_without_acknowledgement() {
+    use granary_core::retained_submission::{Phase, Role};
+
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
-    let mut actual = Vec::new();
-    let mut expected = Vec::new();
-    for (case, uncertainty) in [
-        ("landed", None),
-        ("never landed", Some(false)),
-        ("unresolved", Some(true)),
+    let mut evidence = Vec::new();
+    let mut expected_evidence = Vec::new();
+    let mut refusals = Vec::new();
+    let mut expected_refusals = Vec::new();
+    for (case, final_seq, second_refusal) in [
+        ("landed", 2, false),
+        ("unresolved", 2, false),
+        ("unresolved", 2, true),
+        ("never landed", 3, false),
+        ("never landed", 3, true),
     ] {
         let (fixture, lane) = sealed_boundary(&runtime);
         fixture
@@ -895,6 +906,13 @@ fn recovery_probes_uncertain_missing_reference_without_acknowledgement() {
             );
             remote.published.lock().unwrap().insert(seq, root);
         }
+        if second_refusal {
+            remote
+                .publication_plan
+                .lock()
+                .unwrap()
+                .push_back(PublishPlan::MissingReference);
+        }
         let result = recovery_outcome(
             &scratch,
             &io,
@@ -905,51 +923,78 @@ fn recovery_probes_uncertain_missing_reference_without_acknowledgement() {
             None,
             FaultControl::default(),
         );
-        let refusal = match result {
-            Ok(crate::RecoveryOutcome::JournalFinished { base_seq })
-                if base_seq == candidate.seq =>
-            {
-                None
-            }
-            Err(
-                ref error @ crate::RecoveryCommandError::Coordination(
-                    CoordinationError::SyncRefusal(crate::SyncRefusalKind::MissingReference {
-                        publication,
-                        uncertain,
-                    }),
-                ),
-            ) if publication == record.publication_id => Some((uncertain, error.to_string())),
-            other => panic!("{case}: unexpected recovery result {other:?}"),
+        let after = super::selected::retained(&mut start(&scratch, &io, 131)).unwrap();
+        assert_eq!(after.publication_id, record.publication_id);
+        let sent = remote.publication_sends.lock().unwrap();
+        let sends = sent.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        let original = after.candidates.first().unwrap();
+        assert_eq!(
+            (original.number, original.request, original.id),
+            (candidate.number, candidate.request, candidate.id),
+            "{case}: original identity"
+        );
+        assert_eq!(original.root, candidate.root, "{case}: original root");
+        let expected_role = if case == "landed" {
+            let Phase::Complete(done) = &after.phase else {
+                panic!(
+                    "expected completion by the original candidate, got {:?}",
+                    after.phase
+                );
+            };
+            assert_eq!(done.root, candidate.root);
+            assert_eq!(
+                sends,
+                [candidate.root.as_slice(), candidate.root.as_slice()]
+            );
+            assert_eq!(after.candidates.len(), 1);
+            candidate.role
+        } else {
+            assert_eq!(after.candidates.len(), 2, "{case}: replacement catalogue");
+            assert_eq!(
+                sends,
+                [
+                    candidate.root.as_slice(),
+                    candidate.root.as_slice(),
+                    after.candidates[1].root.as_slice()
+                ],
+                "{case}: replacement send"
+            );
+            Role::History
         };
+        drop(sent);
+        let expected_attempts = candidate.evidence;
+        evidence.push((case, second_refusal, original.role, original.evidence));
+        expected_evidence.push((case, second_refusal, expected_role, expected_attempts));
+        if second_refusal {
+            let error = result.unwrap_err();
+            let publication = budget::publication_hex(record.publication_id);
+            refusals.push((case, error.to_string()));
+            expected_refusals.push((
+                case,
+                format!(
+                    "missing-reference for publication {publication} (earlier attempts unresolved)"
+                ),
+            ));
+            assert!(!after.is_complete(), "{case}: second refusal");
+        } else {
+            assert!(
+                matches!(result, Ok(crate::RecoveryOutcome::JournalFinished { base_seq }) if base_seq == final_seq),
+                "{case}: {result:?}"
+            );
+            assert!(after.is_complete(), "{case}: successful recovery");
+        }
         let digest = record.scope.digest().unwrap();
         let archived = start(&scratch, &io, 131)
             .publication_transaction(|journal| {
                 journal.archived(&digest, &record.volume, record.publication_id)
             })
             .unwrap();
-        actual.push((
-            case,
-            refusal,
-            remote.publication_sends.lock().unwrap().len(),
-            archived,
-        ));
-        let refusal = uncertainty.map(|unresolved| {
-            let publication = budget::publication_hex(record.publication_id);
-            let history = if unresolved {
-                " (earlier attempts unresolved)"
-            } else {
-                ""
-            };
-            (
-                unresolved,
-                format!("missing-reference for publication {publication}{history}"),
-            )
-        });
-        expected.push((case, refusal, 2, false));
+        assert!(!archived, "{case}: recovery retains the submission");
     }
     assert_eq!(
-        actual, expected,
-        "(probe case, typed refusal and text, total sends, archived)"
+        (evidence, refusals),
+        (expected_evidence, expected_refusals),
+        "first candidate and second-refusal diagnostic by probe case"
     );
 }
 
@@ -996,6 +1041,50 @@ fn recovery_acknowledging_missing_reference_resends_the_exact_candidate_once() {
         (2, true, true, true),
         "(total sends, exact candidate bytes, exact operation, refusal names token); recover={result:?}"
     );
+}
+
+/// Public settlement cannot reserve a resend before a repair has a replacement.
+#[test]
+fn settlement_ignores_resend_consent_for_pending_reference_repair() {
+    use granary_core::retained_submission::{Phase, Role};
+
+    let runtime = current_thread_runtime();
+    let fixture = boundary_refused_for_missing_reference(&runtime);
+    budget::rewrite(&fixture, |record| {
+        record.phase = Phase::Rebase;
+        record.candidates[0].role = Role::History;
+    });
+    let record = budget::saved(&fixture);
+    assert!(crate::recovery::reference_repair_pending(&record));
+    let (_scratch, io, remote, local) = fixture.reload_carrier();
+    let mut local = recover_boundary(local, &io, &remote);
+    let keys = trusted();
+    let sent = remote.publication_sends.lock().unwrap().len();
+    let attempts = |local: &mut WritableStore<SimIo>| {
+        local
+            .overlay_transaction(|t| t.commit_progress(record.publication_id))
+            .unwrap()
+            .unwrap()
+            .attempts
+    };
+    let before = attempts(&mut local);
+    let expected = format!(
+        "missing-reference for publication {}",
+        budget::publication_hex(record.publication_id)
+    );
+    let results = [(); 2].map(|()| {
+        runtime.block_on(crate::settle_recovery_boundary(
+            &mut local,
+            remote.as_ref(),
+            &keys,
+            Some(record.publication_id),
+        ))
+    });
+    assert_eq!(attempts(&mut local), before, "{results:?}");
+    assert_eq!(remote.publication_sends.lock().unwrap().len(), sent);
+    for result in results {
+        assert_eq!(result.unwrap_err().to_string(), expected);
+    }
 }
 
 #[test]

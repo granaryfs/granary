@@ -269,6 +269,59 @@ where
     M: MonotonicClock + 'static,
     E: SyncRuntime + 'static,
 {
+    /// Checks for an unused allowance on this unacknowledged boundary.
+    fn permits_reference_repair(&self) -> bool {
+        self.engine.reference_repair.get().is_some_and(|repair| {
+            !repair.budget.used() && repair.budget.permits(self.lane.publication)
+        })
+    }
+
+    /// Claims one repair under the admitted lane, invalidating hints only on first entry.
+    async fn begin_reference_repair(&mut self, pending: bool) -> Result<bool, RecoveryError> {
+        let Some(repair) = self.engine.reference_repair.get() else {
+            return Ok(false);
+        };
+        if !repair.budget.take(self.lane.publication) {
+            return Ok(false);
+        }
+        let remove_upload_progress = repair.remove_upload_progress.clone();
+        let engine = self.engine.clone();
+        let serial = self.lane.serial;
+        let observation = self.lane.observation.clone();
+        let deadline = self.deadline;
+        let driver = DriverGuard::share(&engine.commit_driver, &engine.floor_changed);
+        self.engine
+            .runtime
+            .blocking(move || {
+                let _driver = driver;
+                super::super::check_object_attempt(engine.runtime.as_ref(), deadline, None)
+                    .map_err(|_| refused("SyncDeadline"))?;
+                engine.with_upload_lane(
+                    serial,
+                    |state| state.holds_commit(&observation),
+                    |uploads| {
+                        if !pending {
+                            *uploads = None;
+                        }
+                        Ok(())
+                    },
+                )?;
+                if !pending {
+                    // The driver and engine keep ownership until the worker returns.
+                    // Reporting a timeout can still take the mediator lock.
+                    remove_upload_progress()?;
+                    engine.local(|local| local.check_commit_lane(serial))?;
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|_| RecoveryError::Refused("SyncLocalTransactionLost"))?
+            .map_err(|error| {
+                RecoveryError::Preparation(crate::PublishError::Coordination(Box::new(error)))
+            })?;
+        Ok(true)
+    }
+
     fn check_dispatch_deadline(&self, root_bytes: u64) -> Result<(), RecoveryError> {
         let start = match self.drive {
             CommitDrive::Start(_) => true,
@@ -474,11 +527,44 @@ where
         Ok(merged)
     }
 
+    /// Verifies and saves one generation, reserving a boundary attempt only for dispatch.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the retained writer keeps literal fault points around its ordered durability barriers"
+    )]
     async fn replace(
         &mut self,
         generation: u64,
         record: &Submission,
     ) -> Result<(), PublicationStoreError> {
+        let repair = matches!(record.phase, Phase::Rebase)
+            && crate::recovery::reference_repair_pending(record);
+        let repair_probe = matches!(record.phase, Phase::ProbeStarted(_))
+            && crate::recovery::reference_repair_pending(record);
+        if repair {
+            self.engine
+                .fault(
+                    "sync.reference_repair",
+                    "before_reference_repair",
+                    self.lane.serial,
+                    None,
+                    "none",
+                )
+                .await
+                .map_err(journal_error)?;
+        }
+        if repair_probe {
+            self.engine
+                .fault(
+                    "sync.reference_repair",
+                    "before_reference_probe",
+                    self.lane.serial,
+                    None,
+                    "none",
+                )
+                .await
+                .map_err(journal_error)?;
+        }
         let dispatch = matches!(record.phase, Phase::AwaitingAnswer { .. });
         if dispatch {
             self.engine
@@ -544,6 +630,30 @@ where
                 local.publication_transaction(|j| j.replace(generation, record))
             })
             .map_err(journal_error)?;
+        if repair {
+            self.engine
+                .fault(
+                    "sync.reference_repair",
+                    "after_reference_repair",
+                    self.lane.serial,
+                    None,
+                    "none",
+                )
+                .await
+                .map_err(journal_error)?;
+        }
+        if repair_probe {
+            self.engine
+                .fault(
+                    "sync.reference_repair",
+                    "after_reference_probe",
+                    self.lane.serial,
+                    None,
+                    "none",
+                )
+                .await
+                .map_err(journal_error)?;
+        }
         // The first ready save after a merge makes the rebased candidate
         // durable; the ready saves that follow come from probes.
         if std::mem::take(&mut self.merged) && matches!(record.phase, Phase::Ready) {
@@ -1054,7 +1164,7 @@ where
                 };
                 let stopped =
                     || crate::PublishError::Coordination(Box::new(refused("SyncDeadline")));
-                let check_put = || {
+                let check_put = |_| {
                     let lane_checked = engine.with_upload_lane(
                         serial,
                         |state| state.holds_commit(&observation),
@@ -1071,6 +1181,11 @@ where
                 let uploads = UploadContext {
                     access: use_uploads.then_some(&update as UploadAccess<'_>),
                     check_put: Some(&check_put),
+                    progress: engine.upload_progress.get().map(Box::as_ref),
+                    retry_small: engine
+                        .reference_repair
+                        .get()
+                        .is_some_and(|repair| repair.budget.used()),
                 };
                 let mut closed = std::pin::pin!(worker.closed());
                 let mut accept =
@@ -1278,6 +1393,11 @@ where
             Some(CommitResult::Exhausted)
         } else if result.outcome != PublicationOutcome::Unresolved
             && terminal_non_landing(&retained)
+            && !(crate::recovery::saved_reference_refusal(&retained)
+                && self
+                    .reference_repair
+                    .get()
+                    .is_some_and(|repair| repair.budget.permits(retained.publication_id)))
         {
             // An unresolved run does not end the commit: a later run tries
             // again.

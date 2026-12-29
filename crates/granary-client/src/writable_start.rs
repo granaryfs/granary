@@ -2199,6 +2199,14 @@ where
         }
         acknowledged_missing_commit = Some(publication_id);
     }
+    if let Ok(scope_digest) = scope.digest() {
+        let hint = crate::overlay_store::upload_progress::file_name(&scope_digest, &input.volume);
+        crate::overlay_store::upload_progress::remove_temporary(
+            &mut io,
+            store.publication_root(),
+            &hint,
+        );
+    }
     admit_saved_progress(&mut store, &mut io, scope, &input.volume, input.euid)?;
     if input.reset_floor {
         let mut cache = Cache::open(cache_path, input.cache_quota, &input.cache_origin)
@@ -2491,6 +2499,7 @@ where
     mediator.check_initial_state()?;
     // The mount serves writes only on a journal of the current version.
     mediator.upgrade_journal()?;
+    let _ = mediator.remove_upload_progress();
     prepared.seq = base_seq
         .checked_add(1)
         .filter(|seq| *seq < u64::MAX)

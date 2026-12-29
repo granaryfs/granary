@@ -53,7 +53,7 @@ pub(super) fn saved(f: &Fixture) -> Submission {
 }
 
 /// Replace the durable record through the store's own transaction.
-fn rewrite(f: &Fixture, edit: impl FnOnce(&mut Submission)) {
+pub(super) fn rewrite(f: &Fixture, edit: impl FnOnce(&mut Submission)) {
     let mut record = saved(f);
     let generation = record.generation;
     record.generation += 1;
@@ -121,6 +121,33 @@ pub(super) async fn drive(
     ))
     .await
     .unwrap()
+}
+
+/// A serving engine without a repair allowance retains its refusal even at candidate capacity.
+#[tokio::test]
+async fn serving_reference_refusal_does_not_enter_repair() {
+    for refusal in [PublishPlan::MissingReference, PublishPlan::InvalidReference] {
+        let (fixture, lane) =
+            sealed(&[PublishPlan::Timeout, refusal], Duration::from_secs(30)).await;
+        assert_eq!(
+            drive(&fixture, &lane, &mut Delay).await.outcome,
+            PublicationOutcome::Refused
+        );
+        rewrite(&fixture, |record| {
+            for number in 2..=retained::MAX_CANDIDATES as u64 {
+                let mut history = record.candidates[0].clone();
+                history.number = number;
+                history.role = retained::Role::History;
+                record.candidates.push(history);
+            }
+        });
+        let before = saved(&fixture);
+        let sent = fixture.remote.publication_sends.lock().unwrap().len();
+        let result = drive(&fixture, &lane, &mut Delay).await;
+        assert_eq!(result.outcome, PublicationOutcome::Refused);
+        assert_eq!(fixture.remote.publication_sends.lock().unwrap().len(), sent);
+        assert_eq!(saved(&fixture).candidates, before.candidates);
+    }
 }
 
 #[tokio::test]

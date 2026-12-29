@@ -426,6 +426,7 @@ impl Walk<'_, '_> {
         Ok(!leaves.is_empty())
     }
 
+    /// Inventories publication records and archives that may owe refusal reports.
     pub(super) fn publications(
         &mut self,
         directory: Option<&File>,

@@ -3,6 +3,18 @@
 
 use super::super::super::commit_lane::finish::{Stopped, recover_stopped};
 use super::*;
+use crate::overlay_test_support::{BinPuts, bin_put_attempt_count};
+
+/// Stops the mount and hands its existing disk and authority to recovery.
+fn stop_mounted(fixture: SyncMount) -> Stopped {
+    let state = fixture.state.clone();
+    let (paths, tree) = fixture.finish_shared_cache();
+    Stopped {
+        paths: Arc::into_inner(paths).unwrap_or_else(|| panic!("stopped mount retained its paths")),
+        tree: Arc::into_inner(tree).unwrap_or_else(|| panic!("stopped mount retained its tree")),
+        state,
+    }
+}
 
 #[test]
 #[expect(
@@ -41,15 +53,7 @@ fn writable_linux_start_recover_restart_preserves_admitted_work() {
         fixture
             .faults
             .arm("sync.commit", "before_submit", 1, crate::FaultAction::Fail);
-        let state = fixture.state.clone();
-        let (paths, tree) = fixture.finish_shared_cache();
-        let stopped = Stopped {
-            paths: Arc::into_inner(paths)
-                .unwrap_or_else(|| panic!("stopped mount retained its paths")),
-            tree: Arc::into_inner(tree)
-                .unwrap_or_else(|| panic!("stopped mount retained its tree")),
-            state,
-        };
+        let stopped = stop_mounted(fixture);
         assert_eq!(
             stopped.state.lock().unwrap().publications.len(),
             0,
@@ -129,4 +133,51 @@ fn writable_linux_start_recover_restart_preserves_admitted_work() {
         cases += 1;
     }
     assert_eq!(cases, 2);
+}
+
+#[test]
+fn writable_linux_recovery_reuses_confirmed_uploads() {
+    if !venue("writable_linux_recovery_reuses_confirmed_uploads") {
+        return;
+    }
+    let fixture = SyncMount::with_profile(
+        sync_deadline(),
+        Hook::Bound,
+        crate::SyncProfile::DurablePrepared,
+    );
+    let bytes = b"journal data written through FUSE";
+    std::fs::write(fixture.paths.mountpoint.join("residual"), bytes).unwrap();
+    // Stop construction before any PUT. The first recovery will upload.
+    fixture
+        .faults
+        .arm("sync.upload", "before", 1, crate::FaultAction::Fail);
+    let stopped = stop_mounted(fixture);
+    stopped.state.lock().unwrap().bin_puts = Some(BinPuts::default());
+
+    let cut = crate::FaultControl::default();
+    cut.arm("sync.node_upload", "before", 2, crate::FaultAction::Fail);
+    assert!(recover_stopped(&stopped, cut.clone()).is_err());
+    assert_eq!(cut.sync_fired().len(), 1);
+    assert_eq!(bin_put_attempt_count(&stopped.state), 1);
+    recover_stopped(&stopped, crate::FaultControl::default()).unwrap();
+    assert_eq!(bin_put_attempt_count(&stopped.state), 1);
+
+    let Stopped { paths, tree, state } = stopped;
+    let state = Arc::into_inner(state)
+        .unwrap()
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner);
+    let restarted = SyncMount::shared_cache_with_authority(
+        sync_deadline(),
+        crate::SyncProfile::DurablePrepared,
+        state,
+        Arc::new(paths),
+        Arc::new(tree),
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read(restarted.paths.mountpoint.join("residual")).unwrap(),
+        bytes
+    );
+    restarted.finish();
 }

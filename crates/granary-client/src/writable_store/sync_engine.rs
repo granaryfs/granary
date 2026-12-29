@@ -234,7 +234,9 @@ impl<P: OverlayIo> WritableStore<P> {
                 if *publication == r.publication_id
                     && *candidate == granary_core::hash::GrainId::of(&r.frozen.initial_root) =>
             {
-                if crate::sync::terminal_non_landing(r) {
+                if crate::sync::terminal_non_landing(r)
+                    && !(self.reference_repair && crate::recovery::saved_reference_refusal(r))
+                {
                     self.strip_proven_non_landing(*boundary, r)?;
                 } else {
                     if self.carrier.phase != granary_core::overlay_ownership::Phase::Serving
@@ -776,6 +778,7 @@ impl<P: OverlayIo> WritableStore<P> {
         Ok(saved.archive)
     }
 
+    /// Persists the report owed by a settled archive before stripping its boundary.
     pub(crate) fn record_refusal_before_strip(
         &mut self,
         archive: &crate::ArchiveEvidence,
