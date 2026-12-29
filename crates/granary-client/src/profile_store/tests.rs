@@ -779,7 +779,7 @@ fn profile_store_refuses_unsafe_lock() {
         assert_refusal(
             store.save(&alias(), &card, None),
             &format!(
-                "{lock}: an ACL entry grants access; a profile store file must not carry any ACL ALLOW entry. Run: chmod -N {lock}",
+                "{lock}: an ACL entry grants access; a profile store file must not carry any ACL ALLOW entry. Run: chmod -N '{lock}'",
                 lock = lock.display()
             ),
         );
