@@ -1,11 +1,15 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-//! Streaming construction of canonical file lists.
+//! Streaming construction of canonical file and folder lists.
 
 use std::{fmt, mem};
 
-use crate::encoding::record::hash_record;
+mod folder;
+
+pub use folder::build_folder;
+
+use crate::encoding::record::{RecordDecodeError, hash_record};
 use crate::hash::GrainId;
 
 use super::cut::{FILE_LOOK_BACK, NaturalEnds, file_raw_end};
@@ -81,9 +85,28 @@ pub fn build_file<E: std::error::Error + Send + Sync + 'static>(
     builder.finish()
 }
 
+/// Bounds and errors for the parts at each height.
+struct PartLimits {
+    rows: usize,
+    row_bytes: usize,
+    look_back: u8,
+    allocation_error: ListEncodeError,
+    height_error: ListEncodeError,
+}
+
+const FILE_LIMITS: PartLimits = PartLimits {
+    rows: MAX_ROWS,
+    // Fixed-width file rows reach their row cap at the byte cap.
+    row_bytes: 0,
+    look_back: FILE_LOOK_BACK,
+    allocation_error: ListEncodeError::AllocationFailed,
+    height_error: ListEncodeError::Height,
+};
+
 /// One part's rows and the history of that entire height.
 struct Level<R> {
     rows: Vec<R>,
+    bytes: usize,
     ends: NaturalEnds,
     natural_end: bool,
 }
@@ -91,30 +114,55 @@ struct Level<R> {
 impl<R> Level<R> {
     /// Starts an empty level with a virtual raw end.
     fn new() -> Self {
+        Self::with_look_back(FILE_LOOK_BACK)
+    }
+
+    /// Starts a level under the selected look-back window.
+    fn with_look_back(look_back: u8) -> Self {
         Self {
             rows: Vec::new(),
-            ends: NaturalEnds::new(FILE_LOOK_BACK),
+            bytes: 0,
+            ends: NaturalEnds::new(look_back),
             natural_end: false,
         }
     }
 
     /// Reports whether the next row starts a new part.
-    fn cut_before(&self) -> bool {
-        self.natural_end || self.rows.len() == MAX_ROWS
+    fn cut_before(&self, width: usize, limits: &PartLimits) -> Result<bool, ListEncodeError> {
+        if width > limits.row_bytes {
+            return Err(ListEncodeError::Record(RecordDecodeError::TooLarge));
+        }
+        let bytes = self
+            .bytes
+            .checked_add(width)
+            .ok_or(ListEncodeError::Record(RecordDecodeError::LengthOverflow))?;
+        Ok(self.natural_end || self.rows.len() == limits.rows || bytes > limits.row_bytes)
     }
 
-    /// Adds a fitting row and remembers whether it ends the part.
-    fn push(&mut self, row: R, raw: bool) -> Result<(), ListEncodeError> {
+    /// Adds a fitting row, updating its byte count and cut history after reservation.
+    fn push(
+        &mut self,
+        row: R,
+        width: usize,
+        raw: bool,
+        limits: &PartLimits,
+    ) -> Result<(), ListEncodeError> {
+        let bytes = self
+            .bytes
+            .checked_add(width)
+            .ok_or(ListEncodeError::Record(RecordDecodeError::LengthOverflow))?;
         self.rows
             .try_reserve(1)
-            .map_err(|_| ListEncodeError::AllocationFailed)?;
+            .map_err(|_| limits.allocation_error.clone())?;
         self.rows.push(row);
+        self.bytes = bytes;
         self.natural_end = self.ends.push(raw);
         Ok(())
     }
 
     /// Takes the completed part while retaining its height's raw-end history.
     fn take(&mut self) -> Vec<R> {
+        self.bytes = 0;
         self.natural_end = false;
         mem::take(&mut self.rows)
     }
@@ -165,52 +213,31 @@ where
 
     /// Adds a maximal run to the leaf level.
     fn push(&mut self, row: FileRow) -> Result<(), ListBuildError<E>> {
-        if self.leaf.cut_before() {
+        if self.leaf.cut_before(0, &FILE_LIMITS)? {
             let part = FilePart::Leaf(self.leaf.take());
             let child = self.emit(&part)?;
             self.push_child(1, child)?;
         }
         let raw = file_raw_end(0, |hasher| row.write(&mut |bytes| hasher.update(bytes)));
-        self.leaf.push(row, raw)?;
+        self.leaf.push(row, 0, raw, &FILE_LIMITS)?;
         Ok(())
     }
 
     /// Adds a child reference and promotes a completed part before starting the next.
     fn push_child(&mut self, height: u8, row: FileChild) -> Result<(), ListBuildError<E>> {
-        let index = usize::from(height.checked_sub(1).ok_or(ListEncodeError::Height)?);
-        if index == self.upper.len() {
-            self.upper
-                .try_reserve(1)
-                .map_err(|_| ListEncodeError::AllocationFailed)?;
-            self.upper.push(Level::new());
-        }
-        let level = self.upper.get_mut(index).ok_or(ListEncodeError::Height)?;
-        // A single reference above the limit can become the root at the
-        // height below. A second reference would require an overheight part.
-        if height > MAX_HEIGHT && !level.rows.is_empty() {
-            return Err(ListEncodeError::Height.into());
-        }
-        if level.cut_before() {
-            let part = FilePart::Upper {
-                height,
-                rows: level.take(),
-            };
-            let child = self.emit(&part)?;
-            let parent = height.checked_add(1).ok_or(ListEncodeError::Height)?;
-            self.push_child(parent, child)?;
-        }
-        let level = self.upper.get_mut(index).ok_or(ListEncodeError::Height)?;
-        let raw = file_raw_end(height, |hasher| hasher.update(&row.id.to_bytes()));
-        level.push(row, raw)?;
-        Ok(())
+        push_child(
+            &mut self.upper,
+            &FILE_LIMITS,
+            &FileUpper,
+            &mut self.sink,
+            height,
+            row,
+        )
     }
 
     /// Computes the part bytes and digest once, then delivers them to the sink.
     fn emit(&mut self, part: &FilePart) -> Result<FileChild, ListBuildError<E>> {
-        let (bytes, totals) = part.encode_with_totals()?;
-        let id = hash_record(&bytes, MAX_PART_BYTES).map_err(ListEncodeError::Record)?;
-        (self.sink)(id, &bytes).map_err(ListBuildError::Sink)?;
-        Ok(FileChild { id, totals })
+        emit_file(part, &mut self.sink)
     }
 
     /// Finishes each level, eliding a unary root before it reaches the sink.
@@ -229,30 +256,143 @@ where
             let child = self.emit(&part)?;
             self.push_child(1, child)?;
         }
-        let mut index = 0usize;
-        loop {
-            let next = index.checked_add(1).ok_or(ListEncodeError::Height)?;
-            let highest = next == self.upper.len();
-            let Some(level) = self.upper.get_mut(index) else {
-                return Ok(FileContent::Empty);
-            };
-            let height = u8::try_from(next).map_err(|_| ListEncodeError::Height)?;
-            if highest && let [child] = level.rows.as_slice() {
-                return Ok(FileContent::List(FileRoot {
+        Ok(
+            match finish_upper(&mut self.upper, &FILE_LIMITS, &FileUpper, &mut self.sink)? {
+                Some((height, child)) => FileContent::List(FileRoot {
                     id: child.id,
-                    height: u8::try_from(index).map_err(|_| ListEncodeError::Height)?,
+                    height,
                     totals: child.totals,
-                }));
-            }
-            let part = FilePart::Upper {
-                height,
-                rows: level.take(),
-            };
-            let child = self.emit(&part)?;
-            let parent = height.checked_add(1).ok_or(ListEncodeError::Height)?;
-            self.push_child(parent, child)?;
-            index = next;
+                }),
+                None => FileContent::Empty,
+            },
+        )
+    }
+}
+
+/// Supplies the format-specific operations needed to promote an upper part.
+trait UpperFormat {
+    type Child;
+
+    /// Returns the encoded row width charged against the byte budget.
+    fn row_width(&self, child: &Self::Child) -> Result<usize, ListEncodeError>;
+
+    /// Tests the cut key at the height where this child appears.
+    fn raw_end(&self, height: u8, child: &Self::Child) -> bool;
+
+    /// Emits a complete upper part and returns its reference for the parent.
+    fn emit_upper<E>(
+        &self,
+        height: u8,
+        rows: Vec<Self::Child>,
+        sink: &mut impl FnMut(GrainId, &[u8]) -> Result<(), E>,
+    ) -> Result<Self::Child, ListBuildError<E>>;
+}
+
+struct FileUpper;
+
+impl UpperFormat for FileUpper {
+    type Child = FileChild;
+
+    fn row_width(&self, _: &FileChild) -> Result<usize, ListEncodeError> {
+        Ok(0)
+    }
+
+    fn raw_end(&self, height: u8, row: &FileChild) -> bool {
+        file_raw_end(height, |hasher| hasher.update(&row.id.to_bytes()))
+    }
+
+    fn emit_upper<E>(
+        &self,
+        height: u8,
+        rows: Vec<FileChild>,
+        sink: &mut impl FnMut(GrainId, &[u8]) -> Result<(), E>,
+    ) -> Result<FileChild, ListBuildError<E>> {
+        emit_file(&FilePart::Upper { height, rows }, sink)
+    }
+}
+
+/// Emits a file part and returns its checked totals and reference.
+fn emit_file<E>(
+    part: &FilePart,
+    sink: &mut impl FnMut(GrainId, &[u8]) -> Result<(), E>,
+) -> Result<FileChild, ListBuildError<E>> {
+    let (bytes, totals) = part.encode_with_totals()?;
+    let id = deliver(&bytes, MAX_PART_BYTES, sink)?;
+    Ok(FileChild { id, totals })
+}
+
+/// Hashes the complete frame and calls the sink once with that identity.
+fn deliver<E>(
+    bytes: &[u8],
+    cap: usize,
+    sink: &mut impl FnMut(GrainId, &[u8]) -> Result<(), E>,
+) -> Result<GrainId, ListBuildError<E>> {
+    let id = hash_record(bytes, cap).map_err(ListEncodeError::Record)?;
+    sink(id, bytes).map_err(ListBuildError::Sink)?;
+    Ok(id)
+}
+
+/// Adds a child reference, promoting each completed part before adding its successor.
+fn push_child<F: UpperFormat, E>(
+    upper: &mut Vec<Level<F::Child>>,
+    limits: &PartLimits,
+    format: &F,
+    sink: &mut impl FnMut(GrainId, &[u8]) -> Result<(), E>,
+    height: u8,
+    row: F::Child,
+) -> Result<(), ListBuildError<E>> {
+    let height_error = || limits.height_error.clone();
+    let index = usize::from(height.checked_sub(1).ok_or_else(height_error)?);
+    if index == upper.len() {
+        upper
+            .try_reserve(1)
+            .map_err(|_| limits.allocation_error.clone())?;
+        upper.push(Level::with_look_back(limits.look_back));
+    }
+    let level = upper.get_mut(index).ok_or_else(height_error)?;
+    // A single reference above the limit can name the root at the height below.
+    if height > MAX_HEIGHT && !level.rows.is_empty() {
+        return Err(height_error().into());
+    }
+    let width = format.row_width(&row)?;
+    if level.cut_before(width, limits)? {
+        let child = format.emit_upper(height, level.take(), sink)?;
+        let parent = height.checked_add(1).ok_or_else(height_error)?;
+        push_child(upper, limits, format, sink, parent, child)?;
+    }
+    let level = upper.get_mut(index).ok_or_else(height_error)?;
+    let raw = format.raw_end(height, &row);
+    level.push(row, width, raw, limits)?;
+    Ok(())
+}
+
+/// Emits pending parts from bottom to top, keeping a lone highest reference as the root.
+fn finish_upper<F: UpperFormat, E>(
+    upper: &mut Vec<Level<F::Child>>,
+    limits: &PartLimits,
+    format: &F,
+    sink: &mut impl FnMut(GrainId, &[u8]) -> Result<(), E>,
+) -> Result<Option<(u8, F::Child)>, ListBuildError<E>> {
+    let height_error = || limits.height_error.clone();
+    let mut index = 0usize;
+    loop {
+        let next = index.checked_add(1).ok_or_else(height_error)?;
+        let highest = next == upper.len();
+        let Some(level) = upper.get_mut(index) else {
+            return Ok(None);
+        };
+        let height = u8::try_from(next).map_err(|_| height_error())?;
+        if highest && level.rows.len() == 1 {
+            let child = level.rows.pop().ok_or_else(height_error)?;
+            return Ok(Some((
+                u8::try_from(index).map_err(|_| height_error())?,
+                child,
+            )));
         }
+        let child = format.emit_upper(height, level.take(), sink)?;
+        let parent = height.checked_add(1).ok_or_else(height_error)?;
+        push_child(upper, limits, format, sink, parent, child)?;
+        index = next;
     }
 }
 

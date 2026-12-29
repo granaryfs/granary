@@ -4,22 +4,43 @@
 //! Raw and natural ends for canonical list cuts.
 
 use crate::hash::{GrainIdHasher, HashAlgorithm};
+use crate::manifest::Name;
+
+use super::folder::FolderProfile;
 
 pub(super) const FILE_LOOK_BACK: u8 = 64;
 const FILE_LABEL: &[u8] = b"granary-file-list-cut\0";
 const FILE_DIVISOR: u64 = 958;
+const FOLDER_LABEL: &[u8] = b"granary-folder-list-cut\0";
 
 /// Tests the leaf row or tagged child ID against the fixed file cut profile.
 pub(super) fn file_raw_end(height: u8, hash_key: impl FnOnce(&mut GrainIdHasher)) -> bool {
+    raw_end(FILE_LABEL, FILE_DIVISOR, height, hash_key)
+}
+
+/// Tests a bare name (an entry or a separator) under the selected folder profile.
+pub(super) fn folder_raw_end(profile: FolderProfile, height: u8, name: &Name) -> bool {
+    raw_end(FOLDER_LABEL, profile.divisor(), height, |hasher| {
+        hasher.update(name.as_bytes());
+    })
+}
+
+/// Hashes the label, height and format-specific key for a raw-end decision.
+fn raw_end(
+    label: &[u8],
+    divisor: u64,
+    height: u8,
+    hash_key: impl FnOnce(&mut GrainIdHasher),
+) -> bool {
     let mut hasher = GrainIdHasher::new(HashAlgorithm::Blake3);
-    hasher.update(FILE_LABEL);
+    hasher.update(label);
     hasher.update(&[height]);
     hash_key(&mut hasher);
     hasher
         .finalize()
         .digest()
         .first_chunk()
-        .is_some_and(|prefix| u64::from_le_bytes(*prefix).is_multiple_of(FILE_DIVISOR))
+        .is_some_and(|prefix| u64::from_le_bytes(*prefix).is_multiple_of(divisor))
 }
 
 /// Tracks the raw ends at one height, including those suppressed by look-back.
