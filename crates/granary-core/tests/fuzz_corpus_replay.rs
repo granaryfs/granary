@@ -101,6 +101,10 @@ const REGISTRY: &[(&str, Probe)] = &[
         "list_parts_decode",
         granary_core::testkit::list_parts_decode_probe,
     ),
+    (
+        "list_rows_decode",
+        granary_core::testkit::list_rows_decode_probe,
+    ),
     ("list_walk", granary_core::testkit::list_walk_probe),
     (
         "ordered_blocks_decode",

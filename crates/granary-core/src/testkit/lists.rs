@@ -6,6 +6,8 @@ use crate::lists::file::FilePart;
 use crate::lists::folder::{FolderPart, FolderProfile};
 use crate::lists::ordered::OrderedBlock;
 use crate::lists::path::TreePath;
+use crate::lists::rules::{RuleRow, VolumeRules};
+use crate::manifest::Name;
 
 mod walk;
 pub use walk::list_walk_probe;
@@ -31,15 +33,31 @@ pub fn list_parts_decode_probe(data: &[u8]) {
     }
 }
 
-/// Exercises ordered name block and path descriptor decoding.
+/// Exercises ordered name blocks, ordered rule blocks and path descriptor decoding.
 ///
 /// # Panics
 /// Panics if an accepted block or descriptor fails to reproduce its input bytes.
 pub fn ordered_blocks_decode_probe(data: &[u8]) {
-    if let Ok((block, _, total)) = OrderedBlock::decode(data) {
+    if let Ok((block, _, total)) = OrderedBlock::<Name>::decode(data) {
+        assert_eq!(block.encode(), Ok((data.to_vec(), total)));
+    }
+    if let Ok((block, _, total)) = OrderedBlock::<RuleRow>::decode(data) {
         assert_eq!(block.encode(), Ok((data.to_vec(), total)));
     }
     if let Ok(path) = TreePath::decode(data) {
         assert_eq!(path.encode(), data);
+    }
+}
+
+/// Exercises neutral rule row and volume rules descriptor decoding.
+///
+/// # Panics
+/// Panics if an accepted record fails to reproduce its input bytes.
+pub fn list_rows_decode_probe(data: &[u8]) {
+    if let Ok(row) = RuleRow::decode(data) {
+        assert_eq!(row.encode().as_deref(), Ok(data));
+    }
+    if let Ok(rules) = VolumeRules::decode(data) {
+        assert_eq!(rules.encode().as_deref(), Ok(data));
     }
 }

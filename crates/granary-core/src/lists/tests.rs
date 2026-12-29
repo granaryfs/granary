@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::BTreeMap;
+use std::io;
+
 use crate::encoding::record::{RecordKind, record_envelope};
 use crate::hash::GrainId;
 
@@ -38,4 +41,34 @@ pub(super) fn child_rows(children: &[(u64, GrainId)]) -> Vec<u8> {
         rows.extend_from_slice(&id.to_bytes());
     }
     rows
+}
+
+pub(super) type Parts = BTreeMap<GrainId, Vec<u8>>;
+
+/// Returns the stored bytes and checks the expected complete cap on each fetch.
+pub(super) fn fetch<'a>(
+    parts: &'a Parts,
+) -> impl Fn(GrainId, usize) -> Result<Option<&'a [u8]>, io::Error> {
+    move |id, cap| {
+        let bytes = parts.get(&id).map(Vec::as_slice);
+        if let Some(bytes) = bytes {
+            assert!(bytes.len() <= cap);
+            assert_eq!(
+                cap,
+                match (bytes[20], bytes[21]) {
+                    (_, 1..) => 694,
+                    (0x1a, 0) => 1_158,
+                    _ => 4_374,
+                }
+            );
+        }
+        Ok(bytes)
+    }
+}
+
+/// Keeps fixture bytes under the ID of the complete frame.
+pub(super) fn put(parts: &mut Parts, bytes: Vec<u8>) -> GrainId {
+    let id = GrainId::of(&bytes);
+    parts.insert(id, bytes);
+    id
 }

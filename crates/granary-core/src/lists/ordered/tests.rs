@@ -8,7 +8,7 @@ use crate::lists::tests::{FAIL_FIELD_RESERVATION, FULL_LEAF, LEAF, block, child_
 fn ordered_block_name_reservation_reports_ordered_block_error() {
     FAIL_FIELD_RESERVATION.set(true);
     assert_eq!(
-        OrderedBlock::decode(LEAF).unwrap_err(),
+        OrderedBlock::<Name>::decode(LEAF).unwrap_err(),
         ListDecodeError::OrderedBlockAllocationFailed
     );
 }
@@ -18,7 +18,7 @@ fn ordered_block_decoder_rejects_out_of_range_heights() {
     let rows = child_rows(&[(1, GrainId::of(LEAF))]);
     for height in [16, 255] {
         assert!(matches!(
-            OrderedBlock::decode(&block(height, 1, 1, &rows)),
+            OrderedBlock::<Name>::decode(&block(height, 1, 1, &rows)),
             Err(ListDecodeError::Decode(DecodeError::Invalid {
                 what: "ordered block height"
             }))
@@ -30,7 +30,7 @@ fn ordered_block_decoder_rejects_out_of_range_heights() {
 fn ordered_block_decoder_rejects_seventeen_names_with_matching_total() {
     let name_row = &LEAF[38..];
     assert!(matches!(
-        OrderedBlock::decode(&block(0, 17, 17, &name_row.repeat(17))),
+        OrderedBlock::<Name>::decode(&block(0, 17, 17, &name_row.repeat(17))),
         Err(ListDecodeError::Decode(DecodeError::Invalid {
             what: "ordered block row count"
         }))
@@ -40,7 +40,7 @@ fn ordered_block_decoder_rejects_seventeen_names_with_matching_total() {
 #[test]
 fn ordered_block_decoder_rejects_zero_rows_with_matching_total() {
     assert!(matches!(
-        OrderedBlock::decode(&block(0, 0, 0, &[])),
+        OrderedBlock::<Name>::decode(&block(0, 0, 0, &[])),
         Err(ListDecodeError::Decode(DecodeError::Invalid {
             what: "ordered block row count"
         }))
@@ -51,12 +51,12 @@ fn ordered_block_decoder_rejects_zero_rows_with_matching_total() {
 fn ordered_block_decoder_rejects_oversized_inner_blocks() {
     let child = GrainId::of(FULL_LEAF);
     let mut bytes = block(1, 256, 16, &child_rows(&[(16, child); 16]));
-    assert!(OrderedBlock::decode(&bytes).is_ok());
+    assert!(OrderedBlock::<Name>::decode(&bytes).is_ok());
     // The extra byte is declared, so only the cap can refuse it as too large.
     bytes.push(0);
     bytes[17..19].copy_from_slice(&676u16.to_be_bytes());
     assert!(matches!(
-        OrderedBlock::decode(&bytes),
+        OrderedBlock::<Name>::decode(&bytes),
         Err(ListDecodeError::Record(RecordDecodeError::TooLarge))
     ));
 }
@@ -67,7 +67,7 @@ fn ordered_block_encoder_rejects_seventeen_children_with_matching_total() {
         id: GrainId::of(FULL_LEAF),
         component_count: 16,
     };
-    let inner = OrderedBlock::Inner {
+    let inner = OrderedBlock::<Name>::Inner {
         height: 1,
         children: vec![child; 17],
     };
@@ -85,7 +85,7 @@ fn ordered_block_encoder_rejects_component_count_overflow() {
         id: GrainId::of(FULL_LEAF),
         component_count: 1 << 60,
     };
-    let inner = OrderedBlock::Inner {
+    let inner = OrderedBlock::<Name>::Inner {
         height: 15,
         children: vec![child; 16],
     };

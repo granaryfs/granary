@@ -4,18 +4,15 @@
 //! Tree paths stored as canonical sequences of validated names.
 
 use std::cmp::Ordering;
-use std::iter::{Peekable, from_fn};
-use std::vec::IntoIter;
 
-use crate::encoding::{Cursor, DecodeError};
-use crate::hash::{GRAIN_ID_BINARY_LEN, GrainId};
+use crate::encoding::Cursor;
+use crate::hash::GrainId;
 use crate::manifest::Name;
-use crate::sheaf::{push_optional_id, take_optional_id};
 
-use super::build::{ListBuildError, deliver, into_bounded_name};
-use super::fetch::{ListReadError, fetch_part};
-use super::ordered::{BLOCK_FANOUT, OrderedBlock, OrderedChild, block_cap};
-use super::{ListDecodeError, ListEncodeError, MAX_HEIGHT};
+use super::build::{ListBuildError, into_bounded_name};
+use super::fetch::ListReadError;
+use super::ordered::{OrderedList, OrderedWalk};
+use super::{ListDecodeError, ListEncodeError};
 
 /// The descriptor of a tree-relative path. An empty descriptor names the root.
 ///
@@ -39,25 +36,19 @@ impl TreePath {
     /// may have received earlier blocks.
     pub fn build<E: std::error::Error + Send + Sync + 'static>(
         names: impl IntoIterator<Item = Name>,
-        mut sink: impl FnMut(GrainId, &[u8]) -> Result<(), E>,
+        sink: impl FnMut(GrainId, &[u8]) -> Result<(), E>,
     ) -> Result<Self, ListBuildError<E>> {
-        let mut names = names.into_iter().fuse().peekable();
-        if names.peek().is_none() {
-            return Ok(Self::default());
-        }
-        let mut height = 0u8;
-        let mut root = build_block(height, None, &mut names, &mut sink)?;
-        // Only add a level when another name cannot fit in the previous root.
-        while names.peek().is_some() {
-            height = height
-                .checked_add(1)
-                .filter(|&height| height <= MAX_HEIGHT)
-                .ok_or(ListEncodeError::PathCountOverflow)?;
-            root = build_block(height, Some(root), &mut names, &mut sink)?;
-        }
+        let OrderedList { row_count, root } = OrderedList::build(
+            names.into_iter(),
+            |name, _| {
+                into_bounded_name(name, ListEncodeError::OrderedBlockAllocationFailed)
+                    .map_err(ListBuildError::from)
+            },
+            sink,
+        )?;
         Ok(Self {
-            component_count: root.component_count,
-            root: Some(root.id),
+            component_count: row_count,
+            root,
         })
     }
 
@@ -76,10 +67,9 @@ impl TreePath {
     /// Encodes the component count and optional root.
     #[must_use]
     pub fn encode(self) -> Vec<u8> {
-        let mut bytes =
-            Vec::with_capacity(size_of::<u64>() + 1 + self.root.map_or(0, |_| GRAIN_ID_BINARY_LEN));
-        bytes.extend_from_slice(&self.component_count.to_be_bytes());
-        push_optional_id(&mut bytes, self.root.as_ref());
+        let list = self.to_ordered_list();
+        let mut bytes = Vec::with_capacity(list.encoded_len());
+        list.write(&mut bytes);
         bytes
     }
 
@@ -89,17 +79,16 @@ impl TreePath {
     /// Refuses malformed descriptors, including a root whose presence disagrees with the count.
     pub fn decode(bytes: &[u8]) -> Result<Self, ListDecodeError> {
         let mut cursor = Cursor::new(bytes);
-        let component_count = cursor.u64()?;
-        let root = take_optional_id(&mut cursor, "ordered root presence", "ordered root id")?;
-        if root.is_none() != (component_count == 0) {
-            return Err(DecodeError::Invalid {
-                what: "ordered list root",
-            }
-            .into());
-        }
+        let path = Self::take(&mut cursor)?;
         cursor.finish()?;
+        Ok(path)
+    }
+
+    /// Reads one path descriptor embedded in a record.
+    pub(super) fn take(cursor: &mut Cursor<'_>) -> Result<Self, ListDecodeError> {
+        let OrderedList { row_count, root } = OrderedList::take(cursor)?;
         Ok(Self {
-            component_count,
+            component_count: row_count,
             root,
         })
     }
@@ -109,16 +98,9 @@ impl TreePath {
     /// A missing or invalid block or a callback failure yields one error and ends the walk.
     pub fn names<E: std::error::Error + Send + Sync + 'static, B: AsRef<[u8]>>(
         self,
-        mut fetch: impl FnMut(GrainId, usize) -> Result<Option<B>, E>,
+        fetch: impl FnMut(GrainId, usize) -> Result<Option<B>, E>,
     ) -> impl Iterator<Item = Result<Name, ListReadError<E>>> {
-        let mut walk = Some(PathWalk::new(self));
-        from_fn(move || {
-            let result = walk.as_mut()?.next_name(&mut fetch);
-            if !matches!(result, Ok(Some(_))) {
-                walk = None;
-            }
-            result.transpose()
-        })
+        self.to_ordered_list().rows(fetch, |_, _| Ok(()))
     }
 
     /// Compares names lexicographically by raw bytes, stopping at the first difference.
@@ -137,124 +119,25 @@ impl TreePath {
         if self == other {
             return Ok(Ordering::Equal);
         }
-        let mut left = PathWalk::new(self);
-        let mut right = PathWalk::new(other);
+        let mut left = OrderedWalk::<Name>::new(self.to_ordered_list());
+        let mut right = OrderedWalk::<Name>::new(other.to_ordered_list());
         for _ in 0..self.component_count.min(other.component_count) {
-            match (left.next_name(&mut fetch)?, right.next_name(&mut fetch)?) {
+            match (left.next_row(&mut fetch)?, right.next_row(&mut fetch)?) {
                 (Some(a), Some(b)) if a == b => {}
                 (a, b) => return Ok(a.cmp(&b)),
             }
         }
         Ok(self.component_count.cmp(&other.component_count))
     }
-}
 
-/// Fills a subtree at the given height, optionally continuing after a full first child.
-fn build_block<E>(
-    height: u8,
-    first: Option<OrderedChild>,
-    names: &mut Peekable<impl Iterator<Item = Name>>,
-    sink: &mut impl FnMut(GrainId, &[u8]) -> Result<(), E>,
-) -> Result<OrderedChild, ListBuildError<E>> {
-    let block = if let Some(child_height) = height.checked_sub(1) {
-        let mut children = Vec::with_capacity(BLOCK_FANOUT);
-        children.extend(first);
-        while children.len() < BLOCK_FANOUT && names.peek().is_some() {
-            children.push(build_block(child_height, None, names, sink)?);
-        }
-        OrderedBlock::Inner { height, children }
-    } else {
-        OrderedBlock::Leaf(build_leaf(names)?)
-    };
-    let (bytes, component_count) = block.encode()?;
-    let id = deliver(&bytes, block_cap(height), sink)?;
-    Ok(OrderedChild {
-        id,
-        component_count,
-    })
-}
-
-/// Collects one leaf, releasing each name's spare capacity before retaining it.
-fn build_leaf(names: impl Iterator<Item = Name>) -> Result<Vec<Name>, ListEncodeError> {
-    names
-        .take(BLOCK_FANOUT)
-        .map(|name| into_bounded_name(name, ListEncodeError::OrderedBlockAllocationFailed))
-        .collect()
-}
-
-struct PathWalk {
-    pending: Vec<(u8, OrderedChild)>,
-    names: IntoIter<Name>,
-}
-
-impl PathWalk {
-    /// Starts at the smallest height that can hold the descriptor's component count.
-    fn new(path: TreePath) -> Self {
-        let pending = path
-            .root()
-            .into_iter()
-            .map(|id| {
-                let component_count = path.component_count();
-                let height = component_count
-                    .saturating_sub(1)
-                    .checked_ilog(BLOCK_FANOUT as u64)
-                    .and_then(|height| u8::try_from(height).ok())
-                    .unwrap_or_default();
-                (
-                    height,
-                    OrderedChild {
-                        id,
-                        component_count,
-                    },
-                )
-            })
-            .collect();
-        Self {
-            pending,
-            names: IntoIter::default(),
-        }
-    }
-
-    /// Drains one leaf at a time, visiting deferred siblings from left to right.
-    fn next_name<E, B: AsRef<[u8]>>(
-        &mut self,
-        fetch: &mut impl FnMut(GrainId, usize) -> Result<Option<B>, E>,
-    ) -> Result<Option<Name>, ListReadError<E>> {
-        loop {
-            if let Some(name) = self.names.next() {
-                return Ok(Some(name));
-            }
-            let Some((height, child)) = self.pending.pop() else {
-                return Ok(None);
-            };
-            let cap = block_cap(height);
-            let block = fetch_part(
-                child.id,
-                cap,
-                (height, child.component_count),
-                fetch,
-                OrderedBlock::decode,
-            )?;
-            match block {
-                OrderedBlock::Leaf(names) => self.names = names.into_iter(),
-                OrderedBlock::Inner { children, .. } => {
-                    let child_height = height
-                        .checked_sub(1)
-                        .ok_or(ListReadError::HeightMismatch { id: child.id })?;
-                    self.pending.try_reserve(children.len()).map_err(|_| {
-                        ListReadError::Decode(ListDecodeError::OrderedBlockAllocationFailed)
-                    })?;
-                    self.pending.extend(
-                        children
-                            .into_iter()
-                            .rev()
-                            .map(|child| (child_height, child)),
-                    );
-                }
-            }
+    /// Adapts the path descriptor to the neutral ordered-list mechanics.
+    pub(super) const fn to_ordered_list(self) -> OrderedList {
+        OrderedList {
+            row_count: self.component_count,
+            root: self.root,
         }
     }
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

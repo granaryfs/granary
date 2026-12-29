@@ -2,13 +2,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::cell::Cell;
-use std::collections::BTreeMap;
 use std::io;
+use std::iter::from_fn;
 
 use super::*;
+use crate::encoding::DecodeError;
 use crate::encoding::record::RecordDecodeError;
 use crate::lists::build::folder::tests::name;
-use crate::lists::tests::{FAIL_FIELD_RESERVATION, FULL_LEAF, LEAF, block, child_rows};
+use crate::lists::tests::{
+    COPIED_FIELD_BYTES, FAIL_FIELD_RESERVATION, FULL_LEAF, LEAF, Parts, block, child_rows, fetch,
+    put,
+};
+use crate::sheaf::push_optional_id;
 
 const EMPTY: &[u8] = include_bytes!("../../../fuzz/corpus/ordered_blocks_decode/empty-path");
 const ONE: &[u8] = include_bytes!("../../../fuzz/corpus/ordered_blocks_decode/one-name-path");
@@ -18,27 +23,16 @@ const INNER: &[u8] =
     include_bytes!("../../../fuzz/corpus/ordered_blocks_decode/seventeen-name-inner");
 const MAX_LEAF: &[u8] = include_bytes!("../../../fuzz/corpus/ordered_blocks_decode/maximum-leaf");
 
-type Parts = BTreeMap<GrainId, Vec<u8>>;
-
 /// Stores the builder's output under its supplied IDs.
-fn build(names: impl IntoIterator<Item = Name>, parts: &mut Parts) -> TreePath {
+pub(in crate::lists) fn build(
+    names: impl IntoIterator<Item = Name>,
+    parts: &mut Parts,
+) -> TreePath {
     TreePath::build(names, |id, bytes| {
         parts.insert(id, bytes.to_vec());
         Ok::<_, io::Error>(())
     })
     .unwrap()
-}
-
-/// Returns the stored bytes and checks the expected complete cap on each fetch.
-fn fetch<'a>(parts: &'a Parts) -> impl Fn(GrainId, usize) -> Result<Option<&'a [u8]>, io::Error> {
-    move |id, cap| {
-        let bytes = parts.get(&id).map(Vec::as_slice);
-        if let Some(bytes) = bytes {
-            assert!(bytes.len() <= cap);
-            assert_eq!(cap, if bytes[21] == 0 { 4_374 } else { 694 });
-        }
-        Ok(bytes)
-    }
 }
 
 #[test]
@@ -209,11 +203,30 @@ fn tree_path_leaf_releases_spare_name_capacity() {
     for capacity in [1, 8_192] {
         let mut bytes = Vec::with_capacity(capacity);
         bytes.push(b'a');
+        COPIED_FIELD_BYTES.set(false);
+        TreePath::build([Name::new(bytes).unwrap()], |_, bytes| {
+            assert_eq!(bytes, LEAF);
+            Ok::<_, io::Error>(())
+        })
+        .unwrap();
+        assert_eq!(COPIED_FIELD_BYTES.get(), capacity > 1);
+    }
+}
+
+#[test]
+fn bounded_path_name_retains_only_its_byte_length() {
+    for capacity in [1, 8_192] {
+        let mut bytes = Vec::with_capacity(capacity);
+        bytes.push(b'a');
         let original = bytes.as_ptr();
-        let names = build_leaf(std::iter::once(Name::new(bytes).unwrap())).unwrap();
-        assert_eq!(names[0].as_bytes(), b"a");
-        assert_eq!(names[0].capacity(), 1);
-        assert_eq!(names[0].as_bytes().as_ptr() == original, capacity == 1);
+        let name = into_bounded_name(
+            Name::new(bytes).unwrap(),
+            ListEncodeError::OrderedBlockAllocationFailed,
+        )
+        .unwrap();
+        assert_eq!(name.as_bytes(), b"a");
+        assert_eq!(name.capacity(), 1);
+        assert_eq!(name.as_bytes().as_ptr() == original, capacity == 1);
     }
 }
 
@@ -250,13 +263,6 @@ fn tree_path_build_name_reservation_reports_ordered_block_error() {
         error,
         ListBuildError::Value(ListEncodeError::OrderedBlockAllocationFailed)
     ));
-}
-
-/// Keeps fixture bytes under the ID of the complete frame.
-fn put(parts: &mut Parts, bytes: Vec<u8>) -> GrainId {
-    let id = GrainId::of(&bytes);
-    parts.insert(id, bytes);
-    id
 }
 
 /// Decodes a present descriptor for the supplied count and ID.
@@ -388,6 +394,24 @@ fn tree_path_refuses_missing_short_and_wrong_bytes() {
     parts.insert(leaf, vec![0; 2]);
     assert!(matches!(read_error(descriptor(1, leaf), &parts, 0),
         ListReadError::HashMismatch { expected, .. } if expected == leaf));
+}
+
+#[test]
+fn tree_path_refuses_rule_row_kind() {
+    let mut parts = Parts::new();
+    let mut bytes = LEAF.to_vec();
+    bytes[8] = 0x1a;
+    let id = put(&mut parts, bytes);
+    let error = read_error(descriptor(1, id), &parts, 0);
+    assert!(
+        matches!(
+            error,
+            ListReadError::Decode(ListDecodeError::Record(RecordDecodeError::UnexpectedKind {
+                tag: 0x1a
+            }))
+        ),
+        "expected a registered kind mismatch, got {error:?}"
+    );
 }
 
 #[test]

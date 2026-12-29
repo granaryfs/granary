@@ -12,9 +12,9 @@ concurrency:
 jobs:
   fuzz:
     runs-on: ubuntu-24.04
-    # 17 targets at 420 seconds, 18 at 120 and six at 60 require
-    # 9,660 seconds of fuzzing. The store corpus-replay suite checks the
-    # sum plus a 20-minute build reserve: 9,660 + 1,200 = 10,860 < 11,400.
+    # 17 targets at 420 seconds, 18 at 120 and seven at 60 require
+    # 9,720 seconds of fuzzing. The store corpus-replay suite checks the
+    # sum plus a 20-minute build reserve: 9,720 + 1,200 = 10,920 < 11,400.
     timeout-minutes: 190
     permissions: { contents: read }
     env:
@@ -57,6 +57,7 @@ jobs:
       - run: cd crates/granary-core && cargo fuzz run list_parts_decode --target x86_64-unknown-linux-gnu -- -max_total_time=420 -max_len=131073
       - run: cd crates/granary-core && cargo fuzz run list_walk --target x86_64-unknown-linux-gnu -- -max_total_time=120 -max_len=65
       - run: cd crates/granary-core && cargo fuzz run ordered_blocks_decode --target x86_64-unknown-linux-gnu -- -max_total_time=60 -max_len=4375
+      - run: cd crates/granary-core && cargo fuzz run list_rows_decode --target x86_64-unknown-linux-gnu -- -max_total_time=60 -max_len=64
       - run: cd crates/granary-core && cargo fuzz run manifest_walk --target x86_64-unknown-linux-gnu -- -max_total_time=420 -max_len=140000
       - run: cd crates/granary-core && cargo fuzz run authlog_classify --target x86_64-unknown-linux-gnu -- -max_total_time=420 -max_len=1048576
       - run: cd crates/granary-core && cargo fuzz run runmarker_decode --target x86_64-unknown-linux-gnu -- -max_total_time=120 -max_len=256
