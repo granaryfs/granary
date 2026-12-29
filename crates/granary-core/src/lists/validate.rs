@@ -1,18 +1,22 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-//! Full validation of file list occurrences.
+//! Full validation of individual file and folder lists.
 
 use std::fmt;
 
+mod folder;
+pub use folder::{ValidatedFolderList, validate_folder};
+
 use crate::hash::GrainId;
 
-use super::cut::{FILE_LOOK_BACK, NaturalEnds, file_raw_end};
+use super::build::{FILE_LIMITS, PartLimits};
+use super::cut::{NaturalEnds, file_raw_end};
 use super::fetch::{ListReadError, fetch_file_part};
-use super::file::{FileContent, FilePart, FileRoot, FileRow, FileTotals, MAX_ROWS};
+use super::file::{FileContent, FilePart, FileRoot, FileRow, FileTotals};
 use super::{ListEncodeError, MAX_HEIGHT};
 
-/// A failure to prove a complete canonical file list and its piece lengths.
+/// A failure to prove a complete canonical list or verify its referenced data.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum ListValidationError<E> {
@@ -21,8 +25,12 @@ pub enum ListValidationError<E> {
     PieceLength { id: GrainId, error: E },
     PieceLengthMismatch { id: GrainId },
     RedundantRoot,
+    FolderRedundantRoot,
+    SeparatorMismatch { id: GrainId },
     UnexpectedCut { height: u8 },
     MissingCut { height: u8 },
+    FolderUnexpectedCut { height: u8 },
+    FolderMissingCut { height: u8 },
 }
 
 impl<E: fmt::Display> fmt::Display for ListValidationError<E> {
@@ -37,10 +45,20 @@ impl<E: fmt::Display> fmt::Display for ListValidationError<E> {
                 write!(f, "piece {id} disagrees with its verified length")
             }
             Self::RedundantRoot => f.write_str("file list has a redundant unary root"),
+            Self::FolderRedundantRoot => f.write_str("folder list has a redundant unary root"),
+            Self::SeparatorMismatch { id } => {
+                write!(f, "folder part {id} has the wrong first name")
+            }
             Self::UnexpectedCut { height } => {
                 write!(f, "unexpected file list cut at height {height}")
             }
             Self::MissingCut { height } => write!(f, "missing file list cut at height {height}"),
+            Self::FolderUnexpectedCut { height } => {
+                write!(f, "unexpected folder list cut at height {height}")
+            }
+            Self::FolderMissingCut { height } => {
+                write!(f, "missing folder list cut at height {height}")
+            }
         }
     }
 }
@@ -102,10 +120,7 @@ pub fn validate_file<E: std::error::Error + Send + Sync + 'static, B: AsRef<[u8]
         fetch,
         piece_length,
         previous: None,
-        cuts: std::array::from_fn(|_| Cuts {
-            ends: NaturalEnds::new(FILE_LOOK_BACK),
-            previous_cut: None,
-        }),
+        cuts: std::array::from_fn(|_| Cuts::new(FILE_LIMITS.look_back)),
     };
     match content {
         FileContent::Empty => {}
@@ -115,31 +130,70 @@ pub fn validate_file<E: std::error::Error + Send + Sync + 'static, B: AsRef<[u8]
     Ok(ValidatedFileList { content, totals })
 }
 
-/// Raw-end history and whether the previous part justified starting another.
+#[derive(Clone, Copy)]
+enum ListKind {
+    File,
+    Folder,
+}
+
+/// Raw-end history and occupancy of the current part at one height.
 struct Cuts {
     ends: NaturalEnds,
-    previous_cut: Option<bool>,
+    count: usize,
+    bytes: usize,
+    natural_end: bool,
 }
 
 impl Cuts {
+    /// Starts the cut history at the virtual raw end for this height.
+    fn new(look_back: u8) -> Self {
+        Self {
+            ends: NaturalEnds::new(look_back),
+            count: 0,
+            bytes: 0,
+            natural_end: false,
+        }
+    }
+
     /// Checks a part against the incoming history, leaving EOF legal at its end.
     fn validate<E>(
         &mut self,
         height: u8,
-        raw_ends: impl ExactSizeIterator<Item = bool>,
+        limits: &PartLimits,
+        kind: ListKind,
+        rows: impl Iterator<Item = (Result<usize, ListEncodeError>, bool)>,
     ) -> Result<(), ListValidationError<E>> {
-        if self.previous_cut == Some(false) {
-            return Err(ListValidationError::UnexpectedCut { height });
-        }
-        let count = raw_ends.len();
-        let mut natural_end = false;
-        for raw in raw_ends {
-            if natural_end {
-                return Err(ListValidationError::MissingCut { height });
+        for (index, (width, raw)) in rows.enumerate() {
+            let width = width.map_err(ListValidationError::InvalidValue)?;
+            let cut = limits
+                .cut_before(self.count, self.bytes, self.natural_end, width)
+                .map_err(ListValidationError::InvalidValue)?;
+            if index == 0 && self.count != 0 {
+                if !cut {
+                    return Err(match kind {
+                        ListKind::File => ListValidationError::UnexpectedCut { height },
+                        ListKind::Folder => ListValidationError::FolderUnexpectedCut { height },
+                    });
+                }
+                self.count = 0;
+                self.bytes = 0;
+            } else if cut {
+                return Err(match kind {
+                    ListKind::File => ListValidationError::MissingCut { height },
+                    ListKind::Folder => ListValidationError::FolderMissingCut { height },
+                });
             }
-            natural_end = self.ends.push(raw);
+            self.count = index
+                .checked_add(1)
+                .ok_or(ListValidationError::InvalidValue(ListEncodeError::RowCount))?;
+            self.bytes = self
+                .bytes
+                .checked_add(width)
+                .ok_or(ListValidationError::InvalidValue(ListEncodeError::Record(
+                    crate::encoding::record::RecordDecodeError::LengthOverflow,
+                )))?;
+            self.natural_end = self.ends.push(raw);
         }
-        self.previous_cut = Some(natural_end || count == MAX_ROWS);
         Ok(())
     }
 }
@@ -233,7 +287,12 @@ where
         self.cuts
             .get_mut(usize::from(height))
             .ok_or(ListValidationError::InvalidValue(ListEncodeError::Height))?
-            .validate(height, raw_ends)
+            .validate(
+                height,
+                &FILE_LIMITS,
+                ListKind::File,
+                raw_ends.map(|raw| (Ok(0), raw)),
+            )
     }
 }
 

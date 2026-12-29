@@ -3,6 +3,7 @@
 
 //! Folder parts in the test record grammar.
 
+use std::cmp::Ordering;
 use std::num::NonZeroU64;
 
 use crate::encoding::record::{
@@ -113,6 +114,16 @@ pub struct FolderRoot {
     pub totals: FolderTotals,
 }
 
+impl FolderRoot {
+    /// Checks the declared root height and totals before using the reference.
+    pub(super) fn validate(self) -> Result<(), ListEncodeError> {
+        if self.height > MAX_HEIGHT {
+            return Err(invalid("folder root height"));
+        }
+        self.totals.validate(if self.height == 0 { 1 } else { 2 })
+    }
+}
+
 /// Contents of a folder occurrence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FolderContent {
@@ -153,6 +164,15 @@ pub struct FolderChild {
     pub id: GrainId,
     pub first_name: Name,
     pub totals: FolderTotals,
+}
+
+impl FolderChild {
+    /// Writes an upper row in wire order.
+    pub(super) fn write(&self, write: &mut impl FnMut(&[u8])) {
+        write(&self.id.to_bytes());
+        write_bytes(self.first_name.as_bytes(), write);
+        self.totals.write(write);
+    }
 }
 
 /// A leaf of named occurrences or an upper part with children at height minus one.
@@ -225,6 +245,15 @@ impl FolderPart {
         profile: FolderProfile,
         operation: RecordOperation,
     ) -> Result<Self, ListDecodeError> {
+        Self::decode_with_totals(bytes, profile, operation).map(|(part, _)| part)
+    }
+
+    /// Decodes a folder part and returns the totals verified against its rows.
+    pub(super) fn decode_with_totals(
+        bytes: &[u8],
+        profile: FolderProfile,
+        operation: RecordOperation,
+    ) -> Result<(Self, FolderTotals), ListDecodeError> {
         let envelope = open_record_envelope(
             bytes,
             RecordKind::FolderPart,
@@ -275,7 +304,7 @@ impl FolderPart {
         {
             return Err(ListDecodeError::FolderTotalsMismatch);
         }
-        Ok(part)
+        Ok((part, declared))
     }
 
     /// Emits the body in field order for both sizing and encoding.
@@ -297,9 +326,7 @@ impl FolderPart {
             }
             Self::Upper { rows, .. } => {
                 for row in rows {
-                    write(&row.id.to_bytes());
-                    write_bytes(row.first_name.as_bytes(), write);
-                    row.totals.write(write);
+                    row.write(write);
                 }
             }
         }
@@ -536,10 +563,7 @@ impl FolderEntry {
         };
         match &self.kind {
             FolderEntryKind::Folder(FolderContent::List(root)) => {
-                if root.height > MAX_HEIGHT {
-                    return Err(invalid("folder root height"));
-                }
-                root.totals.validate(if root.height == 0 { 1 } else { 2 })?;
+                root.validate()?;
                 totals = totals.checked_add(root.totals)?;
             }
             FolderEntryKind::File { content, .. } => {
@@ -610,6 +634,15 @@ fn take_name(cursor: &mut Cursor<'_>) -> Result<Name, ListDecodeError> {
 /// Copies and validates a bounded name field.
 pub(super) fn decode_name(bytes: &[u8]) -> Result<Name, ListDecodeError> {
     Name::new(copy_bytes(bytes)?).map_err(ListDecodeError::Name)
+}
+
+/// Checks adjacent folder names, distinguishing duplicates from inversions.
+pub(super) fn check_name_order(previous: &Name, next: &Name) -> Result<(), ListEncodeError> {
+    match previous.cmp(next) {
+        Ordering::Less => Ok(()),
+        Ordering::Equal => Err(invalid("duplicate folder name")),
+        Ordering::Greater => Err(invalid("folder row name order")),
+    }
 }
 
 /// Reports a locally invalid folder value.

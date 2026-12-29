@@ -1,9 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-//! Byte-offset lookup in a validated file list.
+//! Byte-offset lookup in validated file lists and named lookup and listing in validated folder lists.
 
 use crate::hash::GrainId;
+
+mod folder;
+pub use folder::{FolderEntryAt, entries_from, lookup};
 
 use super::ListDecodeError;
 pub use super::fetch::ListReadError;

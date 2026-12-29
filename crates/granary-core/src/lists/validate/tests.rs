@@ -14,6 +14,26 @@ use crate::lists::file::{FileChild, FileContent, FilePart, FileRoot, FileRow, MA
 use crate::lists::read::ListReadError;
 use crate::lists::{ListDecodeError, ListEncodeError};
 
+#[test]
+fn file_validation_preserves_cut_and_root_diagnostics() {
+    for (error, message) in [
+        (
+            ListValidationError::<io::Error>::RedundantRoot,
+            "file list has a redundant unary root",
+        ),
+        (
+            ListValidationError::UnexpectedCut { height: 1 },
+            "unexpected file list cut at height 1",
+        ),
+        (
+            ListValidationError::MissingCut { height: 2 },
+            "missing file list cut at height 2",
+        ),
+    ] {
+        assert_eq!(error.to_string(), message);
+    }
+}
+
 type Parts = BTreeMap<GrainId, Vec<u8>>;
 
 /// Encodes and addresses a locally valid fixture part with fresh totals.
