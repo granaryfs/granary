@@ -386,7 +386,18 @@ const SHIELD_METRIC_FIELDS: [(&str, &str); 19] = [
     ("delivery_pinned_bytes", "delivery_pinned_bytes"),
 ];
 
-/// Checks both exporters against real snapshots which distinguish every field.
+// Tracing also carries the policy counters, aggregate budget bypasses and high-water marks.
+const SHIELD_LOG_ONLY_FIELDS: [&str; 7] = [
+    "bypass_budget_full",
+    "fill_limit_bypasses",
+    "no_proof_bypasses",
+    "peak_charged_bytes",
+    "peak_delivery_pinned_bytes",
+    "release_removals",
+    "waiter_limit_bypasses",
+];
+
+/// Checks both exporters against snapshots that distinguish fixed-shield counters.
 #[tokio::test(start_paused = true)]
 async fn shield_stats_reports_every_field_as_sampled() -> Result<(), Box<dyn std::error::Error>> {
     let mut reports = Vec::new();
@@ -396,10 +407,24 @@ async fn shield_stats_reports_every_field_as_sampled() -> Result<(), Box<dyn std
     let mut leader = pin!(delivery.get_bin_range(&unread, 0, 20));
     let mut follower = pin!(delivery.get_bin_range(&unread, 0, 20));
     let mut second_follower = pin!(delivery.get_bin_range(&unread, 0, 20));
+    let mut waiter_bypass = pin!(delivery.get_bin_range(&unread, 0, 20));
+    let mut first_fill_bypass = pin!(delivery.get_bin_range(&unread, 0, 19));
+    let mut second_fill_bypass = pin!(delivery.get_bin_range(&unread, 0, 18));
     park([leader.as_mut(), follower.as_mut(), second_follower.as_mut()]).await;
     let stats = delivery.stats();
     assert_eq!((stats.active_fills(), stats.active_waiters()), (1, 2));
     reports.push(assert_report_matches_stats(&delivery).await);
+
+    park([
+        waiter_bypass.as_mut(),
+        first_fill_bypass.as_mut(),
+        second_fill_bypass.as_mut(),
+    ])
+    .await;
+    let limits = assert_report_matches_stats(&delivery).await;
+    assert_eq!(limits.1["waiter_limit_bypasses"], 1);
+    assert_eq!(limits.1["fill_limit_bypasses"], 2);
+    reports.push(limits);
 
     // Releasing the pin separates the current pinned bytes from their peak.
     drop(pin);
@@ -418,6 +443,9 @@ async fn shield_stats_reports_every_field_as_sampled() -> Result<(), Box<dyn std
     leader.await?;
     follower.await?;
     second_follower.await?;
+    waiter_bypass.await?;
+    first_fill_bypass.await?;
+    second_fill_bypass.await?;
     reports.push(assert_report_matches_stats(&delivery).await);
 
     let dir = scratch("shield-stats-fields");
@@ -425,6 +453,7 @@ async fn shield_stats_reports_every_field_as_sampled() -> Result<(), Box<dyn std
     let seeded = release::seed(origin.clone(), dir.path()).await?;
     let verification = verification_scenario(origin, seeded).await?;
     let verification = assert_report_matches_stats(&verification).await;
+    assert_eq!(verification.1["no_proof_bypasses"], 5);
 
     let metrics = ServerMetrics::new(
         MetricsMode::Shield {
@@ -449,28 +478,22 @@ async fn shield_stats_reports_every_field_as_sampled() -> Result<(), Box<dyn std
         }
     }
     reports.push(verification);
-    // Each field moves, and no two hold the same value in every report, so
-    // the event cannot carry one field's value under another's name.
+    // The server builds fixed shields, so release_removals can only be zero.
+    // Every other field moves, and each pair differs in at least one sample.
     let fields: Vec<_> = stats_fields(&ShieldStats::default()).into_keys().collect();
-    // Prometheus reports the two budget refusal reasons and the current gauges.
-    // The aggregate bypass count and high-water marks appear in tracing.
-    let log_only = [
-        "bypass_budget_full",
-        "peak_charged_bytes",
-        "peak_delivery_pinned_bytes",
-    ];
     assert_eq!(
         SHIELD_METRIC_FIELDS
             .into_iter()
             .map(|(_, field)| field)
-            .chain(log_only)
+            .chain(SHIELD_LOG_ONLY_FIELDS)
             .collect::<std::collections::BTreeSet<_>>(),
         fields.iter().map(String::as_str).collect(),
     );
     for (index, field) in fields.iter().enumerate() {
-        assert!(
+        assert_eq!(
             reports.iter().any(|(_, report)| report[field] > 0),
-            "{field} never moved"
+            field != "release_removals",
+            "unexpected movement for {field}"
         );
         for other in fields.iter().skip(index + 1) {
             assert!(
@@ -491,8 +514,7 @@ type Delivered = (
     [u8; DIGEST_LEN],
 );
 
-/// Moves every unverified counter above zero and returns a held delivery
-/// pin and an unread bin.
+/// Exercises delivery and budget accounting and returns a pin and an unread bin.
 async fn delivery_scenario() -> Result<Delivered, Box<dyn std::error::Error>> {
     let memory: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let origin: Arc<dyn ObjectStore> = Arc::new(LimitStore::new(memory, 1));
@@ -500,7 +522,6 @@ async fn delivery_scenario() -> Result<Delivered, Box<dyn std::error::Error>> {
         ShieldedStore::builder(
             ShieldOrigin::new(origin.clone()),
             ShieldConfig {
-                max_fills: 2,
                 max_waiters_per_fill: 2,
                 retain_max_bytes: 1024,
                 retain_max_entries: 1,
@@ -571,7 +592,7 @@ async fn park<F: Future, const N: usize>(mut reads: [Pin<&mut F>; N]) {
 
 /// Rejects a damaged fill three times, admits two verified fills so the
 /// second's reservation leaves no room for the first's decode scratch, then
-/// verifies the first alone.
+/// verifies the first alone and reads an unproved range.
 async fn verification_scenario(
     origin: Arc<InMemory>,
     (root, manifest): (GrainId, GrainId),
@@ -632,6 +653,15 @@ async fn verification_scenario(
     }
     // Alone, the manifest fill has room for its scratch.
     assert_eq!(read(&store, &manifest).await?, manifest.bytes);
+    let short = content.len.saturating_sub(1);
+    for _ in 0..5 {
+        assert_eq!(
+            store
+                .get_bin_range(content.bin.digest(), content.offset, short)
+                .await?,
+            content.bytes[..len - 1]
+        );
+    }
     Ok(store)
 }
 

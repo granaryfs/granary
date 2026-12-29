@@ -14,6 +14,8 @@ const REPORT_INTERVAL: Duration = Duration::from_secs(10);
 #[cfg(test)]
 mod tests;
 
+/// Emits shield stats at the report interval until shutdown.
+///
 /// # Cancellation safety
 /// Dropping this wrapper cancels the reporting interval and the signal wait.
 pub(super) async fn until_shutdown<B: Send + Sync + 'static>(
@@ -41,6 +43,10 @@ pub(super) async fn until_shutdown<B: Send + Sync + 'static>(
                 verified_fills = stats.verified_fills(),
                 rejected_fills = stats.rejected_fills(),
                 evictions = stats.evictions(),
+                release_removals = stats.release_removals(),
+                no_proof_bypasses = stats.no_proof_bypasses(),
+                waiter_limit_bypasses = stats.waiter_limit_bypasses(),
+                fill_limit_bypasses = stats.fill_limit_bypasses(),
                 bypass_budget_full = stats.bypass_budget_full(),
                 fill_reservation_denied = stats.fill_reservation_denied(),
                 decode_scratch_denied = stats.decode_scratch_denied(),
