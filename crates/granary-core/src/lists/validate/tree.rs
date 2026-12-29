@@ -65,11 +65,17 @@ impl ValidatedTree {
 /// for the duration of validation. Complete folder subtrees and file lists
 /// can be reused within the call when their root references match.
 ///
-/// Memory grows with the number of distinct folder and file lists and the
-/// number of direct subfolder references in each folder on the active path.
-/// Parts inside a file list are read at each occurrence, so repeating parts
-/// can cause many more reads than there are stored parts. Bound the number
-/// of reads in the fetch callback when validating lists from others.
+/// Within each valid file list the walk validates, fetch is called once per
+/// distinct part and the length callback once per row of each distinct leaf
+/// part. An invalid file list can ask for a part again before validation
+/// refuses it. The length callback runs once for each inline file entry whose
+/// length check the walk reaches.
+///
+/// Memory grows with distinct proven list roots and the folder path being
+/// walked, including the child references collected for each folder on that
+/// path. The validators retain at most one decoded part per height in each
+/// list, plus summaries whose memory grows with the distinct parts of the
+/// file list being validated. Folder nesting uses a heap stack.
 ///
 /// ```
 /// use std::convert::Infallible;

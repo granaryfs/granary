@@ -309,7 +309,7 @@ fn file_build_stops_after_callback_failure() {
 }
 
 /// Scans every raw decision and looks back over the complete row sequence.
-fn cut_oracle(raw: &[bool]) -> Vec<usize> {
+pub(in crate::lists) fn cut_oracle(raw: &[bool]) -> Vec<usize> {
     let mut sizes = Vec::new();
     let mut start = 0;
     for (i, &end) in raw.iter().enumerate() {
