@@ -328,6 +328,71 @@ The mount looks a last time directly before it attaches the volume. Between that
 the attachment there is a short moment that Linux gives no way to close. A mount that
 another program of root makes there in this moment ends up below the volume.
 
+## Showing the mounts of this machine
+
+`gran status` shows what the GranaryFS mounts in the mount table are doing.
+[Seeing what the mounts are doing](operating-a-mount.md#seeing-what-the-mounts-are-doing)
+explains the states and what to do.
+
+```sh
+gran status [<mountpoint> | <organization>/<volume>] [--json]
+```
+
+An argument that starts with `/` or `.` is a mountpoint. The command only compares it with
+the text of the mount table: links are not followed, and `..` is refused. Any other
+argument must be a name with an organization. It selects every mount with this name.
+
+The command asks the mount processes of the same user over local sockets, up to 256 at
+once. Each such group has 2 seconds, for finding the sockets and for the answers together.
+A slow look at the files leaves less time for the answers, and it is not cut short. The
+time to read the mount table and the saved records comes on top. It opens no network
+connection, does not touch any mountpoint, and changes nothing. It also writes no log: it
+ignores `GRANARY_LOG_FILE` and the other logging settings, and refuses options like
+`--log-file` and `--log-config` without opening the file.
+
+With `--json`, the answer is one line on stdout, also for an error, as for
+[`gran newest`](#showing-the-newest-version-of-a-volume):
+
+```json
+{"schema_version":1,"mounts":[{"path":"/mnt/tools","path_hex":null,"volume":"example.com/tools","name_confirmed":true,"owner":0,"state":"working","reason":null,"problem":false,"next_command":null,"mode":"read-only","version":41,"started":"2026-12-28T11:00:00Z","server":"https://granary.example.com:8443","cache_path":"/var/cache/granary/example.com/tools","cache_limit_bytes":10737418240,"cache_used_bytes":48128,"store_path":null,"server_unreachable_since":null,"last_failed_read":null,"commits_stalled_since":null,"commits_stopped":null,"unpublished_files":null,"unpublished_bytes":null,"publication_unsettled":null,"last_failed_commit":null}],"error":null}
+{"schema_version":1,"mounts":[],"error":{"kind":"no-such-mount","message":"…"}}
+```
+
+Every mount has every field. A value that is not known is `null`. Without an answer from
+the mount process, that is everything from `mode` on.
+
+| Field | Value |
+| --- | --- |
+| `path` | the mountpoint. Bytes that are not UTF-8 appear as `\xNN` |
+| `path_hex` | all bytes of the path in hexadecimal, only if it is not UTF-8 |
+| `volume` | the name that the process gave, otherwise the one in the mount table |
+| `name_confirmed` | `true` if the process gave the name in `volume` and the mount table gives the same one or none. `false` if only the mount table gives a name, where anyone who can mount can write one, or if it gives another name than the process. `volume` is then the name of the process |
+| `owner` | the user ID of the mount process |
+| `state` | `working`, `not-answering`, `process-gone` or `unknown` |
+| `reason` | `null` for `working`, `no-answer` or `process-ended` for the next two. For `unknown`: `other-user`, `starting`, `closing`, `no-record`, `other-record-form`, `not-recorded`, `changed`, `covered` or `runtime-folder` |
+| `problem` | whether this mount makes the exit code 1. This can be `true` for `working` too, after a failed read or without the server |
+| `next_command` | the command to run next |
+| `mode` | `read-only` or `writable` |
+| `version` | the version that the mount serves now |
+| `server` | the address without a user name, a password or a query. `null` if it cannot be shown safely, as with an `@` behind the host |
+| `cache_used_bytes` | the size of the cached objects. `null` if this mount does not write the cache |
+| `server_unreachable_since` | since when a writable mount has not reached the server |
+| `last_failed_read` | an object with `at` and `reason`: `unreachable`, `busy`, `wrong-pin`, `denied`, `missing`, `damaged` or `server`. The first two do not replace one of the others |
+| `commits_stalled_since` to `last_failed_commit` | always `null` in this version |
+
+Times are in UTC. Accept fields and reasons that you do not know, because later versions
+add some.
+
+| Exit | Case |
+| --- | --- |
+| 0 | no problem, also if a mount is unknown or there is none |
+| 1 | a mount does not answer, or its process has ended |
+| 1 | a read failed. If the server gave no usable answer or was too busy, only for five minutes |
+| 1 | a writable mount cannot reach the server |
+| 1 | `no-such-mount`: nothing is mounted at the given path or with the given name |
+| 1 | `mount-table`: the mount table cannot be read. `credentials`: `gran` runs with set-ID |
+| 2 | `usage`: wrong arguments |
+
 ## Checking which publication supplied a file
 
 `gran cat` writes file bytes to stdout. After checking the publication it

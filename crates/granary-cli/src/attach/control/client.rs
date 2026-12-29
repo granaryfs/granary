@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! A single authenticated exchange; failures after Stop never retarget.
+//!
+//! `gran umount` and `gran status` share the way to the serving process. Only
+//! [`exchange`] can send Stop.
 
 use super::super::{MountOutcome, mount_status_line};
 use super::{
@@ -10,6 +13,8 @@ use super::{
 };
 use granary_client::{SyncRuntime, TokioSyncRuntime};
 use granary_core::mount_control::{Hello, Message, Mode, MountKey};
+#[cfg(any(test, target_os = "linux"))]
+use granary_core::mount_control::{Reject, Status};
 use std::{io, time::Duration};
 #[cfg(target_os = "linux")]
 use tokio::net::UnixStream;
@@ -59,6 +64,88 @@ fn status(hello: &Hello, message: &Message) -> io::Result<(MountOutcome, String)
     Ok((outcome, line))
 }
 
+/// The first message of the serving process, which must be the mount's owner.
+async fn greeting<R: SyncRuntime, S: Stream>(
+    stream: &mut S,
+    reader: &mut Reader,
+    owner: u32,
+    admitted: u32,
+    deadline: tokio::time::Instant,
+    runtime: &R,
+) -> io::Result<Message> {
+    if !peer_admitted(stream.peer_uid(), owner, admitted) {
+        return Err(malformed(
+            "refusing: control server peer uid mismatch or unavailable",
+        ));
+    }
+    runtime
+        .timeout_at(deadline, reader.read(stream))
+        .await
+        .map_err(|_| malformed("control Hello deadline"))?
+}
+
+/// What came back from a serving process.
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Debug)]
+pub(in crate::attach) enum Reply {
+    /// It named the mount that was asked for.
+    Status(Mode, Box<Status>),
+    /// It says that its mount is not served yet.
+    Starting,
+    /// It says that its mount is shutting down.
+    Closing,
+    /// No usable answer. This proves nothing about the process.
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(dead_code, reason = "only the real connection on Linux gives it")
+    )]
+    None,
+}
+
+/// Asks one question and stops nothing. The deadline is for all of it.
+///
+/// # Cancellation safety
+/// Dropping the future closes the connection. The serving process then forgets
+/// it.
+#[cfg(any(test, target_os = "linux"))]
+async fn question<R: SyncRuntime, S: Stream>(
+    mut stream: S,
+    key: MountKey,
+    mark: u32,
+    owner: u32,
+    admitted: u32,
+    deadline: tokio::time::Instant,
+    runtime: &R,
+) -> io::Result<Reply> {
+    let mut reader = Reader::default();
+    let hello = match greeting(&mut stream, &mut reader, owner, admitted, deadline, runtime).await?
+    {
+        Message::Hello(hello) if hello.key == key => hello,
+        Message::Reject(Reject::Starting) => return Ok(Reply::Starting),
+        _ => return Err(malformed("expected the Hello of this mount")),
+    };
+    let mut ask = Writer::new(&Message::AskStatus {
+        instance: hello.instance,
+        key,
+        mark,
+    })?;
+    let answer = async {
+        ask.write(&mut stream).await?;
+        reader.read(&mut stream).await
+    };
+    match runtime
+        .timeout_at(deadline, answer)
+        .await
+        .map_err(|_| malformed("status deadline"))??
+    {
+        Message::Status(status) if status.instance == hello.instance => {
+            Ok(Reply::Status(hello.mode, status))
+        }
+        Message::Reject(Reject::Closing) => Ok(Reply::Closing),
+        _ => Err(malformed("expected the status of this mount")),
+    }
+}
+
 /// # Cancellation safety
 /// The caller closes this stream on error or cancellation. After a partial
 /// Stop or a lost Accepted, nothing connects again or sends another stop
@@ -74,23 +161,21 @@ pub(super) async fn exchange<R: SyncRuntime, S: Stream>(
     report: &dyn Fn(String),
 ) -> io::Result<MountOutcome> {
     let mut reader = Reader::default();
-    let initial = async {
-        if !peer_admitted(stream.peer_uid(), owner, admitted) {
-            return Err(malformed(
-                "refusing: control server peer uid mismatch or unavailable",
-            ));
-        }
-        match runtime
-            .timeout_at(handshake, reader.read(&mut stream))
-            .await
-            .map_err(|_| malformed("control Hello deadline"))??
-        {
-            Message::Hello(hello) if hello.key == key => Ok(hello),
-            Message::Hello(_) => Err(malformed("refusing: control mount identity mismatch")),
-            _ => Err(malformed("refusing: expected control Hello")),
-        }
-    }
+    let first = greeting(
+        &mut stream,
+        &mut reader,
+        owner,
+        admitted,
+        handshake,
+        runtime,
+    )
     .await;
+    let initial = match first {
+        Ok(Message::Hello(hello)) if hello.key == key => Ok(hello),
+        Ok(Message::Hello(_)) => Err(malformed("refusing: control mount identity mismatch")),
+        Ok(_) => Err(malformed("refusing: expected control Hello")),
+        Err(error) => Err(error),
+    };
     let hello = match initial {
         Ok(hello) => hello,
         Err(error) => {
@@ -136,6 +221,151 @@ pub(super) async fn exchange<R: SyncRuntime, S: Stream>(
     result
 }
 
+/// The checked socket of the serving process of one mount.
+///
+/// An error of its functions says too whether the process is certainly not
+/// there.
+#[cfg(target_os = "linux")]
+struct Socket {
+    directory: super::endpoint::Directory,
+    name: String,
+    path: std::path::PathBuf,
+    meta: std::fs::Metadata,
+}
+
+#[cfg(target_os = "linux")]
+impl Socket {
+    /// Finds the socket for `mount` at `target`. It only looks at files, which
+    /// no deadline can end.
+    fn find(
+        target: &std::path::Path,
+        mount: &super::super::mount_table::ControlMount,
+    ) -> Result<Self, (bool, io::Error)> {
+        let missing = |error: io::Error| (error.kind() == io::ErrorKind::NotFound, error);
+        let directory = super::endpoint::Directory::open(mount.owner, false).map_err(missing)?;
+        let namespace = (mount.key.namespace_dev, mount.key.namespace_ino);
+        let name = super::endpoint::socket_name(namespace, target);
+        let (path, meta) = directory
+            .connect_path(&name, mount.owner)
+            .map_err(missing)?;
+        #[cfg(test)]
+        super::testkit::after_socket_search();
+        Ok(Self {
+            directory,
+            name,
+            path,
+            meta,
+        })
+    }
+
+    /// # Cancellation safety
+    /// Dropping the future closes the connection.
+    async fn connect(
+        &self,
+        deadline: tokio::time::Instant,
+    ) -> Result<UnixStream, (bool, io::Error)> {
+        // With a full queue, the kernel refuses at once. But it looks for the
+        // path inside this call, and no deadline can end a look at a disk that
+        // hangs.
+        let stream = TokioSyncRuntime
+            .timeout_at(deadline, UnixStream::connect(&self.path))
+            .await
+            .map_err(|_| (false, malformed("control connect deadline")))?
+            .map_err(|error| {
+                let absent = self
+                    .directory
+                    .connection_absent(&self.name, &self.meta, &error);
+                (absent, error)
+            })?;
+        self.directory
+            .recheck_socket(&self.name, &self.meta)
+            .map_err(|error| (false, error))?;
+        Ok(stream)
+    }
+}
+
+/// One mount to ask, with the random number that it carries.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy)]
+pub(in crate::attach) struct Asked<'a> {
+    pub target: &'a std::path::Path,
+    pub mount: super::super::mount_table::ControlMount,
+    pub mark: u32,
+}
+
+/// How many mounts are asked at once. More than that could use up the open files
+/// of this process.
+#[cfg(target_os = "linux")]
+const ASKED_AT_ONCE: usize = 256;
+
+/// Asks the serving processes of all these mounts, in groups. Each group has one
+/// limit for finding its sockets and for all its answers. The answers have the
+/// same order.
+#[cfg(target_os = "linux")]
+pub(in crate::attach) fn ask(mounts: &[Asked<'_>], admitted: u32) -> io::Result<Vec<Reply>> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let mut replies = Vec::with_capacity(mounts.len());
+    for mounts in mounts.chunks(ASKED_AT_ONCE) {
+        replies.extend(runtime.block_on(async {
+            let deadline = TokioSyncRuntime
+                .now()
+                .checked_add(HANDSHAKE_BOUND)
+                .ok_or_else(|| malformed("status deadline overflow"))?;
+            let ask = async |asked: &Asked<'_>| {
+                let Ok(socket) = Socket::find(asked.target, &asked.mount) else {
+                    return Reply::None;
+                };
+                let Ok(stream) = socket.connect(deadline).await else {
+                    return Reply::None;
+                };
+                question(
+                    stream,
+                    asked.mount.key,
+                    asked.mark,
+                    asked.mount.owner,
+                    admitted,
+                    deadline,
+                    &TokioSyncRuntime,
+                )
+                .await
+                .unwrap_or(Reply::None)
+            };
+            Ok::<_, io::Error>(all(mounts.iter().map(ask)).await)
+        })?);
+    }
+    Ok(replies)
+}
+
+/// Drives all futures to their ends at the same time.
+///
+/// # Cancellation safety
+/// Dropping this future drops all of them.
+#[cfg(target_os = "linux")]
+async fn all<F: Future>(futures: impl Iterator<Item = F>) -> Vec<F::Output> {
+    use std::task::Poll;
+    let mut running: Vec<_> = futures.map(|future| Ok(Box::pin(future))).collect();
+    std::future::poll_fn(|cx| {
+        let mut waiting = false;
+        for slot in &mut running {
+            if let Ok(future) = slot {
+                match future.as_mut().poll(cx) {
+                    Poll::Ready(output) => *slot = Err(output),
+                    Poll::Pending => waiting = true,
+                }
+            }
+        }
+        if waiting {
+            Poll::Pending
+        } else {
+            Poll::Ready(())
+        }
+    })
+    .await;
+    running.into_iter().filter_map(Result::err).collect()
+}
+
 #[derive(Debug)]
 pub(in crate::attach) struct Failure {
     pub absent_before_stop: bool,
@@ -150,15 +380,7 @@ pub(in crate::attach) fn umount(
 ) -> Result<MountOutcome, Failure> {
     let exchange_started = std::cell::Cell::new(false);
     let result = (|| {
-        let directory = super::endpoint::Directory::open(mount.owner, false)
-            .map_err(|error| (error.kind() == io::ErrorKind::NotFound, error))?;
-        let name = super::endpoint::socket_name(
-            (mount.key.namespace_dev, mount.key.namespace_ino),
-            target,
-        );
-        let (path, meta) = directory
-            .connect_path(&name, mount.owner)
-            .map_err(|error| (error.kind() == io::ErrorKind::NotFound, error))?;
+        let socket = Socket::find(target, &mount)?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -168,14 +390,7 @@ pub(in crate::attach) fn umount(
                 .now()
                 .checked_add(HANDSHAKE_BOUND)
                 .ok_or_else(|| (false, malformed("control handshake deadline overflow")))?;
-            let stream = TokioSyncRuntime
-                .timeout_at(deadline, UnixStream::connect(&path))
-                .await
-                .map_err(|_| (false, malformed("control connect deadline")))?
-                .map_err(|error| (directory.connection_absent(&name, &meta, &error), error))?;
-            directory
-                .recheck_socket(&name, &meta)
-                .map_err(|error| (false, error))?;
+            let stream = socket.connect(deadline).await?;
             exchange_started.set(true);
             exchange(
                 stream,

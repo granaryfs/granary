@@ -104,6 +104,94 @@ fn gran(args: &[&str], env: &[(&str, &str)]) -> Output {
         .unwrap_or_else(|e| panic!("gran did not run: {e}"))
 }
 
+/// `gran status` must answer while a mount hangs, and the log file can be on that
+/// mount. So it does not open one, wherever the name of it comes from.
+#[test]
+fn status_opens_no_log_file() {
+    let scratch = ScratchDir::new();
+    let path = |name: &str| scratch.path().join(name).to_str().unwrap().to_owned();
+    let [named, configured, config, absent] =
+        ["named.log", "configured.log", "log.conf", "absent/a.log"].map(path);
+    fs::write(&config, format!("file = {configured}\n")).unwrap();
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut cases = 0;
+    for env in [
+        &[("GRANARY_LOG_FILE", named.as_str())][..],
+        &[("GRANARY_LOG_CONFIG", &config)],
+        &[
+            ("GRANARY_LOG_FILE", &named),
+            ("GRANARY_LOG_CONFIG", &config),
+        ],
+        &[("GRANARY_LOG_FILE", &absent)],
+        &[("GRANARY_LOG_CONFIG", &absent)],
+    ] {
+        let run = gran(&["status", "/no/mount/here", "--json"], env);
+        let answer = String::from_utf8(run.stdout).unwrap();
+        assert_eq!(run.status.code(), Some(1), "{env:?}: {answer}");
+        assert!(
+            answer.starts_with("{\"schema_version\":1,\"mounts\":[],\"error\":{\"kind\":\"")
+                && answer.lines().count() == 1,
+            "{env:?}: {answer}"
+        );
+        assert_eq!(String::from_utf8(run.stderr).unwrap(), "", "{env:?}");
+        for log in [&named, &configured] {
+            assert!(!Path::new(log).exists(), "{env:?}: {log}");
+        }
+        cases += 1;
+    }
+    assert_eq!(cases, 5);
+    // The same settings do open it for another command.
+    gran(&["thresh", &config], &[("GRANARY_LOG_CONFIG", &config)]);
+    assert!(Path::new(&configured).exists());
+
+    let option = format!("--log-file={named}");
+    let refused = gran(&[&option, "status", "--json"], &[]);
+    assert_eq!(refused.status.code(), Some(2));
+    let answer = String::from_utf8(refused.stdout).unwrap();
+    assert!(
+        answer.contains("logging options are not accepted"),
+        "{answer}"
+    );
+    assert!(!Path::new(&named).exists());
+
+    // The help does not read a configuration either, and a wrong option before
+    // the command gets the answer in the form that was asked for.
+    let configuration = format!("--log-config={absent}");
+    for request in [["status", "--help"], ["help", "status"]] {
+        for (option, reason) in [
+            (&configuration[..], "logging options are not accepted"),
+            ("--log-unknown", "--log-unknown: not a logging option"),
+        ] {
+            let help = gran(&[&[option], &request[..]].concat(), &[]);
+            assert_eq!(help.status.code(), Some(2), "{request:?}");
+            assert_eq!(String::from_utf8(help.stdout).unwrap(), "");
+            let text = String::from_utf8(help.stderr).unwrap();
+            assert!(
+                text.starts_with(&format!("gran status: {reason}")) && !text.contains(&absent),
+                "{request:?}: {text}"
+            );
+        }
+    }
+    // Without such an option it is the ordinary help.
+    let [help, other] = [["status", "--help"], ["help", "status"]].map(|args| {
+        let help = gran(&args, &[]);
+        assert_eq!(help.status.code(), Some(0), "{args:?}");
+        help.stdout
+    });
+    assert_eq!(help, other);
+    let environment = [("GRANARY_LOG_FILE", named.as_str())];
+    let refused = gran(&["--log-unknown", "status", "--json"], &environment);
+    assert_eq!(refused.status.code(), Some(2));
+    let answer = String::from_utf8(refused.stdout).unwrap();
+    assert!(
+        answer.starts_with("{\"schema_version\":1,\"mounts\":[],\"error\":{\"kind\":\"usage\"")
+            && answer.contains("--log-unknown: not a logging option"),
+        "{answer}"
+    );
+    assert_eq!(String::from_utf8(refused.stderr).unwrap(), "");
+    assert!(!Path::new(&named).exists());
+}
+
 #[test]
 fn cat_and_verify_argument_refusals_preserve_usage_exit_when_stderr_fails() {
     use std::{

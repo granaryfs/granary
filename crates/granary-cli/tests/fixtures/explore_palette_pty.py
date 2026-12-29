@@ -162,7 +162,7 @@ def palette_freshness():
 
 
 def palette_plain():
-    term = Terminal(["explore"], env(NO_COLOR="1"), rows=26)
+    term = Terminal(["explore"], env(NO_COLOR="1"), rows=27)
     frame = term.expect(
         b"granaryfs", b"> ", b"thresh", b"verify", b"support-bundle", b"explore"
     )

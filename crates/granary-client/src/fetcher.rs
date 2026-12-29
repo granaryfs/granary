@@ -107,6 +107,7 @@ use granary_core::binfmt::FRAME_COMP_MAX;
 use granary_core::binstore::BinStore;
 use granary_core::hash::{DIGEST_LEN, GrainId};
 use granary_core::manifest::{GRAIN_UNPACKED_MAX, MANIFEST_NODE_MAX_BYTES};
+use granary_core::mount_control::ReadFailureCode;
 use granary_core::rng::Rng as _;
 use granary_core::rootstore::RootStoreError;
 use granary_store::bounds::META_MAX_BYTES;
@@ -375,6 +376,31 @@ impl std::fmt::Display for FetchError {
 
 impl std::error::Error for FetchError {}
 
+impl FetchError {
+    /// What `gran status` says about a read that ended with this error.
+    pub(crate) fn read_failure_code(&self) -> ReadFailureCode {
+        let error = match self {
+            Self::OverBudget { .. }
+            | Self::OverFrameBound { .. }
+            | Self::ShortExtent { .. }
+            | Self::Codec(_)
+            | Self::Corrupt { .. }
+            | Self::OverDeclared { .. } => return ReadFailureCode::Damaged,
+            Self::Remote(error) => error,
+        };
+        match error {
+            RootStoreError::UnexpectedStatus {
+                status: 401 | 403, ..
+            } => ReadFailureCode::Denied,
+            RootStoreError::PeerRefused(_) => ReadFailureCode::WrongPin,
+            error if crate::resolve::is_transport_down(error) => ReadFailureCode::Unreachable,
+            RootStoreError::Unavailable { .. } => ReadFailureCode::Busy,
+            RootStoreError::NotFound => ReadFailureCode::Missing,
+            _ => ReadFailureCode::Server,
+        }
+    }
+}
+
 /// The outcome of one polled step: either the wire call answered, or a
 /// backpressure delay elapsed. ONE output type so every in-flight
 /// future — wire call or delay alike — can share the same boxed-future
@@ -580,7 +606,7 @@ fn finish(
     codec: &mut GrainCodec,
     mut cache: Option<&mut Cache>,
     cache_wide_hints: bool,
-    content_insert: &mut impl FnMut(InsertOutcome),
+    from_server: &mut impl FnMut(Option<InsertOutcome>),
 ) -> Result<Vec<u8>, FetchError> {
     let bytes = result.map_err(FetchError::Remote)?;
     match want {
@@ -599,9 +625,7 @@ fn finish(
                 codec,
                 cache.as_deref_mut().filter(|_| cache_wide_hints),
             )?;
-            if let Some(cache) = cache {
-                content_insert(cache.insert_with_outcome(&id, &decoded));
-            }
+            from_server(cache.map(|cache| cache.insert_with_outcome(&id, &decoded)));
             Ok(decoded)
         }
         Want::Meta { id, .. } => {
@@ -612,6 +636,7 @@ fn finish(
             if let Some(cache) = cache {
                 cache.insert(&id, &bytes);
             }
+            from_server(None);
             Ok(bytes)
         }
     }
@@ -973,6 +998,16 @@ impl FetchState {
     }
 }
 
+/// Where the content of one delivery came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Origin {
+    Cache,
+    /// The server, with what became of its insert into the cache. `None` if
+    /// that is not known: without a cache, and for metadata, whose insert tells
+    /// nothing.
+    Server(Option<InsertOutcome>),
+}
+
 /// `fetch` and `fetch_one` release each charged success in full, including
 /// cache hits. Under [`Fetcher::fetch_streaming`]'s accounting contract the
 /// engine releases a failed want's charge itself. Neither collector holds
@@ -1015,6 +1050,10 @@ impl<'r, R: BinStore> Fetcher<'r, R> {
             pair_deadline: self.pair_deadline,
             cache_wide_hints: true,
         }
+    }
+
+    pub(crate) fn mount_facts(&self) -> Option<&crate::MountFacts> {
+        self.state.metrics()?.mount_facts()
     }
 
     /// The seam this fetcher was built over — for a caller that ALSO
@@ -1232,15 +1271,16 @@ impl<'r, R: BinStore> Fetcher<'r, R> {
         self.stream(cache, wants, on_complete, |_| {}).await
     }
 
-    /// A single want scopes the insertion decision to this delivery. A disk hit,
-    /// cacheless read or failed verification has no content insert to report.
+    /// A single want scopes the [`Origin`] to this delivery. A refused want or
+    /// failed verification counts as [`Origin::Cache`]: it brought no content
+    /// from the server.
     pub(crate) async fn fetch_one(
         &mut self,
         cache: Option<&mut Cache>,
         want: Want,
-    ) -> (Option<Result<Vec<u8>, FetchError>>, Option<InsertOutcome>) {
+    ) -> (Option<Result<Vec<u8>, FetchError>>, Origin) {
         let mut delivery = None;
-        let mut insert = None;
+        let mut origin = Origin::Cache;
         let Ok(()) = self
             .stream(
                 cache,
@@ -1250,10 +1290,10 @@ impl<'r, R: BinStore> Fetcher<'r, R> {
                     delivery = Some(outcome);
                     released
                 },
-                |outcome| insert = Some(outcome),
+                |insert| origin = Origin::Server(insert),
             )
             .await;
-        (delivery, insert)
+        (delivery, origin)
     }
 
     async fn stream<E>(
@@ -1261,7 +1301,7 @@ impl<'r, R: BinStore> Fetcher<'r, R> {
         mut cache: Option<&mut Cache>,
         wants: impl IntoIterator<Item = Result<Want, E>>,
         mut on_complete: impl FnMut(GrainId, Result<Vec<u8>, FetchError>, bool) -> u64,
-        mut on_insert: impl FnMut(InsertOutcome),
+        mut from_server: impl FnMut(Option<InsertOutcome>),
     ) -> Result<(), E> {
         // Hoisted ABOVE `admit_or_refuse` because the want counters are
         // taken there — at the queue, after dedup and both refusal gates.
@@ -1412,7 +1452,7 @@ impl<'r, R: BinStore> Fetcher<'r, R> {
                                 return true;
                             }
                             let disk = cache.as_deref_mut();
-                            match finish(&slot.want, result, codec, disk, wide, &mut on_insert) {
+                            match finish(&slot.want, result, codec, disk, wide, &mut from_server) {
                                 Ok(bytes) => {
                                     // Reconcile BEFORE the callback runs —
                                     // see this method's own doc for why:

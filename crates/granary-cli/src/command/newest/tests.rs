@@ -1121,9 +1121,15 @@ fn a_warning_about_another_card_does_not_reach_stdout() {
 #[test]
 fn an_answer_that_stdout_does_not_take_is_a_failure() {
     let reports = RefCell::new(Vec::new());
-    let exit = write_answer("answer", 0, &mut &mut [0_u8; 3][..], &|message| {
-        reports.borrow_mut().push(message.to_string());
-    });
+    let exit = write_answer(
+        "gran newest",
+        "answer",
+        0,
+        &mut &mut [0_u8; 3][..],
+        &|message| {
+            reports.borrow_mut().push(message.to_string());
+        },
+    );
     assert_eq!(exit, ExitCode::FAILURE);
     assert!(reports.into_inner()[0].starts_with("gran newest: stdout: "));
 }

@@ -745,7 +745,7 @@ fn body_height(size: Size) -> usize {
 }
 
 /// Format a Unix timestamp as `YYYY-MM-DD HH:MM:SS UTC`.
-pub(super) fn utc(at: Timestamp) -> String {
+pub(in crate::command) fn utc(at: Timestamp) -> String {
     let days = at.secs.div_euclid(86_400);
     let seconds = at.secs.rem_euclid(86_400);
     // Civil-from-days, proleptic Gregorian calendar (H. Hinnant).

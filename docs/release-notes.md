@@ -54,6 +54,14 @@ newest one, and asks no server.
 something was mounted at the mountpoint while the server answered, the command ends with
 "already a mount point".
 
+`gran status` shows what the mounts of this machine are doing, also when one hangs or its
+process was killed, and names the next command. With `--json` and its exit code it can feed
+a monitoring system. Mounts of an earlier version are shown as unknown. See
+[Seeing what the mounts are doing](operating-a-mount.md#seeing-what-the-mounts-are-doing).
+The record that `gran umount` needs for a dead mount has a new first line. This version
+accepts the one of the version before it, but that version refuses the new one. So use the
+newer `gran umount` for a mount by name whose process has ended.
+
 The client no longer waits for the disk after each object that it stores in its
 cache. This makes a first mount faster on disks with a slow `fsync`. A power cut
 can remove or damage recently cached objects. The client downloads them again

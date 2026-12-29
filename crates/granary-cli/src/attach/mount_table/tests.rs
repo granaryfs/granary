@@ -1032,9 +1032,15 @@ fn a_mount_record_holds_everything_that_tells_the_mount_apart() {
         [record.mount].as_slice(),
         control_mounts_in(RECORDED.as_bytes(), Path::new("/mnt/a b"), (4, 77)).unwrap()
     );
+    // The version before this one wrote exactly this, and compares all of it.
+    assert_eq!(
+        String::from_utf8(record.earlier_text().unwrap()).unwrap(),
+        "granary-mount-v1\nboot=b00t\nnamespace=4:77\nuser=1000\nmount=8\ndevice=0:42\n\
+         mark=1342177311\nroot=/\nsource=example.com/tools\npath=/mnt/a b\n"
+    );
     assert_eq!(
         String::from_utf8(record.text).unwrap(),
-        "granary-mount-v1\nboot=b00t\nnamespace=4:77\nuser=1000\nmount=8\ndevice=0:42\n\
+        "granary-mount-v2\nboot=b00t\nnamespace=4:77\nuser=1000\nmount=8\ndevice=0:42\n\
          mark=1342177311\nroot=/\nsource=example.com/tools\npath=/mnt/a b\n"
     );
     let text = |table: &str, path: &str, namespace, boot: &[u8]| {
@@ -1076,7 +1082,7 @@ fn a_mount_record_holds_everything_that_tells_the_mount_apart() {
 }
 
 #[test]
-fn a_mount_record_needs_one_whole_marked_mount_by_name() {
+fn a_mount_record_needs_one_whole_marked_mount() {
     assert!(
         recorded("1 0 8:1 / / rw - ext4 /dev/sda rw\n")
             .unwrap()
@@ -1105,12 +1111,14 @@ fn a_mount_record_needs_one_whole_marked_mount_by_name() {
             "refusing: this mount does not carry the mark of gran mount",
         ),
         (
-            RECORDED.replace("example.com/tools", "gran"),
+            RECORDED.replace("0:42 / ", "0:42 /folder "),
             "refusing: this is not a whole volume mounted by name",
         ),
         (
-            RECORDED.replace("0:42 / ", "0:42 /folder "),
-            "refusing: this is not a whole volume mounted by name",
+            RECORDED
+                .replace("0:42 / ", "0:42 /folder ")
+                .replace("example.com/tools", "gran"),
+            "refusing: this is not a whole volume",
         ),
         (
             RECORDED.replace("fuse", "tmpfs"),
@@ -1121,6 +1129,12 @@ fn a_mount_record_needs_one_whole_marked_mount_by_name() {
         cases += 1;
     }
     assert_eq!(cases, 8);
+    // One that was not mounted by name. The version before this one never
+    // recorded it.
+    let unnamed = recorded(&RECORDED.replace("example.com/tools", "gran"));
+    let unnamed = unnamed.unwrap().unwrap();
+    assert!(!unnamed.mount.configured);
+    assert_eq!(unnamed.earlier_text(), None);
     // Beside this mount, and below its path but not attached to it.
     for other in ["/mnt/other", "/mnt/a\\040b/inside"] {
         let table = format!("{RECORDED}9 1 0:43 / {other} rw - tmpfs tmpfs rw\n");

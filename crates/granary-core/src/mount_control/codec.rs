@@ -4,8 +4,9 @@
 //! Symmetric, bounded body codec and frame-prefix validation.
 
 use super::{
-    Error, FailureClass, Hello, Instance, MAGIC, MAX_BODY, Message, Mode, MountKey, Reject, Report,
-    ReportKind, Residue, ResultKind, VERSION, invalid,
+    CacheStatus, Error, FailureClass, Hello, Instance, MAGIC, MAX_BODY, Message, Mode, MountKey,
+    ReadFailure, ReadFailureCode, Reject, Report, ReportKind, Residue, ResultKind, Status, VERSION,
+    invalid,
 };
 use crate::encoding::{Cursor, DecodeError};
 
@@ -99,6 +100,62 @@ fn report(c: &mut Cursor<'_>) -> Result<Option<Report>, Error> {
     }))
 }
 
+fn optional<T>(
+    c: &mut Cursor<'_>,
+    value: impl FnOnce(&mut Cursor<'_>) -> Result<T, Error>,
+) -> Result<Option<T>, Error> {
+    match c.u8()? {
+        0 => Ok(None),
+        1 => value(c).map(Some),
+        _ => Err(invalid("mount control presence")),
+    }
+}
+fn number(c: &mut Cursor<'_>) -> Result<u64, Error> {
+    Ok(c.u64()?)
+}
+fn time(c: &mut Cursor<'_>) -> Result<i64, Error> {
+    Ok(c.u64()?.cast_signed())
+}
+fn bytes<'a>(c: &mut Cursor<'a>) -> Result<&'a [u8], Error> {
+    let length = c.u16()?;
+    Ok(c.take(length.into())?)
+}
+fn text(c: &mut Cursor<'_>) -> Result<String, Error> {
+    String::from_utf8(bytes(c)?.to_vec()).map_err(|_| invalid("mount control status text"))
+}
+fn digest(c: &mut Cursor<'_>) -> Result<[u8; 32], Error> {
+    c.take(32)?
+        .try_into()
+        .map_err(|_| DecodeError::Truncated.into())
+}
+fn read_failure(c: &mut Cursor<'_>) -> Result<ReadFailure, Error> {
+    let code = ReadFailureCode::from_number(c.u8()?)
+        .ok_or_else(|| invalid("mount control read failure"))?;
+    Ok(ReadFailure { code, at: time(c)? })
+}
+fn status(c: &mut Cursor<'_>) -> Result<Status, Error> {
+    let status = Status {
+        instance: instance(c)?,
+        started: time(c)?,
+        volume: text(c)?,
+        server: optional(c, text)?,
+        pins: (0..c.u8()?).map(|_| digest(c)).collect::<Result<_, _>>()?,
+        publisher_key: optional(c, digest)?,
+        version: optional(c, number)?,
+        cache: optional(c, |c| {
+            Ok(CacheStatus {
+                path: bytes(c)?.to_vec(),
+                limit_bytes: c.u64()?,
+                used_bytes: optional(c, number)?,
+            })
+        })?,
+        unreachable_since: optional(c, time)?,
+        read_failure: optional(c, read_failure)?,
+    };
+    status.validate()?;
+    Ok(status)
+}
+
 /// Decode exactly one body, without its frame prefix.
 ///
 /// # Errors
@@ -169,6 +226,12 @@ pub fn decode(bytes: &[u8]) -> Result<Message, Error> {
             6 => Reject::CoordinatorLost,
             _ => return Err(invalid("mount control rejection")),
         }),
+        6 => Message::AskStatus {
+            instance: instance(&mut c)?,
+            key: key(&mut c)?,
+            mark: c.u32()?,
+        },
+        7 => Message::Status(Box::new(status(&mut c)?)),
         _ => return Err(invalid("mount control kind")),
     };
     c.finish()?;
@@ -219,14 +282,61 @@ fn put_report(out: &mut Vec<u8>, report: Option<Report>) {
     }
 }
 
+fn put_optional<T>(out: &mut Vec<u8>, value: Option<T>, put: impl FnOnce(&mut Vec<u8>, T)) {
+    out.push(u8::from(value.is_some()));
+    if let Some(value) = value {
+        put(out, value);
+    }
+}
+fn put_number(out: &mut Vec<u8>, number: u64) {
+    out.extend_from_slice(&number.to_be_bytes());
+}
+fn put_time(out: &mut Vec<u8>, time: i64) {
+    put_number(out, time.cast_unsigned());
+}
+/// [`Status::validate`] keeps every length below the limit of this prefix.
+fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.extend_from_slice(&u16::try_from(bytes.len()).unwrap_or(u16::MAX).to_be_bytes());
+    out.extend_from_slice(bytes);
+}
+fn put_read_failure(out: &mut Vec<u8>, failure: ReadFailure) {
+    out.push(failure.code.number());
+    put_time(out, failure.at);
+}
+fn put_status(out: &mut Vec<u8>, status: &Status) {
+    out.extend_from_slice(&status.instance);
+    put_time(out, status.started);
+    put_bytes(out, status.volume.as_bytes());
+    put_optional(out, status.server.as_deref(), |out, server| {
+        put_bytes(out, server.as_bytes());
+    });
+    out.push(u8::try_from(status.pins.len()).unwrap_or(u8::MAX));
+    for pin in &status.pins {
+        out.extend_from_slice(pin);
+    }
+    put_optional(out, status.publisher_key, |out, key| {
+        out.extend_from_slice(&key);
+    });
+    put_optional(out, status.version, put_number);
+    put_optional(out, status.cache.as_ref(), |out, cache| {
+        put_bytes(out, &cache.path);
+        put_number(out, cache.limit_bytes);
+        put_optional(out, cache.used_bytes, put_number);
+    });
+    put_optional(out, status.unreachable_since, put_time);
+    put_optional(out, status.read_failure, put_read_failure);
+}
+
 /// Encode a body, applying the decoder's exact field validation.
 ///
 /// # Errors
 /// Refuses every shape the body decoder refuses. When encoding a Final,
 /// the exchange also calls [`Hello::validate_final`] against its advertisement.
 pub fn encode(message: &Message) -> Result<Vec<u8>, Error> {
-    if let Message::Hello(Hello { mode, .. }) = message {
-        mode.validate()?;
+    match message {
+        Message::Hello(Hello { mode, .. }) => mode.validate()?,
+        Message::Status(status) => status.validate()?,
+        _ => (),
     }
     let mut out = Vec::new();
     out.extend_from_slice(&MAGIC);
@@ -290,6 +400,20 @@ pub fn encode(message: &Message) -> Result<Vec<u8>, Error> {
                 Reject::Closing => 5,
                 Reject::CoordinatorLost => 6,
             });
+        }
+        Message::AskStatus {
+            instance,
+            key,
+            mark,
+        } => {
+            out.push(6);
+            out.extend_from_slice(instance);
+            put_key(&mut out, *key);
+            out.extend_from_slice(&mark.to_be_bytes());
+        }
+        Message::Status(status) => {
+            out.push(7);
+            put_status(&mut out, status);
         }
     }
     decode(&out)?;

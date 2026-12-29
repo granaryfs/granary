@@ -318,7 +318,8 @@ async fn daemon_linux_control_runtime_directory_loss() {
     let mut endpoint =
         Endpoint::bind_in(directory, 0, (1, 2), Path::new("/fixture-mount")).unwrap();
     let listener = tokio::net::UnixListener::from_std(endpoint.take_listener().unwrap()).unwrap();
-    let (publish, state) = tokio::sync::watch::channel(service::State::Serving(hello()));
+    let (publish, state) =
+        tokio::sync::watch::channel(service::State::Serving(super::super::tests::serving()));
     let (send, receive) = std::sync::mpsc::channel();
     let task = TokioSyncRuntime.spawn(async move {
         service::serve(&listener, state, send, 0, &TokioSyncRuntime, || ()).await
@@ -572,7 +573,8 @@ async fn daemon_linux_control_linux_peer_credentials() {
     let public = scratch.0.join("public.sock");
     let listener = tokio::net::UnixListener::bind(&public).unwrap();
     fs::set_permissions(&public, fs::Permissions::from_mode(0o666)).unwrap();
-    let (publish, state) = tokio::sync::watch::channel(service::State::Serving(hello()));
+    let (publish, state) =
+        tokio::sync::watch::channel(service::State::Serving(super::super::tests::serving()));
     let (send, receive) = std::sync::mpsc::channel();
     let task = TokioSyncRuntime.spawn(async move {
         service::serve(&listener, state, send, 0, &TokioSyncRuntime, || ()).await
@@ -815,4 +817,78 @@ fn the_daemon_keeps_the_lock_and_the_directory_of_a_dropped_endpoint() {
     );
     drop(custody);
     assert!(file.lock_within(short).unwrap().is_some());
+}
+
+/// Every answer that the record can give, and none of them waits. The length of
+/// `TMPDIR` does not matter: only the path that a socket is reached by has a
+/// limit.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_record_tells_what_became_of_the_serving_process() {
+    let scratch = crate::tests::ScratchDir::new();
+    let owner = crate::admission::process_credentials().euid;
+    let long = scratch.0.join("l".repeat(120));
+    fs::create_dir(&long).unwrap();
+    fs::set_permissions(&long, fs::Permissions::from_mode(0o700)).unwrap();
+    let file = record_file(&long, owner, (1, 2));
+    let mine = b"granary-mount-v2\nmount=1\n";
+    assert_eq!(file.state(mine).unwrap(), RecordState::Missing);
+    let serving = file.write(mine).unwrap();
+    // A writer of the path lock, as `gran mount` and `gran umount` hold it.
+    let _path = open_lock(&file.path("lock"), owner).unwrap();
+    let running = |has_socket| RecordState::Running { has_socket };
+    assert_eq!(file.state(mine).unwrap(), running(false));
+    let socket = file.path("sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(file.state(mine).unwrap(), running(true));
+    drop(listener);
+
+    // Another command that looks at the same moment changes nothing.
+    let (open, _) = file.read(mine.len()).unwrap();
+    assert!(matches!(
+        open.try_lock_shared(),
+        Err(fs::TryLockError::WouldBlock)
+    ));
+    drop(serving);
+    open.try_lock_shared().unwrap();
+    assert_eq!(file.state(mine).unwrap(), RecordState::Ended);
+    // Nor does it keep a new mount from its record.
+    let later = file.write(b"granary-mount-v2\nmount=2\n").unwrap();
+    assert_eq!(file.state(mine).unwrap(), RecordState::OtherMount);
+    drop((open, later));
+
+    file.write(b"granary-mount-v1\nmount=1\n").unwrap();
+    assert_eq!(file.state(mine).unwrap(), RecordState::OtherForm);
+    file.write(b"").unwrap();
+    assert_eq!(file.state(mine).unwrap(), RecordState::OtherForm);
+    let saved = file.path("mount");
+    fs::set_permissions(&saved, fs::Permissions::from_mode(0o644)).unwrap();
+    file.state(mine).unwrap_err();
+    drop(scratch);
+}
+
+/// The lock belongs to the open file, so a program that inherited it would keep
+/// a dead mount alive.
+#[cfg(target_os = "linux")]
+#[test]
+fn no_program_inherits_the_lock_on_the_record() {
+    let (_scratch, _, file) = record_fixture((1, 2));
+    let serving = file.write(b"record").unwrap();
+    let mut helper = crate::tests::OwnedChild(
+        std::process::Command::new("/bin/sleep")
+            .arg("60")
+            .spawn()
+            .unwrap(),
+    );
+    drop(serving);
+    // `spawn` can return just before the kernel closes the file in the new
+    // program.
+    let mut looks = 0;
+    while file.state(b"record").unwrap() != RecordState::Ended {
+        assert!(looks < 5_000, "the program holds the lock");
+        crate::tests::pause(Duration::from_millis(1));
+        looks += 1;
+    }
+    assert!(helper.0.try_wait().unwrap().is_none());
 }

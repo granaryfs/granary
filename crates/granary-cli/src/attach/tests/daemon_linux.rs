@@ -23,6 +23,7 @@ use std::os::unix::{
 
 #[cfg(not(feature = "conformance-breakage"))]
 mod boot_mount;
+mod gran_status;
 
 /// How long a row waits for the daemon before it names the hang.
 const HANG: std::time::Duration = std::time::Duration::from_secs(30);
@@ -1346,6 +1347,7 @@ struct DaemonSetup<B, K> {
     read_stop: Option<tokio::sync::watch::Sender<bool>>,
     store: PathBuf,
     mode: granary_core::mount_control::Mode,
+    facts: Option<granary_client::MountFacts>,
     keepalive: K,
 }
 
@@ -1463,6 +1465,53 @@ struct Daemon {
     control: Option<granary_client::overlay_test_support::AuthorityControl>,
     mountpoint: PathBuf,
     scratch: Option<crate::tests::ScratchDir>,
+}
+
+/// What a daemon of these tests says about itself, beside its facts. Everything
+/// with this word is a secret, or says where one is.
+fn test_status(facts: Option<granary_client::MountFacts>) -> control::MountStatus {
+    status_of(
+        "https://SECRET:SECRET@granary.example/base?token=SECRET",
+        facts,
+    )
+}
+
+/// The answer of a mount process whose server has this address.
+pub(crate) fn mount_answer(endpoint: &str) -> granary_core::mount_control::Status {
+    status_of(endpoint, None).now([7; 16])
+}
+
+fn status_of(endpoint: &str, facts: Option<granary_client::MountFacts>) -> control::MountStatus {
+    let key = format!("ed25519:{}", "21".repeat(32));
+    let mut args = parse_mount(&mount_argv(&[
+        "--writable",
+        "--root-key",
+        &key,
+        "--key-seed",
+        "/SECRET/seed",
+        "--store-dir",
+        "/srv/store",
+        "--client-cert",
+        "/SECRET/certificate",
+        "--client-key",
+        "/SECRET/key",
+        "--credential-context",
+        "SECRET",
+        "--cache-dir",
+        "/var/cache/tools",
+        "--foreground",
+    ]))
+    .unwrap();
+    let MountTarget::Explicit(connection) = &mut args.target else {
+        unreachable!();
+    };
+    // A real mount refuses this address before it starts.
+    connection.endpoint = endpoint.to_owned();
+    let cache = args
+        .cache_dir
+        .as_deref()
+        .map(|cache| (cache, args.cache_size));
+    mount_status(connection, None, cache, facts)
 }
 
 fn wait_mounted(mountpoint: &Path) {
@@ -1621,6 +1670,7 @@ impl Daemon {
                             store: b"store".to_vec(),
                         }
                     },
+                    facts: None,
                     keepalive: (),
                 }
             },
@@ -1681,6 +1731,7 @@ impl Daemon {
                     read_stop: Some(read_stop),
                     store: PathBuf::new(),
                     mode: granary_core::mount_control::Mode::ReadOnly,
+                    facts: None,
                     keepalive: (),
                 }
             },
@@ -1721,6 +1772,7 @@ impl Daemon {
                     sync_runtime,
                     control,
                     shutdown,
+                    facts,
                 } = parts;
                 let args = parse_mount(&mount_argv(&["--trust-server"])).unwrap();
                 let wire_store = HttpStore::new(
@@ -1754,6 +1806,7 @@ impl Daemon {
                         bound_seconds: u32::try_from(bound.as_secs()).unwrap(),
                         store: store.as_os_str().as_bytes().to_vec(),
                     },
+                    facts,
                     keepalive: (sync_runtime, control),
                 }
             },
@@ -1807,8 +1860,11 @@ impl Daemon {
                 setup.read_stop,
                 support,
                 None,
-                owner,
-                setup.mode,
+                DaemonControl {
+                    owner,
+                    mode: setup.mode,
+                    status: test_status(setup.facts),
+                },
                 move |tx| {
                     let _ = give.send(tx.clone());
                     if !real_signals {
@@ -2824,12 +2880,17 @@ fn daemon_linux_every_mount_carries_its_own_mark() {
         let daemon = start();
         files = ControlFiles::new(&daemon.mountpoint, 0);
         let [lock, _, record] = &files.0;
-        assert!(!record.exists());
         let lock = std::fs::File::open(lock).unwrap();
         assert!(lock.try_lock().is_err());
         let identity = granary_fuse::MountIdentity::capture(&daemon.mountpoint).unwrap();
+        let started = std::time::Instant::now();
+        while !record.exists() {
+            assert!(started.elapsed() < HANG, "the mount left no record");
+            pause(std::time::Duration::from_millis(5));
+        }
         daemon.signal();
         assert_eq!(daemon.exited(), MountOutcome::Clean);
+        assert!(!record.exists());
         lock.try_lock()
             .expect("a new mount can follow a clean end at once");
         marks.push(identity.mark().unwrap().to_string());
@@ -2954,6 +3015,7 @@ fn daemon_linux_closing_handles_before_a_signal_never_exits_one() {
 #[ignore = "child of the tests that mount by name"]
 fn daemon_linux_mount_by_name_child() {
     stop_signals::watch().unwrap();
+    gran_status::start_helper_later();
     let base = PathBuf::from(std::env::var_os("GRANARY_TEST_CONFIGURED_ROOT").unwrap());
     let args = if let Some(path) = std::env::var_os("GRANARY_TEST_CONFIGURED_ARGV") {
         let raw = std::fs::read(path).unwrap();
@@ -4097,6 +4159,10 @@ fn daemon_linux_umount_leaves_a_dead_mount_with_a_mount_inside() {
         0,
         &mounted.target,
         "another mount is on top of this one or inside it",
+    );
+    assert_eq!(
+        gran_status::state_at(&mounted.target),
+        crate::attach::status::State::ProcessGone { removable: false }
     );
     assert_eq!(rows_at(&inside).len(), 1);
 }

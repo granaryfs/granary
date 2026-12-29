@@ -1052,10 +1052,13 @@ fn traced(err: &RootStoreError) -> TraceError {
         // again — `HttpStore`'s own per-seam-call deadline, cutting a
         // wedged wait on a peer that `SimStore` has no clock of any kind
         // to produce. `UnexpectedStatus` is `HttpStore`'s answer to a status
-        // the wire map does not list, equally unproduceable here. All four are mapped to the catch-all rather than
+        // the wire map does not list, equally unproduceable here, and
+        // `PeerRefused` is its answer to a peer whose certificate it does not
+        // accept. All five are mapped to the catch-all rather than
         // given a word of their own — a trace vocabulary entry no
         // scenario can reach would be dead surface in the artifact.
         RootStoreError::Precondition
+        | RootStoreError::PeerRefused(_)
         | RootStoreError::Backend(_)
         | RootStoreError::RefusedResponse { .. }
         | RootStoreError::Unavailable { .. }

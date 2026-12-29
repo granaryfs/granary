@@ -492,7 +492,7 @@ fn refused_for_the_wrong_pin<T: std::fmt::Debug>(
 ) {
     let want = render_tls_pin(&stranger);
     match got {
-        Err(RootStoreError::Backend(text))
+        Err(RootStoreError::PeerRefused(text))
             if text.starts_with("transport:")
                 && text.contains("pin mismatch")
                 && text.contains(&want) => {}

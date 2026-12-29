@@ -94,6 +94,34 @@ pub fn check_base(base: &str) -> Result<&str, EndpointError> {
     Ok(base)
 }
 
+/// The base that `endpoint` names, for showing it to a person: without a user
+/// name, a password, a query and a slash at the end. `None` if what is left is
+/// not a base that [`check_base`] accepts, or if a secret could still be in it.
+///
+/// That is the case for every `@` behind the host, also in a base that
+/// [`check_base`] accepts: `https://alice:443/secret@example.com` names the host
+/// `alice`, but it can be a user name and a password that holds a `/`.
+#[must_use]
+pub fn base_without_secrets(endpoint: &str) -> Option<String> {
+    let (scheme, rest) = endpoint.split_once("://")?;
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, rest) = rest.split_at(end);
+    // A password with one of these three characters ends the authority too
+    // early, and its last part is then somewhere behind it.
+    if rest.contains('@') {
+        return None;
+    }
+    if check_base(endpoint).is_ok() {
+        return Some(endpoint.to_owned());
+    }
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let path = rest.split(['?', '#']).next()?.trim_end_matches('/');
+    let base = format!("{scheme}://{host}{path}");
+    check_base(&base).is_ok().then_some(base)
+}
+
 /// Split an authority into its host and the text after its port
 /// separator (`None` when it has none). Brackets are allowed only around a
 /// leading IPv6 address followed by nothing or by `:` and a port: the URI

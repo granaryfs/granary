@@ -256,6 +256,9 @@ impl<R, E> HeadObserver<R, E> {
             state.reach = Reach::Reachable;
             if let Some(metrics) = &self.metrics {
                 metrics.set_view_stale(false);
+                if let Some(facts) = metrics.mount_facts() {
+                    facts.reached_server();
+                }
             }
             crate::observe::mount_view(ViewCause::Landed, ViewOutcome::Fresh, seq);
         }
@@ -370,6 +373,9 @@ where
                         }
                         if let Some(metrics) = &self.metrics {
                             metrics.set_view_stale(true);
+                            if let Some(facts) = metrics.mount_facts() {
+                                facts.lost_server(since.max(0));
+                            }
                         }
                         crate::observe::mount_view(ViewCause::Adopted, ViewOutcome::Stale, pin);
                         crate::LocalReport::view_stale(self.volume.clone(), pin, since.max(0))
@@ -455,6 +461,9 @@ where
                                 );
                                 if let Some(metrics) = &self.metrics {
                                     metrics.set_view_stale(false);
+                                    if let Some(facts) = metrics.mount_facts() {
+                                        facts.reached_server();
+                                    }
                                 }
                             }
                             false

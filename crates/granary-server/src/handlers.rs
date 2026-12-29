@@ -156,6 +156,7 @@ fn seam_failure(error: &RootStoreError) -> Outcome {
         | RootStoreError::Unavailable { .. }
         | RootStoreError::Elapsed { .. }
         | RootStoreError::UnexpectedStatus { .. }
+        | RootStoreError::PeerRefused(_)
         | RootStoreError::Backend(_) => Outcome::internal(),
     }
 }
@@ -236,7 +237,7 @@ fn seam_detail(error: &RootStoreError) -> Option<&str> {
         RootStoreError::Unavailable { operation, .. }
         | RootStoreError::Elapsed { operation, .. }
         | RootStoreError::UnexpectedStatus { operation, .. } => Some(*operation),
-        RootStoreError::Backend(msg) => Some(msg),
+        RootStoreError::PeerRefused(msg) | RootStoreError::Backend(msg) => Some(msg),
     }
 }
 

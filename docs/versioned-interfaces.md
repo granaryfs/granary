@@ -220,6 +220,14 @@ volume][newest-guide]). With `--saved-minimum`, the object has `saved_minimum` i
 of `newest` and `name_confirmed`: a number, or null if there is none. It has the same
 status as the publication report.
 
+`gran status --json` prints one object with its own `schema_version` 1: the list `mounts`
+and `error`, one of them always empty or null. Every mount has every field, and an unknown
+value is null. Rules for readers: refuse another `schema_version`, accept additional
+fields and unknown values of `state`, `reason` and `error.kind`, take `problem` and not
+`state` for an alarm, and never take an error for a machine without mounts (`answer_json`
+and `mount_json` in [`status.rs`][status-rs]; documented under [Showing the mounts of this
+machine][status-guide]). It has the same status as the publication report.
+
 The pinned mount report line (`gran mount: pinned volume=… seq=… root=…`,
 parsed by `check_report` in [`mount.rs`][mount-rs]) is an explicit candidate
 that must gain a version before it can join; it carries none today. The Nix
@@ -715,6 +723,8 @@ No support or stabilization claim is made until the evidence below exists:
 [artifact-path-rs]: ../crates/granary-artifact-distribution/src/artifact_path.rs
 [newest-rs]: ../crates/granary-cli/src/command/newest.rs
 [newest-guide]: cli.md#showing-the-newest-version-of-a-volume
+[status-rs]: ../crates/granary-cli/src/command/status.rs
+[status-guide]: cli.md#showing-the-mounts-of-this-machine
 [gran-publish-rs]: ../crates/granary-artifact-distribution/src/nix_release/gran_publish.rs
 [nix-newest-rs]: ../crates/granary-artifact-distribution/src/nix_release/gran_publish/newest.rs
 [nix-release-rs]: ../crates/granary-artifact-distribution/src/bin/granary-artifact-nix-release/main.rs

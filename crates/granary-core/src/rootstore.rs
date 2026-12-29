@@ -347,6 +347,13 @@ pub enum RootStoreError {
         /// that must not repeat peer text leaves it out.
         token: Option<String>,
     },
+    /// The certificate of the peer has a pin that is not configured here, so
+    /// nothing was asked of it. The text is a message like the one of [`Self::Backend`].
+    ///
+    /// For every caller this is a call without an answer, as `Backend` is. It is
+    /// typed so that the error of one call can say why it failed, without a look
+    /// at the store, which other calls use at the same time.
+    PeerRefused(String),
     /// Anything else the backend reported, as its own message.
     Backend(String),
 }
@@ -371,6 +378,7 @@ impl RootStoreError {
             Self::Unavailable { .. } => "unavailable",
             Self::Elapsed { .. } => "elapsed",
             Self::UnexpectedStatus { .. } => "unexpected-status",
+            Self::PeerRefused(_) => "peer-refused",
             Self::Backend(_) => "backend",
         }
     }
@@ -432,7 +440,7 @@ impl std::fmt::Display for RootStoreError {
             // `granary-client`'s `RouteError::Store` keeps `object
             // store:` and is CORRECT: it renders an `object_store`
             // builder failure, on the one route that really has one.
-            Self::Backend(msg) => write!(f, "store: {msg}"),
+            Self::PeerRefused(msg) | Self::Backend(msg) => write!(f, "store: {msg}"),
         }
     }
 }

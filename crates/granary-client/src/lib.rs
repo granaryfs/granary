@@ -136,6 +136,8 @@ pub(crate) mod http_store;
 pub(crate) mod lock;
 pub(crate) mod metrics;
 pub(crate) mod mount;
+mod mount_facts;
+pub use mount_facts::MountFacts;
 pub(crate) mod netid;
 pub(crate) mod observe;
 pub(crate) mod overlay_discard;

@@ -79,6 +79,7 @@ fn cuts(first: &str, others: &[&str]) -> usize {
     let coordinator = std::thread::spawn(move || {
         let coordinated: Coordinated<()> = run_coordinator(
             &rx,
+            || (),
             || Ok(UnmountAction::Proceed),
             None,
             Some(EngineStop {

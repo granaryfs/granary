@@ -5,7 +5,7 @@
 
 use super::super::{
     testkit::{ScriptedListener, ScriptedStream, blocking_drop},
-    tests::hello,
+    tests::{MARK, ask_status, hello, mount_status, serving, status},
 };
 use super::*;
 
@@ -46,7 +46,7 @@ async fn control_transient_accept_errors_retry() {
         ("ENOMEM", libc::ENOMEM),
         ("EAGAIN", libc::EAGAIN),
     ] {
-        let (publish, state) = watch::channel(State::Serving(hello()));
+        let (publish, state) = watch::channel(State::Serving(serving()));
         let keep_publisher = publish.clone();
         let (stream, script) = ScriptedStream::new(frame(&Message::Stop {
             instance: hello().instance,
@@ -198,7 +198,7 @@ async fn control_final_interrupts_accept_backoff() {
         ))])),
         polls: std::cell::Cell::new(0),
     };
-    let (publish, state) = watch::channel(State::Serving(hello()));
+    let (publish, state) = watch::channel(State::Serving(serving()));
     let (send, receive) = mpsc::channel();
     let mut service = pin!(serve(&listener, state, send, 0, &TokioSyncRuntime, || ()));
     let before = poll_fn(|cx| Poll::Ready(service.as_mut().poll(cx))).await;
@@ -241,7 +241,7 @@ async fn control_releases_before_the_final_message() {
         State::Closing,
     ] {
         let is_final = matches!(last, State::Final { .. });
-        let (publish, state) = watch::channel(State::Serving(hello()));
+        let (publish, state) = watch::channel(State::Serving(serving()));
         let (stream, script) = ScriptedStream::new(frame(&stop));
         let listener = FaultListener {
             arrivals: std::sync::Mutex::new(VecDeque::from([Ok(stream)])),
@@ -313,7 +313,7 @@ async fn control_idle_final_wakes() {
         cases += 1;
     }
     let listener = ScriptedListener::default();
-    let (publish, state) = watch::channel(State::Serving(hello()));
+    let (publish, state) = watch::channel(State::Serving(serving()));
     let (coordinator, _receive) = mpsc::channel();
     drop(publish);
     let result = serve(&listener, state, coordinator, 0, &TokioSyncRuntime, || ()).await;
@@ -384,7 +384,7 @@ async fn control_accept_fairness() {
             Poll::Ready(Ok(ScriptedStream::new(Vec::new()).0))
         }
     }
-    let (publish, state) = watch::channel(State::Serving(hello()));
+    let (publish, state) = watch::channel(State::Serving(serving()));
     let listener = Arrivals {
         count: std::sync::atomic::AtomicUsize::new(0),
         publish: std::sync::Mutex::new(Some(publish.clone())),
@@ -415,7 +415,7 @@ async fn control_partial_stop_has_no_effect() {
         script.lock().unwrap().eof = true;
         let listener = ScriptedListener::default();
         listener.streams.lock().unwrap().push_back(stream);
-        let (publish, state) = watch::channel(State::Serving(hello()));
+        let (publish, state) = watch::channel(State::Serving(serving()));
         let (send, receive) = mpsc::channel();
         let task = TokioSyncRuntime
             .spawn(async move { serve(&listener, state, send, 0, &TokioSyncRuntime, || ()).await });
@@ -454,7 +454,7 @@ async fn control_stop_registration() {
         }
         let mut connection = Connection {
             stream,
-            hello: Some(hello()),
+            serving: Some(serving()),
             reader: Reader::default(),
             output: VecDeque::new(),
             deadline: Some(TokioSyncRuntime.now() + IO_BOUND),
@@ -516,7 +516,7 @@ async fn control_stop_registration() {
 #[tokio::test]
 async fn control_successful_enqueue_racing_final() {
     use super::super::testkit::frame;
-    let (publish, state) = watch::channel(State::Serving(hello()));
+    let (publish, state) = watch::channel(State::Serving(serving()));
     let keep_publisher = publish.clone();
     let (stream, script) = ScriptedStream::new(frame(&Message::Stop {
         instance: hello().instance,
@@ -548,6 +548,167 @@ async fn control_successful_enqueue_racing_final() {
     drop(keep_publisher);
 }
 
+/// More polls than any exchange here needs. The scripted streams never wait.
+const POLLS: usize = 20;
+
+/// The question gets one answer, about exactly this mount, and stops nothing.
+#[tokio::test]
+async fn control_answers_a_question_and_stops_nothing() {
+    use super::super::testkit::frame;
+    let mut other_key = hello().key;
+    other_key.mount_id += 1;
+    let ask = |instance, key, mark| Message::AskStatus {
+        instance,
+        key,
+        mark,
+    };
+    let answer = || Message::Status(Box::new(status()));
+    let mismatch = || Message::Reject(Reject::IdentityMismatch);
+    let mut cases = 0;
+    for (question, expected) in [
+        (ask_status(), answer()),
+        (ask([8; 16], hello().key, MARK), mismatch()),
+        (ask(hello().instance, other_key, MARK), mismatch()),
+        (ask(hello().instance, hello().key, MARK + 1), mismatch()),
+    ] {
+        let (publish, state) = watch::channel(State::Serving(serving()));
+        // A second question on the same connection gets nothing.
+        let (stream, script) = ScriptedStream::new([frame(&question), frame(&question)].concat());
+        let listener = ScriptedListener::default();
+        listener.streams.lock().unwrap().push_back(stream);
+        let (send, receive) = mpsc::channel();
+        let mut service = pin!(serve(&listener, state, send, 0, &TokioSyncRuntime, || ()));
+        let first = poll_fn(|cx| Poll::Ready(service.as_mut().poll(cx))).await;
+        assert!(matches!(first, Poll::Pending), "{first:?}");
+        for _ in 0..POLLS {
+            let ended = poll_fn(|cx| Poll::Ready(service.as_mut().poll(cx))).await;
+            assert!(matches!(ended, Poll::Pending), "{ended:?}");
+        }
+        assert!(script.lock().unwrap().closed, "the connection stays open");
+        assert_eq!(
+            script.lock().unwrap().output,
+            [frame(&Message::Hello(hello())), frame(&expected)].concat(),
+            "{question:?}"
+        );
+        assert_eq!(receive.try_recv(), Err(mpsc::TryRecvError::Empty));
+        publish.send_replace(State::Closing);
+        service.await.unwrap();
+        cases += 1;
+    }
+    assert_eq!(cases, 4);
+}
+
+/// Once the shutdown has started, `gran status` hears that the mount is closing,
+/// also on a connection from before. A client that wants to stop the mount sees
+/// no difference.
+#[tokio::test]
+async fn control_says_that_it_is_closing_and_still_stops() {
+    use super::super::testkit::frame;
+    let shared = serving();
+    let (publish, _) = watch::channel(State::Serving(Arc::clone(&shared)));
+    let (_done, finished) = mpsc::channel();
+    let control = Control {
+        state: publish,
+        done: finished,
+        thread: None,
+        instance: hello().instance,
+        mode: hello().mode,
+        serving: Some(shared),
+    };
+    let (asked, answer) = ScriptedStream::new(frame(&ask_status()));
+    let ending = Arc::clone(control.serving.as_ref().unwrap());
+    // Between the greeting and the question.
+    answer.lock().unwrap().on_read = Some(Box::new(move || {
+        ending.ending.store(true, Ordering::Relaxed);
+    }));
+    let (stop, script) = ScriptedStream::new(frame(&Message::Stop {
+        instance: hello().instance,
+        key: hello().key,
+    }));
+    let listener = ScriptedListener::default();
+    listener.streams.lock().unwrap().extend([asked, stop]);
+    let (send, receive) = mpsc::channel();
+    let mut service = pin!(serve(
+        &listener,
+        control.state.subscribe(),
+        send,
+        0,
+        &TokioSyncRuntime,
+        || ()
+    ));
+    for _ in 0..POLLS {
+        let pending = poll_fn(|cx| Poll::Ready(service.as_mut().poll(cx))).await;
+        assert!(matches!(pending, Poll::Pending), "{pending:?}");
+    }
+    let greeting = frame(&Message::Hello(hello()));
+    assert_eq!(
+        answer.lock().unwrap().output,
+        [greeting.clone(), frame(&Message::Reject(Reject::Closing))].concat()
+    );
+    let accepted = [greeting, frame(&Message::Accepted(hello().instance))].concat();
+    assert_eq!(script.lock().unwrap().output, accepted);
+    assert_eq!(
+        receive.try_iter().collect::<Vec<_>>(),
+        [Exit::ControlUmount]
+    );
+    control.state.send_replace(State::Final {
+        message: final_message(),
+        published_at: TokioSyncRuntime.now(),
+    });
+    service.await.unwrap();
+    assert_eq!(
+        script.lock().unwrap().output,
+        [accepted, frame(&final_message())].concat()
+    );
+}
+
+/// `gran umount` gets its answers while other commands ask, stay silent or do
+/// not read.
+#[tokio::test]
+async fn control_stops_beside_questions_that_hang() {
+    use super::super::testkit::frame;
+    let (publish, state) = watch::channel(State::Serving(serving()));
+    let (silent, _) = ScriptedStream::new(Vec::new());
+    let (partial, _) = ScriptedStream::new(frame(&ask_status())[..9].to_vec());
+    let (deaf, unread) = ScriptedStream::new(frame(&ask_status()));
+    unread.lock().unwrap().blocked = true;
+    let (stop, script) = ScriptedStream::new(frame(&Message::Stop {
+        instance: hello().instance,
+        key: hello().key,
+    }));
+    let listener = ScriptedListener::default();
+    listener
+        .streams
+        .lock()
+        .unwrap()
+        .extend([silent, partial, deaf, stop]);
+    let (send, receive) = mpsc::channel();
+    let mut service = pin!(serve(&listener, state, send, 0, &TokioSyncRuntime, || ()));
+    let accepted = [
+        frame(&Message::Hello(hello())),
+        frame(&Message::Accepted(hello().instance)),
+    ]
+    .concat();
+    for _ in 0..POLLS {
+        let pending = poll_fn(|cx| Poll::Ready(service.as_mut().poll(cx))).await;
+        assert!(matches!(pending, Poll::Pending), "{pending:?}");
+    }
+    assert_eq!(script.lock().unwrap().output, accepted);
+    assert_eq!(
+        receive.try_iter().collect::<Vec<_>>(),
+        [Exit::ControlUmount]
+    );
+    publish.send_replace(State::Final {
+        message: final_message(),
+        published_at: TokioSyncRuntime.now(),
+    });
+    service.await.unwrap();
+    assert_eq!(
+        script.lock().unwrap().output,
+        [accepted, frame(&final_message())].concat()
+    );
+}
+
 #[test]
 fn control_done_on_unwind() {
     let (send, receive) = mpsc::channel();
@@ -562,7 +723,7 @@ fn control_done_on_unwind() {
 #[tokio::test]
 async fn control_drop_closes_starting_and_serving() {
     let mut cases = 0;
-    for initial in [State::Starting, State::Serving(hello())] {
+    for initial in [State::Starting, State::Serving(serving())] {
         let listener = FaultListener {
             arrivals: std::sync::Mutex::new(VecDeque::new()),
             polls: std::cell::Cell::new(0),
@@ -575,7 +736,7 @@ async fn control_drop_closes_starting_and_serving() {
             thread: None,
             instance: hello().instance,
             mode: hello().mode,
-            hello: None,
+            serving: None,
         };
         let (send, _receive) = mpsc::channel();
         let mut service = pin!(serve(&listener, receive, send, 0, &TokioSyncRuntime, || ()));
@@ -614,7 +775,7 @@ async fn control_partial_peers_cannot_hold_final() {
         listener.streams.lock().unwrap().push_back(stream);
         scripts.push(script);
     }
-    let (publish, state) = watch::channel(State::Serving(hello()));
+    let (publish, state) = watch::channel(State::Serving(serving()));
     let (send, receive) = mpsc::channel();
     let task = TokioSyncRuntime
         .spawn(async move { serve(&listener, state, send, 0, &TokioSyncRuntime, || ()).await });
@@ -673,7 +834,7 @@ async fn control_two_umounts_one_sequence() {
         listener.streams.lock().unwrap().push_back(stream);
         scripts.push(script);
     }
-    let (publish, state) = watch::channel(State::Serving(hello()));
+    let (publish, state) = watch::channel(State::Serving(serving()));
     let (send, receive) = mpsc::channel();
     let task = TokioSyncRuntime
         .spawn(async move { serve(&listener, state, send, 0, &TokioSyncRuntime, || ()).await });
@@ -773,9 +934,9 @@ fn control_final_is_after_cache_and_session() {
                 bound_seconds: 30,
                 store: b"store".to_vec(),
             },
-            hello: None,
+            serving: None,
         };
-        control.serving(hello().key).unwrap();
+        control.serving(hello().key, MARK, mount_status()).unwrap();
         let report = Some(granary_client::ShutdownReport {
             outcome: granary_client::ShutdownOutcome::Committed(9),
             cut: None,

@@ -23,9 +23,13 @@ mod transport;
 
 pub(super) use client::Failure;
 #[cfg(target_os = "linux")]
-pub(super) use client::{HANDSHAKE_BOUND, umount};
+pub(super) use client::{Asked, HANDSHAKE_BOUND, Reply, ask, umount};
+#[cfg(all(test, target_os = "linux", not(feature = "conformance-breakage")))]
+pub(super) use endpoint::alias;
 #[cfg(target_os = "linux")]
-pub(super) use endpoint::{MountCustody, MountRecordFile, lock_preparation};
+pub(super) use endpoint::{
+    MountCustody, MountRecordFile, RecordState, directory_name, lock_preparation,
+};
 pub(super) use service::Control;
 #[cfg(any(test, target_os = "linux"))]
 pub(super) use support::Producer as SupportProducer;
@@ -63,6 +67,78 @@ pub(super) async fn request_support_fixture(
         &granary_client::TokioSyncRuntime,
     )
     .await
+}
+
+/// What a serving process can say about its mount at any time, without waiting
+/// for anything.
+#[derive(Debug)]
+#[cfg_attr(
+    not(any(test, target_os = "linux")),
+    expect(dead_code, reason = "only a mount on Linux is served")
+)]
+pub(super) struct MountStatus {
+    /// Everything that never changes. The other fields are empty here.
+    fixed: wire::Status,
+    /// Everything else.
+    facts: Option<granary_client::MountFacts>,
+}
+
+impl MountStatus {
+    /// The facts of a mount that starts now. A text or a list beyond the limit
+    /// of the message is left out, and so is everything in the address that can
+    /// be a secret.
+    #[cfg(any(test, target_os = "linux"))]
+    pub(super) fn new(
+        started: i64,
+        volume: String,
+        server: &str,
+        pins: &[granary_net::pin::SpkiPin],
+        publisher_key: Option<[u8; 32]>,
+        cache: Option<(&std::path::Path, u64)>,
+        facts: Option<granary_client::MountFacts>,
+    ) -> Self {
+        use std::os::unix::ffi::OsStrExt as _;
+        Self {
+            fixed: wire::Status {
+                instance: [0; 16],
+                started,
+                volume,
+                server: granary_net::endpoint::base_without_secrets(server)
+                    .filter(|server| server.len() <= wire::MAX_STATUS_SERVER),
+                pins: if pins.len() <= wire::MAX_STATUS_PINS {
+                    pins.to_vec()
+                } else {
+                    Vec::new()
+                },
+                publisher_key,
+                version: None,
+                cache: cache
+                    .map(|(path, limit_bytes)| wire::CacheStatus {
+                        path: path.as_os_str().as_bytes().to_vec(),
+                        limit_bytes,
+                        used_bytes: None,
+                    })
+                    .filter(|cache| cache.path.len() <= wire::MAX_STATUS_CACHE),
+                unreachable_since: None,
+                read_failure: None,
+            },
+            facts,
+        }
+    }
+
+    pub(super) fn now(&self, instance: wire::Instance) -> wire::Status {
+        let mut status = self.fixed.clone();
+        status.instance = instance;
+        if let Some(facts) = &self.facts {
+            status.version = facts.served_version();
+            status.unreachable_since = facts.unreachable_since();
+            status.read_failure = facts.read_failure();
+            if let Some(cache) = &mut status.cache {
+                cache.used_bytes = facts.cache_used_bytes();
+            }
+        }
+        status
+    }
 }
 
 fn wire_result(outcome: MountOutcome) -> ResultKind {
@@ -164,6 +240,6 @@ fn peer_admitted(actual: std::io::Result<u32>, owner: u32, admitted: u32) -> boo
 #[cfg(test)]
 mod testkit;
 #[cfg(all(test, target_os = "linux"))]
-pub(super) use testkit::frame as test_frame;
+pub(super) use testkit::{frame as test_frame, slow_down_socket_search};
 #[cfg(test)]
 mod tests;

@@ -896,7 +896,9 @@ pub(crate) fn writable_fixture_core<S>(
     // A daemon's engine commits through this authority; a mount that attaches
     // its own publishing remote keeps startup's no-upload guard here.
     let authority = if publication {
-        authority.with_publication()
+        // As the store that `gran mount` opens.
+        let metrics = crate::ClientMetrics::new(&mut Entropy(35));
+        authority.with_publication().with_metrics(metrics)
     } else {
         authority
     };
@@ -1188,6 +1190,8 @@ pub struct WritableDaemonParts {
     pub sync_runtime: WritableSyncRuntime,
     pub control: AuthorityControl,
     pub shutdown: ShutdownHandle,
+    /// What `gran status` shows of this mount.
+    pub facts: Option<crate::MountFacts>,
 }
 
 #[cfg(feature = "overlay-fault-tests")]
@@ -1211,6 +1215,7 @@ pub fn writable_daemon_parts(
 ) -> Result<WritableDaemonParts, String> {
     let paths = Arc::new(Paths::new());
     let tree = mounted_operation_tree();
+    let mut facts = None;
     let parts = writable_fixture_core(
         profile,
         ViewMode::Default,
@@ -1224,6 +1229,7 @@ pub fn writable_daemon_parts(
             if let Some(bound) = bound {
                 attachment.set_shutdown_bound(bound);
             }
+            facts = attachment.watch(Arc::new(Time(Arc::clone(state))));
             let sync_runtime = attachment
                 .start_sync(Arc::new(Time(Arc::clone(state))))
                 .map_err(|error| error.to_string())?;
@@ -1238,6 +1244,7 @@ pub fn writable_daemon_parts(
         sync_runtime: parts.sync_runtime,
         control: parts.control,
         shutdown: parts.shutdown,
+        facts,
     })
 }
 

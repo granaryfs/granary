@@ -765,6 +765,7 @@ impl PausedBoundary {
         let clock = Arc::new(SetClock::default());
         let metrics = crate::metrics::tests::metrics();
         metrics.set_available(crate::MetricsGroup::Sync, true);
+        metrics.watch_mount(crate::MountFacts::new(clock.clone(), None, 1));
         let mk_rt = |boundary| {
             Arc::new(TestRuntime {
                 control: control.clone(),
@@ -916,7 +917,18 @@ impl PausedBoundary {
             .map(|result| result.map(|bytes| String::from_utf8(bytes).unwrap()))
     }
 
+    /// The metric, which the fact for `gran status` must always agree with.
     fn gauge(&self) -> Option<u64> {
+        let since = self.metrics.mount_facts().unwrap().unreachable_since();
+        let gauge = self.rendered_gauge();
+        assert_eq!(gauge, Some(u64::from(since.is_some())));
+        if let (Some(since), Some(Ok(label))) = (since, self.label()) {
+            assert!(label.ends_with(&format!(":{since}")), "{label}: {since}");
+        }
+        gauge
+    }
+
+    fn rendered_gauge(&self) -> Option<u64> {
         let rendered = self
             .metrics
             .snapshot()

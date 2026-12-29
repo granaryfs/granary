@@ -671,7 +671,6 @@ impl Authority {
             facade: 0,
         }
     }
-    #[cfg(test)]
     pub(crate) fn with_metrics(mut self, metrics: crate::ClientMetrics) -> Self {
         self.metrics = Some(metrics);
         self

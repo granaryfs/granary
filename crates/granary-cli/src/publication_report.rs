@@ -595,7 +595,7 @@ pub(crate) fn number(value: Option<u64>) -> String {
 pub(crate) fn optional(value: Option<&str>) -> String {
     value.map_or_else(null, quote)
 }
-fn array(values: impl Iterator<Item = String>) -> String {
+pub(crate) fn array(values: impl Iterator<Item = String>) -> String {
     format!("[{}]", values.collect::<Vec<_>>().join(","))
 }
 pub(crate) fn object(fields: &[(&str, String)]) -> String {

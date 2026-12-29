@@ -170,6 +170,12 @@ impl MountMark {
         ))
     }
 
+    /// The number that the mount table shows for this mark.
+    #[must_use]
+    pub const fn number(self) -> u32 {
+        self.0
+    }
+
     /// The mount option that puts this mark on a new mount.
     #[must_use]
     pub fn mount_option(self) -> fuser::MountOption {
