@@ -142,8 +142,7 @@ fn seam_read_bound(offset: u64, len: u32) -> u64 {
 /// wait on a peer — this server never runs the client seam, so its own
 /// store never produces one.**
 ///
-/// The match has no wildcard arm: a tenth `RootStoreError` variant is
-/// classified here or does not compile.
+/// The exhaustive match classifies each `RootStoreError` variant.
 fn seam_failure(error: &RootStoreError) -> Outcome {
     log_seam_failure(error);
     match error {
@@ -157,6 +156,7 @@ fn seam_failure(error: &RootStoreError) -> Outcome {
         | RootStoreError::Elapsed { .. }
         | RootStoreError::UnexpectedStatus { .. }
         | RootStoreError::PeerRefused(_)
+        | RootStoreError::Transport { .. }
         | RootStoreError::Backend(_) => Outcome::internal(),
     }
 }
@@ -237,7 +237,9 @@ fn seam_detail(error: &RootStoreError) -> Option<&str> {
         RootStoreError::Unavailable { operation, .. }
         | RootStoreError::Elapsed { operation, .. }
         | RootStoreError::UnexpectedStatus { operation, .. } => Some(*operation),
-        RootStoreError::PeerRefused(msg) | RootStoreError::Backend(msg) => Some(msg),
+        RootStoreError::PeerRefused(msg)
+        | RootStoreError::Transport { message: msg, .. }
+        | RootStoreError::Backend(msg) => Some(msg),
     }
 }
 

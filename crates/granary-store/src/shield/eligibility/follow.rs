@@ -225,6 +225,7 @@ fn bound_read_error(mut error: RootStoreError) -> RootStoreError {
     let text = match &mut error {
         RootStoreError::Backend(text)
         | RootStoreError::PeerRefused(text)
+        | RootStoreError::Transport { message: text, .. }
         | RootStoreError::InvalidVolume { reason: text }
         | RootStoreError::RefusedResponse { reason: text, .. } => Some(text),
         RootStoreError::UnexpectedStatus { token, .. } => token.as_mut(),

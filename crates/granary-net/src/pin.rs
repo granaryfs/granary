@@ -164,8 +164,8 @@ impl PinnedServerVerifier {
     }
 }
 
-/// How many links of a `source()` chain [`is_pin_rejection`] will walk,
-/// and how many nested [`std::io::Error`] wrappers it will peel.
+/// Bounds the TLS search along an error's source chain and through nested
+/// [`std::io::Error`] wrappers.
 ///
 /// A bound rather than a `while let`, because `Error::source` is a trait
 /// method and nothing in its contract forbids a cycle — an implementation
@@ -232,15 +232,29 @@ fn as_rustls<'link>(link: &'link (dyn std::error::Error + 'static)) -> Option<&'
 /// is the fact.
 #[must_use]
 pub fn is_pin_rejection(error: &(dyn std::error::Error + 'static)) -> bool {
+    matches_tls_error(error, |tls| {
+        matches!(
+            tls,
+            Error::InvalidCertificate(CertificateError::ApplicationVerificationFailure)
+        )
+    })
+}
+
+/// Checks for a rustls error, including one inside a standard I/O error.
+#[must_use]
+pub fn is_tls_error(error: &(dyn std::error::Error + 'static)) -> bool {
+    matches_tls_error(error, |_| true)
+}
+
+/// Checks whether a rustls error in the bounded chain matches the predicate.
+fn matches_tls_error(
+    error: &(dyn std::error::Error + 'static),
+    matches: impl Fn(&Error) -> bool,
+) -> bool {
     let mut link = Some(error);
     for _depth in 0..CHAIN_MAX {
         let Some(current) = link else { return false };
-        if matches!(
-            as_rustls(current),
-            Some(Error::InvalidCertificate(
-                CertificateError::ApplicationVerificationFailure
-            ))
-        ) {
+        if as_rustls(current).is_some_and(&matches) {
             return true;
         }
         link = current.source();

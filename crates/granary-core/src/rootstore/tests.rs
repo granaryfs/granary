@@ -392,9 +392,7 @@ fn seq_zero_is_never_a_head_on_either_read_path() {
     ));
 }
 
-/// The labels are the server's log vocabulary and the client's diagnostic
-/// vocabulary at once, so each is pinned by name, and two variants never
-/// share one.
+/// Pins the existing labels used in server logs and client diagnostics.
 #[test]
 fn kind_labels_are_pinned_one_per_variant() {
     let all = [
@@ -460,6 +458,19 @@ fn a_refused_peer_renders_as_every_call_without_an_answer() {
     assert_eq!(
         RootStoreError::PeerRefused(text()).to_string(),
         RootStoreError::Backend(text()).to_string()
+    );
+}
+
+#[test]
+fn transport_preserves_backend_text_and_label() {
+    let error = RootStoreError::Transport {
+        cause: TransportCause::CutOff,
+        message: "response body: error reading a body from connection".to_owned(),
+    };
+    assert_eq!(error.kind(), "backend");
+    assert_eq!(
+        error.to_string(),
+        "store: response body: error reading a body from connection"
     );
 }
 

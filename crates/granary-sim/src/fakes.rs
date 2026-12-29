@@ -1054,11 +1054,12 @@ fn traced(err: &RootStoreError) -> TraceError {
         // to produce. `UnexpectedStatus` is `HttpStore`'s answer to a status
         // the wire map does not list, equally unproduceable here, and
         // `PeerRefused` is its answer to a peer whose certificate it does not
-        // accept. All five are mapped to the catch-all rather than
+        // accept. These and typed connection failures are mapped to the catch-all rather than
         // given a word of their own — a trace vocabulary entry no
         // scenario can reach would be dead surface in the artifact.
         RootStoreError::Precondition
         | RootStoreError::PeerRefused(_)
+        | RootStoreError::Transport { .. }
         | RootStoreError::Backend(_)
         | RootStoreError::RefusedResponse { .. }
         | RootStoreError::Unavailable { .. }

@@ -857,6 +857,7 @@ fn read_refusal(call: &Call, error: &PublishError) -> Refusal {
     match error {
         PublishError::Remote(
             RootStoreError::PeerRefused(_)
+            | RootStoreError::Transport { .. }
             | RootStoreError::Backend(_)
             | RootStoreError::Elapsed { .. }
             | RootStoreError::Unavailable { .. }

@@ -218,7 +218,7 @@ where
 /// row that isolates it — a REMOTE reset with the WRONG reason, and
 /// a LOCAL reset with the RIGHT one.
 #[derive(Clone, Copy)]
-enum ServerBehaviour {
+pub(crate) enum ServerBehaviour {
     /// `SendResponse::send_reset` on the accepted request, with the
     /// given `Reason` — a REMOTE reset. `REFUSED_STREAM` is
     /// CLASS A; any other reason (e.g. `INTERNAL_ERROR`) pins that
@@ -226,7 +226,7 @@ enum ServerBehaviour {
     RemoteReset(h2::Reason),
     /// `Connection::abrupt_shutdown` before ever answering — a
     /// REMOTE GOAWAY (CLASS B, the eight-seam member).
-    GoAway,
+    GoAway(h2::Reason),
     /// The server answers nothing; the CLIENT resets its OWN
     /// stream with the given `Reason` — LOCAL, whatever the reason
     /// code. `is_reset()` alone would match CLASS A's first
@@ -241,7 +241,7 @@ enum ServerBehaviour {
 /// Drive one request over a hand-rolled, in-memory h2 client/server
 /// pair far enough to observe the client-side `h2::Error` `server`
 /// produces, and return it.
-async fn one_client_h2_error(server: ServerBehaviour) -> h2::Error {
+pub(crate) async fn one_client_h2_error(server: ServerBehaviour) -> h2::Error {
     let (client_io, server_io) = tokio::io::duplex(64 * 1024);
 
     let (mut send_request, connection) = h2::client::handshake(client_io)
@@ -256,7 +256,7 @@ async fn one_client_h2_error(server: ServerBehaviour) -> h2::Error {
             .await
             .unwrap_or_else(|e| panic!("server handshake: {e}"));
         match server {
-            ServerBehaviour::GoAway => {
+            ServerBehaviour::GoAway(reason) => {
                 // Sent BEFORE accepting anything: `last_stream_id`
                 // is then 0, so h2's client attributes the pending
                 // request to "never processed" cleanly — the drain
@@ -268,7 +268,7 @@ async fn one_client_h2_error(server: ServerBehaviour) -> h2::Error {
                 // `abrupt_shutdown` doc warning in different words
                 // — "reserved for... open streams cannot be
                 // properly handled").
-                conn.abrupt_shutdown(h2::Reason::NO_ERROR);
+                conn.abrupt_shutdown(reason);
             }
             ServerBehaviour::RemoteReset(_) | ServerBehaviour::LocalReset(_) => {
                 let Some(accepted) = conn.accept().await else {
@@ -318,7 +318,7 @@ async fn one_client_h2_error(server: ServerBehaviour) -> h2::Error {
     // `send_data` queued after `send_request` had no ordering
     // guarantee against the server's `abrupt_shutdown`/`send_reset`.
     let (end_of_stream, reset_locally) = match server {
-        ServerBehaviour::RemoteReset(_) | ServerBehaviour::GoAway => (true, None),
+        ServerBehaviour::RemoteReset(_) | ServerBehaviour::GoAway(_) => (true, None),
         ServerBehaviour::LocalReset(reason) => (false, Some(reason)),
     };
     let (response_fut, send_stream) = send_request
@@ -366,7 +366,7 @@ async fn classification_never_reads_the_display_string() {
 /// and the GOAWAY arm of CLASS B, both over a REAL h2 error.
 #[tokio::test]
 async fn a_remote_goaway_is_class_b_and_a_local_reset_is_not() {
-    let goaway = one_client_h2_error(ServerBehaviour::GoAway).await;
+    let goaway = one_client_h2_error(ServerBehaviour::GoAway(h2::Reason::NO_ERROR)).await;
     assert!(
         goaway.is_go_away() && goaway.is_remote(),
         "test setup: expected a remote GOAWAY, got {goaway:?}"

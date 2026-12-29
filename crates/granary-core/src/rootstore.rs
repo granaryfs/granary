@@ -216,6 +216,23 @@ pub enum HintRead {
     Missing,
 }
 
+/// Typed evidence that a store connection could not be made or did not complete an answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportCause {
+    /// The connector's name lookup failed.
+    NameLookup,
+    /// The network or host was unreachable.
+    Unreachable,
+    /// The connection was refused by the transport.
+    ConnectionRefused,
+    /// The transport reset the connection.
+    ConnectionReset,
+    /// The transport reported a timeout.
+    TimedOut,
+    /// The connection stopped serving this request before its answer was complete.
+    CutOff,
+}
+
 /// Why a [`RootStore`] operation failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RootStoreError {
@@ -354,13 +371,20 @@ pub enum RootStoreError {
     /// typed so that the error of one call can say why it failed, without a look
     /// at the store, which other calls use at the same time.
     PeerRefused(String),
+    /// A connection could not be made or could not deliver a complete answer.
+    Transport {
+        /// Evidence the transport exposed for this failure.
+        cause: TransportCause,
+        /// The backend diagnostic, as displayed to the caller.
+        message: String,
+    },
     /// Anything else the backend reported, as its own message.
     Backend(String),
 }
 
 impl RootStoreError {
-    /// The variant as a fixed, bounded label: one word per variant, no
-    /// message, no peer text.
+    /// A fixed, bounded label with no message or peer text.
+    /// Transport failures use the backend label.
     ///
     /// **These are NOT `Granary-Error` tokens.** The server logs this
     /// vocabulary and the client's diagnostics build on it; neither ever
@@ -379,7 +403,7 @@ impl RootStoreError {
             Self::Elapsed { .. } => "elapsed",
             Self::UnexpectedStatus { .. } => "unexpected-status",
             Self::PeerRefused(_) => "peer-refused",
-            Self::Backend(_) => "backend",
+            Self::Transport { .. } | Self::Backend(_) => "backend",
         }
     }
 }
@@ -440,7 +464,9 @@ impl std::fmt::Display for RootStoreError {
             // `granary-client`'s `RouteError::Store` keeps `object
             // store:` and is CORRECT: it renders an `object_store`
             // builder failure, on the one route that really has one.
-            Self::PeerRefused(msg) | Self::Backend(msg) => write!(f, "store: {msg}"),
+            Self::PeerRefused(msg) | Self::Transport { message: msg, .. } | Self::Backend(msg) => {
+                write!(f, "store: {msg}")
+            }
         }
     }
 }
@@ -520,9 +546,9 @@ pub trait RootStore: Send + Sync {
     ///
     /// # Errors
     /// [`RootStoreError::AlreadyExists`] when an object already holds
-    /// this seq; [`RootStoreError::Backend`] otherwise. EITHER failure
-    /// is ambiguous — resolve with the module-level ONE-PROBE RULE
-    ///.
+    /// this seq, [`RootStoreError::Transport`] on a typed connection
+    /// failure, or [`RootStoreError::Backend`] on an unclassified failure.
+    /// Resolve an ambiguous outcome with the module-level ONE-PROBE RULE.
     fn put_root(
         &self,
         volume: &str,
@@ -548,7 +574,8 @@ pub trait RootStore: Send + Sync {
     /// ONE-PROBE RULE (module docs) read a size-cap refusal here as
     /// "this is not our root" rather than merely "this reader declined a
     /// large answer";
-    /// [`RootStoreError::Backend`] on a transport or backend failure.
+    /// [`RootStoreError::Transport`] on a typed connection failure or
+    /// [`RootStoreError::Backend`] on another backend failure.
     fn get_root(
         &self,
         volume: &str,
@@ -577,7 +604,8 @@ pub trait RootStore: Send + Sync {
     /// an implementation MAY instead degrade an over-long body to
     /// `Missing`, which the advisory contract above permits and the
     /// granary-store adapter does;
-    /// [`RootStoreError::Backend`] on a transport or backend failure.
+    /// [`RootStoreError::Transport`] on a typed connection failure or
+    /// [`RootStoreError::Backend`] on another backend failure.
     fn read_hint(
         &self,
         volume: &str,
@@ -598,8 +626,8 @@ pub trait RootStore: Send + Sync {
     ///
     /// # Errors
     /// [`RootStoreError::Precondition`] if the implementation used a
-    /// conditional update and lost; [`RootStoreError::Backend`]
-    /// otherwise.
+    /// conditional update and lost, [`RootStoreError::Transport`] on a typed
+    /// connection failure, or [`RootStoreError::Backend`] on an unclassified failure.
     fn write_hint(
         &self,
         volume: &str,
@@ -629,7 +657,8 @@ pub trait RootStore: Send + Sync {
     /// # Errors
     /// [`RootStoreError::RefusedResponse`] if the implementation bounds
     /// what it reads and the store's answer exceeded that bound;
-    /// [`RootStoreError::Backend`] on a transport or backend failure.
+    /// [`RootStoreError::Transport`] on a typed connection failure or
+    /// [`RootStoreError::Backend`] on another backend failure.
     fn max_seq(
         &self,
         volume: &str,

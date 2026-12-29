@@ -463,7 +463,9 @@ fn coordination_cause(error: &CoordinationError) -> String {
 fn remote_cause(error: &granary_core::rootstore::RootStoreError) -> String {
     use granary_core::rootstore::RootStoreError;
     match error {
-        RootStoreError::PeerRefused(_) | RootStoreError::Backend(_) => {
+        RootStoreError::PeerRefused(_)
+        | RootStoreError::Transport { .. }
+        | RootStoreError::Backend(_) => {
             format!("remote: {SERVER_CAUSE}")
         }
         RootStoreError::Elapsed { operation, after } => format!(

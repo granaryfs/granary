@@ -319,7 +319,7 @@ async fn publish_response<B>(
 ) -> Result<PublishResponse, AuthorityError>
 where
     B: Body<Data = Bytes> + Unpin,
-    B::Error: std::fmt::Display,
+    B::Error: std::error::Error + 'static,
 {
     let (parts, body) = response.into_parts();
     let status = parts.status.as_u16();
@@ -390,7 +390,7 @@ async fn status_response<B>(
 ) -> Result<StatusResponse, AuthorityError>
 where
     B: Body<Data = Bytes> + Unpin,
-    B::Error: std::fmt::Display,
+    B::Error: std::error::Error + 'static,
 {
     let (parts, body) = response.into_parts();
     let status = parts.status.as_u16();
@@ -435,7 +435,7 @@ async fn probe_response<B>(
 ) -> Result<Option<Vec<u8>>, RootStoreError>
 where
     B: Body<Data = Bytes> + Unpin,
-    B::Error: std::fmt::Display,
+    B::Error: std::error::Error + 'static,
 {
     let (parts, body) = response.into_parts();
     let status = parts.status.as_u16();

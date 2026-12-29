@@ -29,6 +29,7 @@ use tokio::time::Instant;
 use tower_service::Service;
 
 use super::SEAM_DEADLINE_BASE;
+use super::transport::{NameResolver, ResponseBodyError};
 use crate::sync::{SyncRuntime as _, TokioSyncRuntime};
 
 /// The silence after which a connection is retired. A policy, not proof of a
@@ -96,11 +97,11 @@ impl SharedSilence {
 
 /// An [`HttpConnector`] whose connections count their silence.
 #[derive(Debug, Clone)]
-pub(super) struct SilenceConnector(pub(super) HttpConnector);
+pub(super) struct SilenceConnector(pub(super) HttpConnector<NameResolver>);
 
 impl Service<Uri> for SilenceConnector {
     type Response = TokioIo<SilenceStream>;
-    type Error = <HttpConnector as Service<Uri>>::Error;
+    type Error = <HttpConnector<NameResolver> as Service<Uri>>::Error;
     type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
@@ -236,6 +237,7 @@ impl Drop for RequestSilence {
 pub(crate) struct ResponseBody {
     body: Incoming,
     wait: Option<RequestSilence>,
+    pub(super) prior_tls_error: bool,
 }
 
 impl ResponseBody {
@@ -245,7 +247,11 @@ impl ResponseBody {
         wait: Option<RequestSilence>,
     ) -> Response<Self> {
         response.map(|body| {
-            let mut body = Self { body, wait };
+            let mut body = Self {
+                body,
+                wait,
+                prior_tls_error: false,
+            };
             body.finish_if_complete();
             body
         })
@@ -266,12 +272,13 @@ impl ResponseBody {
 
 impl Body for ResponseBody {
     type Data = Bytes;
-    type Error = hyper::Error;
+    type Error = ResponseBodyError;
 
+    /// Polls the body and preserves prior trust evidence if its stream fails.
     fn poll_frame(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
         let polled = Pin::new(&mut self.body).poll_frame(cx);
         match &polled {
             Poll::Ready(None) => self.finish(),
@@ -280,7 +287,14 @@ impl Body for ResponseBody {
             Poll::Ready(Some(Err(_))) => self.wait = None,
             Poll::Pending => {}
         }
-        polled
+        polled.map(|frame| {
+            frame.map(|frame| {
+                frame.map_err(|source| ResponseBodyError {
+                    source,
+                    prior_tls_error: self.prior_tls_error,
+                })
+            })
+        })
     }
 
     fn is_end_stream(&self) -> bool {
