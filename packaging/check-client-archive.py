@@ -35,6 +35,7 @@ FILES = {
     "LICENSE-APACHE": (0o644, "LICENSE-APACHE"),
     "THIRD-PARTY-NOTICES": (0o644, None),
     "gran": (0o755, None),
+    "gran-boot@.service": (0o644, "packaging/gran-boot@.service"),
     "gran-mount-systemd-219.conf": (0o644, "packaging/gran-mount-systemd-219.conf"),
     "gran-mount@.service": (0o644, "packaging/gran-mount@.service"),
     "operating-a-mount.md": (0o644, "docs/operating-a-mount.md"),

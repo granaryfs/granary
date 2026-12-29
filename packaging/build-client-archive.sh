@@ -66,8 +66,8 @@ cargo build --locked --release --target "$target" --target-dir "$build_dir" \
 package_dir="$staging/$name"
 mkdir "$package_dir"
 install -m 0755 "$build_dir/$target/release/gran" "$package_dir"
-install -m 0644 LICENSE-APACHE packaging/gran-mount@.service packaging/gran-mount-systemd-219.conf \
-    docs/operating-a-mount.md "$package_dir"
+install -m 0644 LICENSE-APACHE packaging/gran-boot@.service packaging/gran-mount@.service \
+    packaging/gran-mount-systemd-219.conf docs/operating-a-mount.md "$package_dir"
 python3 -I packaging/third-party-notices.py "$staging/build-output" > "$package_dir/THIRD-PARTY-NOTICES"
 
 # A default ACL on the output directory can override the umask, so set the modes

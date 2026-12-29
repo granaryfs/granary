@@ -312,6 +312,336 @@ These limits remain after a crash:
   call with `MNT_EXPIRE` by any program removes that mount if the mark is still
   on it and nothing uses it. Any use of the mount takes the mark off.
 
+## Mount at boot
+
+`gran-boot@.service` mounts a volume from its card at `/gran/<organization>/<volume>`
+when the machine starts. One instance serves one volume. The Debian package installs the
+service. [Below](#set-up-the-service-without-the-debian-package) are the steps without it.
+
+1. Install the card as [Mount by name](#mount-by-name) says, and check it. The other
+   commands of this section use the name of the service in `$unit`.
+
+   ```sh
+   sudo gran check cards example.com/tools
+   unit="gran-boot@$(systemd-escape -- example.com/tools).service"
+   ```
+
+2. Set a trusted version for the first start. There is no saved minimum yet, so the server
+   could offer an old version. Take the number from a trusted release record, here 41.
+
+   ```sh
+   sudo mkdir -p "/etc/systemd/system/$unit.d"
+   printf '[Service]\nEnvironment="GRAN_SEQ=--seq 41"\n' | sudo tee "/etc/systemd/system/$unit.d/seq.conf"
+   sudo systemctl daemon-reload
+   ```
+
+3. Enable and start the service.
+
+   ```sh
+   sudo systemctl enable "$unit"
+   sudo systemctl start "$unit"
+   ```
+
+   `systemctl start` does not wait for the volume. Go on only when both commands work: the
+   first reads a file you know, and the second prints the saved minimum, here 41. If they
+   do not work after a minute, `journalctl -u "$unit"` says why.
+
+   ```sh
+   timeout 30 cat /gran/example.com/tools/README
+   sudo gran newest example.com/tools --saved-minimum
+   ```
+
+4. Remove the setting and restart the service. It now mounts the newest version, and refuses
+   one below the minimum.
+
+   ```sh
+   sudo rm "/etc/systemd/system/$unit.d/seq.conf"
+   sudo systemctl daemon-reload
+   sudo systemctl restart "$unit"
+   ```
+
+From systemd 220 on, `sudo systemctl enable --now "$unit"` enables and starts the service in
+one step. `systemd-escape` gives the name of the instance, here `example.com-tools`. A hyphen
+in a name becomes `\x2d`, so keep the name in quotes, as in the commands of this section. Two
+organizations can each have a volume `tools`. Each one has its own service, cache and log.
+
+The volume is read-only, `nosuid` and `nodev`. Every local user can read it and run its
+programs. Without the mount, the directory is empty and only root can open it.
+
+**The service does not wait for the network and does not start again by itself.** If the
+server cannot be reached, the start fails and the machine goes on with its boot. Start the
+service again by hand, or let it wait for the network with the drop-in `network.conf`.
+
+### Settings of one volume
+
+Each setting is a drop-in of its own in `/etc/systemd/system/$unit.d`. It sets a variable
+that the command of the service uses, so an update of the package can still change the
+command. Run `sudo systemctl daemon-reload` afterwards, and restart the service. A start
+alone changes nothing while it runs.
+
+`seq.conf` mounts version 41 and skips the comparison with the saved minimum:
+
+```ini
+[Service]
+Environment="GRAN_SEQ=--seq 41"
+```
+
+`cache-size.conf` limits the cache. See [Choosing a cache size](#choosing-a-cache-size):
+
+```ini
+[Service]
+Environment="GRAN_CACHE_SIZE=--cache-size 20GiB"
+```
+
+`network.conf` waits until the network is up, for machines that get their address late.
+The boot is then complete only after that. It waits only as well as the network service of
+the machine does, for example `NetworkManager-wait-online.service`. Where none is enabled,
+it does not wait:
+
+```ini
+[Unit]
+Wants=network-online.target
+```
+
+### The directories
+
+The package makes `/gran` and `/var/cache/granary` once, with mode `0755`, if nothing has
+that name. The service makes the rest and refuses a directory with wrong rights.
+[Making the directories for a mount at boot](cli.md#making-the-directories-for-a-mount-at-boot)
+lists the rules.
+
+- **A disk of its own** for the caches must hold `/var/cache/granary` as a whole. It
+  needs an entry in `/etc/fstab` or a mount unit. The service waits for it. If it cannot be
+  mounted, the start fails, and nothing is written to the directory below it. The same is
+  true for `/gran`.
+- **While a service starts or stops**, do not change these directories, and mount nothing
+  on or above them. The service looks at them again directly before the mount, but in the
+  very short moment after that, a change by root goes unnoticed.
+
+### A service that needs the volume
+
+The service is active as soon as `gran` runs. That is before the volume can be read, and
+`After=` alone does not wait for it. A program that needs the volume has to look for itself.
+This example starts its work when the volume can be read, and ends when the volume is gone.
+It waits in its main process, so the boot goes on.
+
+`/usr/local/sbin/build-with-tools`:
+
+```sh
+#!/bin/sh
+# Runs the work while the volume can be read.
+name=example.com/tools
+# A file that every version of the volume has.
+known=README
+work=/usr/local/bin/build
+
+readable() {
+    # The mount table never blocks. A read can, so it has a time limit.
+    [ "$(findmnt -rn -o SOURCE,FSTYPE "/gran/$name")" = "$name fuse" ] &&
+        timeout -k 5 30 cat -- "/gran/$name/$known" > /dev/null 2>&1
+}
+
+until readable; do sleep 2; done
+"$work" "/gran/$name" &
+pid=$!
+while kill -0 "$pid" 2> /dev/null; do
+    if ! readable; then
+        echo "/gran/$name cannot be read any more" >&2
+        kill "$pid"
+        wait "$pid"
+        exit 1
+    fi
+    sleep 2
+done
+wait "$pid"
+```
+
+`/etc/systemd/system/build-with-tools.service`:
+
+```ini
+[Unit]
+Description=Build with the volume example.com/tools
+BindsTo=gran-boot@example.com-tools.service
+After=gran-boot@example.com-tools.service
+
+[Service]
+ExecStart=/usr/local/sbin/build-with-tools
+
+[Install]
+WantedBy=gran-boot@example.com-tools.service
+```
+
+```sh
+sudo chmod 0755 /usr/local/sbin/build-with-tools
+sudo systemctl daemon-reload
+sudo systemctl enable build-with-tools.service
+sudo systemctl start build-with-tools.service
+```
+
+- `BindsTo=` and `After=` stop it before the volume goes away, also at power-off, so its
+  files are closed by then. They also stop it when `gran` is killed.
+- `WantedBy=` starts it with the volume, at boot and when you start the volume by hand.
+- The loop ends the work if someone removes the mount with `umount`, which systemd does not
+  report to the other service.
+
+### A dead mount
+
+If `gran` is killed, its mount stays and every access fails with
+`Transport endpoint is not connected`. The next start then ends with "already a mount
+point". It never removes the mount by itself. Stop everything that uses the volume, and run:
+
+```sh
+sudo systemctl stop "$unit"
+sudo gran umount /gran/example.com/tools
+sudo systemctl start "$unit"
+```
+
+If `gran umount` refuses, it names the reason. [Mount by name](#mount-by-name) has the
+manual steps.
+
+### Containers
+
+A container sees a volume that is mounted after the container started only if mounts of the
+host reach it. The host must share them, which is the usual state with systemd:
+
+```sh
+findmnt -rn -o TARGET,PROPAGATION --target /gran
+```
+
+The PROPAGATION column must contain `shared`. Then bind the whole of `/gran`, not a single volume:
+
+```sh
+docker run --volume /gran:/gran:ro,rslave ...
+```
+
+In Kubernetes, use a `hostPath` volume for `/gran`, with this in the container:
+
+```yaml
+volumeMounts:
+  - name: gran
+    mountPath: /gran
+    readOnly: true
+    mountPropagation: HostToContainer
+```
+
+### Change a card
+
+A cache belongs to the address, the pins and the key of its card, and holds the saved
+minimum. So a changed card needs a new cache, and the minimum has to be carried over by hand.
+Do the same when you restore an older card.
+
+1. Stop the service, and check that the mount is gone. The second command must print nothing.
+
+   ```sh
+   sudo systemctl stop "$unit"
+   findmnt -rn /gran/example.com/tools
+   ```
+
+2. Read the saved minimum before you change the card.
+
+   ```sh
+   sudo gran newest example.com/tools --saved-minimum
+   ```
+
+   If the new card shows the same history, choose a trusted version that is at least as high.
+   If the command prints no number, or ends with an error, **stop here**: do not move the
+   cache, and do not use the last version that was mounted. Ask the publisher which version
+   is safe.
+3. Move the old cache away and install the new card.
+
+   ```sh
+   sudo mv -nT -- /var/cache/granary/example.com/tools /var/cache/granary/example.com/tools.old
+   sudo ls -A /var/cache/granary/example.com
+   ```
+
+   `mv -n` replaces nothing, and can end without an error and without a move. Go on only if
+   the list has `tools.old` and no `tools`. If a `tools.old` was there from an earlier
+   change, choose another name.
+
+   ```sh
+   sudo install -m 0644 new.card /etc/granary/volumes/example.com/tools.card
+   sudo gran check cards example.com/tools
+   ```
+
+4. Write the drop-in `seq.conf` with the version you chose, run
+   `sudo systemctl daemon-reload` and start the service. Check the version in
+   `journalctl -u "$unit"` and read a file that you know.
+   Go on only when `sudo gran newest example.com/tools --saved-minimum` prints this version
+   for the new cache.
+5. Remove `seq.conf`, run `sudo systemctl daemon-reload` and restart the service.
+
+### Rename or retire a volume
+
+A new name of the organization or the volume changes the card file, the mountpoint, the
+cache and the name of the service. It is a new volume for this machine: set it up as above,
+with a trusted version for the first start, and change the paths in everything that uses it.
+Then retire the old one. `$unit` can name the new service by now, so set it to the old name
+first:
+
+```sh
+unit="gran-boot@$(systemd-escape -- example.com/tools).service"
+sudo systemctl stop "$unit"
+sudo systemctl disable "$unit"
+findmnt -rn /gran/example.com/tools
+```
+
+Go on only if `findmnt` printed nothing:
+
+```sh
+sudo rm /etc/granary/volumes/example.com/tools.card
+sudo rm -rf "/etc/systemd/system/$unit.d"
+sudo systemctl daemon-reload
+```
+
+The empty directory below `/gran` and the cache can stay. The cache holds the saved minimum,
+so keep it if the volume may come back.
+
+### Remove the package
+
+First stop and disable every instance, and check that no mount is left:
+
+```sh
+systemctl list-units --all --plain --no-legend 'gran-boot@*'
+ls /etc/systemd/system/*.wants/ | grep '^gran-boot@'
+findmnt -rn -o TARGET,SOURCE,FSTYPE -t fuse,fuse.gran
+```
+
+Removing or purging the package stops nothing. It leaves the mounts, the cards, the
+directories with the saved minimums, your drop-ins and the enabled instances as they are.
+After a new installation, an instance is enabled again if it was enabled before. An upgrade
+changes no running service: it uses the new `gran` after its next start.
+
+### Set up the service without the Debian package
+
+The [static client archive](#install-the-static-client-archive) holds the service too. The
+service starts `/usr/bin/gran`, and the archive installs `/usr/local/bin/gran`. Run this in
+the unpacked archive:
+
+```sh
+sed 's|=/usr/bin/gran |=/usr/local/bin/gran |' gran-boot@.service > gran-boot.edited
+sudo install -m 0644 gran-boot.edited /etc/systemd/system/gran-boot@.service
+sudo mkdir -m 0755 /gran /var/cache/granary
+sudo systemctl daemon-reload
+```
+
+`mkdir` reports a directory that exists already. On a host with SELinux, run
+`sudo restorecon /etc/systemd/system/gran-boot@.service` before the reload.
+
+### Protections on older versions of systemd
+
+The service limits what `gran` can do on the machine. An older systemd ignores the lines
+that it does not know. The service was tested on these systems:
+
+| System | systemd | Lines without effect |
+|---|---|---|
+| Debian 13 | 257 | none |
+| AlmaLinux 8.10 | 239 | `ProtectClock`, `ProtectHostname` |
+| CentOS 7.9 | 219 | `RestrictNamespaces`, `RestrictRealtime`, `RestrictSUIDSGID`, `LockPersonality`, `MemoryDenyWriteExecute`, `ProtectClock`, `ProtectHostname`, `SystemCallFilter`, `SystemCallErrorNumber`, `RestrictAddressFamilies` |
+
+The systemd 219 of CentOS 7 is built without the system-call filter. Other builds of systemd
+219 are not supported: one that has the filter does not know the group `@system-service` and
+could kill the service.
+
 ## Writable admission
 
 The signing seed must already exist: mounting never creates it, announces its
@@ -2055,7 +2385,8 @@ says how to build one.
 | File | Use |
 | --- | --- |
 | `gran` | the client |
-| `gran-mount@.service` | [the systemd unit](#the-systemd-unit) |
+| `gran-boot@.service` | [the service for a volume with a card](#mount-at-boot) |
+| `gran-mount@.service` | [the systemd unit](#the-systemd-unit) for a volume with an environment file |
 | `gran-mount-systemd-219.conf` | [the drop-in for systemd 219](#rhel-7-systemd-219) |
 | `operating-a-mount.md` | this guide |
 | `LICENSE-APACHE` | the license of GranaryFS |
@@ -2170,7 +2501,7 @@ may hold unpublished work. Keep the old archive in case you want to go back.
    `example.com/tools`.
 
    ```sh
-   systemctl list-units --plain --no-legend 'gran-mount@*'
+   systemctl list-units --plain --no-legend 'gran-mount@*' 'gran-boot@*'
    findmnt -rn -o TARGET,SOURCE,FSTYPE -t fuse,fuse.gran
    ```
 
@@ -2178,7 +2509,7 @@ may hold unpublished work. Keep the old archive in case you want to go back.
    `gran umount <mountpoint>`, as the user who started it.
 
    ```sh
-   sudo systemctl stop 'gran-mount@*'
+   sudo systemctl stop 'gran-mount@*' 'gran-boot@*'
    ```
 
 3. Check the whole mount table and the processes.
@@ -2195,8 +2526,9 @@ may hold unpublished work. Keep the old archive in case you want to go back.
    [Recovering a wedged mount](#recovering-a-wedged-mount) for it first.
 4. In an empty folder, follow all steps of [Install](#install) with the new
    archive. They replace the files and, if you installed the unit, reload
-   systemd.
-5. Start each unit that you noted: `sudo systemctl start gran-mount@<volume>`.
+   systemd. If you use `gran-boot@.service`, also repeat the steps of
+   [Set up the service without the Debian package](#set-up-the-service-without-the-debian-package).
+5. Start each unit that you noted, for example `sudo systemctl start gran-mount@<volume>`.
    Start the other mounts again by hand.
 
 The configuration in `/etc/granary` and the caches stay as they are. To go back,
@@ -2205,17 +2537,18 @@ repeat the upgrade with the archive you kept.
 ### Remove
 
 1. Follow steps 1 to 3 of [Upgrade](#upgrade), so that no mount is left. For
-   each unit that starts at boot, also run:
+   each unit that starts at boot, also run `sudo systemctl disable` with its
+   name in quotes. This lists them, also those that do not run now:
 
    ```sh
-   sudo systemctl disable gran-mount@<volume>
+   ls /etc/systemd/system/*.wants/ | grep -E '^gran-(boot|mount)@'
    ```
 
-2. If you installed the unit, remove it and let systemd forget it. `rm -f` prints
-   nothing where the drop-in for systemd 219 was not installed.
+2. Remove the units and let systemd forget them. `rm -f` prints nothing for a
+   file that was not installed.
 
    ```sh
-   sudo rm /etc/systemd/system/gran-mount@.service
+   sudo rm -f /etc/systemd/system/gran-mount@.service /etc/systemd/system/gran-boot@.service
    sudo rm -f /etc/systemd/system/gran-mount@.service.d/10-systemd-219.conf
    sudo systemctl daemon-reload
    ```
@@ -2236,6 +2569,9 @@ cache holds the saved minimum versions, which protect against replay of an old
 version. Keep both if you may mount the volume again.
 
 ## The systemd unit
+
+For a volume with a card, use `gran-boot@.service`. See [Mount at boot](#mount-at-boot).
+Services of both kinds can run on one machine.
 
 `packaging/gran-mount@.service` is a template: one file serves many volumes, one
 instance per mount. **The instance name IS the volume name**, so the unit, its

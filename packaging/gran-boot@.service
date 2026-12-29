@@ -1,0 +1,62 @@
+# SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
+# SPDX-License-Identifier: Apache-2.0
+#
+# GranaryFS volume from its connection card, mounted at boot. See "Mount at boot"
+# in operating-a-mount.md.
+#
+# The instance is the escaped name of the volume, which systemd-escape(1) gives:
+# example.com-tools for example.com/tools. Both commands get it raw, as %i after
+# "--", and gran undoes the escapes itself. Do not change it to %I in a command:
+# the unescaped name of a wrong instance can contain "../" or start with "--".
+#
+# The service is active as soon as gran runs, which is before the volume can be
+# read. A unit that needs the volume must wait for it. The guide shows one.
+
+[Unit]
+Description=GranaryFS volume %I
+# A cache or a /gran on its own disk is mounted first, and the start fails
+# if that fails.
+RequiresMountsFor=/gran /var/cache/granary
+# This only sets the order for a boot that waits for the network anyway. The
+# service itself does not wait, so that it cannot hold up a boot. systemd makes
+# gran-%i.mount for the volume: with it here, systemd stops this service first,
+# which then removes the mount itself.
+After=network.target network-online.target nss-lookup.target gran-%i.mount
+
+[Service]
+# systemd 219 has no Type=exec. The command below fails first if gran is missing.
+Type=simple
+# A drop-in sets these, for example Environment="GRAN_SEQ=--seq 41".
+Environment=GRAN_SEQ= GRAN_CACHE_SIZE=
+ExecStartPre=/usr/bin/gran prepare-mount --systemd-instance -- %i
+ExecStart=/usr/bin/gran mount --systemd-instance --foreground --allow-other $GRAN_SEQ $GRAN_CACHE_SIZE -- %i
+# A killed gran leaves a dead mount, which the next start refuses.
+Restart=no
+# The time to stop is systemd's own, because closing the cache can take long. A
+# kill during that would leave a dead mount.
+
+# None of these lines gives the service its own mount namespace. In one, no other
+# process would see the volume. scripts/boot-check.sh refuses the lines that are known
+# to do so, such as ProtectSystem=, PrivateTmp= and ReadOnlyPaths=. Older versions of
+# systemd ignore some of these lines. The guide has the list.
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_SYS_ADMIN
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+ProtectClock=yes
+ProtectHostname=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service @mount
+# A call that the filter does not allow gives an error instead of a kill. systemd 239
+# does not know faccessat2, for which the C library then uses an older call.
+SystemCallErrorNumber=ENOSYS
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+DevicePolicy=closed
+DeviceAllow=/dev/fuse rw
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

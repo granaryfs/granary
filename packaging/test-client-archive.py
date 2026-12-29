@@ -275,6 +275,7 @@ class ClientArchiveTests(ScratchTest):
             (f"{TOP}/LICENSE-APACHE", False, 0o644),
             (f"{TOP}/THIRD-PARTY-NOTICES", False, 0o644),
             (f"{TOP}/gran", False, 0o755),
+            (f"{TOP}/gran-boot@.service", False, 0o644),
             (f"{TOP}/gran-mount-systemd-219.conf", False, 0o644),
             (f"{TOP}/gran-mount@.service", False, 0o644),
             (f"{TOP}/operating-a-mount.md", False, 0o644),
@@ -484,8 +485,8 @@ class ClientArchiveTests(ScratchTest):
             with self.subTest(case=case):
                 scratch = self.scratch()
                 source = scratch / "granary"
-                for name in ("LICENSE-APACHE", "docs/operating-a-mount.md", "packaging/gran-mount@.service",
-                             "packaging/gran-mount-systemd-219.conf", "packaging/LICENSE-musl-1.2.5",
+                for name in ("LICENSE-APACHE", "docs/operating-a-mount.md", "packaging/gran-boot@.service",
+                             "packaging/gran-mount@.service", "packaging/gran-mount-systemd-219.conf", "packaging/LICENSE-musl-1.2.5",
                              "packaging/build-client-archive.sh",
                              "packaging/check-client-archive.py", "packaging/check-reproducible-client-archive.sh",
                              "packaging/reproducible.sh", "packaging/third-party-notices.py"):

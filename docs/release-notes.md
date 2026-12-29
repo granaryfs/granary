@@ -50,6 +50,16 @@ without a mount and also with `--json`. Apart from log files, it changes no file
 With `--saved-minimum` it prints the lowest version that `gran mount` still accepts as the
 newest one, and asks no server.
 
+The Debian package installs `gran-boot@.service`, which mounts a volume from its card at
+`/gran/<organization>/<volume>` when the machine starts. It also makes the directories `/gran`
+and `/var/cache/granary`. Nothing is enabled or started by itself. See
+[Mount at boot](operating-a-mount.md#mount-at-boot).
+
+`gran-mount@.service` now answers a system call that its filter does not allow with an error.
+Until now, systemd 239 killed `gran` while it looked for the reason of a failed start, so the
+log did not have it. If you installed the unit by hand, install it again and run
+`systemctl daemon-reload`.
+
 `gran mount` now looks at the mount table again directly before it attaches the volume. If
 something was mounted at the mountpoint while the server answered, the command ends with
 "already a mount point".
