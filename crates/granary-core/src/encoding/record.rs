@@ -8,8 +8,8 @@ use crate::enrollment::{PRINCIPAL_ID_LEN, PrincipalId};
 use crate::hash::{DIGEST_LEN, GrainId, GrainIdHasher, HashAlgorithm};
 use crate::sheaf::take_id;
 
-const HEADER_LEN: usize = MAGIC.len() + 3 + size_of::<u64>();
-const TEST_VERSION: u8 = 3;
+pub(crate) const HEADER_LEN: usize = MAGIC.len() + 3 + size_of::<u64>();
+pub(crate) const TEST_VERSION: u8 = 3;
 const OPERATION_FLAGS: u8 = 7;
 const SIGNATURE_LEN: usize = 64;
 const MIN_DESCRIPTOR_LEN: usize = 1 + PRINCIPAL_ID_LEN + 1 + DIGEST_LEN + 1;
@@ -18,6 +18,8 @@ const MIN_DESCRIPTOR_LEN: usize = 1 + PRINCIPAL_ID_LEN + 1 + DIGEST_LEN + 1;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum RecordKind {
+    FilePart = 0x0c,
+    PlainPiece = 0x0f,
     Birth = 0x10,
     VolumeRules = 0x11,
     OrderedBlock = 0x15,
@@ -31,6 +33,8 @@ impl RecordKind {
     /// Resolves a tag in the record registry.
     fn from_tag(tag: u8) -> Result<Self, RecordDecodeError> {
         match tag {
+            0x0c => Ok(Self::FilePart),
+            0x0f => Ok(Self::PlainPiece),
             0x10 => Ok(Self::Birth),
             0x11 => Ok(Self::VolumeRules),
             0x15 => Ok(Self::OrderedBlock),
