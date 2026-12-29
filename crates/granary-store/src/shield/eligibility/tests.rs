@@ -5,8 +5,8 @@ use super::{Key, ShieldedStore, VerificationError, check_frame};
 use crate::codec::{CodecError, GrainCodec};
 use crate::crypto::{HeadError, SigningKey, TrustedKeys, draft, signed_root};
 use crate::shield::{
-    ShieldMode, lock,
-    tests::{Origin, ReadFault, block_on, cfg, clone_budget, expect_pin},
+    AdoptError, ShieldMode, lock,
+    tests::{Origin, ReadFault, block_on, cfg, clone_budget, expect_pin, poll_once},
 };
 use crate::verify::tests::honest_bin;
 use granary_core::binfmt::{FRAME_HEADER_LEN, decode_bin, encode_frame_header};
@@ -21,6 +21,7 @@ use granary_core::manifest::{
 use granary_core::rootstore::RootStoreError;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::task::Waker;
 
 thread_local! {
     pub(super) static FAIL_NEXT_CODEC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -222,6 +223,80 @@ fn assert_origin_reads(store: &ShieldedStore<Origin>, key: Key, expected: u64) -
 }
 
 #[test]
+fn pending_shield_shares_only_after_the_configured_release_is_verified() {
+    let a = release(1, Layout::Normal);
+    let (shared, root) = (a.shared, a.root);
+    let shield = ShieldedStore::builder(a.origin, cfg(ShieldMode::Retain))
+        .metrics(true)
+        .build_pending(VOLUME.into(), 1, a.keys, root);
+
+    assert_eq!(shield.release(), None);
+    shield.inner.gate.close();
+    let mut first = std::pin::pin!(shield.get_bin_range(&shared.digest, shared.offset, shared.len));
+    let mut second =
+        std::pin::pin!(shield.get_bin_range(&shared.digest, shared.offset, shared.len));
+    assert!(poll_once(first.as_mut(), Waker::noop()).is_pending());
+    assert!(poll_once(second.as_mut(), Waker::noop()).is_pending());
+    assert_eq!(shield.stats().origin_reads(), 2);
+    shield.inner.gate.open();
+    let bytes = block_on(first).unwrap();
+    assert_eq!(block_on(second), Ok(bytes.clone()));
+    let pending = shield.stats();
+    assert_eq!(pending.no_proof_bypasses(), 2);
+    assert_eq!(pending.fills(), 0);
+    assert_eq!(shield.metrics_stats(), Some(pending));
+
+    assert!(matches!(
+        block_on(shield.check_configured_release(0, 0)),
+        Err(VerificationError::WorkExhausted)
+    ));
+    assert_eq!(shield.release(), None);
+    let check = block_on(shield.check_configured_release(10_000, 0))
+        .unwrap_or_else(|e| panic!("{e}"))
+        .unwrap_or_else(|| panic!("pending shield must check its configured release"));
+    assert_eq!(shield.release(), None);
+    assert_eq!(shield.adopt(check), Ok(()));
+    assert_eq!(shield.release(), Some((VOLUME.to_owned(), 1, root)));
+    assert_eq!(assert_origin_reads(&shield, shared, 1), bytes);
+    assert_eq!(shield.stats().no_proof_bypasses(), 2);
+}
+
+#[test]
+fn verified_evidence_is_bound_to_its_shield_instance() {
+    let origin_a = release(1, Layout::Normal);
+    let origin_b = release(1, Layout::Normal);
+    let origin_c = release(1, Layout::Normal);
+    let configured = (VOLUME.to_owned(), 1, origin_a.root);
+    let shield = ShieldedStore::builder(origin_a.origin, cfg(ShieldMode::Retain)).build_pending(
+        configured.0.clone(),
+        configured.1,
+        origin_a.keys,
+        configured.2,
+    );
+    let other = ShieldedStore::builder(origin_b.origin, cfg(ShieldMode::Retain)).build_pending(
+        configured.0.clone(),
+        configured.1,
+        origin_b.keys,
+        configured.2,
+    );
+    let fixed = origin_c.build(10_000, 10_000).unwrap();
+    assert!(matches!(
+        block_on(fixed.check_configured_release(10_000, 0)),
+        Ok(None)
+    ));
+
+    let check = || {
+        block_on(shield.check_configured_release(10_000, 0))
+            .unwrap()
+            .unwrap()
+    };
+    assert_eq!(other.adopt(check()), Err(AdoptError::WrongStore));
+    assert_eq!(other.release(), None);
+    assert_eq!(fixed.adopt(check()), Err(AdoptError::FixedPolicy));
+    assert_eq!(fixed.release(), Some(configured));
+}
+
+#[test]
 fn a_store_is_pinned_to_one_release_and_a_new_release_needs_a_new_store() {
     let a = release(1, Layout::Normal);
     let b = release(2, Layout::Normal);
@@ -229,7 +304,7 @@ fn a_store_is_pinned_to_one_release_and_a_new_release_needs_a_new_store() {
     let (shared, old, new, node) = (a.shared, a.old, a.new, a.node);
     let (first, second) = (a.root, b.root);
     let one = a.build(4096, 100).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(one.release(), Some((VOLUME, 1, first)));
+    assert_eq!(one.release(), Some((VOLUME.to_owned(), 1, first)));
     assert_eq!(one.inner.reads.load(Ordering::SeqCst), 1);
     for (key, reads) in [(shared, 1), (old, 1), (new, 2), (node, 1)] {
         assert_origin_reads(&one, key, reads);
@@ -241,7 +316,7 @@ fn a_store_is_pinned_to_one_release_and_a_new_release_needs_a_new_store() {
     );
     assert_eq!(warm.native_bytes(), 2 * u64::from(new.len));
     let two = b.build(1024, 100).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(two.release(), Some((VOLUME, 2, second)));
+    assert_eq!(two.release(), Some((VOLUME.to_owned(), 2, second)));
     assert_eq!(two.stats().charged_bytes(), 0);
     for (key, reads) in [(old, 2), (shared, 1), (new, 1)] {
         assert_origin_reads(&two, key, reads);
@@ -321,7 +396,7 @@ async fn pinned_shield_discovers_the_new_origin_head_without_repinning()
     ));
     assert_eq!(shield.max_seq(VOLUME).await?, Some(2));
     assert_eq!(shield.max_seq_above(VOLUME, 1).await?, Some(2));
-    assert_eq!(shield.release(), Some((VOLUME, 1, first)));
+    assert_eq!(shield.release(), Some((VOLUME.to_owned(), 1, first)));
     assert_eq!(
         shield
             .get_bin_range(&old.digest, old.offset, old.len)

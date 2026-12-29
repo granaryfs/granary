@@ -23,17 +23,23 @@ use std::task::{Context, Poll, Wake, Waker};
 
 /// Holds every origin answer until opened.
 #[derive(Debug)]
-struct Gate {
+pub(super) struct Gate {
     open: AtomicBool,
     wakers: Mutex<Vec<Waker>>,
 }
 
 impl Gate {
-    fn open(&self) {
+    /// Releases parked origin responses and wakes their readers.
+    pub(super) fn open(&self) {
         self.open.store(true, Ordering::SeqCst);
         for w in std::mem::take(&mut *lock(&self.wakers)) {
             w.wake();
         }
+    }
+
+    /// Parks subsequent origin reads until the gate opens again.
+    pub(super) fn close(&self) {
+        self.open.store(false, Ordering::SeqCst);
     }
 }
 
@@ -62,7 +68,7 @@ pub(super) enum ReadFault {
 #[derive(Debug)]
 pub(super) struct Origin {
     pub(super) bins: Mutex<BTreeMap<[u8; DIGEST_LEN], Vec<u8>>>,
-    gate: Gate,
+    pub(super) gate: Gate,
     pub(super) reads: AtomicU64,
     last_range_addr: AtomicUsize,
     pub(super) meta_reads: Arc<AtomicU64>,
@@ -96,7 +102,8 @@ impl Origin {
         }
     }
 
-    fn plant(&self, tag: &[u8], len: usize) -> [u8; DIGEST_LEN] {
+    /// Plants deterministic bytes under their digest.
+    pub(super) fn plant(&self, tag: &[u8], len: usize) -> [u8; DIGEST_LEN] {
         let bytes: Vec<u8> = (0..len)
             .map(|i| {
                 u8::try_from(i % 251).unwrap_or_else(|e| panic!("{e}"))
@@ -161,7 +168,7 @@ impl BinStore for Origin {
         {
             *b ^= 0x5a;
             if self.park_refill.load(Ordering::SeqCst) {
-                self.gate.open.store(false, Ordering::SeqCst);
+                self.gate.close();
             }
         }
         self.last_range_addr
@@ -210,7 +217,8 @@ impl Wake for CountingWaker {
     }
 }
 
-fn poll_once<F: Future + ?Sized>(f: Pin<&mut F>, waker: &Waker) -> Poll<F::Output> {
+/// Polls a pinned future once with the supplied waker.
+pub(super) fn poll_once<F: Future + ?Sized>(f: Pin<&mut F>, waker: &Waker) -> Poll<F::Output> {
     f.poll(&mut Context::from_waker(waker))
 }
 
@@ -279,9 +287,16 @@ fn metrics_stats_tracks_fill_waiter_and_retention_lifetimes() {
     assert_eq!(store.metrics_stats().unwrap().evictions, 1);
 }
 
-type Read<'a> = Pin<Box<dyn Future<Output = Result<Vec<u8>, RootStoreError>> + Send + 'a>>;
+pub(super) type Read<'a> =
+    Pin<Box<dyn Future<Output = Result<Vec<u8>, RootStoreError>> + Send + 'a>>;
 
-fn read<'a>(s: &'a ShieldedStore<Origin>, d: &'a [u8; DIGEST_LEN], off: u64, len: u32) -> Read<'a> {
+/// Builds one range request for the scripted origin.
+pub(super) fn read<'a>(
+    s: &'a ShieldedStore<Origin>,
+    d: &'a [u8; DIGEST_LEN],
+    off: u64,
+    len: u32,
+) -> Read<'a> {
     Box::pin(s.get_bin_range(d, off, len))
 }
 
@@ -506,6 +521,9 @@ fn waiter_and_fill_bounds_pass_excess_requests_through() {
     let st = s.stats();
     assert_eq!((st.active_fills, st.active_waiters), (1, 2));
     assert_eq!(st.origin_reads, 4);
+    assert_eq!(st.waiter_limit_bypasses(), 2);
+    assert_eq!(st.fill_limit_bypasses(), 1);
+    assert_eq!(st.no_proof_bypasses(), 0);
     s.inner.gate.open();
     for (i, req) in reqs.into_iter().enumerate() {
         let range = if i == 5 { 100..200 } else { 0..100 };
@@ -815,6 +833,7 @@ fn ceilinged(
     ceilinged_with_cap(origin, extents, refill_attempts, config, ceiling, 0)
 }
 
+/// Builds a fixed shield with synthetic proofs and explicit budget caps.
 fn ceilinged_with_cap(
     origin: Origin,
     extents: &[([u8; DIGEST_LEN], u64, u32)],
@@ -823,9 +842,27 @@ fn ceilinged_with_cap(
     ceiling: u64,
     cap: u64,
 ) -> ShieldedStore<Origin> {
-    let frames = extents
-        .iter()
-        .map(|&(digest, offset, len)| {
+    let frames = raw_frames(&origin, extents.iter().copied());
+    ShieldedStore::builder(origin, config)
+        .memory_ceiling(ceiling)
+        .delivery_pin_cap(cap)
+        .finish_verified(Verification {
+            frames,
+            refill_attempts,
+            raw: true,
+            #[cfg(all(feature = "codec", feature = "crypto"))]
+            release: ("fixture".into(), 1, GrainId::of(b"fixture")),
+        })
+}
+
+/// Builds test proofs by hashing the origin's unpacked test extents.
+pub(super) fn raw_frames(
+    origin: &Origin,
+    extents: impl IntoIterator<Item = ([u8; DIGEST_LEN], u64, u32)>,
+) -> BTreeMap<Key, GrainRef> {
+    extents
+        .into_iter()
+        .map(|(digest, offset, len)| {
             let id = GrainId::of(extent_bytes(&lock(&origin.bins)[&digest], offset, len));
             (
                 Key {
@@ -839,20 +876,11 @@ fn ceilinged_with_cap(
                 },
             )
         })
-        .collect();
-    ShieldedStore::builder(origin, config)
-        .memory_ceiling(ceiling)
-        .delivery_pin_cap(cap)
-        .finish(Some(Verification {
-            frames,
-            refill_attempts,
-            raw: true,
-            #[cfg(all(feature = "codec", feature = "crypto"))]
-            release: ("fixture".into(), 1, GrainId::of(b"fixture")),
-        }))
+        .collect()
 }
 
-fn verified(
+/// Builds a fixed retained shield with synthetic proofs.
+pub(super) fn verified(
     origin: Origin,
     extents: &[([u8; DIGEST_LEN], u64, u32)],
     refill: u8,
@@ -942,6 +970,7 @@ fn verified_unlisted_extents_pass_through_uncached() {
     }
     let st = s.stats();
     assert_eq!((st.origin_reads, st.fills, st.resident_entries), (12, 0, 0));
+    assert_eq!(st.no_proof_bypasses(), 12);
     assert_eq!(s.inner.reads.load(Ordering::SeqCst), 12);
 }
 

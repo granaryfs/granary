@@ -176,6 +176,10 @@ moments.
 | `verified_fills` | counter | Fill responses that passed frame verification |
 | `rejected_fills` | counter | Exact-length fill responses that failed frame verification, once per attempt, including fills later cancelled |
 | `evictions` | counter | Retained frames removed to stay within `GRANARY_SHIELD_RETAIN_BYTES`, the 4,096-entry limit, or the ceiling |
+| `release_removals` | counter | Retained frames removed because a new release does not prove them. Zero for the server's fixed release |
+| `no_proof_bypasses` | counter | Reads sent to the origin because the shield has no proof for the requested range |
+| `waiter_limit_bypasses` | counter | Reads sent to the origin because the fill has no waiter slot available |
+| `fill_limit_bypasses` | counter | Reads sent to the origin because the shield has no fill slot available |
 | `bypass_budget_full` | counter | `fill_reservation_denied` plus `decode_scratch_denied`, as a wrapping sum of the two values in the same event |
 | `fill_reservation_denied` | counter | Fills refused before reading the origin because the frame and any verification scratch could not fit under the ceiling, even if unused retained frames were evicted. The request reads the origin directly. Counted even if that read is later cancelled |
 | `decode_scratch_denied` | counter | Admitted fills that received an exact-length response but could not reserve verification scratch under the ceiling. The initiating request gets the unverified origin bytes and waiting requests read the origin themselves. Counted once per fill |

@@ -23,6 +23,7 @@
 //! can lend those buffers to callers. [`BinStore::get_bin_range`] always
 //! copies shared bytes. Other store methods delegate directly.
 
+use std::cmp::Ordering as CmpOrdering;
 use std::collections::BTreeMap;
 #[cfg(not(feature = "codec"))]
 use std::convert::Infallible as CodecError;
@@ -39,6 +40,7 @@ use granary_core::rootstore::{HintRead, HintToken, RootStore, RootStoreError};
 
 #[cfg(feature = "codec")]
 use crate::codec::CodecError;
+use policy::{Policy, PolicyState};
 
 /// What the shield does with an eligible bin range read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,6 +100,10 @@ pub struct ShieldStats {
     verified_fills: u64,
     rejected_fills: u64,
     evictions: u64,
+    release_removals: u64,
+    no_proof_bypasses: u64,
+    waiter_limit_bypasses: u64,
+    fill_limit_bypasses: u64,
     fills: u64,
 }
 
@@ -188,6 +194,30 @@ impl ShieldStats {
         self.evictions
     }
 
+    /// Retained frames removed because the new release does not prove them.
+    #[must_use]
+    pub const fn release_removals(&self) -> u64 {
+        self.release_removals
+    }
+
+    /// Reads sent to the origin because verified sharing had no proof for the range.
+    #[must_use]
+    pub const fn no_proof_bypasses(&self) -> u64 {
+        self.no_proof_bypasses
+    }
+
+    /// Reads sent to the origin because a fill had no waiter slot available.
+    #[must_use]
+    pub const fn waiter_limit_bypasses(&self) -> u64 {
+        self.waiter_limit_bypasses
+    }
+
+    /// Reads sent to the origin because all fill slots were occupied.
+    #[must_use]
+    pub const fn fill_limit_bypasses(&self) -> u64 {
+        self.fill_limit_bypasses
+    }
+
     /// Admitted fill leaders started, once per leader across origin retries.
     /// Includes leaders that are cancelled, fail or return a native response.
     #[must_use]
@@ -260,6 +290,10 @@ struct Counters {
     verified_fills: AtomicU64,
     rejected_fills: AtomicU64,
     evictions: AtomicU64,
+    release_removals: AtomicU64,
+    no_proof_bypasses: AtomicU64,
+    waiter_limit_bypasses: AtomicU64,
+    fill_limit_bypasses: AtomicU64,
     fills: AtomicU64,
     occupancy: Option<Occupancy>,
 }
@@ -277,12 +311,35 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The exact identity of a shareable read under one origin.
+/// The exact location of a shareable read under one origin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Key {
     digest: [u8; DIGEST_LEN],
     offset: u64,
     len: u32,
+}
+
+/// The identity of shared work at a place. Length-only entries have no proof.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FrameKey {
+    place: Key,
+    proof: Option<GrainRef>,
+}
+
+impl Ord for FrameKey {
+    // Orders the same fields that participate in equality.
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        let parts = |GrainRef { id, unpacked_len }| (id, unpacked_len);
+        self.place
+            .cmp(&other.place)
+            .then_with(|| self.proof.map(parts).cmp(&other.proof.map(parts)))
+    }
+}
+
+impl PartialOrd for FrameKey {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
 }
 
 #[derive(Debug)]
@@ -391,6 +448,7 @@ impl std::fmt::Debug for Checked {
     }
 }
 
+#[cfg(any(test, all(feature = "codec", feature = "crypto")))]
 #[derive(Debug)]
 struct Verification {
     frames: BTreeMap<Key, GrainRef>,
@@ -408,7 +466,9 @@ struct FrameCheck {
     raw: bool,
 }
 
+#[cfg(any(test, all(feature = "codec", feature = "crypto")))]
 impl Verification {
+    /// Copies the proof and verification parameters for a named place.
     fn check_for(&self, key: &Key) -> Option<FrameCheck> {
         Some(FrameCheck {
             expected: *self.frames.get(key)?,
@@ -416,6 +476,14 @@ impl Verification {
             #[cfg(test)]
             raw: self.raw,
         })
+    }
+
+    /// Checks that the release proves both the place and the exact grain reference.
+    #[cfg(all(feature = "codec", feature = "crypto"))]
+    fn proves(&self, key: FrameKey) -> bool {
+        self.frames
+            .get(&key.place)
+            .is_some_and(|proof| Some(*proof) == key.proof)
     }
 }
 
@@ -576,23 +644,24 @@ struct Retained {
 
 #[derive(Debug, Default)]
 struct Table {
-    fills: BTreeMap<Key, Arc<Mutex<Fill>>>,
+    fills: BTreeMap<FrameKey, Arc<Mutex<Fill>>>,
     /// Each retained key has one tick in `lru` pointing back to it.
-    retained: BTreeMap<Key, Retained>,
-    lru: BTreeMap<u64, Key>,
+    retained: BTreeMap<FrameKey, Retained>,
+    lru: BTreeMap<u64, FrameKey>,
     tick: u64,
     /// Sum of the retained keys' lengths.
     resident: u64,
 }
 
 impl Table {
+    /// Checks the retained index and byte accounting in debug builds.
     fn debug_assert_index_invariant(&self) {
         debug_assert_eq!(self.retained.len(), self.lru.len());
         debug_assert_eq!(
             self.resident,
             self.retained
                 .keys()
-                .map(|key| u64::from(key.len))
+                .map(|key| u64::from(key.place.len))
                 .sum::<u64>()
         );
     }
@@ -614,7 +683,8 @@ impl Table {
         self.tick
     }
 
-    fn hit(&mut self, key: Key) -> Option<Arc<Checked>> {
+    /// Retrieves a retained frame and marks it most recently used.
+    fn hit(&mut self, key: FrameKey) -> Option<Arc<Checked>> {
         let tick = self.next_tick();
         let entry = self.retained.get_mut(&key)?;
         self.lru.remove(&entry.tick);
@@ -625,29 +695,41 @@ impl Table {
         Some(bytes)
     }
 
-    /// Removes one retained entry and publishes the new occupancy.
-    fn evict(&mut self, tick: u64, victim: Key, counters: &Counters) {
-        self.lru.remove(&tick);
-        self.retained.remove(&victim);
-        self.resident = self.resident.saturating_sub(u64::from(victim.len));
+    /// Removes a frame from both indexes and transfers the table's allocation owner.
+    fn remove_retained(&mut self, key: FrameKey) -> Option<Arc<Checked>> {
+        let entry = self.retained.remove(&key)?;
+        self.lru.remove(&entry.tick);
+        self.resident = self.resident.saturating_sub(u64::from(key.place.len));
+        Some(entry.bytes)
+    }
+
+    /// Evicts one retained frame for capacity and publishes the new occupancy.
+    fn evict(&mut self, victim: FrameKey, counters: &Counters) {
+        self.remove_retained(victim);
         counters.evictions.fetch_add(1, Ordering::Relaxed);
         self.record_resident(counters);
         self.debug_assert_index_invariant();
     }
 
     /// Retains a completed extent within the byte and entry caps.
-    fn retain(&mut self, cfg: ShieldConfig, key: Key, bytes: &Arc<Checked>, counters: &Counters) {
-        let size = u64::from(key.len);
+    fn retain(
+        &mut self,
+        cfg: ShieldConfig,
+        key: FrameKey,
+        bytes: &Arc<Checked>,
+        counters: &Counters,
+    ) {
+        let size = u64::from(key.place.len);
         if size > cfg.retain_max_bytes || cfg.retain_max_entries == 0 {
             return;
         }
         while self.resident > cfg.retain_max_bytes.saturating_sub(size)
             || self.retained.len() >= cfg.retain_max_entries
         {
-            let Some((&tick, &victim)) = self.lru.first_key_value() else {
+            let Some((_, &victim)) = self.lru.first_key_value() else {
                 return;
             };
-            self.evict(tick, victim, counters);
+            self.evict(victim, counters);
         }
         let tick = self.next_tick();
         self.lru.insert(tick, key);
@@ -731,11 +813,19 @@ impl<B> ShieldBuilder<B> {
     /// Build a shield that checks only the exact response length.
     #[must_use]
     pub fn build(self) -> ShieldedStore<B> {
-        self.finish(None)
+        self.finish(PolicyState::Fixed(Policy::LengthOnly))
+    }
+
+    /// Builds a fixed shield from a completed verification.
+    #[cfg(any(test, all(feature = "codec", feature = "crypto")))]
+    fn finish_verified(self, verification: Verification) -> ShieldedStore<B> {
+        self.finish(PolicyState::Fixed(Policy::Verified(Some(Arc::new(
+            verification,
+        )))))
     }
 
     /// Constructs empty serving state with the selected verification and caps.
-    fn finish(self, verification: Option<Verification>) -> ShieldedStore<B> {
+    fn finish(self, policy: PolicyState) -> ShieldedStore<B> {
         ShieldedStore {
             inner: self.inner,
             config: self.config,
@@ -749,7 +839,7 @@ impl<B> ShieldBuilder<B> {
                     peak_delivery_pinned: AtomicU64::new(0),
                 })
             }),
-            verification,
+            policy,
             table: Mutex::new(Table::default()),
             counters: Counters {
                 occupancy: self.metrics.then(Occupancy::default),
@@ -782,13 +872,14 @@ pub struct ShieldedStore<B> {
     config: ShieldConfig,
     table: Mutex<Table>,
     budget: Option<Arc<Budget>>,
-    verification: Option<Verification>,
+    policy: PolicyState,
     counters: Counters,
 }
 
 enum Plan<'a> {
     Hit(Arc<Checked>),
     Bypass,
+    RefreshProof,
     Wait(Waiting<'a>),
     Lead(Arc<Mutex<Fill>>, Option<Charge>),
 }
@@ -812,10 +903,10 @@ impl<B> ShieldedStore<B> {
         }
     }
 
-    // Serialize reservations with LRU access. Charges can drop independently,
-    // but no other reservation can consume the space between the feasibility
-    // check and admission. A sole table owner cannot acquire another holder
-    // while we hold this lock.
+    /// Reserves budget under the table lock, evicting only if the peak fits.
+    /// Charges can drop independently, but another reservation cannot
+    /// consume space between feasibility and admission. A frame owned only
+    /// by the table cannot acquire another holder while the table is locked.
     fn reserve(&self, table: &mut Table, bytes: u64, headroom: u64) -> Result<Option<Charge>, ()> {
         let Some(budget) = &self.budget else {
             return Ok(None);
@@ -828,7 +919,7 @@ impl<B> ShieldedStore<B> {
             .saturating_sub(allowed);
         if short > 0 {
             let mut victims = Vec::new();
-            for (&tick, &key) in &table.lru {
+            for &key in table.lru.values() {
                 if table
                     .retained
                     .get(&key)
@@ -837,9 +928,9 @@ impl<B> ShieldedStore<B> {
                     // Check space for the full peak, but evict only for
                     // bytes needed now. Scratch is reserved at decode time.
                     if short > headroom {
-                        victims.push((tick, key));
+                        victims.push(key);
                     }
-                    short = short.saturating_sub(u64::from(key.len));
+                    short = short.saturating_sub(u64::from(key.place.len));
                     if short == 0 {
                         break;
                     }
@@ -848,8 +939,8 @@ impl<B> ShieldedStore<B> {
             if short > 0 {
                 return Err(());
             }
-            for (tick, key) in victims {
-                table.evict(tick, key, &self.counters);
+            for key in victims {
+                table.evict(key, &self.counters);
             }
         }
         budget.try_reserve(bytes).map(Some).ok_or(())
@@ -929,17 +1020,22 @@ impl<B> ShieldedStore<B> {
             verified_fills: c.verified_fills.load(Ordering::Relaxed),
             rejected_fills: c.rejected_fills.load(Ordering::Relaxed),
             evictions: c.evictions.load(Ordering::Relaxed),
+            release_removals: c.release_removals.load(Ordering::Relaxed),
+            no_proof_bypasses: c.no_proof_bypasses.load(Ordering::Relaxed),
+            waiter_limit_bypasses: c.waiter_limit_bypasses.load(Ordering::Relaxed),
+            fill_limit_bypasses: c.fill_limit_bypasses.load(Ordering::Relaxed),
             fills: c.fills.load(Ordering::Relaxed),
         }
     }
 
     /// Selects the read path and reserves a waiter or fill slot when needed.
-    fn plan(&self, key: Key, check: Option<&FrameCheck>) -> Plan<'_> {
+    fn plan(&self, key: FrameKey) -> Plan<'_> {
         let cfg = self.config;
-        if cfg.mode == ShieldMode::PassThrough || key.len == 0 || key.len > cfg.max_extent {
-            return Plan::Bypass;
-        }
+        let len = key.place.len;
         let mut table = lock(&self.table);
+        if !self.policy.permits_sharing(key) {
+            return Plan::RefreshProof;
+        }
         if cfg.mode == ShieldMode::Retain
             && let Some(bytes) = table.hit(key)
         {
@@ -947,11 +1043,14 @@ impl<B> ShieldedStore<B> {
         }
         if let Some(fill) = table.fills.get(&key) {
             let mut state = lock(fill);
-            if state.wakers.len() >= cfg.max_waiters_per_fill {
-                return Plan::Bypass;
-            }
             let id = state.next_id;
-            let Some(next) = id.checked_add(1) else {
+            let Some(next) = id
+                .checked_add(1)
+                .filter(|_| state.wakers.len() < cfg.max_waiters_per_fill)
+            else {
+                self.counters
+                    .waiter_limit_bypasses
+                    .fetch_add(1, Ordering::Relaxed);
                 return Plan::Bypass;
             };
             state.next_id = next;
@@ -967,10 +1066,13 @@ impl<B> ShieldedStore<B> {
             });
         }
         if table.fills.len() >= cfg.max_fills {
+            self.counters
+                .fill_limit_bypasses
+                .fetch_add(1, Ordering::Relaxed);
             return Plan::Bypass;
         }
-        let scratch = check.map_or(0, |c| u64::from(c.expected.unpacked_len));
-        let Ok(charge) = self.reserve(&mut table, u64::from(key.len), scratch) else {
+        let scratch = key.proof.map_or(0, |proof| u64::from(proof.unpacked_len));
+        let Ok(charge) = self.reserve(&mut table, u64::from(len), scratch) else {
             self.counters
                 .fill_reservation_denied
                 .fetch_add(1, Ordering::Relaxed);
@@ -982,14 +1084,17 @@ impl<B> ShieldedStore<B> {
         Plan::Lead(fill, charge)
     }
 
-    // Only the leader removes its fill. Publish a retained result in the
-    // same critical section so a racing reader cannot start a duplicate.
-    fn settle(&self, key: Key, fill: &Mutex<Fill>, outcome: Outcome) {
+    /// Removes a completed fill, retains eligible bytes, and wakes its waiters.
+    fn settle(&self, key: FrameKey, fill: &Mutex<Fill>, outcome: Outcome) {
         {
             let mut table = lock(&self.table);
             table.fills.remove(&key);
             table.record_active_fills(&self.counters);
-            if let (ShieldMode::Retain, Outcome::Ready(bytes)) = (self.config.mode, &outcome) {
+            // Publication takes this same lock, so the check and insertion
+            // use one active release.
+            if let (ShieldMode::Retain, Outcome::Ready(bytes)) = (self.config.mode, &outcome)
+                && self.policy.permits_retention(key)
+            {
                 table.retain(self.config, key, bytes, &self.counters);
             }
         }
@@ -1013,7 +1118,7 @@ impl<B> ShieldedStore<B> {
 /// the origin answers, so waiters are never stranded.
 struct LeadGuard<'a, B> {
     shield: &'a ShieldedStore<B>,
-    key: Key,
+    key: FrameKey,
     fill: Arc<Mutex<Fill>>,
     armed: bool,
 }
@@ -1163,25 +1268,38 @@ impl<B: BinStore> ShieldedStore<B> {
         }
     }
 
+    /// Shares an exact range when the current policy admits it.
+    ///
     /// # Cancellation safety
     /// Dropping a waiter unregisters it. Dropping a leader abandons its
     /// origin read and wakes followers to compete for a fresh fill.
     async fn shielded_range(&self, key: Key) -> Result<Lease, RootStoreError> {
-        let check = if let Some(policy) = &self.verification {
-            let Some(check) = policy.check_for(&key) else {
+        if self.config.mode == ShieldMode::PassThrough
+            || key.len == 0
+            || key.len > self.config.max_extent
+        {
+            return self.origin(key).await.map(Lease::Native);
+        }
+
+        let mut check = self.policy.check_for(&key);
+        loop {
+            let Ok(proof) = &check else {
+                self.counters
+                    .no_proof_bypasses
+                    .fetch_add(1, Ordering::Relaxed);
                 return self.origin(key).await.map(Lease::Native);
             };
-            Some(check)
-        } else {
-            None
-        };
-        loop {
-            match self.plan(key, check.as_ref()) {
+            let frame = FrameKey {
+                place: key,
+                proof: proof.as_ref().map(|proof| proof.expected),
+            };
+            match self.plan(frame) {
                 Plan::Hit(bytes) => {
                     self.counters.hits.fetch_add(1, Ordering::Relaxed);
                     return Ok(Lease::Hit(bytes));
                 }
                 Plan::Bypass => return self.origin(key).await.map(Lease::Native),
+                Plan::RefreshProof => {}
                 Plan::Wait(waiter) => match waiter.await {
                     Outcome::Ready(bytes) => {
                         self.counters.collapsed.fetch_add(1, Ordering::Relaxed);
@@ -1195,17 +1313,23 @@ impl<B: BinStore> ShieldedStore<B> {
                 Plan::Lead(fill, charge) => {
                     let guard = LeadGuard {
                         shield: self,
-                        key,
+                        key: frame,
                         fill,
                         armed: true,
                     };
-                    let got = self.lead(key, check.as_ref(), charge).await;
+                    let got = self.lead(key, proof.as_ref(), charge).await;
                     guard.complete(match &got {
                         Ok(Lease::Filled(c)) => Outcome::Ready(Arc::clone(c)),
                         _ => Outcome::NotShared,
                     });
                     return got;
                 }
+            }
+            // An abandoned fill can be retried with a fixed check. A proof
+            // rejected by plan needs an intervening adoption, and successful
+            // adoptions can only advance through a finite sequence space.
+            if !matches!(self.policy, PolicyState::Fixed(_)) {
+                check = self.policy.check_for(&key);
             }
         }
     }
@@ -1339,6 +1463,9 @@ impl<B: RootStore> RootStore for ShieldedStore<B> {
 mod eligibility;
 #[cfg(all(feature = "codec", feature = "crypto"))]
 pub use eligibility::{VerificationArtifact, VerificationError};
+mod policy;
+#[cfg(all(feature = "codec", feature = "crypto"))]
+pub use policy::{AdoptError, ReleaseCheck};
 
 #[cfg(test)]
 mod tests;

@@ -458,12 +458,8 @@ async fn shield_requires_a_verified_release_with_the_expected_root() {
         .verify_release(GranaryStore::new(origin))
         .await
         .unwrap_or_else(|error| panic!("{error}"));
-    let release = shield.release();
     assert_eq!(
-        (
-            failures,
-            release.map(|(volume, seq, id)| (volume.to_owned(), seq, id))
-        ),
+        (failures, shield.release()),
         (vec![], Some((release::VOLUME.to_owned(), 1, root)))
     );
 }
@@ -509,7 +505,10 @@ async fn shield_verifies_a_release_signed_by_the_second_publisher_key()
     )?
     .ok_or("collapse did not enable a shield")?;
     let shield = config.verify_release(GranaryStore::new(origin)).await?;
-    assert_eq!(shield.release(), Some((release::VOLUME, 1, root)));
+    assert_eq!(
+        shield.release(),
+        Some((release::VOLUME.to_owned(), 1, root))
+    );
     Ok(())
 }
 

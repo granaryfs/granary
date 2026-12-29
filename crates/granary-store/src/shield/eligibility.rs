@@ -138,12 +138,21 @@ impl<B: BinStore + RootStore> ShieldBuilder<B> {
         max_work: u64,
         refill_attempts: u8,
     ) -> Result<ShieldedStore<B>, VerificationError> {
-        self.verify_release(volume, seq, keys, None, max_work, refill_attempts)
-            .await
-            .map_err(|error| match error {
-                VerificationError::ArtifactRead { source, .. } => VerificationError::Store(source),
-                other => other,
-            })
+        verify_release(
+            &self.inner,
+            volume,
+            seq,
+            keys,
+            None,
+            max_work,
+            refill_attempts,
+        )
+        .await
+        .map(|proof| self.finish_verified(proof))
+        .map_err(|error| match error {
+            VerificationError::ArtifactRead { source, .. } => VerificationError::Store(source),
+            other => other,
+        })
     }
 
     /// Like [`Self::build_verified`], with a required hash of the signed root
@@ -166,7 +175,8 @@ impl<B: BinStore + RootStore> ShieldBuilder<B> {
         max_work: u64,
         refill_attempts: u8,
     ) -> Result<ShieldedStore<B>, VerificationError> {
-        self.verify_release(
+        let proof = verify_release(
+            &self.inner,
             volume,
             seq,
             keys,
@@ -174,77 +184,59 @@ impl<B: BinStore + RootStore> ShieldBuilder<B> {
             max_work,
             refill_attempts,
         )
-        .await
-    }
-
-    /// # Cancellation safety
-    /// Dropping the future discards the partial walk and the builder.
-    async fn verify_release(
-        self,
-        volume: &str,
-        seq: u64,
-        keys: &TrustedKeys,
-        expected_root: Option<GrainId>,
-        max_work: u64,
-        refill_attempts: u8,
-    ) -> Result<ShieldedStore<B>, VerificationError> {
-        let bytes = self
-            .inner
-            .get_root(volume, seq)
-            .await
-            .map_err(VerificationError::Store)?
-            .ok_or(VerificationError::MissingRoot)?;
-        let doc = check_head(&bytes, volume, seq, keys).map_err(VerificationError::Root)?;
-        let verified = GrainId::of(&bytes);
-        if let Some(expected) = expected_root
-            && expected != verified
-        {
-            return Err(VerificationError::RootHashMismatch { expected, verified });
-        }
-        let mut source = Source {
-            store: &self.inner,
-            extents: BTreeMap::new(),
-            lengths: BTreeMap::new(),
-            remaining: max_work,
-            error: None,
-        };
-        source.read_map(volume, doc.binmap_index).await?;
-        let mut cursor = TreeCursor::new(doc.manifest_root);
-        let step = cursor.resume_with(&mut source).await;
-        if let Some(error) = source.error {
-            return Err(error);
-        }
-        if let Step::Need(id) = step.map_err(VerificationError::Walk)? {
-            return Err(VerificationError::Walk(ValidateError::MissingObject { id }));
-        }
-        let frames = source.into_frames();
-        Ok(self.finish(Some(Verification {
-            frames,
-            release: (volume.to_owned(), seq, verified),
-            refill_attempts,
-            #[cfg(test)]
-            raw: false,
-        })))
+        .await?;
+        Ok(self.finish_verified(proof))
     }
 }
 
-impl<B> ShieldedStore<B> {
-    /// The verified volume, sequence and hash of the signed root as received.
-    /// Length-only shields return `None`. Selecting another release
-    /// requires a fresh builder.
-    ///
-    /// ```compile_fail,E0599
-    /// use granary_core::{binstore::BinStore, rootstore::RootStore};
-    /// use granary_store::{crypto::TrustedKeys, shield::ShieldedStore};
-    /// async fn rebind<B: BinStore + RootStore>(store: ShieldedStore<B>, keys: &TrustedKeys) {
-    ///     let _ = store.build_verified("volume", 2, keys, 100, 0).await;
-    /// }
-    /// ```
-    #[must_use]
-    pub fn release(&self) -> Option<(&str, u64, GrainId)> {
-        let (volume, seq, id) = &self.verification.as_ref()?.release;
-        Some((volume, *seq, *id))
+/// Authenticates a release and returns its frame proofs after a complete walk.
+///
+/// # Cancellation safety
+/// Dropping the future discards the partial walk.
+pub(super) async fn verify_release<B: BinStore + RootStore>(
+    store: &B,
+    volume: &str,
+    seq: u64,
+    keys: &TrustedKeys,
+    expected_root: Option<GrainId>,
+    max_work: u64,
+    refill_attempts: u8,
+) -> Result<Verification, VerificationError> {
+    let bytes = store
+        .get_root(volume, seq)
+        .await
+        .map_err(VerificationError::Store)?
+        .ok_or(VerificationError::MissingRoot)?;
+    let doc = check_head(&bytes, volume, seq, keys).map_err(VerificationError::Root)?;
+    let verified = GrainId::of(&bytes);
+    if let Some(expected) = expected_root
+        && expected != verified
+    {
+        return Err(VerificationError::RootHashMismatch { expected, verified });
     }
+    let mut source = Source {
+        store,
+        extents: BTreeMap::new(),
+        lengths: BTreeMap::new(),
+        remaining: max_work,
+        error: None,
+    };
+    source.read_map(volume, doc.binmap_index).await?;
+    let mut cursor = TreeCursor::new(doc.manifest_root);
+    let step = cursor.resume_with(&mut source).await;
+    if let Some(error) = source.error {
+        return Err(error);
+    }
+    if let Step::Need(id) = step.map_err(VerificationError::Walk)? {
+        return Err(VerificationError::Walk(ValidateError::MissingObject { id }));
+    }
+    Ok(Verification {
+        frames: source.into_frames(),
+        release: (volume.to_owned(), seq, verified),
+        refill_attempts,
+        #[cfg(test)]
+        raw: false,
+    })
 }
 
 struct Source<'a, B> {
