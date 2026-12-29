@@ -10,6 +10,7 @@
 //! declares `#[cfg(test)] mod tests;` — the sibling-directory form.
 
 use super::*;
+use crate::rng::{Rng as _, SeededRng};
 use crate::testkit;
 
 /// One planner input, both lengths spelled.
@@ -174,7 +175,10 @@ fn bin_reserves_exact_total_without_changing_bytes() {
 #[test]
 fn bin_rejects_each_rule() {
     // Empty.
-    assert_eq!(encode_bin(&[]), Err(EncodeBinError::Empty));
+    assert_eq!(
+        encode_bin(&[] as &[PackedFrame]),
+        Err(EncodeBinError::Empty)
+    );
     // Encoder refuses a frame of exactly FRAME_HEADER_LEN bytes (no
     // payload at all) BY NAME: check_frame has two length refusals
     // (Truncated, CapExceeded), and a bare is_err() passes on either.
@@ -471,4 +475,64 @@ fn retry_plans_split_at_each_limit() {
     let plans = plan_bins(&[half, oversized, half]).unwrap();
     assert_eq!(plans.len(), 1);
     assert_eq!(plans.first(), Some(&(0..3)));
+}
+
+/// The bound for these frames, from lengths that the caller knows before it
+/// compresses them, and the number of bins in their plan.
+fn bound_and_plan(frames: &[FramePlan], slack: u64) -> (u64, u64) {
+    let sum = |len: fn(&FramePlan) -> u32| frames.iter().map(|f| u64::from(len(f))).sum::<u64>();
+    let bound = max_planned_bins(
+        frames.len() as u64,
+        sum(|f| f.comp_len) + slack,
+        sum(|f| f.unpacked_len),
+    );
+    let plans = plan_bins(frames).unwrap_or_else(|e| panic!("{e}"));
+    (bound, plans.len() as u64)
+}
+
+#[test]
+fn max_planned_bins_is_never_below_the_plan() {
+    let mut rng = SeededRng::new(415);
+    let mut up_to = |max: u32| {
+        u32::try_from(rng.next_u64() % u64::from(max)).unwrap_or_else(|e| panic!("{e}")) + 1
+    };
+    let header = u32::try_from(FRAME_HEADER_LEN).unwrap_or_else(|e| panic!("{e}"));
+    // Compressed length, unpacked length and number of frames, up to these.
+    // The first three close their bins for one reason each.
+    for (comp_len, unpacked_len, count) in [
+        (FRAME_COMP_MAX, 1000, 400),
+        (100, 1000, 300_000),
+        (100, GRAIN_UNPACKED_MAX, 2000),
+        (100_000, GRAIN_UNPACKED_MAX / 4, 4000),
+        (2000, 30_000, 300_000),
+    ] {
+        let mut most = 0;
+        for round in 0..20 {
+            let frames: Vec<_> = (0..up_to(count))
+                .map(|_| {
+                    let comp_len = up_to(comp_len).max(header + 1);
+                    plan_frame(comp_len, up_to(unpacked_len))
+                })
+                .collect();
+            let (bound, bins) = bound_and_plan(&frames, round * 1000);
+            assert!(bound >= bins, "{bins} bins, but the bound is {bound}");
+            most = most.max(bins);
+        }
+        assert!(most > 2, "no plan of these lengths has several full bins");
+    }
+}
+
+/// The largest frames after bins that hold as little as a full one can.
+#[test]
+fn max_planned_bins_is_exact_for_the_emptiest_full_bins() {
+    let largest = plan_frame(100, GRAIN_UNPACKED_MAX);
+    let mut frames = Vec::new();
+    for _ in 0..5 {
+        frames.extend([largest; 127]);
+        frames.push(plan_frame(100, 1));
+    }
+    frames.push(largest);
+    assert_eq!(bound_and_plan(&frames, 0), (6, 6));
+    assert_eq!(bound_and_plan(&[], 0), (0, 0));
+    assert_eq!(bound_and_plan(&[largest], u64::from(u32::MAX)), (1, 1));
 }

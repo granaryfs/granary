@@ -77,6 +77,19 @@ async fn upload_wait_budget_ends_and_resets_on_progress() {
     assert_eq!(TokioSyncRuntime.now() - renewed, exhausted);
 }
 
+/// Packing the next bin on a slow disk leaves the whole budget to its upload.
+#[tokio::test(start_paused = true)]
+async fn upload_wait_budget_leaves_out_the_work_between_two_uploads() {
+    let retry = UploadRetry::new(|| {});
+    retry.started();
+    retry.stored();
+    tokio::time::advance(2 * UPLOAD_PROGRESS_BUDGET).await;
+    retry.started();
+    assert!(retry.wait(1, None).await);
+    tokio::time::advance(UPLOAD_PROGRESS_BUDGET).await;
+    assert!(!retry.wait(2, None).await);
+}
+
 /// Advice that would cross the budget is refused even while time remains.
 #[tokio::test(start_paused = true)]
 async fn upload_wait_checks_the_time_left_after_an_attempt() {

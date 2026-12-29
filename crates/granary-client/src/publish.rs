@@ -118,11 +118,20 @@
 //! genuinely only reads the local store, which is what lets the sim
 //! need no filesystem.
 //!
-//! **v1 limits, stated rather than discovered later.** (a) The novel
-//! frames are compressed into memory before any bin is written, so peak
-//! RSS scales with the NOVEL set of one publish — fine for a delta,
-//! coarse for a first publish of a large tree; streaming the packer is
-//! future work, and `plan_bins` is already the pure seam it needs.
+//! **v1 limits, stated rather than discovered later.** (a) Direct and
+//! authority-backed `gran publish` pack one bin at a time, including
+//! when a saved publication needs to be packed again. Standalone
+//! `gran recover` uses the same packing when it prepares a replacement
+//! for a retained publication or rebases a selected prepared root.
+//! Writable-mount sync and recovery that
+//! finishes the writable journal through the sync engine keep all frames
+//! until upload (`uploads::UploadMode`).
+//! Bin-by-bin packing reads every novel object once to check it and
+//! compute an upper bound on the new table's bin count, then again to
+//! pack it. If the bound exceeds the table limit or the readers refuse
+//! it, an extra read and compression pass gives the exact count. That
+//! count is checked against the table limit before it is given to readers.
+//! The list of novel objects and their places in the bins still grows.
 //! (b) The binmap is rewritten whole-shard: every shard is re-encoded and re-hashed in memory, but
 //! only shards whose BYTES CHANGED are uploaded — the wire cost is
 //! proportional to the TOUCHED shards, the CPU cost to all of them.
@@ -371,6 +380,12 @@ pub enum PublishError {
     MissingObject {
         id: GrainId,
     },
+    /// A novel object passed the check before the first upload, but was gone
+    /// or no longer had its ID when it was packed. No version was published,
+    /// but some bins may already be stored.
+    LocalObjectChanged {
+        id: GrainId,
+    },
     /// Put-if-absent lost: another writer holds this seq. `head` is
     /// DIAGNOSTIC ONLY — a raw listing maximum, neither decoded nor
     /// signature-verified (an attacker who can write the bucket can
@@ -523,6 +538,11 @@ impl std::fmt::Display for PublishError {
                     "object {id} is not in the local store — nothing uploaded"
                 )
             }
+            Self::LocalObjectChanged { id } => write!(
+                f,
+                "object {id} is gone from the local store or damaged. This run published no \
+                 version, but may have stored some data. Restore the object before the next try"
+            ),
             Self::LostRace {
                 volume,
                 attempted,
@@ -1394,7 +1414,7 @@ pub(crate) async fn prepare_from_state<R: BinStore, G: GrainSource + ?Sized>(
         &[],
         &BTreeSet::new(),
         readers,
-        uploads::UploadContext::default(),
+        uploads::UploadMode::BinByBin,
     )
     .await?;
     drop(accepted.mapped);
@@ -1428,7 +1448,7 @@ pub(crate) async fn accept_from_state<R: BinStore, G: GrainSource + ?Sized>(
     now: Timestamp,
     policy: Policy,
     state: RemoteState,
-    uploads: uploads::UploadContext<'_>,
+    uploads: uploads::UploadMode<'_>,
 ) -> Result<AcceptedManifest, PublishError> {
     accept_objects_from_state(
         remote,
@@ -1464,7 +1484,7 @@ pub(crate) async fn accept_objects_from_state<R: BinStore, G: GrainSource + ?Siz
     extra: &[GrainId],
     reuse: &BTreeSet<GrainId>,
     readers: ReaderBudget,
-    uploads: uploads::UploadContext<'_>,
+    uploads: uploads::UploadMode<'_>,
 ) -> Result<AcceptedManifest, PublishError> {
     let accepted = accept_loaded_objects(
         remote,
@@ -1523,7 +1543,7 @@ pub(crate) async fn accept_loaded_objects<R: BinStore, G: GrainSource + ?Sized>(
     extra: &[GrainId],
     reuse: &BTreeSet<GrainId>,
     readers: ReaderBudget,
-    uploads: uploads::UploadContext<'_>,
+    uploads: uploads::UploadMode<'_>,
 ) -> Result<AcceptedObjects, PublishError> {
     let vol = volume.as_str();
     let checked = readers == ReaderBudget::Checked;
@@ -1578,7 +1598,9 @@ pub(crate) async fn accept_loaded_objects<R: BinStore, G: GrainSource + ?Sized>(
         planned,
         stored: bins_uploaded,
         stored_bytes: bin_bytes_uploaded,
-    } = uploads::upload_bins(remote, store, &novel, &state.bins, uploads, check_readers).await?;
+    } = uploads
+        .upload(remote, store, &novel, &state.bins, check_readers)
+        .await?;
 
     // Only verified final bytes may cross the metadata acceptance barrier.
     #[cfg_attr(

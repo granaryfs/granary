@@ -5,6 +5,7 @@
 
 mod finished;
 mod mount_state;
+mod peer;
 mod refusals;
 
 use super::*;
@@ -27,6 +28,7 @@ use granary_core::{
 };
 use granary_store::{backend::GranaryStore, testkit::sign_root};
 use object_store::memory::InMemory;
+use peer::Peer;
 use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
@@ -114,213 +116,6 @@ impl Drop for Scratch {
     }
 }
 
-struct Peer {
-    remote: GranaryStore<InMemory>,
-    status: Mutex<VecDeque<StatusResponse>>,
-    posts: AtomicUsize,
-    operations: Mutex<Vec<Vec<u8>>>,
-    puts: AtomicUsize,
-    uploads: AtomicUsize,
-    fail_bin_upload: AtomicBool,
-    probes: AtomicUsize,
-    root_reads: AtomicUsize,
-    hints: Mutex<Vec<u64>>,
-    fail_hint: bool,
-    status_unreachable: bool,
-    lock_path: Option<PathBuf>,
-    /// Root bytes that another publisher writes just before our direct write.
-    rival_root: Option<Vec<u8>>,
-    /// Time spent on each of the listing and root reads.
-    head_read_delay: Option<std::time::Duration>,
-    /// A competing publication to commit when the next candidate is submitted.
-    rival_on_publish: Mutex<Option<Prepared>>,
-}
-impl Peer {
-    /// Waits as long as a slow store would. A test that sets a delay starts with
-    /// a paused clock.
-    async fn delay_head_read(&self) {
-        if let Some(delay) = self.head_read_delay {
-            granary_client::SyncRuntime::sleep(&granary_client::TokioSyncRuntime, delay).await;
-        }
-    }
-    /// Creates a fresh peer with queued status answers and empty request counts.
-    fn new(statuses: Vec<StatusResponse>) -> Self {
-        Self {
-            remote: GranaryStore::new(InMemory::new()),
-            status: Mutex::new(statuses.into()),
-            posts: AtomicUsize::new(0),
-            operations: Mutex::new(Vec::new()),
-            puts: AtomicUsize::new(0),
-            uploads: AtomicUsize::new(0),
-            fail_bin_upload: AtomicBool::new(false),
-            probes: AtomicUsize::new(0),
-            root_reads: AtomicUsize::new(0),
-            hints: Mutex::new(Vec::new()),
-            fail_hint: false,
-            status_unreachable: false,
-            lock_path: None,
-            rival_root: None,
-            head_read_delay: None,
-            rival_on_publish: Mutex::new(None),
-        }
-    }
-}
-impl RootStore for Peer {
-    /// Counts the write, checks lock custody, and lets a scripted rival write first.
-    async fn put_root(&self, volume: &str, seq: u64, bytes: Vec<u8>) -> Result<(), RootStoreError> {
-        self.puts.fetch_add(1, Ordering::SeqCst);
-        if let Some(path) = &self.lock_path {
-            let path = path.clone();
-            assert!(
-                std::thread::spawn(move || Store::open(&path).is_err())
-                    .join()
-                    .unwrap(),
-                "the selected Store lock must remain held through direct commit"
-            );
-        }
-        if let Some(rival) = &self.rival_root {
-            self.remote.put_root(volume, seq, rival.clone()).await?;
-        }
-        self.remote.put_root(volume, seq, bytes).await
-    }
-    async fn get_root(&self, volume: &str, seq: u64) -> Result<Option<Vec<u8>>, RootStoreError> {
-        self.root_reads.fetch_add(1, Ordering::SeqCst);
-        self.delay_head_read().await;
-        self.remote.get_root(volume, seq).await
-    }
-    async fn read_hint(
-        &self,
-        volume: &str,
-        cached: Option<&HintToken>,
-    ) -> Result<HintRead, RootStoreError> {
-        self.remote.read_hint(volume, cached).await
-    }
-    /// Records each hint attempt, then injects a failure or forwards the write.
-    async fn write_hint(&self, volume: &str, seq: u64) -> Result<(), RootStoreError> {
-        self.hints.lock().unwrap().push(seq);
-        if self.fail_hint {
-            return Err(RootStoreError::Backend("TEST_SENTINEL".into()));
-        }
-        self.remote.write_hint(volume, seq).await
-    }
-    async fn max_seq(&self, volume: &str) -> Result<Option<u64>, RootStoreError> {
-        self.delay_head_read().await;
-        self.remote.max_seq(volume).await
-    }
-
-    async fn max_seq_above(&self, volume: &str, floor: u64) -> Result<Option<u64>, RootStoreError> {
-        self.remote.max_seq_above(volume, floor).await
-    }
-}
-impl BinStore for Peer {
-    /// Counts bin upload attempts and fails them when the fixture requests it.
-    async fn put_bin(&self, digest: &[u8; 32], bytes: Vec<u8>) -> Result<bool, RootStoreError> {
-        self.uploads.fetch_add(1, Ordering::SeqCst);
-        if self.fail_bin_upload.load(Ordering::SeqCst) {
-            return Err(RootStoreError::Backend("fixture bin upload failed".into()));
-        }
-        self.remote.put_bin(digest, bytes).await
-    }
-    /// Counts metadata uploads before forwarding them to the fixture store.
-    async fn put_meta(
-        &self,
-        volume: &str,
-        id: &GrainId,
-        bytes: Vec<u8>,
-    ) -> Result<bool, RootStoreError> {
-        self.uploads.fetch_add(1, Ordering::SeqCst);
-        self.remote.put_meta(volume, id, bytes).await
-    }
-    async fn get_meta(&self, volume: &str, id: &GrainId) -> Result<Vec<u8>, RootStoreError> {
-        self.remote.get_meta(volume, id).await
-    }
-    async fn get_bin_range(
-        &self,
-        digest: &[u8; 32],
-        offset: u64,
-        len: u32,
-    ) -> Result<Vec<u8>, RootStoreError> {
-        self.remote.get_bin_range(digest, offset, len).await
-    }
-}
-impl AuthorityTransport for Peer {
-    /// Answers the next status read or reports an unreachable fixture peer.
-    async fn status_once(&self, _: &str) -> Result<StatusResponse, AuthorityError> {
-        if self.status_unreachable {
-            return Err(AuthorityError::Elapsed);
-        }
-        Ok(self
-            .status
-            .lock()
-            .unwrap()
-            .pop_front()
-            .expect("unexpected status"))
-    }
-    async fn probe_root_once(
-        &self,
-        volume: &str,
-        seq: u64,
-    ) -> Result<Option<Vec<u8>>, RootStoreError> {
-        self.probes.fetch_add(1, Ordering::SeqCst);
-        self.get_root(volume, seq).await
-    }
-    /// Lands any scheduled rival before applying the candidate's sequence check.
-    async fn publish_once(
-        &self,
-        request: &PublishRequest,
-    ) -> Result<PublishResponse, AuthorityError> {
-        self.posts.fetch_add(1, Ordering::SeqCst);
-        self.operations
-            .lock()
-            .unwrap()
-            .push(request.operation().to_vec());
-        if let Some(path) = &self.lock_path {
-            assert!(
-                Store::open(path).is_err(),
-                "the original Store lock must remain held through POST"
-            );
-        }
-        let candidate = request.candidate();
-        let rival = self.rival_on_publish.lock().unwrap().take();
-        if let Some(rival) = rival {
-            assert_eq!(candidate.seq(), rival.seq());
-            let id = GrainId::of(&rival.root_bytes);
-            let seq = commit(&self.remote, rival).await.unwrap().seq;
-            let head = authority_answer::Head::new(Some((seq, id)));
-            return validate_publish_answer(
-                request,
-                409,
-                Some("stale-base"),
-                &authority_answer::encode(PublishAnswer::StaleBase(head)).unwrap(),
-            );
-        }
-        self.remote
-            .put_root(
-                request.volume(),
-                candidate.seq(),
-                candidate.bytes().to_vec(),
-            )
-            .await
-            .unwrap();
-        let answer = PublishAnswer::Landed {
-            receipt: Receipt {
-                position: Position {
-                    epoch: request.epoch(),
-                    entry_seq: 77,
-                },
-                root_seq: candidate.seq(),
-                stored_id: candidate.id(),
-            },
-            head: None,
-        };
-        validate_publish_answer(
-            request,
-            200,
-            None,
-            &authority_answer::encode(answer).unwrap(),
-        )
-    }
-}
 fn observed() -> StatusResponse {
     validate_status_observation(
         &authority_answer::encode_status(VolumeStatus {
@@ -1013,7 +808,7 @@ fn direct_error_reports_harvest_store_reason() {
     ] {
         let error = PublishError::Harvest(granary_client::HarvestError::Store(error));
         let mut report = InvocationReport::new(None);
-        direct_error(&mut report, &error, false);
+        direct_error(&mut report, &args(Path::new("/unit")), &error, false);
         assert_eq!(report.outcome, Outcome::LocalError);
         assert_eq!(report.diagnostic.as_deref(), Some(diagnostic));
     }
@@ -1042,6 +837,7 @@ async fn a_lost_race_with_no_usable_head_gives_no_retry_command() {
         let mut report = InvocationReport::new(Some(call.volume.clone()));
         direct_error(
             &mut report,
+            &call,
             &PublishError::LostRace {
                 volume: "vol".into(),
                 attempted,
@@ -2087,6 +1883,24 @@ fn parser_ids_modes_acknowledgement_and_json_option_position() {
 fn parse_words(words: &[OsString]) -> Result<PublishArgs, String> {
     crate::tests::parse_publish(words, &|_| None)
 }
+/// Checks that parsed publication arguments preserve the connection inputs.
+#[track_caller]
+fn assert_publish_connection(parsed: &PublishArgs, original: &PublishArgs) {
+    assert_eq!(parsed.endpoint, original.endpoint);
+    assert_eq!(parsed.tls_pins, original.tls_pins);
+    assert_eq!(parsed.key_seed, original.key_seed);
+    assert_eq!(parsed.configuration.context, original.configuration.context);
+    assert_eq!(
+        parsed.configuration.certificate,
+        original.configuration.certificate
+    );
+    assert_eq!(parsed.configuration.key, original.configuration.key);
+    assert_eq!(
+        parsed.configuration.publishers.explicit_keys(),
+        original.configuration.publishers.explicit_keys()
+    );
+}
+
 /// Checks the commands in a next step with the publish parser.
 #[track_caller]
 fn assert_publish_steps(step: &str, expected: &[(Selection, Replace)]) {

@@ -775,7 +775,9 @@ pub async fn accept_sync_projection<R: BinStore>(
         now,
         policy,
         capture_error,
-        crate::publish::uploads::UploadContext::default(),
+        crate::publish::uploads::UploadMode::KeepAll(
+            crate::publish::uploads::UploadContext::default(),
+        ),
     )
     .await
 }
@@ -797,7 +799,7 @@ pub(crate) async fn accept_commit_projection<R: BinStore>(
     now: Timestamp,
     policy: Policy,
     capture_error: impl Fn(CoordinationError) -> PublishError,
-    uploads: crate::publish::uploads::UploadContext<'_>,
+    uploads: crate::publish::uploads::UploadMode<'_>,
 ) -> Result<AcceptedSyncProjection, PublishError> {
     accept_with(
         Build::Incremental,
@@ -851,7 +853,9 @@ pub(crate) async fn accept_sync_projection_full<R: BinStore>(
         now,
         policy,
         capture_error,
-        crate::publish::uploads::UploadContext::default(),
+        crate::publish::uploads::UploadMode::KeepAll(
+            crate::publish::uploads::UploadContext::default(),
+        ),
     )
     .await
 }
@@ -875,7 +879,7 @@ async fn accept_with<R: BinStore>(
     now: Timestamp,
     policy: Policy,
     capture_error: impl Fn(CoordinationError) -> PublishError,
-    uploads: crate::publish::uploads::UploadContext<'_>,
+    uploads: crate::publish::uploads::UploadMode<'_>,
 ) -> Result<AcceptedSyncProjection, PublishError> {
     let SyncObjectSelection { selected, orphaned } = selected.into();
     check_selection(boundary, &selected, &orphaned)?;

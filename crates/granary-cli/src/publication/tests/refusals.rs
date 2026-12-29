@@ -292,6 +292,146 @@ fn an_overtaken_publication_names_the_newer_version_and_the_next_commands() {
     }
 }
 
+/// Both publication routes name an object lost during a bin PUT and show how to retry.
+#[tokio::test]
+async fn a_lost_object_is_named_in_a_direct_and_in_a_continued_publication() {
+    let id = GrainId::of(b"test content");
+    let message = format!(
+        "object {id} is gone from the local store or damaged. This run published no version, \
+         but may have stored some data. Restore the object before the next try"
+    );
+    let filler = granary_core::testkit::fill(1, 68 * 1024 * 1024);
+    for (mode, mode_word, kind, code) in [
+        (PublishMode::LegacyServer, "legacy-server", "local-error", 1),
+        (PublishMode::Authority, "authority", "unresolved", 5),
+    ] {
+        let saved = mode == PublishMode::Authority;
+        let (_dir, mut args, mut store, key, protected) = setup();
+        args.mode = mode;
+        args.tls_pins.as_mut().unwrap().push([2; 32]);
+        if saved {
+            let previous = SigningKey::from_seed(&[8; 32]).unwrap();
+            assert_ne!(previous.public_key(), key.public_key());
+            for public in [previous.public_key(), key.public_key()] {
+                args.configuration
+                    .publishers
+                    .push(&format!("ed25519:{}", hex(public)))
+                    .unwrap();
+            }
+        }
+        // Directory order packs the incompressible filler before `file`.
+        write(&args.source.join("a-filler"), &filler);
+        let peer = Peer::new(vec![observed(); 3]);
+        let retained = if saved {
+            let mut record = record(&args, &key, Some(Phase::Rebase));
+            let prepared = prepare_excluding_files(
+                &peer,
+                &store,
+                &args.source,
+                &protected,
+                &args.volume,
+                &key,
+                &granary_core::identity::WriterIdentity::from_bytes(record.frozen.writer_identity),
+                WallClock.now(),
+                Policy::default(),
+            )
+            .await
+            .unwrap();
+            record.frozen.initial_root.clone_from(&prepared.root_bytes);
+            let candidate = &mut record.candidates[0];
+            candidate.id = GrainId::of(&prepared.root_bytes);
+            candidate.root = prepared.root_bytes;
+            persist(&mut store, &record);
+            args.selection = Selection::Recover(record.publication_id);
+            let mut report = InvocationReport::new(None);
+            select(
+                &args,
+                &mut store,
+                process_credentials().euid,
+                Some(&record.scope),
+                &mut report,
+            )
+            .unwrap()
+        } else {
+            None
+        };
+        super::finished::record_words(&mut args);
+        args.words
+            .push(&"--publish-mode".into(), Some(&mode_word.into()));
+        // Store keeps this grain under its digest and two-digit fanout.
+        let digest = id.digest_hex();
+        let path = store
+            .publication_root()
+            .join("objects")
+            .join(&digest[..2])
+            .join(&digest);
+        *peer.lose_on_bin_upload.lock().unwrap() = Some((id, path));
+        let before = peer.uploads.load(Ordering::SeqCst);
+        let report = if saved {
+            assert!(retained.is_some());
+            run(&args, &peer, &mut store, &key, &protected, retained).await
+        } else {
+            run_direct(&args, &peer, &mut store, &key, &protected, async {
+                Ok(None)
+            })
+            .await
+        };
+        assert_eq!(peer.uploads.load(Ordering::SeqCst), before + 1);
+        assert!(stored_head(&args, &peer).await.is_none());
+
+        assert_lost_object_retry(&report, &args, &message, kind, code.into());
+    }
+}
+
+/// Checks the terminal retry and JSON diagnostic for a lost object.
+#[track_caller]
+fn assert_lost_object_retry(
+    report: &InvocationReport,
+    args: &PublishArgs,
+    message: &str,
+    kind: &str,
+    code: std::process::ExitCode,
+) {
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    assert_eq!(report.render(false, &mut out, &mut err), code);
+    assert!(out.is_empty());
+    let shown = String::from_utf8(err).unwrap();
+    assert_eq!(
+        shown.lines().next().unwrap(),
+        format!("gran publish: {kind}: {message}")
+    );
+    let command = if matches!(args.selection, Selection::Recover(_)) {
+        shown.lines().find(|line| line.contains(" --recover "))
+    } else {
+        shown.lines().last()
+    }
+    .unwrap()
+    .trim();
+    assert!(command.starts_with("gran publish "), "{shown}");
+    let retry = parse_words(&shell_command_args(command, "publish")).unwrap();
+    assert_eq!(retry.selection, args.selection);
+    assert_eq!(retry.source, args.source);
+    assert_eq!(retry.store_dir, args.store_dir);
+    assert_eq!(retry.volume, args.volume);
+    assert_eq!(retry.mode, args.mode);
+    assert_publish_connection(&retry, args);
+
+    let mut err = Vec::new();
+    assert_eq!(report.render(true, &mut out, &mut err), code);
+    assert!(err.is_empty());
+    let output = String::from_utf8(out).unwrap();
+    assert!(
+        output.contains(&format!("\"diagnostic\":\"{message}\"")),
+        "{output}"
+    );
+    assert!(
+        output.contains(&format!("\"outcome\":\"{kind}\"")),
+        "{output}"
+    );
+    assert!(output.ends_with('\n'));
+}
+
 /// A volume that lost its versions cannot take the saved publication, so the
 /// message does not offer to continue it.
 #[test]
@@ -563,7 +703,7 @@ fn direct_error_categories_use_typed_variants() {
         ),
     ] {
         let mut report = InvocationReport::new(None);
-        direct_error(&mut report, &error, true);
+        direct_error(&mut report, &args(Path::new("/unit")), &error, true);
         assert_eq!(report.outcome, expected);
         assert_eq!(report.uncertain, uncertain);
         assert!(!report.json().contains("TEST_SENTINEL"));
@@ -577,6 +717,7 @@ fn a_failed_remote_call_is_a_backend_error_naming_the_call() {
     let mut report = InvocationReport::new(None);
     direct_error(
         &mut report,
+        &args(Path::new("/unit")),
         &PublishError::Remote(RootStoreError::UnexpectedStatus {
             operation: "PUT bin",
             status: 500,
@@ -683,6 +824,12 @@ fn every_publish_error_variant_has_its_own_classified_text() {
             "the put failed (precondition) and the settling probe found nothing",
         ),
         (
+            PublishError::LocalObjectChanged { id },
+            Outcome::LocalError,
+            "is gone from the local store or damaged. This run published no version, but may \
+             have stored some data. Restore the object before the next try",
+        ),
+        (
             PublishError::ProbeUnresolved {
                 put_error: RootStoreError::Precondition,
                 probe_error: RootStoreError::NotFound,
@@ -692,7 +839,7 @@ fn every_publish_error_variant_has_its_own_classified_text() {
         ),
     ] {
         let mut report = InvocationReport::new(None);
-        direct_error(&mut report, &error, false);
+        direct_error(&mut report, &args(Path::new("/unit")), &error, false);
         let text = report.diagnostic.clone().unwrap();
         assert_eq!(report.outcome, outcome, "{error:?}: {text}");
         assert!(

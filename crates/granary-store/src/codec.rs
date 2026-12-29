@@ -209,6 +209,27 @@ impl GrainCodec {
         })
     }
 
+    /// The longest frame that [`GrainCodec::compress_grain`] makes from a
+    /// grain of `len` bytes.
+    ///
+    /// # Errors
+    /// [`CodecError::EmptyGrain`] / [`CodecError::GrainTooLarge`] for a
+    /// length that `compress_grain` refuses.
+    pub fn max_frame_len(len: usize) -> Result<usize, CodecError> {
+        Self::check_len(len)?;
+        Ok(FRAME_HEADER_LEN + zstd::zstd_safe::compress_bound(len))
+    }
+
+    const fn check_len(len: usize) -> Result<(), CodecError> {
+        if len == 0 {
+            return Err(CodecError::EmptyGrain);
+        }
+        if len > GRAIN_UNPACKED_MAX as usize {
+            return Err(CodecError::GrainTooLarge { len });
+        }
+        Ok(())
+    }
+
     /// Compress one grain into a complete v1 frame (header + zstd
     /// payload), ready for `granary_core::binfmt::encode_bin`.
     ///
@@ -217,12 +238,7 @@ impl GrainCodec {
     /// illegal input (the encoder refuses what readers reject);
     /// [`CodecError::Zstd`] on compression failure.
     pub fn compress_grain(&mut self, grain: &[u8]) -> Result<Vec<u8>, CodecError> {
-        if grain.is_empty() {
-            return Err(CodecError::EmptyGrain);
-        }
-        if grain.len() > GRAIN_UNPACKED_MAX as usize {
-            return Err(CodecError::GrainTooLarge { len: grain.len() });
-        }
+        Self::check_len(grain.len())?;
         #[expect(
             clippy::cast_possible_truncation,
             reason = "len <= GRAIN_UNPACKED_MAX (8 MiB) checked above"

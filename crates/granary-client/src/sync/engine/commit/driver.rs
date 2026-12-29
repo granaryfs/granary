@@ -16,7 +16,7 @@ use crate::{
     PublicationResult, PublicationStoreError, PublicationStoreErrorKind, PublishResponse,
     RecoveryDelay, RecoveryError, RecoveryIntent, RecoveryParts, ServiceReason,
     http_store::seam_deadline,
-    publish::uploads::{UploadAccess, UploadContext, Uploads},
+    publish::uploads::{UploadAccess, UploadContext, UploadMode, Uploads},
     recovery::{
         CommitAttemptBudget, DISPATCH_ATTEMPTS, MAX_UNAVAILABLE_EXEMPTIONS, backed_exemptions,
     },
@@ -1188,8 +1188,11 @@ where
                         .is_some_and(|repair| repair.budget.used()),
                 };
                 let mut closed = std::pin::pin!(worker.closed());
-                let mut accept =
-                    std::pin::pin!(input.accept(engine.remote.as_ref(), &content, uploads));
+                let mut accept = std::pin::pin!(input.accept(
+                    engine.remote.as_ref(),
+                    &content,
+                    UploadMode::KeepAll(uploads)
+                ));
                 std::future::poll_fn(|cx| {
                     if closed.as_mut().poll(cx).is_ready() {
                         return std::task::Poll::Ready(Err(stopped()));

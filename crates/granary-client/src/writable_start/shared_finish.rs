@@ -1133,7 +1133,9 @@ where
             {
                 true
             }
-            crate::SelectedPublication::Driven(result) if settle_prepared => {
+            crate::SelectedPublication::Driven(result)
+                if settle_prepared || result.lost_object.is_some() =>
+            {
                 return Err(result.unresolved_error().into());
             }
             crate::SelectedPublication::Stale | crate::SelectedPublication::Driven(_) => false,

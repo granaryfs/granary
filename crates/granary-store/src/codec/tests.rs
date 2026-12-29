@@ -486,4 +486,37 @@ fn silent_corruption_is_the_callers_problem_by_contract() {
     );
 }
 
+#[test]
+fn no_frame_is_longer_than_max_frame_len() {
+    let mut c = codec();
+    for len in [
+        1,
+        100,
+        127_000,
+        128 * 1024,
+        3_000_000,
+        GRAIN_UNPACKED_MAX as usize,
+    ] {
+        let frame = c
+            .compress_grain(&testkit::fill(len as u64, len))
+            .unwrap_or_else(|e| panic!("{e}"));
+        let max = GrainCodec::max_frame_len(len).unwrap_or_else(|e| panic!("{e}"));
+        assert!(frame.len() > len, "random data grows");
+        assert!(frame.len() <= max, "{len}: {} > {max}", frame.len());
+    }
+    assert_eq!(
+        GrainCodec::max_frame_len(GRAIN_UNPACKED_MAX as usize).ok(),
+        Some(granary_core::binfmt::FRAME_COMP_MAX as usize)
+    );
+    assert!(matches!(
+        GrainCodec::max_frame_len(0),
+        Err(CodecError::EmptyGrain)
+    ));
+    let len = GRAIN_UNPACKED_MAX as usize + 1;
+    assert!(matches!(
+        GrainCodec::max_frame_len(len),
+        Err(CodecError::GrainTooLarge { len: refused }) if refused == len
+    ));
+}
+
 mod recompress;

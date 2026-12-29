@@ -174,6 +174,9 @@ impl std::fmt::Display for CoordinationError {
                 }
                 Ok(())
             }
+            Self::Recovery(crate::RecoveryError::Preparation(
+                error @ crate::PublishError::LocalObjectChanged { .. },
+            )) => error.fmt(f),
             Self::Recovery(e) => e.fmt(f),
             Self::Refused(reason) => write!(f, "intent refused: {reason}"),
             Self::RefusalReportsPending { .. } => {

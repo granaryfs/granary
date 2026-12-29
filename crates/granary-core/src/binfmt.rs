@@ -44,6 +44,8 @@
 //! blake3 verification against its grain id — never the zstd return
 //! status (zstd passes ~99% of corruptions silently).
 
+use std::borrow::Borrow;
+
 use crate::encoding::{self, Cursor, DecodeError, ObjectType};
 use crate::hash::{GRAIN_ID_BINARY_LEN, GrainId};
 use crate::manifest::GRAIN_UNPACKED_MAX;
@@ -344,7 +346,7 @@ fn check_frame(index: usize, frame: &[u8]) -> Result<(), EncodeBinError> {
 ///
 /// # Errors
 /// [`EncodeBinError`] naming the violated canonical-form rule.
-pub fn encode_bin(frames: &[PackedFrame]) -> Result<Vec<u8>, EncodeBinError> {
+pub fn encode_bin(frames: &[impl Borrow<PackedFrame>]) -> Result<Vec<u8>, EncodeBinError> {
     if frames.is_empty() {
         return Err(EncodeBinError::Empty);
     }
@@ -355,7 +357,7 @@ pub fn encode_bin(frames: &[PackedFrame]) -> Result<Vec<u8>, EncodeBinError> {
     }
     let mut seen = std::collections::BTreeSet::new();
     let mut total = BIN_FIXED_HEADER_LEN as u64 + frames.len() as u64 * BIN_INDEX_ENTRY_LEN as u64;
-    for (i, f) in frames.iter().enumerate() {
+    for (i, f) in frames.iter().map(Borrow::borrow).enumerate() {
         check_frame(i, &f.frame)?;
         if !seen.insert(f.id) {
             return Err(EncodeBinError::DuplicateGrain { id: f.id });
@@ -374,7 +376,7 @@ pub fn encode_bin(frames: &[PackedFrame]) -> Result<Vec<u8>, EncodeBinError> {
     )]
     out.extend_from_slice(&(frames.len() as u32).to_be_bytes());
     let mut offset = (BIN_FIXED_HEADER_LEN + frames.len() * BIN_INDEX_ENTRY_LEN) as u64;
-    for f in frames {
+    for f in frames.iter().map(Borrow::borrow) {
         out.extend_from_slice(&f.id.to_bytes());
         out.extend_from_slice(&offset.to_be_bytes());
         #[expect(
@@ -384,7 +386,7 @@ pub fn encode_bin(frames: &[PackedFrame]) -> Result<Vec<u8>, EncodeBinError> {
         out.extend_from_slice(&(f.frame.len() as u32).to_be_bytes());
         offset += f.frame.len() as u64;
     }
-    for f in frames {
+    for f in frames.iter().map(Borrow::borrow) {
         out.extend_from_slice(&f.frame);
     }
     Ok(out)
@@ -581,6 +583,75 @@ pub fn plan_retry_bins(
     plan_bins_with_retry_rule(frames, true)
 }
 
+/// The bin that is being filled, by the rules of [`plan_bins`].
+///
+/// A caller that packs one bin at a time asks [`OpenBin::fits`] before each
+/// frame, and starts a new `OpenBin` when the answer is no.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OpenBin {
+    frames: u32,
+    packed: u64,
+    unpacked: u64,
+}
+
+impl OpenBin {
+    /// Whether a frame with this unpacked length goes into this bin.
+    ///
+    /// The compressed length is not needed: a bin takes the frame that
+    /// carries it over [`BIN_TARGET_BYTES`].
+    #[must_use]
+    pub const fn fits(&self, unpacked_len: u64) -> bool {
+        // An empty bin takes any frame, so no plan has an empty bin.
+        self.frames == 0
+            || !self.is_full()
+                && self.unpacked.saturating_add(unpacked_len) <= BIN_UNPACKED_TARGET_BYTES
+    }
+
+    /// Whether no further frame goes into this bin, whatever its length.
+    #[must_use]
+    pub const fn is_full(&self) -> bool {
+        self.frames >= MAX_GRAINS_PER_BIN || self.packed >= BIN_TARGET_BYTES
+    }
+
+    /// Counts a frame that goes into this bin.
+    pub const fn add(&mut self, frame: FramePlan) {
+        self.frames = self.frames.saturating_add(1);
+        self.packed = self.packed.saturating_add(frame.comp_len as u64);
+        self.unpacked = self.unpacked.saturating_add(frame.unpacked_len as u64);
+    }
+}
+
+/// The most bins that [`plan_bins`] makes from `frames` frames, none with an
+/// unpacked length above [`GRAIN_UNPACKED_MAX`]. Their compressed lengths add
+/// up to `packed` or less, and their unpacked lengths to `unpacked`.
+///
+/// Every bin but the last is full for one of the reasons of
+/// [`OpenBin::fits`], and the bins share no frame:
+///
+/// - A bin that is full by its compressed length holds
+///   [`BIN_TARGET_BYTES`] or more, so there are `packed / BIN_TARGET_BYTES`
+///   of them or fewer.
+/// - A bin that is full by its number of frames holds
+///   [`MAX_GRAINS_PER_BIN`], so there are `frames / MAX_GRAINS_PER_BIN` or
+///   fewer.
+/// - A bin that is full by its unpacked length would pass
+///   [`BIN_UNPACKED_TARGET_BYTES`] with the next frame. That frame has
+///   [`GRAIN_UNPACKED_MAX`] or less, so the bin holds more than the
+///   difference.
+///
+/// The last bin adds one. A bin that is full for several reasons counts more
+/// than once here, which only makes the result larger. No bin is empty, so
+/// there are never more bins than frames.
+#[must_use]
+pub const fn max_planned_bins(frames: u64, packed: u64, unpacked: u64) -> u64 {
+    let least_unpacked = BIN_UNPACKED_TARGET_BYTES - GRAIN_UNPACKED_MAX as u64 + 1;
+    let bins = (packed / BIN_TARGET_BYTES)
+        .saturating_add(frames / MAX_GRAINS_PER_BIN as u64)
+        .saturating_add(unpacked / least_unpacked)
+        .saturating_add(1);
+    if bins < frames { bins } else { frames }
+}
+
 /// Splits frames using the size rule for the selected packing target.
 fn plan_bins_with_retry_rule(
     frames: &[FramePlan],
@@ -588,9 +659,10 @@ fn plan_bins_with_retry_rule(
 ) -> Result<Vec<std::ops::Range<usize>>, EncodeBinError> {
     let mut plans = Vec::new();
     let mut start = 0usize;
-    let mut bytes: u64 = 0;
-    let mut unpacked: u64 = 0;
-    for (i, frame) in frames.iter().enumerate() {
+    let mut bin = OpenBin::default();
+    // What the open bin holds of the retry target.
+    let mut retry_bytes: u64 = 0;
+    for (i, &frame) in frames.iter().enumerate() {
         let len = frame.comp_len;
         // Mirrors `check_frame` exactly: a length that could not possibly
         // hold a frame header is Truncated, not a fabricated CapExceeded
@@ -612,34 +684,19 @@ fn plan_bins_with_retry_rule(
                 },
             });
         }
-        // If the compressed frame and its index row exceed the retry target,
-        // the count guard lets it start a bin. The next frame starts another.
-        let count = i - start;
-        // The look-ahead term: what this bin WOULD declare with this
-        // frame in it. `saturating_add` and not a bare `+` — the sum is
-        // bounded by the target plus one maximal grain on every path
-        // that reaches here, so the saturation is unreachable, and the
-        // direction it fails in is the safe one: a saturated total is
-        // over the target and closes the bin.
-        let would_declare = unpacked.saturating_add(u64::from(frame.unpacked_len));
-        let frame_bytes = u64::from(len) + if retry { BIN_INDEX_ENTRY_LEN as u64 } else { 0 };
-        let packed_limit = if retry {
-            bytes.saturating_add(frame_bytes) > BIN_RETRY_TARGET_BYTES
-        } else {
-            bytes >= BIN_TARGET_BYTES
-        };
-        if count > 0
-            && (count >= MAX_GRAINS_PER_BIN as usize
-                || packed_limit
-                || would_declare > BIN_UNPACKED_TARGET_BYTES)
-        {
+        // A frame can exceed the retry target on its own. The start guard
+        // gives it a bin to itself without emitting an empty range first.
+        let entry_bytes = u64::from(len) + BIN_INDEX_ENTRY_LEN as u64;
+        let over_retry_target =
+            retry && i > start && retry_bytes.saturating_add(entry_bytes) > BIN_RETRY_TARGET_BYTES;
+        if over_retry_target || !bin.fits(u64::from(frame.unpacked_len)) {
             plans.push(start..i);
             start = i;
-            bytes = 0;
-            unpacked = 0;
+            bin = OpenBin::default();
+            retry_bytes = 0;
         }
-        bytes = bytes.saturating_add(frame_bytes);
-        unpacked = unpacked.saturating_add(u64::from(frame.unpacked_len));
+        bin.add(frame);
+        retry_bytes = retry_bytes.saturating_add(entry_bytes);
     }
     if start < frames.len() {
         plans.push(start..frames.len());

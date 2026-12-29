@@ -71,16 +71,14 @@ const OTHER_SEED: u64 = 0;
 /// A seed in the DEFERRED half of the runner's seed space
 /// ([`granary_sim::scenario::DEFERRED_SEEDS`] set): node 0's `put_root`
 /// is held and released later, at a point derived from the seed.
-/// Measured to release it as LANDED — the held write reaches the store
-/// before node 1's `put_root`, which is then refused.
-const DEFERRED_SEED: u64 = (1 << 63) | 3;
+/// After two later store operations, the release claims sequence 1 before
+/// node 1's `put_root`, which is then refused.
+const DEFERRED_SEED: u64 = (1 << 63) | 2;
 
-/// A deferred seed measured to release its held write as REFUSED: node 1
-/// claims the seq first, and the late write finds it taken. Pinned
-/// beside [`DEFERRED_SEED`] so both fates of a held write are replayed
-/// across a process boundary, not only the one that lands — and at a
-/// different release point (`9 % 4 = 1` later operations against
-/// `3 % 4 = 3`), so the pair varies the release as well as the schedule.
+/// A deferred seed where node 1 claims sequence 1 before the held write
+/// is released and refused. With [`DEFERRED_SEED`], this covers both
+/// fates across a process boundary. The seeds also vary the release
+/// point (`9 % 4 = 1` later operation and `2 % 4 = 2` later operations).
 const DEFERRED_REFUSED_SEED: u64 = (1 << 63) | 9;
 
 /// Spawn the runner and collect its whole output.
@@ -905,43 +903,43 @@ fn digest(artifact: &str) -> String {
 const PINNED_DIGESTS: &[(u64, &str)] = &[
     (
         0,
-        "091ebad2fd9305d27052a25b15ef3e0ad7ff42dafed7b9f5aa8a485b282cf25b",
+        "c27e3c1a66688b41a1ded5cd2c2f01b4eb985f4c609976e0c798825fac8892c8",
     ),
     (
         3,
-        "29832ec47ba11d4ae3ec98bcf3d59384a20dead40aa5170adebc4943df1eacb9",
+        "e0f318c4c0f2ae8bb5cfcbe57ee3f0a7a9cc06f7bce70fc2107529dcfe6a4d85",
     ),
     (
         9,
-        "3e2eacb1ffa456410d3c2755d50c0fca38f43d7c061ce056a1bdf921027e7ea7",
+        "b4947cc00794c0c39bfd722eacd0a248a0a231de4e29c410071aaa9d8ec7c7f7",
     ),
     (
         17,
-        "1a5d7e2953a8a60d8cb1861ae2e578eabba605e48fa6a5b4caf87e0baabe2ed8",
+        "65471fbe8e5808626944c80b43f4975a27e7c933d0ef9be5657096d0668dffac",
     ),
     (
         1_000_003,
-        "c22fde3b3a8da3a2b4a5330f9167f4bea3d42cd0c2d1f03931230cc710a3c75e",
+        "9bb6aa1059752777cd8b502173fc0c2280dee8c858a8734c9a3eca5beba47e5d",
     ),
     (
         (1 << 40) + 17,
-        "485c0cefb4484681bfb93784d82eb628fe17c2081c1b4a955afa5f7252b6b462",
+        "a70a576aed248f265b1f182a576019f006ab60586376bc628212017a2bc04d45",
     ),
     (
         DEFERRED | 3,
-        "976a4fe78ff1f7befa8fbb6c2d99575b2b90bc25bd69f0b5b0395ad0ec05d1fa",
+        "7506f4e69e6bff7000778eba9977799c56931d65ce77544d85303d03db21fcef",
     ),
     (
         DEFERRED | 9,
-        "f1795571fe94cc8ddd5c1129530d26b4c9f152ef384b6f60b026b0093619d19a",
+        "1c4781f2241022ddb929ef49a148d0f6ae763e2d7f29c1db3f6843e4c7d8ea97",
     ),
     (
         DEFERRED + 1001,
-        "f7d21d902c96f3fa520b4ae623dfe13d0e53b8248877f87b0461faf35bf6e983",
+        "c2636e48e318c085805c5b19c9564a32f84bd4410976025cafe6d29f77f857cf",
     ),
     (
         DEFERRED | ((1 << 40) + 17),
-        "b05a3f641771e22533cda73e785ca9e12c5549720b660a4c59efa0baae383c20",
+        "72a41d892c9202fa916f83282aac2f3a21873f78e68a21cbee50cbd9186de95d",
     ),
 ];
 

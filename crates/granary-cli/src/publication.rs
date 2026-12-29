@@ -1164,7 +1164,7 @@ async fn read_head_before_source(
                 args.next_source_command(&[], &add)
             ));
         }
-        HeadReadError::Read(error) => direct_error(report, &error, false),
+        HeadReadError::Read(error) => direct_error(report, args, &error, false),
     })
 }
 fn fresh_source_checks(args: &PublishArgs) -> Result<(), String> {
@@ -1454,6 +1454,11 @@ fn report_upload_retry_exhausted(
             elapsed.as_secs_f64()
         ),
     );
+    report_publication_retry(args, report);
+}
+
+/// Shows how to retry the source command or continue a retained publication.
+fn report_publication_retry(args: &PublishArgs, report: &mut InvocationReport) {
     let command = if report.retention == Retention::Live
         && let Some(id) = report.publication_id
     {
@@ -1476,13 +1481,16 @@ fn apply_result(args: &PublishArgs, report: &mut InvocationReport, result: Publi
     report.retention = Retention::Live;
     report.uncertain = result.uncertain;
     report.response = result.response.as_ref().map(Identification::response);
-    report.diagnostic = result.diagnostic.map(|message| match message.as_str() {
+    let lost = result
+        .lost_object
+        .map(|id| PublishError::LocalObjectChanged { id }.to_string());
+    report.diagnostic = lost.or_else(|| result.diagnostic.map(|message| match message.as_str() {
         "candidate capacity exhausted" | "probe unresolved" | "probe interrupted; explicit recovery required"
         | "probe unresolved; explicit recovery required" | "loaded rebase; explicit recovery required"
         | "unresolved retired candidate is not at target" | "stale retry release was not proven"
         | "open entry under foreign occupancy: possible wedge, repaired out of band" => message,
         _ => "publication work stopped; inspect checked response and explicitly recover retained content".into(),
-    });
+    }));
     report.outcome = match result.outcome {
         PublicationOutcome::Landed(done) => {
             report.completion = Some(Winner::authority(&done));
@@ -1520,7 +1528,7 @@ fn recovery_error(report: &mut InvocationReport, args: &PublishArgs, error: &Rec
                 report.uncertain = true;
             }
         }
-        RecoveryError::Preparation(e) => direct_error(report, e, false),
+        RecoveryError::Preparation(e) => direct_error(report, args, e, false),
         RecoveryError::RemoteIntegrity(rule) => report.fail(
             Outcome::BackendError,
             format!("remote publication history failed verification: {rule}"),
@@ -1760,7 +1768,7 @@ fn harvest_source(
     report: &mut InvocationReport,
 ) -> Result<HarvestedSource, ()> {
     harvest_source_directory(&args.source, store, protected)
-        .map_err(|error| direct_error(report, &PublishError::Harvest(error), false))
+        .map_err(|error| direct_error(report, args, &PublishError::Harvest(error), false))
 }
 
 /// Routes a server publication and keeps its checked parent through any fallback.
@@ -2520,7 +2528,7 @@ async fn direct<T: RootStore + BinStore, S: HeadRead>(
     {
         Ok(p) => p,
         Err(e) => {
-            direct_error(report, &e, false);
+            direct_error(report, args, &e, false);
             return;
         }
     };
@@ -2539,7 +2547,7 @@ async fn direct<T: RootStore + BinStore, S: HeadRead>(
             summary,
         ),
         Err(error) => {
-            direct_error(report, &error, true);
+            direct_error(report, args, &error, true);
             if let PublishError::LostRace { attempted, .. } = error {
                 report_lost_race(args, remote, signer, report, attempted).await;
             }
@@ -2614,8 +2622,13 @@ async fn report_lost_race<T: RootStore>(
             Some("Check the endpoint and signing key before publishing again.".into());
     }
 }
-/// Classifies a direct publication error and records any landing uncertainty.
-fn direct_error(report: &mut InvocationReport, error: &PublishError, commit_started: bool) {
+/// Classifies a direct publication error and reports uncertainty or a lost-object retry.
+fn direct_error(
+    report: &mut InvocationReport,
+    args: &PublishArgs,
+    error: &PublishError,
+    commit_started: bool,
+) {
     // Every variant is classified here and no arm is a wildcard: a new
     // `PublishError` variant must choose its outcome and its text.
     let (outcome, text): (Outcome, String) = match error {
@@ -2679,6 +2692,7 @@ fn direct_error(report: &mut InvocationReport, error: &PublishError, commit_star
         | PublishError::EncodeSheaf(_)
         | PublishError::EncodeRoot(_)
         | PublishError::MissingObject { .. }
+        | PublishError::LocalObjectChanged { .. }
         | PublishError::RootTooLarge { .. }
         | PublishError::MetadataBudgetExceeded { .. }
         | PublishError::FrameTooLong { .. }
@@ -2705,6 +2719,9 @@ fn direct_error(report: &mut InvocationReport, error: &PublishError, commit_star
         );
     if report.uncertain {
         report.remedy("read the newest version back before you publish again");
+    }
+    if matches!(error, PublishError::LocalObjectChanged { .. }) {
+        report_publication_retry(args, report);
     }
 }
 /// A remote-integrity failure: the remote state read back is not what a

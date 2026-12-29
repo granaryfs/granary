@@ -12,7 +12,9 @@ use crate::publish::{AcceptedManifest, Policy, RemoteState, accept_from_state};
 use crate::verified_grains::VerifiedGrains;
 use granary_core::manifest::{self, DirEntry, EntryKind, FileGrains, GrainRef, Name};
 use granary_core::root::VolumeName;
+use granary_core::rootstore::RootStoreError;
 use granary_core::testkit::fill;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -180,7 +182,7 @@ fn stable_uploads(rate: usize) {
                     stamp(),
                     Policy::default(),
                     RemoteState::empty(),
-                    tracked(&access),
+                    UploadMode::KeepAll(tracked(&access)),
                 ),
             )
             .await;
@@ -549,50 +551,34 @@ fn capacity_replans_small_or_remembered_bins_with_the_normal_target() {
 
 #[test]
 fn generic_upload_uses_the_first_ordinal_and_keeps_its_puts_at_capacity() {
-    with_link(async |remote, state| {
-        let (ids, objects) = objects([vec![1], vec![2]]);
-        let source = VerifiedGrains::new(&objects);
-        let first = upload_bins(
-            &remote,
-            &source,
-            &ids[..1],
-            &[],
-            UploadContext::default(),
-            |_| Ok(()),
-        )
-        .await
-        .unwrap();
-        let base = vec![first.bins[0]; BIN_TABLE_MAX_BINS as usize];
-        let reused = upload_bins(
-            &remote,
-            &source,
-            &ids[..1],
-            &base,
-            UploadContext::default(),
-            |_| Ok(()),
-        )
-        .await
-        .unwrap();
-        assert_eq!(reused.entries, first.entries);
-        assert_eq!(reused.bins, base);
-        let added = upload_bins(
-            &remote,
-            &source,
-            &ids[1..],
-            &base,
-            UploadContext::default(),
-            |_| Ok(()),
-        )
-        .await;
-        let state = state.lock().unwrap();
-        let puts = &state.bin_puts.as_ref().unwrap().attempts;
-        assert_eq!(puts.len(), 2, "the overflowing bin reached storage");
-        assert!(
-            matches!(added, Err(PublishError::EncodeBinmap(EncodeBinmapError::TooManyBins { count }))
-            if count == BIN_TABLE_MAX_BINS as usize + 1)
-        );
-        assert_eq!(puts[1].stored, Some(false));
-    });
+    for bin_by_bin in [false, true] {
+        with_link(async |remote, state| {
+            let (ids, objects) = objects([vec![1], vec![2]]);
+            let source = VerifiedGrains::new(&objects);
+            let upload = async |ids: &[GrainId], base: &[Digest]| {
+                let mode = if bin_by_bin {
+                    UploadMode::BinByBin
+                } else {
+                    UploadMode::KeepAll(UploadContext::default())
+                };
+                mode.upload(&remote, &source, ids, base, |_| Ok(())).await
+            };
+            let first = upload(&ids[..1], &[]).await.unwrap();
+            let base = vec![first.bins[0]; BIN_TABLE_MAX_BINS as usize];
+            let reused = upload(&ids[..1], &base).await.unwrap();
+            assert_eq!(reused.entries, first.entries);
+            assert_eq!(reused.bins, base);
+            let added = upload(&ids[1..], &base).await;
+            let state = state.lock().unwrap();
+            let puts = &state.bin_puts.as_ref().unwrap().attempts;
+            assert_eq!(puts.len(), 2, "the overflowing bin reached storage");
+            assert!(
+                matches!(added, Err(PublishError::EncodeBinmap(EncodeBinmapError::TooManyBins { count }))
+                if count == BIN_TABLE_MAX_BINS as usize + 1)
+            );
+            assert_eq!(puts[1].stored, Some(false));
+        });
+    }
 }
 
 #[test]
@@ -831,7 +817,7 @@ fn an_oversized_inline_file_grain_has_a_bin_to_itself() {
                 stamp(),
                 Policy::default(),
                 RemoteState::empty(),
-                tracked(&access),
+                UploadMode::KeepAll(tracked(&access)),
             ),
         )
         .await
@@ -887,7 +873,7 @@ fn uncut_tracked_and_generic_preparation_match_bins_and_metadata() {
                     stamp(),
                     Policy::default(),
                     RemoteState::empty(),
-                    tracked(&access),
+                    UploadMode::KeepAll(tracked(&access)),
                 )
                 .await
                 .unwrap()
@@ -959,4 +945,294 @@ fn thousands_of_selected_frames_can_exhaust_a_link_deadline() {
         assert_eq!(puts[0].pieces, ids);
         assert_eq!(puts[1].pieces, ids);
     });
+}
+
+/// What happened, with the number of compressed objects in memory.
+#[derive(Debug, PartialEq, Eq)]
+enum Event {
+    /// The object with this number was read.
+    Read(u64, usize),
+    /// The upload of a bin was awaited.
+    Put(usize),
+}
+
+/// Makes test objects on request and keeps uploaded bins.
+struct Pieces {
+    /// Progress of the competing task, sampled by presence checks and reads.
+    turns: Arc<AtomicU64>,
+    presence_turns: Mutex<Vec<u64>>,
+    turns_seen: Mutex<Vec<u64>>,
+    make: fn(u64) -> Vec<u8>,
+    numbers: BTreeMap<GrainId, u64>,
+    events: Mutex<Vec<Event>>,
+    bins: Mutex<BTreeMap<Digest, Vec<u8>>>,
+}
+
+const PIECE: usize = 8 * 1024 * 1024;
+
+impl Pieces {
+    fn new(make: fn(u64) -> Vec<u8>, count: u64) -> (Vec<GrainId>, Self) {
+        let ids: Vec<_> = (0..count).map(|n| GrainId::of(&make(n))).collect();
+        let pieces = Self {
+            turns: Arc::default(),
+            presence_turns: Mutex::default(),
+            turns_seen: Mutex::default(),
+            make,
+            numbers: ids.iter().copied().zip(0..).collect(),
+            events: Mutex::default(),
+            bins: Mutex::default(),
+        };
+        (ids, pieces)
+    }
+
+    fn take_events(&self) -> Vec<Event> {
+        std::mem::take(&mut self.events.lock().unwrap())
+    }
+}
+
+impl GrainSource for Pieces {
+    fn get(&self, id: &GrainId) -> Result<Vec<u8>, GrainSourceError> {
+        let number = self.numbers[id];
+        self.events
+            .lock()
+            .unwrap()
+            .push(Event::Read(number, kept::count()));
+        self.turns_seen
+            .lock()
+            .unwrap()
+            .push(self.turns.load(Ordering::Relaxed));
+        Ok((self.make)(number))
+    }
+    fn has(&self, id: &GrainId) -> bool {
+        self.presence_turns
+            .lock()
+            .unwrap()
+            .push(self.turns.load(Ordering::Relaxed));
+        self.numbers.contains_key(id)
+    }
+}
+
+impl BinStore for Pieces {
+    /// Records the PUT's turn before suspending to sample frame retention.
+    async fn put_bin(&self, digest: &Digest, bytes: Vec<u8>) -> Result<bool, RootStoreError> {
+        self.turns_seen
+            .lock()
+            .unwrap()
+            .push(self.turns.load(Ordering::Relaxed));
+        // The caller waits here, so this counts what it keeps meanwhile.
+        tokio::task::yield_now().await;
+        self.events.lock().unwrap().push(Event::Put(kept::count()));
+        Ok(self.bins.lock().unwrap().insert(*digest, bytes).is_none())
+    }
+    async fn put_meta(&self, _: &str, _: &GrainId, _: Vec<u8>) -> Result<bool, RootStoreError> {
+        panic!("only bins are uploaded")
+    }
+    async fn get_meta(&self, _: &str, _: &GrainId) -> Result<Vec<u8>, RootStoreError> {
+        panic!("only bins are uploaded")
+    }
+    async fn get_bin_range(&self, _: &Digest, _: u64, _: u32) -> Result<Vec<u8>, RootStoreError> {
+        panic!("only bins are uploaded")
+    }
+}
+
+/// Test instrumentation can release a counted frame on another thread.
+#[test]
+fn compressed_frame_can_drop_on_another_thread() {
+    let _scope = kept::Scope::new();
+    let bytes = b"frame";
+    let (frame, _) =
+        pack_frame(&mut GrainCodec::new().unwrap(), GrainId::of(bytes), bytes).unwrap();
+    assert_eq!(kept::count(), 1);
+    std::thread::spawn(move || drop(frame)).join().unwrap();
+    assert_eq!(kept::count(), 0);
+}
+
+/// Counts and packs one bin's compressed frames at a time, with no frames
+/// remaining while a bin upload is awaited.
+#[tokio::test]
+async fn bin_by_bin_keeps_the_compressed_objects_of_one_bin() {
+    let _scope = kept::Scope::new();
+    let (ids, pieces) = Pieces::new(
+        |n| {
+            if n < 17 {
+                fill(n + 1, PIECE)
+            } else {
+                vec![n.to_le_bytes()[0]; PIECE]
+            }
+        },
+        24,
+    );
+    let checks = Mutex::new(Vec::new());
+    let uploaded = upload_bin_by_bin(&pieces, &pieces, &ids, &[], |count| {
+        checks.lock().unwrap().push(count);
+        if count > 3 {
+            return Err(PublishError::MetadataBudgetExceeded {
+                attempted: count as u64,
+            });
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        checks.into_inner().unwrap().as_slice(),
+        [4..=usize::MAX, 3]
+    ));
+    // Eight random pieces fill a bin. The ninth is read after the upload.
+    let mut expected: Vec<_> = (0..24).map(|n| Event::Read(n, 0)).collect();
+    for uploading in [false, true] {
+        for bin in [0..8, 8..16, 16..24] {
+            let first = bin.start;
+            expected.extend(bin.map(|n| Event::Read(n, usize::try_from(n - first).unwrap())));
+            if uploading {
+                expected.push(Event::Put(0));
+            }
+        }
+    }
+    assert_eq!(pieces.take_events(), expected);
+    assert_eq!(kept::count(), 0);
+    assert_eq!((uploaded.planned, uploaded.stored), (3, 3));
+    assert_eq!(uploaded.novel_bytes, 24 * PIECE as u64);
+
+    let context = UploadContext::default();
+    let kept = upload_bins(&pieces, &pieces, &ids, &[], context, |_| Ok(()))
+        .await
+        .unwrap();
+    assert_eq!(
+        (kept.planned, kept.stored),
+        (3, 0),
+        "both make the same bins"
+    );
+    assert_eq!(kept.bins, uploaded.bins);
+    assert_eq!(kept.entries, uploaded.entries);
+}
+
+/// A competing task gets a turn within 64 presence checks and between object reads.
+#[tokio::test]
+async fn packing_leaves_turns_to_other_tasks() {
+    let (ids, pieces) = Pieces::new(|n| n.to_le_bytes().to_vec(), 257);
+    let turns = Arc::clone(&pieces.turns);
+    let (stop, mut stopped) = tokio::sync::oneshot::channel::<()>();
+    let competing = crate::SyncRuntime::spawn(&crate::TokioSyncRuntime, async move {
+        while matches!(
+            stopped.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ) {
+            turns.fetch_add(1, Ordering::Relaxed);
+            tokio::task::yield_now().await;
+        }
+    });
+    let calls = AtomicU64::new(0);
+    let exact_only = |bins| {
+        if calls.fetch_add(1, Ordering::Relaxed) == 0 {
+            return Err(PublishError::MetadataBudgetExceeded {
+                attempted: bins as u64,
+            });
+        }
+        Ok(())
+    };
+    let uploaded = upload_bin_by_bin(&pieces, &pieces, &ids, &[], exact_only).await;
+    drop(stop);
+    competing.await.unwrap();
+    assert_eq!(uploaded.unwrap().planned, 1);
+    let presence = pieces.presence_turns.lock().unwrap();
+    assert_eq!(presence.len(), ids.len());
+    for (index, checks) in presence.windows(65).enumerate() {
+        assert!(
+            checks[0] < checks[64],
+            "no turn in 64 presence checks starting at check {}",
+            index + 1
+        );
+    }
+    let seen = pieces.turns_seen.lock().unwrap();
+    // Three read passes and the final PUT, sampled before the PUT itself yields.
+    assert_eq!(seen.len(), 3 * ids.len() + 1);
+    for (index, pair) in seen.windows(2).enumerate() {
+        assert!(
+            pair[0] < pair[1],
+            "no turn after object {} in read pass {}",
+            index % ids.len() + 1,
+            index / ids.len() + 1
+        );
+    }
+}
+
+/// A batched presence check reports the first missing object in input order.
+#[tokio::test]
+async fn presence_scan_reports_the_first_missing_object() {
+    let (ids, mut pieces) = Pieces::new(|n| n.to_le_bytes().to_vec(), 257);
+    for id in [&ids[192], &ids[224]] {
+        pieces.numbers.remove(id);
+    }
+    let result = upload_bin_by_bin(&pieces, &pieces, &ids, &[], |_| Ok(())).await;
+    assert!(matches!(result, Err(PublishError::MissingObject { id }) if id == ids[192]));
+    assert!(pieces.take_events().is_empty());
+}
+
+/// Ten pieces of one repeated byte: before they are compressed, two bins could
+/// be needed, but one holds them.
+#[tokio::test]
+async fn only_the_exact_number_of_bins_refuses_a_publication() {
+    let (ids, pieces) = Pieces::new(|n| vec![n.to_le_bytes()[0]; PIECE], 10);
+    let asked = Mutex::new(Vec::new());
+    let accept_up_to = |most: usize| {
+        let asked = &asked;
+        move |bins: usize| {
+            asked.lock().unwrap().push(bins);
+            if bins <= most {
+                return Ok(());
+            }
+            Err(PublishError::MetadataBudgetExceeded {
+                attempted: bins as u64,
+            })
+        }
+    };
+
+    let error = upload_bin_by_bin(&pieces, &pieces, &ids, &[], accept_up_to(0))
+        .await
+        .err();
+    assert!(
+        matches!(
+            error,
+            Some(PublishError::MetadataBudgetExceeded { attempted: 1 })
+        ),
+        "{error:?}"
+    );
+    assert_eq!(std::mem::take(&mut *asked.lock().unwrap()), [2, 1]);
+    assert!(
+        !pieces
+            .take_events()
+            .iter()
+            .any(|event| matches!(event, Event::Put(_)))
+    );
+
+    // With one bin accepted, the bound is refused and the objects are
+    // compressed once more for the exact number. With two, the bound is enough.
+    for (most, expected, reads) in [(1, vec![2, 1], 30), (2, vec![2], 20)] {
+        let uploaded = upload_bin_by_bin(&pieces, &pieces, &ids, &[], accept_up_to(most))
+            .await
+            .unwrap();
+        assert_eq!(uploaded.planned, 1);
+        assert_eq!(std::mem::take(&mut *asked.lock().unwrap()), expected);
+        assert_eq!(pieces.take_events().len(), reads + 1);
+    }
+
+    // The readers accept the table as it is and no further bin. The planned
+    // bin is in the table already.
+    let packed = upload_bin_by_bin(&pieces, &pieces, &ids, &[], |_| Ok(()))
+        .await
+        .unwrap();
+    let uploaded = upload_bin_by_bin(&pieces, &pieces, &ids, &packed.bins, accept_up_to(1))
+        .await
+        .unwrap();
+    assert_eq!(uploaded.bins, packed.bins);
+    assert_eq!(std::mem::take(&mut *asked.lock().unwrap()), [3, 1]);
+
+    // The table of bins has one free place.
+    let mut base = crate::publish::full_bin_table();
+    base.truncate(BIN_TABLE_MAX_BINS as usize - 1);
+    let uploaded = upload_bin_by_bin(&pieces, &pieces, &ids, &base, |_| Ok(()))
+        .await
+        .unwrap();
+    assert_eq!(uploaded.bins.len(), BIN_TABLE_MAX_BINS as usize);
 }

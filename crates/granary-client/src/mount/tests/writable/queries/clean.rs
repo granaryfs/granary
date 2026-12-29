@@ -128,7 +128,9 @@ fn publish_clean_tree(
             stamp(),
             Policy::default(),
             crate::publish::RemoteState::empty(),
-            crate::publish::uploads::UploadContext::default(),
+            crate::publish::uploads::UploadMode::KeepAll(
+                crate::publish::uploads::UploadContext::default(),
+            ),
         ))
         .unwrap();
     let mut doc = accepted.doc;

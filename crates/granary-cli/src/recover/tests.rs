@@ -940,6 +940,48 @@ fn recovery_retry_output_probe() {
     }
 }
 
+/// A lost-object refusal names the object and ends with this call's retry.
+#[test]
+fn lost_object_recovery_prints_its_retry() {
+    let (success, stderr) = test_probe_stderr("recover::tests::lost_object_recovery_probe");
+    assert!(success, "{stderr}");
+    let id = granary_core::hash::GrainId::of(b"lost");
+    let message = format!(
+        "gran recover: object {id} is gone from the local store or damaged. This run published no \
+         version, but may have stored some data. Restore the object before the next try"
+    );
+    assert_eq!(stderr.lines().next(), Some(message.as_str()));
+    assert_eq!(
+        stderr.lines().last(),
+        Some(concat!(
+            "gran recover 'store' 'v' --writer '01010101010101010101010101010101' ",
+            "--endpoint 'https://authority' --pin 'sha256/q6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6s=' ",
+            "--key-seed 'seed' --credential-context 'operator'"
+        ))
+    );
+}
+
+/// Sends a typed lost-object reason through the standalone recovery renderer.
+#[test]
+fn lost_object_recovery_probe() {
+    let args = parse(&arguments(), &|_| None).unwrap();
+    let error = granary_client::RecoveryError::Preparation(
+        granary_client::PublishError::LocalObjectChanged {
+            id: granary_core::hash::GrainId::of(b"lost"),
+        },
+    );
+    assert_eq!(
+        invoke_result(
+            Err(RecoverRunError::Command(error.into())),
+            None,
+            LogPaths::Redacted,
+            &mut Vec::new(),
+            Some(&args),
+        ),
+        ExitCode::FAILURE
+    );
+}
+
 /// Exercises typed saved-evidence refusals with the actual recovery renderer.
 #[test]
 fn recovery_damaged_evidence_output_probe() {
