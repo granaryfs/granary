@@ -6,6 +6,7 @@
 use std::collections::BTreeSet;
 use std::env::VarError;
 use std::ffi::OsString;
+use std::fmt;
 use std::future::{Future, poll_fn};
 use std::iter::Peekable;
 use std::num::NonZeroU32;
@@ -53,6 +54,10 @@ Usage: cargo run --locked -p granary-store --example storage_times -- --prefix P
 Choose a scratch prefix reserved for this run. The check deletes its objects.
 Use an unversioned scratch bucket to avoid retaining historical versions and delete markers.
 Set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY, and AWS_SESSION_TOKEN when needed.
+
+The conditional-write check gets 12 minutes for 100 create rounds and 100 replace
+rounds, with a 5-second limit per request and up to 15 seconds for check cleanup.
+The 295-second timing budget starts after the check and includes timing setup.
 
 Each sample includes one named operation and can include a repeated or read-back
 request. A row stops launching samples at its time limit or at 32,768 samples,
@@ -804,7 +809,17 @@ where
     result.map(|()| samples)
 }
 
-/// Prepares checked reads and a starting replace revision, then times the rows.
+/// Starts the timing budget after the check, its cleanup and late-key notes.
+async fn timing_deadline_after_check<T>(
+    check: impl Future<Output = Result<T, ConditionError>>,
+    report_late_keys: impl AsyncFnOnce(&T),
+) -> Result<(T, Instant), ConditionError> {
+    let report = check.await?;
+    report_late_keys(&report).await;
+    Ok((report, now() + RUN_TIMEOUT))
+}
+
+/// Prepares fixtures and times the rows within the shared deadline.
 async fn measure_all(
     store: &AmazonS3,
     prefix: &Path,
@@ -983,33 +998,57 @@ fn report_cleanup(prefix: &Path, keys: &BTreeSet<Path>, json: bool) {
     }
 }
 
+/// Prints late-write keys to stderr when there are any to report.
+fn report_late_keys(prefix: &Path, keys: &BTreeSet<Path>, json: bool) {
+    if !keys.is_empty() {
+        eprintln!("{}", scratch_message(prefix, keys, json, true));
+    }
+}
+
 /// Checks the store, times synthetic rows and settles cleanup even when a row fails.
 async fn run(options: &Options, builder: AmazonS3Builder) -> Result<(), String> {
-    let timing_deadline = now() + RUN_TIMEOUT;
-    let build = |builder: AmazonS3Builder| -> BenchResult<AmazonS3> {
-        builder
-            .build()
-            .map_err(|_| "could not build the S3 client for --endpoint, --bucket and --region")
+    let build = |builder: AmazonS3Builder| {
+        builder.build().map_err(|_| {
+            "could not build the S3 client for --endpoint, --bucket and --region".to_owned()
+        })
     };
-    let cleanup = build(builder.clone())?;
+    let timing = build(builder.clone())?;
     // An adapter retry can hide a committed contender behind a later refusal.
     // A store can close a connection after it refused a write. The next request on
     // that connection would fail, so these clients keep no idle connection.
-    let idle_pool = AmazonS3ConfigKey::Client(ClientConfigKey::PoolMaxIdlePerHost);
-    let checked = builder.with_config(idle_pool, "0").with_retry(RetryConfig {
-        max_retries: 0,
-        ..RetryConfig::default()
-    });
+    // Three 1.5-second connects and their pauses fit within one request budget.
+    let client = AmazonS3ConfigKey::Client;
+    let checked = builder
+        .with_config(client(ClientConfigKey::PoolMaxIdlePerHost), "0")
+        .with_config(client(ClientConfigKey::ConnectTimeout), "1s 500ms")
+        .with_retry(RetryConfig {
+            max_retries: 0,
+            ..RetryConfig::default()
+        });
     let first = build(checked.clone())?;
-    let second = build(checked)?;
+    let second = build(checked.clone())?;
+    let cleanup = build(checked)?;
     let prefix = options.prefix.clone().join(format!(
         "storage-times-{:016x}",
         ProcessRng::new().next_u64()
     ));
     eprintln!("Scratch prefix: {prefix}");
-    let rounds = NonZeroU32::new(100).ok_or("the probe needs at least one round")?;
-    let conditions = check_conditional_writes(&first, &second, &cleanup, &prefix, rounds).await;
-    let conditions = match conditions {
+    let rounds =
+        NonZeroU32::new(100).ok_or_else(|| "the probe needs at least one round".to_owned())?;
+    let (conditions, deadline) = match timing_deadline_after_check(
+        Box::pin(check_conditional_writes(
+            &first, &second, &cleanup, &prefix, rounds,
+        )),
+        async |conditions| {
+            report_late_keys(
+                &conditions.scratch_prefix,
+                &conditions.may_appear_later,
+                options.json,
+            );
+        },
+    )
+    .await
+    {
         Err(ConditionError::Observations {
             check,
             prefix,
@@ -1019,46 +1058,25 @@ async fn run(options: &Options, builder: AmazonS3Builder) -> Result<(), String> 
             if inconclusive_round_count != 0 {
                 eprintln!("Inconclusive race rounds: {inconclusive_round_count}");
             }
-            if !may_appear_later.is_empty() {
-                eprintln!(
-                    "{}",
-                    scratch_message(&prefix, &may_appear_later, options.json, true)
-                );
-            }
+            report_late_keys(&prefix, &may_appear_later, options.json);
             Err(*check)
         }
         outcome => outcome,
-    };
-    let conditions = match conditions {
-        Ok(report) => report,
-        Err(error) => {
-            if options.json
-                && let ConditionError::Cleanup {
-                    prefix, remaining, ..
-                } = &error
-            {
-                report_cleanup(prefix, remaining, true);
-            }
-            return Err(error.to_string());
-        }
-    };
-    if !conditions.may_appear_later.is_empty() {
-        eprintln!(
-            "{}",
-            scratch_message(
-                &conditions.scratch_prefix,
-                &conditions.may_appear_later,
-                options.json,
-                true
-            )
-        );
     }
-
+    .map_err(|error| {
+        if options.json
+            && let ConditionError::Cleanup {
+                prefix, remaining, ..
+            } = &error
+        {
+            report_cleanup(prefix, remaining, true);
+        }
+        error.to_string()
+    })?;
     // Use a separate child so the reported retention prefix contains only timing objects.
     let prefix = prefix.join("timing");
     let writes = Arc::new(Mutex::new(ScratchWrites::default()));
-    let measurements =
-        measure_all(&cleanup, &prefix, &writes, options.seconds, timing_deadline).await;
+    let measurements = measure_all(&timing, &prefix, &writes, options.seconds, deadline).await;
     let ScratchWrites {
         mut pending,
         may_appear_later,
@@ -1066,17 +1084,12 @@ async fn run(options: &Options, builder: AmazonS3Builder) -> Result<(), String> 
     if options.keep {
         eprintln!("Kept timing objects under {prefix}");
     } else {
-        delete_scratch_objects(&cleanup, &prefix, &mut pending).await;
+        delete_scratch_objects(&timing, &prefix, &mut pending).await;
         if !pending.is_empty() {
             report_cleanup(&prefix, &pending, options.json);
         }
     }
-    if !may_appear_later.is_empty() {
-        eprintln!(
-            "{}",
-            scratch_message(&prefix, &may_appear_later, options.json, true)
-        );
-    }
+    report_late_keys(&prefix, &may_appear_later, options.json);
     if measurements.is_ok() && !options.keep && !pending.is_empty() {
         return Err("the timing scratch cleanup failed".to_owned());
     }
@@ -1091,6 +1104,25 @@ async fn run(options: &Options, builder: AmazonS3Builder) -> Result<(), String> 
 fn unicode_args(args: impl Iterator<Item = OsString>) -> BenchResult<Vec<String>> {
     args.map(|arg| arg.into_string().map_err(|_| "arguments must be Unicode"))
         .collect()
+}
+
+/// Runs the parsed command and reports its final failure diagnostic.
+async fn invoke(
+    options: &Options,
+    builder: BenchResult<AmazonS3Builder>,
+    report: impl FnOnce(fmt::Arguments<'_>),
+) -> ExitCode {
+    let result = match builder {
+        Ok(builder) => run(options, builder).await,
+        Err(error) => Err(error.to_owned()),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            report(format_args!("{error}\nRun {COMMAND} --help"));
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// Handles help and usage errors before making storage requests.
@@ -1110,17 +1142,12 @@ async fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(Some(options)) => {
-            let result = match s3_client(&options, |key| std::env::var(key)) {
-                Ok(builder) => run(&options, builder).await,
-                Err(error) => Err(error.to_owned()),
-            };
-            match result {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(error) => {
-                    eprintln!("{error}\nRun {COMMAND} --help");
-                    ExitCode::FAILURE
-                }
-            }
+            invoke(
+                &options,
+                s3_client(&options, |key| std::env::var(key)),
+                |message| eprintln!("{message}"),
+            )
+            .await
         }
         Err(error) => {
             eprintln!("{error}. Run {COMMAND} --help");

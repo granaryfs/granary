@@ -3,7 +3,8 @@
 
 //! Conditional-write checks through two scratch store handles and a cleanup handle.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::error::Error as _;
 use std::fmt;
 use std::future::{Future, poll_fn};
 use std::num::NonZeroU32;
@@ -13,17 +14,34 @@ use std::time::Duration;
 
 use granary_core::rng::{ProcessRng, Rng};
 use granary_core::rootstore::{RefusalKind, RootStoreError};
+use object_store::client::{HttpError, HttpErrorKind};
 use object_store::path::Path;
 use object_store::{Error as StoreError, ObjectStore, ObjectStoreExt, PutMode, UpdateVersion};
-use tokio::time::timeout;
+use tokio::time::{Instant, sleep, timeout, timeout_at};
 
 use super::collect_bounded;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const CONNECT_ATTEMPTS: u32 = 3;
 const CHECK_TIMEOUT: Duration = Duration::from_mins(2);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(15);
 const CLEANUP_WIDTH: usize = 32;
 const READ_CAP: u64 = 128;
+
+// Share the check deadline with requests only while polling the check.
+tokio::task_local! {
+    static CHECK_DEADLINE: Instant;
+}
+
+/// Reads the pausable clock shared by the probe's timers and send guards.
+#[expect(clippy::disallowed_methods, reason = "uses the caller's Tokio clock")]
+fn now() -> Instant {
+    #[cfg(test)]
+    if let Some(deadline) = tests::expired_conflict_replay_deadline() {
+        return deadline;
+    }
+    Instant::now()
+}
 
 /// Observations from a completed conditional-write probe.
 #[derive(Debug)]
@@ -63,6 +81,8 @@ pub enum ConditionError {
     Cleanup {
         /// Failure that prompted cleanup, if the checks failed.
         check: Option<Box<ConditionError>>,
+        /// Exhausted connection attempts by scratch key.
+        connection: BTreeMap<Path, ConditionError>,
         /// Scratch namespace.
         prefix: Path,
         /// Keys whose absence could not be confirmed.
@@ -81,6 +101,17 @@ pub enum ConditionError {
         operation: &'static str,
         /// Scratch object the request addressed.
         path: Path,
+        /// Original store error, available to callers that can handle it safely.
+        source: StoreError,
+    },
+    /// The store's connection could not be opened.
+    Connect {
+        /// The request being made.
+        operation: &'static str,
+        /// Scratch object the request addressed.
+        path: Path,
+        /// Number of attempts, including the first one.
+        attempt_count: u32,
         /// Original store error, available to callers that can handle it safely.
         source: StoreError,
     },
@@ -129,6 +160,7 @@ impl fmt::Display for ConditionError {
             }
             Self::Cleanup {
                 check,
+                connection,
                 prefix,
                 remaining,
             } => {
@@ -142,6 +174,9 @@ impl fmt::Display for ConditionError {
                 )?;
                 for path in remaining.iter().take(10) {
                     write!(f, "\n{path}")?;
+                }
+                for error in connection.values() {
+                    write!(f, "\n{error}")?;
                 }
                 Ok(())
             }
@@ -167,6 +202,15 @@ impl fmt::Display for ConditionError {
                 f,
                 "reading the probe body failed at {path}, so check that the store returns the complete scratch object"
             ),
+            Self::Connect {
+                operation,
+                path,
+                attempt_count,
+                ..
+            } => write!(
+                f,
+                "{operation} at {path} could not open a connection to the store after {attempt_count} attempts, so check the network and store address"
+            ),
             Self::Timeout { operation, path } => write!(
                 f,
                 "{operation} timed out at {path}, so check store availability and latency"
@@ -178,12 +222,16 @@ impl fmt::Display for ConditionError {
 impl std::error::Error for ConditionError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Store { source, .. } => Some(source),
+            Self::Store { source, .. } | Self::Connect { source, .. } => Some(source),
             Self::Read { source, .. } => Some(source),
             Self::Observations { check, .. }
             | Self::Cleanup {
                 check: Some(check), ..
             } => Some(check.as_ref()),
+            Self::Cleanup { connection, .. } => connection
+                .values()
+                .next()
+                .map(|error| error as &(dyn std::error::Error + 'static)),
             _ => None,
         }
     }
@@ -191,12 +239,14 @@ impl std::error::Error for ConditionError {
 
 /// Checks create and replace conditions through handles to the same store.
 ///
-/// Supply `first` and `second` handles that send each PUT once. An internal
+/// Supply handles that send each operation once, with redirects disabled. An internal
 /// retry can turn a committed write with a lost answer into a conditional
-/// refusal and hide a double commit. A decisive race needs a refusal on the
-/// loser's only attempt, or on the probe's explicit replay of a reported
-/// HTTP 409, which indicates that the attempt did not commit. Configure these
-/// handles to open fresh connections, since a store can close a connection
+/// refusal and hide a double commit. The probe retries typed connection
+/// failures that prove the request could not be sent. Set a connect timeout
+/// shorter than the five-second request budget so it can report separately.
+/// The probe repeats an interrupted race on a fresh key and requires a refusal
+/// from the fresh pair or its explicit replay of a reported HTTP 409. Configure
+/// the handles to open fresh connections, since a store can close a connection
 /// after answering a refused write and the next request can fail on reuse.
 ///
 /// A pass is evidence from these requests and observations. The store can
@@ -206,9 +256,11 @@ impl std::error::Error for ConditionError {
 /// Scratch keys are placed under a fresh random child of `prefix`. The probe
 /// uses `cleanup` for all deletes, including the recreation check, and verifies
 /// cleanup through `first`. Give `cleanup` delete rights only in the reserved
-/// scratch namespace. The checks run with a two-minute timer and cleanup runs
-/// with its own 15-second timer. Store futures must yield during I/O for the
-/// timers to take effect, and ready results can win against an expired timer.
+/// scratch namespace. The checks run `rounds` create rounds and `rounds` replace
+/// rounds, with a shared limit of two minutes plus six seconds per create and
+/// replace pair of rounds. Cleanup has its own 15-second timer. Store futures
+/// must yield during I/O for the timers to take effect. The check and request
+/// deadlines also guard new sends.
 /// Cleanup skips a key when `first` reports it absent.
 /// A versioned store may retain historical versions and delete markers.
 ///
@@ -237,15 +289,24 @@ pub async fn check_conditional_writes(
     rounds: NonZeroU32,
 ) -> Result<ConditionReport, ConditionError> {
     let mut probe = Probe::new(first, second, prefix);
-    let result = timeout(CHECK_TIMEOUT, probe.check(cleanup, rounds))
-        .await
-        .unwrap_or_else(|_| {
-            Err(ConditionError::Timeout {
-                operation: "conditional-write checks",
-                path: probe.prefix.clone(),
-            })
-        });
+    // Each count adds a create round and a replace round, run serially.
+    // Without retries they have six steps total: two write pairs, two
+    // read-back pairs, a replace setup write and its read-back.
+    let deadline = Duration::from_secs(6)
+        .checked_mul(rounds.get())
+        .and_then(|extra| CHECK_TIMEOUT.checked_add(extra))
+        .and_then(|budget| now().checked_add(budget))
+        .ok_or_else(|| timed_out("conditional-write checks", &probe.prefix))?;
+    let result = timeout_at(
+        deadline,
+        CHECK_DEADLINE.scope(deadline, probe.check(cleanup, rounds)),
+    )
+    .await
+    .ok()
+    .filter(|_| now() < deadline)
+    .unwrap_or_else(|| Err(timed_out("conditional-write checks", &probe.prefix)));
     let owner = format!("{}/", probe.run);
+    let mut connection = BTreeMap::new();
     let _ = timeout(
         CLEANUP_TIMEOUT,
         delete_objects(
@@ -254,6 +315,7 @@ pub async fn check_conditional_writes(
             &probe.prefix,
             &mut probe.pending,
             Some(&owner),
+            &mut connection,
         ),
     )
     .await;
@@ -262,6 +324,7 @@ pub async fn check_conditional_writes(
     } else {
         Err(ConditionError::Cleanup {
             check: result.err().map(Box::new),
+            connection,
             prefix: probe.prefix.clone(),
             remaining: probe.pending,
         })
@@ -306,7 +369,7 @@ pub async fn delete_scratch_objects(
     prefix: &Path,
     pending: &mut BTreeSet<Path>,
 ) {
-    delete_objects(store, store, prefix, pending, None).await;
+    delete_objects(store, store, prefix, pending, None, &mut BTreeMap::new()).await;
 }
 
 /// Deletes scratch keys with the limits of [`delete_scratch_objects`].
@@ -315,13 +378,16 @@ pub async fn delete_scratch_objects(
 /// permits the DELETE. The DELETE itself has no condition, so an object that
 /// another writer puts there after the read is lost. A key leaves `pending`
 /// without a DELETE if the body is another one or over the cap, or if there is
-/// no object. If the read fails in another way, the key stays.
+/// no object. Owned cleanup retries unopened connections and records exhausted
+/// connection failures by key. Standalone cleanup calls the adapter once per
+/// request. The adapter may retry a DELETE.
 async fn delete_objects(
     writer: &dyn ObjectStore,
     reader: &dyn ObjectStore,
     prefix: &Path,
     pending: &mut BTreeSet<Path>,
     owner: Option<&str>,
+    connection: &mut BTreeMap<Path, ConditionError>,
 ) {
     if prefix.is_root() {
         return;
@@ -355,11 +421,17 @@ async fn delete_objects(
         })
         .await;
         drop(requests.remove(index));
-        if result.is_ok() {
-            pending.remove(path);
-            failures = 0;
-        } else {
-            failures += 1;
+        match result {
+            Ok(()) => {
+                pending.remove(path);
+                failures = 0;
+            }
+            Err(error) => {
+                if owner.is_some() && matches!(error, ConditionError::Connect { .. }) {
+                    connection.insert(path.clone(), error);
+                }
+                failures += 1;
+            }
         }
     }
 }
@@ -387,13 +459,19 @@ async fn delete_owned<'a>(
             Err(error) => return (path, Err(error)),
         }
     }
-    delete(writer, reader, path, DeletePurpose::Cleanup).await
+    let purpose = if owner.is_some() {
+        DeletePurpose::Cleanup
+    } else {
+        DeletePurpose::Standalone
+    };
+    delete(writer, reader, path, purpose).await
 }
 
-/// Determines whether a DELETE error is final or the read-back can still prove absence.
+/// Selects connection retries and which DELETE errors permit read-back.
 enum DeletePurpose {
     Cleanup,
     Recreation,
+    Standalone,
 }
 
 /// Checks for absence after DELETE and requires a settled answer before recreation.
@@ -403,20 +481,50 @@ async fn delete<'a>(
     path: &'a Path,
     purpose: DeletePurpose,
 ) -> (&'a Path, Result<(), ConditionError>) {
-    let deletion = match request("delete", path, writer.delete(path)).await {
-        Ok(Err(source))
-            if matches!(purpose, DeletePurpose::Recreation)
-                && !matches!(source, StoreError::NotFound { .. }) =>
-        {
-            return (path, Err(store_error("delete", path, source)));
-        }
-        Ok(result) => result.map_err(|source| store_error("delete", path, source)),
-        Err(error) => return (path, Err(error)),
+    let attempts = if matches!(purpose, DeletePurpose::Standalone) {
+        RequestAttempts::Once
+    } else {
+        RequestAttempts::RetryConnect
     };
-    let result = match request("read after delete", path, reader.get(path)).await {
-        Ok(Err(StoreError::NotFound { .. })) => Ok(()),
-        Ok(Ok(_)) => deletion.and_then(|()| Err(failed("deleted name remains visible", path))),
-        Ok(Err(source)) => Err(store_error("read after delete", path, source)),
+    let deletion = request("delete", path, attempts, || async {
+        writer
+            .delete(path)
+            .await
+            .map_err(|source| store_error("delete", path, source))
+    })
+    .await;
+    let deadline_elapsed = matches!(
+        deletion,
+        Err(RequestError::Deadline(_) | RequestError::Unsent(ConditionError::Timeout { .. }))
+    );
+    let deletion = deletion.map_err(RequestError::into_error);
+    let final_error = match &deletion {
+        _ if deadline_elapsed => true,
+        Err(ConditionError::Connect { .. }) => !matches!(purpose, DeletePurpose::Standalone),
+        Err(ConditionError::Store {
+            source: StoreError::NotFound { .. },
+            ..
+        })
+        | Ok(()) => false,
+        Err(_) => matches!(purpose, DeletePurpose::Recreation),
+    };
+    if final_error {
+        return (path, deletion);
+    }
+    let result = match request("read after delete", path, attempts, || async {
+        reader
+            .get(path)
+            .await
+            .map_err(|source| store_error("read after delete", path, source))
+    })
+    .await
+    .map_err(RequestError::into_error)
+    {
+        Err(ConditionError::Store {
+            source: StoreError::NotFound { .. },
+            ..
+        }) => Ok(()),
+        Ok(_) => deletion.and_then(|()| Err(failed("deleted name remains visible", path))),
         Err(error) => Err(error),
     };
     (path, result)
@@ -462,26 +570,137 @@ fn failed(condition: &'static str, path: &Path) -> ConditionError {
     }
 }
 
-/// Bounds a request and attaches its scratch key to timeout errors.
-async fn request<T>(
+/// Attaches the operation and key to an elapsed deadline.
+fn timed_out(operation: &'static str, path: &Path) -> ConditionError {
+    ConditionError::Timeout {
+        operation,
+        path: path.clone(),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RequestAttempts {
+    Once,
+    RetryConnect,
+    ReplayConflict,
+}
+
+/// Records whether a failed request could have reached the store.
+enum RequestError {
+    Unsent(ConditionError),
+    /// The local timer expired while polling the send future.
+    Deadline(ConditionError),
+    /// The adapter or response reader returned an error after the send began.
+    Response(ConditionError),
+}
+
+impl RequestError {
+    /// Returns the diagnostic when the send state is no longer needed.
+    fn into_error(self) -> ConditionError {
+        match self {
+            Self::Unsent(error) | Self::Deadline(error) | Self::Response(error) => error,
+        }
+    }
+}
+
+/// Waits before another attempt, or returns false when the retry budget is exhausted.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the probe uses the caller's pausable Tokio clock for delays and deadlines"
+)]
+async fn wait_to_retry_connect(attempt_count: u32) -> bool {
+    if attempt_count >= CONNECT_ATTEMPTS {
+        return false;
+    }
+    sleep(Duration::from_millis(25 * u64::from(attempt_count))).await;
+    true
+}
+
+/// Bounds the request, including any permitted connection retries and delays.
+async fn request<T, F: Future<Output = Result<T, ConditionError>>>(
     operation: &'static str,
     path: &Path,
-    future: impl Future<Output = T>,
-) -> Result<T, ConditionError> {
-    timeout(REQUEST_TIMEOUT, future)
-        .await
-        .map_err(|_| ConditionError::Timeout {
-            operation,
-            path: path.clone(),
-        })
+    attempts: RequestAttempts,
+    mut send: impl FnMut() -> F,
+) -> Result<T, RequestError> {
+    let deadline = now() + REQUEST_TIMEOUT;
+    let deadline = CHECK_DEADLINE
+        .try_with(|check| deadline.min(*check))
+        .unwrap_or(deadline);
+    if now() >= deadline {
+        return Err(RequestError::Unsent(timed_out(operation, path)));
+    }
+    let mut attempt_count = 1;
+    loop {
+        let Ok(mut result) = timeout_at(deadline, send()).await else {
+            return Err(RequestError::Deadline(timed_out(operation, path)));
+        };
+        if let Err(ConditionError::Connect {
+            attempt_count: count,
+            ..
+        }) = &mut result
+        {
+            *count = attempt_count;
+            if attempts != RequestAttempts::Once {
+                match timeout_at(deadline, wait_to_retry_connect(attempt_count)).await {
+                    Ok(true) if now() < deadline => {
+                        attempt_count += 1;
+                        continue;
+                    }
+                    Ok(false) => {}
+                    // Preserve the last connection failure and its attempt count when
+                    // the conflict replay's retry pause uses up the deadline.
+                    _ if attempts == RequestAttempts::ReplayConflict => {}
+                    _ => return Err(RequestError::Unsent(timed_out(operation, path))),
+                }
+            }
+            return result.map_err(RequestError::Unsent);
+        }
+        return result.map_err(RequestError::Response);
+    }
 }
 
 /// Attaches the operation and scratch key without exposing the store diagnostic in Display.
 fn store_error(operation: &'static str, path: &Path, source: StoreError) -> ConditionError {
+    if let StoreError::Generic { source: cause, .. } = &source {
+        let mut cause: Option<&dyn std::error::Error> = Some(cause.as_ref());
+        for _ in 0..16 {
+            let Some(error) = cause else { break };
+            if let Some(http) = error.downcast_ref::<HttpError>() {
+                if connection_unopened(http) {
+                    return ConditionError::Connect {
+                        operation,
+                        path: path.clone(),
+                        attempt_count: 1,
+                        source,
+                    };
+                }
+                if http.kind() == HttpErrorKind::Timeout {
+                    return timed_out(operation, path);
+                }
+                break;
+            }
+            cause = error.source();
+        }
+    }
     ConditionError::Store {
         operation,
         path: path.clone(),
         source,
+    }
+}
+
+/// Recognizes a typed failure before the connector handed HTTP a usable connection.
+fn connection_unopened(http: &HttpError) -> bool {
+    // object_store checks timeout first. The nested reqwest error
+    // still carries the connector phase for a connect timeout.
+    match http.kind() {
+        HttpErrorKind::Connect => true,
+        HttpErrorKind::Timeout => http
+            .source()
+            .and_then(|source| source.downcast_ref::<reqwest::Error>())
+            .is_some_and(reqwest::Error::is_connect),
+        _ => false,
     }
 }
 
@@ -492,6 +711,19 @@ enum Write {
 }
 
 type ReadBack = Option<(Vec<u8>, UpdateVersion)>;
+
+/// Evidence from a pair, or a connection failure that requires a fresh pair.
+enum RaceOutcome {
+    Checked(bool),
+    Connect(StoreError),
+}
+
+/// The condition being checked by a pair of contenders.
+#[derive(Clone, Copy)]
+enum RaceKind {
+    Create,
+    Replace,
+}
 
 /// Recognizes the HTTP 409 that the S3 adapter maps to `AlreadyExists`.
 fn is_s3_conflict(source: &StoreError) -> bool {
@@ -514,43 +746,44 @@ fn write_answer_unknown(result: &Result<Write, ConditionError>) -> bool {
     )
 }
 
-/// Calls the store once for a conditional PUT and recognizes its specified refusal.
+/// Sends a conditional PUT, recognizing its refusal and applying the supplied retry policy.
 async fn put(
     store: &dyn ObjectStore,
     path: &Path,
     body: &str,
     mode: PutMode,
-) -> Result<Write, ConditionError> {
+    attempts: RequestAttempts,
+) -> Result<Write, RequestError> {
     let operation = match mode {
         PutMode::Create => "create",
         _ => "replace",
     };
-    match request(
-        operation,
-        path,
-        store.put_opts(path, body.as_bytes().to_vec().into(), mode.clone().into()),
-    )
-    .await?
-    {
-        Ok(result) => Ok(Write::Acknowledged(UpdateVersion {
-            e_tag: result.e_tag.filter(|tag| !tag.is_empty()),
-            version: result.version,
-        })),
-        Err(source @ StoreError::AlreadyExists { .. })
-            if mode == PutMode::Create && !is_s3_conflict(&source) =>
+    request(operation, path, attempts, || async {
+        match store
+            .put_opts(path, body.as_bytes().to_vec().into(), mode.clone().into())
+            .await
         {
-            Ok(Write::Refused)
+            Ok(result) => Ok(Write::Acknowledged(UpdateVersion {
+                e_tag: result.e_tag.filter(|tag| !tag.is_empty()),
+                version: result.version,
+            })),
+            Err(source @ StoreError::AlreadyExists { .. })
+                if mode == PutMode::Create && !is_s3_conflict(&source) =>
+            {
+                Ok(Write::Refused)
+            }
+            Err(StoreError::Precondition { .. }) if matches!(mode, PutMode::Update(_)) => {
+                Ok(Write::Refused)
+            }
+            Err(source) => Err(store_error(operation, path, source)),
         }
-        Err(StoreError::Precondition { .. }) if matches!(mode, PutMode::Update(_)) => {
-            Ok(Write::Refused)
-        }
-        Err(source) => Err(store_error(operation, path, source)),
-    }
+    })
+    .await
 }
 
 /// Reads the current bytes and revision together, with a bound on the body.
 async fn read(store: &dyn ObjectStore, path: &Path) -> Result<ReadBack, ConditionError> {
-    request("read", path, async {
+    request("read", path, RequestAttempts::RetryConnect, || async {
         let response = match store.get(path).await {
             Ok(response) => response,
             Err(StoreError::NotFound { .. }) => return Ok(None),
@@ -575,7 +808,8 @@ async fn read(store: &dyn ObjectStore, path: &Path) -> Result<ReadBack, Conditio
         })?;
         Ok(Some((bytes, revision)))
     })
-    .await?
+    .await
+    .map_err(RequestError::into_error)
 }
 
 /// Requires at least one shared revision field and agreement on every shared field.
@@ -608,6 +842,12 @@ struct Probe<'a> {
     inconclusive_round_count: u64,
 }
 
+/// Keeps the revision for the next conditional write and the revision seen on read-back.
+struct VerifiedWrite {
+    revision: UpdateVersion,
+    observed_revision: UpdateVersion,
+}
+
 impl<'a> Probe<'a> {
     /// Allocates a scratch namespace and the nonce embedded in each payload.
     fn new(first: &'a dyn ObjectStore, second: &'a dyn ObjectStore, prefix: &Path) -> Self {
@@ -624,24 +864,42 @@ impl<'a> Probe<'a> {
         }
     }
 
-    /// Tracks a PUT through a request or check deadline.
+    /// Tracks a PUT that may have been sent and returns connection failures before read-back.
     async fn put(
         &mut self,
         path: &Path,
         body: &str,
         mode: PutMode,
-    ) -> Result<Write, ConditionError> {
-        self.pending.insert(path.clone());
+    ) -> Result<Result<Write, ConditionError>, ConditionError> {
+        let newly_pending = self.pending.insert(path.clone());
         let newly_unsettled = self.may_appear_later.insert(path.clone());
-        let result = put(self.first, path, body, mode).await;
-        if newly_unsettled && !write_answer_unknown(&result) {
+        let result = put(self.first, path, body, mode, RequestAttempts::RetryConnect).await;
+        let unsent = matches!(result, Err(RequestError::Unsent(_)));
+        let result = result.map_err(RequestError::into_error);
+        if unsent {
+            self.remove_unsent_key(path, newly_pending, newly_unsettled);
+        } else if newly_unsettled && !write_answer_unknown(&result) {
             self.may_appear_later.remove(path);
         }
-        result
+        match result {
+            Err(error @ ConditionError::Connect { .. }) => Err(error),
+            result => Ok(result),
+        }
+    }
+
+    /// Removes tracking entries added for a write or pair that was never sent.
+    fn remove_unsent_key(&mut self, path: &Path, newly_pending: bool, newly_unsettled: bool) {
+        if newly_pending {
+            self.pending.remove(path);
+        }
+        if newly_unsettled {
+            self.may_appear_later.remove(path);
+        }
     }
 
     /// Establishes the first revision from a create acknowledgement, using a
     /// second name after a confirmed collision or an own write without an acknowledged revision.
+    /// A timed-out PUT goes straight to cleanup, which checks ownership before deleting.
     async fn check_first_create(
         &mut self,
         body: &str,
@@ -650,11 +908,11 @@ impl<'a> Probe<'a> {
         loop {
             let name = if retry { "create-retry" } else { "create" };
             let path = self.prefix.clone().join(name);
-            let outcome = self.put(&path, body, PutMode::Create).await;
-            let observed = read(self.second, &path).await;
+            let outcome = self.put(&path, body, PutMode::Create).await?;
             if let Err(error @ ConditionError::Timeout { .. }) = outcome {
                 return Err(error);
             }
+            let observed = read(self.second, &path).await;
             let (observed, over_cap) = match observed {
                 // Every probe body fits the cap, so this object is foreign.
                 Err(ConditionError::Read {
@@ -677,7 +935,7 @@ impl<'a> Probe<'a> {
             let acknowledged = matches!(&outcome, Ok(Write::Acknowledged(ack))
                 if ack.e_tag.is_some() || ack.version.is_some());
             if !collision && (!own_body || acknowledged) {
-                let revision = self.verify_write(
+                let verified = self.verify_write(
                     &path,
                     body,
                     outcome,
@@ -685,7 +943,7 @@ impl<'a> Probe<'a> {
                     "fresh create was refused",
                     "create read-back differs",
                 )?;
-                return Ok((path, revision));
+                return Ok((path, verified.revision));
             }
             if matches!(outcome, Ok(Write::Refused)) && own_body {
                 self.own_write_reported_taken_count =
@@ -698,7 +956,7 @@ impl<'a> Probe<'a> {
         }
     }
 
-    /// Attempts a conditional write and checks the distinct body through the other handle.
+    /// Verifies a conditional write through the other handle and keeps both revisions.
     async fn check_write(
         &mut self,
         path: &Path,
@@ -706,13 +964,13 @@ impl<'a> Probe<'a> {
         mode: PutMode,
         refused: &'static str,
         differs: &'static str,
-    ) -> Result<UpdateVersion, ConditionError> {
-        let outcome = self.put(path, body, mode).await;
+    ) -> Result<VerifiedWrite, ConditionError> {
+        let outcome = self.put(path, body, mode).await?;
         let observed = read(self.second, path).await?;
         self.verify_write(path, body, outcome, observed, refused, differs)
     }
 
-    /// Checks read-back and preserves the PUT revision for chained writes.
+    /// Checks read-back and returns its revision alongside the revision for chained writes.
     fn verify_write(
         &mut self,
         path: &Path,
@@ -721,8 +979,9 @@ impl<'a> Probe<'a> {
         observed: ReadBack,
         refused: &'static str,
         differs: &'static str,
-    ) -> Result<UpdateVersion, ConditionError> {
-        let Some((_, revision)) = observed.filter(|(bytes, _)| bytes == body.as_bytes()) else {
+    ) -> Result<VerifiedWrite, ConditionError> {
+        let Some((_, observed_revision)) = observed.filter(|(bytes, _)| bytes == body.as_bytes())
+        else {
             return Err(match outcome {
                 Ok(Write::Refused) => failed(refused, path),
                 Ok(Write::Acknowledged(_)) => failed(differs, path),
@@ -734,7 +993,7 @@ impl<'a> Probe<'a> {
                 if ack.e_tag.is_none() && ack.version.is_none() {
                     return Err(failed("write returned no usable revision", path));
                 }
-                if !revision_matches(&ack, &revision) {
+                if !revision_matches(&ack, &observed_revision) {
                     return Err(failed("write and read-back revisions differ", path));
                 }
                 ack
@@ -742,34 +1001,70 @@ impl<'a> Probe<'a> {
             Ok(Write::Refused) => {
                 self.own_write_reported_taken_count =
                     self.own_write_reported_taken_count.saturating_add(1);
-                revision
+                observed_revision.clone()
             }
             Err(ConditionError::Store {
                 source: StoreError::Generic { .. },
                 ..
-            }) => revision,
+            }) => observed_revision.clone(),
             Err(error) => return Err(error),
         };
         if revision.e_tag.is_none() && revision.version.is_none() {
             return Err(failed("write returned no usable revision", path));
         }
-        Ok(revision)
+        Ok(VerifiedWrite {
+            revision,
+            observed_revision,
+        })
     }
 
-    /// Requires read-back evidence of one winner and a conditional refusal from its peer.
+    /// Sets up and checks a pair, allowing repetition after a contender could not connect.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "keeps pair outcomes, read-back and uncertainty accounting together"
+    )]
     async fn race(
         &mut self,
         path: &Path,
-        mode: PutMode,
-        round: u32,
-    ) -> Result<u64, ConditionError> {
-        // Check the cooperative budget before polling the two contenders.
+        kind: RaceKind,
+        name: &str,
+    ) -> Result<RaceOutcome, ConditionError> {
+        let check_deadline = |prefix: &Path| {
+            if CHECK_DEADLINE
+                .try_with(|deadline| now() >= *deadline)
+                .unwrap_or(false)
+            {
+                return Err(timed_out("conditional-write checks", prefix));
+            }
+            Ok(())
+        };
+        // The budget can yield after a retry pause. Check before the setup or pair.
         tokio::task::consume_budget().await;
-        self.pending.insert(path.clone());
+        check_deadline(&self.prefix)?;
+        let setup = if matches!(kind, RaceKind::Replace) {
+            let body = format!("{}/{name}-0", self.run);
+            let verified = self
+                .check_write(
+                    path,
+                    &body,
+                    PutMode::Create,
+                    "replace race setup was refused",
+                    "replace race setup read-back differs",
+                )
+                .await?;
+            // Setup I/O can return ready after the deadline. The pair has yet to start.
+            check_deadline(&self.prefix)?;
+            Some((body, verified))
+        } else {
+            None
+        };
+        let mode = setup.as_ref().map_or(PutMode::Create, |(_, verified)| {
+            PutMode::Update(verified.revision.clone())
+        });
+        let newly_pending = self.pending.insert(path.clone());
         let newly_unsettled = self.may_appear_later.insert(path.clone());
-        let (kind, both, neither, differs, contradicts) = if mode == PutMode::Create {
+        let (both, neither, differs, contradicts) = if mode == PutMode::Create {
             (
-                "create",
                 "both racing creates succeeded",
                 "neither racing create won",
                 "racing create read-back differs",
@@ -777,31 +1072,71 @@ impl<'a> Probe<'a> {
             )
         } else {
             (
-                "replace",
                 "both racing replaces succeeded",
                 "neither racing replace won",
                 "racing replace read-back differs",
                 "racing replace read-back contradicts a refusal",
             )
         };
-        let left = format!("{}/{kind}-{round:010}-a", self.run);
-        let right = format!("{}/{kind}-{round:010}-b", self.run);
-        let (mut first, mut second, overlapped) = poll_pair(
-            put(self.first, path, &left, mode.clone()),
-            put(self.second, path, &right, mode.clone()),
+        let left = format!("{}/{name}-a", self.run);
+        let right = format!("{}/{name}-b", self.run);
+        let (first, second, overlapped) = poll_pair(
+            put(self.first, path, &left, mode.clone(), RequestAttempts::Once),
+            put(
+                self.second,
+                path,
+                &right,
+                mode.clone(),
+                RequestAttempts::Once,
+            ),
         )
         .await;
+        let first_unsent = matches!(first, Err(RequestError::Unsent(_)));
+        let second_unsent = matches!(second, Err(RequestError::Unsent(_)));
+        let mut first = first.map_err(RequestError::into_error);
+        let mut second = second.map_err(RequestError::into_error);
+        let first_unopened = matches!(first, Err(ConditionError::Connect { .. }));
+        let second_unopened = matches!(second, Err(ConditionError::Connect { .. }));
+        let interrupted = first_unopened || second_unopened;
         // A 409 alone does not show that the losing request's condition was checked.
         let conflict = |result: &Result<Write, ConditionError>| matches!(result, Err(ConditionError::Store { source, .. }) if is_s3_conflict(source));
-        if matches!(first, Ok(Write::Acknowledged(_))) && conflict(&second) {
-            second = put(self.second, path, &right, mode.clone()).await;
+        let replay = if matches!(first, Ok(Write::Acknowledged(_))) && conflict(&second) {
+            Some((&mut second, self.second, &right))
         } else if matches!(second, Ok(Write::Acknowledged(_))) && conflict(&first) {
-            first = put(self.first, path, &left, mode.clone()).await;
+            Some((&mut first, self.first, &left))
+        } else {
+            None
+        };
+        if let Some((outcome, store, body)) = replay {
+            let response = match check_deadline(&self.prefix) {
+                Ok(()) => put(store, path, body, mode, RequestAttempts::ReplayConflict).await,
+                Err(error) => Err(RequestError::Unsent(error)),
+            };
+            if let Err(RequestError::Unsent(error)) = response {
+                // Both original writes answered and no replay was sent.
+                if newly_unsettled {
+                    self.may_appear_later.remove(path);
+                }
+                return Err(error);
+            }
+            *outcome = response.map_err(RequestError::into_error);
         }
-        if newly_unsettled && !write_answer_unknown(&first) && !write_answer_unknown(&second) {
+        if first_unsent && second_unsent {
+            self.remove_unsent_key(path, newly_pending, newly_unsettled);
+        } else if newly_unsettled
+            && (first_unsent || !write_answer_unknown(&first))
+            && (second_unsent || !write_answer_unknown(&second))
+        {
             self.may_appear_later.remove(path);
         }
-        let unanswered = first.is_err() || second.is_err();
+        let both_unopened = first_unopened && second_unopened;
+        if both_unopened
+            && setup.is_none()
+            && let Err(ConditionError::Connect { source, .. }) = first
+        {
+            return Ok(RaceOutcome::Connect(source));
+        }
+        let unanswered = !both_unopened && (first.is_err() || second.is_err());
         let (left_read, right_read, _) =
             poll_pair(read(self.first, path), read(self.second, path)).await;
         let result = (|| {
@@ -815,6 +1150,42 @@ impl<'a> Probe<'a> {
                     .is_some_and(|(bytes, _)| bytes == body.as_bytes())
             };
             let (outcome, body) = match (first, second) {
+                (Err(ConditionError::Connect { source, .. }), peer)
+                | (peer, Err(ConditionError::Connect { source, .. }))
+                    if interrupted =>
+                {
+                    let body = if first_unopened { &right } else { &left };
+                    match peer {
+                        Ok(Write::Acknowledged(ack)) => {
+                            self.verify_write(
+                                path,
+                                body,
+                                Ok(Write::Acknowledged(ack)),
+                                observed,
+                                neither,
+                                differs,
+                            )?;
+                        }
+                        Ok(Write::Refused) => {
+                            return Err(failed(
+                                if shows(body) { contradicts } else { neither },
+                                path,
+                            ));
+                        }
+                        Err(ConditionError::Connect { .. }) => {
+                            // Compare the two reads, including any version the PUT omitted.
+                            if !setup.as_ref().is_some_and(|(body, verified)| {
+                                observed.as_ref().is_some_and(|(bytes, after)| {
+                                    bytes == body.as_bytes() && *after == verified.observed_revision
+                                })
+                            }) {
+                                return Err(failed("replace race setup read-back differs", path));
+                            }
+                        }
+                        Err(error) => return Err(error),
+                    }
+                    return Ok(RaceOutcome::Connect(source));
+                }
                 (Ok(Write::Acknowledged(_)), Ok(Write::Acknowledged(_))) => {
                     return Err(failed(both, path));
                 }
@@ -839,12 +1210,43 @@ impl<'a> Probe<'a> {
                 (Err(error), _) | (_, Err(error)) => return Err(error),
             };
             self.verify_write(path, &body, outcome, observed, neither, differs)?;
-            Ok(u64::from(overlapped))
+            Ok(RaceOutcome::Checked(overlapped))
         })();
         if result.is_err() && unanswered {
             self.inconclusive_round_count += 1;
         }
         result
+    }
+
+    /// Repeats a pair interrupted by a connection failure on a fresh scratch key.
+    async fn check_race(&mut self, kind: RaceKind, round: u32) -> Result<u64, ConditionError> {
+        let (name, race_operation) = match kind {
+            RaceKind::Create => ("create", "create race"),
+            RaceKind::Replace => ("replace", "replace race"),
+        };
+        let mut attempt_count = 1;
+        loop {
+            let name = if attempt_count == 1 {
+                format!("{name}-race-{round}")
+            } else {
+                format!("{name}-race-{round}-retry-{attempt_count}")
+            };
+            let path = self.prefix.clone().join(name.as_str());
+            match self.race(&path, kind, &name).await? {
+                RaceOutcome::Checked(overlapped) => return Ok(u64::from(overlapped)),
+                RaceOutcome::Connect(source) => {
+                    if !wait_to_retry_connect(attempt_count).await {
+                        return Err(ConditionError::Connect {
+                            operation: race_operation,
+                            path,
+                            attempt_count,
+                            source,
+                        });
+                    }
+                }
+            }
+            attempt_count += 1;
+        }
     }
 
     /// Runs the serial and racing checks before observing an equal-body replace.
@@ -865,7 +1267,8 @@ impl<'a> Probe<'a> {
                 "replace on the current revision was refused",
                 "replace read-back differs",
             )
-            .await?;
+            .await?
+            .revision;
         self.check_stale_replace(
             &create,
             &rejected,
@@ -881,23 +1284,11 @@ impl<'a> Probe<'a> {
 
         let mut create_overlap = 0;
         for round in 0..rounds.get() {
-            let path = self.prefix.clone().join(format!("create-race-{round}"));
-            create_overlap += self.race(&path, PutMode::Create, round).await?;
+            create_overlap += self.check_race(RaceKind::Create, round).await?;
         }
         let mut replace_overlap = 0;
         for round in 0..rounds.get() {
-            let path = self.prefix.clone().join(format!("replace-race-{round}"));
-            let setup = format!("{}/replace-{round:010}-0", self.run);
-            let revision = self
-                .check_write(
-                    &path,
-                    &setup,
-                    PutMode::Create,
-                    "replace race setup was refused",
-                    "replace race setup read-back differs",
-                )
-                .await?;
-            replace_overlap += self.race(&path, PutMode::Update(revision), round).await?;
+            replace_overlap += self.check_race(RaceKind::Replace, round).await?;
         }
 
         let equal_bytes_keep_revision = self.check_equal_replace(&original, &replacement).await?;
@@ -933,10 +1324,11 @@ impl<'a> Probe<'a> {
                 "equal-byte setup was refused",
                 "equal-byte setup read-back differs",
             )
-            .await?;
+            .await?
+            .revision;
         let outcome = self
             .put(&path, original, PutMode::Update(before.clone()))
-            .await;
+            .await?;
         let observed = read(self.second, &path).await?;
         if let Err(error @ ConditionError::Timeout { .. }) = outcome {
             return Err(error);
@@ -948,16 +1340,20 @@ impl<'a> Probe<'a> {
         {
             return Err(failed("equal-byte replace outcome is not known", &path));
         }
-        let after = self.verify_write(
-            &path,
-            original,
-            outcome,
-            observed,
-            "equal-byte replace was refused",
-            "equal-byte replace read-back differs",
-        )?;
+        let after = self
+            .verify_write(
+                &path,
+                original,
+                outcome,
+                observed,
+                "equal-byte replace was refused",
+                "equal-byte replace read-back differs",
+            )?
+            .revision;
 
-        let outcome = self.put(&path, replacement, PutMode::Update(before)).await;
+        let outcome = self
+            .put(&path, replacement, PutMode::Update(before))
+            .await?;
         let observed = read(self.second, &path).await?;
         if matches!(outcome, Ok(Write::Refused))
             && observed.as_ref().is_some_and(|(bytes, revision)| {
@@ -987,7 +1383,7 @@ impl<'a> Probe<'a> {
         current_revision: &UpdateVersion,
         failure: &'static str,
     ) -> Result<(), ConditionError> {
-        let outcome = self.put(path, rejected, PutMode::Update(revision)).await;
+        let outcome = self.put(path, rejected, PutMode::Update(revision)).await?;
         let observed = read(self.second, path).await?;
         if !observed.as_ref().is_some_and(|(bytes, revision)| {
             bytes == current.as_bytes() && revision_matches(current_revision, revision)
@@ -1009,7 +1405,7 @@ impl<'a> Probe<'a> {
         rejected: &str,
         revision: &UpdateVersion,
     ) -> Result<(), ConditionError> {
-        let outcome = self.put(path, rejected, PutMode::Create).await;
+        let outcome = self.put(path, rejected, PutMode::Create).await?;
         let unchanged = read(self.second, path)
             .await?
             .as_ref()
@@ -1033,7 +1429,7 @@ impl<'a> Probe<'a> {
         revision: UpdateVersion,
     ) -> Result<(), ConditionError> {
         let path = self.prefix.clone().join("missing");
-        let outcome = self.put(&path, rejected, PutMode::Update(revision)).await;
+        let outcome = self.put(&path, rejected, PutMode::Update(revision)).await?;
         if read(self.second, &path).await?.is_some() {
             return Err(failed("replace accepted a missing name", &path));
         }
@@ -1065,7 +1461,8 @@ impl<'a> Probe<'a> {
                 "delete setup was refused",
                 "delete setup read-back differs",
             )
-            .await?;
+            .await?
+            .revision;
         delete(cleanup, self.second, &path, DeletePurpose::Recreation)
             .await
             .1?;
@@ -1078,7 +1475,8 @@ impl<'a> Probe<'a> {
                 "create after delete was refused",
                 "create after delete read-back differs",
             )
-            .await?;
+            .await?
+            .revision;
         self.check_stale_replace(
             &path,
             rejected,
