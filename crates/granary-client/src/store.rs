@@ -665,6 +665,14 @@ impl Store {
         }
     }
 
+    /// Identifies the directory and lock through their held descriptors.
+    pub(crate) fn file_identities(&self) -> io::Result<[(u64, u64); 2]> {
+        Ok([
+            file_identity(&self.directory)?,
+            file_identity(self.lock.file())?,
+        ])
+    }
+
     /// Retain the directory binding without retaining an open copy of the flock.
     pub(crate) fn refusal_report_binding(&self) -> Result<RefusalReportBinding, StoreError> {
         Ok(RefusalReportBinding {

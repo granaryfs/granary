@@ -562,6 +562,50 @@ impl<P: OverlayIo> WritableOverlay<'_, P> {
 }
 
 impl<P: OverlayIo> WritableStore<P> {
+    /// Prepares upload progress access for finishing on a blocking worker.
+    pub(crate) fn upload_progress_file(
+        &self,
+    ) -> Option<crate::overlay_store::upload_progress::UploadProgressFile<P>>
+    where
+        P: Clone,
+    {
+        self.overlay
+            .as_ref()?
+            .upload_progress_file(&self.store, self.io.clone())
+    }
+
+    /// Durably removes upload hints while the caller owns this store.
+    pub(crate) fn remove_upload_progress(&mut self) -> Result<(), CoordinationError> {
+        self.upload_progress_removal()(&mut self.io)
+    }
+
+    /// Prepares removal on a worker that holds store ownership through I/O.
+    pub(crate) fn prepare_upload_progress_removal(
+        &self,
+    ) -> impl Fn() -> Result<(), CoordinationError> + use<P>
+    where
+        P: Clone,
+    {
+        let remove = self.upload_progress_removal();
+        let io = self.io.clone();
+        move || remove(&mut io.clone())
+    }
+
+    /// Binds removal to the store's upload record independently of its journal.
+    fn upload_progress_removal(&self) -> impl Fn(&mut P) -> Result<(), CoordinationError> + use<P> {
+        let scope = self.config.scope.digest();
+        let volume = self.config.volume.clone();
+        let root = self.store.publication_root().to_path_buf();
+        let faults = self.faults.clone();
+        move |io| {
+            let scope = scope
+                .as_deref()
+                .map_err(|_| super::refused("IntentScope"))?;
+            crate::overlay_store::upload_progress::remove(io, &faults, &root, scope, &volume)?;
+            Ok(())
+        }
+    }
+
     pub(super) fn install_overlay(&mut self, mut overlay: OverlayStore<P>) {
         overlay.install_coalescer(self.coalesce_clock.clone(), self.coalesce_wake.clone());
         self.bundle_overlay = overlay.bundle_projection();

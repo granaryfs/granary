@@ -531,6 +531,7 @@ impl<P: OverlayIo> WritableStore<P> {
             landing_refresh: None,
             measured_attempts: std::collections::BTreeMap::new(),
             engine_attached: false,
+            reference_repair: false,
             mount_pin: None,
             commit_lane: None,
             commit_conflict: false,

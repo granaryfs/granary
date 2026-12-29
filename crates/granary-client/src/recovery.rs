@@ -83,8 +83,11 @@ pub use types::{
     RecoveryError, RecoveryIntent, RecoveryParts, RejectionProof,
 };
 pub(crate) use types::{
-    CommitAttemptBudget, DISPATCH_ATTEMPTS, MAX_UNAVAILABLE_EXEMPTIONS, backed_exemptions,
+    CommitAttemptBudget, DISPATCH_ATTEMPTS, MAX_UNAVAILABLE_EXEMPTIONS, ReferenceRepairBudget,
+    backed_exemptions,
 };
+
+pub(crate) use coordinator::{reference_repair_pending, saved_reference_refusal};
 
 use granary_core::hash::GrainId;
 use granary_core::retained_submission::{Completion, Phase, Probe, ProbeReason, Role, Submission};
@@ -145,6 +148,7 @@ fn deferred_probe(record: &Submission) -> Option<Probe> {
     deferred_answer_pending(record).then_some(probe)
 }
 
+/// Installs a proved winner or prunes history without losing a repair's saved refusal.
 fn compare(
     record: &mut Submission,
     winner: Option<&granary_core::retained_submission::Candidate>,
@@ -159,12 +163,15 @@ fn compare(
         });
         record.current = None;
     } else {
+        let repair = coordinator::saved_reference_refusal_candidate(record)
+            .filter(|candidate| candidate.role == Role::History)
+            .map(|candidate| candidate.number);
         // Occupancy can wedge a current-epoch decision without closing it.
         // Release history only on the same all-submissions proof as retirement.
         for (seq, _) in occupants {
             record.candidates.retain(|c| match c.role {
                 Role::Retired => c.seq != seq,
-                Role::History => !c.evidence.never_decided(),
+                Role::History => Some(c.number) == repair || !c.evidence.never_decided(),
                 Role::Active => true,
             });
         }

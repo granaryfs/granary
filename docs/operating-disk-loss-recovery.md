@@ -43,7 +43,7 @@ The optional flags are:
 | `--construction-workspace-mib N` | Local construction budget, 1024 through 16384 MiB; default 1024. Supply the same policy again on a retry. |
 | `--overlay-cap-bytes N` | Runtime overlay cap in bytes, at least 44,938,292; default 134,217,728. It is not persisted, so supply it again on a retry. |
 | `--acknowledge-takeover "$WRITER"` | Consent to take over the exact authority row selected by `--writer`. The values must match. Without consent, recovery leaves a missing directory or a directory without a store marker untouched and reports the selected epoch, generation, root and parent sequence if readback finds a proposed takeover. Inspect those public identifiers before retrying with consent. In an existing store, recovery can continue a takeover whose consent was already saved. The separate reporting pass can durably acknowledge refusal reports without consent, even on `NothingOwed`. |
-| `--acknowledge-resend "$PUBLICATION_ID"` | Permit one exact resend of the named live publication after `RecoveryUnresolved` or `missing-reference`. Archived evidence is ineligible. Any existing fence still requires settlement. |
+| `--acknowledge-resend "$PUBLICATION_ID"` | Permit one exact resend of the named live publication after `RecoveryUnresolved` or `missing-reference`. Naming a matching live candidate selects exact resend in this invocation. If repair has begun and its replacement has never been reserved for a send (including while it is still being built), a matching acknowledgement continues that repair instead. The exact resend does not repack or upload content; other journal work follows normal recovery. Archived evidence is ineligible. Any existing fence still requires settlement. |
 | `--acknowledge-missing-commit "$PUBLICATION_ID"` | Continue with the work in an older journal and leave behind the changes from the named refused commit. Use the command or the options that `RecoveryUnpublishedCommit` prints. |
 
 `gran recover --help`, `gran recover -h` and `gran help recover` print the
@@ -69,12 +69,44 @@ describe where recovery stopped and, for a prepared version it could not
 verify, what evidence was missing or could not be used.
 
 Before stripping a journal boundary after a proved non-landing, writable
-mount and recovery save a report for the archived `invalid-reference` or
+mount and recovery save a report for an archived `invalid-reference` or
 `publish-work-limit` refusal. `gran recover` can deliver the report once
 the boundary is gone. Delivery is also attempted when recovery has nothing
 else to do or when a different recovery action is blocked and the local
 evidence can be checked. The line on stderr contains the saved refusal token
 and the publication ID.
+
+By default, writable mount start and journal-backed recovery repair a retained
+`missing-reference` or `invalid-reference` once per invocation when its
+unfenced boundary matches, any required proof of the selected root is already
+available locally, and the local changes can be reconstructed. A fenced boundary
+follows the usual recovery settlement rules. Before repair, GranaryFS looks for
+a landing where an attempt is unanswered. Repair then durably discards old upload
+confirmations, rebuilds the version, and saves it inside the same submission.
+GranaryFS looks for a landing again after saving the new version and before
+sending it. An unanswered earlier attempt does not prevent repair, and its
+unresolved authority decision stays in the retained history. The publication ID,
+epoch and operation stay unchanged, and attempt accounting continues without
+resetting. A stopped repair reuses its new durable confirmations. An unreserved
+replacement can continue without starting another repair. If an earlier saved
+version must be finished first, `gran recover` finishes it, then checks and
+retries the candidate as writable start does.
+
+With no earlier version to finish, `gran recover` checks a reserved send with
+no saved answer for landing or non-landing. An inconclusive probe stops with
+`RecoveryUnresolved`. A matching `--acknowledge-resend` permits an eligible exact
+resend.
+
+A second reference refusal stops with its actual error and keeps the live
+boundary, history and staging. When a reference refusal stops either command,
+the terminal explains the refusal, says the store keeps your saved files, and
+prints the retry command when its inputs can be rendered safely. Use that
+command after correcting the reported problem. Repair uploads only content new
+to the verified base; it does not restore missing or corrupt inherited content.
+`unavailable` does not trigger repair. An unanswered attempt with no saved
+reference refusal still follows the existing unresolved-recovery rules.
+Archives, detached publications and `gran publish` do not use this automatic
+repair.
 
 ```text
 gran recover: archived publication refusal <token> (publication <hex-id>)
@@ -102,6 +134,11 @@ ready-to-paste `gran recover` command when it can safely show all values. Run it
 with writable stderr. If a reportable archive exists and journal damage could
 hide its boundary, discard keeps the store available for recovery.
 
+After recovery reaches its time limit while uploading journal changes, run
+the same `gran recover` command again with the same store. It reuses the
+confirmed uploads saved there for pieces it still needs. An interrupted bin
+may be sent again.
+
 Archives whose boundaries were stripped before upgrade remain available in
 the store. They have no durable report history. An old archive with an open
 boundary enters the new path when recovery can safely strip it. A matching
@@ -128,7 +165,7 @@ the writer lock and checks the overlay scope under that lock.
 | No owned carrier, all other shapes | With matching renewed takeover consent and a Live row for this writer, an unowned or fenced store takes that row over again and continues with the rows below. Otherwise report `IntentSelectedWriterMissing`; nothing is published or released. Without the consent, this report does not show whether the authority still holds a Live row. |
 | Landed commit, refresh or local install still owed | Authenticate the retained record and exact stored landing, replay or register the refresh, install the landing, then finish any suffix. Missing evidence refuses; a residual collision takes the B5 path below. |
 | One open boundary with its complete retained record | Record its verified landing, finish the landing, then finish the remaining journal. |
-| One open boundary with an incomplete live record | Probe only candidates that may have been written. A verified landing is finished; proved non-landing is archived and stripped; an unresolved result remains fenced unless an exact resend is acknowledged. After a `missing-reference` refusal, recovery can keep the record and refuse until an exact resend is acknowledged. |
+| One open boundary with an incomplete live record | Finish a verified landing. A matched reference refusal follows the bounded same-submission repair above unless exact resend is explicitly acknowledged. Other proved non-landings follow existing archival rules; unresolved work keeps its existing safe stop. |
 | Open boundary with no matching retained record | An unfenced unsubmitted boundary is reconciled. A fenced boundary, multiple boundaries, or an unsettled foreign record refuses `SyncCommitRecoveryRequired`. |
 | Open boundary with archived evidence | Probe read-only. A proved non-landing can be stripped; unresolved or landed archived evidence keeps the store unchanged and takes its specific refusal. Never resend from an archive. |
 | No boundary, terminal refusal of the registered version beside replayable journal changes | Archive the refusal of the registered version, then replay and finish the journal. Other missing commits follow the `RecoveryUnpublishedCommit` row. |
@@ -286,8 +323,8 @@ the previous pins can cause `WritableReadViewRefused` before that check.
 | `RecoveryArchivedUnresolved` | Archived evidence still cannot be classified; its event sequence is not claimed published. | Preserve the old store and use an independently verified published sequence for read access or the fresh-store exit. Never resend the archive. |
 | `RecoveryUnpublishedCommit` | The named refused commit is missing from the mount journal and archive. | Keep the store and see [An older copy of the mount state](#an-older-copy-of-the-mount-state). |
 | `RecoveryUnresolved` | A live publication may have written, but probing found no conclusion. | Inspect the retained record and the published history before deciding whether to approve another send. A resend requires explicit consent for that publication as described under [Command and flags](#command-and-flags). The fence remains until later evidence settles it. |
-| `missing-reference` | The authority refused the retained candidate because it could not find a reference. Recovery reports the publication ID and keeps the exact candidate. | Repair the missing objects, then explicitly acknowledge one exact resend using that ID. |
-| `invalid-reference`, `publish-work-limit` | The authority refused the candidate. A work-limit refusal is against the observed head. | Inspect the references or publication work. Recovery archives only with proof of non-landing. |
+| `missing-reference`, `invalid-reference` | The authority could not find or validate a reference. Eligible live journal work gets one automatic repair; a repeated refusal keeps its boundary and candidate history. | Preserve the store and inspect the actual failure, including inherited content. After fixing it, use the retry printed by the command, or give the input that the message names. An explicit eligible resend sends the exact saved bytes and disables automatic repair for that boundary. |
+| `publish-work-limit` | The authority refused the publication work against the observed head. This does not trigger reference repair. | Inspect the publication work. If earlier attempts are unresolved, use the retry if the command prints one. Recovery archives only with proof of non-landing. |
 | `RecoveryResendCandidate` | The acknowledged publication has no eligible exact active candidate at the unresolved sequence. | Preserve the store and inspect the retained publication; do not choose a different candidate. |
 | `RecoveryResendUnanswered`, `RecoveryResendNoWrite`, `RecoveryResendPending`, `RecoveryResendInvalidAnswer` | The one acknowledged resend completed its transport attempt but did not settle the publication. | Inspect its retained answer and fence. Do not immediately resend again. |
 | `OverlayCapacityExhausted`, `SyncCommitExhausted`, `SyncDeadline`, `SyncWorkspaceExhausted` | The overlay cap, attempt arithmetic, the shared 30-second bound, or the configured construction budget stopped recovery. | For overlay capacity, retry with a justified larger `--overlay-cap-bytes` value; for workspace, increase `--construction-workspace-mib`. For transient slowness, restore service before retrying. Exhaustion requires inspection. |

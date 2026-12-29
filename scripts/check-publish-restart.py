@@ -113,7 +113,7 @@ TESTS = {
     "c0_c4_physical_occurrences_keep_whole_generations",
 }
 
-TESTS.update({"backend::capture_framing_controls", "backend::detached_capture_remains_releasable", "tails::shipping::gateway_response_controls", "oracle::provenance_and_occupancy_controls", "composition::host_child", "composition::structural_report_controls", *SCENARIOS})
+TESTS.update({"backend::capture_framing_controls", "backend::detached_capture_remains_releasable", "tails::shipping::gateway_response_controls", "tails::shipping::late_mounted_writer_bin_put_is_refused", "oracle::provenance_and_occupancy_controls", "composition::host_child", "composition::structural_report_controls", *SCENARIOS})
 
 
 def required_tests(system="Linux"):

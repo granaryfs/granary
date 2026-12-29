@@ -442,6 +442,17 @@ fn read_bin_index(bytes: &[u8]) -> Result<(Vec<BinIndexEntry>, u64), DecodeError
             what: "object type (want bin)",
         });
     }
+    decode_bin_index(&mut c)
+}
+
+/// Reads the count and complete frame index, leaving the cursor just past the index.
+/// Returns the offset at which the last frame must end.
+///
+/// # Errors
+/// Returns a decode error for an invalid count, grain id or frame extent.
+pub fn decode_bin_index(
+    c: &mut encoding::Cursor<'_>,
+) -> Result<(Vec<BinIndexEntry>, u64), DecodeError> {
     let count = c.u32()?;
     if count == 0 {
         return Err(DecodeError::Invalid {
@@ -464,7 +475,7 @@ fn read_bin_index(bytes: &[u8]) -> Result<(Vec<BinIndexEntry>, u64), DecodeError
     // unobservable by a portable test (the same residual class as
     // the binmap shard decoder's pre-allocation
     // guard).
-    if bytes.len() < BIN_FIXED_HEADER_LEN + count as usize * BIN_INDEX_ENTRY_LEN {
+    if c.remaining() < count as usize * BIN_INDEX_ENTRY_LEN {
         return Err(DecodeError::Truncated);
     }
     let mut entries = Vec::with_capacity(count as usize);
@@ -601,8 +612,8 @@ fn plan_bins_with_retry_rule(
                 },
             });
         }
-        // A frame can exceed the retry target on its own. The count guard
-        // gives it a bin to itself without emitting an empty range first.
+        // If the compressed frame and its index row exceed the retry target,
+        // the count guard lets it start a bin. The next frame starts another.
         let count = i - start;
         // The look-ahead term: what this bin WOULD declare with this
         // frame in it. `saturating_add` and not a bare `+` — the sum is

@@ -29,6 +29,7 @@ struct Case {
     remote: Arc<Remote>,
     writer: [u8; 16],
     record: granary_core::retained_submission::Submission,
+    repair_acknowledgement: Option<[u8; 16]>,
 }
 
 /// Drives a sealed one-file commit through the supplied authority answers.
@@ -105,6 +106,8 @@ fn case_after_drive(
         io,
         remote,
         writer,
+        repair_acknowledgement: matches!(plan.last(), Some(PublishPlan::InvalidReference))
+            .then_some(record.publication_id),
         record,
     }
 }
@@ -169,6 +172,7 @@ fn durable_reports(case: &Case) -> Option<Vec<RefusalReport>> {
         .refusal_reports
 }
 
+/// Delivers saved reports, suppressing repair for invalid-reference cases.
 fn deliver(
     case: &Case,
     runtime: &tokio::runtime::Runtime,
@@ -188,12 +192,14 @@ fn deliver(
         runtime,
         case.writer,
         faults,
-        |command, key, mut entropy, rng| {
+        |mut command, key, mut entropy, rng| {
+            command.acknowledge_resend = case.repair_acknowledgement;
             command.run_with_refusal_reports(&case.remote.time, key, &mut entropy, rng, sink)
         },
     )
 }
 
+/// Matching acknowledgements resend exactly; ordinary recovery may repair a live boundary.
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -290,7 +296,7 @@ fn recover_refusal_missing_explore() {
             if missing_before {
                 assert_eq!(
                     (seen.sends - before, seen.archived, seen.retained.is_some()),
-                    (usize::from(ack), false, true),
+                    (1, false, true),
                     "{name} step{index}: (sends by this run, archived, still retained) over a saved missing-reference: {seen:?}"
                 );
             }
@@ -303,6 +309,7 @@ fn recover_refusal_missing_explore() {
     }
 }
 
+/// An acknowledgement for another publication leaves recovery free to send a replacement.
 #[test]
 fn recover_refusal_wrong_ack() {
     let runtime = runtime();
@@ -313,12 +320,28 @@ fn recover_refusal_wrong_ack() {
     println!("OBS wrong-ack: {seen:?}");
     assert_eq!(
         (seen.sends, seen.archived, seen.retained.is_some()),
-        (1, false, true)
+        (2, false, true)
     );
+    let sends = case.remote.publication_sends.lock().unwrap();
+    assert_ne!(sends[1], sends[0], "recovery must send replacement bytes");
+    let mut reopened = start(&case.scratch, &case.io, 131);
+    let after = super::selected::retained(&mut reopened).unwrap();
+    let [original, replacement] = after.candidates.as_slice() else {
+        panic!(
+            "expected original and replacement candidates, got {:?}",
+            after.candidates
+        );
+    };
+    assert_eq!(original.root, case.record.candidates[0].root);
+    assert_eq!(
+        sends.iter().map(Vec::as_slice).collect::<Vec<_>>(),
+        [original.root.as_slice(), replacement.root.as_slice()]
+    );
+    assert!(seen.result.starts_with("Ok(JournalFinished"), "{seen:?}");
+    assert_eq!(after.publication_id, case.record.publication_id);
 }
 
-/// Plain recovery completes after stripping the refused boundary and a rerun
-/// finds no work to send.
+/// Recovery strips the refused boundary and a rerun finds no work to send.
 #[test]
 fn recover_refusal_settles_without_an_error_after_archiving() {
     let runtime = runtime();
@@ -327,7 +350,7 @@ fn recover_refusal_settles_without_an_error_after_archiving() {
         (PublishPlan::WorkLimit, "publish-work-limit"),
     ] {
         let case = case(&runtime, &[PublishPlan::Timeout, refusal], Reveal::Foreign);
-        let seen = recover(&case, &runtime, None);
+        let seen = recover(&case, &runtime, case.repair_acknowledgement);
         println!("OBS settled refusal: {seen:?}");
         assert!(
             !(seen.archived && seen.result.starts_with("Err(")),
@@ -342,7 +365,7 @@ fn recover_refusal_settles_without_an_error_after_archiving() {
                     .any(|entry| entry.refusal.token() == token)
             ),
             (true, true, true),
-            "plain recovery must finish with the saved refusal: {seen:?}"
+            "recovery must finish with the saved refusal: {seen:?}"
         );
         let rerun = recover(&case, &runtime, None);
         assert_eq!(
@@ -523,7 +546,7 @@ fn archived_refusal_premise(case: &Case) -> (RecoveryRule, Vec<(bool, bool)>) {
     (rule, matches)
 }
 
-/// Both reportable refusals survive archive, report-recording and release cuts.
+/// Both reportable refusals survive archive, report and release cuts.
 #[test]
 fn an_archived_refusal_is_reported_after_an_interrupted_rerun() {
     let runtime = runtime();
@@ -548,7 +571,7 @@ fn an_archived_refusal_is_reported_after_an_interrupted_rerun() {
                 &runtime,
                 case.writer,
                 None,
-                None,
+                case.repair_acknowledgement,
                 faults.clone(),
             )
             .map_err(|e| e.to_string());
@@ -588,8 +611,8 @@ fn an_archived_refusal_is_reported_after_an_interrupted_rerun() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// A replacement boundary or landing must carry the earlier refusal through
-/// a restart until delivery is durably acknowledged.
+/// A replacement boundary or landing carries the earlier refusal through a
+/// restart until delivery is durably acknowledged.
 #[test]
 fn refusal_reports_survive_replacement_boundary_and_landing_cuts() {
     let runtime = runtime();
@@ -622,7 +645,7 @@ fn refusal_reports_survive_replacement_boundary_and_landing_cuts() {
                     &runtime,
                     case.writer,
                     None,
-                    None,
+                    case.repair_acknowledgement,
                     faults.clone(),
                 );
                 assert!(first.is_err(), "{token} {reveal:?}/{phase}: {first:?}");

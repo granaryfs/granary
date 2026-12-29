@@ -383,7 +383,7 @@ pub(super) struct Fixture {
     pub(super) source: PathBuf,
     pub(super) store: PathBuf,
     pub(super) endpoint: String,
-    pin: String,
+    pub(super) pin: String,
     task: Option<tokio::task::JoinHandle<()>>,
     shutdown: Option<tokio::sync::watch::Sender<bool>>,
 }

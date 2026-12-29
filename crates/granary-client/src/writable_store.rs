@@ -518,6 +518,7 @@ pub struct WritableStore<P: OverlayIo> {
     landing_refresh: Option<u64>,
     measured_attempts: std::collections::BTreeMap<granary_core::hash::GrainId, u32>,
     engine_attached: bool,
+    pub(crate) reference_repair: bool,
     /// The only holder of the mount's pinned view; `None` until a mount binds one.
     mount_pin: Option<std::sync::Arc<ViewContext>>,
     commit_lane: Option<u64>,
@@ -662,6 +663,7 @@ impl<P: OverlayIo> WritableStore<P> {
             landing_refresh: None,
             measured_attempts: std::collections::BTreeMap::new(),
             engine_attached: false,
+            reference_repair: false,
             mount_pin: None,
             commit_lane: None,
             commit_conflict: false,

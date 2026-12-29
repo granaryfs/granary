@@ -24,7 +24,7 @@
 //! `NoPinsRemedy::MountHasNoSecondRoute`.
 //! In the crate root, `cmd_mount_gran` forwards to `cmd_mount_gran_with_support`.
 //! That dispatch writes the `mount.gran` usage diagnostic on parse failure.
-// @file-disposition-lines: 6011
+// @file-disposition-lines: 6022
 // @file-disposition: SPLIT — The kernel's mount table is a second subject and lives in attach/mount_table.rs, whose one production reach back into this file is MountPreflightError. WHAT REMAINS THE SUBJECT HERE is the attachment LIFECYCLE — parsing, preflight, attachment, shutdown and detachment, whose ORDERING decides whether an attachment is stranded, an unrelated filesystem is detached, or shutdown is misreported. The mount_table child holds the OBSERVATION and this file holds the POLICY: TargetRows reports what the kernel's rows say, and umount_preflight_verdict and umount_postcheck_verdict decide what that permits, deliberately disagreeing about AllGran. The stop_signals child owns SIGHUP, SIGINT and SIGTERM from the start of the command, says which coordinator gets them, and lets a SIGINT or SIGTERM end a wait for a mount helper that hangs. The control child owns endpoint custody, the saved record of every mount, authenticated wire exchange and bounded result delivery. The dead_mount child owns the evidence on which gran umount removes a mount by name whose serving process has ended. The boot child owns the directories of a mount that a service starts from its card, and the command that makes them. The status child owns what gran status can find out about the mounts of this machine without touching a mountpoint. This file owns control startup, coordinator ordering, outcome classification and command policy. The evidence functions live in the children and their callers, which fix the ordering, stay in this file. check-file-dispositions.sh reads this directive at EVERY size, and the line-count assertion above is the half it can check; the subject sentences here are maintained by hand, because whether they are true is not a machine question.
 
 use std::borrow::Cow;
@@ -2921,6 +2921,17 @@ fn writable_attach_diagnostic(mountpoint: &Path, error: &dyn std::fmt::Display) 
     )
 }
 
+/// Reports a writable startup refusal with the mount command's terminal prefix.
+fn report_writable_start_error(
+    error: &granary_client::WritableStartError,
+    args: &MountArgs,
+    connection: &MountConnection,
+    report: &dyn Fn(std::fmt::Arguments<'_>),
+) {
+    let diagnostic = writable_start_diagnostic(error, args, connection);
+    report(format_args!("gran mount: {diagnostic}"));
+}
+
 /// Renders writable startup errors with a shell-quoted next command when available.
 fn writable_start_diagnostic(
     error: &granary_client::WritableStartError,
@@ -3001,8 +3012,9 @@ fn writable_start_diagnostic(
         return diagnostic;
     }
 
+    let retry_notice = args.force.then_some("The retry needs an empty mountpoint.");
     if let Some(diagnostic) =
-        crate::terminal::writable_store_diagnostic(error, "gran mount", None, |scope| {
+        crate::terminal::writable_store_diagnostic(error, "gran mount", retry_notice, |scope| {
             discovery_command(args, connection, true, scope, false)
         })
     {
@@ -4413,8 +4425,7 @@ fn writable_mount_attempt(
     let proof = match proof {
         Ok(proof) => proof,
         Err(error) => {
-            let diagnostic = writable_start_diagnostic(&error, args, connection);
-            report(format_args!("gran mount: {diagnostic}"));
+            report_writable_start_error(&error, args, connection, report);
             return Err(MountRefusal::Writable);
         }
     };

@@ -29,6 +29,38 @@ const _: () =
 /// The longest wait between two sends of one drive. A longer one ends the drive.
 pub(crate) const MAX_RESEND_BACKOFF: Duration = Duration::from_secs(5);
 
+/// One repair allowance owned by a start or recovery invocation.
+#[derive(Debug)]
+pub(crate) struct ReferenceRepairBudget {
+    used: std::sync::atomic::AtomicBool,
+    acknowledged: Option<[u8; 16]>,
+}
+
+impl ReferenceRepairBudget {
+    /// Creates an allowance while excluding the explicitly acknowledged boundary.
+    pub(crate) fn new(acknowledged: Option<[u8; 16]>) -> Self {
+        Self {
+            used: std::sync::atomic::AtomicBool::new(false),
+            acknowledged,
+        }
+    }
+
+    /// Whether this boundary follows automatic repair, even after its allowance is spent.
+    pub(crate) fn permits(&self, publication: [u8; 16]) -> bool {
+        self.acknowledged != Some(publication)
+    }
+
+    /// Claims the invocation's sole repair before invalidating any hints.
+    pub(crate) fn take(&self, publication: [u8; 16]) -> bool {
+        self.permits(publication) && !self.used.swap(true, std::sync::atomic::Ordering::AcqRel)
+    }
+
+    /// Whether preparation must use the small retry packing target.
+    pub(crate) fn used(&self) -> bool {
+        self.used.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
 /// Lowers a saved exemption count to the durable attempts that could have earned it.
 pub(crate) fn backed_exemptions(attempts: u64, record: &Submission) -> u16 {
     record
@@ -167,6 +199,24 @@ impl AuthorityTransport for HttpStore {
 /// poison the handle; only a fresh handle and a synced load may resume it.
 /// The history point is optional and exempt from both rules.
 pub trait PublicationJournal: GrainSource {
+    /// Whether this admitted journal has an unused automatic reference repair allowance.
+    /// This query does not claim the allowance or mutate durable state.
+    fn permits_reference_repair(&self) -> bool {
+        false
+    }
+    /// Claims the caller's repair allowance and invalidates stale upload hints.
+    /// A resumed transition consumes the allowance without invalidating new confirmations.
+    /// Journals without an admitted live boundary leave repair disabled.
+    /// # Errors
+    /// Ownership, deadline or durable invalidation failure.
+    /// # Cancellation safety
+    /// A worker may finish invalidation after cancellation; the old refusal remains retryable.
+    fn begin_reference_repair(
+        &mut self,
+        _pending: bool,
+    ) -> impl Future<Output = Result<bool, RecoveryError>> {
+        async { Ok(false) }
+    }
     /// Check the caller's remaining budget before reserving a publish attempt.
     /// # Errors
     /// The remaining drive budget cannot cover the journal's dispatch floor.

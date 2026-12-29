@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::WritableAuthority as _;
+use crate::overlay_store::upload_progress::tests::upload_progress_file;
 use crate::overlay_test_support::{
     Authority, AuthorityState, BinPutFault, BinPuts, PublishedTree, bin_put_attempt_count,
     paused_runtime, stamp,
@@ -308,7 +309,7 @@ fn small_plan_survives_a_503_and_a_lost_answer() {
 #[test]
 fn selection_keeps_one_record_per_new_piece() {
     let piece = GrainId::of(b"piece");
-    let order = Uploads::default().select(&[piece, piece]);
+    let order = Uploads::default().select(&[piece, piece], None);
     assert_eq!(order.pieces, [piece]);
 }
 
@@ -582,14 +583,212 @@ fn generic_upload_uses_the_first_ordinal_and_keeps_its_puts_at_capacity() {
             UploadContext::default(),
             |_| Ok(()),
         )
-        .await
-        .unwrap();
-        assert_eq!(added.entries[0].bin_ordinal, BIN_TABLE_MAX_BINS);
+        .await;
         let state = state.lock().unwrap();
         let puts = &state.bin_puts.as_ref().unwrap().attempts;
-        assert_eq!(puts.len(), 3);
+        assert_eq!(puts.len(), 2, "the overflowing bin reached storage");
+        assert!(
+            matches!(added, Err(PublishError::EncodeBinmap(EncodeBinmapError::TooManyBins { count }))
+            if count == BIN_TABLE_MAX_BINS as usize + 1)
+        );
         assert_eq!(puts[1].stored, Some(false));
-        assert_eq!(puts[2].stored, Some(true));
+    });
+}
+
+#[test]
+fn expiring_put_stays_pending_until_the_caller_times_out() {
+    with_link(async |remote, state| {
+        state
+            .lock()
+            .unwrap()
+            .bin_puts
+            .as_mut()
+            .unwrap()
+            .faults
+            .insert(0, BinPutFault::Expire(Duration::ZERO));
+        let (ids, objects) = objects([vec![1]]);
+        let source = VerifiedGrains::new(&objects);
+        let put = upload_bins(
+            &remote,
+            &source,
+            &ids,
+            &[],
+            UploadContext::default(),
+            |_| Ok(()),
+        );
+        let result = tokio::time::timeout(Duration::from_secs(1), put).await;
+        assert!(
+            result.is_err(),
+            "the expiring PUT answered before the caller timed out"
+        );
+        assert_eq!(bin_put_attempt_count(&state), 1);
+    });
+}
+
+#[test]
+fn running_upload_marks_small_before_the_put_guard_and_restores_on_refusal() {
+    with_link(async |remote, state| {
+        let (ids, objects) = objects([vec![1]]);
+        let uploads = Mutex::new(Uploads::default());
+        let access = upload_access(&uploads);
+        let check_put = |_| {
+            assert!(
+                uploads.lock().unwrap().small,
+                "PUT guard ran before the mark"
+            );
+            Err(PublishError::BadPlan)
+        };
+        let context = UploadContext {
+            check_put: Some(&check_put),
+            ..tracked(&access)
+        };
+        let result = upload_bins(
+            &remote,
+            &VerifiedGrains::new(&objects),
+            &ids,
+            &[],
+            context,
+            |_| Ok(()),
+        )
+        .await;
+        assert!(matches!(result, Err(PublishError::BadPlan)));
+        assert!(
+            !uploads.lock().unwrap().small,
+            "PUT refusal left the mark set"
+        );
+        assert_eq!(bin_put_attempt_count(&state), 0);
+    });
+}
+
+#[test]
+fn durable_upload_checks_the_deadline_after_saving_the_marker() {
+    with_link(async |remote, state| {
+        let (_scratch, file) = upload_progress_file();
+        let (ids, objects) = objects([vec![1]]);
+        let check_put = |_| {
+            if file.load().unwrap().small() {
+                return Err(PublishError::Coordination(Box::new(crate::sync::refused(
+                    "SyncDeadline",
+                ))));
+            }
+            Ok(())
+        };
+        let context = UploadContext {
+            check_put: Some(&check_put),
+            progress: Some(&file),
+            ..Default::default()
+        };
+        let result = upload_bins(
+            &remote,
+            &VerifiedGrains::new(&objects),
+            &ids,
+            &[],
+            context,
+            |_| Ok(()),
+        )
+        .await;
+        assert_eq!(
+            bin_put_attempt_count(&state),
+            0,
+            "PUT began after the deadline"
+        );
+        assert!(
+            matches!(result, Err(PublishError::Coordination(error)) if matches!(*error, crate::CoordinationError::Refused("SyncDeadline")))
+        );
+    });
+}
+
+/// An expired deadline refuses before writing the in-flight marker.
+#[test]
+fn durable_upload_expired_before_marker_leaves_no_marker() {
+    with_link(async |remote, state| {
+        let (_scratch, file) = upload_progress_file();
+        let (ids, objects) = objects([vec![1]]);
+        let check_put = |_| {
+            Err(PublishError::Coordination(Box::new(crate::sync::refused(
+                "SyncDeadline",
+            ))))
+        };
+        let result = upload_bins(
+            &remote,
+            &VerifiedGrains::new(&objects),
+            &ids,
+            &[],
+            UploadContext {
+                check_put: Some(&check_put),
+                progress: Some(&file),
+                ..Default::default()
+            },
+            |_| Ok(()),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(PublishError::Coordination(error)) if matches!(*error, crate::CoordinationError::Refused("SyncDeadline")))
+        );
+        assert_eq!(bin_put_attempt_count(&state), 0);
+        assert!(
+            !file.load().unwrap().small(),
+            "expired upload saved a marker"
+        );
+    });
+}
+
+#[test]
+fn repacked_confirmation_preserves_the_rest_of_an_old_bin() {
+    with_link(async |remote, state| {
+        let (_scratch, file) = upload_progress_file();
+        let (ids, objects) = objects((1..=9).map(|seed| fill(seed, 8 * 1024 * 1024)));
+        let source = VerifiedGrains::new(&objects);
+        let mut base = crate::publish::full_bin_table();
+        base.truncate(base.len() - 2);
+        let ship = |selected, base, check_put| {
+            upload_bins(
+                &remote,
+                &source,
+                selected,
+                base,
+                UploadContext {
+                    check_put,
+                    progress: Some(&file),
+                    ..Default::default()
+                },
+                |_| Ok(()),
+            )
+        };
+        let old_a = [ids[0], ids[8]];
+        let a = ship(&old_a, &[], None).await.unwrap();
+        ship(&ids[1..2], &[], None).await.unwrap();
+        assert_eq!(bin_put_attempt_count(&state), 2);
+        let check_put = |_| {
+            if bin_put_attempt_count(&state) == 3 {
+                return Err(PublishError::Coordination(Box::new(crate::sync::refused(
+                    "SyncDeadline",
+                ))));
+            }
+            Ok(())
+        };
+        let result = ship(&ids, &base, Some(&check_put)).await;
+        assert!(
+            matches!(result, Err(PublishError::Coordination(error)) if matches!(*error, crate::CoordinationError::Refused("SyncDeadline")))
+        );
+        let fresh = {
+            let state = state.lock().unwrap();
+            let puts = &state.bin_puts.as_ref().unwrap().attempts;
+            assert_eq!(puts.len(), 3);
+            assert_eq!(puts[2].pieces, ids[..8]);
+            puts[2].digest
+        };
+        let resumed = ship(&ids, &base, None).await.unwrap();
+        assert_eq!(
+            bin_put_attempt_count(&state),
+            3,
+            "restart resent a confirmed grain"
+        );
+        assert_eq!(resumed.bins.len(), BIN_TABLE_MAX_BINS as usize);
+        for entry in resumed.entries {
+            let expected = if entry.id == ids[8] { a.bins[0] } else { fresh };
+            assert_eq!(resumed.bins[entry.bin_ordinal as usize], expected);
+        }
     });
 }
 

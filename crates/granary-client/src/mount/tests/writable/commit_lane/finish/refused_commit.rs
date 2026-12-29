@@ -10,6 +10,7 @@ use super::residual::{restart_or_recover, retained, store_bytes, submission_path
 use super::*;
 use granary_core::retained_submission::{self, Submission};
 
+mod reference_repair;
 mod restored_overlay;
 
 /// A mount whose drive was cut in the merge that a saved `stale-base` asks
@@ -88,8 +89,9 @@ fn stopped_after_one_send(unknown: bool) -> Stopped {
     stop_after_one_send(fixture, unknown)
 }
 
-/// Stops this fixture with one unanswered or refused publication attempt.
+/// Stops this fixture after one new unanswered or refused publication attempt.
 fn stop_after_one_send(fixture: EngineMount, unknown: bool) -> Stopped {
+    let sent = fixture.publications();
     let lane = fixture.construct(70).unwrap();
     fixture
         .faults
@@ -113,7 +115,7 @@ fn stop_after_one_send(fixture: EngineMount, unknown: bool) -> Stopped {
                 .all(|candidate| candidate.evidence.never_decided()),
         ),
         (
-            1,
+            sent + 1,
             Some((1, 0, false)),
             (!unknown).then(|| (503, "enrollment-unavailable".to_owned())),
             !unknown,
@@ -307,7 +309,7 @@ fn resumes_archived_reportable_refusal(lost_sync: bool) {
         let retry = recover_with_reports(
             &stopped,
             super::release::carrier(&stopped).writer,
-            (None, None),
+            (None, None, None),
             130,
             crate::FaultControl::default(),
             (&stopped.tree.seed, &trusted(&stopped.tree)),
@@ -401,7 +403,9 @@ fn a_lost_answer_after_a_stale_base_still_publishes_once() {
         dispatch_floor: Some(BOUND / 2),
         ..FinishHooks::default()
     });
-    let cut = restart_or_recover(&stopped, false, &crate::FaultControl::default());
+    let cut = restart_paused(&stopped, &Events::default())
+        .map(|_| ())
+        .map_err(|error| error.to_string());
     finish_hooks_for_test(FinishHooks::default());
     assert_eq!(
         (
@@ -526,30 +530,94 @@ fn a_start_continues_a_commit_that_is_not_refused_for_good() {
     }
 }
 
-/// Without consent, neither a recovery nor a start replaces a commit refused
-/// with `missing-reference`, or publishes anything for it.
+/// Both finishing routes replace a reference refusal within the retained submission.
 #[test]
-fn a_missing_reference_is_not_replaced_without_consent() {
+fn reference_refusal_replaces_in_same_submission() {
+    let mut failures = Vec::new();
+    for token in [b"missing-reference".as_slice(), b"invalid-reference"] {
+        for recover in [false, true] {
+            let stopped = stopped_after_one_send(false);
+            save_answer(&stopped, 400, token);
+            let before = retained(&stopped);
+            let result = restart_or_recover(&stopped, recover, &crate::FaultControl::default());
+            if let Err(error) = result {
+                failures.push((String::from_utf8_lossy(token).into_owned(), recover, error));
+                continue;
+            }
+            let after = retained(&stopped);
+            assert!(
+                after.is_complete(),
+                "repair must finish the retained submission"
+            );
+            assert_eq!(after.publication_id, before.publication_id);
+            assert!(after.candidates.len() > before.candidates.len());
+            assert!(
+                after
+                    .candidates
+                    .iter()
+                    .all(|candidate| { Some(candidate.request) == before.current })
+            );
+            assert_eq!(nesting::restart_and_read(&stopped, b"a").unwrap(), DIRTY);
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "automatic replacement refused: {failures:?}"
+    );
+}
+
+/// Leaves only the saved journal header, simulating loss of every recorded boundary.
+#[track_caller]
+fn remove_journal_records(stopped: &Stopped) {
+    let journal =
+        overlay_area(&stopped.paths, &input(&stopped.tree, &stopped.paths)).join("journal");
+    let bytes = std::fs::read(&journal).unwrap();
+    std::fs::write(
+        journal,
+        &bytes[..granary_core::overlay_journal::JOURNAL_HEADER_LEN],
+    )
+    .unwrap();
+}
+
+/// A missing boundary still stops both routes before reconstructing refused work.
+#[test]
+fn a_missing_boundary_blocks_missing_reference_repair() {
     let stopped = stopped_after_one_send(false);
     save_answer(&stopped, 400, b"missing-reference");
-    let publication = retained(&stopped).publication_id;
+    remove_journal_records(&stopped);
+    let before = retained(&stopped);
     let base = remote_seq(&stopped.tree, &runtime());
     for recover in [true, false] {
         let result = restart_or_recover(&stopped, recover, &crate::FaultControl::default());
-        assert!(
-            result
-                .as_ref()
-                .is_err_and(|error| !recover || error.contains("missing-reference")),
-            "recover={recover}: {result:?}"
+        let refusal = if recover {
+            format!(
+                "missing-reference for publication {}",
+                granary_core::encoding::hex(&before.publication_id)
+            )
+        } else {
+            "WritableRecoveryRequired".into()
+        };
+        let after = retained(&stopped);
+        assert_eq!(after.candidates, before.candidates, "recover={recover}");
+        assert_eq!(
+            after.last_response, before.last_response,
+            "recover={recover}"
         );
+        assert_eq!(after.phase, before.phase, "recover={recover}");
+        assert_eq!(after.current, before.current, "recover={recover}");
+        assert!(
+            !crate::recovery::reference_repair_pending(&after),
+            "recover={recover}"
+        );
+        assert_eq!(result, Err(refusal), "recover={recover}");
         assert_eq!(
             (
-                retained(&stopped).publication_id,
+                after.publication_id,
                 open_boundary_count(&stopped),
                 publications(&stopped),
                 remote_seq(&stopped.tree, &runtime()),
             ),
-            (publication, 1, 1, base),
+            (before.publication_id, 0, 1, base),
             "recover={recover}: {result:?}"
         );
     }
@@ -559,10 +627,7 @@ fn a_missing_reference_is_not_replaced_without_consent() {
 /// registers or publishes anything.
 #[test]
 fn a_start_sends_nothing_before_a_refusal_is_reported() {
-    for (status, token) in [
-        (400, b"invalid-reference".as_slice()),
-        (413, b"publish-work-limit".as_slice()),
-    ] {
+    for (status, token) in [(413, b"publish-work-limit".as_slice())] {
         let stopped = stopped_after_one_send(false);
         save_answer(&stopped, status, token);
         let (before, sent) = counted(&stopped);

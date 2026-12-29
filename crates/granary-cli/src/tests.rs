@@ -46,6 +46,23 @@ use std::os::unix::ffi::OsStringExt as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// Runs the child test binary with an exact filter and captures its output and exit status.
+pub(super) fn test_probe(probe: &str) -> std::process::Output {
+    std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", probe, "--nocapture"])
+        .output()
+        .unwrap()
+}
+
+/// Returns the exact-filter child's exit success and UTF-8 stderr, even if no test matches.
+pub(super) fn test_probe_stderr(probe: &str) -> (bool, String) {
+    let output = test_probe(probe);
+    (
+        output.status.success(),
+        String::from_utf8(output.stderr).unwrap(),
+    )
+}
+
 // ----------------------------------------- time and writer identity at the CLI edge
 
 /// A cryptographic-randomness source that hands out a known stream:

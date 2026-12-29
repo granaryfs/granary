@@ -544,6 +544,10 @@ enum RecoverRunError {
 
 impl RecoverRunError {
     /// Renders a local store or writer refusal and a safe retry when available.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the dispatcher keeps the recovery refusal and its retry inputs together"
+    )]
     fn store_diagnostic(&self, args: &RecoverArgs) -> Option<String> {
         use granary_client::{
             OverlayError, PublicationStoreError, PublicationStoreErrorKind, RecoveryError,
@@ -554,6 +558,9 @@ impl RecoverRunError {
             return None;
         };
         match error {
+            RecoveryCommandError::MissingReferenceResend { publication_id, .. } => {
+                return Some(resend_diagnostic(args, error, *publication_id));
+            }
             RecoveryCommandError::Acknowledgement {
                 missing_commit_consent: Some(id),
                 ..
@@ -665,6 +672,28 @@ impl RecoverRunError {
             Self::Message(_) | Self::SigningKeyRefused(_) => None,
         }
     }
+}
+
+/// Renders the fenced publication's exact resend using this call's recovery settings.
+fn resend_diagnostic(args: &RecoverArgs, error: &RecoveryCommandError, id: [u8; 16]) -> String {
+    let sentence = terminal::named_refusal_sentence(
+        "The server could not find a publication reference and the store keeps your saved files, so run this exact resend after restoring the missing data.",
+        &error.to_string(),
+    );
+    let next = args
+        .retry_command(&args.logging, args.writer, None)
+        .map_or_else(
+            |input| {
+                let mut command = String::from("gran recover");
+                append_recovery_consent(&mut command, "--acknowledge-resend", id);
+                terminal::command_input_remedy(&command, input)
+            },
+            |mut command| {
+                append_recovery_consent(&mut command, "--acknowledge-resend", id);
+                command
+            },
+        );
+    format!("gran recover: {sentence}\n{next}")
 }
 
 /// Renders a takeover request and keeps this call's still-unused omission consent.

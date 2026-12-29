@@ -315,6 +315,12 @@ pub enum RecoveryCommandError {
         /// The event reason identifying the blocked step or failed proof.
         reason: &'static str,
     },
+    /// A live fenced publication needs an exact resend after its missing data is restored.
+    MissingReferenceResend {
+        publication_id: [u8; 16],
+        /// Whether an earlier attempt could still have landed.
+        uncertain: bool,
+    },
     /// The saved commit was not published and its changes are missing.
     UnpublishedCommit {
         publication_id: [u8; 16],
@@ -351,6 +357,14 @@ impl std::fmt::Display for RecoveryCommandError {
             ),
             Self::Conflict { .. } => f.write_str("intent refused: RecoveryConflict"),
             Self::JournalBlocked { .. } => f.write_str("intent refused: RecoveryJournalBlocked"),
+            Self::MissingReferenceResend {
+                publication_id,
+                uncertain,
+            } => CoordinationError::SyncRefusal(crate::SyncRefusalKind::MissingReference {
+                publication: *publication_id,
+                uncertain: *uncertain,
+            })
+            .fmt(f),
             Self::WriterMismatch {
                 path,
                 volume,
@@ -619,6 +633,12 @@ impl<
         // The steps below follow the path, which must still name this store.
         crate::writable_start::check_store_at_root(&store)?;
         crate::writable_start::check_store_scope(&store, &mut io, &scope, &volume)?;
+        let hint = crate::overlay_store::upload_progress::file_name(&scope_digest, &volume);
+        crate::overlay_store::upload_progress::remove_temporary(
+            &mut io,
+            store.publication_root(),
+            &hint,
+        );
         let area = area_path(store.publication_root(), &scope, &volume)
             .map_err(CoordinationError::from)?;
         let acknowledged_missing_commit = self.admit_unpublished_commit(&mut store, &mut io)?;
@@ -1221,6 +1241,20 @@ impl<
                 reason.set("publication");
                 let selected_evidence = store.has_unanswered_selected_prefix();
                 let local_proof = store.verify_local_selected();
+                // A pending repair has no reserved replacement to resend.
+                let acknowledge_resend = if let Some(id) = self.acknowledge_resend
+                    && !store
+                        .publication_read_transaction(|journal| journal.observe(&scope, &volume))?
+                        .as_ref()
+                        .is_some_and(|record| {
+                            record.publication_id == id && super::reference_repair_pending(record)
+                        }) {
+                    Some(id)
+                } else {
+                    None
+                };
+                let reference_repair = super::ReferenceRepairBudget::new(acknowledge_resend);
+
                 let action_rule = if deferred_terminal
                     && (!selected_evidence || local_proof.is_ok())
                     && store.reconcile_terminal_publication()?
@@ -1238,7 +1272,7 @@ impl<
                 }
                 crate::writable_start::check_deadline(Some(deadline))?;
                 if (boundary || retained)
-                    && (!selected_evidence || fenced || self.acknowledge_resend.is_some())
+                    && (!selected_evidence || fenced || acknowledge_resend.is_some())
                 {
                     if selected_evidence && local_proof.is_err() {
                         let published =
@@ -1267,6 +1301,8 @@ impl<
                         }
                     }
                     reason.set("publication");
+                    let repair_proved =
+                        local_proof.is_ok() || !store.has_selected_ordinary_recovery_evidence();
                     let reported = self.runtime.block_on(async {
                         tokio::time::timeout_at(
                             deadline,
@@ -1274,12 +1310,25 @@ impl<
                                 &mut store,
                                 self.transport,
                                 self.publisher_keys,
-                                self.acknowledge_resend,
+                                acknowledge_resend,
                                 Some(secure),
+                                repair_proved.then_some(&reference_repair),
                             ),
                         )
                         .await
                         .map_err(|_| CoordinationError::Refused("SyncDeadline"))?
+                    });
+                    let reported = reported.map_err(|error| match error {
+                        RecoveryCommandError::Coordination(CoordinationError::SyncRefusal(
+                            crate::SyncRefusalKind::MissingReference {
+                                publication,
+                                uncertain,
+                            },
+                        )) if fenced => RecoveryCommandError::MissingReferenceResend {
+                            publication_id: publication,
+                            uncertain,
+                        },
+                        other => other,
                     })?;
                     conflict_reported.set(reported);
                     crate::writable_start::check_deadline(Some(deadline))?;
@@ -1366,6 +1415,7 @@ impl<
                             landing,
                             after_landing: || recover(RecoverEvent::FenceSettled("landed")),
                             may_publish: !already_released,
+                            reference_repair,
                             selection_transport: Some(self.transport),
                             local_proof,
                             keys: self.publisher_keys.clone(),

@@ -352,22 +352,23 @@ impl super::State {
     }
 }
 
-// Only decision-table refusals qualify. Attempt-local admission failures such
-// as a 429 cannot settle a previously accepted or unknown submission. A lost
-// tuple is removed only by the coordinator's judged durable-lost transition.
+/// Checks all-attempt evidence and whether the saved decision-table refusal still applies.
+/// Attempt-local admission failures such as a 429 cannot settle a previously
+/// accepted or unknown submission. The coordinator alone removes a lost tuple.
 pub(crate) fn terminal_non_landing(record: &Submission) -> bool {
     !crate::recovery::deferred_answer_pending(record)
         && !record.is_complete()
         && record.candidates.iter().all(|c| c.evidence.never_decided())
         && (record.candidates.is_empty()
             || record.last_response.as_ref().is_some_and(|answer| {
-                matches!(
-                    (answer.status, answer.token.as_slice()),
-                    (400, b"invalid-candidate" | b"invalid-reference")
-                        | (409, b"stale-base" | b"epoch-mismatch" | b"volume-damaged")
-                        | (404, b"no-log")
-                        | (413, b"too-large" | b"publish-work-limit")
-                )
+                match (answer.status, answer.token.as_slice()) {
+                    (400, b"invalid-reference") => crate::recovery::saved_reference_refusal(record),
+                    (400, b"invalid-candidate")
+                    | (409, b"stale-base" | b"epoch-mismatch" | b"volume-damaged")
+                    | (404, b"no-log")
+                    | (413, b"too-large" | b"publish-work-limit") => true,
+                    _ => false,
+                }
             }))
 }
 

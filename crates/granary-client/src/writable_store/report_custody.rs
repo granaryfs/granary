@@ -41,6 +41,7 @@ impl<P: OverlayIo> WritableStore<P> {
                 )
                 .map_err(|_| refuse())?;
             if archive.is_some_and(|record| {
+                // observe_exact_archive accepts only settled archives.
                 GrainId::of(&record.frozen.initial_root) == boundary.candidate
                     && reportable_refusal(&record).is_some()
             }) {

@@ -50,8 +50,12 @@ pub(super) struct Inputs<'a, R, C> {
 /// on the head the finish produced.
 ///
 /// # Errors
-/// The first refusal stops finishing and keeps the saved work needed for
+/// An unrepaired refusal stops finishing and keeps the saved work needed for
 /// recovery. A completed settlement or landing install can already be durable.
+#[expect(
+    clippy::too_many_lines,
+    reason = "keeps session opening, replay and the single finishing invocation in order"
+)]
 pub(super) fn finish_interrupted_shutdown<R, P, C>(
     inputs: Inputs<'_, R, C>,
     base: (GrainId, u64),
@@ -150,6 +154,7 @@ where
             send_budget: Some(send_budget),
             refuse: super::shared_finish::finish_refusal,
             may_publish: true,
+            reference_repair: crate::recovery::ReferenceRepairBudget::new(None),
             selection_transport,
             local_proof: mediator.verify_local_selected(),
             landing: None,

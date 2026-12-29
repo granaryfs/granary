@@ -163,3 +163,14 @@ pub fn access_list_decode_probe(data: &[u8]) {
     #[cfg(not(target_os = "linux"))]
     let _ = data;
 }
+
+/// The weekly fuzz input bound. A separate test measures the maximum disk record.
+pub const UPLOAD_PROGRESS_FUZZ_MAX_BYTES: usize = 8192;
+
+/// Exercises the upload record decoder with raw and checksummed inputs.
+///
+/// # Panics
+/// Panics if a decoded record does not re-encode to its input bytes.
+pub fn upload_progress_decode_probe(data: &[u8]) {
+    crate::overlay_store::upload_progress::fuzz_decode(data);
+}

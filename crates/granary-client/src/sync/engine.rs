@@ -781,6 +781,8 @@ pub struct SyncEngine<P: OverlayIo, R, S, C, M, E = TokioSyncRuntime> {
     commit_driver: Arc<AtomicUsize>,
     workspace_ledger: Arc<AtomicU64>,
     view_hook: OnceLock<Arc<dyn MountViewHook>>,
+    upload_progress: OnceLock<Box<dyn crate::overlay_store::upload_progress::UploadProgressStore>>,
+    reference_repair: OnceLock<ReferenceRepair>,
     /// Install every later landing through the hook's unattended install,
     /// without the adapter's gate: set when a shutdown begins on a mount
     /// whose adapter is gone.
@@ -838,6 +840,12 @@ pub struct SyncEngine<P: OverlayIo, R, S, C, M, E = TokioSyncRuntime> {
     /// Retry schedule bases and the values drawn from them.
     #[cfg(any(test, feature = "overlay-fault-tests"))]
     live_pauses: Mutex<Vec<(Duration, Duration)>>,
+}
+
+/// The finishing invocation's allowance and its store-bound upload record removal.
+struct ReferenceRepair {
+    budget: crate::recovery::ReferenceRepairBudget,
+    remove_upload_progress: Arc<dyn Fn() -> Result<(), CoordinationError> + Send + Sync>,
 }
 impl<P: OverlayIo, R, S, C, M, E> std::fmt::Debug for SyncEngine<P, R, S, C, M, E> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -940,6 +948,24 @@ impl<R, S, E: SyncRuntime> ObjectRemote<'_, R, S, E> {
         }
         Ok(())
     }
+    /// Checks the deadline and workspace before saving an in-flight upload.
+    fn check_bin_put(&self, bytes: usize) -> Result<(), granary_core::rootstore::RootStoreError> {
+        self.check()?;
+        let charge = Budget::<S>::object_charge(bytes).map_err(Budget::<S>::refuse)?;
+        let remaining = *self
+            .budget
+            .remaining
+            .lock()
+            .map_err(|_| Budget::<S>::refuse(refused("SyncGraphPoisoned")))?;
+        if charge > remaining {
+            // Report the same workspace refusal as the actual charge.
+            self.budget
+                .spend("put_bin", charge)
+                .map_err(Budget::<S>::refuse)?;
+        }
+        Ok(())
+    }
+
     /// Checks the waiter's cancellation and deadline before each object request.
     fn check(&self) -> Result<(), granary_core::rootstore::RootStoreError> {
         check_object_attempt(self.runtime, self.deadline, Some(self.reply))
@@ -1209,11 +1235,15 @@ impl<S> Budget<'_, S> {
         self.spend("other", bytes)
     }
     fn charge_as(&self, kind: &'static str, bytes: usize) -> Result<(), CoordinationError> {
-        let charge = (bytes as u64)
+        self.spend(kind, Self::object_charge(bytes)?)
+    }
+
+    /// Computes the workspace charge for one object copy and its working set.
+    fn object_charge(bytes: usize) -> Result<u64, CoordinationError> {
+        (bytes as u64)
             .checked_mul(8)
             .and_then(|n| n.checked_add(1024))
-            .ok_or_else(|| refused("SyncGraphOverflow"))?;
-        self.spend(kind, charge)
+            .ok_or_else(|| refused("SyncGraphOverflow"))
     }
     fn spend(&self, kind: &'static str, charge: u64) -> Result<(), CoordinationError> {
         #[cfg(test)]
@@ -1319,6 +1349,7 @@ where
         Ok(engine)
     }
 
+    /// Validates the supplied base and attaches the engine to the store with this runtime.
     #[expect(
         clippy::too_many_arguments,
         reason = "explicit independent storage, timing, signing and mount-binding seams"
@@ -1435,6 +1466,8 @@ where
                 commit_driver: Arc::new(AtomicUsize::new(0)),
                 workspace_ledger: Arc::new(AtomicU64::new(0)),
                 view_hook: OnceLock::new(),
+                upload_progress: OnceLock::new(),
+                reference_repair: OnceLock::new(),
                 local_install: AtomicBool::new(false),
                 answered: AtomicBool::new(false),
                 #[cfg(test)]
@@ -1477,6 +1510,26 @@ where
             }),
             post_generation,
         ))
+    }
+
+    /// Enables disk confirmations on a mount-less finishing engine.
+    pub(crate) fn set_upload_progress(
+        &self,
+        file: impl crate::overlay_store::upload_progress::UploadProgressStore + 'static,
+    ) {
+        let _ = self.upload_progress.set(Box::new(file));
+    }
+
+    /// Transfers the invocation's allowance and bound removal to its finishing engine.
+    pub(crate) fn set_reference_repair(
+        &self,
+        budget: crate::recovery::ReferenceRepairBudget,
+        remove_upload_progress: impl Fn() -> Result<(), CoordinationError> + Send + Sync + 'static,
+    ) {
+        let _ = self.reference_repair.set(ReferenceRepair {
+            budget,
+            remove_upload_progress: Arc::new(remove_upload_progress),
+        });
     }
 
     /// What the last projection attempt charged, including a refused attempt.
@@ -2553,6 +2606,11 @@ where
                 change,
             )
         };
+        let check_put = |bytes| {
+            remote
+                .check_bin_put(bytes)
+                .map_err(crate::PublishError::from)
+        };
         let accepted = before_send(self.runtime.as_ref(), reply, deadline, async {
             if full {
                 super::objects::accept_commit_projection(
@@ -2578,7 +2636,12 @@ where
                     crate::publish::uploads::UploadContext {
                         access: upload_serial
                             .map(|_| &update as crate::publish::uploads::UploadAccess<'_>),
-                        ..Default::default()
+                        progress: self.upload_progress.get().map(Box::as_ref),
+                        retry_small: self
+                            .reference_repair
+                            .get()
+                            .is_some_and(|repair| repair.budget.used()),
+                        check_put: self.upload_progress.get().map(|_| &check_put as _),
                     },
                 )
                 .await
