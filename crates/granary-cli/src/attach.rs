@@ -24,7 +24,7 @@
 //! `NoPinsRemedy::MountHasNoSecondRoute`.
 //! In the crate root, `cmd_mount_gran` forwards to `cmd_mount_gran_with_support`.
 //! That dispatch writes the `mount.gran` usage diagnostic on parse failure.
-// @file-disposition-lines: 6429
+// @file-disposition-lines: 6433
 // @file-disposition: SPLIT — The kernel's mount table is a second subject and lives in attach/mount_table.rs, whose one production reach back into this file is MountPreflightError. WHAT REMAINS THE SUBJECT HERE is the attachment LIFECYCLE — parsing, preflight, attachment, shutdown and detachment, whose ORDERING decides whether an attachment is stranded, an unrelated filesystem is detached, or shutdown is misreported. The mount_table child holds the OBSERVATION and this file holds the POLICY: TargetRows reports what the kernel's rows say, and umount_preflight_verdict and umount_postcheck_verdict decide what that permits, deliberately disagreeing about AllGran. The stop_signals child owns SIGHUP, SIGINT and SIGTERM from the start of the command, says which coordinator gets them, and lets a SIGINT or SIGTERM end a wait for a mount helper that hangs. The control child owns endpoint custody, the saved record of every mount, authenticated wire exchange and bounded result delivery. The dead_mount child owns the evidence on which gran umount removes a mount by name whose serving process has ended. The boot child owns the directories of a mount that a service starts from its card, and the command that makes them. The status child owns what gran status can find out about the mounts of this machine without touching a mountpoint. The startup child owns the decision to retry a card-backed read-only open, the pauses and the outage notices. This file owns control startup, coordinator ordering, outcome classification and command policy. The evidence functions live in the children and their callers, which fix the ordering, stay in this file. check-file-dispositions.sh reads this directive at EVERY size, and the line-count assertion above is the half it can check; the subject sentences here are maintained by hand, because whether they are true is not a machine question.
 
 use std::borrow::Cow;
@@ -3980,9 +3980,9 @@ fn read_only_mount_attempt(
     // the mount. What the caller passes is threaded in, so a test
     // can supply a destination that never drains and watch this call return
     // anyway.
-    let open = |log: &mut dyn granary_client::LocalReporter| {
+    let open = |facade, log: &mut dyn granary_client::LocalReporter| {
         MountSession::open(
-            store.with_metrics(metrics.clone()),
+            facade,
             connection.volume.clone(),
             connection.root_key.map(Box::new),
             connection.manifest_root,
@@ -4026,7 +4026,11 @@ fn read_only_mount_attempt(
         };
         startup::wait_for_server(
             name,
-            open,
+            |log| {
+                store
+                    .with_metrics(metrics.clone())
+                    .with_stop_on_tls_refusal(|facade| open(facade, log))
+            },
             check,
             |pause| {
                 #[cfg(target_os = "linux")]
@@ -4042,7 +4046,7 @@ fn read_only_mount_attempt(
             log,
         )?
     } else {
-        open(log)
+        open(store.with_metrics(metrics.clone()), log)
     };
     drop(store);
     let mut session = match session {

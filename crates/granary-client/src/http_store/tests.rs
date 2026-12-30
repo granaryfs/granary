@@ -461,6 +461,17 @@ async fn metrics_response_frames_count_partial_and_over_cap_bytes_per_session() 
     assert_eq!(wire.total(), Some(10));
 }
 
+#[test]
+fn tls_refusal_scope_follows_fresh_facades_and_ends_with_the_call() {
+    let facade = unreachable_store().with_stop_on_tls_refusal(|store| {
+        let metered = store.with_metrics(crate::metrics::tests::metrics());
+        let facade = metered.writable_read_facade();
+        assert_ne!(facade.stop_on_tls_refusal.strong_count(), 0);
+        facade
+    });
+    assert_eq!(facade.stop_on_tls_refusal.strong_count(), 0);
+}
+
 #[tokio::test]
 async fn metrics_offered_bytes_count_failed_attempts_on_independent_pooled_facades() {
     let store = unreachable_store();

@@ -3,7 +3,8 @@
 
 //! Single-attempt intent HTTP operations. The coordinator owns all retries.
 
-use crate::http_store::{HttpStore, RetryPolicy, seam_deadline};
+use crate::http_store::{HttpStore, seam_deadline};
+use crate::retry::RetryPolicy;
 use granary_core::intent::{self, Grant, OwnershipMode, Receipt, Reply, Verdict};
 use granary_core::retained_submission::Scope;
 use granary_core::root::{RootDoc, VolumeName};

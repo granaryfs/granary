@@ -3,23 +3,45 @@
 
 //! Reason-scoped seam retry.
 //!
-//! [`classify`] and [`classify_lib_error`] are the whole of the decision
-//! `HttpStore::send` acts on — [`RetryClass::Unsent`] is provably off-wire,
-//! while CLASS A (`RetryClass::StreamRefused`) and CLASS B
-//! (`RetryClass::ConnectionFailed`) carry the protocol's narrower retry
-//! permissions. Everything else is
-//! `RetryClass::NotRetryable`. The bound (at most one retry, `put_root`
-//! excluded from CLASS B) lives at the call site in `http_store.rs`; this
-//! module only answers "what kind of failure was this", and it answers
-//! that from the `source()` chain, never from a rendered string — three
-//! distinct causes shared the string `"SendRequest"` in the measurement
-//! that motivated this classifier.
+//! [`classify_lib_error`] decides whether `HttpStore::send` may resend once.
+//! It applies the seam's [`RetryPolicy`] to typed failure evidence and can
+//! stop at the first TLS refusal even when the request was provably unsent.
 //!
 //! [`retry_delay_ms`] answers the other question, how long to wait before the
 //! same request is sent again. Its callers decide whether to send it at all.
 
 use granary_core::rng::Rng;
+use granary_net::pin::{is_tls_error, is_tls_refusal};
 use std::error::Error as StdError;
+
+/// Application retry choices, independent of the connector's disabled retries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RetryPolicy {
+    /// No second application attempt unless the first request was returned
+    /// provably unsent and the TLS refusal policy permits a resend.
+    Never,
+    /// Retry a remote refused stream as well as a provably unsent request.
+    CreateRoot,
+    /// Also retry a classified connection failure once for reads and
+    /// idempotent writes (`put_bin`, `put_meta`, `put_hint`).
+    Idempotent,
+}
+
+impl RetryPolicy {
+    /// Checks whether the seam permits resending this class of failure.
+    pub(crate) fn permits(self, class: RetryClass) -> bool {
+        if class == RetryClass::Unsent {
+            return true;
+        }
+        matches!(
+            (self, class),
+            (
+                Self::CreateRoot | Self::Idempotent,
+                RetryClass::StreamRefused
+            ) | (Self::Idempotent, RetryClass::ConnectionFailed)
+        )
+    }
+}
 
 /// What one failed wire attempt tells us about retrying it.
 /// Reasons, never rendered strings — `SendRequest` covered
@@ -82,7 +104,17 @@ pub(crate) fn classify(err: &(dyn StdError + 'static)) -> RetryClass {
     RetryClass::NotRetryable
 }
 
-/// Classify a `hyper_util` client failure, delegating to [`classify`]
+/// Checks for a canceled hyper dispatcher that returned the unsent request.
+fn reclaimed_unsent(source: Option<&(dyn StdError + 'static)>) -> bool {
+    source
+        .and_then(|source| source.downcast_ref::<hyper::Error>())
+        .is_some_and(hyper::Error::is_canceled)
+}
+
+/// Returns the permitted resend class and whether to retain the first TLS error
+/// as evidence when the resend fails.
+///
+/// Classifies a `hyper_util` client failure, delegating to [`classify`]
 /// once `hyper_util`'s own two signals are exhausted.
 ///
 /// `is_connect()` is public on `hyper_util::client::legacy::Error` and
@@ -98,9 +130,8 @@ pub(crate) fn classify(err: &(dyn StdError + 'static)) -> RetryClass {
 /// the TCP connect clock, the raced checkout above, and deterministic
 /// failures such as DNS, a refused connection, or an SPKI pin rejection.
 /// Because [`RetryClass::Unsent`] is permitted on every seam, each call can
-/// therefore spend two bounded connect/handshake attempts instead of one on
-/// such a failure. The repeated work is accepted: connection acquisition
-/// proved that no HTTP request byte was sent, so it cannot change the answer.
+/// therefore spend two bounded connect/handshake attempts on such a failure
+/// (except when startup stops at the first TLS refusal).
 ///
 /// `hyper_util`'s OWN `is_canceled()` — the "request reclaimed un-sent"
 /// signal — is private to that crate
@@ -127,20 +158,24 @@ pub(crate) fn classify(err: &(dyn StdError + 'static)) -> RetryClass {
 /// src/error.rs:492-498` — which is exactly what [`classify`]'s
 /// `io::Error` arm is for) — is [`classify`]'s to find on the
 /// `source()` chain.
-fn reclaimed_unsent(source: Option<&(dyn StdError + 'static)>) -> bool {
-    source
-        .and_then(|source| source.downcast_ref::<hyper::Error>())
-        .is_some_and(hyper::Error::is_canceled)
-}
-
-pub(crate) fn classify_lib_error(err: &hyper_util::client::legacy::Error) -> RetryClass {
-    if err.is_connect() {
-        return RetryClass::Unsent;
+pub(crate) fn classify_lib_error(
+    err: &hyper_util::client::legacy::Error,
+    policy: RetryPolicy,
+    stop_on_tls_refusal: bool,
+) -> Option<(RetryClass, bool)> {
+    if stop_on_tls_refusal && is_tls_refusal(err) {
+        return None;
     }
-    if reclaimed_unsent(err.source()) {
-        return RetryClass::Unsent;
-    }
-    classify(err)
+    let class = if err.is_connect() || reclaimed_unsent(err.source()) {
+        RetryClass::Unsent
+    } else {
+        classify(err)
+    };
+    // With refusal stopping enabled, a TLS error that allows a resend is not
+    // evidence of refusal. Report a transport cut on the resend as such.
+    policy
+        .permits(class)
+        .then(|| (class, !stop_on_tls_refusal && is_tls_error(err)))
 }
 
 /// Which delay [`retry_delay_ms`] adds its random part to.

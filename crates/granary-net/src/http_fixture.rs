@@ -163,6 +163,20 @@ impl LoopbackTls {
             .unwrap_or_else(|error| panic!("lock fixture TLS: {error}")) = acceptor;
     }
 
+    /// Offer only HTTP/1.1 on subsequent connections.
+    ///
+    /// # Panics
+    /// Panics if the fixture's TLS lock is poisoned.
+    pub fn use_http1(&self) {
+        let mut acceptor = self
+            .acceptor
+            .lock()
+            .unwrap_or_else(|error| panic!("lock fixture TLS: {error}"));
+        let mut config = acceptor.config().as_ref().clone();
+        config.alpn_protocols = vec![crate::alpn::ALPN_HTTP11.to_vec()];
+        *acceptor = TlsAcceptor::from(Arc::new(config));
+    }
+
     /// Number of accepted TCP connections, including failed handshakes.
     #[must_use]
     pub fn accepts(&self) -> usize {

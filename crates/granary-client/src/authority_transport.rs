@@ -10,9 +10,10 @@
 //! continuity is explicit caller configuration, never inferred from certificates.
 
 use crate::http_store::{
-    CT_ROOT, GRANARY_ERROR, HttpStore, RetryPolicy, is_token_shaped, retry_after_header,
-    seam_deadline, under_deadline,
+    CT_ROOT, GRANARY_ERROR, HttpStore, is_token_shaped, retry_after_header, seam_deadline,
+    under_deadline,
 };
+use crate::retry::RetryPolicy;
 use granary_core::authority_answer::{self as codec, Bound, Position, PublishAnswer};
 use granary_core::encoding::hex;
 use granary_core::root::ROOT_MAX_BYTES;
