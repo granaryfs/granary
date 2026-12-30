@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
+#![cfg(test)]
+
 use super::*;
 use object_store::aws::{AmazonS3Builder, S3ConditionalPut};
 use object_store::client::{
@@ -15,7 +17,10 @@ use std::cell::Cell;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+type RecordedRequests = std::sync::Arc<Mutex<Vec<(Path, &'static str)>>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Fault {
@@ -25,6 +30,7 @@ enum Fault {
     NeitherCreate,
     AcceptStale,
     BothReplace,
+    NeitherReplace,
     ReplaceMissing,
     StaleRead,
     OwnCreateTaken,
@@ -72,6 +78,7 @@ enum Fault {
     ForeignRaceThenMissing,
     ForeignConflict { over_cap: bool },
     LostRaceWinner,
+    ContradictoryLostRaceWinner,
     RaceDeadline,
     ContradictoryRace,
     UnreadableRace,
@@ -128,6 +135,7 @@ struct FaultStore {
     conflict_replace_count: AtomicUsize,
     late_commit: std::sync::Arc<tokio::sync::Notify>,
     committed: std::sync::Arc<tokio::sync::Notify>,
+    requests: RecordedRequests,
 }
 
 impl FaultStore {
@@ -149,6 +157,7 @@ impl FaultStore {
             conflict_replace_count: AtomicUsize::new(0),
             late_commit: std::sync::Arc::new(tokio::sync::Notify::new()),
             committed: std::sync::Arc::new(tokio::sync::Notify::new()),
+            requests: std::sync::Arc::default(),
         }
     }
 
@@ -255,6 +264,14 @@ impl ObjectStore for FaultStore {
         Self: 'f,
     {
         Box::pin(async move {
+            self.requests.lock().unwrap().push((
+                path.clone(),
+                match &opts.mode {
+                    PutMode::Create => "create",
+                    PutMode::Update(_) => "replace",
+                    PutMode::Overwrite => "overwrite",
+                },
+            ));
             let attempt = self.put_count.fetch_add(1, Ordering::Relaxed);
             if let Fault::SentTransportError(kind) = self.fault
                 && attempt == 0
@@ -520,6 +537,11 @@ impl ObjectStore for FaultStore {
                 (PutMode::Update(_), Fault::BothReplace, n) if n.starts_with("replace-race-") => {
                     opts.mode = PutMode::Overwrite;
                 }
+                (PutMode::Update(_), Fault::NeitherReplace, n)
+                    if n.starts_with("replace-race-") =>
+                {
+                    return Err(stale());
+                }
                 (PutMode::Create, Fault::OwnCreateTaken, "create") if exists.is_none() => {
                     self.inner.put_opts(path, payload, opts).await?;
                     return Err(taken());
@@ -578,7 +600,11 @@ impl ObjectStore for FaultStore {
                 }
                 _ => {}
             }
-            let payload = if race && self.fault == Fault::ContradictoryRace {
+            let payload = if race
+                && matches!(
+                    self.fault,
+                    Fault::ContradictoryRace | Fault::ContradictoryLostRaceWinner
+                ) {
                 PutPayload::from_static(b"unexpected bytes")
             } else {
                 payload
@@ -587,7 +613,9 @@ impl ObjectStore for FaultStore {
             let mut result = self.inner.put_opts(path, payload, opts).await?;
             if race {
                 match self.fault {
-                    Fault::LostRaceWinner => return Err(response_lost()),
+                    Fault::LostRaceWinner | Fault::ContradictoryLostRaceWinner => {
+                        return Err(response_lost());
+                    }
                     Fault::RaceDeadline => return std::future::pending().await,
                     Fault::SlowCleanup if name == "create-race-64" => {
                         return std::future::pending().await;
@@ -633,6 +661,7 @@ impl ObjectStore for FaultStore {
         Self: 'f,
     {
         Box::pin(async move {
+            self.requests.lock().unwrap().push((path.clone(), "read"));
             let attempt = self.read_count.fetch_add(1, Ordering::Relaxed);
             if let Fault::SlowRequests(delay) = self.fault {
                 sleep(delay).await;
@@ -769,6 +798,7 @@ impl ObjectStore for FaultStore {
 
     // Counts calls at the handle boundary even when the fixture refuses to delete.
     fn delete_stream(&self, paths: BoxStream<Path>) -> BoxStream<Path> {
+        let paths: BoxStream<Path> = Box::pin(RecordDeletePaths(paths, self.requests.clone()));
         let count = self.delete_count.fetch_add(1, Ordering::Relaxed);
         if matches!(self.fault, Fault::ConnectDelete { after: 1 } if count == 1) {
             return Box::pin(DeleteThenError(paths, || StoreError::PermissionDenied {
@@ -838,6 +868,24 @@ impl ObjectStore for FaultStore {
         Self: 'f,
     {
         self.inner.copy_opts(from, to, opts)
+    }
+}
+
+/// Records each requested delete path even if the store refuses to delete it.
+struct RecordDeletePaths(BoxStream<Path>, RecordedRequests);
+
+impl futures_core::Stream for RecordDeletePaths {
+    type Item = object_store::Result<Path>;
+
+    fn poll_next(
+        mut self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> Poll<Option<Self::Item>> {
+        let next = self.0.as_mut().poll_next(cx);
+        if let Poll::Ready(Some(Ok(path))) = &next {
+            self.1.lock().unwrap().push((path.clone(), "delete"));
+        }
+        next
     }
 }
 
@@ -929,6 +977,436 @@ async fn memory_checks_and_cleans_only_its_own_keys() {
         std::future::poll_fn(|cx| listed.as_mut().poll_next(cx))
             .await
             .is_none()
+    );
+}
+
+/// A scratch destination with separate participant and cleanup handles.
+struct ScopedStores {
+    first: FaultStore,
+    second: FaultStore,
+    cleanup: FaultStore,
+    prefix: Path,
+}
+
+impl ScopedStores {
+    /// Shares object state and the race barrier across this destination's handles.
+    fn new(prefix: &str, fault: Fault, cleanup_fault: Fault) -> Self {
+        let first = FaultStore::new(fault);
+        let second = FaultStore {
+            inner: first.inner.clone(),
+            stale: first.stale.clone(),
+            race: first.race.clone(),
+            ..FaultStore::new(fault)
+        };
+        let cleanup = FaultStore {
+            inner: first.inner.clone(),
+            ..FaultStore::new(cleanup_fault)
+        };
+        Self {
+            first,
+            second,
+            cleanup,
+            prefix: Path::from(prefix),
+        }
+    }
+
+    fn target(&self) -> ProbeTarget<'_> {
+        ProbeTarget {
+            first: &self.first,
+            second: &self.second,
+            cleanup: &self.cleanup,
+            prefix: &self.prefix,
+        }
+    }
+
+    /// Checks the operation counts by key on the given handle.
+    #[track_caller]
+    fn assert_requests(&self, store: &FaultStore, expected: &[(&str, &str, usize)]) {
+        let requests = store.requests.lock().unwrap();
+        let mut counts = BTreeMap::new();
+        for (path, operation) in &*requests {
+            assert!(path.prefix_matches(&self.prefix), "{path}");
+            *counts
+                .entry((path.filename().unwrap(), *operation))
+                .or_insert(0) += 1;
+        }
+        let expected = expected
+            .iter()
+            .map(|&(name, operation, count)| ((name, operation), count))
+            .collect();
+        assert_eq!(counts, expected, "{}", self.prefix);
+    }
+}
+
+/// Checks every serial, racing and recreation request on its intended handle.
+#[tokio::test]
+async fn scoped_probe_routes_requests() {
+    let data = ScopedStores::new("scratch/data", Fault::Healthy, Fault::Healthy);
+    let control = ScopedStores::new("scratch/database", Fault::Healthy, Fault::Healthy);
+    let reports = ProbeTargets {
+        data: data.target(),
+        control: control.target(),
+    }
+    .check_conditional_writes(NonZeroU32::MIN)
+    .await
+    .unwrap();
+    let data_report = reports.data;
+    let control_report = reports.control;
+    assert!(data_report.scratch_prefix.prefix_matches(&data.prefix));
+    assert!(
+        control_report
+            .scratch_prefix
+            .prefix_matches(&control.prefix)
+    );
+    assert_eq!(data_report.overlapped_round_count, 1);
+    assert_eq!(control_report.overlapped_round_count, 1);
+    assert!(!control_report.equal_bytes_keep_revision);
+    data.assert_requests(
+        &data.first,
+        &[
+            ("create", "create", 2),
+            ("create", "read", 2),
+            ("create-race-0", "create", 1),
+            ("create-race-0", "read", 3),
+        ],
+    );
+    data.assert_requests(
+        &data.second,
+        &[
+            ("create", "read", 2),
+            ("create-race-0", "create", 1),
+            ("create-race-0", "read", 1),
+        ],
+    );
+    control.assert_requests(
+        &control.first,
+        &[
+            ("create", "create", 1),
+            ("create", "replace", 2),
+            ("create", "read", 2),
+            ("missing", "replace", 1),
+            ("missing", "read", 1),
+            ("replace-race-0", "create", 1),
+            ("replace-race-0", "replace", 1),
+            ("replace-race-0", "read", 3),
+            ("equal", "create", 1),
+            ("equal", "replace", 2),
+            ("equal", "read", 2),
+            ("deleted", "create", 2),
+            ("deleted", "replace", 1),
+            ("deleted", "read", 2),
+        ],
+    );
+    control.assert_requests(
+        &control.second,
+        &[
+            ("create", "read", 3),
+            ("missing", "read", 1),
+            ("replace-race-0", "replace", 1),
+            ("replace-race-0", "read", 2),
+            ("equal", "read", 3),
+            ("deleted", "read", 4),
+        ],
+    );
+    data.assert_requests(
+        &data.cleanup,
+        &[("create", "delete", 1), ("create-race-0", "delete", 1)],
+    );
+    control.assert_requests(
+        &control.cleanup,
+        &[
+            ("create", "delete", 1),
+            ("replace-race-0", "delete", 1),
+            ("equal", "delete", 1),
+            ("deleted", "delete", 2),
+        ],
+    );
+    for scope in [&data, &control] {
+        assert_eq!(scope.first.delete_count.load(Ordering::Relaxed), 0);
+        assert_eq!(scope.second.delete_count.load(Ordering::Relaxed), 0);
+        let mut keys = scope.first.inner.list(None);
+        assert!(poll_fn(|cx| keys.as_mut().poll_next(cx)).await.is_none());
+    }
+}
+
+/// The formatter displays both fields of a constructed report. A successful probe
+/// scope may report late writes and always has zero inconclusive rounds.
+#[test]
+fn scoped_probe_displays_completed_scope_observations() {
+    let path = Path::from("scratch/failed/create");
+    let failure = || Box::new(failed("create refused", &path));
+    let data = ConditionError::ControlCheck {
+        check: failure(),
+        data: Box::new(DataConditionReport {
+            own_write_reported_taken_count: 0,
+            overlapped_round_count: 1,
+            inconclusive_round_count: 2,
+            scratch_prefix: Path::from("scratch/data"),
+            may_appear_later: BTreeSet::from([Path::from("scratch/data/create-race-0")]),
+        }),
+    };
+    let control = ConditionError::DataCheck {
+        check: failure(),
+        control: Box::new(ConditionReport {
+            equal_bytes_keep_revision: false,
+            own_write_reported_taken_count: 0,
+            overlapped_round_count: 1,
+            inconclusive_round_count: 2,
+            scratch_prefix: Path::from("scratch/control"),
+            may_appear_later: BTreeSet::from([Path::from("scratch/control/replace-race-0")]),
+        }),
+    };
+    for (error, prefix, late_key) in [
+        (data, "scratch/data", "scratch/data/create-race-0"),
+        (control, "scratch/control", "scratch/control/replace-race-0"),
+    ] {
+        let message = error.to_string();
+        assert!(message.contains("create refused"), "{message}");
+        assert!(message.lines().any(|line| line == late_key), "{message}");
+        assert!(
+            message.contains(&format!("Inconclusive rounds under {prefix}: 2")),
+            "{message}"
+        );
+    }
+}
+
+/// Rejects shared, nested and root prefixes before either target sees a request.
+#[tokio::test]
+async fn scoped_probe_refuses_overlapping_prefixes() {
+    for (data, control) in [
+        ("scratch", "scratch"),
+        ("scratch", "scratch/control"),
+        ("scratch/data", "scratch"),
+        ("scratch", ""),
+    ] {
+        let data = ScopedStores::new(data, Fault::Healthy, Fault::Healthy);
+        let control = ScopedStores::new(control, Fault::Healthy, Fault::Healthy);
+        let result = ProbeTargets {
+            data: data.target(),
+            control: control.target(),
+        }
+        .check_conditional_writes(NonZeroU32::MIN)
+        .await;
+        assert!(
+            matches!(result, Err(ConditionError::ScratchPrefixesOverlap)),
+            "{result:?}"
+        );
+        for store in [
+            &data.first,
+            &data.second,
+            &data.cleanup,
+            &control.first,
+            &control.second,
+            &control.cleanup,
+        ] {
+            assert!(store.requests.lock().unwrap().is_empty());
+            assert_eq!(store.delete_count.load(Ordering::Relaxed), 0);
+        }
+    }
+}
+
+/// An unanswered race winner and failed cleanup report keys for each destination.
+#[tokio::test(start_paused = true)]
+async fn scoped_probe_reports_both_pending_ledgers() {
+    let data = ScopedStores::new("scratch/data", Fault::RaceDeadline, Fault::NoDelete);
+    let control = ScopedStores::new("scratch/control", Fault::RaceDeadline, Fault::NoDelete);
+    let error = ProbeTargets {
+        data: data.target(),
+        control: control.target(),
+    }
+    .check_conditional_writes(NonZeroU32::MIN)
+    .await
+    .unwrap_err();
+    let ConditionError::BothChecks {
+        data: data_error,
+        control: control_error,
+    } = error
+    else {
+        panic!("missing scoped failures: {error:?}");
+    };
+    for (error, scope, race) in [
+        (*data_error, &data, "create-race-0"),
+        (*control_error, &control, "replace-race-0"),
+    ] {
+        let ConditionError::Observations {
+            check,
+            prefix,
+            inconclusive_round_count,
+            may_appear_later,
+        } = error
+        else {
+            panic!("missing race evidence: {error:?}");
+        };
+        assert!(prefix.prefix_matches(&scope.prefix), "{prefix}");
+        assert_eq!(inconclusive_round_count, 1);
+        let race_key = prefix.clone().join(race);
+        assert_eq!(may_appear_later, BTreeSet::from([race_key.clone()]));
+        let ConditionError::Cleanup {
+            check: Some(failure),
+            remaining,
+            ..
+        } = *check
+        else {
+            panic!("missing cleanup evidence: {check:?}");
+        };
+        assert!(matches!(*failure, ConditionError::Timeout { ref path, .. } if path == &race_key));
+        assert_eq!(remaining, BTreeSet::from([prefix.join("create"), race_key]));
+    }
+}
+
+/// A failed scope preserves the completed scope's possible late write in the report and diagnostic.
+#[tokio::test]
+async fn scoped_probe_refuses_broken_checks() {
+    for (data_fault, control_fault, diagnostic) in [
+        (
+            Fault::BothCreate,
+            Fault::LostRaceWinner,
+            "both racing creates succeeded",
+        ),
+        (
+            Fault::NeitherCreate,
+            Fault::LostRaceWinner,
+            "neither racing create won",
+        ),
+        (
+            Fault::LostRaceWinner,
+            Fault::BothReplace,
+            "both racing replaces succeeded",
+        ),
+        (
+            Fault::LostRaceWinner,
+            Fault::NeitherReplace,
+            "neither racing replace won",
+        ),
+        (
+            Fault::LostRaceWinner,
+            Fault::StaleRead,
+            "replace read-back differs",
+        ),
+    ] {
+        let data = ScopedStores::new("scratch/data", data_fault, Fault::Healthy);
+        let control = ScopedStores::new("scratch/control", control_fault, Fault::Healthy);
+        let error = ProbeTargets {
+            data: data.target(),
+            control: control.target(),
+        }
+        .check_conditional_writes(NonZeroU32::MIN)
+        .await
+        .unwrap_err();
+        let message = error.to_string();
+        let (failure, scope, late_key) = match error {
+            ConditionError::DataCheck {
+                check,
+                control: report,
+            } if control_fault == Fault::LostRaceWinner => {
+                assert_eq!(report.overlapped_round_count, 1);
+                assert!(report.scratch_prefix.prefix_matches(&control.prefix));
+                let key = report.scratch_prefix.join("replace-race-0");
+                assert_eq!(report.may_appear_later, BTreeSet::from([key.clone()]));
+                (check, data.prefix, key)
+            }
+            ConditionError::ControlCheck {
+                check,
+                data: report,
+            } if data_fault == Fault::LostRaceWinner => {
+                assert_eq!(report.overlapped_round_count, 1);
+                assert!(report.scratch_prefix.prefix_matches(&data.prefix));
+                let key = report.scratch_prefix.join("create-race-0");
+                assert_eq!(report.may_appear_later, BTreeSet::from([key.clone()]));
+                (check, control.prefix, key)
+            }
+            _ => panic!("expected one failed scope: {error:?}"),
+        };
+        assert!(
+            matches!(*failure, ConditionError::Failed { condition, ref path }
+            if condition == diagnostic && path.prefix_matches(&scope)),
+            "{failure:?}"
+        );
+        assert!(
+            message.lines().any(|line| line == late_key.as_ref()),
+            "{message}"
+        );
+    }
+}
+
+/// Both scopes run the requested rounds, and control reports its equal-body observation.
+#[tokio::test]
+async fn scoped_probe_reports_multiple_rounds_and_equal_revision() {
+    let data = ScopedStores::new("scratch/data", Fault::Healthy, Fault::Healthy);
+    let control = ScopedStores::new("scratch/control", Fault::EqualRevision, Fault::Healthy);
+    let reports = ProbeTargets {
+        data: data.target(),
+        control: control.target(),
+    }
+    .check_conditional_writes(NonZeroU32::new(2).unwrap())
+    .await
+    .unwrap();
+    assert_eq!(reports.data.overlapped_round_count, 2);
+    assert_eq!(reports.control.overlapped_round_count, 2);
+    assert!(reports.control.equal_bytes_keep_revision);
+}
+
+/// Each scope can confirm a lost reply by matching the winner on both handles.
+#[tokio::test]
+async fn scoped_probe_confirms_lost_winners_by_read_back() {
+    let data = ScopedStores::new("scratch/data", Fault::LostRaceWinner, Fault::Healthy);
+    let control = ScopedStores::new("scratch/control", Fault::LostRaceWinner, Fault::Healthy);
+    let reports = ProbeTargets {
+        data: data.target(),
+        control: control.target(),
+    }
+    .check_conditional_writes(NonZeroU32::MIN)
+    .await
+    .unwrap();
+    assert_eq!(reports.data.overlapped_round_count, 1);
+    assert_eq!(reports.control.overlapped_round_count, 1);
+    assert_eq!(
+        reports.data.may_appear_later,
+        BTreeSet::from([reports.data.scratch_prefix.join("create-race-0")])
+    );
+    assert_eq!(
+        reports.control.may_appear_later,
+        BTreeSet::from([reports.control.scratch_prefix.join("replace-race-0")])
+    );
+}
+
+/// A lost replacement reply and a refusal require a read-back matching the winner.
+#[tokio::test]
+async fn scoped_probe_refuses_contradictory_lost_replace_winner() {
+    let data = ScopedStores::new("scratch/data", Fault::Healthy, Fault::Healthy);
+    let control = ScopedStores::new(
+        "scratch/control",
+        Fault::ContradictoryLostRaceWinner,
+        Fault::Healthy,
+    );
+    let error = ProbeTargets {
+        data: data.target(),
+        control: control.target(),
+    }
+    .check_conditional_writes(NonZeroU32::MIN)
+    .await
+    .unwrap_err();
+    let ConditionError::ControlCheck { check, .. } = error else {
+        panic!("expected a failed control scope: {error:?}");
+    };
+    let ConditionError::Observations {
+        check,
+        prefix,
+        inconclusive_round_count,
+        ..
+    } = *check
+    else {
+        panic!("expected an inconclusive replacement: {check:?}");
+    };
+    assert_eq!(inconclusive_round_count, 1);
+    assert!(prefix.prefix_matches(&control.prefix), "{prefix}");
+    assert!(
+        matches!(
+            *check,
+            ConditionError::Store { operation: "replace", ref path, source: StoreError::Generic { .. } }
+            if *path == prefix.join("replace-race-0")
+        ),
+        "{check:?}"
     );
 }
 

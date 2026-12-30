@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-//! Conditional-write checks through two scratch store handles and a cleanup handle.
+//! Conditional-write checks on disposable data and instance-control scratch keys.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error as _;
@@ -43,6 +43,54 @@ fn now() -> Instant {
     Instant::now()
 }
 
+/// Two contenders and the cleanup route for one disposable scratch destination.
+#[derive(Debug)]
+pub struct ProbeTarget<'a> {
+    /// Writes serial requests and acts as the first race contender.
+    pub first: &'a dyn ObjectStore,
+    /// Reads back serial writes and acts as the second race contender.
+    pub second: &'a dyn ObjectStore,
+    /// Deletes only scratch objects on this destination.
+    pub cleanup: &'a dyn ObjectStore,
+    /// Reserved parent of the per-run scratch namespace.
+    pub prefix: &'a Path,
+}
+
+/// Scratch destinations for the data create and instance-control replace checks.
+#[derive(Debug)]
+pub struct ProbeTargets<'a> {
+    /// Destination for fresh creates, taken-name refusal and create races.
+    pub data: ProbeTarget<'a>,
+    /// Destination for serial and racing replacement checks and recreation.
+    pub control: ProbeTarget<'a>,
+}
+
+/// Observations from both completed scratch checks.
+#[derive(Debug)]
+pub struct ConditionReports {
+    /// Data create and cleanup observations.
+    pub data: DataConditionReport,
+    /// Instance-control replace and cleanup observations.
+    pub control: ConditionReport,
+}
+
+/// Observations from the data scratch check.
+///
+/// The probe also uses these fields to build control and single-scope reports.
+#[derive(Debug)]
+pub struct DataConditionReport {
+    /// Writes confirmed by read-back after a conflict.
+    pub own_write_reported_taken_count: u32,
+    /// Decisive race rounds with overlapping caller intervals.
+    pub overlapped_round_count: u64,
+    /// Race rounds left unproved after a write request returned an error.
+    pub inconclusive_round_count: u64,
+    /// Scratch namespace for this check.
+    pub scratch_prefix: Path,
+    /// Keys with a write that may still commit after cleanup.
+    pub may_appear_later: BTreeSet<Path>,
+}
+
 /// Observations from a completed conditional-write probe.
 #[derive(Debug)]
 pub struct ConditionReport {
@@ -50,7 +98,7 @@ pub struct ConditionReport {
     pub equal_bytes_keep_revision: bool,
     /// Creates and replacements confirmed by read-back after a conflict.
     pub own_write_reported_taken_count: u32,
-    /// Decisive create and replace rounds with overlapping caller intervals.
+    /// Decisive race rounds with overlapping caller intervals.
     pub overlapped_round_count: u64,
     /// Race rounds left unproved after a write request returned an error.
     pub inconclusive_round_count: u64,
@@ -66,6 +114,29 @@ pub struct ConditionReport {
 /// error source chain can contain diagnostics such as URLs and response bodies.
 #[derive(Debug)]
 pub enum ConditionError {
+    /// The data and instance-control scratch prefixes are equal or nested.
+    ScratchPrefixesOverlap,
+    /// The data check failed and the instance-control check completed.
+    DataCheck {
+        /// Data check or cleanup failure.
+        check: Box<ConditionError>,
+        /// Observations from the instance-control check.
+        control: Box<ConditionReport>,
+    },
+    /// The instance-control check failed and the data check completed.
+    ControlCheck {
+        /// Instance-control check or cleanup failure.
+        check: Box<ConditionError>,
+        /// Observations from the data check.
+        data: Box<DataConditionReport>,
+    },
+    /// Both destinations had check or cleanup failures.
+    BothChecks {
+        /// Data check or cleanup failure.
+        data: Box<ConditionError>,
+        /// Instance-control check or cleanup failure.
+        control: Box<ConditionError>,
+    },
     /// Additional observations from a failed check.
     Observations {
         /// Check or cleanup failure.
@@ -136,28 +207,36 @@ impl fmt::Display for ConditionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // Store diagnostics may contain a URL or response body.
         match self {
+            Self::ScratchPrefixesOverlap => {
+                f.write_str("data and instance-control scratch prefixes must be disjoint")
+            }
+            Self::DataCheck { check, control } => fmt_check_observations(
+                f,
+                check,
+                &control.scratch_prefix,
+                control.inconclusive_round_count,
+                &control.may_appear_later,
+            ),
+            Self::ControlCheck { check, data } => fmt_check_observations(
+                f,
+                check,
+                &data.scratch_prefix,
+                data.inconclusive_round_count,
+                &data.may_appear_later,
+            ),
+            Self::BothChecks { data, control } => write!(f, "{data}\n{control}"),
             Self::Observations {
                 check,
                 prefix,
                 inconclusive_round_count,
                 may_appear_later,
-            } => {
-                write!(f, "{check}")?;
-                if *inconclusive_round_count != 0 {
-                    write!(f, "\nInconclusive race rounds: {inconclusive_round_count}")?;
-                }
-                if !may_appear_later.is_empty() {
-                    write!(
-                        f,
-                        "\n{} scratch keys under {prefix} may appear later",
-                        may_appear_later.len()
-                    )?;
-                    for path in may_appear_later {
-                        write!(f, "\n{path}")?;
-                    }
-                }
-                Ok(())
-            }
+            } => fmt_check_observations(
+                f,
+                check,
+                prefix,
+                *inconclusive_round_count,
+                may_appear_later,
+            ),
             Self::Cleanup {
                 check,
                 connection,
@@ -219,12 +298,38 @@ impl fmt::Display for ConditionError {
     }
 }
 
+/// Prints a failure and appends observations from the given scratch namespace.
+fn fmt_check_observations(
+    f: &mut fmt::Formatter<'_>,
+    check: &ConditionError,
+    prefix: &Path,
+    round_count: u64,
+    may_appear_later: &BTreeSet<Path>,
+) -> fmt::Result {
+    write!(f, "{check}")?;
+    if round_count != 0 {
+        write!(f, "\nInconclusive rounds under {prefix}: {round_count}")?;
+    }
+    if !may_appear_later.is_empty() {
+        let count = may_appear_later.len();
+        write!(f, "\n{count} keys under {prefix} may appear later")?;
+        for path in may_appear_later {
+            write!(f, "\n{path}")?;
+        }
+    }
+    Ok(())
+}
+
 impl std::error::Error for ConditionError {
+    /// Returns the first check or store error in data-first order.
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Store { source, .. } | Self::Connect { source, .. } => Some(source),
             Self::Read { source, .. } => Some(source),
-            Self::Observations { check, .. }
+            Self::BothChecks { data: check, .. }
+            | Self::DataCheck { check, .. }
+            | Self::ControlCheck { check, .. }
+            | Self::Observations { check, .. }
             | Self::Cleanup {
                 check: Some(check), ..
             } => Some(check.as_ref()),
@@ -237,9 +342,73 @@ impl std::error::Error for ConditionError {
     }
 }
 
+impl ProbeTargets<'_> {
+    /// Runs each conditional-write check and settles each destination's cleanup.
+    ///
+    /// The caller supplies the scratch routes and rights and configures each handle
+    /// as described in [`check_conditional_writes`]. Every route must address its
+    /// stated destination. Disjoint path prefixes alone do not establish store
+    /// identity or permissions.
+    ///
+    /// # Errors
+    ///
+    /// Refuses equal or nested prefixes before I/O. A failure on either
+    /// destination returns an error with both outcomes after cleanup.
+    ///
+    /// # Panics
+    ///
+    /// Requires a Tokio runtime with time enabled.
+    ///
+    /// # Cancellation safety
+    ///
+    /// Await the future to receive both outcomes. The checks and cleanup have
+    /// their own deadlines. Dropping the future discards both reports, and
+    /// objects can still appear under either prefix.
+    pub async fn check_conditional_writes(
+        self,
+        rounds: NonZeroU32,
+    ) -> Result<ConditionReports, ConditionError> {
+        let Self { data, control } = self;
+        if data.prefix.prefix_matches(control.prefix) || control.prefix.prefix_matches(data.prefix)
+        {
+            return Err(ConditionError::ScratchPrefixesOverlap);
+        }
+        let (data, control, _) = Box::pin(poll_pair(
+            Probe::new(data.first, data.second, data.prefix).run(
+                data.cleanup,
+                rounds,
+                ProbeScope::Data,
+            ),
+            Probe::new(control.first, control.second, control.prefix).run(
+                control.cleanup,
+                rounds,
+                ProbeScope::Control,
+            ),
+        ))
+        .await;
+        let data = data.map(|(_, scratch)| scratch);
+        let control = control.map(|(equal, scratch)| ConditionReport::new(equal, scratch));
+        match (data, control) {
+            (Ok(data), Ok(control)) => Ok(ConditionReports { data, control }),
+            (Err(check), Ok(control)) => Err(ConditionError::DataCheck {
+                check: Box::new(check),
+                control: Box::new(control),
+            }),
+            (Ok(data), Err(check)) => Err(ConditionError::ControlCheck {
+                check: Box::new(check),
+                data: Box::new(data),
+            }),
+            (Err(data), Err(control)) => Err(ConditionError::BothChecks {
+                data: Box::new(data),
+                control: Box::new(control),
+            }),
+        }
+    }
+}
+
 /// Checks create and replace conditions through handles to the same store.
 ///
-/// Supply handles that send each operation once, with redirects disabled. An internal
+/// Supply handles that send each conditional write once, with redirects disabled. An internal
 /// retry can turn a committed write with a lost answer into a conditional
 /// refusal and hide a double commit. The probe retries typed connection
 /// failures that prove the request could not be sent. Set a connect timeout
@@ -279,8 +448,9 @@ impl std::error::Error for ConditionError {
 ///
 /// # Cancellation safety
 ///
-/// Dropping the caller's future can interrupt cleanup. A write can also commit
-/// after its request deadline, so verified absence describes the cleanup read.
+/// Await the future to receive the outcome. The check and cleanup have their
+/// own deadlines. Dropping the future discards the report, and objects can
+/// still appear under the prefix. Verified absence describes the cleanup read.
 pub async fn check_conditional_writes(
     first: &dyn ObjectStore,
     second: &dyn ObjectStore,
@@ -288,65 +458,23 @@ pub async fn check_conditional_writes(
     prefix: &Path,
     rounds: NonZeroU32,
 ) -> Result<ConditionReport, ConditionError> {
-    let mut probe = Probe::new(first, second, prefix);
-    // Each count adds a create round and a replace round, run serially.
-    // Without retries they have six steps total: two write pairs, two
-    // read-back pairs, a replace setup write and its read-back.
-    let deadline = Duration::from_secs(6)
-        .checked_mul(rounds.get())
-        .and_then(|extra| CHECK_TIMEOUT.checked_add(extra))
-        .and_then(|budget| now().checked_add(budget))
-        .ok_or_else(|| timed_out("conditional-write checks", &probe.prefix))?;
-    let result = timeout_at(
-        deadline,
-        CHECK_DEADLINE.scope(deadline, probe.check(cleanup, rounds)),
-    )
-    .await
-    .ok()
-    .filter(|_| now() < deadline)
-    .unwrap_or_else(|| Err(timed_out("conditional-write checks", &probe.prefix)));
-    let owner = format!("{}/", probe.run);
-    let mut connection = BTreeMap::new();
-    let _ = timeout(
-        CLEANUP_TIMEOUT,
-        delete_objects(
-            cleanup,
-            probe.first,
-            &probe.prefix,
-            &mut probe.pending,
-            Some(&owner),
-            &mut connection,
-        ),
-    )
-    .await;
-    let result = if probe.pending.is_empty() {
-        result
-    } else {
-        Err(ConditionError::Cleanup {
-            check: result.err().map(Box::new),
-            connection,
-            prefix: probe.prefix.clone(),
-            remaining: probe.pending,
-        })
-    };
-    match result {
-        Ok((equal_bytes_keep_revision, overlapped_round_count)) => Ok(ConditionReport {
+    let (equal, scratch) = Probe::new(first, second, prefix)
+        .run(cleanup, rounds, ProbeScope::Both)
+        .await?;
+    Ok(ConditionReport::new(equal, scratch))
+}
+
+impl ConditionReport {
+    /// Adds the observed equal-body replacement result to the scratch evidence.
+    fn new(equal_bytes_keep_revision: bool, scratch: DataConditionReport) -> Self {
+        Self {
             equal_bytes_keep_revision,
-            own_write_reported_taken_count: probe.own_write_reported_taken_count,
-            overlapped_round_count,
-            inconclusive_round_count: probe.inconclusive_round_count,
-            scratch_prefix: probe.prefix,
-            may_appear_later: probe.may_appear_later,
-        }),
-        Err(check) if probe.inconclusive_round_count != 0 || !probe.may_appear_later.is_empty() => {
-            Err(ConditionError::Observations {
-                check: Box::new(check),
-                prefix: probe.prefix,
-                inconclusive_round_count: probe.inconclusive_round_count,
-                may_appear_later: probe.may_appear_later,
-            })
+            own_write_reported_taken_count: scratch.own_write_reported_taken_count,
+            overlapped_round_count: scratch.overlapped_round_count,
+            inconclusive_round_count: scratch.inconclusive_round_count,
+            scratch_prefix: scratch.scratch_prefix,
+            may_appear_later: scratch.may_appear_later,
         }
-        Err(check) => Err(check),
     }
 }
 
@@ -848,6 +976,13 @@ struct VerifiedWrite {
     observed_revision: UpdateVersion,
 }
 
+#[derive(Clone, Copy)]
+enum ProbeScope {
+    Both,
+    Data,
+    Control,
+}
+
 impl<'a> Probe<'a> {
     /// Allocates a scratch namespace and the nonce embedded in each payload.
     fn new(first: &'a dyn ObjectStore, second: &'a dyn ObjectStore, prefix: &Path) -> Self {
@@ -861,6 +996,77 @@ impl<'a> Probe<'a> {
             may_appear_later: BTreeSet::new(),
             own_write_reported_taken_count: 0,
             inconclusive_round_count: 0,
+        }
+    }
+
+    /// Runs the checks with a bounded deadline and settles this probe's keys.
+    async fn run(
+        mut self,
+        cleanup: &dyn ObjectStore,
+        rounds: NonZeroU32,
+        scope: ProbeScope,
+    ) -> Result<(bool, DataConditionReport), ConditionError> {
+        // Without retries, a create round takes two steps and a replace round
+        // takes four. Use the same six-step allowance for all scopes.
+        let deadline = Duration::from_secs(6)
+            .checked_mul(rounds.get())
+            .and_then(|extra| CHECK_TIMEOUT.checked_add(extra))
+            .and_then(|budget| now().checked_add(budget))
+            .ok_or_else(|| timed_out("conditional-write checks", &self.prefix))?;
+        let result = timeout_at(
+            deadline,
+            CHECK_DEADLINE.scope(deadline, self.check(cleanup, rounds, scope)),
+        )
+        .await
+        .ok()
+        .filter(|_| now() < deadline)
+        .unwrap_or_else(|| Err(timed_out("conditional-write checks", &self.prefix)));
+        let owner = format!("{}/", self.run);
+        let mut connection = BTreeMap::new();
+        let _ = timeout(
+            CLEANUP_TIMEOUT,
+            delete_objects(
+                cleanup,
+                self.first,
+                &self.prefix,
+                &mut self.pending,
+                Some(&owner),
+                &mut connection,
+            ),
+        )
+        .await;
+        let result = if self.pending.is_empty() {
+            result
+        } else {
+            Err(ConditionError::Cleanup {
+                check: result.err().map(Box::new),
+                connection,
+                prefix: self.prefix.clone(),
+                remaining: self.pending,
+            })
+        };
+        match result {
+            Ok((equal, overlapped_round_count)) => Ok((
+                equal,
+                DataConditionReport {
+                    own_write_reported_taken_count: self.own_write_reported_taken_count,
+                    overlapped_round_count,
+                    inconclusive_round_count: self.inconclusive_round_count,
+                    scratch_prefix: self.prefix,
+                    may_appear_later: self.may_appear_later,
+                },
+            )),
+            Err(check)
+                if self.inconclusive_round_count != 0 || !self.may_appear_later.is_empty() =>
+            {
+                Err(ConditionError::Observations {
+                    check: Box::new(check),
+                    prefix: self.prefix,
+                    inconclusive_round_count: self.inconclusive_round_count,
+                    may_appear_later: self.may_appear_later,
+                })
+            }
+            Err(check) => Err(check),
         }
     }
 
@@ -1249,58 +1455,75 @@ impl<'a> Probe<'a> {
         }
     }
 
-    /// Runs the serial and racing checks before observing an equal-body replace.
+    /// Runs the serial and racing checks assigned to this scratch destination.
     async fn check(
         &mut self,
         cleanup: &dyn ObjectStore,
         rounds: NonZeroU32,
+        scope: ProbeScope,
     ) -> Result<(bool, u64), ConditionError> {
         let original = format!("{}/original", self.run);
         let replacement = format!("{}/replaced", self.run);
         let rejected = format!("{}/rejected", self.run);
+        let creates = !matches!(scope, ProbeScope::Control);
+        let replaces = !matches!(scope, ProbeScope::Data);
         let (create, old) = self.check_first_create(&original).await?;
-        let current = self
-            .check_write(
+        let (body, current) = if replaces {
+            let current = self
+                .check_write(
+                    &create,
+                    &replacement,
+                    PutMode::Update(old.clone()),
+                    "replace on the current revision was refused",
+                    "replace read-back differs",
+                )
+                .await?
+                .revision;
+            self.check_stale_replace(
                 &create,
+                &rejected,
+                old,
                 &replacement,
-                PutMode::Update(old.clone()),
-                "replace on the current revision was refused",
-                "replace read-back differs",
+                &current,
+                "replace accepted an old revision",
             )
-            .await?
-            .revision;
-        self.check_stale_replace(
-            &create,
-            &rejected,
-            old,
-            &replacement,
-            &current,
-            "replace accepted an old revision",
-        )
-        .await?;
-        self.check_taken_create(&create, &replacement, &rejected, &current)
             .await?;
-        self.check_missing_replace(&rejected, current).await?;
+            (&replacement, current)
+        } else {
+            (&original, old)
+        };
+        if creates {
+            self.check_taken_create(&create, body, &rejected, &current)
+                .await?;
+        }
+        if replaces {
+            self.check_missing_replace(&rejected, current).await?;
+        }
 
         let mut create_overlap = 0;
-        for round in 0..rounds.get() {
-            create_overlap += self.check_race(RaceKind::Create, round).await?;
+        if creates {
+            for round in 0..rounds.get() {
+                create_overlap += self.check_race(RaceKind::Create, round).await?;
+            }
         }
         let mut replace_overlap = 0;
-        for round in 0..rounds.get() {
-            replace_overlap += self.check_race(RaceKind::Replace, round).await?;
-        }
+        let mut equal_bytes_keep_revision = false;
+        if replaces {
+            for round in 0..rounds.get() {
+                replace_overlap += self.check_race(RaceKind::Replace, round).await?;
+            }
 
-        let equal_bytes_keep_revision = self.check_equal_replace(&original, &replacement).await?;
-        self.check_create_after_delete(cleanup, &original, &replacement, &rejected)
-            .await?;
-        if create_overlap == 0 {
+            equal_bytes_keep_revision = self.check_equal_replace(&original, &replacement).await?;
+            self.check_create_after_delete(cleanup, &original, &replacement, &rejected)
+                .await?;
+        }
+        if creates && create_overlap == 0 {
             return Err(failed(
                 "no racing creates overlapped with a confirmed refusal",
                 &self.prefix,
             ));
         }
-        if replace_overlap == 0 {
+        if replaces && replace_overlap == 0 {
             return Err(failed(
                 "no racing replaces overlapped with a confirmed refusal",
                 &self.prefix,

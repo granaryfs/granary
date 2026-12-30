@@ -16,7 +16,8 @@ use std::time::Duration;
 
 use granary_core::rng::{ProcessRng, Rng};
 use granary_store::backend::conditions::{
-    ConditionError, ConditionReport, check_conditional_writes, delete_scratch_objects,
+    ConditionError, ConditionReport, DataConditionReport, ProbeTarget, ProbeTargets,
+    delete_scratch_objects,
 };
 use granary_store::http_client::NoRedirectConnector;
 use object_store::aws::{AmazonS3, AmazonS3Builder, AmazonS3ConfigKey, S3ConditionalPut};
@@ -39,6 +40,7 @@ const SMALL: usize = 4 * 1024;
 const LARGE: usize = 1024 * 1024;
 const BYTE: u8 = 0x5a;
 const COMMAND: &str = "cargo run --locked -p granary-store --example storage_times --";
+const ERROR_JSON: &str = r#"{"error":true}"#;
 const HELP: &str = "\
 Usage: cargo run --locked -p granary-store --example storage_times -- --prefix PREFIX [OPTIONS]
 
@@ -47,7 +49,7 @@ Usage: cargo run --locked -p granary-store --example storage_times -- --prefix P
   --bucket BUCKET      Bucket name (defaults to GRANARY_STORE_BUCKET)
   --region REGION      S3 region (defaults to GRANARY_STORE_REGION, AWS_REGION, then us-east-1)
   --seconds N          Target seconds per row, 1–20 (default 20)
-  --json               Print timings or remaining cleanup keys as JSON
+  --json               Print one JSON value with timings, cleanup keys or an error status
   --keep               Keep only timing objects and print their prefix
   --help               Show this help
 
@@ -896,14 +898,21 @@ async fn measure_all(
     reason = "counts are capped at 32,768 and throughput is approximate"
 )]
 fn print_report(
-    conditions: &ConditionReport,
+    data: &DataConditionReport,
+    control: &ConditionReport,
     rows: BenchResult<&[Measurement]>,
     json: bool,
 ) -> Result<(), String> {
-    let equal = conditions.equal_bytes_keep_revision;
-    let attributed = conditions.own_write_reported_taken_count;
-    let overlapped = conditions.overlapped_round_count;
-    let inconclusive = conditions.inconclusive_round_count;
+    let equal = control.equal_bytes_keep_revision;
+    let attributed = data
+        .own_write_reported_taken_count
+        .saturating_add(control.own_write_reported_taken_count);
+    let overlapped = data
+        .overlapped_round_count
+        .saturating_add(control.overlapped_round_count);
+    let inconclusive = data
+        .inconclusive_round_count
+        .saturating_add(control.inconclusive_round_count);
     let rows =
         rows.map_err(|error| format!("{error} (inconclusive race rounds: {inconclusive})"))?;
     if json {
@@ -988,16 +997,6 @@ fn scratch_message(prefix: &Path, keys: &BTreeSet<Path>, json: bool, may_appear:
     }
 }
 
-/// Prints unverified cleanup keys in the selected output format.
-fn report_cleanup(prefix: &Path, keys: &BTreeSet<Path>, json: bool) {
-    let message = scratch_message(prefix, keys, json, false);
-    if json {
-        println!("{message}");
-    } else {
-        eprintln!("{message}");
-    }
-}
-
 /// Prints late-write keys to stderr when there are any to report.
 fn report_late_keys(prefix: &Path, keys: &BTreeSet<Path>, json: bool) {
     if !keys.is_empty() {
@@ -1005,8 +1004,62 @@ fn report_late_keys(prefix: &Path, keys: &BTreeSet<Path>, json: bool) {
     }
 }
 
+/// Collects cleanup messages and visits possible late writes in data-first order.
+fn collect_probe_cleanup(
+    error: &ConditionError,
+    messages: &mut Vec<String>,
+    late: &mut impl FnMut(&Path, &BTreeSet<Path>),
+) {
+    match error {
+        ConditionError::DataCheck { check, control } => {
+            collect_probe_cleanup(check, messages, late);
+            late(&control.scratch_prefix, &control.may_appear_later);
+        }
+        ConditionError::ControlCheck { check, data } => {
+            late(&data.scratch_prefix, &data.may_appear_later);
+            collect_probe_cleanup(check, messages, late);
+        }
+        ConditionError::Observations {
+            check,
+            prefix,
+            may_appear_later,
+            ..
+        } => {
+            late(prefix, may_appear_later);
+            collect_probe_cleanup(check, messages, late);
+        }
+        ConditionError::BothChecks { data, control } => {
+            collect_probe_cleanup(data, messages, late);
+            collect_probe_cleanup(control, messages, late);
+        }
+        ConditionError::Cleanup {
+            prefix, remaining, ..
+        } => messages.push(scratch_message(prefix, remaining, true, false)),
+        _ => {}
+    }
+}
+
+/// Returns cleanup JSON for stdout and appends late-write JSON to the diagnostic.
+fn probe_cleanup_json(error: &ConditionError, diagnostic: &mut String) -> Option<String> {
+    let mut messages = Vec::new();
+    collect_probe_cleanup(error, &mut messages, &mut |prefix, keys| {
+        if !keys.is_empty() {
+            diagnostic.push('\n');
+            diagnostic.push_str(&scratch_message(prefix, keys, true, true));
+        }
+    });
+    match messages.as_slice() {
+        [] | [_] => messages.pop(),
+        _ => Some(format!("[{}]", messages.join(","))),
+    }
+}
+
 /// Checks the store, times synthetic rows and settles cleanup even when a row fails.
-async fn run(options: &Options, builder: AmazonS3Builder) -> Result<(), String> {
+async fn run(
+    options: &Options,
+    builder: AmazonS3Builder,
+    failure_json: &mut Option<String>,
+) -> Result<(), String> {
     let build = |builder: AmazonS3Builder| {
         builder.build().map_err(|_| {
             "could not build the S3 client for --endpoint, --bucket and --region".to_owned()
@@ -1025,54 +1078,52 @@ async fn run(options: &Options, builder: AmazonS3Builder) -> Result<(), String> 
             max_retries: 0,
             ..RetryConfig::default()
         });
-    let first = build(checked.clone())?;
-    let second = build(checked.clone())?;
-    let cleanup = build(checked)?;
     let prefix = options.prefix.clone().join(format!(
         "storage-times-{:016x}",
         ProcessRng::new().next_u64()
     ));
     eprintln!("Scratch prefix: {prefix}");
+    let data_prefix = prefix.clone().join("data");
+    let control_prefix = prefix.clone().join("control");
+    let targets = ProbeTargets {
+        data: ProbeTarget {
+            first: &build(checked.clone())?,
+            second: &build(checked.clone())?,
+            cleanup: &build(checked.clone())?,
+            prefix: &data_prefix,
+        },
+        control: ProbeTarget {
+            first: &build(checked.clone())?,
+            second: &build(checked.clone())?,
+            cleanup: &build(checked)?,
+            prefix: &control_prefix,
+        },
+    };
     let rounds =
         NonZeroU32::new(100).ok_or_else(|| "the probe needs at least one round".to_owned())?;
-    let (conditions, deadline) = match timing_deadline_after_check(
-        Box::pin(check_conditional_writes(
-            &first, &second, &cleanup, &prefix, rounds,
-        )),
-        async |conditions| {
+    let (conditions, deadline) =
+        timing_deadline_after_check(targets.check_conditional_writes(rounds), async |reports| {
+            let conditions = &reports.data;
+            let control = &reports.control;
             report_late_keys(
                 &conditions.scratch_prefix,
                 &conditions.may_appear_later,
                 options.json,
             );
-        },
-    )
-    .await
-    {
-        Err(ConditionError::Observations {
-            check,
-            prefix,
-            inconclusive_round_count,
-            may_appear_later,
-        }) => {
-            if inconclusive_round_count != 0 {
-                eprintln!("Inconclusive race rounds: {inconclusive_round_count}");
+            report_late_keys(
+                &control.scratch_prefix,
+                &control.may_appear_later,
+                options.json,
+            );
+        })
+        .await
+        .map_err(|error| {
+            let mut diagnostic = error.to_string();
+            if options.json {
+                *failure_json = probe_cleanup_json(&error, &mut diagnostic);
             }
-            report_late_keys(&prefix, &may_appear_later, options.json);
-            Err(*check)
-        }
-        outcome => outcome,
-    }
-    .map_err(|error| {
-        if options.json
-            && let ConditionError::Cleanup {
-                prefix, remaining, ..
-            } = &error
-        {
-            report_cleanup(prefix, remaining, true);
-        }
-        error.to_string()
-    })?;
+            diagnostic
+        })?;
     // Use a separate child so the reported retention prefix contains only timing objects.
     let prefix = prefix.join("timing");
     let writes = Arc::new(Mutex::new(ScratchWrites::default()));
@@ -1086,7 +1137,12 @@ async fn run(options: &Options, builder: AmazonS3Builder) -> Result<(), String> 
     } else {
         delete_scratch_objects(&timing, &prefix, &mut pending).await;
         if !pending.is_empty() {
-            report_cleanup(&prefix, &pending, options.json);
+            let message = scratch_message(&prefix, &pending, options.json, false);
+            if options.json {
+                *failure_json = Some(message);
+            } else {
+                eprintln!("{message}");
+            }
         }
     }
     report_late_keys(&prefix, &may_appear_later, options.json);
@@ -1094,7 +1150,8 @@ async fn run(options: &Options, builder: AmazonS3Builder) -> Result<(), String> 
         return Err("the timing scratch cleanup failed".to_owned());
     }
     print_report(
-        &conditions,
+        &conditions.data,
+        &conditions.control,
         measurements.as_deref().map_err(|error| *error),
         options.json,
     )
@@ -1110,15 +1167,21 @@ fn unicode_args(args: impl Iterator<Item = OsString>) -> BenchResult<Vec<String>
 async fn invoke(
     options: &Options,
     builder: BenchResult<AmazonS3Builder>,
+    write_stdout: impl FnOnce(fmt::Arguments<'_>),
     report: impl FnOnce(fmt::Arguments<'_>),
 ) -> ExitCode {
+    let mut failure_json = None;
     let result = match builder {
-        Ok(builder) => run(options, builder).await,
+        Ok(builder) => run(options, builder, &mut failure_json).await,
         Err(error) => Err(error.to_owned()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
+            if options.json {
+                let json = failure_json.as_deref().unwrap_or(ERROR_JSON);
+                write_stdout(format_args!("{json}\n"));
+            }
             report(format_args!("{error}\nRun {COMMAND} --help"));
             ExitCode::FAILURE
         }
@@ -1129,6 +1192,7 @@ async fn invoke(
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let json = args.iter().any(|arg| arg == "--json");
     let options = if args.iter().any(|arg| arg == "--help") {
         Ok(None)
     } else {
@@ -1145,11 +1209,15 @@ async fn main() -> ExitCode {
             invoke(
                 &options,
                 s3_client(&options, |key| std::env::var(key)),
+                |message| print!("{message}"),
                 |message| eprintln!("{message}"),
             )
             .await
         }
         Err(error) => {
+            if json {
+                println!("{ERROR_JSON}");
+            }
             eprintln!("{error}. Run {COMMAND} --help");
             ExitCode::from(2)
         }
