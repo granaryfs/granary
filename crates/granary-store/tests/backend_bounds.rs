@@ -148,6 +148,8 @@ struct Hostility {
     /// zero-width extent report needs to become an empty SUCCESS rather
     /// than a transfer-bound refusal.
     empty_body: bool,
+    /// The zero-based chunk position at which the download fails.
+    fail_at_chunk: Option<u64>,
     /// Prepend this many ZERO-LENGTH chunks to the body. A byte counter
     /// never moves on these, so they are the response that makes a
     /// size-bounded walk run forever.
@@ -174,6 +176,7 @@ struct CountingChunks<T> {
     chunks: std::vec::IntoIter<T>,
     bytes: Arc<AtomicU64>,
     chunk_count: Arc<AtomicU64>,
+    fail_at_chunk: Option<u64>,
 }
 
 impl<T: AsRef<[u8]> + Unpin> futures_core::Stream for CountingChunks<T> {
@@ -181,6 +184,13 @@ impl<T: AsRef<[u8]> + Unpin> futures_core::Stream for CountingChunks<T> {
 
     fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let me = self.get_mut();
+        if me.fail_at_chunk == Some(me.chunk_count.load(Ordering::SeqCst)) {
+            me.fail_at_chunk = None;
+            return Poll::Ready(Some(Err(object_store::Error::Generic {
+                store: "scripted",
+                source: std::io::Error::other("transfer dropped").into(),
+            })));
+        }
         match me.chunks.next() {
             Some(chunk) => {
                 let n = u64::try_from(chunk.as_ref().len()).unwrap_or(u64::MAX);
@@ -274,6 +284,7 @@ impl ObjectStore for HostileStore {
                     chunks: chunks.into_iter(),
                     bytes,
                     chunk_count,
+                    fail_at_chunk: how.fail_at_chunk,
                 })),
                 meta: ObjectMeta {
                     size: how.lie_size.unwrap_or(meta.size),
@@ -850,7 +861,7 @@ async fn get_bin_range_refuses_a_response_that_starts_at_the_wrong_offset() {
 }
 
 /// **The counting walk's own cap-exceeded branch, not the after-the-fact
-/// length check.** `collect_bounded` is shared between [`GranaryStore::get_bounded`]
+/// length check.** `walk_bounded` is shared between [`GranaryStore::get_bounded`]
 /// (object-class cap, [`RefusalKind::OverCap`]) and
 /// [`GranaryStore::get_bin_range`] (the requested extent's own width,
 /// [`RefusalKind::Extent`]) — one counting walk, two callers, so only a
@@ -1723,5 +1734,174 @@ mod shielded {
             frame_bytes,
             "the object store must hand over each frame once"
         );
+    }
+}
+
+/// Stores a fresh bin under its own digest in the test backend.
+async fn plant_bin(h: &Hostile, data: Vec<u8>) -> GrainId {
+    let id = GrainId::of(&data);
+    assert_eq!(h.store.put_bin(id.digest(), data).await, Ok(true));
+    id
+}
+
+/// A range collector must reserve one independently owned allocation per piece.
+#[tokio::test]
+async fn bin_range_pieces_cross_input_frames() {
+    const PIECE: usize = 256 * 1024;
+    for width in [1, PIECE - 1, PIECE, PIECE + 1, 3 * PIECE + 17] {
+        let h = hostile(Hostility {
+            chunk: PIECE / 3,
+            ..Hostility::default()
+        });
+        let data: Vec<_> = (0..width)
+            .map(|i| i.to_le_bytes()[0].wrapping_add(u8::try_from(i / PIECE).unwrap()))
+            .collect();
+        let id = plant_bin(&h, data.clone()).await;
+        let pieces = h
+            .store
+            .get_bin_range_pieces(id.digest(), 0, u32::try_from(width + 1).unwrap(), Some)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pieces.len(), width.div_ceil(PIECE));
+        for ((bytes, reserved), expected) in pieces.into_iter().zip(data.chunks(PIECE)) {
+            assert_eq!(bytes.as_ref(), expected);
+            assert_eq!(bytes.into_vec().capacity(), reserved);
+            assert_eq!(reserved, expected.len());
+        }
+    }
+}
+
+/// A test reservation tracks live bytes independently of the collector.
+struct LivePiece<'a>(&'a AtomicU64, u64);
+
+impl Drop for LivePiece<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(self.1, Ordering::SeqCst);
+    }
+}
+
+#[tokio::test]
+async fn bin_range_pieces_reserve_before_eof_and_release_on_cancel() {
+    let h = hostile(Hostility {
+        chunk: 1024,
+        ..Hostility::default()
+    });
+    let data = vec![9; 512 * 1024];
+    let id = plant_bin(&h, data).await;
+    let live = AtomicU64::new(0);
+    let mut read = Box::pin(
+        h.store
+            .get_bin_range_pieces(id.digest(), 0, 512 * 1024, |bytes| {
+                let bytes = u64::try_from(bytes).unwrap();
+                live.fetch_add(bytes, Ordering::SeqCst);
+                Some(LivePiece(&live, bytes))
+            }),
+    );
+    assert!(
+        read.as_mut()
+            .poll(&mut Context::from_waker(std::task::Waker::noop()))
+            .is_pending()
+    );
+    assert_eq!(live.load(Ordering::SeqCst), 256 * 1024);
+    drop(read);
+    assert_eq!(live.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn bin_range_pieces_stop_on_first_or_later_denied_reservation() {
+    for allowed in [0, 1] {
+        let h = hostile(Hostility {
+            chunk: 64 * 1024,
+            ..Hostility::default()
+        });
+        let data = vec![6; 768 * 1024];
+        let id = plant_bin(&h, data).await;
+        let live = AtomicU64::new(0);
+        let mut attempts = 0;
+        let result = h
+            .store
+            .get_bin_range_pieces(id.digest(), 0, 768 * 1024, |bytes| {
+                attempts += 1;
+                (attempts <= allowed).then(|| {
+                    let bytes = u64::try_from(bytes).unwrap();
+                    live.fetch_add(bytes, Ordering::SeqCst);
+                    LivePiece(&live, bytes)
+                })
+            })
+            .await
+            .unwrap();
+        assert!(result.is_none());
+        assert_eq!(attempts, allowed + 1);
+        assert_eq!(h.chunks.load(Ordering::SeqCst), 1 + 4 * allowed);
+        assert_eq!(live.load(Ordering::SeqCst), 0);
+    }
+}
+
+/// Once a transfer is invalid, even the pieces from valid frames are discarded.
+#[tokio::test]
+async fn bin_range_pieces_discard_partial_invalid_transfers() {
+    const PIECE: u64 = 256 * 1024;
+    let cases = [
+        (
+            "overlong",
+            Some((0, PIECE + 1)),
+            0,
+            None,
+            Some(RefusalKind::Extent),
+        ),
+        (
+            "too short",
+            Some((0, PIECE * 3)),
+            0,
+            None,
+            Some(RefusalKind::Extent),
+        ),
+        (
+            "wrong extent",
+            Some((1, PIECE * 2)),
+            0,
+            None,
+            Some(RefusalKind::Extent),
+        ),
+        (
+            "empty chunks",
+            None,
+            513,
+            None,
+            Some(RefusalKind::NoProgress),
+        ),
+        ("transfer error", None, 0, Some(1), None),
+    ];
+    for (name, report_range, empties_per_chunk, fail_at_chunk, kind) in cases {
+        let h = hostile(Hostility {
+            report_range,
+            empties_per_chunk,
+            fail_at_chunk,
+            chunk: usize::try_from(PIECE).unwrap(),
+            ..Hostility::default()
+        });
+        let data = vec![3; usize::try_from(PIECE * 2).unwrap()];
+        let id = plant_bin(&h, data).await;
+        let live = AtomicU64::new(0);
+        let mut reserved = 0;
+        let result = h
+            .store
+            .get_bin_range_pieces(id.digest(), 0, u32::try_from(PIECE * 3).unwrap(), |bytes| {
+                reserved += 1;
+                let bytes = u64::try_from(bytes).unwrap();
+                live.fetch_add(bytes, Ordering::SeqCst);
+                Some(LivePiece(&live, bytes))
+            })
+            .await;
+        assert_eq!(live.load(Ordering::SeqCst), 0, "{name}");
+        assert_eq!(reserved > 0, name != "wrong extent", "{name}");
+        match kind {
+            Some(expected) => assert!(
+                matches!(result, Err(RootStoreError::RefusedResponse { kind, .. }) if kind == expected),
+                "{name}"
+            ),
+            None => assert!(matches!(result, Err(RootStoreError::Backend(_))), "{name}"),
+        }
     }
 }

@@ -384,3 +384,81 @@ async fn metrics_adapter_cost() {
         ));
     }
 }
+
+/// Native range budget refusals report the same limit with or without the shield.
+/// The budget must be empty while the service and any shield are still alive.
+#[tokio::test]
+async fn native_range_reservation_refusals_use_the_response_budget_metric() {
+    const PIECE: usize = 256 * 1024;
+    use crate::metrics::{StorageOperation, StorageResult, tests::assert_storage};
+
+    for (shielded, capacity) in [(false, 0), (true, 0), (true, PIECE + 32 * 1024)] {
+        let metrics = Arc::new(new_metrics(MetricsMode::Standalone));
+        let store = crate::metrics::ObservedStore::new(
+            granary_store::backend::GranaryStore::new(object_store::memory::InMemory::new()),
+            Some(metrics.clone()),
+        );
+        let target = plant_bin(&store, vec![7; 2 * PIECE]).await;
+        let range = format!("bytes=0-{}", 2 * PIECE - 1);
+        let request = range_request(&target, &range);
+        let budget = Arc::new(ReadBudget::new(capacity as u64));
+        let mut shielded_service;
+        let mut direct_service;
+        let (response, live_budget, shield) = if shielded {
+            let shield = Arc::new(ShieldedStore::new(
+                store,
+                ShieldConfig {
+                    mode: ShieldMode::Retain,
+                    max_extent: u32::try_from(PIECE).unwrap(),
+                    max_fills: 1,
+                    max_waiters_per_fill: 1,
+                    retain_max_bytes: PIECE as u64,
+                    retain_max_entries: 1,
+                },
+            ));
+            shielded_service = GrainService::new(shield.clone(), "", TEST_WORKER_THREADS)
+                .with_bin_range_pieces()
+                .with_metrics(metrics.clone());
+            shielded_service.read_budget = budget;
+            (
+                shielded_service.request_for_test(request).await,
+                shielded_service.read_budget(),
+                Some(shield),
+            )
+        } else {
+            direct_service = GrainService::new(Arc::new(store), "", TEST_WORKER_THREADS)
+                .with_bin_range_pieces()
+                .with_metrics(metrics.clone());
+            direct_service.read_budget = budget;
+            (
+                direct_service.request_for_test(request).await,
+                direct_service.read_budget(),
+                None,
+            )
+        };
+        assert_eq!(
+            response.status(),
+            503,
+            "shielded={shielded}, capacity={capacity}"
+        );
+        assert_eq!(token(&response).as_deref(), Some("unavailable"));
+        assert!(response.headers().get(CONTENT_RANGE).is_none());
+        assert!(body_of(response).is_empty());
+        assert_eq!(
+            live_budget.in_flight(),
+            0,
+            "shielded={shielded}, capacity={capacity}"
+        );
+        assert_limits(&metrics, &[(Limit::ReadResponseBudget, 1)]);
+        assert_storage(
+            &metrics,
+            &[
+                (StorageOperation::PutBin, StorageResult::Ok, 1),
+                (StorageOperation::GetBinRange, StorageResult::Cancelled, 1),
+            ],
+        );
+        if let Some(shield) = shield {
+            assert_eq!(shield.stats().native_bytes(), 0);
+        }
+    }
+}

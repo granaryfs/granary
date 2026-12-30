@@ -1,8 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! A second implementation of both seams, shared by every test site in
-//! this crate that needs a store with real state.
+//! Shared store fixtures for server tests.
+//!
+//! `FakeSeam` is a second implementation of both policy seams.
 //!
 //! **One body, driven from two sides.** `seam_drivable` drives it
 //! through [`crate::admit`] and [`crate::dispatch`] with no HTTP at all;
@@ -26,9 +27,17 @@
 //! so every route to it is by generic bound; `&dyn
 //! RootStore` is not available and that is expected.
 
+use object_store::path::Path as ObjectPath;
+use object_store::{
+    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+    PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+};
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use granary_core::binstore::BinStore;
 use granary_core::hash::{DIGEST_LEN, GrainId};
@@ -375,5 +384,143 @@ impl RootStore for FakeSeam {
 
     async fn max_seq_above(&self, volume: &str, floor: u64) -> Result<Option<u64>, RootStoreError> {
         Ok(filter_above(self.max_seq(volume).await?, floor))
+    }
+}
+
+type StoreFuture<'a, T> = Pin<Box<dyn Future<Output = object_store::Result<T>> + Send + 'a>>;
+type StoreStream<T> =
+    Pin<Box<dyn futures_core::Stream<Item = object_store::Result<T>> + Send + 'static>>;
+
+/// Counts GET, HEAD and LIST calls at the backend shared by the HTTP service and authority.
+/// Can transform successful GET and HEAD results with [`Self::with_get_result`] and
+/// insert a competing write just before a configured put.
+#[derive(Debug, Default)]
+pub(crate) struct ReadCountingStore {
+    inner: object_store::memory::InMemory,
+    reads: AtomicU64,
+    map_get_result: Option<fn(GetResult) -> GetResult>,
+    /// One object another writer stores just before the next put of its path.
+    overtaken: std::sync::Mutex<Option<(ObjectPath, PutPayload)>>,
+}
+
+impl ReadCountingStore {
+    /// Configures a transformation of successful backend GET and HEAD results.
+    pub(crate) fn with_get_result(mut self, map: fn(GetResult) -> GetResult) -> Self {
+        self.map_get_result = Some(map);
+        self
+    }
+
+    /// Inserts a rival payload before the next put at this path.
+    pub(crate) fn overtake_next_put(&self, path: ObjectPath, payload: PutPayload) {
+        *self.overtaken.lock().unwrap() = Some((path, payload));
+    }
+
+    /// Returns the count of GET, HEAD and LIST calls.
+    pub(crate) fn read_count(&self) -> u64 {
+        self.reads.load(Ordering::Relaxed)
+    }
+}
+
+impl std::fmt::Display for ReadCountingStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("read-counting test store")
+    }
+}
+
+impl ObjectStore for ReadCountingStore {
+    /// Inserts the configured rival with a create-only write before forwarding the put.
+    fn put_opts<'a, 'b, 'f>(
+        &'a self,
+        location: &'b ObjectPath,
+        payload: PutPayload,
+        options: PutOptions,
+    ) -> StoreFuture<'f, PutResult>
+    where
+        'a: 'f,
+        'b: 'f,
+        Self: 'f,
+    {
+        let rival = self
+            .overtaken
+            .lock()
+            .unwrap()
+            .take_if(|(path, _)| path == location);
+        Box::pin(async move {
+            if let Some((path, bytes)) = rival {
+                self.inner
+                    .put_opts(&path, bytes, PutMode::Create.into())
+                    .await?;
+            }
+            self.inner.put_opts(location, payload, options).await
+        })
+    }
+
+    fn put_multipart_opts<'a, 'b, 'f>(
+        &'a self,
+        location: &'b ObjectPath,
+        options: PutMultipartOptions,
+    ) -> StoreFuture<'f, Box<dyn MultipartUpload>>
+    where
+        'a: 'f,
+        'b: 'f,
+        Self: 'f,
+    {
+        self.inner.put_multipart_opts(location, options)
+    }
+
+    /// Counts a GET or HEAD and applies any configured transformation on success.
+    fn get_opts<'a, 'b, 'f>(
+        &'a self,
+        location: &'b ObjectPath,
+        options: GetOptions,
+    ) -> StoreFuture<'f, GetResult>
+    where
+        'a: 'f,
+        'b: 'f,
+        Self: 'f,
+    {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        let get = self.inner.get_opts(location, options);
+        let Some(map) = self.map_get_result else {
+            return get;
+        };
+        Box::pin(async move { get.await.map(map) })
+    }
+
+    fn delete_stream(&self, locations: StoreStream<ObjectPath>) -> StoreStream<ObjectPath> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(&self, prefix: Option<&ObjectPath>) -> StoreStream<ObjectMeta> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        self.inner.list(prefix)
+    }
+
+    fn list_with_delimiter<'a, 'b, 'f>(
+        &'a self,
+        prefix: Option<&'b ObjectPath>,
+    ) -> StoreFuture<'f, ListResult>
+    where
+        'a: 'f,
+        'b: 'f,
+        Self: 'f,
+    {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        self.inner.list_with_delimiter(prefix)
+    }
+
+    fn copy_opts<'a, 'b, 'c, 'f>(
+        &'a self,
+        from: &'b ObjectPath,
+        to: &'c ObjectPath,
+        options: CopyOptions,
+    ) -> StoreFuture<'f, ()>
+    where
+        'a: 'f,
+        'b: 'f,
+        'c: 'f,
+        Self: 'f,
+    {
+        self.inner.copy_opts(from, to, options)
     }
 }

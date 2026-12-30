@@ -26,6 +26,31 @@ impl<S> ObservedStore<S> {
     }
 }
 
+impl<S: object_store::ObjectStore> ObservedStore<granary_store::backend::GranaryStore<S>> {
+    /// Observes a native range until validation or a caller's reservation refusal.
+    ///
+    /// A denied reservation stops the origin read and counts as `cancelled`.
+    pub(crate) async fn get_bin_range_pieces<C: Send>(
+        &self,
+        digest: &[u8; DIGEST_LEN],
+        offset: u64,
+        len: u32,
+        reserve: impl FnMut(usize) -> Option<C> + Send,
+    ) -> Result<Option<Vec<(Box<[u8]>, C)>>, RootStoreError> {
+        observe_storage_call(
+            self.metrics.as_deref(),
+            || StorageOperation::GetBinRange,
+            self.inner
+                .get_bin_range_pieces(digest, offset, len, reserve),
+            |result| match result {
+                Ok(None) => StorageResult::Cancelled,
+                _ => storage_result(result),
+            },
+        )
+        .await
+    }
+}
+
 // Pass each method's arguments through in order and observe its unchanged result.
 macro_rules! observe_methods {
     ($($method:ident($($arg:ident: $ty:ty),*) -> $ok:ty, $operation:ident, $classify:expr;)*) => {$(

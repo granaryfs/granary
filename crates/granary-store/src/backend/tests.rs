@@ -16,10 +16,10 @@ use super::*;
 
 /// The allocation clamp, pinned here for the same reason
 /// `conditional_token` is: it is UNOBSERVABLE end-to-end. Every
-/// caller that reaches `collect_bounded` has already made
-/// `hint <= cap` true — `get_bounded` by its size gate, `read_hint`
-/// by passing the cap itself, `get_bin_range` by passing a value it
-/// has already taken a `min` over — so deleting the clamp changes no
+/// caller of `alloc_hint` has already made `hint <= cap` true:
+/// `get_bounded` through its size gate, `read_hint` by passing the cap
+/// itself, and `get_bin_range` through `range_alloc_hint`.
+/// Deleting the clamp therefore changes no
 /// outcome any public read can produce. It is defence in depth for
 /// the next caller, and only inspecting the value catches its
 /// removal.
@@ -29,7 +29,7 @@ use super::*;
 /// happens if it picks a bad one — and it is pinned by value too,
 /// in `range_alloc_hint_never_exceeds_one_frame` below, because a
 /// read hides it: a body that does not match its declared extent is
-/// refused, and `collect_bounded` shrinks a matching body's buffer
+/// refused, and `get_bin_range` shrinks a matching body's buffer
 /// toward its length before returning it.
 #[test]
 fn alloc_hint_never_exceeds_the_cap() {

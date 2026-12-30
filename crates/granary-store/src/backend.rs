@@ -205,6 +205,83 @@ impl<S: ObjectStore> GranaryStore<S> {
         offset: u64,
         len: u32,
     ) -> Result<Vec<u8>, RootStoreError> {
+        let (response, key, width) = self.get_bin_range_response(digest, offset, len).await?;
+        let mut bytes = Vec::with_capacity(alloc_hint(range_alloc_hint(width), width));
+        collect_bin_range(response, &key, width, |chunk| {
+            bytes.extend_from_slice(chunk);
+            Some(())
+        })
+        .await?;
+        bytes.shrink_to_fit();
+        Ok(bytes)
+    }
+
+    /// Collects a validated bin range into independently owned pieces.
+    ///
+    /// Each allocation requires a reservation for its exact payload capacity,
+    /// at most 256 KiB. The returned piece owns that reservation. Returns
+    /// `Ok(None)` immediately if the callback denies a reservation.
+    ///
+    /// # Errors
+    /// As in [`Self::get_bin_range`]. Also refuses widths that do not fit in `usize`.
+    ///
+    /// # Cancellation safety
+    /// Dropping the read drops every piece and its reservation. Retry the
+    /// full range.
+    pub async fn get_bin_range_pieces<C: Send>(
+        &self,
+        digest: &[u8; DIGEST_LEN],
+        offset: u64,
+        len: u32,
+        mut reserve: impl FnMut(usize) -> Option<C> + Send,
+    ) -> Result<Option<Vec<(Box<[u8]>, C)>>, RootStoreError> {
+        const PIECE_BYTES: usize = 256 * 1024;
+        let (response, key, width) = self.get_bin_range_response(digest, offset, len).await?;
+        let mut remaining =
+            usize::try_from(width).map_err(|_| RootStoreError::RefusedResponse {
+                reason: format!("bin at {key}: the {width}-byte extent does not fit in memory"),
+                kind: RefusalKind::Extent,
+            })?;
+        let mut pieces = Vec::with_capacity(remaining.div_ceil(PIECE_BYTES));
+        let mut filled = 0;
+        let mut pending: Option<(Box<[u8]>, C)> = None;
+        let complete = collect_bin_range(response, &key, width, |mut chunk| {
+            while !chunk.is_empty() {
+                let (piece, _) = if let Some(piece) = &mut pending {
+                    piece
+                } else {
+                    let capacity = std::num::NonZeroUsize::new(remaining.min(PIECE_BYTES))?.get();
+                    let charge = reserve(capacity)?;
+                    remaining = remaining.saturating_sub(capacity);
+                    filled = 0;
+                    pending.insert((vec![0; capacity].into_boxed_slice(), charge))
+                };
+                let take = chunk.len().min(piece.len().saturating_sub(filled));
+                let end = filled.saturating_add(take);
+                let (head, tail) = chunk.split_at(take);
+                piece.get_mut(filled..end)?.copy_from_slice(head);
+                chunk = tail;
+                filled = end;
+                if filled == piece.len() {
+                    pieces.extend(pending.take());
+                }
+            }
+            Some(())
+        })
+        .await?;
+        Ok(complete.map(|()| pieces))
+    }
+
+    /// Opens a bin range and validates the reported extent before polling the body.
+    ///
+    /// # Cancellation safety
+    /// Retry the full read if opening the response is cancelled.
+    async fn get_bin_range_response(
+        &self,
+        digest: &[u8; DIGEST_LEN],
+        offset: u64,
+        len: u32,
+    ) -> Result<(object_store::GetResult, StorePath, u64), RootStoreError> {
         let end = offset
             .checked_add(u64::from(len))
             .ok_or(RootStoreError::RangeOverflow)?;
@@ -298,86 +375,7 @@ impl<S: ObjectStore> GranaryStore<S> {
                         kind: RefusalKind::Extent,
                     });
                 }
-                // THE REFUSAL BOUND AND THE ALLOCATION BOUND ARE
-                // DIFFERENT QUESTIONS, and they were one number.
-                //
-                // The refusal bound is a CONTRACT question: what extents
-                // may this seam return? `get_bin_range` is a general range
-                // read (the conformance body drives arbitrary ranges), so
-                // the only defensible ceiling is the one no legal object
-                // can exceed — `BIN_MAX_BYTES`, checked above. Tightening
-                // it to a frame's width would refuse legal requests.
-                //
-                // The allocation bound is a RESOURCE question: how much
-                // must be reserved BEFORE the bytes prove they exist?
-                // Nothing forces that to equal the refusal bound, and
-                // equating them meant a legal 256 MiB extent reserved
-                // 256 MiB up front for a response that may deliver 100
-                // bytes — with an allocation failure aborting the process
-                // rather than returning. Conflating the two is what made
-                // the tight-ceiling argument look like the only way to
-                // fix the allocation.
-                //
-                // So: refuse at the bin ceiling, but SIZE at the largest
-                // extent this seam's real caller asks for — one frame.
-                // That is not a guess at a "modest" number: the resolver
-                // passes a shard entry's `comp_len`, and the shard decoder
-                // refuses any `comp_len` over `FRAME_COMP_MAX`, so no
-                // legitimate frame read can want more than this reserves.
-                // A wider extent is still legal and simply grows as bytes
-                // arrive — amortised copying on a path already streaming
-                // megabytes, and nothing paid up front on the path that
-                // is not.
-                let body = collect_bounded(
-                    r,
-                    width,
-                    range_alloc_hint(width),
-                    "bin range",
-                    &key,
-                    RefusalKind::Extent,
-                )
-                .await?;
-                // THE EXTENT'S OWN FLOOR. Everything above bounds the
-                // response from ABOVE — no wrong start, no over-read, no
-                // impossible width, and a transfer that stops at `width`
-                // — and none of it says the body ARRIVED. `width` was
-                // handed to the walk as a CAP, and a cap refuses `seen >
-                // cap` and nothing else, so a response declaring
-                // `10..50` and delivering thirty bytes came back `Ok`
-                // with thirty bytes: a truncated transfer reported as a
-                // successful read.
-                //
-                // The distinction, because it is the whole check: a
-                // NARROWER EXTENT HONESTLY DECLARED is a legal short
-                // read — the pinned overhang semantic, where a request
-                // past the end of a bin answers `90..100` and delivers
-                // ten bytes, which this equality accepts. A BODY SHORTER
-                // THAN ITS OWN DECLARED EXTENT is a backend
-                // contradicting itself inside one response, and that is
-                // what this refuses.
-                //
-                // Applied HERE and not inside `collect_bounded`, and the
-                // scoping is the load-bearing part. `get_bounded` passes
-                // the frozen format ceiling for an object KIND, where an
-                // under-cap body is the ordinary case — a 707-byte root
-                // under a 64 KiB cap — so an equality inside the walk
-                // would refuse every legal root, meta object and bin in
-                // the tree. `read_hint` would happen to survive one, its
-                // cap being the hint's exact width and a refusal
-                // degrading to `Missing` exactly as a failed parse does;
-                // that is a property of THAT caller, not of the walk. A
-                // cap and an exact width are different contracts, and
-                // only this call site has the second.
-                let got = u64::try_from(body.len()).unwrap_or(u64::MAX);
-                if got != width {
-                    return Err(RootStoreError::RefusedResponse {
-                        reason: format!(
-                            "bin at {key}: the response declared {width} bytes and delivered {got}"
-                        ),
-                        kind: RefusalKind::Extent,
-                    });
-                }
-                Ok(body)
+                Ok((r, key, width))
             }
             Err(object_store::Error::NotFound { .. }) => Err(RootStoreError::NotFound),
             Err(e) => Err(backend_err(&e)),
@@ -536,7 +534,7 @@ impl<S: ObjectStore> GranaryStore<S> {
     ///   buffer — and a Rust allocation failure ABORTS the process rather
     ///   than returning an error a caller could handle.
     /// - **The TRANSFER** is bounded by the counting reader in
-    ///   [`collect_bounded`], which walks the response in the chunks the
+    ///   [`walk_bounded`], which walks the response in the chunks the
     ///   HTTP client's read buffer produces and stops at the cap. This is
     ///   the half that survives a backend whose advertised size LIES, and
     ///   the size gate alone does not have it.
@@ -572,7 +570,7 @@ impl<S: ObjectStore> GranaryStore<S> {
     /// **A caller's `tokio::time::timeout` covers this walk only because
     /// the walk lets it**, which is worth being exact about because the
     /// intuitive belief is that a timeout works unconditionally.
-    /// [`collect_bounded`] polls the body stream directly, and a stream
+    /// [`walk_bounded`] polls the body stream directly, and a stream
     /// that answers `Poll::Ready` every time never returns `Pending` on
     /// its own — a future that never hands the thread back is one whose
     /// timer is never polled and never fires, and a task abort lands only
@@ -656,7 +654,7 @@ const ZERO_CHUNK_ALLOWANCE: u32 = 1024;
 /// `yield_once` for why the walk has no bound of its own.
 const LIST_YIELD_INTERVAL: u32 = 128;
 
-/// How many response-body chunks [`collect_bounded`] walks between
+/// How many response-body chunks [`walk_bounded`] walks between
 /// cooperative yields.
 ///
 /// **A cap is not a substitute for this, and the numbers say why.** The
@@ -766,9 +764,7 @@ fn alloc_hint(advertised: u64, cap: u64) -> usize {
 /// test can inspect the value directly. Through a read it is hard to
 /// see: a response whose body does not match its declared extent — a
 /// legal 256 MiB extent delivering a hundred bytes, say — is REFUSED,
-/// and a body that does match leaves `collect_bounded` through its
-/// closing `shrink_to_fit`, which shrinks the buffer toward its
-/// length.
+/// and an accepted range shrinks its vector toward the delivered length.
 ///
 /// That makes the clamp MORE load-bearing, not less, and this is the part
 /// worth being exact about: the buffer is reserved BEFORE the walk, and
@@ -780,42 +776,10 @@ fn range_alloc_hint(width: u64) -> u64 {
     width.min(u64::from(FRAME_COMP_MAX))
 }
 
-/// Walk a response body, aborting past `cap` bytes — the TRANSFER bound
-/// (see [`GranaryStore::get_bounded`] for what it does and does not
-/// cover). `hint` sizes the buffer and is itself clamped to `cap`, so an
-/// advertised length cannot name an arbitrary allocation.
+/// Collects a bounded whole object or hint into a vector.
 ///
-/// **`over_cap_kind` is the caller's, not this walk's.** What "past the
-/// cap" MEANS differs by caller: [`GranaryStore::get_bounded`] means the
-/// object exceeds its own object class's read cap
-/// ([`RefusalKind::OverCap`]); [`GranaryStore::get_bin_range`] passes the
-/// requested extent's own width as `cap`, so the identical byte-count
-/// check there means the response outran the EXTENT it declared
-/// ([`RefusalKind::Extent`]). One counting walk, two meanings, so the
-/// kind travels as a parameter rather than being guessed from `cap`'s
-/// value. The zero-progress refusal below carries no such parameter: an
-/// empty-chunk flood means the same thing — no byte of progress — on
-/// every caller.
-///
-/// The walk is chunk-by-chunk on purpose: `GetResult::bytes()` drains the
-/// stream unconditionally and only then has a length to check, so a check
-/// written on its result would run after the bytes had already arrived.
-///
-/// **This walk terminates without help from its caller.** Nonzero chunks
-/// are bounded by `cap`, zero-length ones by [`ZERO_CHUNK_ALLOWANCE`], so
-/// the loop runs a bounded number of times against any stream — at most
-/// `cap + ZERO_CHUNK_ALLOWANCE + 2` iterations, the two extras being the
-/// first chunk PAST each bound, which is the one that refuses.
-///
-/// **Terminating is not the same as being interruptible, and the bound
-/// above is enormous.** `cap` is `BIN_MAX_BYTES` on the widest path, so
-/// one-byte chunks make that 268 million iterations; the loop polls the
-/// body directly, and a stream that answers `Poll::Ready` every time
-/// never returns control to the executor, so a timer wrapped around this
-/// future would never be polled and a task abort would never land. Hence
-/// the periodic [`yield_once`] below — a local bound is what makes the
-/// walk finite, and the yield is what keeps the thread reachable while it
-/// runs.
+/// The allocation hint is clamped to the cap. The shared walk checks each
+/// chunk before it is appended and yields periodically to allow cancellation.
 async fn collect_bounded(
     r: object_store::GetResult,
     cap: u64,
@@ -825,6 +789,66 @@ async fn collect_bounded(
     over_cap_kind: RefusalKind,
 ) -> Result<Vec<u8>, RootStoreError> {
     let mut out = Vec::with_capacity(alloc_hint(hint, cap));
+    walk_bounded(r, cap, what, key, over_cap_kind, |chunk| {
+        out.extend_from_slice(chunk);
+        Some(())
+    })
+    .await?;
+    // Trim spare capacity before handing the vector to the caller. A response
+    // may keep that allocation alive until the transport drains its bytes.
+    out.shrink_to_fit();
+    Ok(out)
+}
+
+/// Collects exactly the declared width. A shorter declared extent is a
+/// legal EOF read. A body shorter than its own extent is a refusal.
+async fn collect_bin_range(
+    response: object_store::GetResult,
+    key: &StorePath,
+    width: u64,
+    append: impl FnMut(&[u8]) -> Option<()>,
+) -> Result<Option<()>, RootStoreError> {
+    let Some(got) = walk_bounded(
+        response,
+        width,
+        "bin range",
+        key,
+        RefusalKind::Extent,
+        append,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    if got != width {
+        return Err(RootStoreError::RefusedResponse {
+            reason: format!(
+                "bin at {key}: the response declared {width} bytes and delivered {got}"
+            ),
+            kind: RefusalKind::Extent,
+        });
+    }
+    Ok(Some(()))
+}
+
+/// Validates each chunk before passing it to the collector. A collector can
+/// stop the walk by returning `None`, without waiting for another chunk.
+///
+/// The caller supplies the refusal kind for crossing its byte cap. The byte
+/// cap and [`ZERO_CHUNK_ALLOWANCE`] bound the iteration count. Periodic
+/// [`yield_once`] calls also let the executor regain control during a long
+/// run of immediately ready chunks.
+///
+/// # Cancellation safety
+/// Dropping the walk drops the stream and callback. Retry the entire read.
+async fn walk_bounded(
+    r: object_store::GetResult,
+    cap: u64,
+    what: &'static str,
+    key: &StorePath,
+    over_cap_kind: RefusalKind,
+    mut append: impl FnMut(&[u8]) -> Option<()>,
+) -> Result<Option<u64>, RootStoreError> {
     // No `use futures_core::Stream` here, and none is missing: `poll_next`
     // is called on a trait OBJECT (`BoxStream` is `Pin<Box<dyn Stream>>`),
     // and a `dyn Trait` receiver carries its own principal trait's methods
@@ -872,30 +896,11 @@ async fn collect_bounded(
                 kind: over_cap_kind,
             });
         }
-        out.extend_from_slice(&chunk);
+        if append(&chunk).is_none() {
+            return Ok(None);
+        }
     }
-    // THE BUFFER IS HANDED BACK EXACTLY SIZED, and the caller is why.
-    //
-    // The reservation above is a CLAMP, not a prediction: it is one frame
-    // on the range path and the kind's cap elsewhere, and past it the
-    // `Vec` grows by DOUBLING. So a body that runs one byte past the
-    // reservation comes back in a buffer twice its length, and at the
-    // declared maximum extent the measured factor is ~1.72×
-    // (78 479 383 bytes in a 134 742 160-byte allocation).
-    //
-    // That gap is not a rounding detail to whoever holds the result. The
-    // server moves this `Vec` into a response body, and
-    // `Bytes::from(Vec<u8>)` reuses the allocation without shrinking
-    // unless `len == capacity` exactly — so the overshoot stays resident
-    // for as long as the transport takes to drain the response, which is
-    // the client's pace and not the server's. Any accounting over those
-    // buffers has to charge the CAPACITY, and removing the overshoot
-    // where it is created is cheaper than charging for it.
-    //
-    // A no-op when the reservation was right, which is the ordinary case:
-    // `shrink_to_fit` does nothing at `len == capacity`.
-    out.shrink_to_fit();
-    Ok(out)
+    Ok(Some(seen))
 }
 
 /// The bin/meta half of the storage seam. Pure delegation: every rule

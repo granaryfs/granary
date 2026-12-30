@@ -286,10 +286,10 @@ async fn a_version_that_takes_the_slot_after_acceptance_is_not_replaced() {
     )
     .await
     .unwrap();
-    *backend.overtaken.lock().unwrap() = Some((
+    backend.overtake_next_put(
         ObjectPath::from(format!("root/{}/{:020}", fx.volume().as_str(), 2)),
         prepared.root_bytes.into(),
-    ));
+    );
 
     let remote = Cut::new(fx.client(server.addr, 0));
     let mut ours = harvested(&fx, "mine", MINE);

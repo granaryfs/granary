@@ -169,6 +169,7 @@ impl ShieldStats {
     }
 
     /// Bytes returned as native responses, including bypasses and unshared fills.
+    /// A bypass stopped by a denied piece reservation adds no bytes.
     #[must_use]
     pub const fn native_bytes(&self) -> u64 {
         self.native_bytes
@@ -1251,7 +1252,50 @@ impl<B: BinStore> ShieldedStore<B> {
         offset: u64,
         len: u32,
     ) -> Result<Delivery, RootStoreError> {
-        let body = match self.get_bin_range_lease(digest, offset, len).await? {
+        let lease = self.get_bin_range_lease(digest, offset, len).await?;
+        Ok(self.delivery(lease, len))
+    }
+
+    /// Delivers a range using the supplied reader when the shield skips a fill.
+    /// The bypass returns the validated byte count with its result, or `None`
+    /// if it stopped before it had a complete body.
+    ///
+    /// # Errors
+    /// Propagates origin and bypass reader errors.
+    ///
+    /// # Cancellation safety
+    /// Retry the full range on cancellation. No partial response is shared.
+    pub async fn get_bin_range_body_with<'a, T, F>(
+        &'a self,
+        digest: &[u8; DIGEST_LEN],
+        offset: u64,
+        len: u32,
+        bypass: impl FnOnce(&'a B) -> F + Send,
+        deliver: impl FnOnce(Delivery) -> T + Send,
+    ) -> Result<Option<T>, RootStoreError>
+    where
+        F: Future<Output = Result<Option<(u64, T)>, RootStoreError>> + Send,
+    {
+        let key = Key {
+            digest: *digest,
+            offset,
+            len,
+        };
+        if let Some(lease) = self.shielded_range(key).await? {
+            return Ok(Some(deliver(self.delivery(lease, len))));
+        }
+        Ok(self
+            .origin_with(bypass(&self.inner))
+            .await?
+            .map(|(len, body)| {
+                self.record_native_bytes(len);
+                body
+            }))
+    }
+
+    /// Converts a lease to a delivery pin, owned fallback or native vector.
+    fn delivery(&self, lease: Lease, len: u32) -> Delivery {
+        let body = match lease {
             Lease::Native(bytes) => DeliveryKind::Owned(bytes),
             Lease::Hit(c) | Lease::Collapsed(c) | Lease::Filled(c) => {
                 if let Some(pin) = c.pin_for_delivery(&self.counters) {
@@ -1261,16 +1305,27 @@ impl<B: BinStore> ShieldedStore<B> {
                 }
             }
         };
-        Ok(Delivery(body))
+        Delivery(body)
     }
 
+    /// Reads a contiguous range for validation or a vector caller.
+    ///
     /// # Cancellation safety
     /// Dropping the future abandons the origin response. Retry the full range.
     async fn origin(&self, key: Key) -> Result<Vec<u8>, RootStoreError> {
-        self.counters.origin_reads.fetch_add(1, Ordering::Relaxed);
-        self.inner
-            .get_bin_range(&key.digest, key.offset, key.len)
+        self.origin_with(self.inner.get_bin_range(&key.digest, key.offset, key.len))
             .await
+    }
+
+    /// Counts a logical request before polling its origin read.
+    async fn origin_with<T>(&self, read: impl Future<Output = T>) -> T {
+        self.counters.origin_reads.fetch_add(1, Ordering::Relaxed);
+        read.await
+    }
+
+    /// Counts the bytes of a completed native response at delivery.
+    fn record_native_bytes(&self, len: u64) {
+        self.counters.native_bytes.fetch_add(len, Ordering::Relaxed);
     }
 
     /// The fill reservation spans retries. Scratch is live only during a
@@ -1321,17 +1376,18 @@ impl<B: BinStore> ShieldedStore<B> {
         }
     }
 
-    /// Shares an exact range when the current policy admits it.
+    /// Plans and shares an exact range, returning `None` for an origin bypass.
     ///
     /// # Cancellation safety
     /// Dropping a waiter unregisters it. Dropping a leader abandons its
     /// origin read and wakes followers to compete for a fresh fill.
-    async fn shielded_range(&self, key: Key) -> Result<Lease, RootStoreError> {
+    async fn shielded_range(&self, key: Key) -> Result<Option<Lease>, RootStoreError> {
+        self.counters.requests.fetch_add(1, Ordering::Relaxed);
         if self.config.mode == ShieldMode::PassThrough
             || key.len == 0
             || key.len > self.config.max_extent
         {
-            return self.origin(key).await.map(Lease::Native);
+            return Ok(None);
         }
 
         let mut check = self.policy.check_for(&key);
@@ -1340,7 +1396,7 @@ impl<B: BinStore> ShieldedStore<B> {
                 self.counters
                     .no_proof_bypasses
                     .fetch_add(1, Ordering::Relaxed);
-                return self.origin(key).await.map(Lease::Native);
+                return Ok(None);
             };
             let frame = FrameKey {
                 place: key,
@@ -1349,17 +1405,17 @@ impl<B: BinStore> ShieldedStore<B> {
             match self.plan(frame) {
                 Plan::Hit(bytes) => {
                     self.counters.hits.fetch_add(1, Ordering::Relaxed);
-                    return Ok(Lease::Hit(bytes));
+                    return Ok(Some(Lease::Hit(bytes)));
                 }
-                Plan::Bypass => return self.origin(key).await.map(Lease::Native),
+                Plan::Bypass => return Ok(None),
                 Plan::RefreshProof => {}
                 Plan::Wait(waiter) => match waiter.await {
                     Outcome::Ready(bytes) => {
                         self.counters.collapsed.fetch_add(1, Ordering::Relaxed);
-                        return Ok(Lease::Collapsed(bytes));
+                        return Ok(Some(Lease::Collapsed(bytes)));
                     }
                     Outcome::NotShared => {
-                        return self.origin(key).await.map(Lease::Native);
+                        return Ok(None);
                     }
                     Outcome::Abandoned => {}
                 },
@@ -1375,7 +1431,10 @@ impl<B: BinStore> ShieldedStore<B> {
                         Ok(Lease::Filled(c)) => Outcome::Ready(Arc::clone(c)),
                         _ => Outcome::NotShared,
                     });
-                    return got;
+                    if let Ok(Lease::Native(bytes)) = &got {
+                        self.record_native_bytes(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+                    }
+                    return got.map(Some);
                 }
             }
             // An abandoned fill can be retried with a fixed check. A proof
@@ -1387,6 +1446,8 @@ impl<B: BinStore> ShieldedStore<B> {
         }
     }
 
+    /// Returns a shared lease or reads a contiguous bypass response.
+    ///
     /// # Cancellation safety
     /// Retry the full range on cancellation. No partial response is shared.
     async fn get_bin_range_lease(
@@ -1395,21 +1456,17 @@ impl<B: BinStore> ShieldedStore<B> {
         offset: u64,
         len: u32,
     ) -> Result<Lease, RootStoreError> {
-        self.counters.requests.fetch_add(1, Ordering::Relaxed);
-        let lease = self
-            .shielded_range(Key {
-                digest: *digest,
-                offset,
-                len,
-            })
-            .await?;
-        if let Lease::Native(bytes) = &lease {
-            self.counters.native_bytes.fetch_add(
-                u64::try_from(bytes.len()).unwrap_or(u64::MAX),
-                Ordering::Relaxed,
-            );
+        let key = Key {
+            digest: *digest,
+            offset,
+            len,
+        };
+        if let Some(lease) = self.shielded_range(key).await? {
+            return Ok(lease);
         }
-        Ok(lease)
+        let bytes = self.origin(key).await?;
+        self.record_native_bytes(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+        Ok(Lease::Native(bytes))
     }
 
     fn copy_out(&self, c: &Checked, len: u32) -> Vec<u8> {

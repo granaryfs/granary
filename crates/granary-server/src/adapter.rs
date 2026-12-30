@@ -235,10 +235,11 @@ use std::time::Duration;
 use granary_core::binfmt::BIN_MAX_BYTES;
 use granary_core::binstore::BinStore;
 use granary_core::hash::DIGEST_LEN;
-use granary_core::rootstore::{RootStore, SEQ_KEY_DIGITS};
+use granary_core::rootstore::{RootStore, RootStoreError, SEQ_KEY_DIGITS};
 use granary_net::accept::SHUTDOWN_DEADLINE;
+use granary_store::backend::GranaryStore;
 use granary_store::bounds::{META_MAX_BYTES, ROOT_MAX_BYTES};
-use granary_store::shield::ShieldedStore;
+use granary_store::shield::{Delivery, ShieldedStore};
 use http_body_util::BodyExt;
 use hyper::body::{Body, Bytes, Frame, Incoming, SizeHint};
 use hyper::header::{
@@ -257,8 +258,12 @@ use crate::admission::{
     admit_service, is_authority_target, is_intent_target, is_publish_target, is_status_target,
 };
 use crate::authority::{Answer, InvalidCandidate};
-use crate::handlers::{RangeFuture, RangeReader, VerifyPermit, dispatch_with_reader};
-use crate::metrics::{Limit, MetricsSources, RequestObservation, ServerMetrics, ShieldMetrics};
+use crate::handlers::{
+    RangeFuture, RangeReader, VerifyPermit, bin_range_outcome, dispatch_with_reader,
+};
+use crate::metrics::{
+    Limit, MetricsSources, ObservedStore, RequestObservation, ServerMetrics, ShieldMetrics,
+};
 use crate::policy::VerifyPolicy;
 use crate::wire::{Outcome, Resource, ResponseBody, Status};
 
@@ -546,7 +551,7 @@ const _: () = {
     );
 };
 
-/// The aggregate capacity of owned read responses in flight.
+/// The aggregate payload capacity of owned reads during collection and delivery.
 ///
 /// A delivery-pinned range costs zero here. Its allocation stays under
 /// the shield's memory ceiling and counts once against its delivery pin
@@ -554,23 +559,22 @@ const _: () = {
 /// Native reads and copies made when the cap is full pay full capacity.
 ///
 /// **The read-side twin of [`WRITE_BODY_BUDGET_BYTES`], and it bounds a
-/// resource nothing else in this process bounds.** A `GET
-/// {base}/bin/{digest}` with a `Range` normally collects its extent into an owned
-/// buffer, and the buffer stays resident while HTTP/2 flow control drains
-/// it at the CLIENT's pace. Every control in the transport envelope is a
+/// resource nothing else in this process bounds.** The shipped range
+/// reader charges each owned piece before allocating it. Vector readers
+/// charge returned capacity before attaching it to a response. Either
+/// allocation stays charged while HTTP/2 flow control or the transport
+/// retains its bytes. Every control in the transport envelope is a
 /// COUNT — 8192 connections, 100 streams each — and their product with
 /// §7.1's declared maximum extent is about 58 TiB, which is to say no
 /// bound at all: a hundred streams on one connection already retain
 /// several gibibytes, and the process dies.
 ///
-/// **HALF the write budget, and that buys MORE requests rather than
-/// fewer.** A write's residency is bounded by `BIN_MAX_BYTES`
+/// This is half the write budget. A write's residency is bounded by `BIN_MAX_BYTES`
 /// (268 435 456), a read's by [`DECLARED_MAX_EXTENT`] (78 479 383) — so
 /// where two gibibytes admits eight concurrent maximal WRITES, the
 /// bulk share of one gibibyte admits twelve concurrent maximal READS,
 /// and a great many more of the small ones: a `404`, a `max-seq` and a 707-byte root
-/// charge 0, 20 and 707 bytes respectively, because what is charged is
-/// what came BACK.
+/// charge their actual payload capacities.
 ///
 /// **Two limits share this one total.** Bin ranges, metadata and intent
 /// readbacks may not raise it above 15/16. The last sixteenth, 64 MiB, is
@@ -587,45 +591,12 @@ pub(crate) const READ_BODY_BUDGET_BYTES: u64 = 1024 * 1024 * 1024;
 /// Shared admission count for ranged bin reads, meta reads and authenticated
 /// intent readback before store or authority dispatch.
 ///
-/// **This is the bound on what the byte budget cannot see.** The charge
-/// is taken on the buffer that came BACK, which is the only figure a peer
-/// does not get to declare — but between entering the store and returning,
-/// a read is allocating with nothing accounting for it. Reserving the
-/// DECLARED extent up front instead fails for the following reason:
-/// a reservation sized by a number the peer declares and held for a
-/// duration the peer controls is an availability weapon, not a memory
-/// bound. A count does not have that property, so a `GET` for an absent
-/// digest, or a four-kilobyte read, costs one permit for the length of the
-/// store call and nothing else.
-///
-/// **Eight, with the assertions below bounding the choice.** The
-/// per-read model puts the allocator peak at three times the declared
-/// extent, and the permitted-pool assertions bound that peak.
-///
-/// **What an operator has to provision FOR THIS PATH, because nothing
-/// else in this process will say it.** [`READ_TRANSIENT_PEAK_BYTES`]
-/// states the per-read peak as an upper bound over the model and
-/// [`PERMITTED_READ_TRANSIENT_CEILING_BYTES`] the whole permitted path's:
-/// 1 883 505 192 bytes, 1.75 GiB, of allocator high-water that NEITHER
-/// budget accounts for. A host sized at the two budgets alone meets the
-/// OOM killer at the moment eight maximal reads coincide. It is a FLOOR
-/// on what the process holds and not the figure itself — the operations
-/// that take no permit are absent from it — and that constant's own
-/// comment names which and why.
-///
-/// **Why the permit count is not derived from the read budget alone.** The
-/// two quantities are not comparable one for one: the budget bounds bytes
-/// held for a duration the PEER sets, flow control at its own pace up to
-/// the connection lifetime, and this is an allocator spike inside a
-/// store call bounded by the dispatch deadline, at its peak for the
-/// length of one `realloc`. Halving the read concurrency of the whole
-/// process so that a microsecond spike fits inside a five-minute
-/// residency budget prices the wrong risk. What the count IS held to is
-/// asserted below and stated here: no single read may peak past the
-/// whole read budget, and the PERMITTED PATH's spike may not exceed
-/// everything the two budgets do account for — which caps the count at
-/// thirteen, not at eight, so eight is a choice inside a stated bound
-/// and the paragraph above is the trade it takes.
+/// The shipped native range collector charges memory as it allocates, so
+/// those payloads are covered by [`READ_BODY_BUDGET_BYTES`] during both
+/// collection and delivery. The permit still bounds concurrent origin work
+/// and the uncharged vector paths. Metadata dominates the modelled vector
+/// transient in the shipped service: 3 × 16 MiB × 8 = 384 MiB. Shield fills
+/// use at most one codec frame's worth of response data.
 ///
 /// **What it costs, stated rather than discovered:** eight is also the
 /// concurrency ceiling on the permitted reads — ranged, meta and the
@@ -660,38 +631,23 @@ pub(crate) const READ_BODY_BUDGET_BYTES: u64 = 1024 * 1024 * 1024;
 /// process figure would need and why no process-wide bound is stated.
 pub(crate) const READ_PERMITS: usize = 8;
 
-/// The modelled allocator peak for one ranged origin read before
-/// response admission. A shield hit can skip this allocation. A pinned
-/// response stays under the shield ceiling after the read permit returns
-/// and adds no owned capacity to [`READ_BODY_BUDGET_BYTES`].
+/// The modelled allocator peak for a vector-backed ranged origin read.
+/// This model applies when a service uses the store's vector collector.
+/// Native piece payloads are charged as they are collected.
 ///
-/// **THREE TIMES [`DECLARED_MAX_EXTENT`], and the factor is the model
-/// rather than a margin.** `granary_store::backend::collect_bounded`
-/// reserves at most what it delivers — `range_alloc_hint` clamps the
-/// reservation to one frame, and the walk refuses a body that does not
-/// match its declared extent — so a buffer that outgrows its reservation
-/// grows by amortised DOUBLING, which puts the grown capacity under
-/// twice the delivered length. `shrink_to_fit` then reallocs down to the
-/// exact length, and a `realloc` that moves the bytes holds the old
-/// allocation and the new one at the same instant: capacity plus length,
-/// hence under three times.
+/// The model uses three times [`DECLARED_MAX_EXTENT`]. `range_alloc_hint`
+/// clamps the reservation to one frame and the declared width. The model
+/// doubles capacity as needed and counts both allocations if
+/// `shrink_to_fit` moves the bytes to a buffer of exactly the delivered
+/// length. The allocator may shrink in place or leave spare capacity.
 ///
-/// **The shipped store's own figures sit under it**: 134 742 160 grown
-/// against 78 479 383 delivered, peaking at 213 221 543 — 2.72x. Stated
-/// as the model and not as that measurement because the measurement is
-/// one frame cap away from changing and the model is not; the row
-/// `the_transient_figure_covers_the_stores_allocation_peak` recomputes
-/// the measurement from the store's constants and fails if the model
-/// ever stops covering it.
+/// `the_transient_figure_covers_the_stores_allocation_peak` computes the
+/// estimate from the store's constants without measuring any allocations.
 pub(crate) const READ_TRANSIENT_PEAK_BYTES: u64 =
     modelled_transient_peak(DECLARED_MAX_EXTENT as u64);
 
-/// The 3x envelope over `granary_store`'s buffer behaviour for a read
-/// capped at `cap`: reservation never exceeds the cap (one-frame clamp
-/// on the range path; the advertised-size gate elsewhere), amortised
-/// doubling keeps a grown capacity under twice the delivered length,
-/// and the `shrink_to_fit` realloc holds old and new at once — capacity
-/// plus length, hence under three times the cap.
+/// Models a vector read at up to three times `cap`: a reservation up to
+/// the cap, growth by doubling, and a moving shrink to the delivered length.
 ///
 /// Spelled ONCE so the two sites that certify against it — the ranged
 /// peak above and the meta-member witness below — cannot drift apart.
@@ -704,67 +660,13 @@ const fn modelled_transient_peak(cap: u64) -> u64 {
     3 * cap
 }
 
-/// The uncharged transient of the PERMITTED READ PATH: [`READ_PERMITS`]
-/// reads, each at up to [`READ_TRANSIENT_PEAK_BYTES`] — the LARGEST
-/// permitted member's per-read peak, the ranged read's.
+/// The modelled vector transient for a permit pool serving generic
+/// vector-backed ranges: 1 883 505 192 bytes (1.75 GiB).
 ///
-/// **1 883 505 192 bytes — 1.75 GiB — and it is memory no budget in this
-/// process accounts for.** The read budget bounds owned response
-/// bodies and the write budget bounds accepted request content. This is
-/// neither. It is what the allocator is holding while up to eight
-/// PERMITTED reads — ranged or meta — are inside the store at once, and
-/// the figure exists as a constant so that a deployment sizing a host
-/// has a number to add rather than a paragraph to infer one from.
-///
-/// **It is NOT the process-wide figure, and the name says so.** This
-/// constant was declared as "the PROCESS-wide uncharged transient" and
-/// certified as such by the `const _` below, which was false by
-/// unbounded terms; that defect is fixed, and a narrower one remains by
-/// design. The product's one count is [`READ_PERMITS`], and
-/// [`takes_a_read_permit`] now spends it on `GET bin` AND `GET meta`
-/// — but the per-read TERM stays the LARGEST permitted member's
-/// peak, the ranged read's, because the meta member's own modelled peak
-/// sits comfortably under it (a `const _` witness pins `3 *
-/// META_MAX_BYTES <= READ_TRANSIENT_PEAK_BYTES`, ~4.7x under). So the
-/// constant is the POOL's upper bound rather than a per-member exact
-/// figure: it stops being TIGHT the moment a meta read holds a slot the
-/// ranged-read peak alone would not have needed, though it remains a
-/// bound. TWO store calls of this class still take no permit at all, so
-/// no term of theirs appears here — `get_root` up to `ROOT_MAX_BYTES`,
-/// 64 KiB, and `max_seq`, which walks an UNCAPPED listing whose own
-/// comment argues that no cap can be chosen; `max_seq`'s
-/// in-process fold is O(1) — one `u64` — so its currency is backend
-/// round trips rather than resident bytes, but what the `ObjectStore`
-/// beneath it buffers per listing is likewise unbounded here, and the
-/// pinned in-memory one collects every matching key's metadata before
-/// yielding. A third, `read_hint`, also takes no permit, but for the
-/// opposite reason: its 20-byte reads sit below any term threshold this
-/// constant would need to carry.
-///
-/// **What bounds `get_root` and `max_seq` is not a permit but the
-/// transport envelope's COUNTS**, which is the "no bound at all"
-/// argument [`READ_BODY_BUDGET_BYTES`] makes about rendered bodies:
-/// `MAX_CONNECTIONS` x `H2_MAX_CONCURRENT_STREAMS` is 819 200 requests
-/// in flight, and less than a tenth of that envelope already exceeds the
-/// bound: `get_root` at 65 536 in flight is already 4 GiB against the
-/// 3 GiB the assertion below certifies.
-///
-/// **So the PROCESS-wide uncharged transient still has no finite Phase-1
-/// bound, and no constant in this file states one — resting now on
-/// `get_root` and `max_seq` rather than on `get_meta` too.** The NUMBER
-/// cannot be repaired merely by adding a partial control:
-/// every partial remedy that would give it a bound was measured and
-/// created a new denial, and "a permit on every dispatching operation"
-/// is the one that lands on this constant — it would cap the
-/// cheapest requests this server answers at eight in flight, which
-/// [`takes_a_read_permit`] argues against on its own merits. Fixing
-/// `get_meta` alone did not repair the process figure either:
-/// `get_root`'s arithmetic above still exceeds the certified budgets on
-/// its own. An operator sizing a host from this figure is provisioning
-/// the PERMITTED READ path and nothing else; what bounds the rest is the
-/// question of an unauthenticated peer's aggregate cost, which
-/// includes unpermitted dispatches and uncapped listings, and which no
-/// number in this module answers today.
+/// The shipped service collects native ranges under the read budget and
+/// applies the vector model to metadata and shield fills. Both models
+/// exclude backend and transport buffers, shield copies or scratch, and
+/// reads outside the pool (roots, hints, listings and intent replies).
 pub(crate) const PERMITTED_READ_TRANSIENT_CEILING_BYTES: u64 =
     (READ_PERMITS as u64) * READ_TRANSIENT_PEAK_BYTES;
 
@@ -772,6 +674,12 @@ const _: () = {
     // A zero permit count is a server that answers no range at all, and a
     // `Semaphore::new(0)` parks every read forever with nothing saying so.
     assert!(READ_PERMITS > 0);
+    assert!((DECLARED_MAX_EXTENT as u64) <= ReadBudget::new(READ_BODY_BUDGET_BYTES).bulk_limit);
+    assert!(granary_core::binfmt::FRAME_COMP_MAX as u64 <= META_MAX_BYTES);
+    assert!(
+        (READ_PERMITS as u64) * modelled_transient_peak(META_MAX_BYTES) <= READ_BODY_BUDGET_BYTES
+    );
+
     // ONE read's spike, against the budget that will account for what the
     // spike settles into. A single read able to peak past the whole read
     // budget is a request the process cannot serve even when it is
@@ -1265,8 +1173,7 @@ impl ReadKind {
 ///
 /// **A sibling of [`WriteBudget`] and deliberately not the same type.**
 /// The write budget grows a granule at a time as content ARRIVES;
-/// this one is taken ONCE, at a size that is already known,
-/// on content DEPARTING, and its charge has to be `Send + 'static` so it
+/// each read charge covers a known allocation capacity, and has to be `Send + 'static` so it
 /// can ride into the response body and be released by whoever drops the
 /// last clone of it. Merging them would put a growing charge and a
 /// riding one behind the same API for the sake of thirty shared lines.
@@ -1825,6 +1732,21 @@ fn render_charged(
     drain: Drain,
     charge: Option<ReadCharge>,
 ) -> Response<ResponsePieces> {
+    render_pieces(outcome, drain, |body| {
+        ResponsePieces::new([ChargedBody {
+            body,
+            _charge: charge,
+        }
+        .into_bytes()])
+    })
+}
+
+/// Renders headers from the wire outcome and attaches the adapter's response pieces.
+fn render_pieces(
+    outcome: Outcome,
+    drain: Drain,
+    pieces: impl FnOnce(ResponseBody) -> ResponsePieces,
+) -> Response<ResponsePieces> {
     let status = code(outcome.status());
     let mut headers = HeaderMap::new();
 
@@ -1868,12 +1790,7 @@ fn render_charged(
     }
 
     let refusal = outcome.error();
-    let bytes = ChargedBody {
-        body: outcome.into_response_body(),
-        _charge: charge,
-    }
-    .into_bytes();
-    let mut response = Response::new(ResponsePieces::new([bytes]));
+    let mut response = Response::new(pieces(outcome.into_response_body()));
     if let Some(reason) = refusal {
         response.extensions_mut().insert(reason);
     }
@@ -2020,9 +1937,9 @@ struct Bounds<'a> {
     read_budget: &'a Arc<ReadBudget>,
     /// How many bins this process verifies at once.
     permits: &'a Semaphore,
-    /// How many ranged reads this process has in the store at once.
+    /// How many ranged or meta reads this process has in the store at once.
     /// Also separate from the verify permit above — that one bounds
-    /// inline CPU, this one bounds uncharged buffers.
+    /// inline CPU, this one bounds store work and uncharged vector buffers.
     read_permits: &'a Semaphore,
     /// Both queues use the same wait so even a last-moment acquisition
     /// leaves half the shutdown deadline for the read or write.
@@ -2078,8 +1995,8 @@ pub struct GrainService<R> {
     capture: Option<crate::diagnostics::CaptureHandle>,
     debug_grants: Option<crate::debug_grant::reader::DebugGrantReader>,
     store: Arc<R>,
-    /// `with_shielded_delivery` sets this reader. `None` uses `BinStore::get_bin_range`.
-    range_reader: Option<RangeReader<R>>,
+    /// Optional transport range reader. The seam default reads a vector.
+    range_reader: Option<AdapterRangeReader<R>>,
     /// The path component of the configured `{base}` (§4.1). Part I
     /// passes `""`; the plumbing exists so the configuration surface has
     /// somewhere to land.
@@ -2139,14 +2056,53 @@ impl<B: RootStore + BinStore> GrainService<ShieldedStore<B>> {
     /// By default, [`Self::new`] and [`Self::with_deadline`] request vectors.
     #[must_use]
     pub fn with_shielded_delivery(mut self) -> Self {
-        self.range_reader = Some(read_shielded::<B>);
+        self.range_reader = Some(AdapterRangeReader::Single(read_shielded::<B>));
         self
     }
 }
 
+type PieceRangeFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Option<RangeBody>, RootStoreError>> + Send + 'a>>;
+type PieceRangeReader<R> = for<'a> fn(
+    &'a R,
+    &'a [u8; DIGEST_LEN],
+    u64,
+    u32,
+    &'a Arc<ReadBudget>,
+    ReadKind,
+) -> PieceRangeFuture<'a>;
+
+enum AdapterRangeReader<R> {
+    Single(RangeReader<R>),
+    Pieces(PieceRangeReader<R>),
+}
+
+impl<R> Copy for AdapterRangeReader<R> {}
+
+impl<R> Clone for AdapterRangeReader<R> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+enum RangeBody {
+    Single(ResponseBody),
+    Pieces(ResponsePieces),
+}
+
+impl From<Delivery> for ResponseBody {
+    fn from(delivery: Delivery) -> Self {
+        match delivery.try_into_pin() {
+            Ok(pin) => Self::Pinned(pin),
+            Err(bytes) => Self::Owned(bytes),
+        }
+    }
+}
+
+/// Reads a range with shield delivery and contiguous origin responses.
+///
 /// # Cancellation safety
-/// Dropping the future cancels the shield read and releases its waiter
-/// or fill reservation. A completed read moves its pin into the response.
+/// Dropping the future releases the shield waiter or fill reservation.
 fn read_shielded<'a, B: BinStore>(
     store: &'a ShieldedStore<B>,
     digest: &'a [u8; DIGEST_LEN],
@@ -2154,12 +2110,139 @@ fn read_shielded<'a, B: BinStore>(
     len: u32,
 ) -> RangeFuture<'a> {
     Box::pin(async move {
-        let delivery = store.get_bin_range_body(digest, offset, len).await?;
-        Ok(match delivery.try_into_pin() {
-            Ok(pin) => ResponseBody::Pinned(pin),
-            Err(bytes) => ResponseBody::Owned(bytes),
-        })
+        store
+            .get_bin_range_body(digest, offset, len)
+            .await
+            .map(ResponseBody::from)
     })
+}
+
+impl<S: object_store::ObjectStore> GrainService<ObservedStore<GranaryStore<S>>> {
+    /// Collects native bin ranges under the read budget before rendering.
+    #[must_use]
+    pub fn with_bin_range_pieces(mut self) -> Self {
+        self.range_reader = Some(AdapterRangeReader::Pieces(
+            |store, digest, offset, len, budget, kind| {
+                Box::pin(async move {
+                    read_bin_range_pieces(store, digest, offset, len, budget, kind)
+                        .await
+                        .map(|body| body.map(|(_, body)| body))
+                })
+            },
+        ));
+        self
+    }
+}
+
+impl<S: object_store::ObjectStore> GrainService<ShieldedStore<ObservedStore<GranaryStore<S>>>> {
+    /// Collects bypass ranges under the read budget and uses pins for shared ranges.
+    #[must_use]
+    pub fn with_bin_range_pieces(mut self) -> Self {
+        self.range_reader = Some(AdapterRangeReader::Pieces(
+            |store, digest, offset, len, budget, kind| {
+                Box::pin(store.get_bin_range_body_with(
+                    digest,
+                    offset,
+                    len,
+                    move |origin| read_bin_range_pieces(origin, digest, offset, len, budget, kind),
+                    |delivery| RangeBody::Single(delivery.into()),
+                ))
+            },
+        ));
+        self
+    }
+}
+
+/// Reserves each native piece before allocation and moves the charge into its bytes.
+///
+/// # Cancellation safety
+/// Dropping the read releases all reservations and discards the partial body.
+async fn read_bin_range_pieces<S: object_store::ObjectStore>(
+    store: &ObservedStore<GranaryStore<S>>,
+    digest: &[u8; DIGEST_LEN],
+    offset: u64,
+    len: u32,
+    budget: &Arc<ReadBudget>,
+    kind: ReadKind,
+) -> Result<Option<(u64, RangeBody)>, RootStoreError> {
+    let pieces = store
+        .get_bin_range_pieces(digest, offset, len, |capacity| {
+            budget.take(u64::try_from(capacity).ok()?, kind)
+        })
+        .await?;
+    Ok(pieces.map(|pieces| {
+        let body = ResponsePieces::new(pieces.into_iter().map(|(bytes, charge)| {
+            ChargedBody {
+                body: ResponseBody::Owned(bytes.into_vec()),
+                _charge: Some(charge),
+            }
+            .into_bytes()
+        }));
+        (
+            body.size_hint().exact().unwrap_or(u64::MAX),
+            RangeBody::Pieces(body),
+        )
+    }))
+}
+
+/// Reads with the adapter's optional range reader and keeps piece bodies with their validated head.
+///
+/// # Cancellation safety
+/// Dropping dispatch releases any partial body, finished pieces or shield pin.
+async fn dispatch_read<R: RootStore + BinStore>(
+    store: &R,
+    admitted: Admitted<'_>,
+    policy: VerifyPolicy,
+    reader: Option<AdapterRangeReader<R>>,
+    budget: &Arc<ReadBudget>,
+    kind: ReadKind,
+) -> Result<(Outcome, Option<ResponsePieces>), ()> {
+    let (
+        Some(AdapterRangeReader::Pieces(read)),
+        Operation::GetBinRange {
+            digest,
+            offset,
+            len,
+        },
+    ) = (reader, admitted.operation())
+    else {
+        let single = match reader {
+            Some(AdapterRangeReader::Single(read)) => Some(read),
+            _ => None,
+        };
+        return Ok((
+            dispatch_with_reader(store, admitted, Vec::new(), policy, single, None).await,
+            None,
+        ));
+    };
+    let result = read(store, digest, *offset, *len, budget, kind)
+        .await
+        .transpose()
+        .ok_or(())?;
+    let mut pieces = None;
+    let outcome = bin_range_outcome(
+        *offset,
+        *len,
+        result.map(|body| {
+            let width = match &body {
+                RangeBody::Single(body) => u64::try_from(body.as_ref().len()).unwrap_or(u64::MAX),
+                RangeBody::Pieces(body) => body.size_hint().exact().unwrap_or(u64::MAX),
+            };
+            (width, body)
+        }),
+        |body| match body {
+            RangeBody::Single(body) => Outcome::bin_range_body(*offset, body),
+            RangeBody::Pieces(body) => {
+                let head = Outcome::bin_range_head(
+                    *offset,
+                    usize::try_from(body.size_hint().exact()?).ok()?,
+                )?;
+                pieces = Some(body);
+                Some(head)
+            }
+        },
+    );
+    Ok((outcome, pieces))
 }
 
 impl<R> GrainService<R> {
@@ -2331,13 +2414,16 @@ impl<R> GrainService<R> {
     }
 
     #[cfg(test)]
-    pub(crate) async fn request_for_test<B>(&self, request: Request<B>) -> Response<ResponsePieces>
+    pub(crate) fn request_for_test<B>(
+        &self,
+        request: Request<B>,
+    ) -> impl Future<Output = Response<ResponsePieces>>
     where
         R: RootStore + BinStore,
         B: Body<Data = Bytes> + Unpin,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
-        respond(
+        Box::pin(respond(
             &*self.store,
             self.range_reader,
             &self.base,
@@ -2360,8 +2446,7 @@ impl<R> GrainService<R> {
                 draining: self.draining.subscribe(),
             },
             request,
-        )
-        .await
+        ))
     }
 
     /// The process-owned operator refusal counters, when authority writes are enabled.
@@ -2757,7 +2842,7 @@ impl<R: RootStore + BinStore + 'static> Service<Request<Incoming>> for GrainServ
 /// would be asserted rather than measured.
 async fn respond<R, B>(
     store: &R,
-    range_reader: Option<RangeReader<R>>,
+    range_reader: Option<AdapterRangeReader<R>>,
     base: &str,
     policy: VerifyPolicy,
     max_extent: Option<u32>,
@@ -3069,7 +3154,7 @@ fn served(
 )]
 async fn answer<R, B>(
     store: &R,
-    range_reader: Option<RangeReader<R>>,
+    range_reader: Option<AdapterRangeReader<R>>,
     base: &str,
     policy: VerifyPolicy,
     max_extent: Option<u32>,
@@ -3194,7 +3279,7 @@ where
 )]
 async fn answer_intent_or_other<R, B>(
     store: &R,
-    range_reader: Option<RangeReader<R>>,
+    range_reader: Option<AdapterRangeReader<R>>,
     policy: VerifyPolicy,
     mut bounds: Bounds<'_>,
     extensions: &Extensions,
@@ -3312,21 +3397,11 @@ where
         // A READ. §4.2 gives it no content; content that arrives anyway
         // is drained and discarded, exactly as in Part I.
         //
-        // **The read path's two bounds live here, and they are two because one
-        // number cannot be both.** Before the store there is nothing to
-        // charge but the peer's own declaration, and charging that lets
-        // the peer consume budget without supplying resident bytes; after the store there is a
-        // buffer, and its size is a fact. So: a COUNT permit across the
-        // store call, and a BYTE charge on what came back.
+        // The permit bounds concurrent store work. Native ranges charge
+        // each allocation during collection. Vector reads charge on return.
         None => {
             let kind = ReadKind::of(&admitted);
-            // 1 — the count permit, on the two reads this pool covers:
-            // the range read, whose buffer no frozen per-kind cap
-            // bounds, and the meta read, whose buffer DOES have a
-            // frozen cap but whose unpermitted AGGREGATE required
-            // the shared count bound. `until_draining` for the same reason the verify
-            // queue has it: a request parked on a permit when a
-            // SIGTERM lands must not outlive the drain.
+            // A request parked on a range or meta permit must not outlive the drain.
             let read_permit = if takes_a_read_permit(&admitted) {
                 let permit = timeout(
                     bounds.permit_wait,
@@ -3362,11 +3437,32 @@ where
             // that stopped answering — and reads are the arm an
             // unauthenticated peer reaches most cheaply.
             let (outcome, expired) = dispatch_within(
-                dispatch_with_reader(store, admitted, Vec::new(), policy, range_reader, None),
+                dispatch_read(
+                    store,
+                    admitted,
+                    policy,
+                    range_reader,
+                    bounds.read_budget,
+                    kind,
+                ),
                 bounds.dispatch_deadline,
                 &mut bounds.draining,
             )
             .await;
+
+            let Ok((outcome, pieces)) =
+                outcome.unwrap_or_else(|| Ok((Outcome::unavailable(), None)))
+            else {
+                drop(read_permit);
+                let drain = drain_to_budget(body, bounds.budget).await;
+                bounds.record_limit_refusal(Limit::ReadResponseBudget);
+                return render(Outcome::unavailable(), drain);
+            };
+            if let Some(pieces) = pieces {
+                drop(read_permit);
+                let drain = drain_to_budget(body, bounds.budget).await;
+                return render_pieces(outcome, drain, |_| pieces);
+            }
 
             // 2 — the byte charge, on the buffer that came BACK.
             //
@@ -3813,7 +3909,7 @@ where
     }
     // The content was read to its end, so nothing is left unread and the
     // connection stays usable whatever the seam answered.
-    render(outcome, Drain::Drained)
+    render(outcome.unwrap_or_else(Outcome::unavailable), Drain::Drained)
 }
 
 /// Waits for an authority publication reply and reports whether the deadline expired.
@@ -3914,16 +4010,16 @@ impl Drop for PublicationSubmission<'_> {
     clippy::disallowed_methods,
     reason = "dispatch expiry uses the same monotonic clock as the runtime timer"
 )]
-async fn dispatch_within(
-    dispatch: impl Future<Output = Outcome>,
+async fn dispatch_within<T>(
+    dispatch: impl Future<Output = T>,
     deadline: Option<Duration>,
     draining: &mut watch::Receiver<bool>,
-) -> (Outcome, bool) {
+) -> (Option<T>, bool) {
     // The race is INSIDE the clock: a `None` deadline is a store that cannot
     // stop answering, and it is not a licence to outlive the drain.
     let raced = until_draining(draining, dispatch);
     let Some(deadline) = deadline else {
-        return (raced.await.unwrap_or_else(Outcome::unavailable), false);
+        return (raced.await, false);
     };
     let cutoff = Instant::now().checked_add(deadline);
     let mut expired = false;
@@ -3949,10 +4045,10 @@ async fn dispatch_within(
         // Tokio can return a ready result before checking the timer. A
         // single poll can cross the deadline while verifying a frame.
         Ok(Some(outcome)) if cutoff.is_none_or(|cutoff| Instant::now() < cutoff) => {
-            (outcome, false)
+            (Some(outcome), false)
         }
-        Ok(None) => (Outcome::unavailable(), expired),
-        Ok(Some(_)) | Err(_) => (Outcome::unavailable(), true),
+        Ok(None) => (None, expired),
+        Ok(Some(_)) | Err(_) => (None, true),
     }
 }
 
@@ -3965,18 +4061,9 @@ fn verifies(admitted: &Admitted<'_>, policy: VerifyPolicy) -> bool {
 /// Will this request take the read-count permit? Acquired for exactly
 /// these and for nothing else.
 ///
-/// **The scope, and the trade each member takes it for.** The ranged
-/// read: §7.1's declared maximum extent, 78 479 383 bytes, two orders of
-/// magnitude above every other read's frozen cap, and no frozen
-/// per-kind cap of its own — the largest UNCHARGED transient this
-/// server holds (a maximal `PUT bin` body is larger, but it takes a
-/// claim on the write budget before the bytes are read).
-/// The meta read: a frozen 16 MiB cap, but the binmap-shard fetch path
-/// hammers it, and its unpermitted AGGREGATE had no count bound —
-/// the permit was extended to it once a measured concurrency profile
-/// existed and a `503` reached the client as a typed,
-/// backpressured answer rather than a hard failure, satisfying both
-/// conditions for extending the pool.
+/// Range permits bound the number of origin calls and, for vector-backed
+/// reads, uncharged buffers. Meta reads share the pool to bound the aggregate
+/// of their uncharged vectors.
 ///
 /// **Why the remaining three stay outside.** A permit would bound `GET
 /// root` and `GET hint` no tighter than their frozen caps already do;

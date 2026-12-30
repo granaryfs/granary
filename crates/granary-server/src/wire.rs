@@ -1171,31 +1171,28 @@ impl Outcome {
     /// is a statement about the request.
     #[must_use]
     pub fn bin_range(first_pos: u64, body: Vec<u8>) -> Option<Self> {
-        let extent = Self::bin_extent(first_pos, body.len())?;
+        let head = Self::bin_range_head(first_pos, body.len())?;
+        Some(Self {
+            body: ResponseBody::Owned(body),
+            ..head
+        })
+    }
+
+    /// Builds range headers for a body owned by the HTTP adapter.
+    pub(crate) fn bin_range_head(first_pos: u64, len: usize) -> Option<Self> {
+        let extent = Self::bin_extent(first_pos, len)?;
         Some(Self {
             content_type: Some(ContentType::Bin),
             cache_control: Some(CacheControl::Immutable),
             extent: Some(extent),
-            body: ResponseBody::Owned(body),
             ..Self::success(SuccessStatus::PartialContent)
         })
     }
 
-    #[must_use]
+    /// Builds a range response with its original owner.
     pub(crate) fn bin_range_body(first_pos: u64, body: ResponseBody) -> Option<Self> {
-        if let ResponseBody::Owned(bytes) = body {
-            return Self::bin_range(first_pos, bytes);
-        }
-        let extent = Self::bin_extent(first_pos, body.as_ref().len())?;
-        // Take the fixed 206 headers from the smallest valid owned range.
-        // The gate checks each constructor's cache directive against
-        // `scripts/protocol-constants.tsv`. A second 206 writer would need
-        // its own reviewed row. Replace both variable fields without copying the pin.
-        Some(Self {
-            extent: Some(extent),
-            body,
-            ..Self::bin_range(first_pos, vec![0])?
-        })
+        let head = Self::bin_range_head(first_pos, body.as_ref().len())?;
+        Some(Self { body, ..head })
     }
 
     fn bin_extent(first_pos: u64, len: usize) -> Option<Extent> {

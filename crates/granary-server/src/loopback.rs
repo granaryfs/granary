@@ -543,11 +543,9 @@ fn root_body() -> Vec<u8> {
     b"\x00\xffnot a decodable root, and that is the point\x00".to_vec()
 }
 
+/// Plants the standard loopback objects and hints.
 async fn plant(store: &FakeSeam) {
-    let bin = bin_body();
-    let digest = *GrainId::of(&bin).digest();
-    let planted = store.put_bin(&digest, bin).await;
-    assert!(planted.is_ok(), "planting the bin");
+    plant_bin(store, bin_body()).await;
 
     let meta = meta_body();
     let id = GrainId::of(&meta);
@@ -640,11 +638,16 @@ fn heavy_bin() -> Vec<u8> {
 
 /// The bin target addressed by the body's own digest.
 pub(crate) fn target_for(body: &[u8]) -> String {
-    format!("/bin/{}", GrainId::of(body).digest_hex())
+    bin_target_for(GrainId::of(body))
+}
+
+/// Formats the bin target for an already computed identifier.
+fn bin_target_for(id: GrainId) -> String {
+    format!("/bin/{}", id.digest_hex())
 }
 
 fn bin_target() -> String {
-    format!("/bin/{}", GrainId::of(&bin_body()).digest_hex())
+    target_for(&bin_body())
 }
 
 fn meta_target() -> String {
@@ -3777,13 +3780,13 @@ async fn plant_wide_bin(store: &impl BinStore, byte: u8) -> (Vec<u8>, String) {
 }
 
 /// Stores `bin` under its own digest and returns its target.
-async fn plant_bin(store: &impl BinStore, bin: Vec<u8>) -> String {
+pub(crate) async fn plant_bin(store: &impl BinStore, bin: Vec<u8>) -> String {
     let id = GrainId::of(&bin);
     assert!(
         store.put_bin(id.digest(), bin).await.is_ok(),
         "planting the bin"
     );
-    format!("/bin/{}", id.digest_hex())
+    bin_target_for(id)
 }
 
 type OpenRead = (H2, h2::client::ResponseFuture, h2::SendStream<Bytes>);
@@ -3959,19 +3962,20 @@ async fn h2_read_charge_returns_on_reset_and_disconnect() {
         if reset {
             stalled.reset();
             wait_for_read_charge_return(&server).await;
-            // The unread bytes hold the connection's flow-control window until
-            // the handles of the reset stream are gone.
+            // Dropping the receive handle releases unread DATA and its
+            // connection window credit, even with the send handle alive.
             let StalledRead {
                 body,
                 send,
                 mut client,
             } = stalled;
-            drop((body, send));
+            drop(body);
             let hint = format!("/volume/{VOLUME}/max-seq");
             let reply = timeout(GENEROUS, client.request("GET", &hint, &[]))
                 .await
                 .expect("the connection did not serve a request after the reset");
             assert_eq!(reply.status, 200);
+            drop(send);
         } else {
             // H2::drop aborts the driver that owns the TLS socket. The send
             // and receive stream handles stay in scope during the wait.
@@ -4103,3 +4107,82 @@ mod shielded;
 // ==================================================== the byte and pace limits
 
 mod limits;
+
+/// A half-read leaves roughly half the payload charged on each HTTP version.
+#[tokio::test]
+async fn half_range_releases_sent_pieces_over_h1_and_h2() {
+    const MIB: usize = 1024 * 1024;
+    const EXTENT: usize = 64 * MIB;
+    let store = Arc::new(crate::metrics::ObservedStore::new(
+        granary_store::backend::GranaryStore::new(object_store::memory::InMemory::new()),
+        None,
+    ));
+    let target = plant_bin(&*store, vec![0x73; EXTENT]).await;
+    let range = format!("bytes=0-{}", EXTENT - 1);
+    let service =
+        GrainService::new(store.clone(), BASE, TEST_WORKER_THREADS).with_bin_range_pieces();
+    let server = Loopback::serve_store(store, service, AcceptConfig::default()).await;
+    let budget = server.service.read_budget();
+    let half_charged = || (24 * MIB as u64..=36 * MIB as u64).contains(&budget.in_flight());
+
+    let mut h1_client = server.h1().await;
+    let head = h1_client
+        .request(
+            &h1(
+                "GET",
+                target.as_bytes(),
+                &[("Range", range.as_bytes())],
+                None,
+            ),
+            false,
+        )
+        .await;
+    assert_eq!(head.status, 206);
+    assert_eq!(
+        head.field("content-length"),
+        Some(EXTENT.to_string().as_str())
+    );
+    let mut half = vec![0; EXTENT / 2 - h1_client.buffered.len()];
+    timeout(GENEROUS, h1_client.stream.read_exact(&mut half))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(half.iter().all(|&byte| byte == 0x73));
+    wait_until(half_charged)
+        .await
+        .expect("HTTP/1.1 half-body charge");
+    drop(h1_client);
+    wait_until(|| budget.in_flight() == 0)
+        .await
+        .expect("HTTP/1.1 charge returned");
+
+    let mut client = server.h2().await;
+    let (head, mut send) = client
+        .open("GET", &target, &[("range", &range)], true)
+        .await;
+    let response = await_head(head).await;
+    assert_eq!(response.status(), 206);
+    let mut body = response.into_body();
+    let received = timeout(GENEROUS, async {
+        let mut size = 0;
+        while size < EXTENT / 2 {
+            let frame = body.data().await.unwrap().unwrap();
+            assert!(frame.iter().all(|&byte| byte == 0x73));
+            size += frame.len();
+            body.flow_control().release_capacity(frame.len()).unwrap();
+        }
+        size
+    })
+    .await
+    .unwrap();
+    assert!(received < EXTENT / 2 + MIB);
+    wait_until(half_charged)
+        .await
+        .expect("HTTP/2 half-body charge");
+    // The receive handle still holds any unread DATA. Reset explicitly
+    // so we can check the server releases its charge while that handle lives.
+    send.send_reset(h2::Reason::CANCEL);
+    wait_until(|| budget.in_flight() == 0)
+        .await
+        .expect("HTTP/2 charge returned");
+}

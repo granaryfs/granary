@@ -70,7 +70,7 @@ CacheControl	Immutable	max-age=31536000, immutable
 CacheControl	NoCache	no-cache
 CacheControl	NoStore	no-store
 
-Outcome	bin_range	max-age=31536000, immutable
+Outcome	bin_range_head	max-age=31536000, immutable
 Outcome	hint	no-cache
 Outcome	hint_missing	no-cache
 Outcome	hint_not_modified	no-cache

@@ -27,9 +27,9 @@ use super::{
 };
 use crate::admission::{Conditionals, DECLARED_MAX_EXTENT, Operation, RequestHead, admit};
 use crate::config::STORE_DISPATCH_DEADLINE;
-use crate::fake::FakeSeam;
+use crate::fake::{FakeSeam, ReadCountingStore};
 use crate::held_body::HeldBody;
-use crate::loopback::{not_a_decodable_bin, target_for, valid_bin};
+use crate::loopback::{not_a_decodable_bin, plant_bin, target_for, valid_bin};
 use crate::policy::VerifyPolicy;
 use crate::wire::{
     Allow, CacheControl, ContentType, ETag, ErrorToken, Outcome, PublishConflict, PublishRefusal,
@@ -2629,28 +2629,18 @@ async fn planted(len: usize) -> (FakeSeam, String) {
     planted_body(vec![0x5a_u8; len]).await
 }
 
+/// Creates a fake store containing the given bin and returns its target.
 async fn planted_body(body: Vec<u8>) -> (FakeSeam, String) {
     let store = FakeSeam::default();
-    let digest = *GrainId::of(&body).digest();
-    let planted = store.put_bin(&digest, body).await;
-    assert!(planted.is_ok(), "planting the bin");
-    let target = format!("/bin/{}", hex64(&digest));
+    let target = plant_bin(&store, body).await;
     (store, target)
 }
 
-/// **The figure this module calls the uncharged transient must
-/// cover what a ranged read ACTUALLY peaks at.**
+/// Checks the modelled peak for the store's vector-backed range collector.
 ///
-/// The permit count exists to bound what the byte budget cannot see,
-/// and the module states that blind spot as a number. The number is
-/// only worth asserting over if it is the real one — and the real one
-/// is not the extent. `granary_store::backend::collect_bounded`
-/// reserves ONE FRAME and grows by DOUBLING past it, then calls
-/// `shrink_to_fit`, whose `realloc` may hold the grown allocation and
-/// the exact one at the same instant. So the peak a single read
-/// reaches is the grown capacity PLUS the delivered length, and a
-/// figure that named only the delivered length would understate the
-/// process by the whole growth overshoot.
+/// `GranaryStore::get_bin_range` reserves at most one frame and grows
+/// the vector as it collects the range. A moving `shrink_to_fit` can
+/// hold the grown allocation and the delivered length at the same time.
 ///
 /// The model is recomputed here from the store's own constants rather
 /// than restated as a literal, so a frame cap or an extent cap that
@@ -4371,20 +4361,22 @@ async fn a_range_read_completing_in_a_late_poll_returns_503_unavailable() {
     assert_eq!(timely.status(), StatusCode::PARTIAL_CONTENT);
     assert_eq!(body_of(timely), b"01234567".as_slice());
 
-    service.range_reader = Some(|store, digest, offset, len| {
-        Box::pin(async move {
-            let bytes = store.get_bin_range(digest, offset, len).await?;
-            // Cross the deadline in the same poll that returns the bytes.
-            let mut advance = pin!(tokio::time::advance(DEADLINE + Duration::from_secs(1)));
-            assert!(
-                advance
-                    .as_mut()
-                    .poll(&mut Context::from_waker(Waker::noop()))
-                    .is_pending()
-            );
-            Ok(crate::wire::ResponseBody::Owned(bytes))
-        })
-    });
+    service.range_reader = Some(super::AdapterRangeReader::Single(
+        |store, digest, offset, len| {
+            Box::pin(async move {
+                let bytes = store.get_bin_range(digest, offset, len).await?;
+                // Cross the deadline in the same poll that returns the bytes.
+                let mut advance = pin!(tokio::time::advance(DEADLINE + Duration::from_secs(1)));
+                assert!(
+                    advance
+                        .as_mut()
+                        .poll(&mut Context::from_waker(Waker::noop()))
+                        .is_pending()
+                );
+                Ok(crate::wire::ResponseBody::Owned(bytes))
+            })
+        },
+    ));
     let late = service.request_for_test(request()).await;
     assert_eq!(late.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(token(&late).as_deref(), Some("unavailable"));
@@ -6334,3 +6326,199 @@ mod controls;
 mod upload_pace;
 
 mod metrics;
+
+/// Serving a range must let HTTP return each allocation independently.
+#[tokio::test]
+async fn native_range_frames_release_budget_independently() {
+    const PIECE: usize = 256 * 1024;
+    let store = crate::metrics::ObservedStore::new(
+        granary_store::backend::GranaryStore::new(object_store::memory::InMemory::new()),
+        None,
+    );
+    let data = vec![7; 2 * PIECE + 1];
+    let target = plant_bin(&store, data.clone()).await;
+    let service = GrainService::new(Arc::new(store), "", 1).with_bin_range_pieces();
+    let range = format!("bytes=0-{}", data.len());
+    let response = service
+        .request_for_test(range_request(&target, &range))
+        .await;
+    assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+    let mut body = response.into_body();
+    assert_eq!(service.read_budget().in_flight(), data.len() as u64);
+    for (i, expected) in data.chunks(PIECE).enumerate() {
+        let bytes = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(bytes.as_ref().len(), expected.len());
+        assert_eq!(bytes.as_ref(), expected);
+        let left = data.len().saturating_sub((i + 1) * PIECE);
+        assert_eq!(
+            service.read_budget().in_flight(),
+            (left + bytes.len()) as u64
+        );
+        drop(bytes);
+        assert_eq!(service.read_budget().in_flight(), left as u64);
+    }
+    assert!(body.frame().await.is_none());
+}
+
+/// Wide bypasses spend the read budget, and a retained range spends its shield pin.
+#[tokio::test]
+async fn shielded_range_pieces_preserve_pins_and_charge_bypasses() {
+    const PIECE: usize = 256 * 1024;
+    let origin = crate::metrics::ObservedStore::new(
+        granary_store::backend::GranaryStore::new(object_store::memory::InMemory::new()),
+        None,
+    );
+    let data = vec![7; 2 * PIECE];
+    let target = plant_bin(&origin, data.clone()).await;
+    let store = Arc::new(
+        ShieldedStore::builder(
+            origin,
+            ShieldConfig {
+                mode: ShieldMode::Retain,
+                max_extent: u32::try_from(PIECE).unwrap(),
+                max_fills: 1,
+                max_waiters_per_fill: 1,
+                retain_max_bytes: PIECE as u64,
+                retain_max_entries: 1,
+            },
+        )
+        .memory_ceiling(PIECE as u64)
+        .delivery_pin_cap(PIECE as u64)
+        .build(),
+    );
+    let service = GrainService::new(store.clone(), "", TEST_WORKER_THREADS).with_bin_range_pieces();
+    let read = |len| {
+        let request = range_request(&target, &format!("bytes=0-{}", len - 1));
+        service.request_for_test(request)
+    };
+
+    let filled = read(PIECE).await;
+    let hit = read(PIECE).await;
+    assert_eq!(filled.status(), 206);
+    assert_eq!(hit.status(), 206);
+    assert_eq!(store.stats().origin_reads(), 1);
+    assert_eq!(store.stats().delivery_pinned_bytes(), PIECE as u64);
+    assert_eq!(store.stats().copied_out_bytes(), 0);
+    assert_eq!(service.read_budget().in_flight(), 0);
+
+    let bypass = read(data.len()).await;
+    assert_eq!(bypass.status(), 206);
+    let mut body = bypass.into_body();
+    assert_eq!(service.read_budget().in_flight(), data.len() as u64);
+    let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    assert_eq!(first.len(), PIECE);
+    assert!(first.as_ref() == &data[..PIECE], "wrong bypass bytes");
+    assert_eq!(service.read_budget().in_flight(), data.len() as u64);
+    drop(first);
+    assert_eq!(service.read_budget().in_flight(), PIECE as u64);
+    assert_eq!(store.stats().native_bytes(), data.len() as u64);
+    drop(body);
+    assert_eq!(service.read_budget().in_flight(), 0);
+    drop(filled);
+    drop(hit);
+    assert_eq!(store.stats().delivery_pinned_bytes(), 0);
+}
+
+/// A truncated native range refuses before sending a success head.
+#[tokio::test]
+async fn truncated_native_range_refuses_before_sending_success_headers() {
+    const PIECE: usize = 256 * 1024;
+    let backend = ReadCountingStore::default().with_get_result(|mut response| {
+        response.range.end = 2 * PIECE as u64;
+        response
+    });
+    let store = crate::metrics::ObservedStore::new(
+        granary_store::backend::GranaryStore::new(backend),
+        None,
+    );
+    let target = plant_bin(&store, vec![3; PIECE + 1]).await;
+    let service =
+        GrainService::new(Arc::new(store), "", TEST_WORKER_THREADS).with_bin_range_pieces();
+    let range = format!("bytes=0-{}", 2 * PIECE - 1);
+    let response = service
+        .request_for_test(range_request(&target, &range))
+        .await;
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(token(&response).as_deref(), Some("internal"));
+    assert!(!response.headers().contains_key(CONTENT_RANGE));
+    assert!(response.body().is_end_stream());
+    assert_eq!(service.read_budget().in_flight(), 0);
+}
+
+/// Dispatch expiry drops the native reservation before draining request content.
+#[tokio::test(start_paused = true)]
+async fn native_range_dispatch_expiry_releases_charge_before_draining() {
+    use crate::metrics::{
+        Limit, MetricsMode,
+        tests::{assert_limits, new_metrics},
+    };
+    use object_store::GetResultPayload;
+
+    const PIECE: usize = 256 * 1024;
+    // Forward the in-memory chunk and then park before EOF.
+    struct ParkAfterFirst(
+        Option<Pin<Box<dyn futures_core::Stream<Item = object_store::Result<Bytes>> + Send>>>,
+    );
+    impl futures_core::Stream for ParkAfterFirst {
+        type Item = object_store::Result<Bytes>;
+
+        /// Forwards one result, then stays pending until the deadline drops the stream.
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            let Some(stream) = &mut self.0 else {
+                return Poll::Pending;
+            };
+            let result = stream.as_mut().poll_next(cx);
+            if result.is_ready() {
+                self.0 = None;
+            }
+            result
+        }
+    }
+
+    let backend = ReadCountingStore::default().with_get_result(|mut response| {
+        let GetResultPayload::Stream(stream) = response.payload;
+        response.payload = GetResultPayload::Stream(Box::pin(ParkAfterFirst(Some(stream))));
+        response
+    });
+    let metrics = Arc::new(new_metrics(MetricsMode::Standalone));
+    let store = crate::metrics::ObservedStore::new(
+        granary_store::backend::GranaryStore::new(backend),
+        None,
+    );
+    let target = plant_bin(&store, vec![9; PIECE]).await;
+    let service = GrainService::with_deadline(
+        Arc::new(store),
+        "",
+        TEST_WORKER_THREADS,
+        Some(STORE_DISPATCH_DEADLINE),
+    )
+    .with_bin_range_pieces()
+    .with_metrics(metrics.clone());
+
+    let body = HeldBody::default();
+    let polled = body.polled.clone();
+    let released = body.released.clone();
+    let request = range_request(&target, &format!("bytes=0-{}", PIECE - 1)).map(|_| body);
+    let mut response = pin!(service.request_for_test(request));
+    let cx = &mut Context::from_waker(Waker::noop());
+    assert!(response.as_mut().poll(cx).is_pending());
+    assert!(!polled.load(Ordering::SeqCst));
+    assert_eq!(service.read_budget().in_flight(), PIECE as u64);
+
+    tokio::time::advance(STORE_DISPATCH_DEADLINE).await;
+    assert!(response.as_mut().poll(cx).is_pending());
+    assert!(
+        polled.load(Ordering::SeqCst),
+        "dispatch ended and draining began"
+    );
+    assert_eq!(
+        service.read_budget().in_flight(),
+        0,
+        "drain started with a live piece"
+    );
+    released.store(true, Ordering::SeqCst);
+
+    let response = response.await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_limits(&metrics, &[(Limit::StoreDispatchTime, 1)]);
+}
