@@ -75,12 +75,14 @@ is enough for bins up to about 64 MiB, the usual size: that takes 218 seconds. A
 second upload on the same connection has less time. For the largest bin, 256 MiB,
 give a client about 1 MiB/s, because verification and the store need time too.
 
-A slow upload keeps its received bytes in memory until it ends. With the
-default of four writes in flight for each identity, two very slow or hostile
-machines can hold 1.5 to 2 GiB of upload memory for about 4.5 minutes, that is,
-up to the whole budget for write bodies. Other writers then get
-`503 unavailable` until memory is free again. The allocated memory can be
-higher than the counted bytes. To lower this on a server with the publication
+A slow upload keeps its buffer in memory until it ends. The budget counts
+retained capacity in steps of up to 64 KiB and reserves room for both buffers
+before the allocator can move one. An S3 PUT can keep its buffer charged after
+the gateway stops waiting, until the connection releases the payload.
+A growing 256 MiB upload can need 384 MiB of budget at once when its buffer
+doubles from 128 MiB. With the default of four writes in flight for each identity,
+two machines can fill the 2 GiB budget for write bodies. Other writers that need
+more capacity then get `503 unavailable`. To lower this on a server with the publication
 authority, reduce the in-flight cap in `GRANARY_AUTHORITY_CONTROLS`. A
 standalone server refuses to start with that variable and has no limit for each
 identity. One machine can hold the whole budget there, so limit who can reach
@@ -332,6 +334,13 @@ draining response bodies. The classic histogram exports `_bucket` (with
 
 In `granary_server_storage_calls_total`, a piecewise origin range stopped by
 the read budget counts as `get_bin_range` with result `cancelled`.
+
+In builds with `measure-bodies`, `granary_server_counted_upload_bytes` reports
+reserved upload buffer capacity, including spare space and room for both
+allocations during a possible move. Transport buffers, verification scratch
+space, and allocator overhead are outside this gauge.
+`granary_server_transport_body_bytes_total` still counts the DATA bytes consumed
+or produced.
 
 Authority mode adds the publication families and the principal, intent and
 publish limit cells. The `pending` counter counts submission replies that

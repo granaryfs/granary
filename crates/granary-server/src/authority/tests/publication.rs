@@ -362,6 +362,107 @@ fn a_failed_put_never_closes_the_entry_and_a_late_landing_is_the_entrys_own() {
     }
 }
 
+/// Samples the upload budget at the worker's publication reply.
+///
+/// Only in a `crash-points` build can the gateway's dispatch trace reference
+/// still hold the bytes and their charge at the reply. The idle-worker test
+/// waits until that reference has dropped, and the open-entry test submits
+/// without enabling it.
+fn observe_reply_charge(
+    handle: &AuthorityHandle,
+    budget: &Arc<crate::adapter::WriteBudget>,
+) -> Arc<Mutex<Option<u64>>> {
+    let at_reply = Arc::new(Mutex::new(None));
+    handle.inner.shared.replies.set(Arc::new({
+        let budget = Arc::clone(budget);
+        let at_reply = Arc::clone(&at_reply);
+        move |_, _| *at_reply.lock().unwrap() = Some(budget.in_flight())
+    }));
+    at_reply
+}
+
+/// A worker keeps the submission charged after the gateway abandons its reply.
+#[test]
+fn a_worker_releases_the_upload_charge_after_finishing() {
+    use crate::adapter::WriteBudget;
+
+    let volume = a();
+    let world = World::with_empty_logs(std::slice::from_ref(&volume), Faults::none());
+    let base = good_root(&volume, 1, None, 1);
+    world.plant(&volume, 1, &base);
+    let candidate = good_root(&volume, 2, Some(GrainId::of(&base)), 2);
+    let submission = submission(&volume, 2, &candidate);
+    let (handle, driver) = world.start(std::slice::from_ref(&volume));
+    world.store.hold_read(&volume, 1);
+
+    let budget = Arc::new(WriteBudget::new(candidate.len() as u64));
+    let capacity = candidate.len() as u64;
+    let charge = budget.reserve(capacity).unwrap();
+    let at_reply = observe_reply_charge(&handle, &budget);
+    let (end, ()) = run_beside(0, driver, async move {
+        let (_drain, mut draining) = tokio::sync::watch::channel(false);
+        {
+            let reply = pin!(crate::adapter::publication_reply(
+                &handle,
+                ChargedSubmission::new(submission, Some(charge)),
+                &mut draining,
+                None,
+                None,
+            ));
+            let parked = pin!(async {
+                while !world.store.hold_reached() {
+                    yield_once().await;
+                }
+            });
+            assert!(matches!(race(reply, parked).await, Raced::Second(())));
+            assert_eq!(budget.in_flight(), capacity, "worker parked after dequeue");
+        }
+        assert_eq!(
+            budget.in_flight(),
+            capacity,
+            "reply cancelled while worker parked"
+        );
+        world.store.release();
+        handle.report(AMPLE_BOUND).await.unwrap();
+        assert_eq!(*at_reply.lock().unwrap(), Some(0), "idle worker at reply");
+        assert_eq!(budget.in_flight(), 0, "worker finished with the submission");
+        handle.stop().await;
+    });
+    assert_eq!(end, RunEnd::Stopped);
+}
+
+/// The worker also drops the upload before it replies while an entry is open.
+#[test]
+fn an_open_entry_releases_the_upload_charge_before_replying() {
+    let volume = a();
+    let candidate = good_root(&volume, 1, None, 1);
+    let world = World::with_records(&volume, &open_entry(&candidate), Faults::none());
+    world.store.hold_read(&volume, 1);
+    let (handle, driver) = world.start(std::slice::from_ref(&volume));
+    let submission = submission(&volume, 1, &candidate);
+    let capacity = candidate.len() as u64;
+    let budget = Arc::new(crate::adapter::WriteBudget::new(capacity));
+    let charge = budget.reserve(capacity).unwrap();
+    let at_reply = observe_reply_charge(&handle, &budget);
+    let (end, ()) = run_beside(0, driver, async move {
+        while !world.store.hold_reached() {
+            yield_once().await;
+        }
+        let answer = handle
+            .submit_with_charge(ChargedSubmission::new(submission, Some(charge)), None)
+            .await;
+        assert!(matches!(answer, Answer::Open { .. }), "{answer:?}");
+        assert_eq!(
+            *at_reply.lock().unwrap(),
+            Some(0),
+            "open-entry worker at reply"
+        );
+        world.store.release();
+        handle.stop().await;
+    });
+    assert_eq!(end, RunEnd::Stopped);
+}
+
 /// A step that completes before its worker observes a stop has its
 /// outcome recorded, even when the stop was requested first: the step's
 /// read is released and the stop requested in one poll of the client, so
@@ -1515,7 +1616,7 @@ async fn metrics_publication_exchanges_and_decisions_are_independent() {
         ] {
             let mut exchange = pin!(publication_reply(
                 &handle,
-                submission(&a(), 1, &candidate),
+                ChargedSubmission::new(submission(&a(), 1, &candidate), None),
                 &mut draining,
                 None,
                 Some(&metrics)
@@ -1531,7 +1632,7 @@ async fn metrics_publication_exchanges_and_decisions_are_independent() {
         assert_eq!(
             publication_reply(
                 &handle,
-                submission(&b(), 1, &candidate),
+                ChargedSubmission::new(submission(&b(), 1, &candidate), None),
                 &mut draining,
                 None,
                 Some(&metrics)
@@ -1542,7 +1643,7 @@ async fn metrics_publication_exchanges_and_decisions_are_independent() {
         let reply = {
             let mut exchange = pin!(publication_reply(
                 &handle,
-                submission(&a(), 1, &candidate),
+                ChargedSubmission::new(submission(&a(), 1, &candidate), None),
                 &mut draining,
                 None,
                 Some(&metrics)

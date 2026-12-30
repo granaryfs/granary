@@ -5,11 +5,92 @@
 
 use super::*;
 use crate::ValidationError;
+use crate::adapter::ChargedUpload;
+use crate::adapter::tests::observe_upload;
+use crate::authority::ChargedSubmission;
+use crate::authority::tests::submission;
 use crate::authority::{HandleInner, intent_worker::ResultValue, worker::Request};
 use crate::metrics::tests::{assert_limits, new_metrics, sample, sources};
 use crate::metrics::{Limit, MetricsMode};
 use crate::wire::{ContentType, ErrorToken, Outcome, Status};
+use std::sync::atomic::Ordering;
 use tokio::sync::{Semaphore, mpsc};
+
+/// Cancellation before the first poll releases the buffer before the budget.
+#[tokio::test]
+async fn unpolled_authority_uploads_drop_bytes_before_charge() {
+    let (fx, _driver) = Fx::new(false, &[a()], &[]).await;
+    let volume = a();
+    let budget = fx.service.write_budget();
+    for publication in [false, true] {
+        let bytes = vec![1];
+        let capacity = bytes.capacity() as u64;
+        let charge = budget.reserve(capacity).unwrap();
+        let charge_at_drop = if publication {
+            let mut candidate = submission(&volume, 1, &bytes);
+            let (probe, observed) = observe_upload(Vec::new(), budget);
+            candidate.candidate_drop = probe;
+            let (_drain, mut draining) = tokio::sync::watch::channel(false);
+            drop(crate::adapter::publication_reply(
+                &fx.handle,
+                ChargedSubmission::new(candidate, Some(charge)),
+                &mut draining,
+                None,
+                None,
+            ));
+            observed
+        } else {
+            let (bytes, observed) = observe_upload(bytes, budget);
+            drop(fx.handle.intent_with_charge(
+                &volume,
+                PRINCIPAL,
+                crate::authority::IntentOperation::Ownership,
+                ChargedUpload::new(bytes, Some(charge)),
+            ));
+            observed
+        };
+        assert_eq!(budget.in_flight(), 0);
+        assert_eq!(
+            charge_at_drop.load(Ordering::Relaxed),
+            capacity,
+            "the charge must outlive the upload buffer (publication: {publication})"
+        );
+    }
+}
+
+/// A readback waiting for a place has already released its buffer and charge.
+#[tokio::test]
+async fn readback_returns_upload_charge_before_waiting() {
+    let (fx, _driver) = Fx::new(false, &[a()], &[]).await;
+    let volume = a();
+    let places = &fx.handle.inner.readback_places[&volume];
+    let _held = places
+        .try_acquire_many(places.available_permits().try_into().unwrap())
+        .unwrap();
+    let budget = fx.service.write_budget();
+    let bytes = b"unused upload".to_vec();
+    let capacity = bytes.capacity() as u64;
+    let charge = budget.reserve(capacity).unwrap();
+    let (bytes, charge_at_drop) = observe_upload(bytes, budget);
+    let mut request = std::pin::pin!(fx.handle.intent_with_charge(
+        &volume,
+        PRINCIPAL,
+        crate::authority::IntentOperation::Readback,
+        ChargedUpload::new(bytes, Some(charge)),
+    ));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(request.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(
+        budget.in_flight(),
+        0,
+        "readback owns no upload while waiting"
+    );
+    assert_eq!(
+        charge_at_drop.load(Ordering::Relaxed),
+        capacity,
+        "readback must drop the buffer before returning its charge and waiting"
+    );
+}
 
 /// Lets the queue time out or starts draining after the request parks.
 async fn finish_queue_wait(
@@ -92,6 +173,12 @@ async fn request_metrics_authority_limit_refusals() {
                 .with_metrics(metrics.clone());
             let req = if method == "PUBLISH" {
                 publish(1, good_root(&a(), 1, None, 1))
+            } else if method == "POST" && end == "drain" {
+                request(
+                    method,
+                    &path,
+                    Full::new(Bytes::from_static(b"queued intent")),
+                )
             } else {
                 request(method, &path, Full::default())
             };
@@ -135,6 +222,29 @@ async fn request_metrics_authority_limit_refusals() {
                     else {
                         panic!("missing worker handoff for {limit:?}");
                     };
+                    if end == "drain" && matches!(method, "POST" | "PUBLISH") {
+                        let budget = fx.service.write_budget();
+                        let charged = budget.in_flight();
+                        assert!(charged > 0);
+                        fx.service.draining().begin();
+                        let response = response.await;
+                        assert_eq!(
+                            budget.in_flight(),
+                            charged,
+                            "{method}: worker owns the body"
+                        );
+                        let reply_closed = match &message {
+                            Request::Intent { reply, .. } => reply.is_closed(),
+                            Request::Submit { reply, .. } => reply.is_closed(),
+                            _ => panic!("unexpected worker handoff for {method}"),
+                        };
+                        assert!(reply_closed, "{method}: drain closes the reply receiver");
+                        drop(message);
+                        assert_eq!(budget.in_flight(), 0);
+                        check(&response, status, Some(token));
+                        assert_limits(&metrics, &[]);
+                        continue;
+                    }
                     match (limit, message) {
                         (IntentReplyTime, Request::Intent { reply, place, .. }) => {
                             if end == "shed" {

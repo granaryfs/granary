@@ -48,14 +48,23 @@ pub mod conditions;
 
 use granary_core::binfmt::{BIN_MAX_BYTES, FRAME_COMP_MAX};
 use granary_core::binstore::BinStore;
-use granary_core::hash::{DIGEST_LEN, GrainId};
+use granary_core::hash::{DIGEST_LEN, GrainId, GrainIdHasher, HashAlgorithm};
 use granary_core::root::VolumeName;
 use granary_core::rootstore::{
     HintRead, HintToken, RefusalKind, RootStore, RootStoreError, SEQ_KEY_DIGITS, format_hint_body,
     parse_hint_body,
 };
 use object_store::path::Path as StorePath;
-use object_store::{GetOptions, ObjectStore, ObjectStoreExt, PutMode, PutOptions};
+use object_store::{GetOptions, ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload};
+
+/// Hashes the exact chunks that the backend will write.
+fn payload_id(payload: &PutPayload) -> GrainId {
+    let mut hasher = GrainIdHasher::new(HashAlgorithm::Blake3);
+    for bytes in payload {
+        hasher.update(bytes);
+    }
+    hasher.finalize()
+}
 
 /// The two transfer caps, re-exported from their non-feature-gated home
 /// so callers that already take the `backend` feature keep this path.
@@ -158,14 +167,45 @@ impl<S: ObjectStore> GranaryStore<S> {
         digest: &[u8; DIGEST_LEN],
         bytes: Vec<u8>,
     ) -> Result<bool, RootStoreError> {
+        self.put_bin_payload(digest, bytes.into()).await
+    }
+
+    /// Creates a bin from owned bytes, or returns false when the key already exists.
+    ///
+    /// A remote transport can retain the payload after the PUT future is dropped.
+    ///
+    /// Requiring a `PutPayload` prevents checking one byte view while writing another.
+    /// ```compile_fail,E0308
+    /// use granary_store::backend::GranaryStore;
+    /// use object_store::{ObjectStore, PutPayload};
+    ///
+    /// struct SplitView;
+    /// impl AsRef<[u8]> for SplitView {
+    ///     fn as_ref(&self) -> &[u8] { b"checked" }
+    /// }
+    /// impl From<SplitView> for PutPayload {
+    ///     fn from(_: SplitView) -> Self { b"written".as_slice().into() }
+    /// }
+    /// async fn write(store: &GranaryStore<impl ObjectStore>) {
+    ///     store.put_bin_payload(&[0; 32], SplitView).await.unwrap();
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    /// [`RootStoreError::Backend`] on transport/backend failure.
+    pub async fn put_bin_payload(
+        &self,
+        digest: &[u8; DIGEST_LEN],
+        payload: PutPayload,
+    ) -> Result<bool, RootStoreError> {
         // Hot path: no release-mode re-hash — the caller computed the
         // digest from these same bytes in-process (the local-store
         // idiom). Debug builds verify; PRESENCE IS NEVER INTEGRITY
         // either way: readers blake3-verify at fetch, so a poisoned or
         // colliding object is detected at consumption, not trusted at
         // dedup.
-        debug_assert_eq!(GrainId::of(&bytes).digest(), digest);
-        self.put_if_absent(StorePath::from(format!("bins/{}", fanout(digest))), bytes)
+        debug_assert_eq!(payload_id(&payload).digest(), digest);
+        self.put_if_absent(StorePath::from(format!("bins/{}", fanout(digest))), payload)
             .await
     }
 
@@ -419,13 +459,26 @@ impl<S: ObjectStore> GranaryStore<S> {
         id: &GrainId,
         bytes: Vec<u8>,
     ) -> Result<bool, RootStoreError> {
+        self.put_meta_payload(volume, id, bytes.into()).await
+    }
+
+    /// Creates metadata from owned bytes, or returns false when the key already exists.
+    ///
+    /// # Errors
+    /// As [`Self::put_meta`].
+    pub async fn put_meta_payload(
+        &self,
+        volume: &str,
+        id: &GrainId,
+        payload: PutPayload,
+    ) -> Result<bool, RootStoreError> {
         Self::checked_volume(volume)?;
         // Same contract as put_bin: debug-verified, presence ≠
         // integrity, readers verify at fetch.
-        debug_assert_eq!(&GrainId::of(&bytes), id);
+        debug_assert_eq!(&payload_id(&payload), id);
         self.put_if_absent(
             StorePath::from(format!("meta/{volume}/{}", fanout(id.digest()))),
-            bytes,
+            payload,
         )
         .await
     }
@@ -475,8 +528,8 @@ impl<S: ObjectStore> GranaryStore<S> {
     /// Put-if-absent, mapping `AlreadyExists` to `Ok(false)`.
     ///
     /// NO REPAIR PATH EXISTS FOR A SQUATTED KEY TODAY, by design, and
-    /// this is where that shows. `Ok(false)` means
-    /// "an object is already at this content-addressed key" — which is
+    /// this is where that shows. For a content-addressed key, `Ok(false)`
+    /// means "an object is already at this key", which is
     /// indistinguishable from a genuine dedup hit, because the write
     /// path never reads back what is there. A pre-planted GARBAGE
     /// object at a key `GranaryFS` later wants is therefore treated as
@@ -499,12 +552,16 @@ impl<S: ObjectStore> GranaryStore<S> {
     /// the hot path read-before-write would double request cost on
     /// every dedup hit to defend against a case that requires bucket
     /// write access to create.
-    async fn put_if_absent(&self, key: StorePath, bytes: Vec<u8>) -> Result<bool, RootStoreError> {
+    async fn put_if_absent(
+        &self,
+        key: StorePath,
+        payload: PutPayload,
+    ) -> Result<bool, RootStoreError> {
         let opts = PutOptions {
             mode: PutMode::Create,
             ..Default::default()
         };
-        match self.inner.put_opts(&key, bytes.into(), opts).await {
+        match self.inner.put_opts(&key, payload, opts).await {
             Ok(_) => Ok(true),
             Err(object_store::Error::AlreadyExists { .. }) => Ok(false),
             Err(e) => Err(backend_err(&e)),
@@ -944,26 +1001,34 @@ impl<S: ObjectStore> BinStore for GranaryStore<S> {
     }
 }
 
+impl<S: ObjectStore> GranaryStore<S> {
+    /// Creates a root from an owned payload.
+    ///
+    /// # Errors
+    /// [`RootStoreError::AlreadyExists`] for an occupied sequence,
+    /// [`RootStoreError::InvalidVolume`] for an invalid volume, or a backend error.
+    pub async fn put_root_payload(
+        &self,
+        volume: &str,
+        seq: u64,
+        payload: PutPayload,
+    ) -> Result<(), RootStoreError> {
+        Self::checked_volume(volume)?;
+        if self
+            .put_if_absent(Self::root_key(volume, seq), payload)
+            .await?
+        {
+            Ok(())
+        } else {
+            // The caller probes the root to distinguish a conflict from its own landed attempt.
+            Err(RootStoreError::AlreadyExists)
+        }
+    }
+}
+
 impl<S: ObjectStore> RootStore for GranaryStore<S> {
     async fn put_root(&self, volume: &str, seq: u64, bytes: Vec<u8>) -> Result<(), RootStoreError> {
-        Self::checked_volume(volume)?;
-        let opts = PutOptions {
-            mode: PutMode::Create,
-            ..Default::default()
-        };
-        match self
-            .inner
-            .put_opts(&Self::root_key(volume, seq), bytes.into(), opts)
-            .await
-        {
-            Ok(_) => Ok(()),
-            // An existing object at this seq is EITHER another
-            // writer's win OR our own landed first attempt — the
-            // caller disambiguates with one get_root probe (the trait
-            // contract carries the rule).
-            Err(object_store::Error::AlreadyExists { .. }) => Err(RootStoreError::AlreadyExists),
-            Err(e) => Err(backend_err(&e)),
-        }
+        self.put_root_payload(volume, seq, bytes.into()).await
     }
 
     async fn get_root(&self, volume: &str, seq: u64) -> Result<Option<Vec<u8>>, RootStoreError> {

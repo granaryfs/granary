@@ -212,7 +212,10 @@ async fn dispatch_loss_requires_a_dispatched_submission_and_reply_timeout() {
         let metrics = new_metrics(MetricsMode::Authority);
         let wait = crate::adapter::publication_reply(
             &handle,
-            submission(&vol("vol-a"), 1, b"candidate"),
+            crate::authority::ChargedSubmission::new(
+                submission(&vol("vol-a"), 1, b"candidate"),
+                None,
+            ),
             &mut draining,
             Some(Duration::from_millis(1)),
             Some(&metrics),

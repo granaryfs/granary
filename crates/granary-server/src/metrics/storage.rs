@@ -53,8 +53,9 @@ impl<S: object_store::ObjectStore> ObservedStore<granary_store::backend::Granary
 
 // Pass each method's arguments through in order and observe its unchanged result.
 macro_rules! observe_methods {
-    ($($method:ident($($arg:ident: $ty:ty),*) -> $ok:ty, $operation:ident, $classify:expr;)*) => {$(
-        async fn $method(&self, $($arg: $ty),*) -> Result<$ok, RootStoreError> {
+    ($($(#[$doc:meta])* $vis:vis $method:ident($($arg:ident: $ty:ty),*) -> $ok:ty, $operation:ident, $classify:expr;)*) => {$(
+        $(#[$doc])*
+        $vis async fn $method(&self, $($arg: $ty),*) -> Result<$ok, RootStoreError> {
             observe_storage_call(
                 self.metrics.as_deref(),
                 || StorageOperation::$operation,
@@ -64,6 +65,17 @@ macro_rules! observe_methods {
             .await
         }
     )*};
+}
+
+impl<S: object_store::ObjectStore> ObservedStore<granary_store::backend::GranaryStore<S>> {
+    observe_methods! {
+        /// Observes a create-only bin PUT with a transport-owned payload.
+        pub(crate) put_bin_payload(digest: &[u8; DIGEST_LEN], payload: object_store::PutPayload) -> bool, PutBin, storage_result;
+        /// Observes a create-only metadata PUT with a transport-owned payload.
+        pub(crate) put_meta_payload(volume: &str, id: &GrainId, payload: object_store::PutPayload) -> bool, PutMeta, storage_result;
+        /// Observes a create-only root PUT with a transport-owned payload.
+        pub(crate) put_root_payload(volume: &str, seq: u64, payload: object_store::PutPayload) -> (), PutRoot, storage_result;
+    }
 }
 
 impl<S: BinStore> BinStore for ObservedStore<S> {

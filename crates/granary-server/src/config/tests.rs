@@ -71,6 +71,10 @@ fn unknown_discriminant_is_named() {
 fn memory_store_has_no_deadline() {
     let config =
         store_from(&from(&[(ENV_STORE, STORE_MEMORY)])).unwrap_or_else(|reason| panic!("{reason}"));
+    assert!(
+        !config.remote_uploads,
+        "memory storage keeps the written bytes"
+    );
     assert_eq!(
         config.dispatch_deadline, None,
         "an in-process BTreeMap cannot stop answering, and a deadline \
@@ -82,6 +86,10 @@ fn memory_store_has_no_deadline() {
 fn s3_store_builds_explicitly_and_has_a_deadline() {
     let config = store_from(&from(&s3_env("https://s3.example.invalid")))
         .unwrap_or_else(|reason| panic!("{reason}"));
+    assert!(
+        config.remote_uploads,
+        "S3 transport can outlive the upload future"
+    );
     assert_eq!(
         config.dispatch_deadline,
         Some(STORE_DISPATCH_DEADLINE),

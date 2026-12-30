@@ -9,6 +9,68 @@ use crate::metrics::tests::{assert_limits, new_metrics, sample};
 use crate::metrics::{Limit, MetricsMode, TEST_CLOCK_READS};
 use granary_net::accept::{AcceptConfig, ConnectionEvent, ConnectionObserver};
 
+/// Full budgets and moves that only fit after releasing the old buffer shed identically.
+#[tokio::test(start_paused = true)]
+async fn upload_growth_refusal_preserves_the_wire_result() {
+    use super::upload_pace::Schedule;
+
+    let granule = WRITE_BUDGET_GRANULE_BYTES;
+    let frame = usize::try_from(granule).unwrap();
+    let target = format!("/bin/{}", hex64(&[0xCC; DIGEST_LEN]));
+    for limit in [0, granule, 2 * granule] {
+        let metrics = Arc::new(new_metrics(MetricsMode::Standalone));
+        let mut service =
+            GrainService::new(Arc::new(StalledSeam::default()), "", TEST_WORKER_THREADS)
+                .with_metrics(metrics.clone());
+        service.write_budget = Arc::new(WriteBudget::new(limit));
+        let frames = Schedule::new(vec![(0, frame), (0, 1)], true);
+        let response = service
+            .request_for_test(Request::put(&target).body(frames).unwrap())
+            .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{limit}"
+        );
+        assert_eq!(token(&response).as_deref(), Some("unavailable"));
+        assert_limits(&metrics, &[(Limit::WriteBodyBudget, 1)]);
+        assert_eq!(service.write_budget().in_flight(), 0);
+    }
+}
+
+/// A declared bin cap costs nothing before the first frame, and a growing upload
+/// returns its charge when dropped between frames.
+#[tokio::test(start_paused = true)]
+async fn upload_declared_length_and_cancellation() {
+    use super::upload_pace::Schedule;
+
+    let service = GrainService::new(Arc::new(StalledSeam::default()), "", TEST_WORKER_THREADS);
+    let granule = WRITE_BUDGET_GRANULE_BYTES;
+    let frame = usize::try_from(granule).unwrap();
+    let target = format!("/bin/{}", hex64(&[0xCC; DIGEST_LEN]));
+    for (frames, expected) in [
+        (vec![], 0),
+        (vec![(0, 1)], granule),
+        // The second allocation is frame + 1 and the third doubles it.
+        (vec![(0, 1), (0, frame), (0, frame)], 3 * granule),
+    ] {
+        {
+            let request = Request::put(&target)
+                .header(hyper::header::CONTENT_LENGTH, BIN_MAX_BYTES)
+                .body(Schedule::new(frames, false))
+                .unwrap();
+            let mut response = pin!(service.request_for_test(request));
+            assert!(
+                timeout(Duration::from_millis(5), &mut response)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(service.write_budget().in_flight(), expected);
+        }
+        assert_eq!(service.write_budget().in_flight(), 0);
+    }
+}
+
 /// Exercises the origin wrapper with success, absence, conflict, failure, and drop.
 #[tokio::test]
 async fn storage_metrics_record_origin_calls() {

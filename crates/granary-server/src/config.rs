@@ -172,6 +172,8 @@ pub struct StoreConfig {
     /// that cannot. A deadline on an in-process `BTreeMap` would bound
     /// nothing and would turn a slow test machine into a `503`.
     pub dispatch_deadline: Option<Duration>,
+    /// Upload payloads may outlive the request in the S3 transport.
+    pub remote_uploads: bool,
     /// The ambient proxy variables set in the environment, which the store
     /// ignores: it connects directly. Names only, never values; startup logs
     /// each, so a site that relied on one learns why its requests fail.
@@ -213,6 +215,7 @@ fn store_from_with(
                 admission: crate::Admission::memory(store.clone()),
                 store,
                 dispatch_deadline: None,
+                remote_uploads: false,
                 ignored_proxy_variables: Vec::new(),
             })
         }
@@ -257,6 +260,7 @@ fn s3_from(
         store: Arc::new(store),
         admission: crate::Admission::s3(single_attempt),
         dispatch_deadline: Some(STORE_DISPATCH_DEADLINE),
+        remote_uploads: true,
         ignored_proxy_variables: granary_store::http_client::ambient_proxy_variables(get),
     })
 }

@@ -35,7 +35,7 @@ use object_store::path::Path as StorePath;
 use object_store::throttle::{ThrottleConfig, ThrottledStore};
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutPayloadMut, PutResult,
 };
 use std::future::Future;
 use std::pin::Pin;
@@ -432,6 +432,42 @@ async fn meta_roundtrip_and_dedup() {
     assert_eq!(store.put_meta("vol-8", &id, bytes.clone()).await, Ok(true));
     assert_eq!(store.put_meta("vol-8", &id, bytes.clone()).await, Ok(false));
     assert_eq!(store.get_meta("vol-8", &id).await, Ok(bytes));
+}
+
+/// The bin address check and write both use every chunk in order.
+#[tokio::test]
+async fn put_bin_payload_stores_every_chunk() {
+    let (_mem, store) = store();
+    let bytes = b"first second third";
+    let id = GrainId::of(bytes);
+    let mut payload = PutPayloadMut::new();
+    for chunk in ["first ", "second ", "third"] {
+        payload.push(chunk.into());
+    }
+
+    assert_eq!(
+        store.put_bin_payload(id.digest(), payload.into()).await,
+        Ok(true)
+    );
+    assert_eq!(store.get_bin(id.digest()).await, Ok(bytes.to_vec()));
+}
+
+/// The metadata address check and write both use every chunk in order.
+#[tokio::test]
+async fn put_meta_payload_stores_every_chunk() {
+    let (_mem, store) = store();
+    let bytes = b"meta object bytes";
+    let id = GrainId::of(bytes);
+    let mut payload = PutPayloadMut::new();
+    for chunk in ["meta ", "object ", "bytes"] {
+        payload.push(chunk.into());
+    }
+
+    assert_eq!(
+        store.put_meta_payload("vol-8", &id, payload.into()).await,
+        Ok(true)
+    );
+    assert_eq!(store.get_meta("vol-8", &id).await, Ok(bytes.to_vec()));
 }
 
 // ------------------------------------------ bin-range offset overflow

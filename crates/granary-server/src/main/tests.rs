@@ -289,6 +289,7 @@ fn serve_at_readiness(case: Readiness) -> Result<(), Box<dyn std::error::Error>>
         grant_host,
         capture,
         allow_unauthenticated_writes: false,
+        remote_uploads: false,
         shield_wire_env: Some(wire_env),
         export: None,
     }
