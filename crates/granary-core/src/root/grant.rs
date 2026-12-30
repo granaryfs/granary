@@ -13,7 +13,7 @@ use std::num::NonZeroU64;
 
 use crate::encoding::record::{
     AuthorityKey, HEADER_LEN, Line, RecordDecodeError, RecordKind, RecordOperation,
-    open_record_for_operation, record_envelope,
+    encode_bound_record, open_record_for_operation,
 };
 use crate::encoding::{Cursor, DecodeError, TEST_VERSION, take_optional, write_optional};
 use crate::hash::GrainId;
@@ -23,7 +23,7 @@ use crate::sheaf::take_id;
 use super::invalid;
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 /// Grant identifier carried in a signer descriptor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -400,31 +400,20 @@ impl Grant {
     /// Refuses inconsistent fields or failure to allocate the bounded record.
     pub fn encode(&self) -> Result<Vec<u8>, RecordDecodeError> {
         self.validate()?;
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(Self::MAX_BYTES)
-            .map_err(|_| RecordDecodeError::AllocationFailed)?;
-        self.binding.with_wire(|mode, id| {
-            bytes.push(mode);
-            bytes.extend_from_slice(id);
-        });
-        self.identity.write(&mut bytes);
-        bytes.push(self.role as u8);
-        self.holder.write(&mut bytes);
-        self.scope.write(&mut bytes);
-        write_optional(&mut bytes, self.active, |bytes, value| value.write(bytes));
-        write_optional(&mut bytes, self.expiry, |bytes, value| value.write(bytes));
-        write_optional(&mut bytes, self.end, |bytes, value| value.write(bytes));
-        bytes.extend_from_slice(&self.rights.to_be_bytes());
-        bytes.extend_from_slice(&record_envelope(
-            RecordKind::Grant,
-            TEST_VERSION,
-            bytes.len() as u64,
-            Self::MAX_BYTES,
-        )?);
-        // Move the just-appended header ahead of the measured body.
-        bytes.rotate_right(HEADER_LEN);
-        Ok(bytes)
+        encode_bound_record(RecordKind::Grant, Self::MAX_BYTES, |bytes| {
+            self.binding.with_wire(|mode, id| {
+                bytes.push(mode);
+                bytes.extend_from_slice(id);
+            });
+            self.identity.write(bytes);
+            bytes.push(self.role as u8);
+            self.holder.write(bytes);
+            self.scope.write(bytes);
+            write_optional(bytes, self.active, |bytes, value| value.write(bytes));
+            write_optional(bytes, self.expiry, |bytes, value| value.write(bytes));
+            write_optional(bytes, self.end, |bytes, value| value.write(bytes));
+            bytes.extend_from_slice(&self.rights.to_be_bytes());
+        })
     }
 
     /// Checks declarations common to the encoder and decoder.

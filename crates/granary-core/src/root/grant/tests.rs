@@ -6,7 +6,8 @@ use crate::enrollment::PrincipalId;
 
 const SEED: &[u8] = include_bytes!("../../../fuzz/corpus/record_decode/lab-publisher-grant");
 const NONCE: RecordScope = RecordScope::BirthNonce([0x21; 16]);
-const BIRTH: RecordScope = RecordScope::Birth(GrainId::from_parts(
+/// The birth hash scope of ordinary rows.
+pub(in crate::root) const BIRTH: RecordScope = RecordScope::Birth(GrainId::from_parts(
     crate::hash::HashAlgorithm::Blake3,
     [0x31; 32],
 ));
@@ -182,8 +183,8 @@ fn grant_ids_have_three_distinct_positive_forms() {
     }
 }
 
-/// Returns the ordinary birth hash scope as it appears in a row.
-fn ordinary_binding() -> Vec<u8> {
+/// Returns [`BIRTH`] as it appears in a row.
+pub(in crate::root) fn ordinary_binding() -> Vec<u8> {
     let mut wire = vec![0, 1];
     wire.extend_from_slice(&[0x31; 32]);
     wire

@@ -634,6 +634,37 @@ fn registry_trailer_families_and_legacy_decode_are_preserved() {
 }
 
 #[test]
+fn bound_encoder_checks_kind_reservation_and_cap() {
+    const CAP: usize = HEADER_LEN + 1;
+    let encode = |kind, cap, body: &[u8]| {
+        encode_bound_record(kind, cap, |bytes| bytes.extend_from_slice(body))
+    };
+    let mut expected = b"GRANARY\0\x7c\x03\x07\0\0\0\0\0\0\0\x01".to_vec();
+    expected.push(0xa5);
+    assert_eq!(encode(RecordKind::Setting, CAP, &[0xa5]), Ok(expected));
+    assert_eq!(
+        encode(RecordKind::Setting, CAP, &[0xa5; 2]),
+        Err(RecordDecodeError::TooLarge)
+    );
+    assert_eq!(
+        encode(RecordKind::Setting, usize::MAX, &[0xa5]),
+        Err(RecordDecodeError::AllocationFailed)
+    );
+    for (kind, got) in [
+        (RecordKind::Birth, TrailerFamily::Signed),
+        (RecordKind::CustodyMarker, TrailerFamily::Custody),
+    ] {
+        assert_eq!(
+            encode(kind, CAP, &[0xa5]),
+            Err(RecordDecodeError::WrongTrailerFamily {
+                expected: TrailerFamily::Bound,
+                got
+            })
+        );
+    }
+}
+
+#[test]
 fn bound_dispatch_rejects_signed_and_custody_openers() {
     for operation in ALL_OPERATIONS {
         let bound = open_record_for_operation(
@@ -1078,6 +1109,143 @@ fn extensions_validate_all_frames_before_refusing_required() {
     );
 }
 
+/// Enumerates the independent genesis children, including nonce-scoped leaf rows.
+fn genesis_child_records() -> Vec<(RecordKind, &'static [u8])> {
+    let mut examples = Vec::new();
+    let mut children = CHILDREN;
+    while !children.is_empty() {
+        let kind = RecordKind::from_tag(children[8]).unwrap();
+        let len =
+            19 + usize::try_from(u64::from_be_bytes(children[11..19].try_into().unwrap())).unwrap();
+        let (record, rest) = children.split_at(len);
+        examples.push((kind, record));
+        if kind == RecordKind::OrderedBlock && record[19] == 1 && record[37] == 0 {
+            let mut rows = Cursor::new(&record[54..]);
+            while rows.remaining() != 0 {
+                let row_len = usize::try_from(rows.u64().unwrap()).unwrap();
+                let row = rows.take(row_len).unwrap();
+                examples.push((RecordKind::from_tag(row[8]).unwrap(), row));
+            }
+        }
+        children = rest;
+    }
+    examples
+}
+
+/// Checks all genesis settings against the independent rows and then alters each ordinal.
+#[test]
+fn genesis_settings_must_match_the_complete_initial_list() {
+    use std::convert::Infallible;
+
+    use crate::lists::read::ListReadError;
+    use crate::lists::{ListDecodeError, RecordScope, ScopedList, ScopedRowKind};
+    use crate::root::VolumeSetting;
+
+    let nonce = [0x21; 16];
+    let blocks: std::collections::BTreeMap<_, _> = genesis_child_records()
+        .into_iter()
+        .filter(|(kind, _)| *kind == RecordKind::OrderedBlock)
+        .map(|(_, bytes)| (hash_record(bytes, bytes.len()).unwrap(), bytes))
+        .collect();
+    // In the independent birth fixture the descriptor follows the empty copy-ID set.
+    let list = ScopedList::decode(
+        &BIRTH[868..910],
+        RecordScope::BirthNonce(nonce),
+        ScopedRowKind::Setting,
+    )
+    .unwrap();
+    let rows: Vec<_> = list
+        .rows(
+            24,
+            |hash, cap| {
+                Ok::<_, Infallible>(blocks.get(&hash).copied().filter(|row| row.len() <= cap))
+            },
+            |bytes, _| {
+                let row = VolumeSetting::decode(bytes)
+                    .map_err(|err| ListReadError::Decode(ListDecodeError::Record(err)))?;
+                assert_eq!(row.encode().as_deref(), Ok(bytes));
+                Ok((row, row.code))
+            },
+            |left, right, _| Ok(left.cmp(right)),
+        )
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(rows.len(), 24);
+    assert_eq!(VolumeSetting::check_initial_settings(nonce, &rows), Ok(()));
+
+    let mismatch = Err(DecodeError::Invalid {
+        what: "initial volume settings",
+    });
+    for index in 0..rows.len() {
+        let mut missing = rows.clone();
+        missing.remove(index);
+        assert_eq!(
+            VolumeSetting::check_initial_settings(nonce, &missing),
+            mismatch
+        );
+
+        let mut repeated = rows.clone();
+        repeated[index] = rows[(index + 1) % rows.len()];
+        assert_eq!(
+            VolumeSetting::check_initial_settings(nonce, &repeated),
+            mismatch
+        );
+
+        let mut exchanged = rows.clone();
+        exchanged.swap(index, (index + 1) % rows.len());
+        assert_eq!(
+            VolumeSetting::check_initial_settings(nonce, &exchanged),
+            mismatch
+        );
+
+        let mut changed = rows.clone();
+        changed[index].value ^= 1;
+        assert_eq!(
+            VolumeSetting::check_initial_settings(nonce, &changed),
+            mismatch
+        );
+
+        for code in [0, 24, u64::MAX] {
+            let mut unknown = rows.clone();
+            unknown[index].code = code;
+            assert_eq!(
+                VolumeSetting::check_initial_settings(nonce, &unknown),
+                mismatch
+            );
+        }
+    }
+    let mut extra = rows.clone();
+    extra.push(rows[0]);
+    assert_eq!(
+        VolumeSetting::check_initial_settings(nonce, &extra),
+        mismatch
+    );
+    assert_eq!(
+        VolumeSetting::check_initial_settings([0x22; 16], &rows),
+        mismatch
+    );
+
+    let mut zero_nonce = rows.clone();
+    for row in &mut zero_nonce {
+        row.binding = RecordScope::BirthNonce([0; 16]);
+    }
+    assert_eq!(
+        VolumeSetting::check_initial_settings([0; 16], &zero_nonce),
+        Err(DecodeError::Invalid {
+            what: "scoped list identity"
+        })
+    );
+
+    let mut with_predecessor = rows;
+    with_predecessor[0].predecessor =
+        Some(Position::new(Line::new(0, [0x23; 16]).unwrap(), 0, 0).unwrap());
+    assert_eq!(
+        VolumeSetting::check_initial_settings(nonce, &with_predecessor),
+        mismatch
+    );
+}
+
 #[test]
 fn record_byte_changes_are_canonical() {
     let head_covers = HEAD_GRANTS.map(|grant| synthetic_signed(1, Some(grant)));
@@ -1096,23 +1264,7 @@ fn record_byte_changes_are_canonical() {
             .iter()
             .map(|bytes| (RecordKind::Cover, bytes.as_slice())),
     );
-    let mut children = CHILDREN;
-    while !children.is_empty() {
-        let kind = RecordKind::from_tag(children[8]).unwrap();
-        let len =
-            19 + usize::try_from(u64::from_be_bytes(children[11..19].try_into().unwrap())).unwrap();
-        let (record, rest) = children.split_at(len);
-        examples.push((kind, record));
-        if kind == RecordKind::OrderedBlock && record[19] == 1 && record[37] == 0 {
-            let mut rows = Cursor::new(&record[54..]);
-            while rows.remaining() != 0 {
-                let row_len = usize::try_from(rows.u64().unwrap()).unwrap();
-                let row = rows.take(row_len).unwrap();
-                examples.push((RecordKind::from_tag(row[8]).unwrap(), row));
-            }
-        }
-        children = rest;
-    }
+    examples.extend(genesis_child_records());
     for (kind, bytes) in examples {
         for operation in ALL_OPERATIONS {
             let cap = bytes.len() + 1;

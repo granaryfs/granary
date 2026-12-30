@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-//! Unit tests for `crate::testkit` — the shared source-line check.
+//! Unit tests for `crate::testkit` — the shared source-line check and the
+//! re-encoding check of the record decode probe.
 //!
 //! Out-of-line: `granary-core`'s non-test artifact has workspace consumers,
 //! so the module's own tests live beside it and the parent declares
@@ -56,5 +57,38 @@ fn contains_uncommented_checks_individual_lines() {
     assert!(
         wrong_hits.is_empty() && wrong_misses.is_empty(),
         "must not match: {wrong_hits:?}; must match: {wrong_misses:?}"
+    );
+}
+
+/// Equal bytes give the kind, and a failed allocation is an answer and no panic.
+#[test]
+fn record_reencoding_returns_the_kind_or_the_allocation_failure() {
+    assert_eq!(
+        check_record_reencoding(b"row", RecordKind::Setting, Ok(b"row".to_vec())),
+        Ok(RecordKind::Setting)
+    );
+    assert_eq!(
+        check_record_reencoding(
+            b"row",
+            RecordKind::Setting,
+            Err(RecordDecodeError::AllocationFailed)
+        ),
+        Err(RecordDecodeError::AllocationFailed)
+    );
+}
+
+#[test]
+#[should_panic(expected = "canonical-form violation (Setting)")]
+fn record_reencoding_to_other_bytes_panics() {
+    let _ = check_record_reencoding(b"row", RecordKind::Setting, Ok(b"raw".to_vec()));
+}
+
+#[test]
+#[should_panic(expected = "decoded Setting cannot be re-encoded")]
+fn record_reencoding_failure_panics() {
+    let _ = check_record_reencoding(
+        b"row",
+        RecordKind::Setting,
+        Err(RecordDecodeError::TooLarge),
     );
 }

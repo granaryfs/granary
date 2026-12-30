@@ -2,15 +2,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use granary_core::encoding::record::{
-    Extensions, FeatureId, RecordDecodeError, RecordKind, RecordOperation, open_custody_record,
-    open_record_for_operation, open_signed_record, record_envelope, take_required_feature_ids,
+    Extensions, FeatureId, Line, Position, RecordDecodeError, RecordKind, RecordOperation,
+    open_custody_record, open_record_for_operation, open_signed_record, record_envelope,
+    take_required_feature_ids,
 };
 use granary_core::encoding::{Cursor, DecodeError};
 use granary_core::enrollment::PRINCIPAL_ID_LEN;
-use granary_core::hash::DIGEST_LEN;
-use granary_core::lists::ListDecodeError;
+use granary_core::hash::{DIGEST_LEN, GrainId, HashAlgorithm};
 use granary_core::lists::folder::{FolderEntry, FolderEntryKind, FolderPart, FolderProfile};
+use granary_core::lists::{ListDecodeError, RecordScope};
 use granary_core::manifest::Name;
+use granary_core::root::VolumeSetting;
 use proptest::prelude::*;
 
 const OPERATIONS: [(RecordOperation, u8); 3] = [
@@ -239,8 +241,34 @@ proptest! {
     }
 
     #[test]
+    fn setting_records_round_trip(
+        bytes in any::<[u8; 32]>(),
+        nonce in any::<[u8; 16]>().prop_filter("nonzero nonce", |id| *id != [0; 16]),
+        position in prop::option::of((
+            any::<u64>(),
+            prop_oneof![Just((0, 0)), (1..=u64::MAX, 1..=u64::MAX)],
+        )),
+        code in any::<u64>(),
+        value in any::<u64>(),
+        genesis in any::<bool>(),
+    ) {
+        let (binding, predecessor) = if genesis {
+            (RecordScope::BirthNonce(nonce), None)
+        } else {
+            (
+                RecordScope::Birth(GrainId::from_parts(HashAlgorithm::Blake3, bytes)),
+                position.map(|(generation, (entry, index))| {
+                    Position::new(Line::new(generation, nonce).unwrap(), entry, index).unwrap()
+                }),
+            )
+        };
+        let setting = VolumeSetting { binding, code, predecessor, value };
+        prop_assert_eq!(VolumeSetting::decode(&setting.encode().unwrap()), Ok(setting));
+    }
+
+    #[test]
     fn arbitrary_record_field_decode_is_total(
-        selector in 4..=14_u8,
+        selector in 4..=15_u8,
         bytes in proptest::collection::vec(any::<u8>(), 0..8192),
     ) {
         let mut input = vec![selector];

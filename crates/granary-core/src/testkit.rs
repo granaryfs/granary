@@ -496,18 +496,19 @@ pub const RECORD_DECODE_MAX_BYTES: usize = crate::encoding::control_cover::COVER
 /// `Line`, `Position`, `End` and `PositionEvidence`, respectively,
 /// returning `Setting` as a probe marker for these bare fields. Selectors 13
 /// and 14 check the bound grant record and bare grant identifier, returning
-/// `Grant` and `Setting`, respectively. Field
-/// probes require no trailing bytes. Returns `None` for empty or unknown selectors.
+/// `Grant` and `Setting`, respectively. Selector 15 checks the bound setting
+/// record and returns `Setting`. Field probes require no trailing bytes.
+/// Returns `None` for empty or unknown selectors.
 ///
 /// # Errors
-/// Returns decode errors or allocation failure during slot or grant re-encoding.
+/// Returns decode errors or allocation failure during slot, grant or setting re-encoding.
 /// Unmapped folder extension errors are reported as
 /// [`DecodeError::Invalid`](crate::encoding::DecodeError::Invalid) for
 /// `"folder extension"`.
 ///
 /// # Panics
-/// Panics if re-encoding an accepted slot or grant fails for a reason other than
-/// allocation failure, if an accepted slot, grant or bare field re-encodes to
+/// Panics if re-encoding an accepted slot, grant or setting fails for a reason other than
+/// allocation failure, if an accepted record or bare field re-encodes to
 /// different bytes, or if custody slices differ from the received bytes.
 #[must_use]
 pub fn record_decode_probe(data: &[u8]) -> Option<Result<RecordKind, RecordDecodeError>> {
@@ -519,19 +520,12 @@ pub fn record_decode_probe(data: &[u8]) -> Option<Result<RecordKind, RecordDecod
         AuthoritySet, BIRTH_MAX_BYTES, CUSTODY_CHECKSUM_LEN, RecordOperation, open_custody_record,
         open_record_for_operation,
     };
-    use crate::root::{Grant, GrantId};
+    use crate::root::{Grant, GrantId, VolumeSetting};
 
     let (&selector, bytes) = data.split_first()?;
     Some(match selector {
-        0 => ControlSlot::decode(bytes).and_then(|slot| {
-            let encoded = match slot.encode() {
-                Ok(encoded) => encoded,
-                Err(error @ RecordDecodeError::AllocationFailed) => return Err(error),
-                Err(error) => panic!("decoded control slot cannot be re-encoded: {error}"),
-            };
-            assert_eq!(encoded, bytes, "canonical-form violation (control slot)");
-            Ok(RecordKind::Slot)
-        }),
+        0 => ControlSlot::decode(bytes)
+            .and_then(|slot| check_record_reencoding(bytes, RecordKind::Slot, slot.encode())),
         1 => signed_record_decode_probe(bytes, RecordKind::Birth, BIRTH_MAX_BYTES),
         2 => ControlCover::open(bytes).and_then(|cover| {
             let (_, slots) = cover.slots();
@@ -566,15 +560,8 @@ pub fn record_decode_probe(data: &[u8]) -> Option<Result<RecordKind, RecordDecod
         }),
         6..=8 => record_feature_decode_probe(selector, bytes),
         9..=12 => record_position_decode_probe(selector, bytes),
-        13 => Grant::decode(bytes).and_then(|grant| {
-            let encoded = match grant.encode() {
-                Ok(encoded) => encoded,
-                Err(error @ RecordDecodeError::AllocationFailed) => return Err(error),
-                Err(error) => panic!("decoded grant cannot be re-encoded: {error}"),
-            };
-            assert_eq!(encoded, bytes, "canonical-form violation (grant)");
-            Ok(RecordKind::Grant)
-        }),
+        13 => Grant::decode(bytes)
+            .and_then(|grant| check_record_reencoding(bytes, RecordKind::Grant, grant.encode())),
         14 => {
             let mut cursor = Cursor::new(bytes);
             GrantId::take(&mut cursor)
@@ -587,8 +574,26 @@ pub fn record_decode_probe(data: &[u8]) -> Option<Result<RecordKind, RecordDecod
                 })
                 .map_err(Into::into)
         }
+        15 => VolumeSetting::decode(bytes).and_then(|setting| {
+            check_record_reencoding(bytes, RecordKind::Setting, setting.encode())
+        }),
         _ => return None,
     })
+}
+
+/// Checks that a decoded record can be encoded back to its exact received bytes.
+fn check_record_reencoding(
+    bytes: &[u8],
+    kind: RecordKind,
+    encoded: Result<Vec<u8>, RecordDecodeError>,
+) -> Result<RecordKind, RecordDecodeError> {
+    let encoded = match encoded {
+        Ok(encoded) => encoded,
+        Err(error @ RecordDecodeError::AllocationFailed) => return Err(error),
+        Err(error) => panic!("decoded {kind:?} cannot be re-encoded: {error}"),
+    };
+    assert_eq!(encoded, bytes, "canonical-form violation ({kind:?})");
+    Ok(kind)
 }
 
 /// Decodes a feature field using the operation supplied by the fuzz input.

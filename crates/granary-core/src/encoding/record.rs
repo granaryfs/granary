@@ -455,6 +455,31 @@ pub fn record_envelope(
     Ok(header)
 }
 
+/// Encodes one complete bound record whose body `write_body` appends, within `cap` bytes.
+///
+/// `write_body` bounds its own output: the length is checked after it has run.
+///
+/// # Errors
+/// Refuses kinds that need a trailer, failure to reserve `cap` bytes and a
+/// record over the cap.
+pub(crate) fn encode_bound_record(
+    kind: RecordKind,
+    cap: usize,
+    write_body: impl FnOnce(&mut Vec<u8>),
+) -> Result<Vec<u8>, RecordDecodeError> {
+    check_bound_kind(kind)?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(cap)
+        .map_err(|_| RecordDecodeError::AllocationFailed)?;
+    write_body(&mut bytes);
+    let header = record_envelope(kind, TEST_VERSION, bytes.len() as u64, cap)?;
+    bytes.extend_from_slice(&header);
+    // Move the just-appended header ahead of the measured body.
+    bytes.rotate_right(HEADER_LEN);
+    Ok(bytes)
+}
+
 /// Opens a bounded frame for one expected kind and raw operation tag (`1`, `2`, `4`).
 ///
 /// # Errors
@@ -561,14 +586,21 @@ pub(super) fn open_record_envelope_prefix(
 /// # Errors
 /// Returns [`RecordDecodeError::WrongTrailerFamily`] for signed and custody records.
 pub const fn open_bound_record(envelope: RecordEnvelope<'_>) -> Result<&[u8], RecordDecodeError> {
-    let got = envelope.kind.trailer_family();
-    if !matches!(got, TrailerFamily::Bound) {
-        return Err(RecordDecodeError::WrongTrailerFamily {
+    match check_bound_kind(envelope.kind) {
+        Ok(()) => Ok(envelope.body),
+        Err(error) => Err(error),
+    }
+}
+
+/// Checks that records of `kind` end with their body.
+const fn check_bound_kind(kind: RecordKind) -> Result<(), RecordDecodeError> {
+    match kind.trailer_family() {
+        TrailerFamily::Bound => Ok(()),
+        got => Err(RecordDecodeError::WrongTrailerFamily {
             expected: TrailerFamily::Bound,
             got,
-        });
+        }),
     }
-    Ok(envelope.body)
 }
 
 /// Borrows the received magic through the end of the body and the final
