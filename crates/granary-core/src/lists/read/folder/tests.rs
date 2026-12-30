@@ -39,8 +39,13 @@ fn folder_part_seek_and_step_cross_upper_borders() {
             let (next, _) = left.next_part(&mut source).unwrap().unwrap();
             assert_eq!(next.first_name(), &rows[25].name);
             assert_eq!(next.next_name(), Some(&rows[50].name));
-            let (next, _) = next.next_part(&mut source).unwrap().unwrap();
-            assert_eq!(next.first_name(), &rows[50].name);
+            let (third, _) = next.next_part(&mut source).unwrap().unwrap();
+            assert_eq!(third.first_name(), &rows[50].name);
+            calls.set(0);
+            let (previous, _) = third.previous_part(&mut source).unwrap().unwrap();
+            assert_eq!(previous.root(), next.root());
+            assert_eq!(previous.next_name(), Some(third.first_name()));
+            assert_eq!(calls.get(), 5);
         }
         calls.set(0);
         assert!(

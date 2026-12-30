@@ -158,14 +158,13 @@ impl<R> Level<R> {
         self.rows.len()
     }
 
-    /// Returns the quiet length since the last raw end, capped at the window size.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the follow-up folder change compares old and new cut histories"
-        )
-    )]
+    /// Exposes the buffered rows and reserved slots for residency tests.
+    #[cfg(test)]
+    pub(super) fn row_buffer(&self) -> (&[R], usize) {
+        (&self.rows, self.rows.capacity())
+    }
+
+    /// Returns the capped quiet length for resuming this level at a cut.
     pub(super) fn quiet_run_len(&self) -> u8 {
         self.ends.quiet_run_len()
     }

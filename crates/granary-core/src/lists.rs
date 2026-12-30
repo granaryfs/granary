@@ -4,6 +4,7 @@
 //! Test-format list records and piece identities. No product caller uses them.
 
 pub mod build;
+pub mod change;
 mod cut;
 pub mod dependency;
 mod fetch;

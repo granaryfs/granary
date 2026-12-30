@@ -402,7 +402,7 @@ fn folder_build_keeps_long_stretches() {
 }
 
 /// Forms a distinct synthetic child with one name and no file data.
-fn child(first_name: Name) -> FolderChild {
+pub(in crate::lists) fn child(first_name: Name) -> FolderChild {
     FolderChild {
         id: GrainId::of(first_name.as_bytes()),
         first_name,

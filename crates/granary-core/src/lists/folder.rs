@@ -56,6 +56,16 @@ impl FolderProfile {
         ..Self::WORKING
     };
 
+    /// A small profile for exhaustive recutting tests.
+    #[cfg(test)]
+    pub(super) const SMALL: Self = Self {
+        mean_rows: 2,
+        row_limit: 2,
+        divisor: 2,
+        look_back: 1,
+        ..Self::WORKING
+    };
+
     /// Target mean number of rows per part.
     #[must_use]
     pub const fn mean_rows(self) -> u64 {
@@ -249,6 +259,14 @@ pub enum FolderPart {
 }
 
 impl FolderPart {
+    /// Counts the entries or child references in this part.
+    pub(super) fn row_count(&self) -> usize {
+        match self {
+            Self::Leaf(rows) => rows.len(),
+            Self::Upper { rows, .. } => rows.len(),
+        }
+    }
+
     /// Returns the first immediate name represented by this part.
     pub(super) fn first_name(&self) -> Option<&Name> {
         match self {

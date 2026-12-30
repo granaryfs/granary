@@ -18,13 +18,6 @@ use super::validate::{ValidatedFileList, ValidatedFolderList};
 
 /// A part coordinate and its right border in one checked folder list.
 #[derive(Debug)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the follow-up folder change stores checked part coordinates"
-    )
-)]
 pub(super) struct FolderPartAt<'a> {
     folder: &'a ValidatedFolderList,
     root: FolderRoot,
