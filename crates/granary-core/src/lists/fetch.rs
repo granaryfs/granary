@@ -22,6 +22,7 @@ pub enum ListReadError<E> {
     Decode(ListDecodeError),
     HeightMismatch { id: GrainId },
     TotalsMismatch { id: GrainId },
+    SeparatorMismatch { id: GrainId },
 }
 
 impl<E: fmt::Display> fmt::Display for ListReadError<E> {
@@ -39,6 +40,9 @@ impl<E: fmt::Display> fmt::Display for ListReadError<E> {
             Self::Decode(error) => error.fmt(f),
             Self::HeightMismatch { id } => write!(f, "list part {id} has the wrong height"),
             Self::TotalsMismatch { id } => write!(f, "list part {id} has the wrong totals"),
+            Self::SeparatorMismatch { id } => {
+                write!(f, "folder part {id} has the wrong first name")
+            }
         }
     }
 }

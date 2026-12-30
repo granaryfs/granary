@@ -249,8 +249,7 @@ impl FolderValidator {
     ) -> Result<(FolderPart, bool), ListValidationError<E>> {
         let part = fetch_folder_part(root, self.profile, self.operation, fetch)
             .map_err(ListValidationError::Read)?;
-        let first = part.first_name();
-        if separator.is_some() && separator != first {
+        if separator.is_some_and(|name| !part.matches_separator(name)) {
             return Err(ListValidationError::SeparatorMismatch { id: root.id });
         }
         let profile = self.profile;
@@ -288,4 +287,4 @@ impl FolderValidator {
 }
 
 #[cfg(test)]
-pub(super) mod tests;
+pub(in crate::lists) mod tests;

@@ -17,7 +17,11 @@ use crate::manifest::{Name, SymlinkTarget};
 use crate::sheaf::Timestamp;
 use crate::testkit::list_parts_decode_probe;
 
-use super::{Level, finish_upper, folder_limits, into_bounded_entry, invalid, push_child};
+use super::{
+    Level, emit_folder, finish_upper, folder_limits, into_bounded_entry, invalid, push_child,
+};
+use crate::lists::cut::NaturalEnds;
+use crate::rng::{Rng, SeededRng};
 
 const PROFILES: [(FolderProfile, usize, u64); 2] = [
     (FolderProfile::WORKING, 480, 92),
@@ -440,6 +444,92 @@ fn folder_build_cuts_at_height_two() {
                 .collect();
             assert_eq!(trace, expected);
             assert_eq!(upper[1].rows, rows[raw_end + 1..]);
+        }
+    }
+}
+
+/// Reopens the leaf cutter at real part boundaries and compares every delivery with a full build.
+#[test]
+fn folder_cut_state_restores_across_forced_and_natural_cuts() {
+    compare_restored_cut_state(24);
+}
+
+/// Exercises the same cut-state comparison over more deterministic inputs.
+#[test]
+#[ignore = "extended seeded cut-state comparison"]
+fn folder_cut_state_restores_across_more_seeded_cuts() {
+    compare_restored_cut_state(512);
+}
+
+/// Compares restored and continuous cut state over both folder profiles.
+#[track_caller]
+fn compare_restored_cut_state(seeds: u64) {
+    for (profile, limit, divisor) in PROFILES {
+        let limits = folder_limits(profile).unwrap();
+        for seed in 0..seeds {
+            let mut rng = SeededRng::new(seed);
+            let rows: Vec<_> = (0..limit + 51)
+                .map(|index| {
+                    let end = match seed {
+                        0 => index == limit,
+                        1 => matches!(index, 23 | 47 | 72),
+                        _ => rng.below(65) == 0,
+                    };
+                    let width = if seed % 2 == 0 {
+                        0
+                    } else {
+                        3500 + usize::try_from(rng.below(597)).unwrap()
+                    };
+                    entry(name(index, 17, |key| raw(0, key, divisor) == end), width)
+                })
+                .collect();
+            let (expected, expected_trace) = compare(&rows, profile, limit, divisor);
+            let mut leaf = Level::with_look_back(limits.look_back);
+            let mut upper = Vec::new();
+            let mut trace = Vec::new();
+            let mut sink = |id, bytes: &[u8]| {
+                trace.push((id, bytes.to_vec()));
+                Ok::<_, ListEncodeError>(())
+            };
+            for (index, row) in rows.iter().enumerate() {
+                let width = super::entry_width(row).unwrap();
+                if leaf.cut_before(width, &limits).unwrap() {
+                    let child =
+                        emit_folder(profile, FolderPart::Leaf(leaf.take()), &mut sink).unwrap();
+                    push_child(&mut upper, &limits, &profile, &mut sink, 1, child).unwrap();
+                    let quiet = rows[..index]
+                        .iter()
+                        .rev()
+                        .take(usize::from(limits.look_back))
+                        .take_while(|row| !raw(0, &row.name, divisor))
+                        .count();
+                    let quiet = u8::try_from(quiet).unwrap();
+                    assert_eq!(leaf.quiet_run_len(), quiet);
+                    leaf =
+                        Level::with_ends(NaturalEnds::from_quiet_run_len(limits.look_back, quiet));
+                    assert_eq!(leaf.row_count(), 0);
+                }
+                let end = raw(0, &row.name, divisor);
+                leaf.push(row.clone(), width, end, &limits).unwrap();
+            }
+            let child = emit_folder(profile, FolderPart::Leaf(leaf.take()), &mut sink).unwrap();
+            push_child(&mut upper, &limits, &profile, &mut sink, 1, child).unwrap();
+            let (height, child) = finish_upper(&mut upper, &limits, &profile, &mut sink)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                FolderRoot {
+                    id: child.id,
+                    height,
+                    totals: child.totals
+                },
+                expected,
+                "profile {profile:?}, seed {seed}: restored cuts must give the rebuild root"
+            );
+            assert_eq!(
+                trace, expected_trace,
+                "profile {profile:?}, seed {seed}: reachable bytes and delivery order"
+            );
         }
     }
 }
