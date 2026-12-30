@@ -496,7 +496,7 @@ fn mount_gran_translates_manifest_prefetch_opt_out_and_refuses_a_value() {
         let prefetch = read_only_mount_options(&parsed, false, |_| None).manifest_prefetch;
         assert!(!prefetch);
         assert!(
-            discovery_command(&parsed, parsed.explicit(), prefetch, None, false)
+            discovery_command(&parsed, parsed.explicit(), prefetch, None)
                 .unwrap()
                 .ends_with(" --no-manifest-prefetch")
         );
@@ -1424,6 +1424,112 @@ fn configured_mount_accepts_cache_size_without_an_explicit_directory() {
     assert_eq!(args.cache_size.bytes(), 20 * 1024 * 1024 * 1024);
 }
 
+#[test]
+fn mount_wait_for_server_accepts_a_card_and_a_boot_instance() {
+    for argv in [
+        vec!["example.com/tools", "--wait-for-server"],
+        vec![
+            "--systemd-instance",
+            "--wait-for-server",
+            "--",
+            "example.com-tools",
+        ],
+    ] {
+        let args = parse_mount(&argv.into_iter().map(osstr).collect::<Vec<_>>()).unwrap();
+        assert!(matches!(args.target, MountTarget::Configured { .. }));
+        assert!(
+            args.retry_flags
+                .iter()
+                .any(|(flag, _)| flag == "--wait-for-server")
+        );
+    }
+}
+
+/// A read-only startup uses the retry safeguards exactly when waiting is enabled.
+#[test]
+fn read_only_mount_options_follow_wait_for_server() {
+    for (argv, expected) in [
+        (&["example.com/tools"][..], false),
+        (&["example.com/tools", "--wait-for-server"], true),
+    ] {
+        let args = parse_mount(&argv.iter().copied().map(osstr).collect::<Vec<_>>()).unwrap();
+        let options = read_only_mount_options(&args, false, |_| None);
+        assert_eq!(options.retryable_startup, expected, "{argv:?}");
+    }
+}
+
+/// Waiting is reserved for read-only mounts by card.
+#[test]
+fn mount_wait_for_server_refuses_explicit_and_writable_mounts() {
+    let key = root_key_str();
+    let card = [
+        "example.com/tools",
+        "/mount here",
+        "--writable",
+        "--wait-for-server",
+    ];
+    for args in [
+        mount_argv(&["--root-key", &key, "--wait-for-server"]),
+        mount_argv(&[
+            "--root-key",
+            &key,
+            "--cache-dir",
+            "/cache",
+            "--wait-for-server",
+        ]),
+        card.map(osstr).to_vec(),
+        mount_argv(&["--writable", "--wait-for-server"]),
+    ] {
+        assert_eq!(
+            parse_mount(&args).unwrap_err(),
+            "--wait-for-server is only for read-only card mounts, so run gran help mount",
+        );
+    }
+    assert_eq!(
+        parse_mount(&["example.com/tools", "--wait-for-server=yes"].map(osstr)).unwrap_err(),
+        "--wait-for-server takes no value",
+    );
+}
+
+/// The helper refuses switches in either required operand before translating options.
+#[test]
+fn mount_gran_refuses_a_switch_as_an_operand() {
+    for switch in ["--wait-for-server", "--unknown", "-x"] {
+        for (device, dir) in [(switch, "example.com/tools"), ("example.com/tools", switch)] {
+            let args = [device, dir, "-o", "foreground"].map(osstr);
+            assert_eq!(
+                parse_mount_gran(&args).map(|_| ()).unwrap_err(),
+                "mount.gran: the device and directory must not start with a dash",
+                "{args:?}",
+            );
+        }
+    }
+}
+
+/// Mount help and the operating guide describe prefetch and boot waits.
+#[test]
+fn mount_wait_for_server_help_and_guide_explain_boot_waiting() {
+    assert!(MOUNT_HELP.contains("--wait-for-server skips manifest prefetch"));
+    assert!(
+        MOUNT_HELP.contains("For other read-only mounts, use these temporary opt-outs (#246):")
+    );
+    let cli = include_str!("../../../../docs/cli.md");
+    assert!(cli.contains(
+        "gran mount --systemd-instance --allow-other --wait-for-server -- example.com-tools"
+    ));
+    let guide = include_str!("../../../../docs/operating-a-mount.md");
+    assert!(guide.contains("Mounts with `--wait-for-server` skip manifest prefetch"));
+    let boot = guide.split_once("## Mount at boot").unwrap().1;
+    for text in [
+        "--wait-for-server",
+        "300 seconds",
+        "request time",
+        "#change-a-card",
+    ] {
+        assert!(boot.contains(text), "{text}");
+    }
+}
+
 /// The startup receipt reports the effective limit using the writer's counters.
 #[test]
 fn mount_reports_indexed_usage_and_limit() {
@@ -2345,7 +2451,7 @@ fn mount_preflight_error_display_names_every_condition() {
 fn mount_preflight_refuses_a_missing_mountpoint() {
     let dir = MountScratchDir::new();
     let missing = dir.0.join("nope");
-    let err = mount_preflight(&missing, false, || None, None)
+    let err = mount_preflight(&missing, false, || None, None, false)
         .expect_err("a missing path must be refused");
     assert!(matches!(err, MountPreflightError::NotFound(p) if p == missing));
 }
@@ -2355,8 +2461,8 @@ fn mount_preflight_refuses_a_plain_file() {
     let dir = MountScratchDir::new();
     let file = dir.0.join("plain");
     std::fs::write(&file, b"x").unwrap_or_else(|e| panic!("{e}"));
-    let err =
-        mount_preflight(&file, false, || None, None).expect_err("a non-directory must be refused");
+    let err = mount_preflight(&file, false, || None, None, false)
+        .expect_err("a non-directory must be refused");
     assert!(matches!(err, MountPreflightError::NotADirectory(p) if p == file));
 }
 
@@ -2369,8 +2475,8 @@ fn mount_preflight_refuses_a_symlinked_mountpoint() {
     std::os::unix::fs::symlink(&target, &link).unwrap_or_else(|e| panic!("{e}"));
     for suffix in ["", "/", "/."] {
         let spelled = PathBuf::from(format!("{}{suffix}", link.display()));
-        let err =
-            mount_preflight(&spelled, false, || None, None).expect_err("a symlink must be refused");
+        let err = mount_preflight(&spelled, false, || None, None, false)
+            .expect_err("a symlink must be refused");
         assert!(
             matches!(err, MountPreflightError::Symlink(p) if p == spelled),
             "symlink spelling {spelled:?} must have its own refusal"
@@ -2382,7 +2488,7 @@ fn mount_preflight_refuses_a_symlinked_mountpoint() {
 fn mount_preflight_names_the_platform_when_the_mount_check_is_unsupported() {
     // An existing directory lets preflight reach the platform-specific mount check.
     let dir = MountScratchDir::new();
-    let err = mount_preflight(&dir.0, false, || None, None);
+    let err = mount_preflight(&dir.0, false, || None, None, false);
     if cfg!(target_os = "linux") {
         // Linux implements the mount check, so it cannot report this refusal.
         return;
@@ -7063,7 +7169,10 @@ mod daemon_linux;
 #[cfg(target_os = "linux")]
 pub(crate) use daemon_linux::mount_answer;
 #[cfg(target_os = "linux")]
-pub(super) use daemon_linux::{before_last_look, before_mount_record, on_control_break};
+pub(super) use daemon_linux::{
+    before_last_look, before_mount_record, note_startup_stop_queued, on_control_break,
+    wait_at_startup_barrier,
+};
 
 /// Builds a command that runs this test binary with the signal state that the
 /// four words of `signal_state.py` name.
@@ -9290,6 +9399,207 @@ fn mount_by_name_selects_mountpoint_and_keeps_connection_details_out_of_retry() 
     }
 }
 
+/// Manual waiting preflight names the selected target in its missing-directory advice.
+#[test]
+fn mount_by_name_wait_preflights_the_resolved_mountpoint() {
+    let scratch = MountScratchDir::new();
+    let (cards, _) = install_mount_card(&scratch.0, "example.com/tools", |_| {});
+    let parent = std::fs::canonicalize(&scratch.0).unwrap();
+    let link = scratch.0.join("link");
+    std::os::unix::fs::symlink(&parent, &link).unwrap();
+    let mut words = vec![
+        osstr("example.com/tools"),
+        link.join("missing").into(),
+        osstr("--wait-for-server"),
+    ];
+    if cfg!(feature = "conformance-breakage") {
+        words.extend(["--breakage", "truncate-read"].map(osstr));
+    }
+    let args = parse_mount(&words).unwrap();
+    let messages = RefCell::new(Vec::new());
+    let result = mount_attempt(
+        &args,
+        &process_credentials(),
+        &cards,
+        &boot::Places::system(),
+        |_| None,
+        &mut std::io::sink(),
+        &|message| messages.borrow_mut().push(message.to_string()),
+    );
+    let target = parent.join("missing");
+    assert!(
+        matches!(&result, Err(MountRefusal::Preflight(MountPreflightError::NotFound(path))) if path == &target),
+        "{result:?}"
+    );
+    assert!(messages.into_inner().join("\n").contains(&format!(
+        "Run `mkdir -p -- {}`",
+        shell_word(target.as_os_str()).unwrap()
+    )));
+}
+
+/// The overlap check yields the resolved spelling, including a missing cache suffix.
+#[test]
+fn mount_by_name_wait_selects_the_resolved_cache() {
+    let scratch = MountScratchDir::new();
+    let base = std::fs::canonicalize(&scratch.0).unwrap();
+    let target = base.join("docs");
+    std::fs::create_dir(&target).unwrap();
+    #[cfg(not(target_os = "linux"))]
+    let _unmounted = UnmountedFixture::new(&target);
+    let alias = base.join("cache-parent");
+    std::os::unix::fs::symlink(&base, &alias).unwrap();
+    let selected = mount_preflight(
+        &target,
+        false,
+        || Some(Cow::Owned(alias.join("missing/cache"))),
+        None,
+        true,
+    )
+    .unwrap();
+    assert_eq!(selected, Some(base.join("missing/cache")));
+}
+
+/// A second look refuses files that arrived after admission.
+#[test]
+fn mount_by_name_wait_refuses_new_mountpoint_contents() {
+    let scratch = MountScratchDir::new();
+    let target = std::fs::canonicalize(&scratch.0).unwrap();
+    check_startup_mountpoint(&target, false).unwrap();
+    std::fs::write(target.join("notes"), b"keep visible").unwrap();
+    assert!(matches!(
+        check_startup_mountpoint(&target, false),
+        Err(MountPreflightError::NotEmpty(path)) if path == target
+    ));
+    check_startup_mountpoint(&target, true).unwrap();
+}
+
+/// Advice skips the selected mountpoint even if its directory has disappeared.
+#[test]
+fn mount_by_name_wait_cache_advice_skips_the_mountpoint() {
+    let scratch = MountScratchDir::new();
+    let base = std::fs::canonicalize(&scratch.0).unwrap();
+    let (cards, _) = install_mount_card(&base, "example.com/tools", |_| {});
+    let target = base.join("cache.2");
+    let args = parse_mount(&[
+        osstr("example.com/tools"),
+        target.clone().into(),
+        osstr("--wait-for-server"),
+        osstr("--seq"),
+        osstr("1"),
+    ])
+    .unwrap();
+    let (_, connection) = configured_mount(
+        OsStr::new("example.com/tools"),
+        Some(&target),
+        0,
+        &cards,
+        &|message| panic!("{message}"),
+    )
+    .unwrap();
+    let lines = RefCell::new(Vec::new());
+    report_read_only_mount_open_error(
+        &MountError::DegradedCacheRefused,
+        &args,
+        &connection,
+        &base.join("cache"),
+        true,
+        &|line| lines.borrow_mut().push(line.to_string()),
+    );
+    let lines = lines.into_inner().join("\n");
+    let next = shell_word(base.join("cache.3").as_os_str()).unwrap();
+    assert!(lines.contains(&format!("--cache-dir {next}")), "{lines}");
+}
+
+/// A second look refuses when the selected path itself has changed meaning.
+#[test]
+fn mount_by_name_wait_refuses_a_redirected_selected_path() {
+    let scratch = MountScratchDir::new();
+    let base = std::fs::canonicalize(&scratch.0).unwrap();
+    let parent = base.join("selected");
+    let mountpoint = parent.join("docs");
+    let other = base.join("other");
+    std::fs::create_dir_all(&mountpoint).unwrap();
+    std::fs::create_dir_all(other.join("docs")).unwrap();
+    check_startup_mountpoint(&mountpoint, false).unwrap();
+
+    std::fs::remove_dir(&mountpoint).unwrap();
+    std::fs::remove_dir(&parent).unwrap();
+    std::os::unix::fs::symlink(&other, &parent).unwrap();
+    let error = check_startup_mountpoint(&mountpoint, false).expect_err("the mountpoint moved");
+    assert_eq!(
+        error.to_string(),
+        format!(
+            "{}: the mountpoint now leads elsewhere",
+            mountpoint.display()
+        )
+    );
+}
+
+/// Initial path resolution reports mount refusals and gives the missing-directory remedy.
+#[test]
+fn mount_by_name_wait_reports_mountpoint_resolution_errors() {
+    let scratch = MountScratchDir::new();
+    let (cards, _) = install_mount_card(&scratch.0, "example.com/tools", |_| {});
+    let missing = scratch.0.join("missing parent/docs");
+    let dangling = scratch.0.join("dangling parent");
+    std::os::unix::fs::symlink(scratch.0.join("missing parent"), &dangling).unwrap();
+    let through_link = dangling.join("docs");
+    let paths = [
+        missing.clone(),
+        PathBuf::from("/"),
+        scratch.0.join(".."),
+        through_link.clone(),
+    ];
+    let reports: Vec<_> = paths
+        .into_iter()
+        .map(|path| {
+            let mut words = vec![
+                osstr("example.com/tools"),
+                path.into(),
+                osstr("--wait-for-server"),
+            ];
+            if cfg!(feature = "conformance-breakage") {
+                words.extend(["--breakage", "truncate-read"].map(osstr));
+            }
+            let args = parse_mount(&words).unwrap();
+            let messages = RefCell::new(Vec::new());
+            let result = mount_attempt(
+                &args,
+                &process_credentials(),
+                &cards,
+                &boot::Places::system(),
+                |_| None,
+                &mut std::io::sink(),
+                &|message| messages.borrow_mut().push(message.to_string()),
+            );
+            assert!(
+                matches!(result, Err(MountRefusal::Preflight(_))),
+                "{result:?}"
+            );
+            messages.into_inner().join("\n")
+        })
+        .collect();
+    let invalid = "cannot mount at a filesystem root or a path ending in `..`";
+    assert_eq!(
+        reports,
+        [
+            format!(
+                "gran mount: {}: no such directory. Run `mkdir -p -- {}`",
+                missing.display(),
+                shell_word(missing.as_os_str()).unwrap()
+            ),
+            format!("gran mount: /: {invalid}"),
+            format!("gran mount: {}: {invalid}", scratch.0.join("..").display()),
+            format!(
+                "gran mount: {}: could not resolve the mountpoint's parent {} ({})",
+                through_link.display(),
+                dangling.display(),
+                std::fs::canonicalize(&dangling).unwrap_err(),
+            ),
+        ]
+    );
+}
+
 /// Preflight refuses overlapping and unresolvable default caches before creation.
 #[test]
 fn mount_by_name_refuses_default_cache_overlap_before_creation() {
@@ -9473,6 +9783,132 @@ fn mount_by_name_keeps_the_chosen_sequence_when_its_cache_is_busy() {
     }
 }
 
+/// The pasted busy-cache retry preserves a dash mountpoint and replaces the cache.
+#[test]
+fn mount_by_name_busy_cache_retry_round_trips_dash_mountpoint() {
+    let scratch = MountScratchDir::new();
+    let (cards, _) = install_mount_card(&scratch.0, "example.com/tools", |_| {});
+    let mountpoint = Path::new("--target with 'quote'");
+    let cache = scratch.0.join("used cache");
+    std::fs::create_dir(&cache).unwrap();
+    let mut words = vec![osstr("--cache-dir"), cache.clone().into()];
+    words.extend(["--seq", "42", "--", "example.com/tools"].map(osstr));
+    words.push(mountpoint.as_os_str().to_owned());
+    let args = parse_mount(&words).unwrap();
+    let (_, connection) = configured_mount(
+        OsStr::new("example.com/tools"),
+        Some(mountpoint),
+        1234,
+        &cards,
+        &|message| panic!("{message}"),
+    )
+    .unwrap();
+    let report = RefCell::new(Vec::new());
+    report_read_only_mount_open_error(
+        &MountError::DegradedCacheRefused,
+        &args,
+        &connection,
+        &cache,
+        true,
+        &|message| report.borrow_mut().push(message.to_string()),
+    );
+    let report = report.into_inner().join("\n");
+    let command = report
+        .split('`')
+        .nth(1)
+        .unwrap_or_else(|| panic!("{report}"));
+    let retry = crate::terminal::shell_command_args(command, "mount");
+    let parsed = parse_mount(&retry).unwrap_or_else(|error| panic!("{command}: {error}"));
+    let MountTarget::Configured {
+        name,
+        mountpoint: target,
+        at_boot: false,
+    } = parsed.target
+    else {
+        panic!("expected a manual card mount");
+    };
+    assert_eq!(name, "example.com/tools");
+    assert_eq!(target.as_deref(), Some(mountpoint));
+    assert_eq!(parsed.cache_dir, Some(cache.with_file_name("used cache.2")));
+    assert_eq!(parsed.seq, Some(42));
+}
+
+/// Forced waiting mounts give a usable retry even when the mountpoint cannot be inspected.
+#[test]
+fn mount_by_name_wait_busy_cache_advice_names_the_retry() {
+    let scratch = MountScratchDir::new();
+    let (cards, _) = install_mount_card(&scratch.0, "example.com/tools", |_| {});
+    let mountpoint = std::fs::canonicalize(&scratch.0).unwrap().join("missing");
+    let cache = scratch.0.join("replacement cache");
+    let args = parse_mount(&[
+        osstr("example.com/tools"),
+        mountpoint.clone().into(),
+        osstr("--wait-for-server"),
+        osstr("--force"),
+        osstr("--seq"),
+        osstr("42"),
+    ])
+    .unwrap();
+    let (_, connection) = configured_mount(
+        OsStr::new("example.com/tools"),
+        Some(&mountpoint),
+        1234,
+        &cards,
+        &|message| panic!("{message}"),
+    )
+    .unwrap();
+    let advice = busy_cache_retry(&args, &connection, true, &cache).unwrap();
+    assert_eq!(
+        advice,
+        format!(
+            "when the mountpoint is ready, run `gran mount 'example.com/tools' {} --wait-for-server --cache-dir {} --seq 42`. It leaves out --force. Add it again if you still want it.",
+            shell_word(mountpoint.as_os_str()).unwrap(),
+            shell_word(cache.as_os_str()).unwrap(),
+        )
+    );
+}
+
+/// Busy-cache advice without a sequence tells the operator to have the mountpoint ready first.
+#[test]
+fn mount_by_name_wait_busy_cache_advice_without_seq() {
+    let scratch = MountScratchDir::new();
+    let (cards, _) = install_mount_card(&scratch.0, "example.com/tools", |_| {});
+    let mountpoint = scratch.0.join("missing");
+    let cache = scratch.0.join("missing/used");
+    let args = parse_mount(&[
+        osstr("example.com/tools"),
+        mountpoint.clone().into(),
+        osstr("--wait-for-server"),
+        osstr("--force"),
+    ])
+    .unwrap();
+    let (_, connection) = configured_mount(
+        OsStr::new("example.com/tools"),
+        Some(&mountpoint),
+        1234,
+        &cards,
+        &|message| panic!("{message}"),
+    )
+    .unwrap();
+    let messages = RefCell::new(Vec::new());
+    report_read_only_mount_open_error(
+        &MountError::DegradedCacheRefused,
+        &args,
+        &connection,
+        &cache,
+        true,
+        &|message| messages.borrow_mut().push(message.to_string()),
+    );
+    let messages = messages.into_inner();
+    let [_, next] = messages.as_slice() else {
+        panic!("{messages:?}");
+    };
+    assert_eq!(
+        next,
+        "gran mount: when the mountpoint is ready, repeat your command with another --cache-dir and --seq, followed by the sequence from a trusted release record."
+    );
+}
+
 #[test]
 fn mount_by_name_selects_the_default_cache_of_root_or_the_user() {
     assert_eq!(
@@ -9532,7 +9968,7 @@ fn mount_by_name_prepares_its_default_cache_or_names_the_next_command() {
     let scratch = MountScratchDir::new();
     let name = granary_client::ConfiguredVolume::parse(b"example.com/tools").unwrap();
     let report = RefCell::new(String::new());
-    let refused = configured_cache(None, 1234, &|message| {
+    let refused = configured_cache(None, None, 1234, &|message| {
         *report.borrow_mut() = message.to_string();
     });
     assert!(matches!(refused, Err(MountRefusal::ConfiguredCache)));
@@ -9547,15 +9983,26 @@ fn mount_by_name_prepares_its_default_cache_or_names_the_next_command() {
         scratch.0.clone(),
         PathBuf::from(".cache/granary").join(name.to_string()),
     );
-    let cache = configured_cache(Some(&location), euid, &|message| panic!("{message}")).unwrap();
-    assert_eq!(cache, scratch.0.join(".cache/granary/example.com/tools"));
-    assert!(cache.is_dir());
+    let parent = scratch.0.join(".cache");
+    let cache = scratch.0.join(".cache/granary/example.com/tools");
+    let selected = resolve_startup_cache(&cache).unwrap();
+    for (selection, expected) in [(Some(selected.as_path()), &selected), (None, &cache)] {
+        let prepared = configured_cache(Some(&location), selection, euid, &|message| {
+            panic!("{message}")
+        })
+        .unwrap();
+        assert_eq!(&prepared, expected);
+        assert!(prepared.is_dir());
+        if selection.is_some() {
+            // Exercise fresh directory creation in both modes.
+            std::fs::remove_dir_all(&parent).unwrap();
+        }
+    }
 
     // The refusal names the directory above the cache that is wrong.
-    let parent = scratch.0.join(".cache");
-    let refusal = || {
+    let refusal = |selection| {
         let report = RefCell::new(String::new());
-        let refused = configured_cache(Some(&location), euid, &|message| {
+        let refused = configured_cache(Some(&location), selection, euid, &|message| {
             *report.borrow_mut() = message.to_string();
         });
         assert!(matches!(refused, Err(MountRefusal::ConfiguredCache)));
@@ -9571,12 +10018,107 @@ fn mount_by_name_prepares_its_default_cache_or_names_the_next_command() {
     };
     std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o775)).unwrap();
     assert_eq!(
-        refusal(),
+        refusal(None),
         expected("permissions 775 grant unsafe access to group or other")
     );
     std::fs::rename(&parent, scratch.0.join("larger-disk")).unwrap();
     std::os::unix::fs::symlink("larger-disk", &parent).unwrap();
-    assert_eq!(refusal(), expected("a symbolic link is not accepted"));
+    let selected = resolve_startup_cache(&cache).unwrap();
+    let ordinary = refusal(None);
+    assert_eq!(ordinary, expected("a symbolic link is not accepted"));
+    assert_eq!(refusal(Some(&selected)), ordinary);
+    std::fs::remove_dir_all(scratch.0.join("larger-disk")).unwrap();
+    assert_eq!(refusal(Some(&selected)), ordinary);
+}
+
+/// A missing base component cannot be skipped even if followed by `..`.
+#[test]
+fn mount_by_name_wait_refuses_a_missing_default_cache_base_component() {
+    let scratch = MountScratchDir::new();
+    let home = scratch.0.join("home");
+    let detour = scratch.0.join("detour");
+    for path in [&home, &detour] {
+        std::fs::create_dir(path).unwrap();
+    }
+    let location = (detour.join("../home"), PathBuf::from(".cache/granary"));
+    let selected = resolve_startup_cache(&location.0.join(&location.1)).unwrap();
+    std::fs::remove_dir(detour).unwrap();
+    let euid = process_credentials().euid;
+    let refusal = |selected| {
+        let message = RefCell::new(String::new());
+        let result = configured_cache(Some(&location), selected, euid, &|line| {
+            *message.borrow_mut() = line.to_string();
+        });
+        assert!(
+            matches!(result, Err(MountRefusal::ConfiguredCache)),
+            "{result:?}"
+        );
+        message.into_inner()
+    };
+    let ordinary = refusal(None);
+    assert!(ordinary.contains("No such file or directory"), "{ordinary}");
+    assert_eq!(refusal(Some(&selected)), ordinary);
+    assert!(std::fs::read_dir(home).unwrap().next().is_none());
+}
+
+/// A retry rejects a now-public default cache with the same refusal as preparation.
+#[test]
+fn mount_by_name_wait_rechecks_default_cache_permissions() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let scratch = MountScratchDir::new();
+    let location = (
+        std::fs::canonicalize(&scratch.0).unwrap(),
+        PathBuf::from("cache"),
+    );
+    let euid = process_credentials().euid;
+    let cache = configured_cache(Some(&location), None, euid, &|line| panic!("{line}")).unwrap();
+    std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let message = RefCell::new(String::new());
+    let report = |line: std::fmt::Arguments<'_>| *message.borrow_mut() = line.to_string();
+    // A user-selected cache follows the explicit cache rules.
+    check_startup_cache(&cache, None, euid, &report).unwrap();
+    assert!(matches!(
+        configured_cache(Some(&location), None, euid, &report),
+        Err(MountRefusal::ConfiguredCache)
+    ));
+    let ordinary = message.take();
+    let result = check_startup_cache(&cache, Some(&location), euid, &report);
+    assert!(
+        matches!(result, Err(MountRefusal::ConfiguredCache)),
+        "{result:?}"
+    );
+    assert_eq!(message.into_inner(), ordinary);
+}
+
+/// Refuses a default base redirected after selection before creating directories.
+#[test]
+fn mount_by_name_wait_refuses_redirected_default_cache_base() {
+    let scratch = MountScratchDir::new();
+    let base = scratch.0.join("home");
+    let other = scratch.0.join("other-home");
+    std::fs::create_dir(&base).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    let location = (base, PathBuf::from(".cache/granary/example.com/tools"));
+    let selected = resolve_startup_cache(&location.0.join(&location.1)).unwrap();
+    std::fs::remove_dir(&location.0).unwrap();
+    std::os::unix::fs::symlink(&other, &location.0).unwrap();
+
+    let report = RefCell::new(String::new());
+    let result = configured_cache(
+        Some(&location),
+        Some(&selected),
+        process_credentials().euid,
+        &|message| *report.borrow_mut() = message.to_string(),
+    );
+    assert!(matches!(result, Err(MountRefusal::ConfiguredCache)));
+    let expected = format!(
+        "{}: the default cache directory now leads elsewhere",
+        selected.display()
+    );
+    let report = report.into_inner();
+    assert!(report.contains(&expected), "{report}");
+    assert!(std::fs::read_dir(other).unwrap().next().is_none());
 }
 
 /// A cache that is in use or belongs to another card is named with the next
@@ -9689,7 +10231,7 @@ fn mount_at_boot_names_the_next_step_for_its_cache() {
         (Some(7), "repeat your command."),
     ] {
         assert_eq!(
-            boot_cache_refusal(&mismatch, name, seq, &card, &cache),
+            boot_cache_refusal(&mismatch, name, seq, &card, &cache, &scratch.0),
             Some((
                 format!("{}: {cause}", cache.display()),
                 format!(
@@ -9704,7 +10246,14 @@ fn mount_at_boot_names_the_next_step_for_its_cache() {
         );
     }
     assert_eq!(
-        boot_cache_refusal(&MountError::DegradedCacheRefused, name, None, &card, &cache),
+        boot_cache_refusal(
+            &MountError::DegradedCacheRefused,
+            name,
+            None,
+            &card,
+            &cache,
+            &scratch.0
+        ),
         Some((
             format!(
                 "{}: another process is using this cache. You can use it again after that \
@@ -9718,7 +10267,14 @@ fn mount_at_boot_names_the_next_step_for_its_cache() {
         ))
     );
     assert_eq!(
-        boot_cache_refusal(&MountError::NoTrustMode, name, None, &card, &cache),
+        boot_cache_refusal(
+            &MountError::NoTrustMode,
+            name,
+            None,
+            &card,
+            &cache,
+            &scratch.0
+        ),
         None
     );
 

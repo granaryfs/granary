@@ -722,13 +722,8 @@ async fn an_elapsed_want_neither_repolls_nor_touches_the_window() {
     // `window` and "did not move" cannot be told apart from
     // "grew, capped". From the floor, an Elapsed that wrongly
     // earned the answer's +1 is visible.
-    let mut fetch_state = FetchState {
-        window: Arc::new(AtomicUsize::new(WINDOW_FLOOR)),
-        codec: GrainCodec::new().unwrap_or_else(|e| panic!("{e}")),
-        counters: ReadPathCounters::default(),
-        metrics: None,
-        phase: crate::CachePhase::Startup,
-    };
+    let mut fetch_state = FetchState::new().unwrap();
+    fetch_state.window.store(WINDOW_FLOOR, Ordering::Relaxed);
     let mut fetcher = Fetcher::new(&seam, &mut fetch_state);
     let window_before = fetcher.state.window();
     let results = fetcher
@@ -780,13 +775,8 @@ async fn a_shed_at_the_floor_recovers_by_one() {
     seam.seed_bin(digest, frame);
     seam.shed(1);
 
-    let mut fetch_state = FetchState {
-        window: Arc::new(AtomicUsize::new(WINDOW_FLOOR)),
-        codec: GrainCodec::new().unwrap_or_else(|e| panic!("{e}")),
-        counters: ReadPathCounters::default(),
-        metrics: None,
-        phase: crate::CachePhase::Startup,
-    };
+    let mut fetch_state = FetchState::new().unwrap();
+    fetch_state.window.store(WINDOW_FLOOR, Ordering::Relaxed);
     let mut fetcher = Fetcher::new(&seam, &mut fetch_state);
     let results = fetcher
         .fetch(

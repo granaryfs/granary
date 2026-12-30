@@ -16,7 +16,7 @@ use std::sync::{
     reason = "the interface suite uses the command runners from shared test support"
 )]
 mod support;
-use support::{Home, gran_command, run, stdout};
+use support::{Home, assert_refusal, gran_command, run, stdout};
 
 #[cfg(not(feature = "conformance-breakage"))]
 use granary_client::mount_test_fixture::mount_gran_argv;
@@ -130,6 +130,52 @@ fn mount_help_explains_the_helper_foreground_requirement() {
         help.contains("including when it reads an fstab entry"),
         "{help}"
     );
+}
+
+/// Both unsupported mount forms exit with a usage error that names mount help.
+#[test]
+fn mount_wait_for_server_refusal_ends_with_the_next_command() {
+    const REFUSAL: &str =
+        "gran mount: --wait-for-server is only for read-only card mounts, so run gran help mount";
+    let pin = "sha256/q6urq6urq6urq6urq6urq6urq6urq6urq6urq6urq6s=";
+    let mut args = vec![
+        "mount",
+        "vol",
+        "/mnt",
+        "--endpoint",
+        "https://127.0.0.1:9",
+        "--pin",
+        pin,
+        "--trust-server",
+        "--cache-dir",
+        "/var/cache/tools",
+        "--wait-for-server",
+    ];
+    assert_refusal(&run(&args), 2, REFUSAL);
+    args.extend(["--writable", "--key-seed", "private-operand-sentinel"]);
+    let output = run(&args);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    let mut lines = stderr.lines();
+    // The diagnostic writer can flush the writable event before or after the refusal.
+    let first = lines.next();
+    let event = if first == Some(REFUSAL) {
+        lines.next()
+    } else {
+        assert_eq!(lines.next(), Some(REFUSAL), "{stderr}");
+        first
+    };
+    assert!(
+        event.is_some_and(|line| {
+            line.starts_with(" ERROR op{op=\"cor-")
+                && line.trim_end().ends_with(
+                    " kind=\"session\" } granary_client::event event=\"op.failed\" kind=\"session\" class=\"refused\"",
+                )
+        }),
+        "{stderr}",
+    );
+    assert_eq!(lines.next(), None, "{stderr}");
+    assert!(!stderr.contains("private-operand-sentinel"), "{stderr}");
 }
 
 /// A wrong volume name is a usage error, found after the options are parsed.
@@ -256,6 +302,29 @@ fn gran_mount_honors_no_manifest_prefetch() {
 #[test]
 fn mount_gran_argv0_dispatches_by_default() {
     assert_mount_gran_reaches_preflight(&[], 0);
+}
+
+/// A switch in either helper operand gives a usage error with the order of the operands.
+#[test]
+fn mount_gran_operand_refusal_ends_with_the_usage() {
+    for operands in [
+        ["--wait-for-server", "example.com/tools"],
+        ["example.com/tools", "-x"],
+    ] {
+        let output = Home::new()
+            .command()
+            .arg0("mount.gran")
+            .args(operands)
+            .args(["-o", "foreground"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{stderr}");
+        assert_eq!(
+            stderr.trim_end(),
+            "mount.gran: the device and directory must not start with a dash; usage: mount.gran <device> <dir> [-o options]",
+        );
+    }
 }
 
 /// The helper requires an explicit foreground option before opening the cache or sending requests.
@@ -440,26 +509,26 @@ fn assert_mount_walk(entry: MountEntry<'_>, expected_walk: &str) {
 }
 
 #[test]
-fn mount_completion_offers_and_walks_past_manifest_prefetch_opt_out() {
-    assert_eq!(
-        stdout(run(&[
-            "completion",
-            "--candidates",
-            "--no-manifest",
-            "mount"
-        ])),
-        "--no-manifest-prefetch\n"
-    );
-    assert_eq!(
-        stdout(run(&[
-            "completion",
-            "--candidates",
-            "--end",
-            "mount",
-            "--no-manifest-prefetch"
-        ])),
-        "--endpoint\n"
-    );
+fn mount_completion_offers_and_walks_past_startup_switches() {
+    for (prefix, option) in [
+        ("--no-manifest", "--no-manifest-prefetch"),
+        ("--wait-for", "--wait-for-server"),
+    ] {
+        assert_eq!(
+            stdout(run(&["completion", "--candidates", prefix, "mount"])),
+            format!("{option}\n")
+        );
+        assert_eq!(
+            stdout(run(&[
+                "completion",
+                "--candidates",
+                "--end",
+                "mount",
+                option
+            ])),
+            "--endpoint\n"
+        );
+    }
 }
 
 #[test]

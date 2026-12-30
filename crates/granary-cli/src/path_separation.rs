@@ -17,11 +17,8 @@
 //! `gran harvest` calls the first two, and `gran recover` calls
 //! `refuse_managed_paths`. `gran mount` calls `root_nests_with_mountpoint`
 //! for each configured root.
-//! `canonicalize_for_nest_check`
-//! and `refuse_if_dangling` are this module's own: no PRODUCTION caller
-//! outside it reaches either, though `tests.rs` calls
-//! `canonicalize_for_nest_check` directly, which is why it is not private to
-//! the refusal functions.
+//! Waiting mounts also resolve the base of a default cache or the path of
+//! an explicit cache before reopening the selected cache.
 //!
 //! **Reach into the crate ROOT: NONE.** Nothing here names an item
 //! defined in `main.rs`; the one in-crate dependency is the sibling
@@ -40,6 +37,16 @@ use crate::keys::public_key_path;
 
 #[cfg(test)]
 mod tests;
+
+/// Resolves an existing path.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "canonicalize is read-only path resolution for nesting and for comparing a waiting \
+              mount's cache path with the path selected by the nesting check"
+)]
+pub(crate) fn canonicalize_existing(path: &Path) -> std::io::Result<std::path::PathBuf> {
+    std::fs::canonicalize(path)
+}
 
 /// Canonicalize a path that may not exist yet (the store dir is created
 /// by `Store::open` only AFTER the nesting check passes): resolve the
@@ -82,17 +89,9 @@ mod tests;
 /// lexically instead: that would be this function inventing a
 /// resolution the kernel has not agreed to, on exactly the input
 /// class it is here to distrust.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "canonicalize is a READ-ONLY path resolution used only to compare two paths for \
-              nesting before anything is created — this recursive helper exists specifically \
-              because canonicalize refuses a not-yet-existing path, walking up to the nearest \
-              existing ancestor (and re-checking every candidate it builds along the way, in \
-              case a `..` re-exposes one that exists after all) instead of writing anything"
-)]
-fn canonicalize_for_nest_check(path: &Path) -> std::io::Result<std::path::PathBuf> {
+pub(crate) fn canonicalize_for_nest_check(path: &Path) -> std::io::Result<std::path::PathBuf> {
     use std::path::Component;
-    match std::fs::canonicalize(path) {
+    match canonicalize_existing(path) {
         Ok(p) => Ok(p),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && path != Path::new(".") => {
             let mut comps = path.components();
@@ -118,7 +117,7 @@ fn canonicalize_for_nest_check(path: &Path) -> std::io::Result<std::path::PathBu
             // that still does not exist keeps its lexical form, but
             // ONLY once `refuse_if_dangling` has ruled out the other
             // reason canonicalize says NotFound.
-            match std::fs::canonicalize(&candidate) {
+            match canonicalize_existing(&candidate) {
                 Ok(resolved) => Ok(resolved),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     refuse_if_dangling(&candidate)?;
@@ -291,12 +290,15 @@ pub(crate) fn refuse_cache_dir_nesting(
     Ok(())
 }
 
-/// Compare the resolved names of a cache or store root and the canonical mountpoint for nesting.
+/// Resolves a cache or store root and reports whether it nests with the canonical mountpoint.
 /// Opening cache or store files through the mount could make the sole FUSE worker wait on itself.
 ///
 /// # Errors
 /// Returns the resolution error if the root cannot be compared.
-pub(crate) fn root_nests_with_mountpoint(root: &Path, mountpoint: &Path) -> std::io::Result<bool> {
+pub(crate) fn root_nests_with_mountpoint(
+    root: &Path,
+    mountpoint: &Path,
+) -> std::io::Result<(bool, std::path::PathBuf)> {
     // Reject an empty operand before the missing-suffix walk can treat it as ".".
     if root.as_os_str().is_empty() {
         return Err(std::io::Error::new(
@@ -306,7 +308,7 @@ pub(crate) fn root_nests_with_mountpoint(root: &Path, mountpoint: &Path) -> std:
     }
     // Keep a terminal `/.` so canonicalization requires a directory there.
     let root = canonicalize_for_nest_check(root)?;
-    Ok(paths_nest(&root, mountpoint))
+    Ok((paths_nest(&root, mountpoint), root))
 }
 
 /// A `--key-seed` nested with the source, the STORE or the `--cache-dir`

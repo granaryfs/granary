@@ -294,7 +294,7 @@ order, with its escaped instance name:
 
 ```sh
 gran prepare-mount --systemd-instance -- example.com-tools
-gran mount --systemd-instance --allow-other -- example.com-tools
+gran mount --systemd-instance --allow-other --wait-for-server -- example.com-tools
 ```
 
 Without `--systemd-instance`, `gran prepare-mount` takes the ordinary name, such as

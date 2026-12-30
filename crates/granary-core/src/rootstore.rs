@@ -328,14 +328,9 @@ pub enum RootStoreError {
     /// Deliberately typed rather than folded into [`Self::Backend`]'s
     /// free-text bucket, the same reason [`Self::Unavailable`] is: a
     /// caller's retry policy needs to know a cut wedged peer from
-    /// anything the backend actually SAID. Never-retry holds BY
-    /// CONSTRUCTION, not by any classifier: the variant is built
-    /// outside the transport retry layer, after the whole call — both
-    /// wire attempts included — was dropped, so no classifier ever
-    /// sees it and nothing loops on it. Retrying a call that already
-    /// ran out its own clock would spend a second deadline on the same
-    /// wedge rather than surface it; a caller adding a retry loop over
-    /// this variant would be re-introducing exactly that.
+    /// anything the backend actually said. The adapter constructs this after
+    /// the whole call, including its wire retry, has been dropped. Read-only
+    /// startup may wait before opening a fresh session after this failure.
     Elapsed {
         /// The seam that was cut, in the same words a caller's own seam
         /// labels already use (`"PUT bin"`, `"GET meta"`, …) — never a

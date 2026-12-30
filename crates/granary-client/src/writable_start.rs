@@ -2641,6 +2641,7 @@ fn open_base_session<R: WritableAuthority>(
             sharing: input.options,
             manifest_prefetch: false,
             existing_cache_only: false,
+            retryable_startup: false,
         },
         sink,
     )

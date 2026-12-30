@@ -42,6 +42,11 @@ pub use boundary::{
 };
 pub(crate) use boundary::{PathSlot, current_operation_id, current_operation_span};
 
+tokio::task_local! {
+    /// Suppresses routine wire resends and walk rounds during a retryable mount open.
+    pub(crate) static QUIET_MOUNT_OPEN: ();
+}
+
 /// The numeric fields common to the mount's startup and teardown diagnostics.
 #[derive(Debug)]
 pub(crate) struct MountFetchCounters {

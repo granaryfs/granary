@@ -351,6 +351,7 @@ fn daemon_linux_support_bundle_verb_publishes_live_archive() {
         forced.force,
         || Some(Cow::Borrowed(cache.as_path())),
         None,
+        false,
     )
     .unwrap();
     let output_parent = scratch.0.join("output");
@@ -889,18 +890,32 @@ impl Drop for ControlFiles {
 /// so that a test can act on a daemon that has made its mount and has not saved
 /// the record yet.
 pub(in crate::attach) fn before_mount_record() {
-    let Some(reached) = std::env::var_os(RECORD_BARRIER).map(PathBuf::from) else {
-        return;
+    wait_at_startup_barrier(RECORD_BARRIER);
+}
+
+/// Parks the test daemon at a startup boundary until the parent releases it.
+pub(in crate::attach) fn wait_at_startup_barrier(variable: &str) -> bool {
+    let Some(reached) = std::env::var_os(variable).map(PathBuf::from) else {
+        return false;
     };
     std::fs::write(&reached, b"").unwrap();
     while !reached.with_extension("go").try_exists().unwrap() {
         pause(std::time::Duration::from_millis(5));
+    }
+    true
+}
+
+/// Marks the attachment barrier after the stop reaches the coordinator's queue.
+pub(in crate::attach) fn note_startup_stop_queued() {
+    if let Some(barrier) = std::env::var_os("GRANARY_TEST_STARTUP_ATTACHMENT") {
+        std::fs::write(Path::new(&barrier).with_extension("stop"), b"").unwrap();
     }
 }
 
 /// Mounts something at the path that the environment names, so that a mount
 /// can appear between the checks and the attachment.
 pub(in crate::attach) fn before_last_look() {
+    wait_at_startup_barrier("GRANARY_TEST_STARTUP_LAST_LOOK");
     if let Some(target) = std::env::var_os(LATE_MOUNT) {
         mount_tmpfs("other", Path::new(&target));
     }
@@ -1856,6 +1871,17 @@ impl Daemon {
         )
     }
 
+    /// Arms the process's stop signals, with the helper limit from `HELPER_TIMEOUT` if set.
+    fn arm_real_signals(tx: std::sync::mpsc::Sender<Exit>) -> std::io::Result<()> {
+        match std::env::var("HELPER_TIMEOUT") {
+            Ok(seconds) => stop_signals::arm_with_helper_timeout(
+                std::time::Duration::from_secs(seconds.parse().unwrap()),
+                tx,
+            ),
+            Err(_) => stop_signals::arm(tx),
+        }
+    }
+
     /// Runs the shared serving body and waits for the fixture's readiness.
     fn start_body<B, K>(
         mountpoint: PathBuf,
@@ -1912,18 +1938,15 @@ impl Daemon {
                     owner,
                     mode: setup.mode,
                     status: test_status(setup.facts),
+                    arm_at_attachment: false,
+                    force: false,
                 },
                 move |tx| {
                     let _ = give.send(tx.clone());
-                    if !real_signals {
-                        return Ok(());
-                    }
-                    match std::env::var("HELPER_TIMEOUT") {
-                        Ok(seconds) => stop_signals::arm_with_helper_timeout(
-                            std::time::Duration::from_secs(seconds.parse().unwrap()),
-                            tx,
-                        ),
-                        Err(_) => stop_signals::arm(tx),
+                    if real_signals {
+                        Self::arm_real_signals(tx)
+                    } else {
+                        Ok(())
                     }
                 },
                 #[cfg(feature = "conformance-breakage")]
@@ -3058,7 +3081,7 @@ fn daemon_linux_closing_handles_before_a_signal_never_exits_one() {
     assert_eq!(outcomes, vec![MountOutcome::Clean; 20]);
 }
 
-/// Runs the regular mount startup with the card tree owned by root.
+/// Runs regular mount startup with a root-owned card tree and an optional home for the default cache.
 #[cfg(not(feature = "conformance-breakage"))]
 #[test]
 #[ignore = "child of the tests that mount by name"]
@@ -3066,6 +3089,7 @@ fn daemon_linux_mount_by_name_child() {
     stop_signals::watch().unwrap();
     gran_status::start_helper_later();
     let base = PathBuf::from(std::env::var_os("GRANARY_TEST_CONFIGURED_ROOT").unwrap());
+    let default_home = std::env::var_os("GRANARY_TEST_CONFIGURED_HOME");
     let args = if let Some(path) = std::env::var_os("GRANARY_TEST_CONFIGURED_ARGV") {
         let raw = std::fs::read(path).unwrap();
         let operands = raw
@@ -3078,18 +3102,21 @@ fn daemon_linux_mount_by_name_child() {
     } else {
         let pair = std::env::var_os("GRANARY_TEST_CONFIGURED_NAME").unwrap();
         let mountpoint = std::env::var_os("GRANARY_TEST_CONFIGURED_TARGET").unwrap();
-        let cache = base.join("cache").join(&pair);
         let mut args = vec![
-            pair,
+            pair.clone(),
             mountpoint,
-            osstr("--cache-dir"),
-            cache.into(),
             osstr("--seq"),
             std::env::var_os("GRANARY_TEST_CONFIGURED_SEQ").unwrap(),
         ];
+        if default_home.is_none() {
+            args.extend([osstr("--cache-dir"), base.join("cache").join(pair).into()]);
+        }
         // fusermount refuses it to other users unless the machine allows it.
         if process_credentials().euid == 0 {
             args.push(osstr("--allow-other"));
+        }
+        if std::env::var_os("GRANARY_TEST_CONFIGURED_WAIT_FOR_SERVER").is_some() {
+            args.push(osstr("--wait-for-server"));
         }
         parse_mount(&args).unwrap()
     };
@@ -3099,7 +3126,7 @@ fn daemon_linux_mount_by_name_child() {
             &process_credentials(),
             &granary_client::VolumeCards::new(base, 0),
             &boot::Places::system(),
-            |_| None,
+            |name| default_home.as_ref().filter(|_| name == "HOME").cloned(),
             &mut std::io::sink(),
             &crate::terminal::write_line,
         )
@@ -3225,6 +3252,17 @@ fn configured_mount_peer(
     base: &Path,
     replay: Arc<std::sync::atomic::AtomicBool>,
 ) -> http_fixture::LoopbackTls {
+    configured_mount_peer_with_status(runtime, base, replay, |_| None)
+}
+
+/// Serves real publications, with a caller-selected status for a request.
+#[cfg(not(feature = "conformance-breakage"))]
+fn configured_mount_peer_with_status(
+    runtime: &tokio::runtime::Runtime,
+    base: &Path,
+    replay: Arc<std::sync::atomic::AtomicBool>,
+    status: impl Fn(&str) -> Option<u16> + Send + Sync + 'static,
+) -> http_fixture::LoopbackTls {
     use granary_client::mount_test_fixture::{ReadRoutes, serve_read};
     use granary_store::{backend::GranaryStore, crypto::SigningKey};
     use object_store::memory::InMemory;
@@ -3256,10 +3294,12 @@ fn configured_mount_peer(
     let old = Arc::new(GranaryStore::new(live.fork()));
     assert_eq!(publish("tools", b"new tools", 1_765_000_060), 2);
     let current = Arc::new(GranaryStore::new(live.fork()));
+    let status = Arc::new(status);
     let server = http_fixture::LoopbackTls::start(runtime, move || {
         let old = Arc::clone(&old);
         let current = Arc::clone(&current);
         let replay = Arc::clone(&replay);
+        let status = Arc::clone(&status);
         move |request: hyper::Request<_>| {
             let docs = request.uri().path().starts_with("/volume/docs/");
             let server = if replay.load(Ordering::SeqCst) {
@@ -3267,7 +3307,14 @@ fn configured_mount_peer(
             } else {
                 Arc::clone(&current)
             };
+            let refusal = status(request.uri().path());
             async move {
+                if let Some(status) = refusal {
+                    return Ok(hyper::Response::builder()
+                        .status(status)
+                        .body(http_body_util::Full::default())
+                        .unwrap());
+                }
                 serve_read(
                     &server,
                     if docs { "docs" } else { "tools" },

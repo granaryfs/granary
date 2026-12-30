@@ -68,32 +68,16 @@ pub(crate) struct VisitCounter {
     pub(crate) total_visits: u64,
 }
 
-/// The round loop's instrument: cumulative counters and ONE `INFO`
-/// event per round, so the measurement reads the OBSERVED round
-/// count out of the daemon's stderr instead of restating a figure,
-/// and the same event carries the per-round hint and admission
-/// counts. Emitted AFTER promotion and BEFORE dispatch, so a round
-/// that REACHES dispatch is on the record with the counters as they
-/// stood BEFORE that round's dispatch — a terminal round fetches
-/// nothing, so on `done` those totals are complete, while a `need`
-/// round's own need, hints and admits are added after this line. A
-/// `ValidateError` outcome DOES get its `outcome=error` line,
-/// because this call precedes dispatch on all three arms. What has
-/// no terminal line is a resolve that dies OUTSIDE the emit:
-/// promotion `?`s on a budget refusal BEFORE this call, and
-/// `fetch_one_need` `?`s AFTER this round's `need` line. A round-timing harness
-/// reading the last line per resolve must therefore treat a trailing
-/// `need` as "failed or still running", never as success. The field
-/// names are what the round-timing harness matches; renaming
-/// one requires a matching harness change. So does the LEVEL. This is `INFO`
-/// deliberately: the round-timing harness reads a production daemon's stderr at
-/// `gran`'s default level, takes its first timestamp from the FIRST
-/// of these lines to derive per-round wall time, and its own
-/// self-test fixture is written with `INFO` in the line. Demoting it
-/// to `debug!` would break all three, and running the daemon at
-/// debug to see it again would perturb the wall time the round-timing harness
-/// exists to measure. Keep this event at `INFO` so the harness can
-/// read it at the default level without changing the measured workload.
+/// Records cumulative counters after promotion and before dispatch. Each
+/// round that reaches dispatch emits one `INFO` event, including validation
+/// errors. `OperatorDiagnostic::emit` suppresses these events during retryable
+/// mount startup.
+///
+/// A `done` round carries the final totals. A `need` round adds its own need,
+/// hints and admissions after the event. Promotion and fetch can fail outside
+/// the emit, so a trailing `need` means the walk failed or is still running.
+/// The round-timing harness matches the event fields and `INFO` level at
+/// the daemon's default log level.
 #[derive(Debug, Default)]
 struct RoundLog {
     round: u64,
@@ -167,6 +151,10 @@ impl RoundLog {
 /// A missing id the binmap does not map at all is not a fetch target —
 /// it is [`ResolveError::Tree`], exactly as an eagerly-fetched walk
 /// would report it.
+#[expect(
+    clippy::too_many_lines,
+    reason = "cursor resume, promotion, demand and hints share the walk's ordering and budget"
+)]
 #[cfg_attr(
     test,
     expect(
@@ -216,7 +204,9 @@ pub(super) async fn fetch_tree_structure<R: BinStore>(
     // demand and keeps a wide verified node for demand on disk, and a
     // degraded or absent cache can do neither.
     let writable_cache = cache.as_deref().is_some_and(|c| !c.is_read_only_degraded());
-    let mut frontier = (manifest_prefetch && writable_cache).then(Frontier::default);
+    let hints_allowed = fetcher.allows_structure_hints();
+    let mut frontier =
+        (hints_allowed && manifest_prefetch && writable_cache).then(Frontier::default);
     let mut log = RoundLog::default();
     loop {
         log.round = log.round.saturating_add(1);
@@ -290,11 +280,8 @@ pub(super) async fn fetch_tree_structure<R: BinStore>(
         // 2b. The instrument: this round, its outcome, and the counters as
         //     they stand BEFORE its dispatch — so the terminal round's
         //     line carries complete totals. A `need` round adds its own
-        //     need, hints and admits afterward; `done` adds none, and an
-        //     error reaching dispatch is logged before it returns.
-        //     `RoundLog` documents exits outside this emit and why the
-        //     level stays INFO: the round-timing harness reads default-level stderr,
-        //     derives timing from these lines, and pins INFO in its fixtures.
+        //     need, hints and admits afterward. See `RoundLog` for when
+        //     the event is suppressed and what the timing harness reads.
         log.emit(&outcome, pool.len(), pool_used);
         // 3. Dispatch.
         let id = match outcome {
@@ -322,6 +309,9 @@ pub(super) async fn fetch_tree_structure<R: BinStore>(
         let bytes = fetch_one_need(fetcher, demand_cache, entries, bins, budget, root, id).await?;
         nodes.insert(id, bytes);
         log.needs = log.needs.saturating_add(1);
+        if !hints_allowed {
+            continue;
+        }
         // 4. THE HINTS, the provenance the pool's eviction rule reads,
         //    and what this round's hint pass REACHED in the pool.
         //    Provenance travels with each id: `false` = reachable through
@@ -880,6 +870,9 @@ mod frontier;
 
 #[cfg(test)]
 pub(super) use tests::reservation::PEAKS;
+
+#[cfg(test)]
+pub(super) use tests::four_subdir_mount_store;
 
 #[cfg(test)]
 pub(crate) use tests::reservation::observe_manifest_walk;

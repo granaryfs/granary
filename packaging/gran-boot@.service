@@ -18,7 +18,7 @@ Description=GranaryFS volume %I
 # if that fails.
 RequiresMountsFor=/gran /var/cache/granary
 # This only sets the order for a boot that waits for the network anyway. The
-# service itself does not wait, so that it cannot hold up a boot. systemd makes
+# service waits for the server in its main process, so boot can go on. systemd makes
 # gran-%i.mount for the volume: with it here, systemd stops this service first,
 # which then removes the mount itself.
 After=network.target network-online.target nss-lookup.target gran-%i.mount
@@ -29,7 +29,7 @@ Type=simple
 # A drop-in sets these, for example Environment="GRAN_SEQ=--seq 41".
 Environment=GRAN_SEQ= GRAN_CACHE_SIZE=
 ExecStartPre=/usr/bin/gran prepare-mount --systemd-instance -- %i
-ExecStart=/usr/bin/gran mount --systemd-instance --foreground --allow-other $GRAN_SEQ $GRAN_CACHE_SIZE -- %i
+ExecStart=/usr/bin/gran mount --systemd-instance --foreground --allow-other --wait-for-server $GRAN_SEQ $GRAN_CACHE_SIZE -- %i
 # A killed gran leaves a dead mount, which the next start refuses.
 Restart=no
 # The time to stop is systemd's own, because closing the cache can take long. A
