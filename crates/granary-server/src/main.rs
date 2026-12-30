@@ -37,7 +37,8 @@
 //! code while its runtime remains alive.
 //!
 //! **Arguments select the command line, before anything of `serve`'s is
-//! read.** With no arguments the binary serves. `demo` starts its own serving
+//! read.** With no arguments the binary serves. Top-level help and version
+//! write to stdout and exit. `demo` starts its own serving
 //! runtime and exits 2 on startup failure. The local administrative commands
 //! are `enrollment` ([`run_command_line`]), `debug-grant`
 //! ([`run_debug_grant_command_line`]), `support-export`, `initialise` and `unfence`:
@@ -94,10 +95,11 @@ use granary_server::config::ENV_ALLOW_UNAUTHENTICATED_WRITES;
 use granary_server::config::shield::Shield;
 use granary_server::metrics::{MetricsMode, ObservedStore};
 use granary_server::{
-    AuthorityParts, EXIT_STARTUP_FAILED, EnrollmentReader, FileLog, GrainService, Pause,
-    PrincipalControls, VolumeConfig, WireSnapshotRequest, config, host_boot_id, race,
-    report_bounded, run_authority_host, run_command_line, run_debug_grant_command_line,
-    serve_and_exit, shutdown_trigger, worker_threads,
+    AuthorityParts, COMMAND_LINE_USAGE, EXIT_IO_FAILED, EXIT_STARTUP_FAILED, EXIT_USAGE,
+    EXIT_VERB_DONE, EnrollmentReader, FileLog, GrainService, Pause, PrincipalControls,
+    VolumeConfig, WireSnapshotRequest, config, host_boot_id, race, report_bounded,
+    run_authority_host, run_command_line, run_debug_grant_command_line, serve_and_exit,
+    shutdown_trigger, worker_threads,
 };
 use granary_store::backend::GranaryStore;
 use granary_store::crypto::TrustedKeys;
@@ -1008,13 +1010,23 @@ fn write_demo_output(text: &str) -> std::io::Result<()> {
 }
 
 /// Dispatch commands before default serving configuration or runtime setup.
-/// Support diagnostics are returned for bounded final reporting; other verbs
-/// write directly to the supplied streams.
+/// Support diagnostics are returned for bounded final reporting. Other
+/// commands write directly to the supplied streams.
 fn command_line_code(
     args: &[std::ffi::OsString],
     out: &mut dyn std::io::Write,
     err: &mut dyn std::io::Write,
 ) -> (i32, Option<String>) {
+    if let Some((word, information)) = command_line_information(args) {
+        if args.len() != 1 {
+            let _reported = write!(
+                err,
+                "{word} takes no arguments, so run granary-server {word}\n{COMMAND_LINE_USAGE}"
+            );
+            return (EXIT_USAGE, None);
+        }
+        return (write_information(information, out, err), None);
+    }
     match args.first().and_then(|arg| arg.to_str()) {
         Some("support-export") => {
             let mut diagnostic = Vec::new();
@@ -1044,6 +1056,35 @@ fn command_line_code(
             run_command_line(args, &mut OsSecureRandom::new(), out, err),
             None,
         ),
+    }
+}
+
+/// Returns the first word and its reply when it selects top-level help or version.
+fn command_line_information(args: &[std::ffi::OsString]) -> Option<(&str, &'static str)> {
+    let word = args.first()?.to_str()?;
+    let information = match word {
+        "--help" | "-h" => COMMAND_LINE_USAGE,
+        "--version" | "-V" | "version" => {
+            concat!("granary-server ", env!("CARGO_PKG_VERSION"), "\n")
+        }
+        _ => return None,
+    };
+    Some((word, information))
+}
+
+/// Writes help or version to stdout and treats an early pipe closure as success.
+fn write_information(
+    text: &str,
+    out: &mut dyn std::io::Write,
+    err: &mut dyn std::io::Write,
+) -> i32 {
+    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        Ok(()) => EXIT_VERB_DONE,
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => EXIT_VERB_DONE,
+        Err(error) => {
+            let _reported = writeln!(err, "granary-server: cannot write stdout: {error}");
+            EXIT_IO_FAILED
+        }
     }
 }
 

@@ -36,6 +36,8 @@ compatible RPM-based systems.
 The server package includes `/usr/bin/granary-server`, the service and the
 guides under `/usr/share/doc/granary-server`. For other guides linked from
 this copy, see the [GranaryFS documentation](https://github.com/granaryfs/granary/tree/main/docs).
+Run `granary-server --version` to check the installed server version and
+`granary-server --help` to list the server commands.
 Install the [client package](https://github.com/granaryfs/granary/blob/main/docs/operating-a-mount.md#install-the-client-package)
 if this machine also needs to mount or publish a volume.
 
@@ -72,7 +74,9 @@ systemctl show granary-server -p ExecMainStatus --value
 
 Status `4` means the server is fenced: go to
 [Recover the service after a fence](#recover-the-service-after-a-fence). With
-any other status, start it.
+any other status, start it. After status `3`, an authority server can refuse
+to start until the host reboots: follow the
+[authority lifecycle guide](operating-the-authority-lifecycle.md).
 
 ```sh
 sudo systemctl start granary-server

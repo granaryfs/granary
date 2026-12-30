@@ -235,20 +235,29 @@ fn support_export_usage_and_help() {
             diagnostic(&output)
         );
     }
-    for args in [vec!["--help"], vec!["support-export", "--help"]] {
+    for (args, code) in [
+        (["--help"].as_slice(), 0),
+        (["support-export", "--help"].as_slice(), 64),
+    ] {
         let output = Command::new(env!("CARGO_BIN_EXE_granary-server"))
             .env_clear()
             .args(args)
             .guarded_output()
             .unwrap();
+        let (usage, other) = if code == 0 {
+            (&output.stdout, &output.stderr)
+        } else {
+            (&output.stderr, &output.stdout)
+        };
+        let usage = String::from_utf8_lossy(usage);
         assert_eq!(
             (
                 output.status.code(),
-                String::from_utf8_lossy(&output.stderr)
-                    .contains("support-export --support-dir S --state-dir D --out A"),
-                String::from_utf8_lossy(&output.stderr).contains("--output is an alias of --out")
+                other.is_empty(),
+                usage.contains("support-export --support-dir S --state-dir D --out A"),
+                usage.contains("--output is an alias of --out")
             ),
-            (Some(64), true, true),
+            (Some(code), true, true, true),
             "{}",
             diagnostic(&output)
         );

@@ -5,6 +5,9 @@
 
 ## Unreleased
 
+`granary-server --version` prints the installed server version, and
+`granary-server --help` lists the server commands.
+
 `gran check cards` validates optional TOML writer settings in
 `/etc/granary/writers/<organization>/<volume>.toml`. System and
 named checks and read-only mounts compare added publisher keys with keys from other
