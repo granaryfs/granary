@@ -220,6 +220,8 @@ publish-restart-tests = []
 # in shipping artifacts while checking the snapshot accessor's source gate.
 overlay-fault-tests = ["granary-client/overlay-fault-tests"]
 crash-points = []
+# Adds live body-budget gauges to the existing authenticated metrics listener.
+measure-bodies = []
 
 [lints]
 workspace = true

@@ -98,11 +98,12 @@ def own(path, uid, mode):
 
 
 @contextmanager
-def process(command, log, environment=None, *, wait_group=None, cwd=None):
+def process(command, log, environment=None, *, wait_group=None, cwd=None, pipe_stdout=False):
     """Run a child in its own session and reap it on exit.
 
     Start in cwd if given. With wait_group, kill any remaining group members
     and wait for them to exit.
+    With pipe_stdout, expose the child's stdout pipe and keep stderr in log.
     """
     child = None
     interrupted = None
@@ -122,7 +123,8 @@ def process(command, log, environment=None, *, wait_group=None, cwd=None):
                         if previous not in (None, signal.SIG_IGN):
                             handlers.callback(signal.signal, signum, previous)
                             signal.signal(signum, defer)
-                child = subprocess.Popen(command, stdout=output, stderr=subprocess.STDOUT,
+                child = subprocess.Popen(command, stdout=subprocess.PIPE if pipe_stdout else output,
+                                         stderr=output if pipe_stdout else subprocess.STDOUT,
                                          start_new_session=True, env=environment, cwd=cwd)
         finally:
             if interrupted is not None:
@@ -134,13 +136,18 @@ def process(command, log, environment=None, *, wait_group=None, cwd=None):
         if child is not None:
             try:
                 if child.poll() is None:
-                    os.killpg(child.pid, signal.SIGTERM)
                     try:
-                        child.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        os.killpg(child.pid, signal.SIGKILL)
-                        child.wait(timeout=5)
+                        os.killpg(child.pid, signal.SIGTERM)
+                        with suppress(subprocess.TimeoutExpired):
+                            child.wait(timeout=5)
+                    finally:
+                        # A further signal can end the wait early too.
+                        if child.poll() is None:
+                            os.killpg(child.pid, signal.SIGKILL)
+                            child.wait(timeout=5)
             finally:
+                if child.stdout is not None:
+                    child.stdout.close()
                 if wait_group is not None:
                     # The leader can exit on TERM while its descendants still hold files.
                     with suppress(ProcessLookupError):
@@ -512,6 +519,15 @@ def listening(child, log, expression):
     return result[1]
 
 
+def s3_environment(endpoint, bucket, username, secret):
+    """Return a GranaryFS fixture server's S3 settings."""
+    return {
+        "AWS_ACCESS_KEY_ID": username, "AWS_SECRET_ACCESS_KEY": secret,
+        "GRANARY_STORE": "s3:", "GRANARY_STORE_BUCKET": bucket, "GRANARY_STORE_ENDPOINT": endpoint,
+        "GRANARY_STORE_REGION": "us-east-1",
+    }
+
+
 @contextmanager
 def object_store(args, work, private, settings=None):
     """Run MinIO with an empty bucket, and yield the environment that lets a server use it.
@@ -536,11 +552,7 @@ def object_store(args, work, private, settings=None):
     with process([args.minio, "server", "--address", s3.removeprefix("http://"),
                   "--console-address", "127.0.0.1:0", work / "objects"], log, storage) as child:
         wait_for(child, ready, log)
-        store = environment | {
-            "AWS_ACCESS_KEY_ID": username, "AWS_SECRET_ACCESS_KEY": secret,
-            "GRANARY_STORE": "s3:", "GRANARY_STORE_BUCKET": bucket, "GRANARY_STORE_ENDPOINT": s3,
-            "GRANARY_STORE_REGION": "us-east-1",
-        }
+        store = environment | s3_environment(s3, bucket, username, secret)
         bucket_request(store, "", "--request", "PUT")
         yield store
 

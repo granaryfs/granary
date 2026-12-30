@@ -5,6 +5,7 @@
 """Measure whole-process memory for GranaryFS on Linux."""
 
 import argparse
+import http.client
 import json
 import math
 import os
@@ -13,10 +14,13 @@ import random
 import re
 import resource
 import runpy
+import secrets
+import select
 import shlex
 import shutil
 import signal
 import socket
+import ssl
 import stat
 import statistics
 import struct
@@ -24,7 +28,8 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-from contextlib import ExitStack, suppress
+from collections import Counter
+from contextlib import ExitStack, closing, contextmanager, suppress
 from pathlib import Path
 from time import monotonic, sleep
 from types import SimpleNamespace
@@ -41,12 +46,16 @@ MOUNTS = runpy.run_path(SCRIPTS / "measure-mount-reads.py")
 PARSE_MOUNT_TABLE = runpy.run_path(SCRIPTS / "mountinfo-fuse-options.py")["parse_table"]
 POSIX = runpy.run_path(SCRIPTS / "posix-conformance.py")
 FLEET = runpy.run_path(SCRIPTS / "fleet-loadgen.py")
+SHIELD_BENCHMARK = runpy.run_path(SCRIPTS / "shield-benchmark.py")
+RESET_PEAK_MEMORY = SHIELD_BENCHMARK["reset_peak_memory"]
+PROC_STAT_FIELDS = SHIELD_BENCHMARK["proc_stat_fields"]
 RUN, REQUIRE = LAB["run"], LAB["require"]
 STATUS = MOUNTS["status_fields"]
 CAPTURE = POSIX["capture"]
 BUILD = "cargo build --offline --locked --release --jobs 4 -p granary-cli -p granary-server"
 BUILD_BIN = ("cargo build --offline --locked --release --jobs 4 -p granary-store "
              "--no-default-features --features codec --example measure_memory_bin")
+BUILD_MEASURED = BUILD + " --features granary-server/measure-bodies"
 CURL_REQUIREMENT = "uploads and slow-clients need curl 8.3 or later with HTTP/2 support"
 
 GIB = 1024**3
@@ -69,10 +78,17 @@ SIZES = {
     "kernel-names": (5_000, 50_000),
     "uploads": (1, 10),
     "slow-clients": (8, 80),
+    "large-answer": (1, 1),
+    "upload-growth": (1, 10),
+    "half-answer": (1, 1),
 }
 CASES = tuple(SIZES)
-HTTP_CASES = {"uploads", "slow-clients"}
+MINIO_CASES = {"large-answer", "upload-growth", "half-answer"}
+HTTP_CASES = {"uploads", "slow-clients"} | MINIO_CASES
 BIN_BYTES = 64 * MIB
+GROWTH_BYTES = BIN_BYTES + 64 * 1024
+LARGE_ANSWER_BYTES = 78_479_383  # The server's DECLARED_MAX_EXTENT.
+HALF_HOLD_SECONDS = 3
 SLOW_BYTES = 8 * MIB
 SLOW_RATE = 16 * 1024
 SLOW_SECONDS = 60
@@ -202,6 +218,20 @@ def check_sample_process(child, log):
         raise LAB["command_failure"]("sample measured process", error) from None
 
 
+@contextmanager
+def report_child_exit(child, log):
+    """Report the child's exit instead of the read error that it caused."""
+    check_sample_process(child, log)
+    try:
+        yield
+    except (OSError, RuntimeError, ValueError):
+        # An exiting process can lose its endpoint and counters before wait reports its status.
+        with suppress(subprocess.TimeoutExpired):
+            child.wait(timeout=1)
+        check_sample_process(child, log)
+        raise
+
+
 def sample_process(child):
     """Read required status fields and the available smaps rollup counters."""
     proc = Path("/proc") / str(child.pid)
@@ -224,23 +254,34 @@ class Observation:
         self.cache_before = page_cache_sample(groups)
         self.cache_peak = {}
         self.peaks = MemoryPeaks()
+        self.body_budgets = self.store = self.observe_body = None
+
+    def sample_memory(self, child, log):
+        """Read process memory, with separate budget scrapes on either side when enabled."""
+        with report_child_exit(child, log):
+            if self.body_budgets is not None:
+                before = self.body_budgets()
+            row = sample_process(child)
+            if self.body_budgets is not None:
+                row["body_budget_bytes_before_memory"] = before
+                row["body_budget_bytes_after_memory"] = self.body_budgets()
+        return row
 
     def sample(self, children, *, complete=True):
         """Sweep process memory and file-cache counters and reject an exit during the sweep."""
         rows = {}
+        if self.store is not None:
+            check_measured_store(self.store)
+        if self.observe_body is not None:
+            self.observe_body()
         for child, log in children:
-            check_sample_process(child, log)
-            try:
-                rows[child.pid] = sample_process(child)
-            except (OSError, ValueError):
-                # An exiting process loses its counters before its status can be collected.
-                with suppress(subprocess.TimeoutExpired):
-                    child.wait(timeout=1)
-                check_sample_process(child, log)
-                raise
+            rows[child.pid] = self.sample_memory(child, log)
         self.cache_after = page_cache_sample(self.groups)
         for child, log in children:
             check_sample_process(child, log)
+        if self.store is not None:
+            check_measured_store(self.store)
+            self.after, = rows.values()
         self.peaks.record(rows, complete=complete)
         for name, value in self.cache_after.items():
             self.cache_peak[name] = max(self.cache_peak.get(name, 0), value)
@@ -703,14 +744,14 @@ def mounted_case(case, work, count, env, groups):
             }
 
 
-def http_load_result(case, rows, count, probe):
+def http_load_result(case, rows, count, probe, *, bin_bytes=BIN_BYTES):
     """Accept only complete PUTs or range reads held for the full observation window."""
     uploads = case == "uploads"
     completed = []
     for row in filter(None, rows):
         if uploads:
             complete = (row["returncode"] == 0 and row["status"] == 201
-                        and row["uploaded"] == BIN_BYTES)
+                        and row["uploaded"] == bin_bytes)
         else:
             complete = (row["returncode"] is None and row["status"] == 206
                         and row["http_version"] == "2" and row["range_ok"]
@@ -732,7 +773,7 @@ def http_load_result(case, rows, count, probe):
         "waiting_ms": FLEET["percentile"]([row[delay] * 1000 for row in completed], 95),
         "overload_refusals": 0,
         "first_limit": None if uploads else "60-second observation window",
-    } | ({"uploads": count, "bin_bytes": BIN_BYTES} if uploads else {
+    } | ({"uploads": count, "bin_bytes": bin_bytes} if uploads else {
         "clients": count, "range_bytes": SLOW_BYTES, "bytes_per_second_per_client": SLOW_RATE,
         "hold_seconds": SLOW_SECONDS, "fast_probe_ms": probe["total"] * 1000,
     })
@@ -746,11 +787,12 @@ def curl_request(cert, url, headers, options, body, *, write_out=""):
             "%{time_total} %{http_version} %{exitcode}\n", *options, url]
 
 
-def curl_transfer(processes, work, label, env, curl, cert, url, *options, body=os.devnull):
-    """Start one TLS transfer and keep its headers and exit receipt separate."""
+def curl_transfer(processes, work, label, env, curl, cert, url, *options, body=os.devnull, pipe_stdout=False):
+    """Start one TLS transfer with separate headers, receipt and body output."""
     headers, log = work / f"{label}.headers", work / f"{label}.log"
-    command = [curl, "--disable", *curl_request(cert, url, headers, options, body)]
-    return processes.enter_context(LAB["process"](command, log, env)), headers, log
+    output, write_out = ("-", "%{stderr}") if pipe_stdout else (body, "")
+    command = [curl, "--disable", *curl_request(cert, url, headers, options, output, write_out=write_out)]
+    return processes.enter_context(LAB["process"](command, log, env, pipe_stdout=pipe_stdout)), headers, log
 
 
 def curl_parallel_uploads(processes, work, env, curl, cert, origin, digests, log):
@@ -803,9 +845,9 @@ def curl_receipt(transfer, extent):
     return None
 
 
-def curl_overloads(transfers):
-    """Count observed overload statuses even when the transfer has no complete receipt."""
-    count = 0
+def curl_refusals(transfers):
+    """Count HTTP refusal statuses, including those without a final receipt."""
+    counts = Counter()
     for _, headers, log in transfers:
         status = None
         with suppress(OSError):
@@ -814,8 +856,14 @@ def curl_overloads(transfers):
             with suppress(OSError):
                 match = re.search(rb"^receipt ([1-5][0-9]{2})\b", log.read_bytes(), re.MULTILINE)
                 status = int(match[1]) if match else None
-        count += status in FLEET["UNAVAILABLE"]
-    return count
+        if status is not None and status >= 400:
+            counts[status] += 1
+    return counts
+
+
+def curl_overloads(transfers):
+    """Count observed overload statuses even when the transfer has no complete receipt."""
+    return sum(count for status, count in curl_refusals(transfers).items() if status in FLEET["UNAVAILABLE"])
 
 
 def curl_times(log, count, *markers, line_order=False):
@@ -837,11 +885,16 @@ def curl_times(log, count, *markers, line_order=False):
     for marker, times in zip(markers, events, strict=True):
         names = " or ".join(repr(option.decode()) for option in marker)
         REQUIRE(times.keys() == expected, f"missing curl verbose line {names} for one or more transfers")
-    return [times.values() for times in events]
+    order = (None,) if count == 1 else tuple(str(index).encode() for index in range(count))
+    return [tuple(times[identity] for identity in order) for times in events]
 
 
-def slow_wire_bytes(address, pids, env):
-    """Check the largest TCP receive counter while the slow readers still hold their responses."""
+class TcpRangeSizeReached(RuntimeError):
+    """The receive counter reached the range size, including protocol framing."""
+
+
+def slow_wire_bytes(address, pids, env, *, extent=SLOW_BYTES):
+    """Read the largest TCP receive counter and require it to be below the range size."""
     sockets = CAPTURE(["ss", "-H", "-O", "-tinp", "state", "established", "dst", address],
                       env=env, timeout=5)
     received = {}
@@ -854,15 +907,18 @@ def slow_wire_bytes(address, pids, env):
             received[owners.pop()] = int(value[1])
     REQUIRE(received.keys() == pids, "could not verify the TCP counters for every slow client")
     maximum = max(received.values())
-    REQUIRE(maximum < SLOW_BYTES, "TCP delivery to a slow client reached the full range size")
+    if maximum >= extent:
+        raise TcpRangeSizeReached(f"a reader received {maximum} TCP bytes including TLS and HTTP/2 framing "
+                                  f"for a {extent}-byte range")
     return maximum
 
 
-def upload_result(uploads, log):
+def upload_result(uploads, log, *, bin_bytes=BIN_BYTES):
     """Require full PUT receipts and report curl's exit status and log tail on failure."""
     child = uploads[0][0]
     try:
-        details = http_load_result("uploads", [curl_receipt(transfer, 0) for transfer in uploads], len(uploads), None)
+        details = http_load_result("uploads", [curl_receipt(transfer, 0) for transfer in uploads],
+                                   len(uploads), None, bin_bytes=bin_bytes)
         REQUIRE(child.poll() == 0, "could not complete the PUTs")
         return details
     except RuntimeError as error:
@@ -872,15 +928,20 @@ def upload_result(uploads, log):
         raise LAB["command_failure"](str(error), failure) from None
 
 
-def measure_uploads(observation, server, uploads, log):
+def measure_uploads(observation, server, uploads, log, *, bin_bytes=BIN_BYTES, measured=False):
     """Require full PUT receipts and check parallel upload overlap from verbose output."""
     end = observation.wait([server], lambda: uploads[0][0].poll() is not None)
-    details = upload_result(uploads, log)
+    details = upload_result(uploads, log, bin_bytes=bin_bytes)
+    markers = ((b"> PUT ",), (b"* upload completely sent off", b"* We are completely uploaded and fine"))
     if len(uploads) > 1:
-        starts, ends = curl_times(log, len(uploads), (b"> PUT ",),
-                                 (b"* upload completely sent off", b"* We are completely uploaded and fine"),
-                                 line_order=True)
+        starts, ends = curl_times(log, len(uploads), *markers, line_order=True)
         REQUIRE(max(starts) < min(ends), "could not verify upload overlap from PUT headers and upload completions")
+    if measured:
+        starts, ends = curl_times(log, len(uploads), *markers)
+        delays = [(last - first) % 86_400_000_000 / 1000 for first, last in zip(starts, ends, strict=True)]
+        REQUIRE(max(delays) <= 60_000, "could not verify when each upload finished sending")
+        details["upload_send_p95_ms"] = FLEET["percentile"](delays, 95)
+        details["upload_complete_p95_ms"] = details["waiting_ms"]
     return end, details
 
 
@@ -951,6 +1012,7 @@ def measure_slow_clients(observation, server, start_transfer, address, bin_url, 
         rows.append(dict(returncode=None, status=status, http_version=version, range_ok=range_ok,
                          held_seconds=held_seconds, downloaded=size, first_byte=delay_us / 1_000_000))
     details = http_load_result("slow-clients", rows, count, curl_receipt(probe, PROBE_BYTES))
+    REQUIRE(probe[0].poll() == 0, "the independent fast probe did not complete within the slow-client window")
     details["throughput_per_s"] = details["work_count"] / held_seconds
     details["max_tcp_received_bytes_at_60_seconds"] = wire_max
     details["sampled_peak_rss_anon_kib"] = peak_anon
@@ -959,57 +1021,245 @@ def measure_slow_clients(observation, server, start_transfer, address, bin_url, 
     return end, details
 
 
-def server_load(case, work, count, env, groups, curl):
+def check_measured_store(store):
+    """Require the MinIO process reported by the supervisor to still be its live child."""
+    supervisor, pid = store
+    message = "MinIO exited during the server measurement"
+    REQUIRE(supervisor.poll() is None, message)
+    try:
+        fields = PROC_STAT_FIELDS(pid)
+    except (FileNotFoundError, ProcessLookupError):
+        raise RuntimeError(message) from None
+    REQUIRE(len(fields) >= 2 and fields[0] not in ("Z", "X", "x")
+            and fields[1] == str(supervisor.pid), message)
+
+
+def measured_store(processes, work, env):
+    """Start the pinned offline MinIO fixture and identify its supervised process."""
+    harness = SCRIPTS / "minio-harness.sh"
+    port = LAB["local_port"]()
+    user, password = "granary-memory", secrets.token_hex(32)
+    log = work / "store.log"
+    child = processes.enter_context(LAB["process"](
+        [harness, "serve-offline", work / "objects", str(port)], log,
+        env | {"MINIO_ROOT_USER": user, "MINIO_ROOT_PASSWORD": password},
+        wait_group=POSIX["wait_case_group"]))
+    try:
+        pid = int(LAB["listening"](child, log, rf"(?m)^minio ready on 127\.0\.0\.1:{port} \(pid ([1-9][0-9]*)\)$"))
+    except RuntimeError:
+        # The store log can contain the private fixture's login.
+        raise RuntimeError("MinIO did not become ready, so check the pinned cache location with "
+                           "scripts/minio-harness.sh path") from None
+    store = (child, pid)
+    check_measured_store(store)
+    return env | LAB["s3_environment"](f"http://127.0.0.1:{port}", "granary-test", user, password), store
+
+
+def body_budget_reader(work, env, cert, key):
+    """Configure the authenticated loopback scrape and return its body-budget reader."""
+    directory = work / "metrics"
+    directory.mkdir(mode=0o700)
+    shutil.copyfile(cert, directory / "tls.crt")
+    shutil.copyfile(key, directory / "tls.key")
+    token = secrets.token_hex(32)
+    (directory / "token").write_text(token)
+    port = LAB["local_port"]()
+    context = ssl.create_default_context(cafile=str(cert))
+
+    def read_budgets():
+        """Read exactly one unsigned sample per gauge from a bounded TLS response."""
+        try:
+            with closing(http.client.HTTPSConnection("127.0.0.1", port, timeout=1, context=context)) as conn:
+                conn.request("GET", "/metrics", headers={"Authorization": f"Bearer {token}"})
+                with conn.getresponse() as response:
+                    lengths = response.headers.get_all("Content-Length", [])
+                    REQUIRE(response.status == 200 and response.headers.get("Transfer-Encoding") is None
+                            and len(lengths) == 1 and re.fullmatch(r"[0-9]{1,5}", lengths[0])
+                            and 0 < int(lengths[0]) <= 65_536, "could not scrape the server metrics")
+                    length = int(lengths[0])
+                    data = response.read(length)
+                    REQUIRE(len(data) == length, "the server metrics response was incomplete")
+        except http.client.HTTPException as error:
+            raise RuntimeError("the server metrics response was incomplete or malformed") from error
+        budgets = {}
+        for name in ("counted_upload_bytes", "counted_answer_bytes"):
+            values = re.findall(rb"^granary_server_" + name.encode() + rb" ([^\n]*)$", data, re.MULTILINE)
+            REQUIRE(len(values) == 1 and re.fullmatch(rb"[0-9]{1,20}", values[0]) and int(values[0]) < 2**64,
+                    f"the server did not expose one valid {name} sample, so run {BUILD_MEASURED}")
+            budgets[name] = int(values[0])
+        return budgets
+
+    return env | {"GRANARY_METRICS_LISTEN": f"127.0.0.1:{port}"}, read_budgets
+
+
+def measure_large_answer(case, observation, server, start_transfer, address, bin_url, work, env):
+    """Verify one exact range or a live reader held at its halfway point."""
+    if case == "half-answer":
+        return measure_half_answer(observation, server, start_transfer, address, bin_url, env)
+    extent = LARGE_ANSWER_BYTES
+    transfer = start_transfer("answer", bin_url, "--range", f"0-{extent - 1}", "--max-time", "60",
+                              "--no-buffer", body=work / "answer.body")
+    child = transfer[0]
+    end = observation.wait([server], lambda: child.poll() is not None)
+    row = curl_receipt(transfer, extent)
+    REQUIRE(child.poll() == 0 and row is not None and row["returncode"] == 0 and row["http_version"] == "2"
+            and row["range_ok"] and row["downloaded"] == extent, "the large answer did not complete")
+    return end, {"work_count": extent / MIB, "range_bytes": extent, "downloaded_bytes": extent,
+                 "completed_answers": 1, "hold_seconds": 0}
+
+
+def measure_half_answer(observation, server, start_transfer, address, bin_url, env):
+    """Drain exactly half a range from curl's pipe, then keep its read end open without draining it."""
+    extent = LARGE_ANSWER_BYTES
+    halfway = extent // 2
+    started = monotonic()
+    transfer = start_transfer("answer", bin_url, "--range", f"0-{extent - 1}", "--max-time", "60",
+                              "--no-buffer", pipe_stdout=True)
+    child, headers, _ = transfer
+    downloaded = 0
+    first_body_ms = halfway_at = None
+
+    def ready():
+        """Drain available bytes up to halfway and time the hold from the last read."""
+        nonlocal downloaded, first_body_ms, halfway_at
+        if halfway_at is not None:
+            return monotonic() - halfway_at >= HALF_HOLD_SECONDS
+        # Let curl refill the pipe between reads without delaying the next memory sweep indefinitely.
+        deadline = min(observation.start + READY_TIMEOUT, monotonic() + SAMPLE_INTERVAL)
+        while downloaded < halfway and (remaining := deadline - monotonic()) > 0:
+            try:
+                data = os.read(fd, min(64 * 1024, halfway - downloaded))
+            except BlockingIOError:
+                if not pipe_events.poll(math.ceil(remaining * 1000)):
+                    return False
+                continue
+            REQUIRE(data, "the half-answer reader closed its output before halfway")
+            downloaded += len(data)
+            if first_body_ms is None:
+                first_body_ms = (monotonic() - started) * 1000
+        if downloaded == halfway:
+            halfway_at = monotonic()
+        return False
+
+    # A single unbuffered read can never drain bytes beyond its requested count.
+    fd = child.stdout.fileno()
+    os.set_blocking(fd, False)
+    pipe_events = select.poll()
+    pipe_events.register(fd, select.POLLIN)
+    end = observation.wait([server], ready)
+    REQUIRE(downloaded == halfway, "the reader did not hold exactly half the range")
+    REQUIRE(curl_response(headers, extent) == (206, "2", True), "the half-answer range response did not match")
+    REQUIRE(child.poll() is None, "the half-answer reader exited before its held window ended")
+    slow_wire_bytes(address, {child.pid}, env, extent=extent)
+    REQUIRE(child.poll() is None, "the half-answer reader exited before its held window ended")
+    # After a failure the process helper ends the reader, so that the first error is the one reported.
+    child.terminate()
+    child.wait(timeout=5)
+    # A SIGKILL before this, as from a kernel that is out of memory, has another status.
+    REQUIRE(child.returncode == -signal.SIGTERM, "the half-answer reader exited before its held window ended")
+    return end, {"work_count": downloaded / MIB, "range_bytes": extent, "downloaded_bytes": downloaded,
+                 "completed_answers": 0, "hold_seconds": HALF_HOLD_SECONDS,
+                 "first_body_byte_sweep_upper_bound_p95_ms": first_body_ms}
+
+
+def server_load(case, work, count, env, groups, curl, *, minio=False):
     """Replay exact-size packed bins on a private server and measure the completed load."""
     prepare = monotonic()
     cert, key, _ = LAB["tls_keys"](work)
-    uploads = case == "uploads"
+    uploads = case in ("uploads", "upload-growth")
+    bin_bytes = GROWTH_BYTES if case == "upload-growth" else LARGE_ANSWER_BYTES if case in MINIO_CASES else BIN_BYTES
+    fixture_profile = [case if uploads else "large-answer"] if case in MINIO_CASES else []
     fixture_count = count if uploads else 1
-    digests = CAPTURE([BIN_FIXTURE, work, str(fixture_count)], env=env, timeout=90).decode().splitlines()
+    digests = CAPTURE([BIN_FIXTURE, work, str(fixture_count), *fixture_profile],
+                      env=env, timeout=90).decode().splitlines()
+    size_label = "64 MiB" if bin_bytes == BIN_BYTES else f"{bin_bytes}-byte"
     REQUIRE(len(set(digests)) == len(digests) == fixture_count
-            and all(re.fullmatch(r"[0-9a-f]{64}", digest) and (work / digest).stat().st_size == BIN_BYTES
-                    for digest in digests), "the bin fixture did not produce the exact distinct 64 MiB bins")
+            and all(re.fullmatch(r"[0-9a-f]{64}", digest) and (work / digest).stat().st_size == bin_bytes
+                    for digest in digests), f"the bin fixture did not produce the exact distinct {size_label} bins")
     log = work / "origin.log"
-    with LAB["writable_server_process"](SERVER, log, env, cert, key) as (child, address):
+    curl_env = env | {"TZ": "UTC"}
+    with ExitStack() as venue:
+        store = read_budgets = None
+        if minio:
+            env, store = measured_store(venue, work, env)
+            env, read_budgets = body_budget_reader(work, env, cert, key)
+        child, address = venue.enter_context(LAB["writable_server_process"](SERVER, log, env, cert, key))
+        if minio:
+            with report_child_exit(child, log):
+                read_budgets()
         origin = f"https://{address}/bin/"
         transfers = []
-        curl_env = env | {"TZ": "UTC"}
+        body_starts, first_body = {}, {}
         with ExitStack() as processes:
             def start_transfer(label, url, *options, **kwargs):
                 """Retain each transfer's paths for failure diagnostics."""
+                if minio and "body" in kwargs:
+                    body_starts[kwargs["body"]] = monotonic()
                 transfer = curl_transfer(processes, work, label, curl_env, curl, cert, url, *options, **kwargs)
                 transfers.append(transfer)
                 return transfer
+
+            def observe_body():
+                """Record the elapsed time by which each sweep sees a nonempty body file."""
+                for body, started in body_starts.items():
+                    if body not in first_body and body.is_file() and body.stat().st_size > 0:
+                        first_body[body] = (monotonic() - started) * 1000
 
             try:
                 if not uploads:
                     bin_url = origin + digests[0]
                     seed = start_transfer("seed", bin_url, "--max-time", "30", "--upload-file", work / digests[0])
-                    with LAB["command_step"]("load the slow-client fixture bin"):
+                    label = "slow-client" if case == "slow-clients" else case
+                    with LAB["command_step"](f"load the {label} fixture bin"):
                         seed[0].wait(timeout=35)
-                    upload_result([seed], seed[2])
+                    upload_result([seed], seed[2], bin_bytes=bin_bytes)
                 fixture_seconds = monotonic() - prepare
                 observation = Observation(groups)
+                if minio:
+                    RESET_PEAK_MEMORY(child.pid)
+                    observation.body_budgets, observation.store, observation.observe_body = read_budgets, store, observe_body
                 observation.start = monotonic()
                 if uploads:
                     if len(digests) == 1:
                         digest, = digests
+                        trace = ("--verbose", "--trace-time") if minio else ()
                         _, _, puts_log = start_transfer(
-                            "put-0", origin + digest, "--max-time", "60", "--upload-file", work / digest)
+                            "put-0", origin + digest, "--max-time", "60", "--upload-file", work / digest, *trace)
                     else:
                         puts_log = work / "puts.log"
                         transfers.extend(curl_parallel_uploads(processes, work, curl_env, curl, cert, origin, digests, puts_log))
-                    end, details = measure_uploads(observation, (child, log), transfers, puts_log)
-                else:
+                    end, details = measure_uploads(observation, (child, log), transfers, puts_log,
+                                                   bin_bytes=bin_bytes, measured=minio)
+                elif case == "slow-clients":
                     end, details = measure_slow_clients(
                         observation, (child, log), start_transfer, address, bin_url, work, count, env)
+                else:
+                    end, details = measure_large_answer(
+                        case, observation, (child, log), start_transfer, address, bin_url, work, env)
+                if minio and not uploads and case != "half-answer":
+                    REQUIRE(first_body.keys() == body_starts.keys() and first_body,
+                            "could not verify the first body byte for every reader")
+                    details["first_body_byte_sweep_upper_bound_p95_ms"] = (
+                        FLEET["percentile"](list(first_body.values()), 95))
             except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+                if minio:
+                    raise RuntimeError(f"incomplete {case}, HTTP refusals by status: "
+                                       f"{dict(curl_refusals(transfers))}; {error}") from error
                 overload = curl_overloads(transfers)
                 if overload:
                     refusal = "refusal" if overload == 1 else "refusals"
                     raise RuntimeError(f"{overload} overload {refusal} observed. {error}") from error
                 raise
+        if minio:
+            check_measured_store(store)
+            details.update(store="minio", sample_sleep_ms=SAMPLE_INTERVAL * 1000,
+                           server_memory_at_end=observation.after, http_refusals_by_status={},
+                           server_memory_after_clients=observation.sample_memory(child, log))
+            check_sample_process(child, log)
+            check_measured_store(store)
         stop_server(child)
+        if minio:
+            check_measured_store(store)
     yield observation.result(end, details["work_count"], "MiB") | details | {
         "phase": case, "fixture_seconds": fixture_seconds,
     }
@@ -1050,10 +1300,13 @@ def run_case(args, metadata, groups, scratch):
     """Run independent repetitions with one private directory per repetition."""
     rows = {}
     count = SIZES[args.case][args.size == "large"]
+    minio = getattr(args, "store", None) == "minio"
     ram = 6 * GIB if args.case == "mounts" else 2 * GIB
     if args.case == "uploads":
         ram = 3 * GIB
     disk = {"kernel-names": GIB, "slow-clients": GIB, "uploads": 3 * GIB}.get(args.case, 2 * GIB)
+    if minio:
+        ram, disk = 4 * GIB, 3 * GIB
     for repeat in range(1, args.repetitions + 1):
         check_resources(available_ram_bytes(STATUS(Path("/proc/meminfo")), groups),
                         shutil.disk_usage(scratch).free, ram, disk)
@@ -1067,7 +1320,7 @@ def run_case(args, metadata, groups, scratch):
             elif args.case == "cache-start":
                 runs = cache_start(work, count, env, groups)
             elif args.case in HTTP_CASES:
-                runs = server_load(args.case, work, count, env, groups, args.curl)
+                runs = server_load(args.case, work, count, env, groups, args.curl, minio=minio)
             else:
                 runs = mounted_case(args.case, work, count, env, groups)
             with ExitStack() as cleanup:
@@ -1096,20 +1349,35 @@ def run_case(args, metadata, groups, scratch):
           "sampled sums. PSS divides shared pages among their users. RSS counts shared pages "
           "for each process. "
           "Kernel file cache is reported separately in JSON.", file=sys.stderr)
+    if getattr(args, "store", None) == "minio":
+        print("Body-budget bytes come from separate scrapes before and after the sampled peak RSS, phase-end and "
+              "post-client memory readings. The first-body-byte upper bound measures time through the sweep that "
+              "saw the first body bytes for each reader.", file=sys.stderr)
 
 
 def main(argv=None, *, private_mounts=False):
     """Check prerequisites and run the benchmark in the required Linux venue."""
     argv = sys.argv[1:] if argv is None else argv
     parser = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=__doc__, formatter_class=argparse.RawTextHelpFormatter,
         epilog=f"Build the release programs first with\n  {BUILD}\n"
-               f"For uploads and slow-clients, also run\n  {BUILD_BIN}\n"
-               f"The cases {CURL_REQUIREMENT}.")
+               f"For the HTTP cases, also run\n  {BUILD_BIN}\n"
+               "All HTTP cases need curl 8.3 or later with HTTP/2 support.\n"
+               f"MinIO measurements use a cached pinned binary and need\n  {BUILD_MEASURED}")
     parser.add_argument("case", nargs="?", choices=CASES, default="server-start")
     parser.add_argument("--size", choices=("small", "large"), default="small")
     parser.add_argument("--repetitions", type=FLEET["positive_count"], default=1)
+    parser.add_argument("--store", choices=("memory", "minio"),
+                        help="HTTP fixture store. MinIO is implicit for\n"
+                             "large-answer, upload-growth, and half-answer.")
     args = parser.parse_args(argv)
+    if ((args.store is not None and args.case not in HTTP_CASES)
+            or (args.case in MINIO_CASES and args.store == "memory")):
+        reason = f"{args.case} requires MinIO" if args.case in MINIO_CASES else "--store applies to HTTP cases"
+        parser.error(f"{reason}, so run python3 -I scripts/measure-memory.py {args.case} "
+                     f"--size {args.size} --repetitions {args.repetitions}")
+    if args.case in MINIO_CASES:
+        args.store = "minio"
     measuring_http = False
     try:
         if sys.platform != "linux":
@@ -1133,7 +1401,8 @@ def main(argv=None, *, private_mounts=False):
                 raise ValueError(f"the driver needs RLIMIT_NOFILE of {required} and the ceiling is {hard}, "
                                  f"so run {command}")
         if not all(os.access(path, os.X_OK) for path in (GRAN, SERVER)):
-            raise ValueError(f"the release programs are missing; run {BUILD}")
+            build = BUILD_MEASURED if args.store == "minio" else BUILD
+            raise ValueError(f"the release programs are missing; run {build}")
         if args.case in HTTP_CASES and not os.access(BIN_FIXTURE, os.X_OK):
             raise ValueError(f"the release bin fixture is missing, so run {BUILD_BIN}")
         if args.case in MOUNT_CASES and not Path("/dev/fuse").exists():
@@ -1154,7 +1423,9 @@ def main(argv=None, *, private_mounts=False):
             if (version is None or tuple(map(int, version.groups())) < (8, 3)
                     or not re.search(rb"^Features: .*\bHTTP2\b", build_info, re.MULTILINE)):
                 command = shlex.join(["python3", "-I", "scripts/measure-memory.py", *argv])
-                parser.exit(1, f"memory baseline: {CURL_REQUIREMENT}. Install such a curl, then run {command}\n")
+                requirement = CURL_REQUIREMENT if args.case not in MINIO_CASES else (
+                    f"{args.case} needs curl 8.3 or later with HTTP/2 support")
+                parser.exit(1, f"memory baseline: {requirement}. Install such a curl, then run {command}\n")
         scratch = Path("/var/tmp") if private_mounts else SCRATCH
         scratch.mkdir(parents=True, exist_ok=True)
         if args.case == "server-start":
@@ -1179,6 +1450,10 @@ def main(argv=None, *, private_mounts=False):
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError, RuntimeError, ValueError) as error:
         command_error = isinstance(error, (subprocess.CalledProcessError, subprocess.TimeoutExpired))
         failure = LAB["command_failure"]("benchmark command", error) if command_error else error
+        if args.case == "slow-clients" and (
+                isinstance(error, TcpRangeSizeReached) or isinstance(error.__cause__, TcpRangeSizeReached)):
+            parser.exit(1, f"memory baseline: {failure}, and {version[0].decode()} may receive ahead of its slow "
+                        "output, so run python3 -I scripts/measure-memory.py half-answer\n")
         retry = ""
         # The step wrapper retains the original timeout as its exception context.
         if measuring_http or isinstance(error, subprocess.TimeoutExpired) or (

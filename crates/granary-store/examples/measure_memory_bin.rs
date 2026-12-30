@@ -16,8 +16,11 @@ use granary_core::{
 use granary_store::codec::GrainCodec;
 
 /// Pack distinct, seeded grains using the publisher's frame and bin encoders.
-fn fixture_bin(codec: &mut GrainCodec, seed: u64) -> Result<Vec<u8>, Box<dyn Error>> {
-    let target = usize::try_from(BIN_TARGET_BYTES)?;
+fn fixture_bin(
+    codec: &mut GrainCodec,
+    seed: u64,
+    target: usize,
+) -> Result<Vec<u8>, Box<dyn Error>> {
     let mut random = SeededRng::new(seed);
     let mut frames = Vec::new();
     let mut grain = Vec::with_capacity(MAX_GRAIN);
@@ -29,8 +32,9 @@ fn fixture_bin(codec: &mut GrainCodec, seed: u64) -> Result<Vec<u8>, Box<dyn Err
         );
         let frame_bytes = remaining - BIN_INDEX_ENTRY_LEN;
         let mut len = MAX_GRAIN;
-        // Compression and framing add a small overhead to this seeded input.
-        // Adjust the last grain against the encoded length and verify the exact total.
+        // As the last grain shrinks, zstd can use fewer blocks and less framing.
+        // Use the actual encoded length for each correction and bound the retry.
+        let mut attempts = 0;
         let frame = loop {
             let bytes = grain
                 .get(..len)
@@ -42,14 +46,13 @@ fn fixture_bin(codec: &mut GrainCodec, seed: u64) -> Result<Vec<u8>, Box<dyn Err
                     frame,
                 };
             }
-            // Try the length implied by the frame overhead once, then require
-            // an exact match. Seeded input keeps the tail away from block boundaries.
-            if len != MAX_GRAIN {
-                return Err("could not encode an exact 64 MiB fixture bin".into());
+            attempts += 1;
+            if attempts == 4 {
+                return Err("could not encode an exact-size fixture bin".into());
             }
-            len = len
-                .checked_sub(frame.len() - frame_bytes)
-                .ok_or("fixture grain is too short")?;
+            len = (len + frame_bytes)
+                .checked_sub(frame.len())
+                .ok_or("fixture grain correction is out of range")?;
         };
         remaining -= frame.frame.len() + BIN_INDEX_ENTRY_LEN;
         frames.push(frame);
@@ -70,14 +73,23 @@ fn main() -> Result<(), Box<dyn Error>> {
         .and_then(|value| value.into_string().ok())
         .ok_or("missing fixture bin count")?
         .parse()?;
+    let target = match args.next() {
+        None => BIN_TARGET_BYTES,
+        Some(profile) if profile == "upload-growth" => BIN_TARGET_BYTES + 65_536,
+        Some(profile) if profile == "large-answer" => 78_479_383,
+        Some(_) => {
+            return Err("expected upload-growth or large-answer as the fixture profile".into());
+        }
+    };
     if !(1..=10).contains(&count) || args.next().is_some() {
         return Err(
             "expected a private fixture directory and a bin count from 1 through 10".into(),
         );
     }
+    let target = usize::try_from(target)?;
     let mut codec = GrainCodec::new()?;
     for seed in 0..count {
-        let bin = fixture_bin(&mut codec, seed)?;
+        let bin = fixture_bin(&mut codec, seed, target)?;
         let digest = GrainId::of(&bin).digest_hex();
         fs::write(work.join(&digest), bin)?;
         println!("{digest}");

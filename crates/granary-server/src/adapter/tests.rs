@@ -1429,6 +1429,57 @@ async fn the_public_wire_bytes_handle_reads_what_the_service_actually_served() {
     );
 }
 
+/// Scrapes the same budgets as the service, with and without live charges.
+#[test]
+fn metrics_expose_body_budgets_only_in_measuring_builds() {
+    use crate::metrics::{MetricsMode, tests::new_metrics};
+
+    let service = GrainService::for_test(
+        Arc::new(FakeSeam::default()),
+        "",
+        VerifyPolicy::seam_only(),
+        Some(DECLARED_MAX_EXTENT),
+        WRITE_BODY_BUDGET_BYTES,
+        READ_BODY_BUDGET_BYTES,
+        VERIFY_PERMIT_MAX_WAIT,
+        None,
+    );
+    let wire = service.wire_bytes();
+    let metrics = new_metrics(MetricsMode::Standalone);
+    let scrape = || {
+        metrics
+            .snapshot(wire.metrics_sources(
+                &metrics,
+                &granary_net::accept::AcceptConfig::default(),
+                None,
+            ))
+            .render_prometheus()
+            .unwrap()
+    };
+    let upload = service.write_budget().reserve(65_536).unwrap();
+    let answer = service.read_budget().take(8_192, ReadKind::Bulk).unwrap();
+    let loaded = scrape();
+    drop((upload, answer));
+    let idle = scrape();
+    for (name, bytes) in [("upload", 65_536), ("answer", 8_192)] {
+        let series = format!("granary_server_counted_{name}_bytes");
+        if cfg!(feature = "measure-bodies") {
+            assert!(
+                loaded
+                    .lines()
+                    .any(|line| line == format!("{series} {bytes}")),
+                "{series} has no live sample"
+            );
+            assert!(
+                idle.lines().any(|line| line == format!("{series} 0")),
+                "{series} did not return to zero"
+            );
+        } else {
+            assert!(!loaded.contains(&series));
+        }
+    }
+}
+
 /// **An admission-refused body is still
 /// a body that arrived, and the process-wide counter must hold it.**
 ///

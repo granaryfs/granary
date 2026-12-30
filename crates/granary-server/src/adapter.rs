@@ -1130,7 +1130,7 @@ impl WriteBudget {
 
     /// How many bytes are reserved right now. The park-proof
     /// observation: it returns to zero.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "measure-bodies"))]
     pub(crate) fn in_flight(&self) -> u64 {
         self.in_flight.load(Ordering::Acquire)
     }
@@ -1340,7 +1340,7 @@ impl ReadBudget {
 
     /// How many bytes are held right now. The park-proof observation: it
     /// goes UP while a response is resident, and back to zero after.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "measure-bodies"))]
     pub(crate) fn in_flight(&self) -> u64 {
         self.in_flight.load(Ordering::Acquire)
     }
@@ -1889,11 +1889,15 @@ impl Draining {
 
 /// The composition root's read-only door onto the process-wide
 /// wire-byte counters — the same `Arc` every serving clone charges, kept
-/// OPAQUE so `WriteBudget` itself can stay `pub(crate)` (the crate's
-/// curated-surface rule, `lib.rs`'s own doc). Metrics sample live aggregates,
-/// and `serve_and_exit` reads the totals after every connection has drained.
+/// opaque so `WriteBudget` can stay `pub(crate)`. With `measure-bodies`, the
+/// handle also holds the crate-private `ReadBudget` so metrics can sample both
+/// live body charges. `serve_and_exit` reads the wire totals after every
+/// connection has drained.
 #[derive(Debug, Clone)]
-pub struct WireByteHandle(Arc<WriteBudget>);
+pub struct WireByteHandle(
+    Arc<WriteBudget>,
+    #[cfg(feature = "measure-bodies")] Arc<ReadBudget>,
+);
 
 impl WireByteHandle {
     /// Samples live body aggregates and occupancy for the configured data listener.
@@ -1913,6 +1917,8 @@ impl WireByteHandle {
             connections: metrics.connection_count(),
             connection_limit: u64::try_from(config.max_connections).unwrap_or(u64::MAX),
             shield,
+            #[cfg(feature = "measure-bodies")]
+            counted_body_bytes: Some((self.0.in_flight(), self.1.in_flight())),
         }
     }
 
@@ -2420,7 +2426,11 @@ impl<R> GrainService<R> {
     /// closed.
     #[must_use]
     pub fn wire_bytes(&self) -> WireByteHandle {
-        WireByteHandle(Arc::clone(&self.write_budget))
+        WireByteHandle(
+            Arc::clone(&self.write_budget),
+            #[cfg(feature = "measure-bodies")]
+            Arc::clone(&self.read_budget),
+        )
     }
 
     /// **The ONE test door, and it opens all three knobs at once.**

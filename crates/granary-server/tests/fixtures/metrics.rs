@@ -206,12 +206,20 @@ pub(super) fn assert_series(body: &str, mode: MetricsMode, sentinels: &[&str]) {
     for sentinel in sentinels {
         assert!(!body.contains(sentinel), "scrape contains {sentinel:?}");
     }
-    let expected: BTreeSet<_> = [COMMON, COMMON_TAIL]
+    let measured = if cfg!(feature = "measure-bodies") {
+        "granary_server_counted_upload_bytes 0\ngranary_server_counted_answer_bytes 0\n"
+    } else {
+        ""
+    };
+    let expected: BTreeSet<_> = [COMMON, COMMON_TAIL, measured]
         .into_iter()
         .chain(extra.iter().copied())
         .flat_map(parse_series)
         .collect();
-    assert_eq!(expected.len(), count);
+    assert_eq!(
+        expected.len(),
+        count + 2 * usize::from(cfg!(feature = "measure-bodies"))
+    );
     let actual = parse_series(body);
     let missing: Vec<_> = expected.difference(&actual).collect();
     let extra: Vec<_> = actual.difference(&expected).collect();

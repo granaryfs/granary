@@ -61,6 +61,7 @@
 #   scripts/minio-harness.sh ensure          # download+verify the binary
 #   scripts/minio-harness.sh path            # report the platform's binary path
 #   scripts/minio-harness.sh start DIR PORT  # serve DIR on 127.0.0.1:PORT
+#   scripts/minio-harness.sh serve-offline DIR PORT # supervise a cached binary
 #   scripts/minio-harness.sh check-port      # refuse an occupied test port
 #   scripts/minio-harness.sh stop DIR        # stop the server for DIR
 #   scripts/minio-harness.sh test            # ensure + start + run the
@@ -96,7 +97,7 @@ SHA_LINUX_ARM64="5c83cd2cf151717ba0243f73e1c7802ff36e272b67144bdd7f1f7d684fd6f03
 # voids the per-channel audit; a re-host moves this constant and does not.
 BASE_URL="https://github.com/minio/minio/releases/download/${RELEASE}"
 
-# Fixed test-only credentials; every consumer reads these same names.
+# Fixed test-only credentials for the conditional-write lane.
 export GRANARY_MINIO_USER="granary-test"
 export GRANARY_MINIO_PASS="granary-test-secret"
 
@@ -159,6 +160,10 @@ ensure() {
   if [ -x "$bin" ] && echo "${PLATFORM_SHA}  ${bin}" | shasum -a 256 -c - >/dev/null 2>&1; then
     echo "minio ok: ${bin}"
     return 0
+  fi
+  if [ "${1:-}" = offline ]; then
+    echo "the pinned MinIO binary is missing or invalid at ${bin}" >&2
+    return 1
   fi
   mkdir -p "$(dirname "$bin")"
   # A `.tmp` never survives this function (see the refusal path below), but a
@@ -227,6 +232,11 @@ ensure() {
   echo "minio ok: ${bin}"
 }
 
+# Ask the local readiness endpoint without letting a stalled reply hold up shutdown.
+minio_ready() {
+  curl --disable -sf --noproxy '*' --max-time 1 "http://127.0.0.1:${1}/minio/health/ready" >/dev/null 2>&1
+}
+
 check_port() {
   local port="$1"
   # Fix A3 (pre-flight): if anything is already answering the health
@@ -235,7 +245,7 @@ check_port() {
   # answering — refuse up front rather than relying only on the post-check
   # below. This is the cheap guard that makes that post-check nearly
   # unreachable.
-  if curl -sf "http://127.0.0.1:${port}/minio/health/ready" >/dev/null 2>&1; then
+  if minio_ready "$port"; then
     cat >&2 <<EOF
 minio start: something is ALREADY answering the MinIO health endpoint on
 127.0.0.1:${port} — a foreign or leaked server holds this port. Refusing to
@@ -249,8 +259,10 @@ EOF
   fi
 }
 
+# Start MinIO, suppressing its log tail when the offline supervisor owns it.
 start() {
-  local dir="$1" port="$2"
+  local dir="$1" port="$2" user="${3:-$GRANARY_MINIO_USER}" password="${4:-$GRANARY_MINIO_PASS}"
+  local mode="${5:-}"
   detect_platform
   local bin; bin="$(bin_path)"
   [ -x "$bin" ] || { echo "run 'ensure' first (no ${bin})" >&2; exit 1; }
@@ -261,7 +273,7 @@ start() {
   # top-level directory in the data dir (no mc/admin API needed —
   # verified empirically; the store client cannot create buckets).
   mkdir -p "$dir/granary-test"
-  MINIO_ROOT_USER="$GRANARY_MINIO_USER" MINIO_ROOT_PASSWORD="$GRANARY_MINIO_PASS" \
+  MINIO_ROOT_USER="$user" MINIO_ROOT_PASSWORD="$password" \
     "$bin" server --address "127.0.0.1:${port}" \
     --console-address "127.0.0.1:$((port + 1))" "$dir" \
     >"${dir}/minio.log" 2>&1 &
@@ -279,10 +291,12 @@ start() {
   # figure — this is polling with a delayed start, not a blind sleep: the
   # loop below still polls up to 30s past this point.
   sleep 0.5
-  # Poll ready; 30 s ceiling (plus the settle above) is ~150x the
-  # measured single-drive startup.
+  # Allow up to 30 s after the settle, including time in the probes.
+  # Leave a full second for the final curl because SECONDS has whole-second granularity.
+  local deadline=$((SECONDS + 30))
   for _ in $(seq 1 300); do
-    if curl -sf "http://127.0.0.1:${port}/minio/health/ready" >/dev/null 2>&1; then
+    (( SECONDS + 1 < deadline )) || break
+    if minio_ready "$port"; then
       local pid; pid="$(cat "${dir}/minio.pid")"
       # Fix A1: the health probe alone cannot tell "our server is ready"
       # from "a foreign server already owned this port and ours died on
@@ -292,8 +306,10 @@ start() {
       # returned 0 here anyway). Verify before trusting the probe.
       if ! pid_is_alive "$pid"; then
         echo "minio: health probe on 127.0.0.1:${port} succeeded but the pid we spawned (${pid}) is not alive — our process must have exited (most likely: the port was already taken and a FOREIGN server is answering the health probe instead of ours). refusing to report ready." >&2
-        echo "minio.log tail:" >&2
-        tail -20 "${dir}/minio.log" >&2
+        if [ "$mode" != offline ]; then
+          echo "minio.log tail:" >&2
+          tail -20 "${dir}/minio.log" >&2
+        fi
         rm -f "${dir}/minio.pid"
         exit 1
       fi
@@ -308,8 +324,10 @@ start() {
         owners="$(lsof -t -iTCP:"${port}" -sTCP:LISTEN 2>/dev/null || true)"
         if [ -n "$owners" ] && ! printf '%s\n' "$owners" | grep -qx "$pid"; then
           echo "minio: health probe on 127.0.0.1:${port} succeeded and pid ${pid} is alive, but lsof reports the port is held by pid(s) [${owners}], not ${pid} — a FOREIGN server is answering the health probe. refusing to report ready." >&2
-          echo "minio.log tail:" >&2
-          tail -20 "${dir}/minio.log" >&2
+          if [ "$mode" != offline ]; then
+            echo "minio.log tail:" >&2
+            tail -20 "${dir}/minio.log" >&2
+          fi
           kill "$pid" 2>/dev/null || true
           rm -f "${dir}/minio.pid"
           exit 1
@@ -320,16 +338,23 @@ start() {
     fi
     sleep 0.1
   done
-  echo "minio failed to become ready; log tail:" >&2
-  tail -20 "${dir}/minio.log" >&2
+  if [ "$mode" = offline ]; then
+    printf 'minio failed to become ready, so retry with %q serve-offline %q %q\n' "$0" "$dir" "$port" >&2
+  else
+    echo "minio failed to become ready; log tail:" >&2
+    tail -20 "${dir}/minio.log" >&2
+  fi
   kill "$(cat "${dir}/minio.pid")" 2>/dev/null || true
   exit 1
 }
 
+# Stop the given child or read the PID from the venue's pidfile.
 stop() {
-  local dir="$1"
-  [ -f "${dir}/minio.pid" ] || return 0
-  local pid; pid="$(cat "${dir}/minio.pid")"
+  local dir="$1" pid="${2:-}"
+  if [ -z "$pid" ]; then
+    [ -f "${dir}/minio.pid" ] || return 0
+    pid="$(cat "${dir}/minio.pid")"
+  fi
   if ! pid_is_alive "$pid"; then
     rm -f "${dir}/minio.pid"
     echo "minio already stopped (pid ${pid} was not running)"
@@ -370,6 +395,20 @@ stop() {
   echo "minio stopped"
 }
 
+# Reap the offline supervisor's own child before removing its scratch directory.
+stop_offline() {
+  trap '' INT TERM
+  local dir="$1" pid="$2"
+  if [ -n "$pid" ]; then
+    # The PID of a job that Bash has already reaped may have been reused.
+    if [ "$(jobs -p)" = "$pid" ]; then
+      stop "$dir" "$pid" || return 1
+    fi
+    wait "$pid" || true
+  fi
+  rm -rf -- "$dir"
+}
+
 run_tests() {
   ensure
   local dir="target/minio/test-data-$$" port="$TEST_PORT"
@@ -389,8 +428,27 @@ case "${1:-}" in
   path) detect_platform; bin_path ;;
   ensure) ensure ;;
   start)  [ $# -eq 3 ] || { echo "usage: $0 start DIR PORT" >&2; exit 1; }; ensure; start "$2" "$3" ;;
+  serve-offline)
+    [ $# -eq 3 ] || { echo "usage: $0 serve-offline DIR PORT" >&2; exit 1; }
+    ensure offline
+    offline_dir="$2"
+    umask 077
+    # Defer interruption until the result of mkdir establishes ownership.
+    offline_exit=0
+    trap 'offline_exit=130' INT
+    trap 'offline_exit=143' TERM
+    mkdir -- "$offline_dir"
+    # start's positional arguments can be active during EXIT. Its MinIO is the only background job.
+    trap 'stop_offline "$offline_dir" "${!:-}"' EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    [ "$offline_exit" -eq 0 ] || exit "$offline_exit"
+    export MINIO_UPDATE=off
+    start "$offline_dir" "$3" "${MINIO_ROOT_USER:?}" "${MINIO_ROOT_PASSWORD:?}" offline
+    wait "$!"
+    ;;
   stop)   [ $# -eq 2 ] || { echo "usage: $0 stop DIR" >&2; exit 1; }; stop "$2" ;;
   check-port) [ $# -eq 1 ] || { echo "usage: $0 check-port" >&2; exit 1; }; check_port "$TEST_PORT" ;;
   test)   run_tests ;;
-  *) echo "usage: $0 {path|ensure|start DIR PORT|stop DIR|check-port|test}" >&2; exit 1 ;;
+  *) echo "usage: $0 {path|ensure|start DIR PORT|serve-offline DIR PORT|stop DIR|check-port|test}" >&2; exit 1 ;;
 esac

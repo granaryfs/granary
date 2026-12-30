@@ -137,9 +137,15 @@ def next_stats(log):
     raise RuntimeError(f"no shield counters for {STATS_TIMEOUT_S} s in {log}")
 
 
+def proc_stat_fields(pid):
+    """Read Linux /proc/PID/stat fields from the process state onward."""
+    return Path(f"/proc/{pid}/stat").read_text(
+        encoding="utf-8", errors="surrogateescape").rpartition(")")[2].split()
+
+
 def cpu_seconds(pid):
     """The user and system CPU time of process PID."""
-    fields = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8").rpartition(")")[2].split()
+    fields = proc_stat_fields(pid)
     return (int(fields[11]) + int(fields[12])) / os.sysconf("SC_CLK_TCK")
 
 
