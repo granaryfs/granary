@@ -18,8 +18,6 @@ pub(crate) const HEADER_LEN: usize = MAGIC.len() + 3 + size_of::<u64>();
 pub(crate) const OPERATION_FLAGS: u8 = 7;
 /// Maximum size of a complete test-format birth record.
 pub(crate) const BIRTH_MAX_BYTES: usize = 49_152;
-/// Maximum size of a complete test-format cover record.
-pub(crate) const COVER_MAX_BYTES: usize = 1_130_496;
 /// Context string for the `BLAKE3` derive-key checksum on custody records.
 ///
 /// Callers of [`open_custody_record`] compute and verify the checksum over
@@ -216,6 +214,13 @@ impl<'a> CustodyRecord<'a> {
     pub const fn checksum(&self) -> &'a [u8; CUSTODY_CHECKSUM_LEN] {
         self.checksum
     }
+}
+
+/// A checked frame whose declared body is either complete or a truncated prefix.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum RecordEnvelopePrefix<'a> {
+    Complete(RecordEnvelope<'a>),
+    TruncatedBody(&'a [u8]),
 }
 
 /// A signer named by a signed record.
@@ -465,6 +470,29 @@ pub fn open_record_for_operation(
     operation: RecordOperation,
     cap: usize,
 ) -> Result<RecordEnvelope<'_>, RecordDecodeError> {
+    match open_record_envelope_prefix(bytes, expected_kind, expected_version, operation, cap)? {
+        RecordEnvelopePrefix::Complete(envelope) => Ok(envelope),
+        RecordEnvelopePrefix::TruncatedBody(_) => Err(DecodeError::Truncated.into()),
+    }
+}
+
+/// Opens a complete envelope or borrows the received prefix of a short body.
+///
+/// Dispatch is checked before the body is delimited. Only a complete body
+/// produces a [`RecordEnvelope`], with the trailer framed according to its kind.
+///
+/// # Errors
+/// Refuses oversized frames, malformed headers, reserved kinds, unsupported
+/// dispatch and, when the declared body is complete, trailing bytes that do not
+/// fit a bound or custody trailer. The bytes after a signed body are returned
+/// unchecked, even when there are none; [`open_signed_record`] checks them.
+pub(super) fn open_record_envelope_prefix(
+    bytes: &[u8],
+    expected_kind: RecordKind,
+    expected_version: u8,
+    operation: RecordOperation,
+    cap: usize,
+) -> Result<RecordEnvelopePrefix<'_>, RecordDecodeError> {
     if bytes.len() > cap {
         return Err(RecordDecodeError::TooLarge);
     }
@@ -492,6 +520,11 @@ pub fn open_record_for_operation(
         return Err(RecordDecodeError::InvalidFlags { flags });
     }
     let body_len = check_record_len(cursor.u64()?, cap)?;
+    if body_len > cursor.remaining() {
+        return Ok(RecordEnvelopePrefix::TruncatedBody(
+            cursor.remaining_bytes(),
+        ));
+    }
     let body = cursor.take(body_len)?;
     let trailer = match kind.trailer_family() {
         TrailerFamily::Bound => &[],
@@ -499,12 +532,12 @@ pub fn open_record_for_operation(
         TrailerFamily::Custody => cursor.take(CUSTODY_CHECKSUM_LEN)?,
     };
     cursor.finish()?;
-    Ok(RecordEnvelope {
+    Ok(RecordEnvelopePrefix::Complete(RecordEnvelope {
         kind,
         bytes,
         body,
         trailer,
-    })
+    }))
 }
 
 /// Returns the body of a bound record, refusing records from other trailer families.

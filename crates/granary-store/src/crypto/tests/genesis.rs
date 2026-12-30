@@ -4,12 +4,13 @@
 use std::collections::BTreeMap;
 
 use super::{RFC_TEST_1_SEED, SigningKey, hex, key_id};
+use crate::crypto::control_cover::{BirthCoverVerifyError, verify_birth_cover};
 use crate::crypto::record::{
     RecordVerifyError, SignerRole, VerifiedAuthorityKey, VerifiedAuthoritySet,
     verify_authority_key, verify_authority_set, verify_signatures,
 };
 use crate::crypto::{KEY_ID_LEN, PUBLIC_KEY_LEN};
-use granary_core::encoding::control_slot::{ControlSlot, SLOT_MAX_BYTES, SlotPredecessor};
+use granary_core::encoding::control_slot::{ControlSlot, SlotPredecessor};
 use granary_core::encoding::{self, Cursor, DecodeError, record::*};
 use granary_core::enrollment::{PRINCIPAL_ID_LEN, PrincipalId};
 use granary_core::hash::{GRAIN_ID_BINARY_LEN, GrainId};
@@ -19,6 +20,8 @@ const GOLDEN_BIRTH: &[u8] = include_bytes!("genesis/fixtures/birth.bin");
 const GOLDEN_SLOT: &[u8] = include_bytes!("genesis/fixtures/slot.bin");
 const GOLDEN_COVER: &[u8] = include_bytes!("genesis/fixtures/cover.bin");
 const GOLDEN_CHILDREN: &[u8] = include_bytes!("genesis/fixtures/children.bin");
+
+mod cover;
 
 #[test]
 fn genesis_matches_golden_bytes() {
@@ -96,6 +99,7 @@ fn genesis_rejects_wrong_birth_and_cover() {
     other.instance[0] ^= 1;
     let foreign = build_genesis(&other, &key).unwrap();
     let mut foreign_slot = fixture.clone();
+    foreign_slot.slots.clone_from(&foreign.slots);
     let mut body = cover.body()[..139].to_vec();
     body[66..99].copy_from_slice(
         &hash_record(&foreign.slots[0], SLOT_MAX_BYTES)
@@ -220,7 +224,8 @@ fn genesis_checks_birth_signature_before_body() {
     );
 }
 
-/// Checks copy equality and signatures before interpreting the cover body.
+/// Reports copy mismatches and bad signatures before cover body errors,
+/// although `ControlCover::open` parses the fixed body fields first.
 #[test]
 fn genesis_checks_cover_signature_before_body() {
     let (pins, _) = fixture_pins();
@@ -233,6 +238,39 @@ fn genesis_checks_cover_signature_before_body() {
     assert_eq!(
         (mismatched, verify_genesis(&fixture, &pins)),
         (Err(GenesisError::Copies), Err(GenesisError::Signature))
+    );
+}
+
+/// Checks that either family's copy mismatch precedes a bad birth signature.
+#[test]
+fn genesis_checks_copies_before_birth_signature() {
+    let (pins, _) = fixture_pins();
+    let mut fixture = Genesis::from_golden();
+    fixture.birth[1167] ^= 1;
+    assert_eq!(
+        verify_genesis(&fixture, &pins),
+        Err(GenesisError::Signature)
+    );
+    let mut different_cover = fixture.clone();
+    different_cover.covers[2][1557] ^= 1;
+    assert_eq!(
+        verify_genesis(&different_cover, &pins),
+        Err(GenesisError::Copies)
+    );
+    fixture.slots[1][0] ^= 1;
+    assert_eq!(verify_genesis(&fixture, &pins), Err(GenesisError::Copies));
+}
+
+/// Pins the maximum complete cover size used by the independent fixture opener.
+#[test]
+fn genesis_fixture_pins_cover_cap() {
+    let mut bytes = GOLDEN_COVER.to_vec();
+    bytes.resize(1_130_496, 0);
+    assert!(ControlCover::open_envelope(&bytes).is_ok());
+    bytes.push(0);
+    assert_eq!(
+        ControlCover::open_envelope(&bytes).unwrap_err(),
+        RecordDecodeError::TooLarge
     );
 }
 
@@ -499,159 +537,6 @@ fn slot_preserves_genesis_reference_and_length_errors() {
             Err(GenesisError::Length)
         ]
     );
-}
-
-#[test]
-fn cover_slots_require_intact_framing() {
-    let (pins, _) = fixture_pins();
-    let fixture = Genesis::from_golden();
-    let birth_hash = hash_record(GOLDEN_BIRTH, BIRTH_MAX_BYTES).unwrap();
-    let mut bytes = GOLDEN_COVER.to_vec();
-    bytes[1557] ^= 1;
-    let cover = ControlCover::open_envelope(&bytes)
-        .and_then(ControlCover::open)
-        .unwrap();
-    let (slots, status) = cover_slots(cover.slots, cover.count);
-    assert_eq!(status, Ok(()));
-    assert_eq!(slots, [GOLDEN_SLOT]);
-    assert_eq!(
-        verify_birth_slot(slots[0], &fixture.birth, birth_hash, pins.incarnation),
-        Ok(())
-    );
-
-    // Cover hash fields and coordinates carry no authority during extraction.
-    let mut malformed_position = bytes.clone();
-    malformed_position[19] = 0xff;
-    malformed_position[85] = 0xff;
-    malformed_position[68] = 0x80;
-    let cover = ControlCover::open_envelope(&malformed_position)
-        .and_then(ControlCover::open)
-        .unwrap();
-    assert_eq!(
-        cover_slots(cover.slots, cover.count),
-        (vec![GOLDEN_SLOT], Ok(()))
-    );
-
-    for length in [1333_u64, u64::MAX] {
-        bytes[158..166].copy_from_slice(&length.to_be_bytes());
-        let cover = ControlCover::open_envelope(&bytes)
-            .and_then(ControlCover::open)
-            .unwrap();
-        let (slots, status) = cover_slots(cover.slots, cover.count);
-        assert!(slots.is_empty());
-        assert_eq!(status, Err(GenesisError::SlotLength));
-    }
-    bytes[9] = 2;
-    assert!(ControlCover::open_envelope(&bytes).is_err());
-
-    let mut blobs = Vec::new();
-    push_blob(&mut blobs, GOLDEN_SLOT);
-    blobs.extend_from_slice(&u64::MAX.to_be_bytes());
-    push_blob(&mut blobs, GOLDEN_SLOT);
-    let (slots, status) = cover_slots(Cursor::new(&blobs), 3);
-    assert_eq!(slots, [GOLDEN_SLOT]);
-    assert_eq!(status, Err(GenesisError::SlotLength));
-    let (slots, status) = cover_slots(encoding::Cursor::new(&blobs), 2);
-    assert_eq!(slots, [GOLDEN_SLOT]);
-    assert_eq!(status, Err(GenesisError::SlotLength));
-    let (slots, status) = cover_slots(encoding::Cursor::new(&blobs), u64::MAX);
-    assert_eq!(slots, [GOLDEN_SLOT]);
-    assert_eq!(status, Err(GenesisError::SlotLength));
-}
-
-/// Uses blob boundaries for extraction and the declared count for countability.
-#[test]
-fn cover_slots_extract_independently_of_count() {
-    let mut blobs = Vec::new();
-    push_blob(&mut blobs, GOLDEN_SLOT);
-    for count in [0, 2] {
-        let (slots, status) = cover_slots(Cursor::new(&blobs), count);
-        assert_eq!(slots.len(), 1, "declared count {count}");
-        assert_eq!(slots[0], GOLDEN_SLOT);
-        assert_eq!(status, Err(GenesisError::SlotLength));
-    }
-
-    blobs.push(0);
-    assert_eq!(
-        cover_slots(Cursor::new(&blobs), 1),
-        (vec![GOLDEN_SLOT], Err(GenesisError::SlotLength))
-    );
-}
-
-/// Skips a truncated slot whose enclosing blob still has a valid boundary.
-#[test]
-fn cover_extracts_later_slots_after_truncated_envelope() {
-    let mut blobs = Vec::new();
-    push_blob(&mut blobs, &GOLDEN_SLOT[..1331]);
-    push_blob(&mut blobs, GOLDEN_SLOT);
-    assert_eq!(
-        cover_slots(Cursor::new(&blobs), 2),
-        (
-            vec![GOLDEN_SLOT],
-            Err(GenesisError::Record(DecodeError::Truncated.into()))
-        )
-    );
-}
-
-#[test]
-fn cover_extracts_later_slots_after_bad_envelope() {
-    let (pins, key) = fixture_pins();
-    let mut bad = GOLDEN_SLOT.to_vec();
-    bad[0] ^= 1;
-    let mut body = ControlCover::build(GOLDEN_SLOT, pins.birth, pins.incarnation);
-    body.truncate(131); // Everything before the count.
-    push_u64s(&mut body, [2]);
-    push_blob(&mut body, &bad);
-    push_blob(&mut body, GOLDEN_SLOT);
-    let bytes = push_signed(RecordKind::Cover, &body, &[(OFFLINE, &key)]);
-    let cover = ControlCover::open_envelope(&bytes)
-        .and_then(ControlCover::open)
-        .unwrap();
-    let (slots, status) = cover_slots(cover.slots, cover.count);
-    assert_eq!(slots, [GOLDEN_SLOT]);
-    assert_eq!(
-        status,
-        Err(GenesisError::Record(DecodeError::BadMagic.into()))
-    );
-    assert_eq!(
-        verify_birth_slot(slots[0], GOLDEN_BIRTH, pins.birth, pins.incarnation),
-        Ok(())
-    );
-
-    body.truncate(139 + 8 + bad.len());
-    push_u64s(&mut body, [u64::MAX]);
-    let bytes = push_signed(RecordKind::Cover, &body, &[(OFFLINE, &key)]);
-    let cover = ControlCover::open_envelope(&bytes)
-        .and_then(ControlCover::open)
-        .unwrap();
-    let (slots, status) = cover_slots(cover.slots, cover.count);
-    assert!(slots.is_empty());
-    assert_eq!(
-        status,
-        Err(GenesisError::Record(DecodeError::BadMagic.into()))
-    );
-}
-
-#[test]
-fn cover_extracts_all_slots_over_counting_budget() {
-    // Sixteen exact-fit blobs consume the budget. The next blob is still
-    // independently readable.
-    let mut large = record_envelope(RecordKind::Slot, 3, 65517, SLOT_MAX_BYTES)
-        .unwrap()
-        .to_vec();
-    large.resize(SLOT_MAX_BYTES, 0);
-    let mut blobs = Vec::new();
-    for _ in 0..17 {
-        push_blob(&mut blobs, &large);
-    }
-    let budget = 16 * (8 + SLOT_MAX_BYTES);
-    let (slots, status) = cover_slots(Cursor::new(&blobs[..budget]), 16);
-    assert_eq!(slots.len(), 16);
-    assert_eq!(status, Ok(()));
-    let (slots, status) = cover_slots(encoding::Cursor::new(&blobs), 17);
-    assert_eq!(slots.len(), 17);
-    assert!(slots.iter().all(|slot| *slot == large));
-    assert_eq!(status, Err(GenesisError::SlotBytes));
 }
 
 #[test]
@@ -1006,6 +891,7 @@ fn signature_binds_the_received_envelope() {
 // The independent genesis fixture pins the signed record caps.
 const BIRTH_MAX_BYTES: usize = 49_152;
 const COVER_MAX_BYTES: usize = 1_130_496;
+const SLOT_MAX_BYTES: usize = 65_536;
 const ROW_MAX_BYTES: usize = 65_536;
 const OFFLINE: PrincipalId = PrincipalId::from_bytes([0x11; 16]);
 const WITNESS: PrincipalId = PrincipalId::from_bytes([0x12; 16]);
@@ -1043,8 +929,6 @@ enum GenesisError {
     Route,
     Signature,
     Slot,
-    SlotLength,
-    SlotBytes,
     Record(RecordDecodeError),
     Encoding,
     Grant,
@@ -1102,7 +986,6 @@ fn fixture_pins() -> (GenesisPins, SigningKey) {
 const BLOCK_LEAF_MAX_BYTES: usize = 1_048_758;
 const BLOCK_INNER_MAX_BYTES: usize = 710;
 const VALUE_LEAF_MAX_BYTES: usize = 65_702;
-const COVER_SLOT_BYTES: usize = 1_048_576;
 const BLOCK_FANOUT: usize = 16;
 
 const NONCE: [u8; 16] = [0x21; 16];
@@ -1173,7 +1056,7 @@ fn build_genesis(pins: &GenesisPins, key: &SigningKey) -> Result<Genesis, Genesi
     })
 }
 
-/// Checks an ordinary genesis against the supplied pins and the zero-position copies.
+/// Checks copy equality before verifying the birth and zero position against the pins.
 fn verify_genesis(fixture: &Genesis, pins: &GenesisPins) -> Result<GrainId, GenesisError> {
     require(
         fixture.slots[0] == fixture.slots[1]
@@ -1183,35 +1066,26 @@ fn verify_genesis(fixture: &Genesis, pins: &GenesisPins) -> Result<GrainId, Gene
                 .all(|bytes| bytes == &fixture.covers[0]),
         GenesisError::Copies,
     )?;
-
     let birth = open_record_envelope(&fixture.birth, RecordKind::Birth, 3, 1, BIRTH_MAX_BYTES)?;
     Birth::verify(birth, pins, &fixture.children)?;
     let birth_hash = hash_record(&fixture.birth, BIRTH_MAX_BYTES)?;
     require(birth_hash == pins.birth, GenesisError::Pin)?;
-    let envelope = ControlCover::open_envelope(&fixture.covers[0])?;
-    verify_signers(&open_signed_record(envelope)?, &pins.offline)?;
-    let cover = ControlCover::open(envelope)?;
-    let (slots, countability) = cover_slots(cover.slots, cover.count);
-    countability?;
-    for slot in &slots {
-        verify_birth_slot(slot, &fixture.birth, birth_hash, pins.incarnation)?;
-    }
-    verify_birth_slot(
-        &fixture.slots[0],
+    verify_birth_cover(
+        &fixture.covers.each_ref().map(Vec::as_slice),
+        fixture.slots.each_ref().map(Vec::as_slice),
         &fixture.birth,
         birth_hash,
         pins.incarnation,
-    )?;
-    let slot_hash = hash_record(&fixture.slots[0], SLOT_MAX_BYTES)?;
-    require(
-        slots.as_slice() == [fixture.slots[0].as_slice()]
-            && cover.birth == birth_hash.to_bytes()
-            && cover.incarnation == pins.incarnation
-            && !cover.has_predecessor
-            && cover.coordinates == [0, 0, 0, 0, 1, 1]
-            && cover.slot == slot_hash.to_bytes(),
-        GenesisError::Cover,
-    )?;
+        &pins.offline,
+    )
+    .map_err(|error| match error {
+        BirthCoverVerifyError::Copies => GenesisError::Copies,
+        BirthCoverVerifyError::Record(error) => GenesisError::Record(error),
+        BirthCoverVerifyError::Signer(RecordVerifyError::Signature) => GenesisError::Signature,
+        BirthCoverVerifyError::Signer(_) => GenesisError::Authority,
+        BirthCoverVerifyError::Position | BirthCoverVerifyError::SlotHash => GenesisError::Cover,
+        BirthCoverVerifyError::Slot => GenesisError::Slot,
+    })?;
     verify_copy_names(&pins.route)?;
     Ok(birth_hash)
 }
@@ -1752,109 +1626,26 @@ fn verify_birth_slot(
         .map_err(|_| GenesisError::Slot)
 }
 
-struct ControlCover<'a> {
-    birth: &'a [u8],
-    incarnation: &'a [u8],
-    has_predecessor: bool,
-    slot: &'a [u8],
-    coordinates: [u64; 6],
-    count: u64,
-    slots: Cursor<'a>,
-}
+struct ControlCover;
 
-impl<'a> ControlCover<'a> {
-    /// Builds cover zero's body from its exact slot and birth.
+impl ControlCover {
+    /// Builds an independent cover zero body from its exact slot and birth.
     fn build(slot: &[u8], birth_hash: GrainId, incarnation: [u8; 16]) -> Vec<u8> {
         let mut body = birth_hash.to_bytes().to_vec();
         body.extend_from_slice(&incarnation);
         push_u64s(&mut body, [0]);
         body.push(0); // No predecessor.
         push_u64s(&mut body, [0]);
-        body.extend_from_slice(&hash_record(slot, SLOT_MAX_BYTES).unwrap().to_bytes());
+        body.extend_from_slice(&GrainId::of(slot).to_bytes());
         push_u64s(&mut body, [0, 0, 1, 1, 1]);
         push_blob(&mut body, slot);
         body
     }
 
-    /// Delimits the bounded cover envelope for reading or signature verification.
-    fn open_envelope(bytes: &'a [u8]) -> Result<RecordEnvelope<'a>, GenesisError> {
-        Ok(open_record_envelope(
-            bytes,
-            RecordKind::Cover,
-            3,
-            1,
-            COVER_MAX_BYTES,
-        )?)
+    /// Opens the fixture envelope for tests exercising the common signed trailer.
+    fn open_envelope(bytes: &[u8]) -> Result<RecordEnvelope<'_>, RecordDecodeError> {
+        open_record_envelope(bytes, RecordKind::Cover, 3, 1, COVER_MAX_BYTES)
     }
-
-    /// Parses cover coordinates and locates the slot blobs without checking signatures.
-    fn open(envelope: RecordEnvelope<'a>) -> Result<Self, GenesisError> {
-        let mut slots = Cursor::new(envelope.body());
-        let birth = slots.take(GRAIN_ID_BINARY_LEN)?;
-        let incarnation = slots.take(16)?;
-        let number = slots.u64()?;
-        let has_predecessor = match slots.u8()? {
-            0 => false,
-            1 => {
-                // Delimit the predecessor even if its digest is invalid.
-                slots.take(GRAIN_ID_BINARY_LEN)?;
-                true
-            }
-            _ => return Err(GenesisError::Cover),
-        };
-        let last = slots.u64()?;
-        let slot = slots.take(GRAIN_ID_BINARY_LEN)?;
-        let coordinates = [
-            number,
-            last,
-            slots.u64()?,
-            slots.u64()?,
-            slots.u64()?,
-            slots.u64()?,
-        ];
-        let count = slots.u64()?;
-        Ok(Self {
-            birth,
-            incarnation,
-            has_predecessor,
-            slot,
-            coordinates,
-            count,
-            slots,
-        })
-    }
-}
-
-/// Collects intact framed slots and reports the first reason the cover cannot count.
-///
-/// Extraction follows blob lengths to the end of the body or a bad length.
-/// A mismatched count, bad slot frame or exceeded byte limit prevents counting.
-fn cover_slots(mut cursor: Cursor<'_>, count: u64) -> (Vec<&[u8]>, Result<(), GenesisError>) {
-    let mut slots = Vec::new();
-    let mut first_error = None;
-    let mut total = 0_usize;
-    let mut blobs_found = 0_u64;
-    while cursor.remaining() != 0 {
-        let Ok(slot) = take_blob(&mut cursor, SLOT_MAX_BYTES) else {
-            first_error.get_or_insert(GenesisError::SlotLength);
-            break;
-        };
-        blobs_found = blobs_found.saturating_add(1);
-        total = total.saturating_add(slot.len());
-        if total > COVER_SLOT_BYTES {
-            first_error.get_or_insert(GenesisError::SlotBytes);
-        }
-        match open_record_envelope(slot, RecordKind::Slot, 3, 1, SLOT_MAX_BYTES) {
-            Ok(_) => slots.push(slot),
-            Err(error) => {
-                first_error.get_or_insert(error.into());
-            }
-        }
-    }
-    if blobs_found != count {
-        first_error.get_or_insert(GenesisError::SlotLength);
-    }
-    (slots, first_error.map_or(Ok(()), Err))
 }
 
 /// Encodes a record body with its envelope, ready for a kind-selected trailer.

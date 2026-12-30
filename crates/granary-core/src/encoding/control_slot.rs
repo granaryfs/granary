@@ -16,7 +16,7 @@ pub const SLOT_MAX_BYTES: usize = 65_536;
 const ID_LEN: usize = 16;
 const ZERO_BODY_OVERHEAD: usize = GRAIN_ID_BINARY_LEN + 2 * ID_LEN + 2 * size_of::<u64>() + 1;
 const PREDECESSOR_LEN: usize = 3 * size_of::<u64>() + GRAIN_ID_BINARY_LEN;
-const COORDINATE_LIMIT: u64 = 1 << 63;
+pub(super) const COORDINATE_LIMIT: u64 = 1 << 63;
 
 /// Declared link to the preceding slot and its two list places.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

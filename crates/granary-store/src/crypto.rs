@@ -205,6 +205,7 @@ fn is_trusted_public_key(public: &[u8; PUBLIC_KEY_LEN]) -> bool {
     *public != [0; PUBLIC_KEY_LEN]
 }
 
+pub mod control_cover;
 pub mod record;
 mod root_check;
 #[cfg(test)]
