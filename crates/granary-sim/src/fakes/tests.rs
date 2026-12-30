@@ -1936,3 +1936,272 @@ fn lost_create_with_lost_probe_keeps_the_root() {
     assert_eq!(pends_once(sim.oracle().get_root(VOL, 1)), Ok(Some(vec![1])));
     assert!(store.unfired_faults().is_empty());
 }
+
+/// A repeated write is separate store work and survives the issuer's death.
+#[test]
+fn delivery_repeated_request_survives_crash() {
+    let sim = Sim::new();
+    let writer = sim.node(
+        0,
+        Faults::just(Fault::On {
+            op: StoreOp::WriteHint,
+            occurrence: 0,
+            effect: StoreFault::RepeatRequest { release_after: 1 },
+        })
+        .with(Fault::CrashAt(1)),
+    );
+    let reader = sim.node(1, Faults::none());
+    let oracle = sim.oracle();
+    assert_eq!(pends_once(writer.write_hint(VOL, 7)), Ok(()));
+    assert_eq!(pends_once(writer.write_hint(VOL, 8)), Err(injected()));
+    assert!(writer.crashed());
+    assert_eq!(
+        pends_once(oracle.read_hint(VOL, None)),
+        Ok(HintRead::Current {
+            seq: 7,
+            token: HintToken("1".to_owned()),
+        }),
+        "the copy must wait for its release boundary"
+    );
+    assert_eq!(
+        pends_once(reader.read_hint(VOL, None)),
+        Ok(HintRead::Current {
+            seq: 7,
+            token: HintToken("2".to_owned()),
+        }),
+        "the store must execute the copy before this read"
+    );
+    let trace = sim.trace();
+    assert_eq!(writer.store_ops(), 2);
+    assert_eq!(crate::scenario::handoffs(&trace), 2);
+    let [original, crash, oracle_read, copy, read] = trace.entries() else {
+        panic!("expected a write, crash, oracle read, release and reader call: {trace}");
+    };
+    assert_eq!(crate::scenario::store_ops(&trace, 0), [original, crash]);
+    assert!(matches!(original.op, Op::WriteHint { seq: 7, .. }));
+    assert!(matches!(crash.op, Op::WriteHint { seq: 8, .. }));
+    assert_eq!(crash.effect, Some(StoreEffect::None));
+    assert_eq!(crash.outcome, Outcome::Failed(TraceError::Injected));
+    assert_eq!(copy.op, original.op);
+    assert_eq!(copy.node, 0, "the release belongs to the crashed issuer");
+    assert!(matches!(oracle_read.op, Op::ReadHint { .. }));
+    assert_eq!(oracle_read.node, Sim::ORACLE_NODE);
+    assert_eq!(read.op, oracle_read.op);
+    assert_eq!(read.node, 1);
+    assert_eq!(
+        [original, copy].map(|entry| (entry.release_of, entry.effect, entry.outcome)),
+        [
+            (None, Some(StoreEffect::Created), Outcome::Ok),
+            (Some(0), Some(StoreEffect::Rewritten), Outcome::NoAnswer),
+        ]
+    );
+    assert!(writer.unfired_faults().is_empty());
+}
+
+/// Replaying a conditional replacement uses the revision from the original request.
+#[test]
+fn delivery_repeated_replace_checks_original_revision() {
+    let sim = Sim::new();
+    let writer = sim.node(
+        0,
+        Faults::just(Fault::On {
+            op: StoreOp::ReplaceNamed,
+            occurrence: 0,
+            effect: StoreFault::RepeatRequest { release_after: 0 },
+        }),
+    );
+    let reader = sim.node(1, Faults::none());
+    assert_eq!(
+        pends_once(writer.create_named(NAMED, vec![1])),
+        Ok(NamedCreate::Created(NamedRevision(1)))
+    );
+    assert_eq!(
+        pends_once(writer.replace_named(NAMED, NamedRevision(1), vec![2])),
+        Ok(NamedRevision(2))
+    );
+    assert_eq!(
+        pends_once(reader.get_named(NAMED)),
+        Ok(Some((vec![2], NamedRevision(2))))
+    );
+    let trace = sim.trace();
+    let [_, original, copy, read] = trace.entries() else {
+        panic!("expected a create, replacement, release and read: {trace}");
+    };
+    assert!(matches!(original.op, Op::ReplaceNamed { revision: 1, .. }));
+    assert_eq!(copy.op, original.op);
+    assert!(matches!(read.op, Op::GetNamed { .. }));
+    assert_eq!(
+        [original, copy].map(|entry| (entry.release_of, entry.effect, entry.outcome)),
+        [
+            (None, Some(StoreEffect::Rewritten), Outcome::Ok),
+            (
+                Some(1),
+                Some(StoreEffect::Refused(TraceError::Precondition)),
+                Outcome::NoAnswer,
+            ),
+        ]
+    );
+    assert_eq!(writer.store_ops(), 2);
+    assert!(writer.state().held.is_empty(), "only one copy was queued");
+    assert!(writer.unfired_faults().is_empty());
+}
+
+/// A refused replacement's copy can commit and leaves the next fault for a real call.
+#[test]
+fn delivery_repeated_replace_can_commit_after_refusal() {
+    let sim = Sim::new();
+    let writer = sim.node(
+        0,
+        Faults::just(Fault::On {
+            op: StoreOp::ReplaceNamed,
+            occurrence: 0,
+            effect: StoreFault::RepeatRequest { release_after: 1 },
+        })
+        .with(Fault::On {
+            op: StoreOp::ReplaceNamed,
+            occurrence: 1,
+            effect: StoreFault::LoseRequest,
+        }),
+    );
+    let other = sim.node(1, Faults::none());
+    assert_eq!(
+        pends_once(writer.replace_named(NAMED, NamedRevision(1), vec![2])),
+        Err(RootStoreError::Precondition)
+    );
+    assert_eq!(
+        pends_once(other.create_named(NAMED, vec![1])),
+        Ok(NamedCreate::Created(NamedRevision(1)))
+    );
+    assert_eq!(
+        pends_once(other.get_named(NAMED)),
+        Ok(Some((vec![2], NamedRevision(2)))),
+        "the released copy must commit the original bytes"
+    );
+    assert_eq!(
+        pends_once(writer.replace_named(NAMED, NamedRevision(2), vec![3])),
+        Err(injected()),
+        "the next real replacement must still hit occurrence 1"
+    );
+    assert_eq!(
+        pends_once(other.get_named(NAMED)),
+        Ok(Some((vec![2], NamedRevision(2)))),
+        "the replacement whose request was lost must leave the copy's commit intact"
+    );
+    assert_eq!(writer.store_ops(), 2);
+    assert!(writer.unfired_faults().is_empty());
+
+    let trace = sim.trace();
+    let [original, _, copy, read, next, readback] = trace.entries() else {
+        panic!("expected a refusal, create, release, read, lost request and readback: {trace}");
+    };
+    assert!(matches!(original.op, Op::ReplaceNamed { revision: 1, .. }));
+    assert_eq!(
+        (original.release_of, original.effect, original.outcome),
+        (
+            None,
+            Some(StoreEffect::Refused(TraceError::Precondition)),
+            Outcome::Failed(TraceError::Precondition),
+        ),
+        "the trace must record the original refusal"
+    );
+    assert_eq!(copy.op, original.op);
+    assert_eq!(copy.release_of, Some(0));
+    assert_eq!(copy.effect, Some(StoreEffect::Rewritten));
+    assert_eq!(copy.outcome, Outcome::NoAnswer);
+    assert!(matches!(read.op, Op::GetNamed { .. }));
+    assert!(matches!(next.op, Op::ReplaceNamed { revision: 2, .. }));
+    assert_eq!(next.effect, Some(StoreEffect::None));
+    assert_eq!(next.outcome, Outcome::Failed(TraceError::Injected));
+    assert_eq!(readback.op, read.op);
+}
+
+/// A repeated answer records two deliveries and leaves no second write for the next call.
+#[test]
+fn delivery_repeated_answer_executes_write_once() {
+    let sim = Sim::new();
+    let writer = sim.node(
+        0,
+        Faults::just(Fault::On {
+            op: StoreOp::WriteHint,
+            occurrence: 0,
+            effect: StoreFault::RepeatAnswer,
+        }),
+    );
+    let reader = sim.node(1, Faults::none());
+    assert_eq!(pends_once(writer.write_hint(VOL, 7)), Ok(()));
+    let readback = pends_once(reader.read_hint(VOL, None));
+    let trace = sim.trace();
+    assert_eq!(
+        trace.render(),
+        concat!(
+            "n0 write-hint vol=sim-vol seq=7 effect=created -> no-answer\n",
+            "n0 deliver-answer answer-of=0 -> ok\n",
+            "n0 deliver-answer answer-of=0 -> ok\n",
+            "n1 read-hint vol=sim-vol effect=read -> ok\n",
+        ),
+        "expected one write, two deliveries and the reader call"
+    );
+    assert_eq!(
+        readback,
+        Ok(HintRead::Current {
+            seq: 7,
+            token: HintToken("1".to_owned()),
+        }),
+        "the hint token must reflect one write"
+    );
+    assert_eq!(writer.store_ops(), 1);
+    assert_eq!(crate::scenario::store_ops(&trace, 0).len(), 1);
+    assert!(writer.unfired_faults().is_empty());
+}
+
+/// Losing a successful replacement's answer leaves one commit and no success delivery.
+#[test]
+fn delivery_lost_replace_answer_keeps_commit() {
+    let sim = Sim::new();
+    let writer = sim.node(
+        0,
+        Faults::just(Fault::On {
+            op: StoreOp::ReplaceNamed,
+            occurrence: 0,
+            effect: StoreFault::LoseAnswer,
+        }),
+    );
+    let reader = sim.node(1, Faults::none());
+    assert_eq!(
+        pends_once(writer.create_named(NAMED, vec![1])),
+        Ok(NamedCreate::Created(NamedRevision(1)))
+    );
+    assert_eq!(
+        pends_once(writer.replace_named(NAMED, NamedRevision(1), vec![2])),
+        Err(injected())
+    );
+    assert_eq!(
+        pends_once(sim.oracle().get_named(NAMED)),
+        Ok(Some((vec![2], NamedRevision(2))))
+    );
+    assert_eq!(
+        pends_once(writer.replace_named(NAMED, NamedRevision(1), vec![2])),
+        Err(RootStoreError::Precondition)
+    );
+    assert_eq!(
+        pends_once(reader.get_named(NAMED)),
+        Ok(Some((vec![2], NamedRevision(2)))),
+        "the stale retry must leave the lost-answer commit intact"
+    );
+    let trace = sim.trace();
+    let [_, lost, _, refused, readback] = trace.entries() else {
+        panic!("expected create, replacement, oracle read, refused retry and reader call: {trace}");
+    };
+    assert!(matches!(lost.op, Op::ReplaceNamed { revision: 1, .. }));
+    assert_eq!(lost.effect, Some(StoreEffect::Rewritten));
+    assert_eq!(lost.outcome, Outcome::Failed(TraceError::Injected));
+    assert_eq!(refused.op, lost.op);
+    assert_eq!(
+        refused.effect,
+        Some(StoreEffect::Refused(TraceError::Precondition))
+    );
+    assert_eq!(refused.outcome, Outcome::Failed(TraceError::Precondition));
+    assert!(matches!(readback.op, Op::GetNamed { .. }));
+    assert_eq!(readback.node, 1);
+    assert!(writer.unfired_faults().is_empty());
+}

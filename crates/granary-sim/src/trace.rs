@@ -476,10 +476,9 @@ pub enum Op {
         /// Address requested.
         addr: Address,
     },
-    /// A deferred `put_root` reaching its release point: the held write
-    /// applied create-only, recorded under the node that issued it. Not
-    /// an operation any node issued at that point. The entry links back
-    /// to the original invocation.
+    /// Release of a deferred or repeated `put_root`. The store applies
+    /// the create-only request and records the release under the original
+    /// issuer with a link to the original invocation.
     ReleaseRoot {
         /// Volume namespace.
         volume: Volume,
@@ -488,7 +487,8 @@ pub enum Op {
         /// Address of the held root bytes.
         addr: Address,
     },
-    /// Delivery of a delayed store answer under the node that issued the request.
+    /// Delivery of a delayed or immediately repeated store answer under
+    /// the node that issued the request.
     DeliverAnswer {
         /// The zero-based trace position of the invocation.
         answer_of: usize,
@@ -1174,7 +1174,7 @@ impl fmt::Display for LogOp {
     }
 }
 
-/// What reached the caller.
+/// The outcome recorded for a trace entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     /// Succeeded.
@@ -1187,7 +1187,7 @@ pub enum Outcome {
     Absent,
     /// Failed, from the fixed vocabulary.
     Failed(TraceError),
-    /// No answer has reached the caller.
+    /// This entry records no answer.
     NoAnswer,
 }
 
@@ -1247,7 +1247,7 @@ pub struct Entry {
     pub outcome: Outcome,
     /// The effect of a simulated remote store operation.
     pub effect: Option<StoreEffect>,
-    /// For a delayed effect, the zero-based trace position of its invocation.
+    /// For the release of a held request, the zero-based trace position of its invocation.
     pub release_of: Option<usize>,
 }
 
