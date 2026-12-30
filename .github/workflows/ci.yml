@@ -31,7 +31,8 @@ env:
 jobs:
   changes:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    # Usually under a minute, but one good run took 4 (December 2026).
+    timeout-minutes: 10
     permissions: { contents: read }
     outputs:
       mode: ${{ steps.mode.outputs.mode }}
@@ -440,7 +441,8 @@ jobs:
     # 15.6 min on main (2026-11-28), 14.8 of them check-mount-write-path's
     # self-test (172 cases), which now runs as four parallel shards. The
     # cases grow with the refusal catalogue; 15 cancelled loaded runners.
-    timeout-minutes: 25
+    # Good runs took up to 24 min in December 2026.
+    timeout-minutes: 45
     permissions: { contents: read }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -801,8 +803,9 @@ jobs:
     # site in the client daemon body, which the macOS copy of this gate
     # structurally cannot reach.
     runs-on: ubuntu-24.04
-    # The bound leaves room for load on a shared runner.
-    timeout-minutes: 30
+    # The bound leaves room for load on a shared runner: good runs took up to
+    # 25 min in December 2026, and 30 cancelled a slow one with no failed test.
+    timeout-minutes: 45
     permissions: { contents: read }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
