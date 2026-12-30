@@ -832,3 +832,76 @@ fn folder_validation_carries_changed_left_context_across_upper_parents() {
         Err(ListValidationError::FolderUnexpectedCut { height: 0 })
     ));
 }
+
+#[test]
+fn folder_stretch_walk_reports_natural_end_and_eof_with_immediate_endpoints() {
+    for profile in [FolderProfile::WORKING, FolderProfile::COMPATIBILITY] {
+        let forced = profile.row_limit();
+        let entries: Vec<_> = (0..forced + 2)
+            .map(|i| {
+                entry(
+                    name(i, 16, |n| {
+                        raw(0, n, profile.divisor()) == (i == forced)
+                            && !raw(1, n, profile.divisor())
+                    }),
+                    0,
+                )
+            })
+            .collect();
+        let (content, parts) = build(profile, entries.iter().cloned());
+        let mut walk = FolderStretchWalk::new::<io::Error>(content, profile, Read).unwrap();
+        let mut provider = fetch(profile, &parts);
+        let mut stretches = Vec::new();
+        let mut count = 0;
+        while let Some((name, _)) = walk
+            .next_entry(&mut provider, |stretch| {
+                stretches.push(stretch);
+                Ok(())
+            })
+            .unwrap()
+        {
+            assert_eq!(name, &entries[count].name);
+            count += 1;
+        }
+        assert_eq!(count, forced + 2);
+        let coordinates: Vec<_> = stretches
+            .iter()
+            .map(|s| (s.height(), s.row_count(), s.first_name(), s.last_name()))
+            .collect();
+        assert_eq!(
+            coordinates,
+            [
+                (
+                    0,
+                    u64::try_from(forced).unwrap() + 1,
+                    &entries[0].name,
+                    &entries[forced].name
+                ),
+                (0, 1, &entries[forced + 1].name, &entries[forced + 1].name),
+                (1, 3, &entries[0].name, &entries[forced + 1].name),
+            ]
+        );
+
+        let suppressed = (0..30).map(|i| {
+            entry(
+                name(i, 16, |n| {
+                    raw(0, n, profile.divisor()) == (i == 23 || i == 25)
+                }),
+                0,
+            )
+        });
+        let (content, parts) = build(profile, suppressed);
+        let mut walk = FolderStretchWalk::new::<io::Error>(content, profile, Read).unwrap();
+        let mut provider = fetch(profile, &parts);
+        let mut counts = Vec::new();
+        while walk
+            .next_entry(&mut provider, |stretch| {
+                counts.push(stretch.row_count());
+                Ok(())
+            })
+            .unwrap()
+            .is_some()
+        {}
+        assert_eq!(counts, [30]);
+    }
+}

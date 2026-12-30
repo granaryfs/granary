@@ -20,6 +20,9 @@ use crate::manifest::Name;
 
 use super::ListValidationError;
 
+mod stretch;
+pub use stretch::{FolderStretch, FolderStretchWalk};
+
 /// Proof of one folder list under its selected profile and operation.
 ///
 /// The proof covers immediate entries and their declared summaries. Nested
@@ -88,6 +91,7 @@ pub fn validate_folder<E: std::error::Error + Send + Sync + 'static, B: AsRef<[u
 }
 
 /// Raw-end history and occupancy of the current folder part at one height.
+#[derive(Debug)]
 pub(super) struct Cuts {
     ends: NaturalEnds,
     count: usize,
@@ -143,6 +147,7 @@ impl Cuts {
 }
 
 /// Validates a folder list in order and can suspend between immediate entries.
+#[derive(Debug)]
 pub(super) struct FolderValidator {
     profile: FolderProfile,
     operation: RecordOperation,
@@ -188,6 +193,20 @@ impl FolderValidator {
         &mut self,
         fetch: &mut impl FnMut(GrainId, usize) -> Result<Option<B>, E>,
     ) -> Result<Option<FolderEntryKind>, ListValidationError<E>> {
+        self.next_entry(fetch, |_, _, _, _| Ok(()))
+    }
+
+    /// Advances one entry, observing new parts after their local checks.
+    fn next_entry<E, B: AsRef<[u8]>>(
+        &mut self,
+        fetch: &mut impl FnMut(GrainId, usize) -> Result<Option<B>, E>,
+        mut observe: impl FnMut(
+            FolderRoot,
+            &FolderPart,
+            bool,
+            Option<&Name>,
+        ) -> Result<(), ListValidationError<E>>,
+    ) -> Result<Option<FolderEntryKind>, ListValidationError<E>> {
         loop {
             if let Some(entry) = self.leaf.next() {
                 self.previous = Some(entry.name);
@@ -202,7 +221,9 @@ impl FolderValidator {
             } else {
                 return Ok(None);
             };
-            match self.fetch_part(root, separator.as_ref(), fetch)? {
+            let (part, natural_end) = self.fetch_part(root, separator.as_ref(), fetch)?;
+            observe(root, &part, natural_end, self.previous.as_ref())?;
+            match part {
                 FolderPart::Leaf(rows) => self.leaf = rows.into_iter(),
                 FolderPart::Upper { rows, .. } => {
                     self.upper
@@ -219,19 +240,16 @@ impl FolderValidator {
         self.leaf.len() + self.upper.retained_row_count()
     }
 
-    /// Fetches a part and checks its separator, name boundary and cuts before use.
+    /// Checks a part and reports whether its last row ends a natural stretch.
     fn fetch_part<E, B: AsRef<[u8]>>(
         &mut self,
         root: FolderRoot,
         separator: Option<&Name>,
         fetch: &mut impl FnMut(GrainId, usize) -> Result<Option<B>, E>,
-    ) -> Result<FolderPart, ListValidationError<E>> {
+    ) -> Result<(FolderPart, bool), ListValidationError<E>> {
         let part = fetch_folder_part(root, self.profile, self.operation, fetch)
             .map_err(ListValidationError::Read)?;
-        let first = match &part {
-            FolderPart::Leaf(rows) => rows.first().map(|row| &row.name),
-            FolderPart::Upper { rows, .. } => rows.first().map(|row| &row.first_name),
-        };
+        let first = part.first_name();
         if separator.is_some() && separator != first {
             return Err(ListValidationError::SeparatorMismatch { id: root.id });
         }
@@ -265,7 +283,7 @@ impl FolderValidator {
                 )?;
             }
         }
-        Ok(part)
+        Ok((part, cuts.natural_end))
     }
 }
 

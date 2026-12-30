@@ -6,7 +6,7 @@
 use std::{collections::BTreeMap, fmt};
 
 mod folder;
-pub use folder::{ValidatedFolderList, validate_folder};
+pub use folder::{FolderStretch, FolderStretchWalk, ValidatedFolderList, validate_folder};
 
 mod tree;
 pub use tree::{ValidatedTree, validate_tree};
