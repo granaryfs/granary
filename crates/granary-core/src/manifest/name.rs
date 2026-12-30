@@ -83,6 +83,17 @@ impl Name {
         &self.0
     }
 
+    /// Copies this checked name into independently owned storage.
+    ///
+    /// # Errors
+    /// Returns a reservation error if the new storage cannot be allocated.
+    pub fn try_clone(&self) -> Result<Self, std::collections::TryReserveError> {
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(self.0.len())?;
+        bytes.extend_from_slice(&self.0);
+        Ok(Self(bytes))
+    }
+
     /// Returns the capacity of the name's backing byte vector.
     #[must_use]
     pub(crate) fn capacity(&self) -> usize {

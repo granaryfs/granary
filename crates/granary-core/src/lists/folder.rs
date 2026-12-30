@@ -206,7 +206,7 @@ impl FolderChild {
 }
 
 /// Pending upper rows on one path through a folder list.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(super) struct FolderParents(Vec<(FolderRoot, std::vec::IntoIter<FolderChild>)>);
 
 impl FolderParents {
@@ -249,6 +249,14 @@ pub enum FolderPart {
 }
 
 impl FolderPart {
+    /// Returns the first immediate name represented by this part.
+    pub(super) fn first_name(&self) -> Option<&Name> {
+        match self {
+            Self::Leaf(rows) => rows.first().map(|row| &row.name),
+            Self::Upper { rows, .. } => rows.first().map(|row| &row.first_name),
+        }
+    }
+
     /// Encodes a locally valid folder part under the selected test profile.
     ///
     /// # Errors

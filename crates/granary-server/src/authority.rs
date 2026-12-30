@@ -118,6 +118,9 @@ mod ready;
 mod start;
 pub(crate) use start::marker_admits;
 mod state;
+// The publication path will call the stretch guard when it is wired in.
+#[cfg(test)]
+mod stretch;
 mod submission;
 mod worker;
 

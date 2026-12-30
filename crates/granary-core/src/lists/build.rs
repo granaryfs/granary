@@ -87,6 +87,7 @@ pub fn build_file<E: std::error::Error + Send + Sync + 'static>(
 }
 
 /// Bounds and errors for the parts at each height.
+#[derive(Debug)]
 pub(super) struct PartLimits {
     rows: usize,
     row_bytes: usize,
