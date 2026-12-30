@@ -485,20 +485,32 @@ pub const RECORD_DECODE_MAX_BYTES: usize = crate::encoding::record::COVER_MAX_BY
 /// Selector 0 decodes a control slot and re-encodes it on success. Selectors 1
 /// and 2 open a birth or cover envelope, respectively, then check its signed
 /// trailer if the envelope opens. Selector 3 decodes a standalone birth
-/// authority field and reports its enclosing kind. Returns `None` for empty or
-/// unknown selectors.
+/// authority field and reports its enclosing kind. Selectors 4 and 5 open
+/// namespace identity (signed trailer) and custody marker (custody trailer)
+/// frames. Selectors 6–8 take an operation byte (1, 2, or 4) before a birth
+/// feature set, birth extension sequence, or folder extension (kind byte then
+/// grammar, flags, length, and payload), respectively, and require no trailing
+/// bytes. Returns `None` for empty or unknown selectors.
 ///
 /// # Errors
-/// Returns the selected reader's error or allocation failure during slot re-encoding.
+/// Returns decode errors or allocation failure during slot re-encoding.
+/// Unmapped folder extension errors are reported as
+/// [`DecodeError::Invalid`](crate::encoding::DecodeError::Invalid) for
+/// `"folder extension"`.
 ///
 /// # Panics
 /// Panics if re-encoding an accepted slot fails for a reason other than
-/// allocation failure or produces different bytes.
+/// allocation failure or produces different bytes, or if the custody slices
+/// differ from the received bytes.
 #[must_use]
 pub fn record_decode_probe(data: &[u8]) -> Option<Result<RecordKind, RecordDecodeError>> {
     use crate::encoding::Cursor;
+    use crate::encoding::TEST_VERSION;
     use crate::encoding::control_slot::ControlSlot;
-    use crate::encoding::record::{AuthoritySet, BIRTH_MAX_BYTES, COVER_MAX_BYTES};
+    use crate::encoding::record::{
+        AuthoritySet, BIRTH_MAX_BYTES, COVER_MAX_BYTES, CUSTODY_CHECKSUM_LEN, RecordOperation,
+        open_custody_record, open_record_for_operation,
+    };
 
     let (&selector, bytes) = data.split_first()?;
     Some(match selector {
@@ -519,8 +531,67 @@ pub fn record_decode_probe(data: &[u8]) -> Option<Result<RecordKind, RecordDecod
                 .and_then(|_| cursor.finish().map_err(Into::into))
                 .map(|()| RecordKind::Birth)
         }
+        4 => signed_record_decode_probe(bytes, RecordKind::NamespaceIdentity, 381),
+        5 => open_record_for_operation(
+            bytes,
+            RecordKind::CustodyMarker,
+            TEST_VERSION,
+            RecordOperation::Read,
+            271,
+        )
+        .and_then(open_custody_record)
+        .map(|custody| {
+            let received = bytes.split_last_chunk::<CUSTODY_CHECKSUM_LEN>();
+            assert_eq!(
+                received,
+                Some((custody.authenticated_prefix(), custody.checksum()))
+            );
+            RecordKind::CustodyMarker
+        }),
+        6..=8 => record_feature_decode_probe(selector, bytes),
         _ => return None,
     })
+}
+
+/// Decodes a feature field using the operation supplied by the fuzz input.
+fn record_feature_decode_probe(
+    selector: u8,
+    bytes: &[u8],
+) -> Result<RecordKind, RecordDecodeError> {
+    use crate::encoding::record::{
+        Extension, Extensions, RecordOperation, take_required_feature_ids,
+    };
+    use crate::encoding::{Cursor, DecodeError, TEST_VERSION};
+    use crate::lists::ListDecodeError;
+
+    let mut cursor = Cursor::new(bytes);
+    let operation = RecordOperation::from_tag(cursor.u8()?)?;
+    let kind = match selector {
+        6 => {
+            take_required_feature_ids(&mut cursor, operation)?;
+            RecordKind::Birth
+        }
+        7 => {
+            Extensions::take(&mut cursor, TEST_VERSION, operation)?;
+            RecordKind::Birth
+        }
+        _ => {
+            let tag = cursor.u8()?;
+            Extension::take_folder_entry(&mut cursor, tag, operation).map_err(
+                |error| match error {
+                    ListDecodeError::Record(error) => error,
+                    ListDecodeError::Decode(error) => error.into(),
+                    _ => DecodeError::Invalid {
+                        what: "folder extension",
+                    }
+                    .into(),
+                },
+            )?;
+            RecordKind::FolderPart
+        }
+    };
+    cursor.finish()?;
+    Ok(kind)
 }
 
 /// Opens the signed envelope, then checks the trailer if the envelope opens.

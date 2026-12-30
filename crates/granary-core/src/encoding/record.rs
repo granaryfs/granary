@@ -10,6 +10,9 @@ use crate::sheaf::take_id;
 
 mod authority_set;
 pub use authority_set::{AuthorityKey, AuthoritySet};
+mod features;
+pub(crate) use features::EXTENSION_PAYLOAD_MAX_BYTES;
+pub use features::{Extension, Extensions, FeatureId, take_required_feature_ids};
 
 pub(crate) const HEADER_LEN: usize = MAGIC.len() + 3 + size_of::<u64>();
 pub(crate) const OPERATION_FLAGS: u8 = 7;
@@ -17,9 +20,40 @@ pub(crate) const OPERATION_FLAGS: u8 = 7;
 pub(crate) const BIRTH_MAX_BYTES: usize = 49_152;
 /// Maximum size of a complete test-format cover record.
 pub(crate) const COVER_MAX_BYTES: usize = 1_130_496;
+/// Context string for the `BLAKE3` derive-key checksum on custody records.
+///
+/// Callers of [`open_custody_record`] compute and verify the checksum over
+/// [`CustodyRecord::authenticated_prefix`] against [`CustodyRecord::checksum`]
+/// using this context; framing itself does not verify it.
+pub const CUSTODY_CHECKSUM_CONTEXT: &str = "granary storage custody marker";
+const RESERVED_RECORD_KINDS: [u8; 2] = [0x0d, 0x0e];
+/// Byte length of the trailing custody checksum.
+pub(crate) const CUSTODY_CHECKSUM_LEN: usize = DIGEST_LEN;
 const SIGNATURE_LEN: usize = 64;
 const ED25519: u8 = 1;
+const PROVISIONER_PURPOSE: u8 = 0x0f;
 const MIN_DESCRIPTOR_LEN: usize = 1 + PRINCIPAL_ID_LEN + 1 + DIGEST_LEN + 1;
+
+/// Trailer family selected by a [`RecordKind`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrailerFamily {
+    /// No trailer: the record ends at the last byte of its body.
+    Bound,
+    /// Ordered signer descriptors followed by one `Ed25519` signature per descriptor.
+    Signed,
+    /// Fixed 32-byte `BLAKE3` derive-key checksum over the envelope and body.
+    Custody,
+}
+
+impl std::fmt::Display for TrailerFamily {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Bound => f.write_str("bound"),
+            Self::Signed => f.write_str("signed"),
+            Self::Custody => f.write_str("custody"),
+        }
+    }
+}
 
 /// Kind tags for the test-environment record grammar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,7 +64,11 @@ pub enum RecordKind {
     PlainPiece = 0x0f,
     Birth = 0x10,
     VolumeRules = 0x11,
+    NamespaceIdentity = 0x12,
+    CustodyMarker = 0x13,
+    AuthorityInventory = 0x14,
     OrderedBlock = 0x15,
+    CardIdentity = 0x19,
     RuleRow = 0x1a,
     DependencyRow = 0x1d,
     PackageFacts = 0x1e,
@@ -38,19 +76,27 @@ pub enum RecordKind {
     Cover = 0x45,
     Grant = 0x70,
     Setting = 0x7c,
+    PathRow = 0x84,
     FactRow = 0xaf,
 }
 
 impl RecordKind {
     /// Resolves a tag in the record registry.
-    fn from_tag(tag: u8) -> Result<Self, RecordDecodeError> {
+    ///
+    /// # Errors
+    /// Returns [`RecordDecodeError::UnknownKind`] for any unregistered tag.
+    const fn from_tag(tag: u8) -> Result<Self, RecordDecodeError> {
         match tag {
             0x0b => Ok(Self::FolderPart),
             0x0c => Ok(Self::FilePart),
             0x0f => Ok(Self::PlainPiece),
             0x10 => Ok(Self::Birth),
             0x11 => Ok(Self::VolumeRules),
+            0x12 => Ok(Self::NamespaceIdentity),
+            0x13 => Ok(Self::CustodyMarker),
+            0x14 => Ok(Self::AuthorityInventory),
             0x15 => Ok(Self::OrderedBlock),
+            0x19 => Ok(Self::CardIdentity),
             0x1a => Ok(Self::RuleRow),
             0x1d => Ok(Self::DependencyRow),
             0x1e => Ok(Self::PackageFacts),
@@ -58,17 +104,37 @@ impl RecordKind {
             0x45 => Ok(Self::Cover),
             0x70 => Ok(Self::Grant),
             0x7c => Ok(Self::Setting),
+            0x84 => Ok(Self::PathRow),
             0xaf => Ok(Self::FactRow),
             _ => Err(RecordDecodeError::UnknownKind { tag }),
         }
     }
 
-    const fn is_signed(self) -> bool {
-        matches!(self, Self::Birth | Self::Cover)
+    /// Returns the trailer family carried by records of this kind.
+    #[must_use]
+    const fn trailer_family(self) -> TrailerFamily {
+        match self {
+            Self::Birth | Self::NamespaceIdentity | Self::Cover => TrailerFamily::Signed,
+            Self::CustodyMarker | Self::AuthorityInventory => TrailerFamily::Custody,
+            Self::FolderPart
+            | Self::FilePart
+            | Self::PlainPiece
+            | Self::VolumeRules
+            | Self::OrderedBlock
+            | Self::CardIdentity
+            | Self::RuleRow
+            | Self::DependencyRow
+            | Self::PackageFacts
+            | Self::Slot
+            | Self::Grant
+            | Self::Setting
+            | Self::PathRow
+            | Self::FactRow => TrailerFamily::Bound,
+        }
     }
 }
 
-/// Operation whose must-understand bit applies at an extension point.
+/// Operation whose must-understand bit applies at a record or extension point.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum RecordOperation {
@@ -77,7 +143,44 @@ pub enum RecordOperation {
     Delete = 4,
 }
 
-/// A borrowed frame whose body has been delimited.
+impl RecordOperation {
+    /// Resolves a single-bit operation tag.
+    ///
+    /// # Errors
+    /// Returns [`RecordDecodeError::InvalidOperation`] for zero, combined masks
+    /// and unknown operation bits.
+    pub(crate) const fn from_tag(operation: u8) -> Result<Self, RecordDecodeError> {
+        match operation {
+            1 => Ok(Self::Read),
+            2 => Ok(Self::Decide),
+            4 => Ok(Self::Delete),
+            _ => Err(RecordDecodeError::InvalidOperation { operation }),
+        }
+    }
+
+    /// Checks whether `flags` requires understanding for this operation.
+    ///
+    /// # Errors
+    /// Returns [`RecordDecodeError::InvalidFlags`] when any bit outside `0x07` is set.
+    pub(crate) const fn is_required_by(self, flags: u8) -> Result<bool, RecordDecodeError> {
+        if let Err(error) = check_operation_flags(flags) {
+            return Err(error);
+        }
+        Ok(flags & self as u8 != 0)
+    }
+}
+
+impl std::fmt::Display for RecordOperation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Read => f.write_str("read"),
+            Self::Decide => f.write_str("decide"),
+            Self::Delete => f.write_str("delete"),
+        }
+    }
+}
+
+/// A borrowed frame whose body and trailer have been delimited.
 #[derive(Debug, Clone, Copy)]
 pub struct RecordEnvelope<'a> {
     kind: RecordKind,
@@ -91,6 +194,27 @@ impl<'a> RecordEnvelope<'a> {
     #[must_use]
     pub const fn body(&self) -> &'a [u8] {
         self.body
+    }
+}
+
+/// A structurally checked, unverified custody record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CustodyRecord<'a> {
+    authenticated_prefix: &'a [u8],
+    checksum: &'a [u8; CUSTODY_CHECKSUM_LEN],
+}
+
+impl<'a> CustodyRecord<'a> {
+    /// Returns the received bytes from the magic through the end of the body.
+    #[must_use]
+    pub const fn authenticated_prefix(&self) -> &'a [u8] {
+        self.authenticated_prefix
+    }
+
+    /// Returns the trailing 32-byte custody checksum.
+    #[must_use]
+    pub const fn checksum(&self) -> &'a [u8; CUSTODY_CHECKSUM_LEN] {
+        self.checksum
     }
 }
 
@@ -154,6 +278,14 @@ pub enum RecordDecodeError {
     InvalidOperation {
         operation: u8,
     },
+    WrongTrailerFamily {
+        expected: TrailerFamily,
+        got: TrailerFamily,
+    },
+    UnsupportedFeature {
+        feature: FeatureId,
+        operation: RecordOperation,
+    },
     LengthOverflow,
     TooLarge,
     InvalidSigner,
@@ -180,6 +312,15 @@ impl std::fmt::Display for RecordDecodeError {
             Self::InvalidFlags { flags } => write!(f, "invalid record flags 0x{flags:02x}"),
             Self::InvalidOperation { operation } => {
                 write!(f, "invalid record operation 0x{operation:02x}")
+            }
+            Self::WrongTrailerFamily { expected, got } => {
+                write!(
+                    f,
+                    "wrong record trailer family: expected {expected}, got {got}"
+                )
+            }
+            Self::UnsupportedFeature { feature, operation } => {
+                write!(f, "unsupported required {feature} for {operation}")
             }
             Self::LengthOverflow => f.write_str("record length overflow"),
             Self::TooLarge => f.write_str("record exceeds byte limit"),
@@ -208,6 +349,27 @@ fn check_version(version: u8) -> Result<(), RecordDecodeError> {
     } else {
         Err(RecordDecodeError::UnknownVersion { version })
     }
+}
+
+/// Checks that `version` and `expected_version` are supported and equal.
+///
+/// Validates `version` before `expected_version`, then refuses any mismatch
+/// with the received `version`.
+fn check_expected_version(version: u8, expected_version: u8) -> Result<(), RecordDecodeError> {
+    check_version(version)?;
+    check_version(expected_version)?;
+    if version != expected_version {
+        return Err(RecordDecodeError::UnknownVersion { version });
+    }
+    Ok(())
+}
+
+/// Checks that `flags` sets only defined operation bits (`0x00..=0x07`).
+const fn check_operation_flags(flags: u8) -> Result<(), RecordDecodeError> {
+    if flags & !OPERATION_FLAGS != 0 {
+        return Err(RecordDecodeError::InvalidFlags { flags });
+    }
+    Ok(())
 }
 
 /// Checks that the fixed header and declared body fit the supplied limit.
@@ -272,18 +434,11 @@ pub fn record_envelope(
     Ok(header)
 }
 
-/// Opens a bounded frame for one expected kind and operation.
-///
-/// Operation tags are 1 for read, 2 for decide and 4 for delete.
-///
-/// The cap is checked before reading any bytes. Within the cap, the received
-/// grammar must be supported and match `expected_version` before a different
-/// known kind is refused as [`RecordDecodeError::UnexpectedKind`].
-/// Use [`open_signed_record`] to check the signed trailer. Unsigned frames end
-/// exactly at the body.
+/// Opens a bounded frame for one expected kind and raw operation tag (`1`, `2`, `4`).
 ///
 /// # Errors
-/// Refuses frames over the cap, malformed envelopes, and unsupported dispatch.
+/// Refuses frames over the cap, invalid operation tags, malformed envelopes,
+/// reserved kinds and unsupported dispatch.
 pub fn open_record_envelope(
     bytes: &[u8],
     expected_kind: RecordKind,
@@ -294,8 +449,24 @@ pub fn open_record_envelope(
     if bytes.len() > cap {
         return Err(RecordDecodeError::TooLarge);
     }
-    if !matches!(operation, 1 | 2 | 4) {
-        return Err(RecordDecodeError::InvalidOperation { operation });
+    let operation = RecordOperation::from_tag(operation)?;
+    open_record_for_operation(bytes, expected_kind, expected_version, operation, cap)
+}
+
+/// Opens a bounded frame for one expected kind and typed [`RecordOperation`].
+///
+/// # Errors
+/// Refuses frames over the cap, malformed envelopes, reserved outer record
+/// kinds via [`RecordDecodeError::UnsupportedFeature`] and unsupported dispatch.
+pub fn open_record_for_operation(
+    bytes: &[u8],
+    expected_kind: RecordKind,
+    expected_version: u8,
+    operation: RecordOperation,
+    cap: usize,
+) -> Result<RecordEnvelope<'_>, RecordDecodeError> {
+    if bytes.len() > cap {
+        return Err(RecordDecodeError::TooLarge);
     }
     let mut cursor = Cursor::new(bytes);
     if cursor.take(MAGIC.len())? != MAGIC {
@@ -303,10 +474,14 @@ pub fn open_record_envelope(
     }
     let tag = cursor.u8()?;
     let version = cursor.u8()?;
-    check_version(version)?;
-    check_version(expected_version)?;
-    if version != expected_version {
-        return Err(RecordDecodeError::UnknownVersion { version });
+    check_expected_version(version, expected_version)?;
+    if RESERVED_RECORD_KINDS.contains(&tag) {
+        let flags = cursor.u8()?;
+        check_operation_flags(flags)?;
+        return Err(RecordDecodeError::UnsupportedFeature {
+            feature: FeatureId::ReservedRecordKind(tag),
+            operation,
+        });
     }
     let kind = RecordKind::from_tag(tag)?;
     if kind != expected_kind {
@@ -318,10 +493,10 @@ pub fn open_record_envelope(
     }
     let body_len = check_record_len(cursor.u64()?, cap)?;
     let body = cursor.take(body_len)?;
-    let trailer = if kind.is_signed() {
-        cursor.take(cursor.remaining())?
-    } else {
-        &[]
+    let trailer = match kind.trailer_family() {
+        TrailerFamily::Bound => &[],
+        TrailerFamily::Signed => cursor.take(cursor.remaining())?,
+        TrailerFamily::Custody => cursor.take(CUSTODY_CHECKSUM_LEN)?,
     };
     cursor.finish()?;
     Ok(RecordEnvelope {
@@ -332,22 +507,76 @@ pub fn open_record_envelope(
     })
 }
 
+/// Returns the body of a bound record, refusing records from other trailer families.
+///
+/// # Errors
+/// Returns [`RecordDecodeError::WrongTrailerFamily`] for signed and custody records.
+pub const fn open_bound_record(envelope: RecordEnvelope<'_>) -> Result<&[u8], RecordDecodeError> {
+    let got = envelope.kind.trailer_family();
+    if !matches!(got, TrailerFamily::Bound) {
+        return Err(RecordDecodeError::WrongTrailerFamily {
+            expected: TrailerFamily::Bound,
+            got,
+        });
+    }
+    Ok(envelope.body)
+}
+
+/// Borrows the received magic through the end of the body and the final
+/// 32-byte custody checksum. The envelope has checked their widths.
+/// The caller verifies the checksum over that prefix using
+/// [`CUSTODY_CHECKSUM_CONTEXT`].
+///
+/// # Errors
+/// Returns [`RecordDecodeError::WrongTrailerFamily`] for signed and bound records.
+pub fn open_custody_record(
+    envelope: RecordEnvelope<'_>,
+) -> Result<CustodyRecord<'_>, RecordDecodeError> {
+    let got = envelope.kind.trailer_family();
+    if !matches!(got, TrailerFamily::Custody) {
+        return Err(RecordDecodeError::WrongTrailerFamily {
+            expected: TrailerFamily::Custody,
+            got,
+        });
+    }
+    let (authenticated_prefix, checksum) = envelope
+        .bytes
+        .split_last_chunk()
+        .ok_or(DecodeError::Truncated)?;
+    Ok(CustodyRecord {
+        authenticated_prefix,
+        checksum,
+    })
+}
+
 /// Splits a signed record at the received prefix boundary.
 ///
 /// Checks descriptor form, order and signature widths. The caller determines
 /// signer eligibility and verifies the signatures.
 ///
 /// # Errors
-/// Refuses unsigned kinds, malformed signed trailers and allocation failures.
+/// Refuses bound kinds with [`RecordDecodeError::UnsignedKind`], custody kinds
+/// with [`RecordDecodeError::WrongTrailerFamily`], malformed signed trailers
+/// and allocation failures.
 pub fn open_signed_record(
     envelope: RecordEnvelope<'_>,
 ) -> Result<SignedRecord<'_>, RecordDecodeError> {
-    if !envelope.kind.is_signed() {
-        return Err(RecordDecodeError::UnsignedKind);
+    match envelope.kind.trailer_family() {
+        TrailerFamily::Signed => {}
+        TrailerFamily::Bound => return Err(RecordDecodeError::UnsignedKind),
+        got @ TrailerFamily::Custody => {
+            return Err(RecordDecodeError::WrongTrailerFamily {
+                expected: TrailerFamily::Signed,
+                got,
+            });
+        }
     }
     let mut cursor = Cursor::new(envelope.trailer);
     let count = usize::try_from(cursor.u64()?).map_err(|_| RecordDecodeError::SignerCount)?;
-    if count == 0 || count > cursor.remaining() / (MIN_DESCRIPTOR_LEN + SIGNATURE_LEN) {
+    if count == 0
+        || (envelope.kind == RecordKind::NamespaceIdentity && count != 1)
+        || count > cursor.remaining() / (MIN_DESCRIPTOR_LEN + SIGNATURE_LEN)
+    {
         return Err(RecordDecodeError::SignerCount);
     }
 
@@ -410,9 +639,10 @@ fn take_signer_descriptor<'a>(
         .try_into()
         .map_err(|_| DecodeError::Truncated)?;
     let grant_id = match (kind, purpose, cursor.u8()?) {
-        (_, 1, 0) => None,
+        (RecordKind::Birth | RecordKind::Cover, 1, 0)
+        | (RecordKind::NamespaceIdentity, PROVISIONER_PURPOSE, 0) => None,
         (RecordKind::Cover, 6, 1) => {
-            let grant = cursor.rest;
+            let grant = cursor.remaining_bytes();
             match cursor.u8()? {
                 0 if cursor.u64()? > 0 => {}
                 tag @ (1 | 2) => {
@@ -426,11 +656,7 @@ fn take_signer_descriptor<'a>(
                 }
                 _ => return Err(RecordDecodeError::InvalidSigner),
             }
-            let width = grant
-                .len()
-                .checked_sub(cursor.remaining())
-                .ok_or(RecordDecodeError::LengthOverflow)?;
-            Some(grant.get(..width).ok_or(DecodeError::Truncated)?)
+            Some(cursor.consumed_bytes(grant)?)
         }
         _ => return Err(RecordDecodeError::InvalidSigner),
     };

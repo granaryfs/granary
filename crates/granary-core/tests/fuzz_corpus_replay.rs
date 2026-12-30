@@ -324,6 +324,70 @@ fn record_decode_seeds_reach_each_decoder() {
 }
 
 #[test]
+fn record_feature_seeds_reach_each_decoder() {
+    use granary_core::encoding::DecodeError;
+    use granary_core::encoding::record::{
+        FeatureId, RecordDecodeError, RecordKind, RecordOperation,
+    };
+    use granary_core::testkit::record_decode_probe;
+
+    let cases = [
+        (
+            "namespace-identity",
+            RecordKind::NamespaceIdentity,
+            30,
+            1,
+            RecordDecodeError::InvalidSigner,
+        ),
+        (
+            "custody-marker",
+            RecordKind::CustodyMarker,
+            19,
+            5,
+            DecodeError::Truncated.into(),
+        ),
+        (
+            "feature-ids",
+            RecordKind::Birth,
+            9,
+            1,
+            DecodeError::Invalid {
+                what: "feature id count",
+            }
+            .into(),
+        ),
+        (
+            "extensions",
+            RecordKind::Birth,
+            1,
+            2,
+            RecordDecodeError::UnsupportedFeature {
+                feature: FeatureId::ExtensionKind(0x0d),
+                operation: RecordOperation::Decide,
+            },
+        ),
+        (
+            "folder-entry",
+            RecordKind::FolderPart,
+            4,
+            1,
+            RecordDecodeError::UnsupportedFeature {
+                feature: FeatureId::ReservedFolderEntry(0x80),
+                operation: RecordOperation::Read,
+            },
+        ),
+    ];
+    let dir = fuzz_dir().join("corpus/record_decode");
+    for (selector, (name, kind, offset, replacement, error)) in (4..).zip(cases) {
+        let mut seed = std::fs::read(dir.join(name)).unwrap();
+        assert_eq!(seed[0], selector, "{name}");
+        assert_eq!(record_decode_probe(&seed), Some(Ok(kind)), "{name}");
+        seed[offset] = replacement;
+        assert_eq!(record_decode_probe(&seed), Some(Err(error)), "{name}");
+    }
+}
+
+#[test]
 fn archive_name_replay_and_fuzz_use_shared_probe() {
     let (_, probe) = REGISTRY
         .iter()

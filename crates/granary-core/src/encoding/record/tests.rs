@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
-use crate::encoding::hex;
+use crate::encoding::{ObjectType, hex, open_envelope};
 
 const BIRTH: &[u8] =
     include_bytes!("../../../../granary-store/src/crypto/tests/genesis/fixtures/birth.bin");
@@ -13,10 +13,48 @@ const COVER: &[u8] =
 const CHILDREN: &[u8] =
     include_bytes!("../../../../granary-store/src/crypto/tests/genesis/fixtures/children.bin");
 const ORDINARY_RULES: [u8; 30] = *b"GRANARY\x00\x11\x03\x07\x00\x00\x00\x00\x00\x00\x00\x0b\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+const LEGACY_V1_BIN_TABLE: [u8; 12] = *b"GRANARY\x00\x07\x01\xaa\xbb";
+const CARD_IDENTITY_BYTES: [u8; 22] =
+    *b"GRANARY\x00\x19\x03\x07\x00\x00\x00\x00\x00\x00\x00\x03\x01\x02\x03";
+const PATH_ROW_BYTES: [u8; 21] =
+    *b"GRANARY\x00\x84\x03\x07\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00";
+const CUSTODY_MARKER_BYTES: &[u8] =
+    include_bytes!("../../../fuzz/corpus/record_decode/custody-marker")
+        .split_at(1)
+        .1;
+const AUTHORITY_INVENTORY_BYTES: [u8; 53] = [
+    b'G', b'R', b'A', b'N', b'A', b'R', b'Y', 0x00, 0x14, 0x03, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x02, 0x09, 0x0a, 0x6b, 0x6b, 0x6b, 0x6b, 0x6b, 0x6b, 0x6b, 0x6b, 0x6b, 0x6b, 0x6b,
+    0x6b, 0x6b, 0x6b, 0x6b, 0x6b, 0x6b, 0x6b, 0x6b, 0x6b, 0x6b, 0x6b, 0x6b, 0x6b, 0x6b, 0x6b, 0x6b,
+    0x6b, 0x6b, 0x6b, 0x6b, 0x6b,
+];
+const NAMESPACE_IDENTITY_BYTES: &[u8] =
+    include_bytes!("../../../fuzz/corpus/record_decode/namespace-identity")
+        .split_at(1)
+        .1;
+const RESERVED_RECORD_0D: [u8; 19] = *b"GRANARY\x00\x0d\x03\x07\x00\x00\x00\x00\x00\x00\x00\x00";
+const RESERVED_RECORD_0E: [u8; 19] = *b"GRANARY\x00\x0e\x03\x07\x00\x00\x00\x00\x00\x00\x00\x00";
+const EMPTY_EXTENSIONS: [u8; 8] = [0x00; 8];
+const EXT_0D_DECIDE_ONLY: &[u8] = include_bytes!("../../../fuzz/corpus/record_decode/extensions")
+    .split_at(2)
+    .1;
+const EXT_BAD_GRAMMAR: [u8; 19] = [
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x20, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00,
+];
+const EXT_BAD_FLAGS: [u8; 19] = [
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x20, 0x03, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00,
+];
 const HEAD_GRANTS: [&[u8]; 3] = [
     b"\x00\0\0\0\0\0\0\0\x01",
     b"\x01\x01hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh",
     b"\x02\x01hhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhh\0\0\0\0\0\0\0\x01",
+];
+const ALL_OPERATIONS: [RecordOperation; 3] = [
+    RecordOperation::Read,
+    RecordOperation::Decide,
+    RecordOperation::Delete,
 ];
 
 #[test]
@@ -201,8 +239,15 @@ fn dispatch_refuses_other_kinds_versions_and_flags() {
         let actual = open_record_envelope(&changed, RecordKind::VolumeRules, 3, 1, 30);
         match byte {
             0x11 => assert!(actual.is_ok()),
-            0x0b | 0x0c | 0x0f | 0x10 | 0x15 | 0x1a | 0x1d | 0x1e | 0x44 | 0x45 | 0x70 | 0x7c
-            | 0xaf => {
+            0x0d | 0x0e => assert_eq!(
+                actual.unwrap_err(),
+                RecordDecodeError::UnsupportedFeature {
+                    feature: FeatureId::ReservedRecordKind(byte),
+                    operation: RecordOperation::Read,
+                }
+            ),
+            0x0b | 0x0c | 0x0f | 0x10 | 0x12 | 0x13 | 0x14 | 0x15 | 0x19 | 0x1a | 0x1d | 0x1e
+            | 0x44 | 0x45 | 0x70 | 0x7c | 0x84 | 0xaf => {
                 assert_eq!(
                     actual.unwrap_err(),
                     RecordDecodeError::UnexpectedKind { tag: byte }
@@ -409,32 +454,542 @@ fn signer_descriptors_are_canonical() {
     }
 }
 
-/// Re-encodes framed fields and signer descriptors; opaque bodies stay exact.
-fn reencode(kind: RecordKind, bytes: &[u8], cap: usize) -> Result<Vec<u8>, RecordDecodeError> {
-    let envelope = open_record_envelope(bytes, kind, 3, 1, cap)?;
+/// Re-encodes framed fields and trailer bytes; opaque bodies stay exact.
+fn reencode(
+    kind: RecordKind,
+    bytes: &[u8],
+    cap: usize,
+    operation: RecordOperation,
+) -> Result<Vec<u8>, RecordDecodeError> {
+    let envelope = open_record_for_operation(bytes, kind, 3, operation, cap)?;
     let body = envelope.body();
     let mut out = record_envelope(kind, 3, u64::try_from(body.len()).unwrap(), cap)?.to_vec();
     out.extend_from_slice(body);
-    if matches!(kind, RecordKind::Birth | RecordKind::Cover) {
-        let signed = open_signed_record(envelope)?;
-        out.extend_from_slice(
-            &u64::try_from(signed.descriptors().len())
-                .unwrap()
-                .to_be_bytes(),
-        );
-        for descriptor in signed.descriptors() {
-            out.push(descriptor.purpose);
-            out.extend_from_slice(descriptor.principal.as_bytes());
-            out.push(1);
-            out.extend_from_slice(descriptor.key_id);
-            out.push(u8::from(descriptor.grant_id.is_some()));
-            out.extend_from_slice(descriptor.grant_id.unwrap_or_default());
+    match kind.trailer_family() {
+        TrailerFamily::Bound => {
+            assert_eq!(open_bound_record(envelope)?, body);
         }
-        for signature in signed.signatures() {
-            out.extend_from_slice(signature);
+        TrailerFamily::Signed => {
+            let signed = open_signed_record(envelope)?;
+            out.extend_from_slice(
+                &u64::try_from(signed.descriptors().len())
+                    .unwrap()
+                    .to_be_bytes(),
+            );
+            for descriptor in signed.descriptors() {
+                out.push(descriptor.purpose);
+                out.extend_from_slice(descriptor.principal.as_bytes());
+                out.push(1);
+                out.extend_from_slice(descriptor.key_id);
+                out.push(u8::from(descriptor.grant_id.is_some()));
+                out.extend_from_slice(descriptor.grant_id.unwrap_or_default());
+            }
+            for signature in signed.signatures() {
+                out.extend_from_slice(signature);
+            }
+        }
+        TrailerFamily::Custody => {
+            let custody = open_custody_record(envelope)?;
+            out.extend_from_slice(custody.checksum());
         }
     }
     Ok(out)
+}
+
+#[test]
+fn registry_trailer_families_and_legacy_decode_are_preserved() {
+    let expected = [
+        (0x0b, RecordKind::FolderPart, TrailerFamily::Bound),
+        (0x0c, RecordKind::FilePart, TrailerFamily::Bound),
+        (0x0f, RecordKind::PlainPiece, TrailerFamily::Bound),
+        (0x10, RecordKind::Birth, TrailerFamily::Signed),
+        (0x11, RecordKind::VolumeRules, TrailerFamily::Bound),
+        (0x12, RecordKind::NamespaceIdentity, TrailerFamily::Signed),
+        (0x13, RecordKind::CustodyMarker, TrailerFamily::Custody),
+        (0x14, RecordKind::AuthorityInventory, TrailerFamily::Custody),
+        (0x15, RecordKind::OrderedBlock, TrailerFamily::Bound),
+        (0x19, RecordKind::CardIdentity, TrailerFamily::Bound),
+        (0x1a, RecordKind::RuleRow, TrailerFamily::Bound),
+        (0x1d, RecordKind::DependencyRow, TrailerFamily::Bound),
+        (0x1e, RecordKind::PackageFacts, TrailerFamily::Bound),
+        (0x44, RecordKind::Slot, TrailerFamily::Bound),
+        (0x45, RecordKind::Cover, TrailerFamily::Signed),
+        (0x70, RecordKind::Grant, TrailerFamily::Bound),
+        (0x7c, RecordKind::Setting, TrailerFamily::Bound),
+        (0x84, RecordKind::PathRow, TrailerFamily::Bound),
+        (0xaf, RecordKind::FactRow, TrailerFamily::Bound),
+    ];
+    for (tag, kind, family) in expected {
+        assert_eq!(kind as u8, tag);
+        assert_eq!(RecordKind::from_tag(tag), Ok(kind));
+        assert_eq!(kind.trailer_family(), family);
+    }
+
+    let (object_type, mut cursor) = open_envelope(&LEGACY_V1_BIN_TABLE).unwrap();
+    assert_eq!(object_type, ObjectType::BinTable);
+    assert_eq!(cursor.take(2).unwrap(), b"\xaa\xbb");
+    assert_eq!(cursor.finish(), Ok(()));
+    assert_eq!(
+        open_envelope(b"GRANARY\x00\x09\x03").unwrap_err(),
+        DecodeError::UnknownVersion { version: 3 }
+    );
+    assert!(open_envelope(&ORDINARY_RULES).is_err());
+    assert_eq!(
+        open_record_for_operation(
+            &LEGACY_V1_BIN_TABLE,
+            RecordKind::VolumeRules,
+            3,
+            RecordOperation::Read,
+            LEGACY_V1_BIN_TABLE.len(),
+        )
+        .unwrap_err(),
+        RecordDecodeError::UnknownVersion { version: 1 }
+    );
+}
+
+#[test]
+fn bound_dispatch_rejects_signed_and_custody_openers() {
+    for operation in ALL_OPERATIONS {
+        let bound = open_record_for_operation(
+            &CARD_IDENTITY_BYTES,
+            RecordKind::CardIdentity,
+            3,
+            operation,
+            CARD_IDENTITY_BYTES.len(),
+        )
+        .unwrap();
+        assert_eq!(open_bound_record(bound), Ok(b"\x01\x02\x03".as_slice()));
+        assert_eq!(
+            open_custody_record(bound).unwrap_err(),
+            RecordDecodeError::WrongTrailerFamily {
+                expected: TrailerFamily::Custody,
+                got: TrailerFamily::Bound,
+            }
+        );
+        assert_eq!(
+            open_signed_record(bound).unwrap_err(),
+            RecordDecodeError::UnsignedKind
+        );
+
+        let path_row = open_record_for_operation(
+            &PATH_ROW_BYTES,
+            RecordKind::PathRow,
+            3,
+            operation,
+            PATH_ROW_BYTES.len(),
+        )
+        .unwrap();
+        assert_eq!(open_bound_record(path_row), Ok(b"\x00\x00".as_slice()));
+    }
+}
+
+#[test]
+fn namespace_identity_dispatch_enforces_signed_trailer_and_provisioner() {
+    for operation in ALL_OPERATIONS {
+        let envelope = open_record_for_operation(
+            NAMESPACE_IDENTITY_BYTES,
+            RecordKind::NamespaceIdentity,
+            3,
+            operation,
+            NAMESPACE_IDENTITY_BYTES.len(),
+        )
+        .unwrap();
+        assert_eq!(
+            open_bound_record(envelope).unwrap_err(),
+            RecordDecodeError::WrongTrailerFamily {
+                expected: TrailerFamily::Bound,
+                got: TrailerFamily::Signed,
+            }
+        );
+        assert_eq!(
+            open_custody_record(envelope).unwrap_err(),
+            RecordDecodeError::WrongTrailerFamily {
+                expected: TrailerFamily::Custody,
+                got: TrailerFamily::Signed,
+            }
+        );
+        let signed = open_signed_record(envelope).unwrap();
+        assert_eq!(signed.signed_prefix(), &NAMESPACE_IDENTITY_BYTES[..80]);
+        assert_eq!(signed.signatures(), &[[0x33; 64]]);
+        assert_eq!(signed.descriptors().len(), 1);
+        assert_eq!(signed.descriptors()[0].purpose, 0x0f);
+        assert_eq!(signed.descriptors()[0].principal.as_bytes(), &[0x14; 16]);
+        assert_eq!(signed.descriptors()[0].key_id, &[0x22; 32]);
+        assert_eq!(signed.descriptors()[0].grant_id, None);
+    }
+
+    let mut wrong_purpose = NAMESPACE_IDENTITY_BYTES.to_vec();
+    wrong_purpose[29] = 0x01;
+    let envelope = open_record_for_operation(
+        &wrong_purpose,
+        RecordKind::NamespaceIdentity,
+        3,
+        RecordOperation::Read,
+        wrong_purpose.len(),
+    )
+    .unwrap();
+    assert_eq!(
+        open_signed_record(envelope).unwrap_err(),
+        RecordDecodeError::InvalidSigner
+    );
+
+    let mut two_signers = NAMESPACE_IDENTITY_BYTES[..80].to_vec();
+    two_signers[28] = 2;
+    two_signers.extend_from_slice(&NAMESPACE_IDENTITY_BYTES[29..80]);
+    two_signers[81] = 0x15;
+    two_signers.extend_from_slice(&[0x33; 128]);
+    let envelope = open_record_for_operation(
+        &two_signers,
+        RecordKind::NamespaceIdentity,
+        3,
+        RecordOperation::Read,
+        two_signers.len(),
+    )
+    .unwrap();
+    assert_eq!(
+        open_signed_record(envelope).unwrap_err(),
+        RecordDecodeError::SignerCount
+    );
+}
+
+#[test]
+fn birth_and_cover_refuse_provisioner_purpose() {
+    for kind in [RecordKind::Birth, RecordKind::Cover] {
+        let mut bytes = synthetic_signed(1, None);
+        bytes[8] = kind as u8;
+        bytes[27] = PROVISIONER_PURPOSE;
+        let envelope =
+            open_record_for_operation(&bytes, kind, 3, RecordOperation::Read, bytes.len()).unwrap();
+        assert_eq!(
+            open_signed_record(envelope).unwrap_err(),
+            RecordDecodeError::InvalidSigner,
+            "{kind:?} accepted provisioner purpose"
+        );
+    }
+}
+
+#[test]
+fn custody_dispatch_enforces_checksum_width_and_trailer_family() {
+    assert_eq!(CUSTODY_CHECKSUM_CONTEXT, "granary storage custody marker");
+    let cases = [
+        (
+            RecordKind::CustodyMarker,
+            CUSTODY_MARKER_BYTES,
+            b"\x01\x02\x03\x04".as_slice(),
+            [0x5a; 32],
+            23_usize,
+        ),
+        (
+            RecordKind::AuthorityInventory,
+            AUTHORITY_INVENTORY_BYTES.as_slice(),
+            b"\x09\x0a".as_slice(),
+            [0x6b; 32],
+            21_usize,
+        ),
+    ];
+    for operation in ALL_OPERATIONS {
+        for (kind, bytes, expected_body, expected_checksum, prefix_len) in cases {
+            let envelope =
+                open_record_for_operation(bytes, kind, 3, operation, bytes.len()).unwrap();
+            assert_eq!(envelope.body(), expected_body);
+            let custody = open_custody_record(envelope).unwrap();
+            assert_eq!(custody.authenticated_prefix(), &bytes[..prefix_len]);
+            assert_eq!(custody.checksum(), &expected_checksum);
+            assert_eq!(
+                open_bound_record(envelope).unwrap_err(),
+                RecordDecodeError::WrongTrailerFamily {
+                    expected: TrailerFamily::Bound,
+                    got: TrailerFamily::Custody,
+                }
+            );
+            assert_eq!(
+                open_signed_record(envelope).unwrap_err(),
+                RecordDecodeError::WrongTrailerFamily {
+                    expected: TrailerFamily::Signed,
+                    got: TrailerFamily::Custody,
+                }
+            );
+        }
+    }
+
+    assert_eq!(
+        open_record_for_operation(
+            &CUSTODY_MARKER_BYTES[..54],
+            RecordKind::CustodyMarker,
+            3,
+            RecordOperation::Read,
+            55,
+        )
+        .unwrap_err(),
+        RecordDecodeError::Decode(DecodeError::Truncated)
+    );
+    let mut custody_trailing = CUSTODY_MARKER_BYTES.to_vec();
+    custody_trailing.push(0);
+    assert_eq!(
+        open_record_for_operation(
+            &custody_trailing,
+            RecordKind::CustodyMarker,
+            3,
+            RecordOperation::Read,
+            custody_trailing.len(),
+        )
+        .unwrap_err(),
+        RecordDecodeError::Decode(DecodeError::TrailingBytes { remaining: 1 })
+    );
+}
+
+/// Refuses reserved outer record kinds across all defined flag bits (`0x00..=0x07`)
+/// and rejects unknown flag bits as invalid flags.
+#[test]
+fn reserved_record_kinds_refuse_as_unsupported_feature() {
+    for operation in ALL_OPERATIONS {
+        for (template, tag) in [(RESERVED_RECORD_0D, 0x0d), (RESERVED_RECORD_0E, 0x0e)] {
+            for flags in 0..=OPERATION_FLAGS {
+                let mut bytes = template;
+                bytes[10] = flags;
+                assert_eq!(
+                    open_record_for_operation(
+                        &bytes,
+                        RecordKind::FolderPart,
+                        3,
+                        operation,
+                        bytes.len(),
+                    )
+                    .unwrap_err(),
+                    RecordDecodeError::UnsupportedFeature {
+                        feature: FeatureId::ReservedRecordKind(tag),
+                        operation,
+                    },
+                    "tag {tag:#04x}, flags {flags:#04x}, {operation}"
+                );
+            }
+        }
+    }
+
+    let mut bad_reserved_flags = RESERVED_RECORD_0D;
+    bad_reserved_flags[10] = 0x08;
+    assert_eq!(
+        open_record_for_operation(
+            &bad_reserved_flags,
+            RecordKind::FolderPart,
+            3,
+            RecordOperation::Read,
+            bad_reserved_flags.len(),
+        )
+        .unwrap_err(),
+        RecordDecodeError::InvalidFlags { flags: 0x08 }
+    );
+}
+
+/// Checks feature ID set counts, zero IDs, duplicate and descending order,
+/// and operation refusal.
+#[test]
+fn feature_id_sets_check_identity_and_operation() {
+    let empty_ids: [u8; 8] = [0; 8];
+    let one_id: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1];
+    let zero_id: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+    let dup_ids: [u8; 24] = [
+        0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 2,
+    ];
+    let desc_ids: [u8; 24] = [
+        0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 1,
+    ];
+    for operation in ALL_OPERATIONS {
+        let mut cursor = Cursor::new(&empty_ids);
+        assert_eq!(take_required_feature_ids(&mut cursor, operation), Ok(()));
+        assert_eq!(cursor.finish(), Ok(()));
+
+        let mut cursor = Cursor::new(&one_id);
+        assert_eq!(
+            take_required_feature_ids(&mut cursor, operation),
+            Err(RecordDecodeError::UnsupportedFeature {
+                feature: FeatureId::Number(1),
+                operation,
+            })
+        );
+    }
+    assert_eq!(
+        take_required_feature_ids(&mut Cursor::new(&zero_id), RecordOperation::Read),
+        Err(RecordDecodeError::Decode(DecodeError::Invalid {
+            what: "feature id",
+        }))
+    );
+    for out_of_order in [&dup_ids, &desc_ids] {
+        assert_eq!(
+            take_required_feature_ids(&mut Cursor::new(out_of_order), RecordOperation::Read),
+            Err(RecordDecodeError::Decode(DecodeError::Invalid {
+                what: "feature id order",
+            }))
+        );
+    }
+}
+
+#[test]
+fn record_extensions_preserve_optional_bytes_and_refuse_required_entries() {
+    let mut empty_cursor = Cursor::new(&EMPTY_EXTENSIONS);
+    let empty = Extensions::take(&mut empty_cursor, 3, RecordOperation::Read).unwrap();
+    assert_eq!(empty_cursor.finish(), Ok(()));
+    assert!(empty.items.is_empty());
+    assert_eq!(empty.raw, &EMPTY_EXTENSIONS);
+
+    assert_eq!(
+        Extensions::take(
+            &mut Cursor::new(EXT_0D_DECIDE_ONLY),
+            3,
+            RecordOperation::Decide,
+        )
+        .unwrap_err(),
+        RecordDecodeError::UnsupportedFeature {
+            feature: FeatureId::ExtensionKind(0x0d),
+            operation: RecordOperation::Decide,
+        }
+    );
+
+    for operation in [RecordOperation::Read, RecordOperation::Delete] {
+        let mut cursor = Cursor::new(EXT_0D_DECIDE_ONLY);
+        let preserved = Extensions::take(&mut cursor, 3, operation).unwrap();
+        assert_eq!(cursor.finish(), Ok(()));
+        assert_eq!(preserved.raw, EXT_0D_DECIDE_ONLY);
+        assert_eq!(preserved.items.len(), 1);
+        assert_eq!(preserved.items[0].kind, 0x0d);
+        assert_eq!(preserved.items[0].grammar, 3);
+        assert_eq!(preserved.items[0].flags, 2);
+        assert_eq!(preserved.items[0].payload, b"\xde\xad");
+        assert_eq!(preserved.items[0].raw, &EXT_0D_DECIDE_ONLY[8..]);
+    }
+
+    assert_eq!(
+        Extensions::take(
+            &mut Cursor::new(&EMPTY_EXTENSIONS),
+            2,
+            RecordOperation::Read
+        )
+        .unwrap_err(),
+        RecordDecodeError::UnknownVersion { version: 2 }
+    );
+    assert_eq!(
+        Extensions::take(&mut Cursor::new(&EXT_BAD_GRAMMAR), 3, RecordOperation::Read).unwrap_err(),
+        RecordDecodeError::UnknownVersion { version: 4 }
+    );
+    assert_eq!(
+        Extensions::take(&mut Cursor::new(&EXT_BAD_FLAGS), 3, RecordOperation::Read).unwrap_err(),
+        RecordDecodeError::InvalidFlags { flags: 0x08 }
+    );
+}
+
+#[test]
+fn extension_count_is_bounded() {
+    let mut bytes = 16_u64.to_be_bytes().to_vec();
+    for kind in 0..16 {
+        bytes.extend_from_slice(&[kind, 3, 0]);
+        write_bytes(&[], &mut |part| bytes.extend_from_slice(part));
+    }
+    let parsed = Extensions::take(&mut Cursor::new(&bytes), 3, RecordOperation::Read).unwrap();
+    assert_eq!(parsed.items.len(), 16);
+    assert_eq!(parsed.raw, bytes);
+    bytes[7] = 17;
+    bytes.extend_from_slice(&[16, 3, 0]);
+    write_bytes(&[], &mut |part| bytes.extend_from_slice(part));
+    assert_eq!(
+        Extensions::take(&mut Cursor::new(&bytes), 3, RecordOperation::Read).unwrap_err(),
+        DecodeError::CapExceeded {
+            what: "extension count",
+            got: 17,
+            cap: 16
+        }
+        .into()
+    );
+}
+
+#[test]
+fn extension_payload_is_bounded() {
+    let mut bytes = 1_u64.to_be_bytes().to_vec();
+    bytes.extend_from_slice(&[0x20, 3, 0]);
+    write_bytes(&vec![0xa5; 4096], &mut |part| bytes.extend_from_slice(part));
+    let parsed = Extensions::take(&mut Cursor::new(&bytes), 3, RecordOperation::Read).unwrap();
+    assert_eq!(parsed.items[0].payload, &bytes[19..]);
+    assert_eq!(parsed.items[0].raw, &bytes[8..]);
+    bytes[18] = 1;
+    bytes.push(0xff);
+    assert_eq!(
+        Extensions::take(&mut Cursor::new(&bytes), 3, RecordOperation::Read).unwrap_err(),
+        DecodeError::CapExceeded {
+            what: "extension payload",
+            got: 4097,
+            cap: 4096
+        }
+        .into()
+    );
+}
+
+#[test]
+fn extension_kinds_must_increase() {
+    let mut bytes = 2_u64.to_be_bytes().to_vec();
+    for kind in [0xfe, 0xff] {
+        bytes.extend_from_slice(&[kind, 3, 0]);
+        write_bytes(&[], &mut |part| bytes.extend_from_slice(part));
+    }
+    assert_eq!(
+        Extensions::take(&mut Cursor::new(&bytes), 3, RecordOperation::Read)
+            .unwrap()
+            .raw,
+        bytes
+    );
+    for kind in [0xfe, 0xfd] {
+        bytes[19] = kind;
+        assert_eq!(
+            Extensions::take(&mut Cursor::new(&bytes), 3, RecordOperation::Read).unwrap_err(),
+            DecodeError::Invalid {
+                what: "extension order"
+            }
+            .into(),
+            "second kind {kind:#04x}"
+        );
+    }
+}
+
+/// Validates every extension frame before refusing an earlier required entry.
+#[test]
+fn extensions_validate_all_frames_before_refusing_required() {
+    let mut bytes = 2_u64.to_be_bytes().to_vec();
+    bytes.extend_from_slice(&[0x10, 3, 1]);
+    write_bytes(&[], &mut |part| bytes.extend_from_slice(part));
+    bytes.extend_from_slice(&[0x11, 3, 0]);
+    write_bytes(&[], &mut |part| bytes.extend_from_slice(part));
+
+    let mut cursor = Cursor::new(&bytes);
+    assert_eq!(
+        Extensions::take(&mut cursor, 3, RecordOperation::Read).unwrap_err(),
+        RecordDecodeError::UnsupportedFeature {
+            feature: FeatureId::ExtensionKind(0x10),
+            operation: RecordOperation::Read,
+        }
+    );
+    assert_eq!(cursor.finish(), Ok(()));
+
+    let mut unsorted = bytes.clone();
+    unsorted[19] = 0x10;
+    assert_eq!(
+        Extensions::take(&mut Cursor::new(&unsorted), 3, RecordOperation::Read).unwrap_err(),
+        DecodeError::Invalid {
+            what: "extension order",
+        }
+        .into()
+    );
+
+    let mut bad_flags = bytes.clone();
+    bad_flags[21] = 0x08;
+    assert_eq!(
+        Extensions::take(&mut Cursor::new(&bad_flags), 3, RecordOperation::Read).unwrap_err(),
+        RecordDecodeError::InvalidFlags { flags: 0x08 }
+    );
+
+    let mut truncated = bytes;
+    truncated[29] = 1;
+    assert_eq!(
+        Extensions::take(&mut Cursor::new(&truncated), 3, RecordOperation::Read).unwrap_err(),
+        DecodeError::Truncated.into()
+    );
 }
 
 #[test]
@@ -444,6 +999,11 @@ fn record_byte_changes_are_canonical() {
         (RecordKind::Birth, BIRTH),
         (RecordKind::Slot, SLOT),
         (RecordKind::Cover, COVER),
+        (RecordKind::NamespaceIdentity, NAMESPACE_IDENTITY_BYTES),
+        (RecordKind::CustodyMarker, CUSTODY_MARKER_BYTES),
+        (RecordKind::AuthorityInventory, &AUTHORITY_INVENTORY_BYTES),
+        (RecordKind::CardIdentity, &CARD_IDENTITY_BYTES),
+        (RecordKind::PathRow, &PATH_ROW_BYTES),
     ];
     examples.extend(
         head_covers
@@ -468,34 +1028,36 @@ fn record_byte_changes_are_canonical() {
         children = rest;
     }
     for (kind, bytes) in examples {
-        let cap = bytes.len() + 1;
-        assert_eq!(reencode(kind, bytes, cap).unwrap(), bytes);
-        for end in 0..bytes.len() {
-            assert!(
-                reencode(kind, &bytes[..end], cap).is_err(),
-                "{kind:?}, cut at {end}"
-            );
-        }
-        let mut changed = bytes.to_vec();
-        for (offset, &original) in bytes.iter().enumerate() {
-            for replacement in [
-                0,
-                1,
-                0x7f,
-                0x80,
-                0xff,
-                original.wrapping_add(1),
-                original.wrapping_sub(1),
-            ] {
-                changed[offset] = replacement;
-                if let Ok(round_trip) = reencode(kind, &changed, cap) {
-                    assert_eq!(
-                        round_trip, changed,
-                        "{kind:?}, byte {offset} set to {replacement:02x}"
-                    );
-                }
+        for operation in ALL_OPERATIONS {
+            let cap = bytes.len() + 1;
+            assert_eq!(reencode(kind, bytes, cap, operation).unwrap(), bytes);
+            for end in 0..bytes.len() {
+                assert!(
+                    reencode(kind, &bytes[..end], cap, operation).is_err(),
+                    "{kind:?}, {operation}, cut at {end}"
+                );
             }
-            changed[offset] = original;
+            let mut changed = bytes.to_vec();
+            for (offset, &original) in bytes.iter().enumerate() {
+                for replacement in [
+                    0,
+                    1,
+                    0x7f,
+                    0x80,
+                    0xff,
+                    original.wrapping_add(1),
+                    original.wrapping_sub(1),
+                ] {
+                    changed[offset] = replacement;
+                    if let Ok(round_trip) = reencode(kind, &changed, cap, operation) {
+                        assert_eq!(
+                            round_trip, changed,
+                            "{kind:?}, {operation}, byte {offset} set to {replacement:02x}"
+                        );
+                    }
+                }
+                changed[offset] = original;
+            }
         }
     }
 }

@@ -436,11 +436,11 @@ fn folder_proof_binds_each_operation_bit() {
                         matches!(
                             checked,
                             Err(ListValidationError::Read(ListReadError::Decode(
-                                ListDecodeError::RequiredFolderExtension {
-                                    tag: 0x80,
-                                    grammar: 8
-                                }
-                            )))
+                                ListDecodeError::Record(crate::encoding::record::RecordDecodeError::UnsupportedFeature {
+                                    feature: crate::encoding::record::FeatureId::ReservedFolderEntry(0x80),
+                                    operation: required_for,
+                                })
+                            ))) if required_for == operation
                         ),
                         "{operation:?} must refuse its required extension at root height {}: {checked:?}",
                         root.height
