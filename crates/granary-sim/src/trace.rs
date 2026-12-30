@@ -32,7 +32,7 @@
 //!    the signed root — so an artifact of operation-kind + volume + seq
 //!    would be byte-identical with and without an ambient pid in the
 //!    preimage, and the negative proof that the pid is gone would pass
-//!    while proving nothing. Concretely: the three object PUTs carry a
+//!    while proving nothing. Concretely: object writes carry a
 //!    non-optional [`Address`], and the whole 32 bytes reach the
 //!    rendering — a truncated address would let two distinct objects
 //!    render the same. [`Op::WriteHint`] carries no address because it
@@ -56,7 +56,8 @@
 //!    half of a backend error, so [`TraceError::Backend`] carries none;
 //!    and the volume name, so it is a [`Volume`] and not a `String` —
 //!    an unconstrained volume puts a temp path in `vol=…` with nothing
-//!    to stop it.
+//!    to stop it. Named object keys are recorded by their digests, so
+//!    raw caller-supplied names cannot introduce paths or separators.
 //! 4. **[`Trace::is_empty`] exists so the meta-test can refuse a vacuous
 //!    artifact.** Two empty renderings compare equal; a comparison that
 //!    does not first assert the artifact recorded something is a check
@@ -107,6 +108,7 @@
 use std::fmt;
 use std::io;
 
+use granary_core::hash::GrainId;
 use granary_core::root::VolumeName;
 
 /// A content address — the 32-byte digest of the object an operation
@@ -123,6 +125,11 @@ impl Address {
     #[must_use]
     pub const fn new(digest: [u8; 32]) -> Self {
         Self(digest)
+    }
+
+    /// Hash bytes with the default grain algorithm and keep the bare digest.
+    pub(crate) fn of(bytes: &[u8]) -> Self {
+        Self::new(*GrainId::of(bytes).digest())
     }
 
     /// The digest.
@@ -311,6 +318,8 @@ pub enum TraceError {
     NotFound,
     /// A create-if-absent write lost to an object already there.
     AlreadyExists,
+    /// A conditional replacement did not match the current revision.
+    Precondition,
     /// The volume name is not DNS-1123.
     InvalidVolume,
     /// `offset + len` overflowed.
@@ -342,6 +351,7 @@ impl fmt::Display for TraceError {
         match self {
             Self::NotFound => f.write_str("not-found"),
             Self::AlreadyExists => f.write_str("already-exists"),
+            Self::Precondition => f.write_str("precondition"),
             Self::InvalidVolume => f.write_str("invalid-volume"),
             Self::RangeOverflow => f.write_str("range-overflow"),
             Self::Corrupt => f.write_str("corrupt"),
@@ -358,7 +368,7 @@ impl fmt::Display for TraceError {
 
 /// The kind and fields of a trace entry.
 ///
-/// The three object PUTs each carry a mandatory [`Address`], and
+/// Object writes each carry a mandatory [`Address`], and
 /// [`Op::WriteHint`] carries the `(volume, seq)` pair that is a hint's
 /// whole written content: that is how rule 1 is enforced by the type
 /// rather than by discipline — no writing variant can be recorded
@@ -385,6 +395,34 @@ pub enum Op {
         seq: u64,
         /// Address of the signed root BYTES written — the field the
         /// writer identity reaches, and the reason rule 1 exists.
+        addr: Address,
+    },
+    /// `SimStore::get_named`.
+    GetNamed {
+        /// Digest of the requested name.
+        name: Address,
+    },
+    /// `SimStore::create_named`.
+    CreateNamed {
+        /// Digest of the requested name.
+        name: Address,
+        /// Digest of the submitted bytes.
+        addr: Address,
+    },
+    /// `SimStore::replace_named`.
+    ReplaceNamed {
+        /// Digest of the requested name.
+        name: Address,
+        /// Expected revision within this simulated world.
+        revision: u64,
+        /// Digest of the submitted bytes.
+        addr: Address,
+    },
+    /// A collision fault's competing named create.
+    AdminPlantNamed {
+        /// Digest of the occupied name.
+        name: Address,
+        /// Digest of the competing bytes.
         addr: Address,
     },
     /// `RootStore::write_hint`. The hint is a pointer, not an object, so
@@ -490,6 +528,21 @@ impl fmt::Display for Op {
             Self::PutMeta { volume, addr } => write!(f, "put-meta vol={volume} addr={addr}"),
             Self::PutRoot { volume, seq, addr } => {
                 write!(f, "put-root vol={volume} seq={seq} addr={addr}")
+            }
+            Self::GetNamed { name } => write!(f, "get-named name={name}"),
+            Self::CreateNamed { name, addr } => write!(f, "create-named name={name} addr={addr}"),
+            Self::ReplaceNamed {
+                name,
+                revision,
+                addr,
+            } => {
+                write!(
+                    f,
+                    "replace-named name={name} revision={revision} addr={addr}"
+                )
+            }
+            Self::AdminPlantNamed { name, addr } => {
+                write!(f, "admin-plant-named name={name} addr={addr}")
             }
             Self::WriteHint { volume, seq } => write!(f, "write-hint vol={volume} seq={seq}"),
             Self::GetBinRange { addr, offset, len } => {
@@ -1128,8 +1181,7 @@ pub enum Outcome {
     Ok,
     /// A content-addressed write that stored new bytes.
     Novel,
-    /// A content-addressed write whose bytes were already present —
-    /// success, not a conflict.
+    /// A write request whose bytes were already present.
     Unchanged,
     /// A read that succeeded and found nothing.
     Absent,
@@ -1163,6 +1215,8 @@ pub enum StoreEffect {
     Created,
     /// An existing object or hint was written again, possibly with equal bytes.
     Rewritten,
+    /// The name already held the submitted bytes. The store kept its current revision without a write.
+    Unchanged,
     /// The store refused the operation before writing anything.
     Refused(TraceError),
 }
@@ -1175,6 +1229,7 @@ impl fmt::Display for StoreEffect {
             Self::Read => f.write_str("read"),
             Self::Created => f.write_str("created"),
             Self::Rewritten => f.write_str("rewritten"),
+            Self::Unchanged => f.write_str("unchanged"),
             Self::Refused(error) => write!(f, "refused({error})"),
         }
     }

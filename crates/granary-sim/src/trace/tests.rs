@@ -33,8 +33,7 @@ fn demo() -> Volume {
 /// A trace touching every [`Op`] and every [`Outcome`] variant.
 fn every_variant() -> Trace {
     let mut t = Trace::new();
-    let vol = demo;
-    t.record(0, Op::MaxSeq { volume: vol() }, Outcome::Ok);
+    t.record(0, Op::MaxSeq { volume: demo() }, Outcome::Ok);
     t.record_store(
         0,
         Op::PutBin { addr: A },
@@ -45,7 +44,7 @@ fn every_variant() -> Trace {
     t.record_store(
         1,
         Op::PutMeta {
-            volume: vol(),
+            volume: demo(),
             addr: B,
         },
         StoreEffect::Rewritten,
@@ -55,7 +54,7 @@ fn every_variant() -> Trace {
     t.record_store(
         1,
         Op::PutRoot {
-            volume: vol(),
+            volume: demo(),
             seq: 2,
             addr: C,
         },
@@ -66,7 +65,7 @@ fn every_variant() -> Trace {
     t.record_store(
         0,
         Op::WriteHint {
-            volume: vol(),
+            volume: demo(),
             seq: 2,
         },
         StoreEffect::Created,
@@ -85,7 +84,7 @@ fn every_variant() -> Trace {
     t.record(
         2,
         Op::GetMeta {
-            volume: vol(),
+            volume: demo(),
             addr: B,
         },
         Outcome::Failed(TraceError::NotFound),
@@ -93,14 +92,14 @@ fn every_variant() -> Trace {
     t.record(
         2,
         Op::GetRoot {
-            volume: vol(),
+            volume: demo(),
             seq: 9,
         },
         Outcome::Absent,
     );
     t.record(
         2,
-        Op::ReadHint { volume: vol() },
+        Op::ReadHint { volume: demo() },
         Outcome::Failed(TraceError::Io(IoKind::PermissionDenied)),
     );
     t.record(3, Op::GetGrain { addr: C }, Outcome::Ok);
@@ -116,6 +115,7 @@ fn every_variant() -> Trace {
         Outcome::Failed(TraceError::InvalidVolume),
     );
     record_held_and_admin(&mut t);
+    record_named(&mut t);
     for op in every_log_op() {
         t.record(5, Op::Log(op), Outcome::Ok);
     }
@@ -135,6 +135,42 @@ fn every_variant() -> Trace {
         Outcome::Failed(TraceError::OutOfRange),
     );
     t
+}
+
+/// Add one row for each named store operation and the competing create.
+fn record_named(t: &mut Trace) {
+    t.record_store(
+        0,
+        Op::GetNamed { name: A },
+        StoreEffect::Read,
+        Outcome::Ok,
+        None,
+    );
+    t.record_store(
+        0,
+        Op::CreateNamed { name: A, addr: B },
+        StoreEffect::Unchanged,
+        Outcome::Unchanged,
+        None,
+    );
+    t.record_store(
+        0,
+        Op::ReplaceNamed {
+            name: A,
+            revision: 43,
+            addr: C,
+        },
+        StoreEffect::Refused(TraceError::Precondition),
+        Outcome::Failed(TraceError::Precondition),
+        None,
+    );
+    t.record_store(
+        4,
+        Op::AdminPlantNamed { name: B, addr: C },
+        StoreEffect::Created,
+        Outcome::Ok,
+        None,
+    );
 }
 
 /// Every [`LogOp`] variant at least once, and every path, call, row,
@@ -440,6 +476,10 @@ fn render_pins_the_line_format() {
          n4 admin-list-roots vol=demo -> ok\n\
          n2 read-hint vol=demo effect=read -> no-answer\n\
          n2 deliver-answer answer-of=17 -> absent\n\
+         n0 get-named name={a} effect=read -> ok\n\
+         n0 create-named name={a} addr={b} effect=unchanged -> unchanged\n\
+         n0 replace-named name={a} revision=43 addr={c} effect=refused(precondition) -> failed(precondition)\n\
+         n4 admin-plant-named name={b} addr={c} effect=created -> ok\n\
          n5 log-call call=read-marker -> ok\n\
          n5 log-call call=write-marker -> ok\n\
          n5 log-call call=read -> ok\n\
@@ -884,7 +924,8 @@ fn structurally_different_traces_never_render_identically() {
 /// a new arm satisfy the compiler alone.
 #[test]
 fn every_variant_really_builds_every_op() {
-    const OP_KINDS: usize = 17;
+    const OP_KINDS: usize = 21;
+    /// Give each operation kind a distinct index for the fixture coverage check.
     fn kind(op: &Op) -> usize {
         match op {
             Op::PutBin { .. } => 0,
@@ -904,6 +945,10 @@ fn every_variant_really_builds_every_op() {
             Op::AdminListRoots { .. } => 14,
             Op::Log(_) => 15,
             Op::DeliverAnswer { .. } => 16,
+            Op::GetNamed { .. } => 17,
+            Op::CreateNamed { .. } => 18,
+            Op::ReplaceNamed { .. } => 19,
+            Op::AdminPlantNamed { .. } => 20,
         }
     }
     let mut seen: Vec<usize> = every_variant()
@@ -918,6 +963,40 @@ fn every_variant_really_builds_every_op() {
         (0..OP_KINDS).collect::<Vec<usize>>(),
         "every_variant no longer builds every Op, so the alphabet and \
          ambient-value tests below cover less than they claim"
+    );
+}
+
+/// Pin each named invocation's fault kind and exclude effects outside that index.
+#[test]
+fn named_trace_operations_classify_only_invocations_as_store_ops() {
+    use crate::fakes::StoreOp;
+
+    let actual: Vec<_> = every_variant()
+        .entries()
+        .iter()
+        .filter_map(|entry| {
+            let name = match entry.op {
+                Op::ReleaseRoot { .. } => "root release",
+                Op::DeliverAnswer { .. } => "answer delivery",
+                Op::GetNamed { .. } => "named get",
+                Op::CreateNamed { .. } => "named create",
+                Op::ReplaceNamed { .. } => "named replace",
+                Op::AdminPlantNamed { .. } => "competing create",
+                _ => return None,
+            };
+            Some((name, StoreOp::from_op(&entry.op)))
+        })
+        .collect();
+    assert_eq!(
+        actual,
+        [
+            ("root release", None),
+            ("answer delivery", None),
+            ("named get", Some(StoreOp::GetNamed)),
+            ("named create", Some(StoreOp::CreateNamed)),
+            ("named replace", Some(StoreOp::ReplaceNamed)),
+            ("competing create", None),
+        ]
     );
 }
 

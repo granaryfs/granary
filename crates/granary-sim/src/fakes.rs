@@ -5,7 +5,7 @@
 //! `GrainSource` over `BTreeMap`s, std only — no filesystem, no `object_store`,
 //! no network — plus the fault schedule the scenarios inject through it.
 //!
-//! # What every operation does, and why each part is load-bearing
+//! # What seam operations do, and why each part is load-bearing
 //!
 //! 1. **It appends to the trace.** The artifact is the sim's own
 //!    ([`crate::trace`]), and the fakes are the only things that write to
@@ -19,13 +19,12 @@
 //!    written, because the first publisher polled runs to completion
 //!    before the second is polled at all. Only a planned answer delay
 //!    adds suspension points to a call after admission.
-//! 3. **It validates the volume name.** `checked_volume` is a CONTRACT
-//!    obligation on every implementation of these traits, not the
-//!    production adapter's private business: a fake that skips DNS-1123
-//!    validation accepts names production refuses, and a scenario that
-//!    passes here against a store that would have rejected its volume
-//!    proves nothing.
-//! 4. **It consults the fault schedule** ([`Faults`]).
+//! 3. **It consults the fault schedule** ([`Faults`]).
+//!
+//! `checked_volume` enforces the DNS-1123 `VolumeName` contract for
+//! `RootStore` root and hint operations and `BinStore` metadata operations.
+//! Named get, create and replace operations use the caller's string as
+//! the object key. Bins and local grains use content addresses.
 //!
 //! **The local seam is the one exception to (2), by construction.**
 //! [`GrainSource`] is SYNCHRONOUS — the local store is a filesystem and
@@ -35,23 +34,13 @@
 //! interleaving the scheduler explores is over REMOTE operations, which
 //! are the ones two publishers contend on.
 //!
-//! # The conformance closure
+//! # Shared conformance tests
 //!
-//! [`SimStore`] passes `granary_core::testkit::binstore_conformance` AND
-//! `granary_core::testkit::rootstore_conformance` with faults disabled,
-//! and that is a structural property rather than a courtesy. The same
-//! two suite bodies run against granary-core's in-crate fakes, against
-//! the production granary-store adapter, and here. A rule that holds in
-//! the sim's fake and not in production — or the reverse — cannot pass
-//! all three sites. The fault schedule is layered ON TOP of a conforming
-//! base, never in place of one, which is why the conformance runs
-//! disable it rather than tolerating it.
-//!
-//! The `RootStore` half carries more weight than the `BinStore` half:
-//! every CAS scenario — the crash sweep, re-run convergence, concurrent
-//! publishers, the ambiguous PUT whose probe fails — is a
-//! `put_root`/`get_root`/`max_seq` property, so a `RootStore` that
-//! diverged would make those scenarios prove something about this fake.
+//! The `granary_core::testkit::binstore_conformance` and
+//! `granary_core::testkit::rootstore_conformance` suites exercise the same
+//! bin, metadata, root and hint cases against [`SimStore`] with faults
+//! disabled, granary-core's in-crate fakes, and the granary-store adapter.
+//! The simulator's own tests exercise named operations and fault schedules.
 //!
 //! # Request and answer faults
 //!
@@ -85,13 +74,11 @@
 //!
 //! # Operation indices
 //!
-//! The fault indices count STORE operations — the [`RootStore`] and
-//! [`BinStore`] calls — **per node**, from 0, in the order that node
-//! issued them. Local reads are traced but not indexed: the crash model
+//! The fault indices count [`RootStore`], [`BinStore`] and named object
+//! calls **per node**, from 0, in issue order. Local reads are traced but not indexed: the crash model
 //! is about the remote store, and the simulated publish path only ever
-//! READS the local one. A [`Fault::DeferPut`] release and an [`Admin`]
-//! call are traced but not indexed either: neither is an operation a
-//! node issued at that point.
+//! READS the local one. Held request releases, delayed answer deliveries
+//! and admin effects are traced outside the issuing node's indices.
 //!
 //! **The count is data-dependent, so a sweep must discover it rather
 //! than hard-code it.** For [`crate::scenario::ONE`], the one-file
@@ -170,14 +157,57 @@ store_ops! {
     GetMeta,
     /// Read a range of a bin.
     GetBinRange,
+    /// Get the current bytes and revision at a name.
+    GetNamed,
+    /// Create at an empty name or return the current revision for equal bytes.
+    CreateNamed,
+    /// Replace the object only at its current revision.
+    ReplaceNamed,
 }
 
 impl StoreOp {
+    /// Classify a trace operation by the kind counted in the store fault index.
+    ///
+    /// A release can carry the original operation. To count invocations, also
+    /// exclude entries whose `release_of` field is set.
+    pub(crate) const fn from_op(op: &Op) -> Option<Self> {
+        match op {
+            Op::PutBin { .. } => Some(Self::PutBin),
+            Op::GetBinRange { .. } => Some(Self::GetBinRange),
+            Op::PutMeta { .. } => Some(Self::PutMeta),
+            Op::GetMeta { .. } => Some(Self::GetMeta),
+            Op::MaxSeq { .. } => Some(Self::MaxSeq),
+            Op::PutRoot { .. } => Some(Self::PutRoot),
+            Op::GetRoot { .. } => Some(Self::GetRoot),
+            Op::WriteHint { .. } => Some(Self::WriteHint),
+            Op::ReadHint { .. } => Some(Self::ReadHint),
+            Op::GetNamed { .. } => Some(Self::GetNamed),
+            Op::CreateNamed { .. } => Some(Self::CreateNamed),
+            Op::ReplaceNamed { .. } => Some(Self::ReplaceNamed),
+            // Local reads, delivery, administration and the decision log
+            // use no index in the remote store's fault schedule.
+            Op::GetGrain { .. }
+            | Op::HasGrain { .. }
+            | Op::ReleaseRoot { .. }
+            | Op::DeliverAnswer { .. }
+            | Op::AdminPlantRoot { .. }
+            | Op::AdminPlantNamed { .. }
+            | Op::AdminDeleteRoot { .. }
+            | Op::AdminListRoots { .. }
+            | Op::Log(_) => None,
+        }
+    }
+
     /// Whether the operation can change durable state.
     const fn writes(self) -> bool {
         matches!(
             self,
-            Self::PutRoot | Self::WriteHint | Self::PutBin | Self::PutMeta
+            Self::PutRoot
+                | Self::WriteHint
+                | Self::PutBin
+                | Self::PutMeta
+                | Self::CreateNamed
+                | Self::ReplaceNamed
         )
     }
 }
@@ -200,7 +230,8 @@ pub enum StoreFault {
         /// Zero leaves the fault unfired.
         polls: u32,
     },
-    /// Create a competing root containing `b"foreign"` before a create of a free key.
+    /// Create a competing object before a create of a free key.
+    /// Root creates plant `b"foreign"`. Named creates plant bytes that differ from the request.
     Collision,
     /// Refuse a write before it takes effect because the store is full.
     Full,
@@ -384,6 +415,19 @@ impl Faults {
 
 // ---------------------------------------------------------------- world
 
+/// An opaque revision of a named object in one [`Sim`] world.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NamedRevision(u64);
+
+/// Whether a named create wrote bytes or found those exact bytes already stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NamedCreate {
+    /// The request created a new object at this revision.
+    Created(NamedRevision),
+    /// The name already held the requested bytes at this revision, regardless of who wrote them.
+    Unchanged(NamedRevision),
+}
+
 /// The simulated persistent state. `BTreeMap` throughout: iteration
 /// order is part of what a replay reproduces.
 #[derive(Debug, Default)]
@@ -398,12 +442,53 @@ struct State {
     bins: BTreeMap<[u8; DIGEST_LEN], Vec<u8>>,
     /// Meta objects, per volume.
     meta: BTreeMap<(String, GrainId), Vec<u8>>,
+    /// Named objects and their revisions, separate from all content-addressed data.
+    named: BTreeMap<String, (Vec<u8>, NamedRevision)>,
+    /// The last revision assigned across all names in this world.
+    named_revision: u64,
     /// The local object store every node reads from.
     grains: BTreeMap<GrainId, Vec<u8>>,
     /// Deferred requests not yet released, in the order they were
     /// held — a `Vec`, so two released at one boundary apply in that
     /// order on every run.
     held: Vec<HeldRequest>,
+}
+
+impl State {
+    /// Create at an empty name or return the current revision for equal bytes.
+    fn create_named(&mut self, name: String, bytes: Vec<u8>) -> Applied<NamedCreate> {
+        match self.named.entry(name) {
+            Entry::Vacant(slot) => {
+                let revision = next_named_revision(&mut self.named_revision)?;
+                slot.insert((bytes, revision));
+                Ok((
+                    NamedCreate::Created(revision),
+                    Outcome::Ok,
+                    StoreEffect::Created,
+                ))
+            }
+            Entry::Occupied(slot) => {
+                let (current, revision) = slot.get();
+                if *current != bytes {
+                    return Err(RootStoreError::AlreadyExists);
+                }
+                Ok((
+                    NamedCreate::Unchanged(*revision),
+                    Outcome::Unchanged,
+                    StoreEffect::Unchanged,
+                ))
+            }
+        }
+    }
+}
+
+/// Advance the named revision counter, refusing to reuse a revision on overflow.
+fn next_named_revision(counter: &mut u64) -> Result<NamedRevision, RootStoreError> {
+    let next = counter
+        .checked_add(1)
+        .ok_or_else(|| RootStoreError::Backend("named object revisions exhausted".to_owned()))?;
+    *counter = next;
+    Ok(NamedRevision(next))
 }
 
 /// A held operation retains everything the store needs after the caller returns.
@@ -460,6 +545,24 @@ impl World {
             );
         }
         planted
+    }
+
+    /// Insert and trace a competing object if the name is empty and a revision is available.
+    fn plant_named(&self, name: &str, bytes: Vec<u8>, key: Address) -> bool {
+        let addr = Address::of(&bytes);
+        let planted = lock(&self.state).create_named(name.to_owned(), bytes);
+        if let Ok((NamedCreate::Created(_), outcome, effect)) = planted {
+            lock(&self.trace).record_store(
+                Sim::ADMIN_NODE,
+                Op::AdminPlantNamed { name: key, addr },
+                effect,
+                outcome,
+                None,
+            );
+            true
+        } else {
+            false
+        }
     }
 
     /// One store operation is about to act: release every held request
@@ -1037,6 +1140,7 @@ impl SimStore {
 fn traced(err: &RootStoreError) -> TraceError {
     match err {
         RootStoreError::AlreadyExists => TraceError::AlreadyExists,
+        RootStoreError::Precondition => TraceError::Precondition,
         RootStoreError::NotFound => TraceError::NotFound,
         RootStoreError::RangeOverflow => TraceError::RangeOverflow,
         RootStoreError::InvalidVolume { .. } => TraceError::InvalidVolume,
@@ -1057,8 +1161,7 @@ fn traced(err: &RootStoreError) -> TraceError {
         // accept. These and typed connection failures are mapped to the catch-all rather than
         // given a word of their own — a trace vocabulary entry no
         // scenario can reach would be dead surface in the artifact.
-        RootStoreError::Precondition
-        | RootStoreError::PeerRefused(_)
+        RootStoreError::PeerRefused(_)
         | RootStoreError::Transport { .. }
         | RootStoreError::Backend(_)
         | RootStoreError::RefusedResponse { .. }
@@ -1072,10 +1175,7 @@ fn traced(err: &RootStoreError) -> TraceError {
 type Applied<T> = Result<(T, Outcome, StoreEffect), RootStoreError>;
 
 impl SimStore {
-    /// Admit a request, prepare and apply it, then deliver the planned answer.
-    ///
-    /// Even malformed requests advance the held queue after the admission yield.
-    /// Preparation checks them before fault selection.
+    /// Execute a store call with the collision handler for root creates.
     ///
     /// # Cancellation safety
     /// Once the request acts, cancelling answer delivery leaves its effect in the world.
@@ -1083,6 +1183,32 @@ impl SimStore {
         &self,
         kind: StoreOp,
         prepare: impl FnOnce() -> Result<(Op, F), RootStoreError>,
+    ) -> Result<T, RootStoreError>
+    where
+        F: FnOnce(&mut State) -> Applied<T> + Send + 'static,
+    {
+        self.execute_with_collision(kind, prepare, |op| match op {
+            Op::PutRoot { volume, seq, .. } => {
+                self.world
+                    .plant_root(volume.clone(), *seq, b"foreign".to_vec(), false)
+            }
+            _ => false,
+        })
+        .await
+    }
+
+    /// Admit and apply a store request, planting a competitor only for a planned collision.
+    ///
+    /// Even malformed requests advance the held queue after the admission yield.
+    /// Preparation checks them before fault selection.
+    ///
+    /// # Cancellation safety
+    /// Once the request acts, cancelling answer delivery leaves its effect in the world.
+    async fn execute_with_collision<T: Send, F>(
+        &self,
+        kind: StoreOp,
+        prepare: impl FnOnce() -> Result<(Op, F), RootStoreError>,
+        plant_collision: impl FnOnce(&Op) -> bool,
     ) -> Result<T, RootStoreError>
     where
         F: FnOnce(&mut State) -> Applied<T> + Send + 'static,
@@ -1148,10 +1274,7 @@ impl SimStore {
             ),
             _ => {
                 if effect == Some(StoreFault::Collision)
-                    && let Op::PutRoot { volume, seq, .. } = &op
-                    && self
-                        .world
-                        .plant_root(volume.clone(), *seq, b"foreign".to_vec(), false)
+                    && plant_collision(&op)
                     && let Some(fault) = fault
                 {
                     self.mark_fired(fault);
@@ -1187,6 +1310,110 @@ impl SimStore {
                 .await;
         }
         result
+    }
+
+    /// Get the bytes and revision currently stored at a caller-supplied name.
+    ///
+    /// # Errors
+    /// Returns an error when the fault schedule prevents a successful answer.
+    ///
+    /// # Cancellation safety
+    /// The first poll claims the fault occurrence. Admission can release
+    /// held requests. The read itself makes no write.
+    pub async fn get_named(
+        &self,
+        name: &str,
+    ) -> Result<Option<(Vec<u8>, NamedRevision)>, RootStoreError> {
+        self.execute(StoreOp::GetNamed, || {
+            let op = Op::GetNamed {
+                name: Address::of(name.as_bytes()),
+            };
+            let name = name.to_owned();
+            Ok((op, move |state: &mut State| {
+                let object = state.named.get(name.as_str()).cloned();
+                let outcome = if object.is_some() {
+                    Outcome::Ok
+                } else {
+                    Outcome::Absent
+                };
+                Ok((object, outcome, StoreEffect::Read))
+            }))
+        })
+        .await
+    }
+
+    /// Create an object at an empty name or return the current revision for equal bytes.
+    ///
+    /// [`NamedCreate::Unchanged`] means the name already holds these bytes.
+    /// The result conveys no information about who wrote them.
+    ///
+    /// # Errors
+    /// Returns [`RootStoreError::AlreadyExists`] if the name holds different bytes.
+    /// Faults or exhausted revisions can also prevent a successful answer.
+    ///
+    /// # Cancellation safety
+    /// After admission the store may apply the write even if the caller never receives its answer.
+    pub async fn create_named(
+        &self,
+        name: &str,
+        bytes: Vec<u8>,
+    ) -> Result<NamedCreate, RootStoreError> {
+        let key = Address::of(name.as_bytes());
+        let foreign: &[u8] = if bytes == b"foreign" {
+            b"competing"
+        } else {
+            b"foreign"
+        };
+        self.execute_with_collision(
+            StoreOp::CreateNamed,
+            || {
+                let op = Op::CreateNamed {
+                    name: key,
+                    addr: Address::of(&bytes),
+                };
+                let name = name.to_owned();
+                Ok((op, move |state: &mut State| state.create_named(name, bytes)))
+            },
+            |_| self.world.plant_named(name, foreign.to_vec(), key),
+        )
+        .await
+    }
+
+    /// Replace an existing object at its current revision, assigning a new revision even for equal bytes.
+    ///
+    /// # Errors
+    /// Returns [`RootStoreError::Precondition`] if the name is absent or its revision differs.
+    /// Faults or exhausted revisions can also prevent a successful answer.
+    ///
+    /// # Cancellation safety
+    /// After admission the store may apply the write even if the caller never receives its answer.
+    pub async fn replace_named(
+        &self,
+        name: &str,
+        expected: NamedRevision,
+        bytes: Vec<u8>,
+    ) -> Result<NamedRevision, RootStoreError> {
+        self.execute(StoreOp::ReplaceNamed, || {
+            let op = Op::ReplaceNamed {
+                name: Address::of(name.as_bytes()),
+                revision: expected.0,
+                addr: Address::of(&bytes),
+            };
+            let name = name.to_owned();
+            Ok((op, move |state: &mut State| {
+                let object = state
+                    .named
+                    .get_mut(name.as_str())
+                    .ok_or(RootStoreError::Precondition)?;
+                if object.1 != expected {
+                    return Err(RootStoreError::Precondition);
+                }
+                let revision = next_named_revision(&mut state.named_revision)?;
+                *object = (bytes, revision);
+                Ok((revision, Outcome::Ok, StoreEffect::Rewritten))
+            }))
+        })
+        .await
     }
 
     /// Record the invocation now and append its answer after the delay.
