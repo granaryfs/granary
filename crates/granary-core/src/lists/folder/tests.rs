@@ -541,7 +541,7 @@ fn folder_part_refuses_bad_frames_and_rows() {
 #[test]
 fn folder_entry_refuses_invalid_tags() {
     for (fields, what) in [
-        ([5, 0, 0], "folder entry kind"),
+        ([7, 0, 0], "folder entry kind"),
         ([1, 0, 2], "folder content tag"),
     ] {
         let mut row = Vec::new();
@@ -906,6 +906,104 @@ fn folder_part_reports_folder_allocation_errors() {
     );
 }
 
+/// Refuses required reserved folder entry tags before reading extension payloads.
+#[test]
+fn folder_decoder_refuses_reserved_entries_before_reading_their_payload() {
+    use crate::encoding::record::FeatureId;
+
+    let profile = FolderProfile::WORKING;
+    for (operation, bit) in [
+        (RecordOperation::Read, 1),
+        (RecordOperation::Decide, 2),
+        (RecordOperation::Delete, 4),
+    ] {
+        for tag in [0x05, 0x06, 0x80, 0x81, 0x82, 0x83] {
+            let mut row = Vec::new();
+            field(&mut row, b"a");
+            row.extend_from_slice(&[tag, 0, 3, bit]);
+            let wire = frame(0, [1, 0, 0], 1, &row);
+            assert_eq!(
+                FolderPart::decode(&wire, profile, operation),
+                Err(ListDecodeError::Record(
+                    RecordDecodeError::UnsupportedFeature {
+                        feature: FeatureId::ReservedFolderEntry(tag),
+                        operation,
+                    }
+                )),
+                "tag {tag:#04x}, {operation}"
+            );
+        }
+    }
+}
+
+/// Refuses reserved folder entry tags 0x05 and 0x06 with only `[tag, mask]` or
+/// with zero flags.
+#[test]
+fn folder_decoder_refuses_reserved_0x05_0x06_with_zero_flags() {
+    use crate::encoding::record::FeatureId;
+
+    let profile = FolderProfile::WORKING;
+    for operation in [
+        RecordOperation::Read,
+        RecordOperation::Decide,
+        RecordOperation::Delete,
+    ] {
+        for tag in [0x05, 0x06] {
+            let expected = ListDecodeError::Record(RecordDecodeError::UnsupportedFeature {
+                feature: FeatureId::ReservedFolderEntry(tag),
+                operation,
+            });
+            assert_eq!(
+                Extension::take_folder_entry(&mut Cursor::new(&[]), tag, operation),
+                Err(expected.clone()),
+                "direct empty cursor, tag {tag:#04x}, {operation}"
+            );
+            // A 2-byte name meets MIN_LEAF_ROW_LEN (12) so the 2-byte [tag, mask]
+            // row reaches Extension::take_folder_entry with an empty cursor.
+            for (name, suffix) in [
+                (b"ab".as_slice(), [tag, 0].as_slice()),
+                (b"a".as_slice(), [tag, 0, 3, 0].as_slice()),
+                (
+                    b"a".as_slice(),
+                    [tag, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0].as_slice(),
+                ),
+            ] {
+                let mut row = Vec::new();
+                field(&mut row, name);
+                row.extend_from_slice(suffix);
+                let wire = frame(0, [1, 0, 0], 1, &row);
+                assert_eq!(
+                    FolderPart::decode(&wire, profile, operation),
+                    Err(expected.clone()),
+                    "tag {tag:#04x}, {operation}, len {}",
+                    suffix.len()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn folder_extension_raw_starts_at_grammar() {
+    let raw = b"\xa1\x05\0\0\0\0\0\0\0\x02\0\xff";
+    let mut bytes = raw.to_vec();
+    bytes.push(0xa5);
+    let cursor = &mut Cursor::new(&bytes);
+    let extension = Extension::take_folder_entry(cursor, 0x80, RecordOperation::Decide).unwrap();
+    assert_eq!(extension.kind, 0x80);
+    assert_eq!(extension.raw, raw);
+    assert_eq!(extension.payload, b"\0\xff");
+    assert_eq!(cursor.u8(), Ok(0xa5));
+
+    assert_eq!(
+        Extension::take_folder_entry(&mut Cursor::new(raw), 0x84, RecordOperation::Read),
+        Err(ListDecodeError::RequiredFolderExtension {
+            tag: 0x84,
+            grammar: 0xa1
+        })
+    );
+}
+
 #[test]
 fn folder_extensions_refuse_required_operations_and_unknown_totals() {
     let profile = FolderProfile::WORKING;
@@ -929,10 +1027,12 @@ fn folder_extensions_refuse_required_operations_and_unknown_totals() {
             if flags & bit != 0 {
                 assert_eq!(
                     decoded,
-                    Err(ListDecodeError::RequiredFolderExtension {
-                        tag: 0x80,
-                        grammar: 0xa1
-                    })
+                    Err(ListDecodeError::Record(
+                        RecordDecodeError::UnsupportedFeature {
+                            feature: crate::encoding::record::FeatureId::ReservedFolderEntry(0x80),
+                            operation: op,
+                        }
+                    ))
                 );
             } else if flags & 1 != 0 {
                 assert_eq!(

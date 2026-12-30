@@ -893,11 +893,11 @@ fn tree_checks_extension_bits_deep_in_the_tree() {
                     matches!(
                         result,
                         Err(ListValidationError::Read(ListReadError::Decode(
-                            ListDecodeError::RequiredFolderExtension {
-                                tag: 0x80,
-                                grammar: 8
-                            }
-                        )))
+                            ListDecodeError::Record(crate::encoding::record::RecordDecodeError::UnsupportedFeature {
+                                    feature: crate::encoding::record::FeatureId::ReservedFolderEntry(0x80),
+                                    operation: required_for,
+                                })
+                        ))) if required_for == operation
                     ),
                     "{result:?}"
                 );

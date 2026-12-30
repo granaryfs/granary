@@ -7,8 +7,9 @@ use std::cmp::Ordering;
 use std::num::NonZeroU64;
 
 use crate::encoding::record::{
-    HEADER_LEN, OPERATION_FLAGS, RecordDecodeError, RecordKind, RecordOperation,
-    open_record_envelope, record_envelope, take_bounded_bytes, write_bytes,
+    EXTENSION_PAYLOAD_MAX_BYTES, Extension, FeatureId, HEADER_LEN, RecordDecodeError, RecordKind,
+    RecordOperation, open_bound_record, open_record_for_operation, record_envelope,
+    take_bounded_bytes, write_bytes,
 };
 use crate::encoding::{Cursor, DecodeError, TEST_VERSION};
 use crate::hash::{GRAIN_ID_BINARY_LEN, GrainId};
@@ -24,7 +25,7 @@ const LONG_LEN: usize = size_of::<u64>();
 const MIN_NAME_LEN: usize = LONG_LEN + 1;
 const MIN_LEAF_ROW_LEN: usize = MIN_NAME_LEN + 2 + 1;
 const MIN_UPPER_ROW_LEN: usize = GRAIN_ID_BINARY_LEN + MIN_NAME_LEN + 3 * LONG_LEN;
-const EXTENSION_PAYLOAD_MAX: usize = 4096;
+const FOLDER_EXTENSION_MIN_KIND: u8 = 0x80;
 const POLICY: u8 = 1;
 const MTIME: u8 = 2;
 
@@ -351,15 +352,16 @@ impl FolderPart {
         profile: FolderProfile,
         operation: RecordOperation,
     ) -> Result<(Self, FolderTotals), ListDecodeError> {
-        let envelope = open_record_envelope(
+        let envelope = open_record_for_operation(
             bytes,
             RecordKind::FolderPart,
             TEST_VERSION,
-            operation as u8,
+            operation,
             profile.byte_limit(),
         )
         .map_err(ListDecodeError::Record)?;
-        let mut cursor = Cursor::new(envelope.body());
+        let body = open_bound_record(envelope).map_err(ListDecodeError::Record)?;
+        let mut cursor = Cursor::new(body);
         let height = cursor.u8()?;
         let declared = FolderTotals::take(&mut cursor)?;
         let count = usize::try_from(cursor.u64()?)
@@ -523,7 +525,7 @@ impl FolderEntry {
         let tag = cursor.u8();
         // Ordinary entries report name errors before other row errors.
         let name = match tag {
-            Ok(0x80..=0xff) => None,
+            Ok(FOLDER_EXTENSION_MIN_KIND..=u8::MAX) => None,
             _ => Some(decode_name(
                 name_bytes,
                 ListDecodeError::FolderAllocationFailed,
@@ -559,30 +561,15 @@ impl FolderEntry {
                 cursor,
                 ListDecodeError::FolderAllocationFailed,
             )?),
-            0x80..=0xff => {
-                let grammar = cursor.u8()?;
-                let flags = cursor.u8()?;
-                validate_extension_flags(flags).map_err(ListDecodeError::InvalidValue)?;
-                if flags & operation as u8 != 0 {
-                    return Err(ListDecodeError::RequiredFolderExtension { tag, grammar });
-                }
+            _ => {
+                let extension = Extension::take_folder_entry(cursor, tag, operation)?;
                 FolderEntryKind::Unknown {
                     tag,
-                    grammar,
-                    flags,
-                    payload: take_bytes(
-                        cursor,
-                        EXTENSION_PAYLOAD_MAX,
-                        "folder extension length",
-                        ListDecodeError::FolderAllocationFailed,
-                    )?,
+                    grammar: extension.grammar,
+                    flags: extension.flags,
+                    payload: copy_bytes(extension.payload)
+                        .map_err(|_| ListDecodeError::FolderAllocationFailed)?,
                 }
-            }
-            _ => {
-                return Err(DecodeError::Invalid {
-                    what: "folder entry kind",
-                }
-                .into());
             }
         };
         Ok(Self {
@@ -662,17 +649,83 @@ impl FolderEntry {
                 payload,
                 ..
             } => {
-                if *tag < 0x80 || payload.len() > EXTENSION_PAYLOAD_MAX {
+                if *tag < FOLDER_EXTENSION_MIN_KIND || payload.len() > EXTENSION_PAYLOAD_MAX_BYTES {
                     return Err(invalid("folder extension framing"));
                 }
-                validate_extension_flags(*flags)?;
-                if flags & RecordOperation::Read as u8 != 0 {
+                if RecordOperation::Read
+                    .is_required_by(*flags)
+                    .map_err(|_| invalid("folder extension framing"))?
+                {
                     return Err(ListEncodeError::UnknownFolderTotals { tag: *tag });
                 }
             }
             FolderEntryKind::Folder(FolderContent::Empty) | FolderEntryKind::Symlink(_) => {}
         }
         Ok(totals)
+    }
+}
+
+impl<'a> Extension<'a> {
+    /// Takes a folder extension frame after its separately supplied `kind` byte.
+    ///
+    /// For `kind` in `0x80..=0xff`, reads the grammar, flags, length, and
+    /// payload from `cursor`, returning `raw` starting at the grammar byte.
+    ///
+    /// # Errors
+    /// Refuses reserved kinds `0x05` and `0x06` as
+    /// [`RecordDecodeError::UnsupportedFeature`] before reading `cursor`, and
+    /// other kinds below `0x80` as an invalid `"folder entry kind"`. Refuses
+    /// invalid flags as invalid `"folder extension framing"`, and required
+    /// entries before reading the payload length (`0x80..=0x83` as
+    /// [`RecordDecodeError::UnsupportedFeature`] and `0x84..=0xff` as
+    /// [`ListDecodeError::RequiredFolderExtension`]). Also propagates truncation
+    /// and oversized payload lengths.
+    pub(crate) fn take_folder_entry(
+        cursor: &mut Cursor<'a>,
+        kind: u8,
+        operation: RecordOperation,
+    ) -> Result<Self, ListDecodeError> {
+        let unsupported = || {
+            ListDecodeError::Record(RecordDecodeError::UnsupportedFeature {
+                feature: FeatureId::ReservedFolderEntry(kind),
+                operation,
+            })
+        };
+        match kind {
+            0x05 | 0x06 => return Err(unsupported()),
+            FOLDER_EXTENSION_MIN_KIND..=u8::MAX => {}
+            _ => {
+                return Err(DecodeError::Invalid {
+                    what: "folder entry kind",
+                }
+                .into());
+            }
+        }
+        let start = cursor.remaining_bytes();
+        let grammar = cursor.u8()?;
+        let flags = cursor.u8()?;
+        if operation
+            .is_required_by(flags)
+            .map_err(|_| ListDecodeError::InvalidValue(invalid("folder extension framing")))?
+        {
+            return Err(if matches!(kind, 0x80..=0x83) {
+                unsupported()
+            } else {
+                ListDecodeError::RequiredFolderExtension { tag: kind, grammar }
+            });
+        }
+        let payload = take_bounded_bytes(
+            cursor,
+            EXTENSION_PAYLOAD_MAX_BYTES,
+            "folder extension length",
+        )?;
+        Ok(Self {
+            kind,
+            grammar,
+            flags,
+            payload,
+            raw: cursor.consumed_bytes(start)?,
+        })
     }
 }
 
@@ -688,14 +741,6 @@ pub(super) fn take_symlink_target(
         allocation_error,
     )?;
     SymlinkTarget::new(bytes).map_err(ListDecodeError::SymlinkTarget)
-}
-
-/// Checks that the extension flags contain only defined operation bits.
-fn validate_extension_flags(flags: u8) -> Result<(), ListEncodeError> {
-    if flags & !OPERATION_FLAGS != 0 {
-        return Err(invalid("folder extension framing"));
-    }
-    Ok(())
 }
 
 /// Reads one long field, bounding its allocation by the field cap and available bytes.

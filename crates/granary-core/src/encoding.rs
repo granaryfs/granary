@@ -239,6 +239,20 @@ impl<'a> Cursor<'a> {
     pub const fn remaining(&self) -> usize {
         self.rest.len()
     }
+
+    /// Borrows the bytes still available to this cursor.
+    pub(crate) const fn remaining_bytes(&self) -> &'a [u8] {
+        self.rest
+    }
+
+    /// Returns the prefix read since `start` was borrowed from this cursor.
+    pub(crate) fn consumed_bytes(&self, start: &'a [u8]) -> Result<&'a [u8], DecodeError> {
+        let width = start
+            .len()
+            .checked_sub(self.remaining())
+            .ok_or(DecodeError::Truncated)?;
+        start.get(..width).ok_or(DecodeError::Truncated)
+    }
 }
 
 /// Encode-side helper: the envelope prefix for an object body.
