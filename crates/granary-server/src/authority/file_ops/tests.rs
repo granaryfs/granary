@@ -5,14 +5,49 @@ use nix::sys::stat::SFlag;
 
 use std::cell::RefCell;
 use std::fs::FileTimes;
+use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use super::*;
 
+/// A scratch directory for one test, canonical: the anchor, to hold the
+/// state directory `state`. Under `TMPDIR`, which the Linux venue points
+/// at an ext4 filesystem.
+pub(in crate::authority) fn scratch() -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "`std::process::id` is banned as ambient input to a hashed or signed value. Here it \
+                  names a scratch directory and nothing else, so two test binaries running at once \
+                  do not share one; nothing under test reads it"
+    )]
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().canonicalize().unwrap().join(format!(
+        "granary-file-log-{pid}-{}",
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// A provisioned state directory, `state` in a fresh scratch directory:
+/// empty, mode `0o700`, as the operator provisions it.
+pub(in crate::authority) fn state_dir() -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    let state = scratch().join("state");
+    std::fs::create_dir(&state).unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    state
+}
+
+/// Open a regular file for the entry inspection tests.
 fn fixture() -> File {
     File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap()
 }
 
+/// Inspect an entry with the supplied type and optional change of identity.
 fn inspect(mode: SFlag, swapped: Option<bool>) -> (bool, String, Vec<&'static str>) {
     let file = fixture();
     let mut before = nix::sys::stat::fstat(&file).unwrap();
@@ -48,6 +83,7 @@ fn inspect(mode: SFlag, swapped: Option<bool>) -> (bool, String, Vec<&'static st
     )
 }
 
+/// Assert that the supplied entry type is refused before it is opened.
 fn refused_type(mode: SFlag) {
     let (ok, text, _) = inspect(SFlag::S_IFREG, None);
     assert_eq!((ok, text), (true, String::new()));
@@ -103,7 +139,7 @@ fn entry_identity_swap_refuses() {
 
 #[test]
 fn file_ctime_survives_reset_mtime() {
-    let state = super::super::tests::state_dir();
+    let state = state_dir();
     let path = state.join("reset-mtime");
     let file = File::create(&path).unwrap();
     file.set_times(
@@ -155,19 +191,19 @@ fn listed_name(stem: &str) -> std::ffi::OsString {
 /// or not its name is UTF-8, and is never opened or statted.
 #[test]
 fn dir_state_skips_only_the_dot_entries() {
-    let state = super::super::tests::state_dir();
+    let state = state_dir();
     let ops = StdFileOps::for_verb(&state, true).unwrap();
     assert_eq!(ops.dir_state().unwrap(), DirState::Empty);
 
     std::fs::write(state.join(listed_name("file")), b"").unwrap();
     assert_eq!(ops.dir_state().unwrap(), DirState::Occupied);
 
-    let state = super::super::tests::state_dir();
+    let state = state_dir();
     let ops = StdFileOps::for_verb(&state, true).unwrap();
     std::os::unix::fs::symlink("nowhere", state.join(listed_name("dangling"))).unwrap();
     assert_eq!(ops.dir_state().unwrap(), DirState::Occupied);
 
-    let state = super::super::tests::state_dir();
+    let state = state_dir();
     let ops = StdFileOps::for_verb(&state, true).unwrap();
     std::fs::create_dir(state.join(listed_name("dir"))).unwrap();
     assert_eq!(ops.dir_state().unwrap(), DirState::Occupied);
@@ -179,7 +215,7 @@ fn dir_state_skips_only_the_dot_entries() {
 /// and only the two directories under the state root are recorded.
 #[test]
 fn state_times_walks_every_directory_and_skips_the_dot_entries() {
-    let state = super::super::tests::state_dir();
+    let state = state_dir();
     let sub = state.join(listed_name("sub"));
     std::fs::create_dir(&sub).unwrap();
     std::fs::write(sub.join("inner"), b"inner").unwrap();
@@ -197,7 +233,7 @@ fn state_times_walks_every_directory_and_skips_the_dot_entries() {
 /// directory refuses the walk, named by its lossy rendering.
 #[test]
 fn state_times_refuses_a_listed_symlink_by_name() {
-    let state = super::super::tests::state_dir();
+    let state = state_dir();
     let name = listed_name("link");
     std::os::unix::fs::symlink("nowhere", state.join(&name)).unwrap();
     let ops = StdFileOps::for_verb(&state, true).unwrap();

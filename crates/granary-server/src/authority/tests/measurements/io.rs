@@ -3,7 +3,7 @@
 
 //! Delegating timers and a named, real filesystem backend for local rows.
 
-use super::super::super::file_log::{DirState, FileOps, Held, Kind, StdFileOps};
+use super::super::super::file_ops::{DirState, FileOps, Held, Kind, StdFileOps};
 use super::*;
 use granary_core::binstore::BinStore;
 use granary_core::rootstore::filter_above;

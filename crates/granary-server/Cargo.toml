@@ -124,9 +124,9 @@ libc = { workspace = true }
 # `time`: the grant clock projects startup UTC through suspend-inclusive
 # CLOCK_BOOTTIME. nix's safe wrapper adds no package or build-time edge.
 nix = { workspace = true, features = ["fs", "user", "time"] }
-# The listings of held directories (the log adapter's empty-or-occupied
-# check, its unfence timestamp walk, and the support export's source
-# scans) read records through `DirStream::open_fresh`, a SAFE constructor
+# The listings of held directories (the authority's empty-or-occupied
+# check and unfence timestamp walk, and the support export's source scans)
+# read records through `DirStream::open_fresh`, a SAFE constructor
 # over a fresh `.` of the held descriptor, so this crate keeps the
 # workspace lint table and its ban on unsafe code. The reader's FFI is
 # licensed in that crate (`scripts/check-unsafe-sites.sh`); it reads each

@@ -38,41 +38,11 @@ use granary_core::root::VolumeName;
 use granary_core::runmarker::{BootId, RunMarker, encode_marker};
 use granary_core::testkit::DecisionLogFixture;
 
-use super::{FileLogConfigError, FileLogOn, StdFileOps};
+use super::FileLogOn;
+use crate::authority::file_ops::tests::{scratch, state_dir};
+use crate::authority::file_ops::{FileLogConfigError, StdFileOps};
 use crate::protected_dir::ProtectionError;
 use recording::{Plant, Recording, Tap, Write};
-
-/// A scratch directory for one test, canonical: the anchor, to hold the
-/// state directory `state`. Under `TMPDIR`, which the Linux venue points
-/// at an ext4 filesystem.
-pub(super) fn scratch() -> PathBuf {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "`std::process::id` is banned as ambient input to a hashed or signed value. Here it \
-                  names a scratch directory and nothing else, so two test binaries running at once \
-                  do not share one; nothing under test reads it"
-    )]
-    let pid = std::process::id();
-    let dir = std::env::temp_dir().canonicalize().unwrap().join(format!(
-        "granary-file-log-{pid}-{}",
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
-/// A provisioned state directory, `state` in a fresh scratch directory:
-/// empty, mode `0o700`, as the operator provisions it.
-pub(super) fn state_dir() -> PathBuf {
-    use std::os::unix::fs::PermissionsExt as _;
-    let state = scratch().join("state");
-    std::fs::create_dir(&state).unwrap();
-    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
-    state
-}
 
 /// Remove everything in `dir`, keeping the directory itself (the held
 /// descriptor's).

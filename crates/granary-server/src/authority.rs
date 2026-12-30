@@ -103,6 +103,7 @@ pub(crate) mod content;
 #[cfg(feature = "crash-points")]
 pub(crate) mod crash;
 mod file_log;
+mod file_ops;
 mod gate;
 pub(crate) mod intent;
 mod intent_worker;
@@ -146,7 +147,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 pub use chain::{HeadRef, VerifiedHead};
 pub use content::store::Admission;
 pub(crate) use content::store::BoundedListingConnector;
-pub use file_log::{FileLog, FileLogConfigError};
+pub use file_log::FileLog;
+pub use file_ops::FileLogConfigError;
 pub use gate::{Fence, FenceCause, LogCall, RecordRefusal};
 pub use observation::{Observation, OpenPosition, TerminalState, VolumeView};
 pub use outcome::{ShutdownCause, ShutdownObserved, StopObserved, shutdown_exit_code};

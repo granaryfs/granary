@@ -1,34 +1,32 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! The file operations the log adapter makes, as one narrow seam
-//! ([`FileOps`]), and their production implementation ([`StdFileOps`]).
-//! Every syscall the adapter issues goes through here, so a test can
-//! record them in order and fail any one of them.
+//! File operations on the authority's held state directory.
+//! The decision log and intent store use [`FileOps`] so tests can record
+//! the order of operations and inject failures. [`StdFileOps`] implements
+//! the production operations.
 //!
 //! The production implementation holds the state directory, resolved by
 //! the protection walk (`crate::protected_dir`, the server's rule: the
 //! directory owned by the server's uid with no group or other access),
 //! its parent's descriptor, and an exclusive `flock` on the directory's
-//! own descriptor, all for its whole life. Every call names a file by its
-//! name in the held directory and is an `*at` call on its descriptor;
-//! every directory sync is on a held descriptor. No call follows a
-//! symbolic link at the name it is given.
+//! own descriptor, all for its whole life. The log and intent store look
+//! up, open, link, rename and unlink entries by name relative to the held
+//! state directory. Reads, writes, truncation and file syncs use open file
+//! descriptors. Directory syncs use the held state or parent descriptor.
 //!
 //! - **The state name.** [`FileOps::check_state`] re-reads the configured
 //!   name relative to the held parent (`fstatat(parent, name,
 //!   AT_SYMLINK_NOFOLLOW)`) and refuses unless it is the held directory,
 //!   by `(st_dev, st_ino)`: a link there, another directory, or nothing.
-//! - **Every open** is `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` and is judged
-//!   by `fstat` on the opened descriptor: a regular file, owned by the
-//!   directory's owner, with no group or other write (the protection
-//!   rule's file rule). Log and marker opens cannot block on a FIFO and
-//!   refuse it afterward. The unfence timestamp walk checks entry types
-//!   with `fstatat` before opening, then checks the opened identity.
-//! - **Modes.** A file is created `0o600` by its create mode, never by
-//!   changing the umask. An existing file that grants group or other read
-//!   is accepted without a word: behind a directory no other uid can
-//!   enter, its read bits reach no one.
+//! - **Regular-file opens.** Log, marker, intent and temporary files are
+//!   opened with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`. The opened file's
+//!   `fstat` must show a regular file owned by the state directory's owner,
+//!   with no group or other write. Creation requests mode `0o600`.
+//! - **Directory scans.** A fresh stream opens `.` relative to the directory
+//!   being scanned. The unfence walk checks named entries with a no-follow
+//!   `fstatat` before opening, checks the identity after opening, and applies
+//!   the regular-file rule to files. It descends into opened subdirectories.
 //! - **The marker's read** takes at most the format's largest marker plus
 //!   one byte, so a longer file reads as a wrong-length marker the decoder
 //!   refuses.
@@ -37,15 +35,14 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use granary_core::runmarker::{CLEAN_LEN, RUNNING_LEN};
 use granary_dir_stream::DirStream;
 use nix::fcntl::{AtFlags, OFlag};
 use nix::sys::stat::Mode;
 
-use super::FileLogConfigError;
-use crate::protected_dir::{DirOps, HeldLock, NixOps, ProtectedDir, judge_file};
+use crate::protected_dir::{DirOps, HeldLock, NixOps, ProtectedDir, ProtectionError, judge_file};
 
 /// The most bytes a marker read takes: the largest marker, plus one so a
 /// longer file is seen to be longer.
@@ -77,9 +74,7 @@ pub(crate) enum Held {
     Anchor,
 }
 
-/// The file operations the adapter makes (module docs). Each is one
-/// syscall, or the smallest sequence for it, on a name in the held state
-/// directory.
+/// Operations on the held state directory and the files opened through it.
 pub(crate) trait FileOps: Send + Sync {
     /// An open file description.
     type File: Send + Sync;
@@ -130,20 +125,22 @@ pub(crate) struct StdFileOps {
     held: ProtectedDir,
     /// The state directory's name in its parent.
     name: OsString,
-    /// The exclusive lock on the state directory, for the adapter's life.
+    /// Keeps the state directory locked for the lifetime of these file operations.
     _lock: HeldLock,
 }
 
+/// Convert a syscall's errno to an I/O error.
 fn errno(e: nix::errno::Errno) -> io::Error {
     io::Error::from(e)
 }
 
-/// A refusal the adapter answers as an I/O error of its own kind.
+/// Report a file operation refusal as `io::ErrorKind::Other`.
 fn refused(what: String) -> io::Error {
     io::Error::other(what)
 }
 
 impl StdFileOps {
+    /// Return the directory stat captured during the protection walk.
     pub(super) fn directory_stat(&self) -> &crate::protected_dir::Stat {
         &self.held.stat
     }
@@ -166,12 +163,14 @@ impl StdFileOps {
         Self::from_held(state, held)
     }
 
+    /// Open and lock the directory using the protection rules for local verbs.
     pub(crate) fn for_verb(state: &Path, accept: bool) -> Result<Self, FileLogConfigError> {
         let held = ProtectedDir::for_verb(&NixOps, state, accept)
             .map_err(FileLogConfigError::Directory)?;
         Self::from_held(state, held)
     }
 
+    /// Lock a directory resolved by the protection walk and retain its name.
     fn from_held(state: &Path, held: ProtectedDir) -> Result<Self, FileLogConfigError> {
         // The walk refused a path with no last component, so this is the
         // name it opened last.
@@ -200,6 +199,7 @@ impl StdFileOps {
         })
     }
 
+    /// Read the timestamps used by unfence from the held state tree.
     pub(crate) fn state_times(&self) -> io::Result<crate::lifecycle::StateTimes> {
         self.check_state()?;
         let mut times = crate::lifecycle::StateTimes::default();
@@ -417,5 +417,56 @@ fn inspect_time_entry(
     Ok((file, stat))
 }
 
+/// Why the authority could not open and lock its state directory.
+#[derive(Debug)]
+pub enum FileLogConfigError {
+    /// The state directory failed the protection walk: absent, a link or
+    /// not a directory at a component, an owner or mode the rule refuses,
+    /// or an unsupported filesystem type unacknowledged.
+    Directory(ProtectionError),
+    /// Another description holds the state directory's lock: a second
+    /// authority on the same directory.
+    Locked {
+        /// The configured state directory.
+        path: PathBuf,
+    },
+    /// The state directory's lock could not be taken.
+    Lock {
+        /// The configured state directory.
+        path: PathBuf,
+        /// The failure.
+        source: io::Error,
+    },
+}
+
+impl std::fmt::Display for FileLogConfigError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Directory(e) => write!(f, "the authority's state directory: {e}"),
+            Self::Locked { path } => write!(
+                f,
+                "the authority's state directory {} is locked by another process: one \
+                 authority per state directory",
+                path.display()
+            ),
+            Self::Lock { path, source } => write!(
+                f,
+                "the authority's state directory {}: cannot take its lock: {source}",
+                path.display()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for FileLogConfigError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Directory(e) => Some(e),
+            Self::Lock { source, .. } => Some(source),
+            Self::Locked { .. } => None,
+        }
+    }
+}
+
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

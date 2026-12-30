@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Snapshot IO through the publication log's held directory and file custody.
+//! Intent snapshots persisted through the authority's held state directory.
 
-use super::super::file_log::{FileOps, Held, Kind};
+use super::super::file_ops::{FileOps, Held, Kind};
 use super::{Snapshot, codec};
 use granary_core::authlog::Epoch;
 use granary_core::decisionlog::{IoErrorKind, LogIoError};
