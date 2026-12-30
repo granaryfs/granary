@@ -53,6 +53,9 @@
 //! requests outlive their callers and execute in order when due, just
 //! before the arriving operation acts. Answer delay uses extra scheduler
 //! yields. Both use the scheduler's ordering and have no wall-clock timer.
+//! A repeated request holds one extra execution in the same queue. A
+//! repeated answer records two deliveries from one execution. The seam's
+//! future returns one result.
 //!
 //! - **No torn writes.** A single-shot PUT is atomic per object, so an
 //!   object is never half-written. The authority is S3's consistency
@@ -77,7 +80,7 @@
 //! The fault indices count [`RootStore`], [`BinStore`] and named object
 //! calls **per node**, from 0, in issue order. Local reads are traced but not indexed: the crash model
 //! is about the remote store, and the simulated publish path only ever
-//! READS the local one. Held request releases, delayed answer deliveries
+//! READS the local one. Held request executions, separate answer deliveries,
 //! and admin effects are traced outside the issuing node's indices.
 //!
 //! **The count is data-dependent, so a sweep must discover it rather
@@ -230,6 +233,13 @@ pub enum StoreFault {
         /// Zero leaves the fault unfired.
         polls: u32,
     },
+    /// Execute the request, deliver its answer, and hold one copy for later execution without delivery.
+    RepeatRequest {
+        /// Number of intervening store operations before the copy can execute.
+        release_after: u32,
+    },
+    /// Record two answer deliveries from a single execution. The caller's future completes once.
+    RepeatAnswer,
     /// Create a competing object before a create of a free key.
     /// Root creates plant `b"foreign"`. Named creates plant bytes that differ from the request.
     Collision,
@@ -448,7 +458,7 @@ struct State {
     named_revision: u64,
     /// The local object store every node reads from.
     grains: BTreeMap<GrainId, Vec<u8>>,
-    /// Deferred requests not yet released, in the order they were
+    /// Delayed requests and repeated copies, in the order they were
     /// held — a `Vec`, so two released at one boundary apply in that
     /// order on every run.
     held: Vec<HeldRequest>,
@@ -670,7 +680,7 @@ impl Sim {
 
     /// The oracle's handle: fault-free, recorded under
     /// [`Sim::ORACLE_NODE`], and NOT part of the run — its operations
-    /// neither count toward a [`Fault::DeferPut`] release point nor
+    /// neither count toward a held request's release point nor
     /// trigger a release, so a check made mid-run cannot change when a
     /// held write lands.
     #[must_use]
@@ -1175,6 +1185,33 @@ fn traced(err: &RootStoreError) -> TraceError {
 type Applied<T> = Result<(T, Outcome, StoreEffect), RootStoreError>;
 
 impl SimStore {
+    /// Queue store work without retaining the caller or its answer.
+    /// The fault counts as fired once the queue owns the request.
+    fn hold_request<T>(
+        &self,
+        op: Op,
+        release_of: usize,
+        remaining: u32,
+        fault: Option<Fault>,
+        apply: impl FnOnce(&mut State) -> (Result<T, RootStoreError>, Outcome, StoreEffect)
+        + Send
+        + 'static,
+    ) {
+        self.state().held.push(HeldRequest {
+            node: self.node,
+            op,
+            release_of,
+            remaining,
+            apply: Box::new(move |state| {
+                let (_, _, durable) = apply(state);
+                durable
+            }),
+        });
+        if let Some(fault) = fault {
+            self.mark_fired(fault);
+        }
+    }
+
     /// Execute a store call with the collision handler for root creates.
     ///
     /// # Cancellation safety
@@ -1185,7 +1222,7 @@ impl SimStore {
         prepare: impl FnOnce() -> Result<(Op, F), RootStoreError>,
     ) -> Result<T, RootStoreError>
     where
-        F: FnOnce(&mut State) -> Applied<T> + Send + 'static,
+        F: FnOnce(&mut State) -> Applied<T> + Clone + Send + 'static,
     {
         self.execute_with_collision(kind, prepare, |op| match op {
             Op::PutRoot { volume, seq, .. } => {
@@ -1211,7 +1248,7 @@ impl SimStore {
         plant_collision: impl FnOnce(&Op) -> bool,
     ) -> Result<T, RootStoreError>
     where
-        F: FnOnce(&mut State) -> Applied<T> + Send + 'static,
+        F: FnOnce(&mut State) -> Applied<T> + Clone + Send + 'static,
     {
         let occurrence = self.next_op(kind);
         yield_once().await;
@@ -1228,6 +1265,12 @@ impl SimStore {
                     StoreEffect::Refused(reason),
                 )
             }
+        };
+        let repeat = match effect {
+            Some(StoreFault::RepeatRequest { release_after }) => {
+                Some((op.clone(), release_after, apply.clone()))
+            }
+            _ => None,
         };
 
         let injected_answer = Outcome::Failed(TraceError::Injected);
@@ -1251,19 +1294,7 @@ impl SimStore {
                     StoreEffect::None,
                     Outcome::Failed(TraceError::Deferred),
                 );
-                self.state().held.push(HeldRequest {
-                    node: self.node,
-                    op,
-                    release_of,
-                    remaining: release_after,
-                    apply: Box::new(move |state| {
-                        let (_, _, durable) = apply(state);
-                        durable
-                    }),
-                });
-                if let Some(fault) = fault {
-                    self.mark_fired(fault);
-                }
+                self.hold_request(op, release_of, release_after, fault, apply);
                 return Err(injected());
             }
             Some(StoreFault::Full) if kind.writes() => (
@@ -1293,21 +1324,33 @@ impl SimStore {
             Some(StoreFault::DelayAnswer { polls }) => polls,
             _ => 0,
         };
+        let repeat_answer = effect == Some(StoreFault::RepeatAnswer);
         let arm_probe = kind == StoreOp::PutRoot && result.is_err();
         // A reader that sees an immediate failed PUT answer must see the latch.
         if polls == 0 && arm_probe {
             self.put_root_failed.store(true, Ordering::Relaxed);
         }
-        if (fired || polls != 0)
+        if (fired || polls != 0 || repeat_answer)
             && let Some(fault) = fault
         {
             self.mark_fired(fault);
         }
-        if polls == 0 {
-            self.record_store(op, durable, answer);
+        let outcome = if polls != 0 || repeat_answer {
+            Outcome::NoAnswer
         } else {
-            self.delay_answer(op, durable, answer, polls, arm_probe)
-                .await;
+            answer
+        };
+        let index = self.record_store(op, durable, outcome);
+        if let Some((op, release_after, apply)) = repeat {
+            self.hold_request(op, index, release_after, fault, apply);
+        }
+        if repeat_answer {
+            let mut trace = lock(&self.world.trace);
+            trace.record_answer(index, answer);
+            trace.record_answer(index, answer);
+        }
+        if polls != 0 {
+            self.delay_answer(index, answer, polls, arm_probe).await;
         }
         result
     }
@@ -1416,19 +1459,11 @@ impl SimStore {
         .await
     }
 
-    /// Record the invocation now and append its answer after the delay.
+    /// Append an answer to a recorded invocation after scheduler yields.
     ///
     /// # Cancellation safety
     /// Cancellation leaves the store effect recorded with no answer and does not arm the probe.
-    async fn delay_answer(
-        &self,
-        op: Op,
-        effect: StoreEffect,
-        answer: Outcome,
-        polls: u32,
-        arm_probe: bool,
-    ) {
-        let index = self.record_store(op, effect, Outcome::NoAnswer);
+    async fn delay_answer(&self, index: usize, answer: Outcome, polls: u32, arm_probe: bool) {
         for _ in 0..polls {
             yield_once().await;
         }
