@@ -24,7 +24,7 @@
 //! `NoPinsRemedy::MountHasNoSecondRoute`.
 //! In the crate root, `cmd_mount_gran` forwards to `cmd_mount_gran_with_support`.
 //! That dispatch writes the `mount.gran` usage diagnostic on parse failure.
-// @file-disposition-lines: 6370
+// @file-disposition-lines: 6429
 // @file-disposition: SPLIT — The kernel's mount table is a second subject and lives in attach/mount_table.rs, whose one production reach back into this file is MountPreflightError. WHAT REMAINS THE SUBJECT HERE is the attachment LIFECYCLE — parsing, preflight, attachment, shutdown and detachment, whose ORDERING decides whether an attachment is stranded, an unrelated filesystem is detached, or shutdown is misreported. The mount_table child holds the OBSERVATION and this file holds the POLICY: TargetRows reports what the kernel's rows say, and umount_preflight_verdict and umount_postcheck_verdict decide what that permits, deliberately disagreeing about AllGran. The stop_signals child owns SIGHUP, SIGINT and SIGTERM from the start of the command, says which coordinator gets them, and lets a SIGINT or SIGTERM end a wait for a mount helper that hangs. The control child owns endpoint custody, the saved record of every mount, authenticated wire exchange and bounded result delivery. The dead_mount child owns the evidence on which gran umount removes a mount by name whose serving process has ended. The boot child owns the directories of a mount that a service starts from its card, and the command that makes them. The status child owns what gran status can find out about the mounts of this machine without touching a mountpoint. The startup child owns the decision to retry a card-backed read-only open, the pauses and the outage notices. This file owns control startup, coordinator ordering, outcome classification and command policy. The evidence functions live in the children and their callers, which fix the ordering, stay in this file. check-file-dispositions.sh reads this directive at EVERY size, and the line-count assertion above is the half it can check; the subject sentences here are maintained by hand, because whether they are true is not a machine question.
 
 use std::borrow::Cow;
@@ -2173,8 +2173,8 @@ fn report_control_error(kind: std::io::ErrorKind, fatal: bool) {
 /// A refused path operation stays a failure even if the original mount
 /// subsequently disappears. Other joins go through
 /// [`granary_fuse::classify_session_end`]. `listed`
-/// is read after the join, so fuser's own drop-unmount has already run; the
-/// daemon never writes its connection's `abort`, so no end is forced. An
+/// is read after the join, so fuser's own drop-unmount has already run.
+/// Any exit-time abort happens after this verdict. An
 /// `ECONNABORTED` that raced the unmount's teardown with the mount gone is
 /// the clean end the classifier names, recorded at debug level; a clean
 /// event-loop end with the mount gone emits nothing; every other verdict is
@@ -2499,9 +2499,9 @@ struct EngineStop<S, X> {
 /// blindly: a join that follows one returns as soon as the session thread's
 /// closure ends. Before `Teardown` an absolute `grace` deadline on `now` covers
 /// the wait for `destroy` after an unmount with nothing held. When it
-/// runs out the daemon exits without the join, and the process exit closes
-/// `/dev/fuse`. Once `Teardown` has arrived the wait covers the adapter's read
-/// drain and cache close. A SIGTERM or SIGINT while
+/// runs out the daemon exits without the join. At process exit it can abort a
+/// connection held open by a blocked notice. Once `Teardown` has arrived the
+/// wait covers the adapter's read drain and cache close. A SIGTERM or SIGINT while
 /// draining ends the wait, except where an engine's sequence may still be running
 /// in `destroy` (no report yet): it is expired instead, and the wait goes on
 /// after `Teardown` until session end or a further signal.
@@ -5452,6 +5452,41 @@ fn detach_umount_linux(mountpoint: &Path, real: &Path) -> MountOutcome {
 // the store/cache/session/snapshot construction) in the ungated,
 // testable region above.
 
+/// The abort file of this process's own mount, from its unmount or the end of
+/// its session thread until a clean end. Only an exit of the process uses it.
+#[cfg(target_os = "linux")]
+static EXIT_ABORT: std::sync::Mutex<Option<granary_fuse::FuseAbort>> = std::sync::Mutex::new(None);
+
+/// Replaces the abort file for the exit and returns the previous one, still open.
+#[cfg(target_os = "linux")]
+fn set_exit_abort(abort: Option<granary_fuse::FuseAbort>) -> Option<granary_fuse::FuseAbort> {
+    let mut held = EXIT_ABORT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    std::mem::replace(&mut *held, abort)
+}
+
+/// Releases a connection that could keep the mount process from exiting.
+/// Call it only when nothing but the exit follows.
+#[cfg(target_os = "linux")]
+fn abort_before_exit() {
+    if let Some(abort) = set_exit_abort(None) {
+        // fusectl can only abort the original connection, if it still lives.
+        let _ = abort.abort();
+    }
+}
+
+/// Calls [`abort_before_exit`] when `main` has dropped everything else.
+#[cfg(target_os = "linux")]
+pub(super) struct AbortAtExit;
+
+#[cfg(target_os = "linux")]
+impl Drop for AbortAtExit {
+    fn drop(&mut self) {
+        abort_before_exit();
+    }
+}
+
 /// Shares the cache close result with `main` because `Filesystem::destroy`
 /// returns `()`.
 ///
@@ -6113,6 +6148,19 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
             Err(std::io::Error::other("another mount is on top of this one"))
         }
     });
+    let abort = std::cell::Cell::new(
+        identity
+            .as_ref()
+            .ok()
+            .and_then(|id| id.open_abort(target).ok()),
+    );
+    // Only with fuser's own unmount, or once the session thread has ended. An abort can
+    // end that thread, whose cleanup could else unmount what the daemon left alone.
+    let abort_at_exit = || {
+        if let Some(abort) = abort.take() {
+            set_exit_abort(Some(abort));
+        }
+    };
     let fuser_session = UnmountOnDrop {
         session: Some(fuser_session),
         identity: identity.as_ref().ok().copied(),
@@ -6264,6 +6312,7 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
             support_absence_after(
                 support_presence.as_ref(),
                 || {
+                    abort_at_exit();
                     let _wait = stop_signals::HelperWait::start();
                     unmounter.unmount()?;
                     if worker_panicked.load(std::sync::atomic::Ordering::Acquire)
@@ -6298,6 +6347,9 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
         SESSION_END_GRACE,
         || granary_client::SyncRuntime::now(&granary_client::TokioSyncRuntime),
     );
+    if coordinated.joined.is_some() {
+        abort_at_exit();
+    }
     // `joined` is `None` when the daemon stopped waiting for its session
     // to end: the grace ran out with a descriptor or namespace copy still
     // held, or a signal ended the wait.
@@ -6365,6 +6417,13 @@ fn run_fuse_daemon<B: granary_fuse::MountBackend + SupportBackend>(
             Some(&wire.endpoint),
             wire.pinned_seq,
         );
+    }
+    if matches!(
+        session,
+        SessionVerdict::Joined(granary_fuse::SessionEnd::Clean)
+    ) {
+        // After any other end a notice can still hold /dev/fuse at the exit.
+        set_exit_abort(None);
     }
     outcome
 }

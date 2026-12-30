@@ -10,10 +10,10 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use granary_fuse::mount_id;
 use rustix::fs::{AtFlags, CWD, Mode, OFlags, ResolveFlags, StatxFlags, openat2, statx};
 use rustix::io::Errno;
 
-use super::linux_tree::mount_id;
 use crate::{Mount, mounted};
 
 /// `STATX_MNT_ID_UNIQUE` of `linux/stat.h`. This rustix version has no name for it.

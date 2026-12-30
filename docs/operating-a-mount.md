@@ -1758,8 +1758,9 @@ If startup could not capture an identity, the daemon warns and retains
 path-based unmounts without this check. It cannot verify a clean session end
 in that case.
 
-The daemon does not follow a moved mount. Process exit closes its FUSE
-connection if still open.
+The daemon does not follow a moved mount. Its exit ends the FUSE connection if
+it is still open. If the process cannot end, see
+[Recovering a wedged mount](#recovering-a-wedged-mount).
 A moved mount can remain attached and disconnected. Check
 `/proc/self/mountinfo` in the daemon's mount namespace and have the owner or
 administrator unmount only the verified original at its current location.
@@ -3082,6 +3083,15 @@ reference of the command line.
 
 Symptoms: reads hang; or they fail with `Transport endpoint is not connected`; or
 removing the mountpoint entry fails with `EBUSY`.
+
+On Linux, a daemon that gives up on its FUSE session tries to abort its own connection
+as it exits, after reporting its shutdown result. It needs the connection's `abort`
+file under `/sys/fs/fuse/connections`, which it opens when it starts. It does not
+try while its session thread still runs if it made no attempt to unmount, because the
+mount was already detached or another filesystem covers it. An abort lets pending reads
+return an error even if the kernel is still processing a cache invalidation. If a second
+stop signal ends the daemon while an unmount helper hangs, it does the same, but the
+shutdown result can be missing.
 
 **Start with `gran status`**, as the user who runs the mount. It never touches the
 mountpoint, so it cannot hang there, and it says whether the process still runs. If it
