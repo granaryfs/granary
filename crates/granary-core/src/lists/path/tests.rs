@@ -266,7 +266,7 @@ fn tree_path_build_name_reservation_reports_ordered_block_error() {
 }
 
 /// Decodes a present descriptor for the supplied count and ID.
-fn descriptor(total: u64, id: GrainId) -> TreePath {
+pub(super) fn descriptor(total: u64, id: GrainId) -> TreePath {
     let mut bytes = total.to_be_bytes().to_vec();
     push_optional_id(&mut bytes, Some(&id));
     TreePath::decode(&bytes).unwrap()

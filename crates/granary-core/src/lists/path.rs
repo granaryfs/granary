@@ -5,14 +5,17 @@
 
 use std::cmp::Ordering;
 
-use crate::encoding::Cursor;
+use crate::encoding::{Cursor, DecodeError};
 use crate::hash::GrainId;
 use crate::manifest::Name;
 
 use super::build::{ListBuildError, into_bounded_name};
 use super::fetch::ListReadError;
 use super::ordered::{OrderedList, OrderedWalk};
-use super::{ListDecodeError, ListEncodeError};
+use super::{ListDecodeError, ListEncodeError, RecordScope, ScopedList, ScopedRowKind};
+
+mod row;
+pub use row::PathRow;
 
 /// The descriptor of a tree-relative path. An empty descriptor names the root.
 ///
@@ -120,6 +123,18 @@ impl TreePath {
     pub fn compare<E: std::error::Error + Send + Sync + 'static, B: AsRef<[u8]>>(
         self,
         other: Self,
+        fetch: impl FnMut(GrainId, usize) -> Result<Option<B>, E>,
+    ) -> Result<Ordering, ListReadError<E>> {
+        Ok(self
+            .compare_names(other, fetch)?
+            .then(self.component_count.cmp(&other.component_count)))
+    }
+
+    /// Compares the common component span, returning equal when either path is a prefix.
+    /// Callers that require complete validation must validate both paths first.
+    fn compare_names<E: std::error::Error + Send + Sync + 'static, B: AsRef<[u8]>>(
+        self,
+        other: Self,
         mut fetch: impl FnMut(GrainId, usize) -> Result<Option<B>, E>,
     ) -> Result<Ordering, ListReadError<E>> {
         if self == other {
@@ -133,7 +148,7 @@ impl TreePath {
                 (a, b) => return Ok(a.cmp(&b)),
             }
         }
-        Ok(self.component_count.cmp(&other.component_count))
+        Ok(Ordering::Equal)
     }
 
     /// Adapts the path descriptor to the neutral ordered-list mechanics.
@@ -145,5 +160,95 @@ impl TreePath {
     }
 }
 
+/// Verifies every path in a nonempty list against the caller's proof of its exact grant.
+///
+/// Before any fetch, `prove_grant` must establish that this exact descriptor is
+/// the scope of the grant being used, under the supplied birth hash or nonce.
+/// The caller proves the grant's inclusion, purpose, holder, active state and
+/// any expiry bound. Returning true without those checks supplies no authority.
+/// This function does not decode a grant or authorize an operation on a path.
+///
+/// `max_rows` bounds the list before its first fetch; `max_components` bounds
+/// each path before its first name fetch. These are caller budgets, not format
+/// limits. Every path is fully validated before comparison. The walk retains
+/// the previous descriptor and bounded pending blocks, and re-reads names for
+/// comparison. The source must honor each supplied complete block byte cap.
+///
+/// # Errors
+/// Refuses failed grant proof, malformed or empty lists, foreign rows or blocks,
+/// invalid names, duplicate, nested or unordered paths, exceeded budgets and
+/// fetch failures, including a missing final child.
+pub fn verify_path_scope<E: std::error::Error + Send + Sync + 'static, B: AsRef<[u8]>>(
+    scope: RecordScope,
+    descriptor: &[u8],
+    max_rows: u64,
+    max_components: u64,
+    prove_grant: impl FnOnce(RecordScope, &[u8]) -> bool,
+    fetch: impl FnMut(GrainId, usize) -> Result<Option<B>, E>,
+) -> Result<(), ListReadError<E>> {
+    if !prove_grant(scope, descriptor) {
+        return Err(ListReadError::Decode(
+            DecodeError::Invalid {
+                what: "unproved path grant",
+            }
+            .into(),
+        ));
+    }
+    let list = ScopedList::decode(descriptor, scope, ScopedRowKind::Path)
+        .map_err(ListReadError::Decode)?;
+    let rows = list.rows(
+        max_rows,
+        fetch,
+        |bytes, fetch| {
+            let row = PathRow::decode(bytes).map_err(ListReadError::Decode)?;
+            if row.scope != scope {
+                return Err(ListReadError::Decode(
+                    DecodeError::Invalid {
+                        what: "grant path row scope",
+                    }
+                    .into(),
+                ));
+            }
+            if row.path.component_count > max_components {
+                return Err(ListReadError::TooManyRows {
+                    count: row.path.component_count,
+                    max: max_components,
+                });
+            }
+            row.path.validate(fetch)?;
+            Ok(((), row.path))
+        },
+        |prior, path, fetch| {
+            let order = prior.compare_names(*path, fetch)?;
+            if order == Ordering::Equal && prior.component_count != path.component_count {
+                return Err(ListReadError::Decode(
+                    DecodeError::Invalid {
+                        what: "nested grant path",
+                    }
+                    .into(),
+                ));
+            }
+            Ok(order)
+        },
+    )?;
+    let mut nonempty = false;
+    for row in rows {
+        row?;
+        nonempty = true;
+    }
+    if !nonempty {
+        return Err(ListReadError::Decode(
+            DecodeError::Invalid {
+                what: "empty grant path list",
+            }
+            .into(),
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 pub(super) mod tests;
+
+#[cfg(test)]
+mod scope_tests;

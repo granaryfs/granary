@@ -223,7 +223,7 @@ fn decode_name(bytes: &[u8], allocation_error: ListDecodeError) -> Result<Name, 
     Name::new(copy_bytes(bytes).map_err(|_| allocation_error)?).map_err(ListDecodeError::Name)
 }
 
-/// Reads an unsigned neutral record and requires exact exhaustion of its body.
+/// Reads a record without a trailer and requires exact exhaustion of its body.
 fn decode_record<T>(
     bytes: &[u8],
     kind: RecordKind,
