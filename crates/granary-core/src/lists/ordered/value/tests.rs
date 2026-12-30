@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
-use crate::lists::ordered::OrderedBlock;
+use crate::lists::ordered::{OrderedBlock, tests::ordered_descriptor};
 use crate::lists::tests::{
     FAIL_FIELD_RESERVATION, Parts, block, child_rows, fetch, ordered_leaf, put, sink,
 };
@@ -13,11 +13,6 @@ use std::io;
 std::thread_local! {
     /// Forces capacity overflow at the next result buffer reservation on this thread.
     pub(super) static FAIL_VALUE_RESERVATION: Cell<bool> = const { Cell::new(false) };
-}
-
-/// Forms the expected record value descriptor independently of its codec.
-fn value_descriptor(byte_len: u64, root: GrainId) -> Vec<u8> {
-    [byte_len.to_be_bytes().as_slice(), &[1], &root.to_bytes()].concat()
 }
 
 /// Checks empty bytes and the canonical wire layout across the first leaf boundary.
@@ -75,7 +70,7 @@ fn ordered_value_fixed_bytes() {
 fn ordered_value_checks_descriptor() {
     let mut bad_option = [0; 9];
     bad_option[8] = 2;
-    let mut bad_hash = value_descriptor(1, GrainId::of(b"x"));
+    let mut bad_hash = ordered_descriptor(1, GrainId::of(b"x"));
     bad_hash[9] = 0x7f;
     for (bytes, error) in [
         (
@@ -85,7 +80,7 @@ fn ordered_value_checks_descriptor() {
             },
         ),
         (
-            value_descriptor(0, GrainId::of(b"x")),
+            ordered_descriptor(0, GrainId::of(b"x")),
             DecodeError::Invalid {
                 what: "ordered list root",
             },
@@ -131,7 +126,7 @@ fn ordered_value_checks_final_chunk() {
     for (byte_len, chunk) in [(65_539, b"ab".as_slice()), (65_538, b"abc".as_slice())] {
         let last = put(&mut parts, ordered_leaf(0xfd, [chunk]));
         let root = value_inner(&mut parts, 1, &[(16, first), (1, last)]);
-        let value = RecordValue::decode(&value_descriptor(byte_len, root)).unwrap();
+        let value = RecordValue::decode(&ordered_descriptor(byte_len, root)).unwrap();
         let result = value
             .resolve(byte_len, fetch(&parts))
             .map(|bytes| bytes.len());
@@ -160,7 +155,7 @@ fn ordered_value_checks_nonfinal_chunk() {
     let first = put(&mut parts, ordered_leaf(0xfd, rows));
     let last = put(&mut parts, ordered_leaf(0xfd, [b"abc"]));
     let root = value_inner(&mut parts, 1, &[(16, first), (1, last)]);
-    let value = RecordValue::decode(&value_descriptor(65_538, root)).unwrap();
+    let value = RecordValue::decode(&ordered_descriptor(65_538, root)).unwrap();
     let mut fetched = Vec::new();
     assert!(matches!(
         value.resolve(65_538, |id, cap| {
@@ -183,7 +178,7 @@ fn ordered_value_checks_last_selector() {
     let first = full_value_leaf(&mut parts);
     let last = put(&mut parts, ordered_leaf(0xfc, [b"ab"]));
     let root = value_inner(&mut parts, 1, &[(16, first), (1, last)]);
-    let value = RecordValue::decode(&value_descriptor(65_538, root)).unwrap();
+    let value = RecordValue::decode(&ordered_descriptor(65_538, root)).unwrap();
     assert!(matches!(
         value.resolve(u64::MAX, |id, cap| {
             assert_eq!(cap, if id == root { 694 } else { 65_702 });
@@ -204,7 +199,7 @@ fn ordered_value_needs_the_last_child() {
     let first = full_value_leaf(&mut parts);
     let last = GrainId::of(&ordered_leaf(0xfd, [b"ab"]));
     let root = value_inner(&mut parts, 1, &[(16, first), (1, last)]);
-    let value = RecordValue::decode(&value_descriptor(65_538, root)).unwrap();
+    let value = RecordValue::decode(&ordered_descriptor(65_538, root)).unwrap();
     assert!(matches!(
         value.resolve(u64::MAX, fetch(&parts)),
         Err(ListReadError::MissingPart { id }) if id == last
@@ -223,7 +218,7 @@ fn ordered_value_checks_last_hash() {
     let tampered_id = GrainId::of(&tampered);
     parts.insert(last, tampered);
     let root = value_inner(&mut parts, 1, &[(16, first), (1, last)]);
-    let value = RecordValue::decode(&value_descriptor(65_538, root)).unwrap();
+    let value = RecordValue::decode(&ordered_descriptor(65_538, root)).unwrap();
     let result = value
         .resolve(u64::MAX, fetch(&parts))
         .map(|bytes| bytes.len());
@@ -241,7 +236,7 @@ fn ordered_value_checks_last_count() {
     let first = full_value_leaf(&mut parts);
     let last = put(&mut parts, ordered_leaf(0xfd, [b"a", b"b"]));
     let root = value_inner(&mut parts, 1, &[(16, first), (1, last)]);
-    let value = RecordValue::decode(&value_descriptor(65_538, root)).unwrap();
+    let value = RecordValue::decode(&ordered_descriptor(65_538, root)).unwrap();
     assert!(matches!(
         value.resolve(u64::MAX, fetch(&parts)),
         Err(ListReadError::TotalsMismatch { id }) if id == last
@@ -256,7 +251,7 @@ fn ordered_value_needs_the_shortest_tree() {
     let last = put(&mut parts, ordered_leaf(0xfd, [b"ab"]));
     let inner = value_inner(&mut parts, 1, &[(16, first), (1, last)]);
     let root = value_inner(&mut parts, 2, &[(17, inner)]);
-    let value = RecordValue::decode(&value_descriptor(65_538, root)).unwrap();
+    let value = RecordValue::decode(&ordered_descriptor(65_538, root)).unwrap();
     assert!(matches!(
         value.resolve(u64::MAX, fetch(&parts)),
         Err(ListReadError::HeightMismatch { id }) if id == root
@@ -289,7 +284,7 @@ fn ordered_value_checks_byte_limit() {
     let mut parts = Parts::new();
     let leaf = include_bytes!("../../../../fuzz/corpus/ordered_blocks_decode/one-value-leaf");
     let root = put(&mut parts, leaf.to_vec());
-    let value = RecordValue::decode(&value_descriptor(3, root)).unwrap();
+    let value = RecordValue::decode(&ordered_descriptor(3, root)).unwrap();
     let over_limit = value.resolve(2, |_, _| -> Result<Option<&[u8]>, Infallible> {
         panic!("one-byte-over-limit value reached fetch");
     });
@@ -314,7 +309,7 @@ fn ordered_value_refuses_oversized_result_without_fetching() {
     assert_eq!(parts.len(), 5);
     let byte_len = 1u64 << 32;
     let max_bytes = 65_536;
-    let value = RecordValue::decode(&value_descriptor(byte_len, root)).unwrap();
+    let value = RecordValue::decode(&ordered_descriptor(byte_len, root)).unwrap();
     let result = value.resolve(max_bytes, |_, _| -> Result<Option<&[u8]>, Infallible> {
         panic!("over-limit value reached fetch");
     });
@@ -374,4 +369,69 @@ fn ordered_value_block_checks_chunk_lengths() {
             cap: 4096
         }))
     ));
+}
+
+/// Round-trips a value of two identical full leaves at the caller's exact byte limit.
+#[test]
+fn ordered_value_round_trips_two_equal_full_leaves_at_exact_limit() {
+    let leaf_raw: Vec<_> = (0..16u8).flat_map(|index| [index; 4096]).collect();
+    let raw = [leaf_raw.as_slice(), leaf_raw.as_slice()].concat();
+    assert_eq!(raw.len(), 131_072);
+    let mut expected_parts = Parts::new();
+    let expected_leaf_id = put(
+        &mut expected_parts,
+        ordered_leaf(0xfd, (0..16u8).map(|index| [index; 4096])),
+    );
+    let expected_root_id = value_inner(
+        &mut expected_parts,
+        1,
+        &[(16, expected_leaf_id), (16, expected_leaf_id)],
+    );
+    let expected_descriptor = ordered_descriptor(131_072, expected_root_id);
+
+    let mut parts = Parts::new();
+    let mut emitted = Vec::new();
+    let value = {
+        let mut store = sink(&mut parts);
+        RecordValue::build(&raw, |id, bytes| {
+            emitted.push(id);
+            store(id, bytes)
+        })
+        .unwrap()
+    };
+    assert_eq!(
+        emitted,
+        [expected_leaf_id, expected_leaf_id, expected_root_id]
+    );
+    assert_eq!(parts, expected_parts);
+    assert_eq!(value.encode(), expected_descriptor);
+
+    let decoded = RecordValue::decode(&expected_descriptor).unwrap();
+    assert_eq!(decoded, value);
+    let over_limit = decoded.resolve(131_071, |_, _| -> Result<Option<&[u8]>, Infallible> {
+        panic!("one-byte-over-limit value reached fetch");
+    });
+    assert!(matches!(
+        over_limit,
+        Err(ListReadError::ValueTooLong {
+            len: 131_072,
+            max: 131_071
+        })
+    ));
+    let mut fetched = Vec::new();
+    let resolved = decoded
+        .resolve(131_072, |id, cap| {
+            fetched.push((id, cap));
+            fetch(&parts)(id, cap)
+        })
+        .unwrap();
+    assert_eq!(resolved, raw);
+    assert_eq!(
+        fetched,
+        [
+            (expected_root_id, 694),
+            (expected_leaf_id, 65_702),
+            (expected_leaf_id, 65_702),
+        ]
+    );
 }

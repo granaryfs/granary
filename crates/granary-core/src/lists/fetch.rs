@@ -12,8 +12,8 @@ use super::ListDecodeError;
 use super::file::{FilePart, FileRoot, MAX_PART_BYTES};
 use super::folder::{FolderChild, FolderPart, FolderProfile, FolderRoot};
 
-/// A failure to fetch or verify a referenced list part, or a refusal to resolve
-/// a record value larger than the caller's limit.
+/// A failure to fetch or verify a list part, a missing part, a failed result
+/// allocation, or a refusal to exceed a caller limit.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum ListReadError<E> {
@@ -25,6 +25,7 @@ pub enum ListReadError<E> {
     TotalsMismatch { id: GrainId },
     SeparatorMismatch { id: GrainId },
     ValueTooLong { len: u64, max: u64 },
+    TooManyRows { count: u64, max: u64 },
 }
 
 impl<E: fmt::Display> fmt::Display for ListReadError<E> {
@@ -47,6 +48,9 @@ impl<E: fmt::Display> fmt::Display for ListReadError<E> {
                     f,
                     "record value of {len} bytes exceeds its {max}-byte limit"
                 )
+            }
+            Self::TooManyRows { count, max } => {
+                write!(f, "list of {count} rows exceeds its {max}-row limit")
             }
             Self::SeparatorMismatch { id } => {
                 write!(f, "folder part {id} has the wrong first name")

@@ -15,7 +15,8 @@ use crate::hash::GrainId;
 
 mod lists;
 pub use lists::{
-    list_parts_decode_probe, list_rows_decode_probe, list_walk_probe, ordered_blocks_decode_probe,
+    OrderedBlocksProbeOutcome, list_parts_decode_probe, list_rows_decode_probe, list_walk_probe,
+    ordered_blocks_decode_probe,
 };
 
 #[cfg(feature = "test-root-decodes")]

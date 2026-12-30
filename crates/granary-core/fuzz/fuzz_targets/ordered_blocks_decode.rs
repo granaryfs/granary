@@ -6,5 +6,5 @@
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
-    granary_core::testkit::ordered_blocks_decode_probe(data);
+    let _ = granary_core::testkit::ordered_blocks_decode_probe(data);
 });
