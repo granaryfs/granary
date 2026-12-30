@@ -1,18 +1,20 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
+use std::num::NonZeroU64;
+
 use granary_core::encoding::record::{
-    Extensions, FeatureId, Line, Position, RecordDecodeError, RecordKind, RecordOperation,
-    open_custody_record, open_record_for_operation, open_signed_record, record_envelope,
-    take_required_feature_ids,
+    AuthoritySet, Extensions, FeatureId, Line, Position, RecordDecodeError, RecordKind,
+    RecordOperation, open_custody_record, open_record_for_operation, open_signed_record,
+    record_envelope, take_required_feature_ids,
 };
 use granary_core::encoding::{Cursor, DecodeError};
 use granary_core::enrollment::PRINCIPAL_ID_LEN;
 use granary_core::hash::{DIGEST_LEN, GrainId, HashAlgorithm};
 use granary_core::lists::folder::{FolderEntry, FolderEntryKind, FolderPart, FolderProfile};
-use granary_core::lists::{ListDecodeError, RecordScope};
+use granary_core::lists::{ListDecodeError, RecordScope, ScopedList, ScopedRowKind};
 use granary_core::manifest::Name;
-use granary_core::root::VolumeSetting;
+use granary_core::root::{Birth, BirthProfiles, CoApproverChoice, RecoveryChoice, VolumeSetting};
 use proptest::prelude::*;
 
 const OPERATIONS: [(RecordOperation, u8); 3] = [
@@ -22,6 +24,9 @@ const OPERATIONS: [(RecordOperation, u8); 3] = [
 ];
 
 const CUSTODY_KINDS: [RecordKind; 2] = [RecordKind::CustodyMarker, RecordKind::AuthorityInventory];
+/// The ordinary birth after one selector byte. Its signed trailer starts at 1109.
+const BIRTH_SEED: &[u8] =
+    include_bytes!("../../granary-core/fuzz/corpus/record_decode/genesis-birth");
 const PROVISIONER_PURPOSE: u8 = 0x0f;
 const ED25519_ALGORITHM: u8 = 1;
 const SIGNATURE_LEN: usize = 64;
@@ -267,8 +272,57 @@ proptest! {
     }
 
     #[test]
+    fn valid_births_round_trip(
+        nonce in 1_u8..,
+        steps in proptest::collection::vec((2_u64..1 << 40, 0_u64..1 << 40), 1..8),
+        copies in proptest::collection::btree_set(prop::array::uniform16(1_u8..), 0..8),
+        threshold in 1_u64..,
+        co_approver in proptest::option::of(1_u64..),
+        separate in any::<bool>(),
+        working in any::<bool>(),
+    ) {
+        let read = RecordOperation::Read;
+        // The first byte of the seed selects a probe.
+        let (mut birth, _, _) = Birth::decode(&BIRTH_SEED[1..], read).unwrap();
+        birth.nonce = [nonce; 16];
+        let list = |list: ScopedList, kind| {
+            ScopedList::decode(&list.encode(), RecordScope::BirthNonce([nonce; 16]), kind).unwrap()
+        };
+        birth.grants = list(birth.grants, ScopedRowKind::Grant);
+        birth.settings = list(birth.settings, ScopedRowKind::Setting);
+        let mut end = 0;
+        birth.number_ranges = steps
+            .into_iter()
+            .map(|(gap, len)| {
+                let first = end + gap;
+                end = first + len;
+                (first, end)
+            })
+            .collect();
+        let copies: Vec<_> = copies.into_iter().collect();
+        birth.copy_ids = &copies;
+        birth.approval_threshold = NonZeroU64::new(threshold).unwrap();
+        if let Some(index) = co_approver {
+            birth.co_approver = CoApproverChoice::Grant(NonZeroU64::new(index).unwrap());
+        }
+        if separate {
+            let keys = birth.receipt_setup.places().iter().map(|place| place.witness).collect();
+            birth.recovery = RecoveryChoice::Separate(AuthoritySet::new(1, keys).unwrap());
+        }
+        if working {
+            birth.profiles = BirthProfiles::Working;
+        }
+
+        let prefix = birth.encode(read).unwrap();
+        let signed = [&prefix, &BIRTH_SEED[1109..]].concat();
+        let (decoded, _, _) = Birth::decode(&signed, read).unwrap();
+        prop_assert_eq!(format!("{decoded:?}"), format!("{birth:?}"));
+        prop_assert_eq!(decoded.encode(read).unwrap(), prefix);
+    }
+
+    #[test]
     fn arbitrary_record_field_decode_is_total(
-        selector in 4..=15_u8,
+        selector in 4..=16_u8,
         bytes in proptest::collection::vec(any::<u8>(), 0..8192),
     ) {
         let mut input = vec![selector];

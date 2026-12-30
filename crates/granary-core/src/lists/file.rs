@@ -13,7 +13,7 @@ use crate::sheaf::take_id;
 
 pub use super::{ListDecodeError, ListEncodeError};
 use super::{MAX_HEIGHT, take_rows};
-pub(super) const MAX_ROWS: usize = 2_048;
+pub(crate) const MAX_ROWS: usize = 2_048;
 const MAX_PIECE_LENGTH: usize = 2_097_152;
 const MAX_PIECE_BYTES: usize = HEADER_LEN + MAX_PIECE_LENGTH;
 const PART_HEADER_LEN: usize = size_of::<u8>() + 3 * size_of::<u64>();

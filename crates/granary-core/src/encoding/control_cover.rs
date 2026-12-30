@@ -15,7 +15,7 @@ use crate::hash::{GRAIN_ID_BINARY_LEN, GrainId};
 /// Maximum size of a complete test-format cover, including its signature trailer.
 pub const COVER_MAX_BYTES: usize = 1_130_496;
 
-const SLOT_BYTES_LIMIT: usize = 1_048_576;
+pub(crate) const SLOT_BYTES_LIMIT: usize = 1_048_576;
 const ID_LEN: usize = 16;
 const ZERO_COORDINATES: [u64; 6] = [0, 0, 0, 0, 1, 1];
 

@@ -37,6 +37,9 @@ use super::{
     OrderedRow, check_order, take_row_bytes,
 };
 
+/// Maximum byte length of a row in a scoped list block.
+pub(crate) const SCOPED_ROW_MAX_BYTES: usize = 65_536;
+
 /// Identity supplied by the enclosing field for every block in a scoped list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecordScope {
@@ -279,7 +282,7 @@ struct ScopedRow(Vec<u8>);
 
 impl OrderedRow for ScopedRow {
     const MIN_BYTES: usize = 1;
-    const MAX_BYTES: usize = 65_536;
+    const MAX_BYTES: usize = SCOPED_ROW_MAX_BYTES;
 
     fn encoded_len(&self) -> usize {
         self.0.len()

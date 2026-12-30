@@ -271,6 +271,24 @@ fn authority_set_checks_count_threshold_algorithm_and_exact_width() {
 }
 
 #[test]
+fn authority_set_writes_threshold_before_count() {
+    let entries = [[1; 81], [2; 81]].map(|mut entry| {
+        entry[16] = 1; // Algorithm.
+        entry
+    });
+    for threshold in [1, 2] {
+        let mut wire = [(threshold as u64).to_be_bytes(), 2_u64.to_be_bytes()].concat();
+        wire.extend_from_slice(entries.as_flattened());
+        let set = AuthoritySet::take(&mut Cursor::new(&wire)).unwrap();
+        assert_eq!((set.threshold(), set.keys().len()), (threshold, 2));
+        let mut written = Vec::new();
+        set.write(&mut written);
+        assert_eq!(written, wire);
+        assert_eq!(set.encoded_len(), wire.len());
+    }
+}
+
+#[test]
 fn authority_set_refuses_bad_threshold_before_entries() {
     let mut entry = BIRTH[490..571].to_vec();
     entry[16] = 0; // Invalid algorithm, which must not mask the threshold error.
@@ -1405,4 +1423,70 @@ fn custody_checksum_binds_the_received_domain_and_body() {
         RecordKind::AuthorityInventory,
         CUSTODY_CHECKSUM_CONTEXT
     ));
+}
+
+#[test]
+fn record_encoder_frames_any_kind_within_the_cap() {
+    let body = b"body";
+    let cap = 23;
+    let write_body = |bytes: &mut Vec<u8>| {
+        bytes.extend_from_slice(body);
+        Ok(())
+    };
+    for (kind, tag) in [
+        (RecordKind::Birth, 0x10),
+        (RecordKind::Slot, 0x44),
+        (RecordKind::CustodyMarker, 0x13),
+    ] {
+        let encoded = encode_record(kind, cap, write_body).unwrap();
+        assert_eq!(&encoded[..8], b"GRANARY\0");
+        assert_eq!(
+            &encoded[8..],
+            &[tag, 3, 7, 0, 0, 0, 0, 0, 0, 0, 4, b'b', b'o', b'd', b'y']
+        );
+        assert_eq!(
+            encode_record(kind, cap - 1, write_body),
+            Err(RecordDecodeError::TooLarge)
+        );
+    }
+    assert_eq!(
+        encode_bound_record(RecordKind::Birth, cap, |_| panic!(
+            "writer called for signed kind"
+        )),
+        Err(RecordDecodeError::WrongTrailerFamily {
+            expected: TrailerFamily::Bound,
+            got: TrailerFamily::Signed
+        })
+    );
+    assert_eq!(
+        encode_record(RecordKind::Birth, usize::MAX, |_| panic!(
+            "writer called after reservation failure"
+        )),
+        Err(RecordDecodeError::AllocationFailed)
+    );
+    assert_eq!(
+        encode_record(RecordKind::Birth, cap, |_| Err(
+            DecodeError::Truncated.into()
+        )),
+        Err(DecodeError::Truncated.into())
+    );
+}
+
+#[test]
+fn birth_codec_matches_store_fixture_and_names_its_rules() {
+    use crate::root::Birth;
+
+    let (birth, _, _) = Birth::decode(BIRTH, RecordOperation::Read).unwrap();
+    assert_eq!(birth.encode(RecordOperation::Read).unwrap(), BIRTH[..1108]);
+    assert_eq!(birth.line.generation(), 0);
+    let (_, rules) = genesis_child_records()
+        .into_iter()
+        .find(|(kind, _)| *kind == RecordKind::VolumeRules)
+        .unwrap();
+    assert_eq!(birth.rules, hash_record(rules, 30).unwrap());
+
+    let mut authority = Vec::new();
+    birth.offline.write(&mut authority);
+    assert_eq!(authority, BIRTH[474..571]);
+    assert_eq!(birth.offline.encoded_len(), 97);
 }

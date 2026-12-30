@@ -44,7 +44,7 @@ const RESERVED_RECORD_KINDS: [u8; 2] = [0x0d, 0x0e];
 /// Byte length of the trailing custody checksum.
 pub(crate) const CUSTODY_CHECKSUM_LEN: usize = DIGEST_LEN;
 const SIGNATURE_LEN: usize = 64;
-const ED25519: u8 = 1;
+pub(crate) const ED25519: u8 = 1;
 const PROVISIONER_PURPOSE: u8 = 0x0f;
 const MIN_DESCRIPTOR_LEN: usize = 1 + PRINCIPAL_ID_LEN + 1 + DIGEST_LEN + 1;
 
@@ -468,11 +468,29 @@ pub(crate) fn encode_bound_record(
     write_body: impl FnOnce(&mut Vec<u8>),
 ) -> Result<Vec<u8>, RecordDecodeError> {
     check_bound_kind(kind)?;
+    encode_record(kind, cap, |bytes| {
+        write_body(bytes);
+        Ok(())
+    })
+}
+
+/// Encodes the header and body for any record kind, leaving its trailer to the caller.
+///
+/// `write_body` bounds its own output. The cap applies to the completed record,
+/// and this function checks that the header and body fit within it.
+///
+/// # Errors
+/// Returns body writer errors, reservation failure or a header and body that exceed the cap.
+pub(crate) fn encode_record(
+    kind: RecordKind,
+    cap: usize,
+    write_body: impl FnOnce(&mut Vec<u8>) -> Result<(), RecordDecodeError>,
+) -> Result<Vec<u8>, RecordDecodeError> {
     let mut bytes = Vec::new();
     bytes
         .try_reserve_exact(cap)
         .map_err(|_| RecordDecodeError::AllocationFailed)?;
-    write_body(&mut bytes);
+    write_body(&mut bytes)?;
     let header = record_envelope(kind, TEST_VERSION, bytes.len() as u64, cap)?;
     bytes.extend_from_slice(&header);
     // Move the just-appended header ahead of the measured body.

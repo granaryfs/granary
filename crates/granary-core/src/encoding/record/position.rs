@@ -39,6 +39,11 @@ impl Line {
         Self::new(cursor.u64()?, cursor.array()?)
     }
 
+    /// Returns the line generation.
+    pub(crate) const fn generation(self) -> u64 {
+        self.generation
+    }
+
     /// Serializes the 24-byte line field.
     #[must_use]
     pub fn to_bytes(self) -> [u8; 24] {

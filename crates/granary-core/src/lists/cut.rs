@@ -8,9 +8,9 @@ use crate::manifest::Name;
 
 use super::folder::FolderProfile;
 
-pub(super) const FILE_LOOK_BACK: u8 = 64;
+pub(crate) const FILE_LOOK_BACK: u8 = 64;
 const FILE_LABEL: &[u8] = b"granary-file-list-cut\0";
-const FILE_DIVISOR: u64 = 958;
+pub(crate) const FILE_DIVISOR: u64 = 958;
 const FOLDER_LABEL: &[u8] = b"granary-folder-list-cut\0";
 
 /// Tests the leaf row or tagged child ID against the fixed file cut profile.

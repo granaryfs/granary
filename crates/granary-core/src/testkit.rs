@@ -497,17 +497,18 @@ pub const RECORD_DECODE_MAX_BYTES: usize = crate::encoding::control_cover::COVER
 /// returning `Setting` as a probe marker for these bare fields. Selectors 13
 /// and 14 check the bound grant record and bare grant identifier, returning
 /// `Grant` and `Setting`, respectively. Selector 15 checks the bound setting
-/// record and returns `Setting`. Field probes require no trailing bytes.
+/// record and returns `Setting`. Selector 16 checks the complete birth and
+/// re-encodes its header and body on success. Field probes require no trailing bytes.
 /// Returns `None` for empty or unknown selectors.
 ///
 /// # Errors
-/// Returns decode errors or allocation failure during slot, grant or setting re-encoding.
+/// Returns decode errors or allocation failure during record re-encoding.
 /// Unmapped folder extension errors are reported as
 /// [`DecodeError::Invalid`](crate::encoding::DecodeError::Invalid) for
 /// `"folder extension"`.
 ///
 /// # Panics
-/// Panics if re-encoding an accepted slot, grant or setting fails for a reason other than
+/// Panics if re-encoding an accepted record fails for a reason other than
 /// allocation failure, if an accepted record or bare field re-encodes to
 /// different bytes, or if custody slices differ from the received bytes.
 #[must_use]
@@ -517,10 +518,10 @@ pub fn record_decode_probe(data: &[u8]) -> Option<Result<RecordKind, RecordDecod
     use crate::encoding::control_cover::ControlCover;
     use crate::encoding::control_slot::ControlSlot;
     use crate::encoding::record::{
-        AuthoritySet, BIRTH_MAX_BYTES, CUSTODY_CHECKSUM_LEN, RecordOperation, open_custody_record,
-        open_record_for_operation,
+        AuthoritySet, BIRTH_MAX_BYTES, CUSTODY_CHECKSUM_LEN, HEADER_LEN, RecordOperation,
+        open_custody_record, open_record_for_operation,
     };
-    use crate::root::{Grant, GrantId, VolumeSetting};
+    use crate::root::{Birth, Grant, GrantId, VolumeSetting};
 
     let (&selector, bytes) = data.split_first()?;
     Some(match selector {
@@ -576,6 +577,20 @@ pub fn record_decode_probe(data: &[u8]) -> Option<Result<RecordKind, RecordDecod
         }
         15 => VolumeSetting::decode(bytes).and_then(|setting| {
             check_record_reencoding(bytes, RecordKind::Setting, setting.encode())
+        }),
+        16 => Birth::decode(bytes, RecordOperation::Read).and_then(|(birth, _, _)| {
+            let envelope = open_record_for_operation(
+                bytes,
+                RecordKind::Birth,
+                TEST_VERSION,
+                RecordOperation::Read,
+                BIRTH_MAX_BYTES,
+            )?;
+            check_record_reencoding(
+                bytes.split_at(HEADER_LEN + envelope.body().len()).0,
+                RecordKind::Birth,
+                birth.encode(RecordOperation::Read),
+            )
         }),
         _ => return None,
     })

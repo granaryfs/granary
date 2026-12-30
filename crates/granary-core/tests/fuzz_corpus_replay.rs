@@ -1053,3 +1053,59 @@ fn setting_seed_reaches_the_registered_decoder() {
         Some(Err(DecodeError::TrailingBytes { remaining: 1 }.into()))
     );
 }
+
+#[test]
+fn birth_body_seed_reaches_structural_decoder() {
+    use granary_core::encoding::DecodeError;
+    use granary_core::encoding::record::{RecordDecodeError, RecordKind};
+    use granary_core::testkit::record_decode_probe;
+
+    let working = include_bytes!("../fuzz/corpus/record_decode/working-birth");
+    assert_eq!(working[0], 16);
+    assert_eq!(record_decode_probe(working), Some(Ok(RecordKind::Birth)));
+
+    let mut seed = include_bytes!("../fuzz/corpus/record_decode/genesis-birth").to_vec();
+    seed[0] = 16;
+    assert_eq!(record_decode_probe(&seed), Some(Ok(RecordKind::Birth)));
+
+    // Generation starts after the header, label, nonce and instance.
+    seed[70] = 1;
+    assert_eq!(
+        record_decode_probe(&seed),
+        Some(Err(RecordDecodeError::Decode(DecodeError::Invalid {
+            what: "birth line generation",
+        })))
+    );
+    seed[0] = 1;
+    assert_eq!(record_decode_probe(&seed), Some(Ok(RecordKind::Birth)));
+}
+
+#[test]
+fn birth_body_refuses_noncanonical_fields() {
+    use granary_core::encoding::DecodeError;
+    use granary_core::encoding::record::RecordDecodeError;
+    use granary_core::testkit::record_decode_probe;
+
+    let ordinary = include_bytes!("../fuzz/corpus/record_decode/genesis-birth");
+    for (offset, field) in [
+        (103, "root locator protocol"),
+        (440, "birth rules id"),
+        (473, "birth empty folder"),
+        (474, "birth initial policy"),
+        (572, "birth recovery choice"),
+        (581, "birth co-approver choice"),
+    ] {
+        for reserved in if offset == 103 { 4..=255 } else { 2..=255 } {
+            let mut seed = ordinary.to_vec();
+            seed[0] = 16;
+            seed[offset] = reserved;
+            assert_eq!(
+                record_decode_probe(&seed),
+                Some(Err(RecordDecodeError::Decode(DecodeError::Invalid {
+                    what: field
+                }))),
+                "offset {offset}, tag {reserved}",
+            );
+        }
+    }
+}

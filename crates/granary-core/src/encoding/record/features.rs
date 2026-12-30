@@ -107,6 +107,15 @@ pub struct Extensions<'a> {
 }
 
 impl<'a> Extensions<'a> {
+    /// Constructs the canonical empty extension sequence.
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            raw: &[0; size_of::<u64>()],
+            items: Vec::new(),
+        }
+    }
+
     /// Takes a big-endian u64 count and its ordered extension frames, then
     /// refuses unrecognized children required for `operation`.
     ///
