@@ -22,6 +22,7 @@ use crate::lists::{ListDecodeError, ListEncodeError};
 use crate::manifest::{Name, SymlinkTarget};
 use crate::sheaf::push_optional_id;
 use std::cell::Cell;
+use std::convert::Infallible;
 use std::io;
 
 const FACT: &[u8] = b"GRANARY\0\xaf\x03\x07\0\0\0\0\0\0\0\x11\0\0\0\0\0\0\0\x01k\0\0\0\0\0\0\0\0";
@@ -273,6 +274,24 @@ fn fact_fields_refuse_noncanonical_bytes() {
         Err(ListDecodeError::Record(RecordDecodeError::TooLarge))
     );
     assert!(FactRow::decode(&frame(0xaf, &[&FACT[HEADER_LEN..], &[0]].concat())).is_err());
+}
+
+/// Checks the multibyte key limit and round-trips the entire accepted row.
+#[test]
+fn fact_multibyte_key_at_byte_limit_round_trips() {
+    let key = "é".repeat(127) + "a";
+    let value = [0xff];
+    let row = FactRow::new(key.clone(), value.to_vec()).unwrap();
+    let decoded = FactRow::decode(&row.encode().unwrap()).unwrap();
+    assert_eq!(decoded, row);
+    assert_eq!(decoded.key(), key);
+    assert_eq!(decoded.value(), value);
+    assert_eq!(
+        FactRow::new("é".repeat(128), vec![]),
+        Err(ListEncodeError::InvalidField(DecodeError::Invalid {
+            what: "fact key"
+        }))
+    );
 }
 
 #[test]
@@ -538,23 +557,37 @@ fn dependency_reader_orders_by_member_before_dependency() {
     assert_refusal(&parts, 0x1d, 2, root, 1, "dependency path pair order");
 }
 
+/// Checks that each builder reports its own duplicate error before emitting any blocks.
 #[test]
 fn builders_refuse_duplicate_keys_before_delivering_blocks() {
     let fact = FactRow::new("k".into(), vec![]).unwrap();
     let fact_with_value = FactRow::new("k".into(), vec![1]).unwrap();
-    let sink =
-        |_, _: &[u8]| -> Result<(), io::Error> { panic!("emitted a block for duplicate keys") };
-    assert!(PackageFacts::build([fact, fact_with_value], sink).is_err());
+    let mut sink_calls = 0;
+    let facts = PackageFacts::build([fact, fact_with_value], |_, _| {
+        sink_calls += 1;
+        Ok::<_, Infallible>(())
+    });
+    assert_eq!(sink_calls, 0);
+
     let row = ((vec![], vec![]), REGULAR, None);
-    assert!(
-        DependencyList::build(
-            [row.clone(), (row.0, row.1, Some(GrainId::of(b"facts")))],
-            sink
+    let dependencies = DependencyList::build(
+        [row.clone(), (row.0, row.1, Some(GrainId::of(b"facts")))],
+        |_, _| {
+            sink_calls += 1;
+            Ok::<_, Infallible>(())
+        },
+    );
+    assert_eq!(sink_calls, 0);
+    assert_eq!(
+        (facts, dependencies),
+        (
+            Err(ListBuildError::Value(ListEncodeError::DuplicateFactKey)),
+            Err(ListBuildError::Value(ListEncodeError::DuplicateDependency))
         )
-        .is_err()
     );
 }
 
+/// Exercises the impossible lower-bound guard before the first reservation.
 #[test]
 fn builders_report_reservation_failure() {
     let facts =

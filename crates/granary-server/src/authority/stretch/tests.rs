@@ -830,6 +830,28 @@ fn upper_child_reference_change_checks_actual_endpoint_and_lower_height_wins() {
     }
 }
 
+/// Accepts an insertion beyond the upper stretch when its child references are unchanged.
+#[test]
+fn insertion_outside_inherited_excessive_upper_stretch_is_accepted() {
+    for (profile, limit) in PROFILES {
+        let mut fixture = Fixture::new(profile, limit);
+        let mut entries = upper_rows(profile, limit);
+        let old = fixture.build(entries.iter().cloned());
+        let after = (limit + 2) * 25;
+        fixture.compare(
+            None,
+            old,
+            Some(&refusal(&[], 1, &entries[0].name, &entries[after - 1].name)),
+        );
+        entries.insert(
+            after + 1,
+            entry(name(2 * after + 1, 16, |n| !raw(profile, 0, n)), 1),
+        );
+        let candidate = fixture.build(entries);
+        fixture.compare(Some(old), candidate, None);
+    }
+}
+
 #[test]
 fn same_name_replacement_moves_byte_cut_and_upper_separator_without_inserting() {
     for (profile, limit) in PROFILES {

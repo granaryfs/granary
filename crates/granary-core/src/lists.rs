@@ -63,7 +63,7 @@ impl fmt::Display for ListEncodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Height => "invalid file part height",
-            Self::RowCount => "invalid file part row count",
+            Self::RowCount => "invalid list row or part count",
             Self::PieceLength => "invalid piece length",
             Self::ZeroRepeats => "zero piece repeat count",
             Self::UnmergedRows => "adjacent equal pieces must form one run",
