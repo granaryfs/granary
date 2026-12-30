@@ -12,6 +12,19 @@
 //! the parent file while it keeps its path and declares
 //! `#[cfg(test)] mod tests;` — the sibling-directory form.
 
+use std::collections::{BTreeMap, VecDeque};
+use std::error::Error as _;
+use std::fmt::Write as _;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+
+use object_store::aws::{AmazonS3, AmazonS3Builder};
+use object_store::client::{
+    HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpService,
+};
+use object_store::list::PaginatedListResult;
+use object_store::{ClientOptions, Extensions, ListResult, RetryConfig};
+
 use super::*;
 
 /// The allocation clamp, pinned here for the same reason
@@ -107,4 +120,644 @@ fn listed_root_seq_accepts_only_a_canonical_name_one_level_below_the_prefix() {
     assert_eq!(seq("root/vol"), None);
     assert_eq!(seq("root/volume/00000000000000000001"), None);
     assert_eq!(seq("root/other/00000000000000000001"), None);
+}
+
+/// In-memory scripted paginated list backend that records every request.
+#[derive(Debug)]
+struct ScriptedListStore {
+    calls: Mutex<Vec<(Option<String>, PaginatedListOptions)>>,
+    responses: Mutex<VecDeque<object_store::Result<PaginatedListResult>>>,
+}
+
+impl ScriptedListStore {
+    /// Creates a store that answers `list_paginated` calls from `responses` in FIFO order.
+    fn new(responses: Vec<object_store::Result<PaginatedListResult>>) -> Self {
+        Self {
+            calls: Mutex::new(Vec::new()),
+            responses: Mutex::new(responses.into()),
+        }
+    }
+
+    /// Returns the number of `list_paginated` calls made so far.
+    fn call_count(&self) -> usize {
+        self.calls.lock().unwrap().len()
+    }
+}
+
+impl PaginatedListStore for ScriptedListStore {
+    fn list_paginated<'a, 'b, 'f>(
+        &'a self,
+        prefix: Option<&'b str>,
+        opts: PaginatedListOptions,
+    ) -> Pin<
+        Box<
+            dyn std::future::Future<Output = object_store::Result<PaginatedListResult>> + Send + 'f,
+        >,
+    >
+    where
+        'a: 'f,
+        'b: 'f,
+        Self: 'f,
+    {
+        self.calls
+            .lock()
+            .unwrap()
+            .push((prefix.map(str::to_owned), opts));
+        let next = self
+            .responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("unexpected list_paginated call");
+        Box::pin(std::future::ready(next))
+    }
+}
+
+/// Builds deterministic [`ObjectMeta`] for a listed path.
+#[expect(
+    clippy::default_trait_access,
+    reason = "chrono::DateTime is not a direct dependency of granary-store"
+)]
+fn meta(location: impl Into<StorePath>) -> ObjectMeta {
+    ObjectMeta {
+        location: location.into(),
+        last_modified: Default::default(),
+        size: 1,
+        e_tag: Some("\"e\"".to_owned()),
+        version: None,
+    }
+}
+
+/// Builds a [`PaginatedListResult`] from object keys, common prefixes, and an optional token.
+fn page(keys: &[&str], common: &[&str], token: Option<&str>) -> PaginatedListResult {
+    PaginatedListResult {
+        result: ListResult {
+            common_prefixes: common.iter().map(|p| StorePath::from(*p)).collect(),
+            objects: keys.iter().map(|k| meta(*k)).collect(),
+            extensions: Extensions::default(),
+        },
+        page_token: token.map(str::to_owned),
+    }
+}
+
+/// Asserts that `result` is [`ListPageError::Refused`] containing `expected_reason`.
+#[track_caller]
+fn assert_refused(result: Result<ListPage, ListPageError>, expected_reason: &str) {
+    let err = result.unwrap_err();
+    assert!(
+        matches!(err, ListPageError::Refused(msg) if msg.contains(expected_reason)),
+        "expected {expected_reason}, got {err:?}"
+    );
+}
+
+/// Produces a validated [`ListCursor`] for tests that resume a listing.
+async fn cursor_for(prefix: &StorePath, key: &str, max_keys: usize, token: &str) -> ListCursor {
+    let source = ScriptedListStore::new(vec![Ok(page(&[key], &[], Some(token)))]);
+    list_prefix_page(&source, prefix, max_keys, None)
+        .await
+        .unwrap()
+        .next_cursor()
+        .unwrap()
+        .clone()
+}
+
+#[tokio::test]
+async fn list_prefix_page_rejects_invalid_arguments_before_io() {
+    let prefix = StorePath::from("scope/a");
+    let cursor_a = cursor_for(&prefix, "scope/a/0000000000000000", 1, "tok-a").await;
+
+    let store = ScriptedListStore::new(vec![]);
+    // `StorePath::from` drops outer slashes, but `join` can leave empty segments.
+    for (bad, spelling) in [
+        (StorePath::from(""), ""),
+        (StorePath::from("/"), ""),
+        (prefix.clone().join(""), "scope/a/"),
+        (prefix.clone().join("").join("b"), "scope/a//b"),
+    ] {
+        assert_eq!(bad.as_ref(), spelling);
+        assert!(matches!(
+            list_prefix_page(&store, &bad, 1, None).await,
+            Err(ListPageError::Invalid(m)) if m.contains("empty segment")
+        ));
+    }
+    assert!(matches!(
+        list_prefix_page(&store, &prefix, 0, None).await,
+        Err(ListPageError::Invalid(m)) if m.contains("max_keys")
+    ));
+    assert!(matches!(
+        list_prefix_page(&store, &prefix, 1001, None).await,
+        Err(ListPageError::Invalid(m)) if m.contains("max_keys")
+    ));
+    assert!(matches!(
+        list_prefix_page(&store, &StorePath::from("scope/b"), 1, Some(&cursor_a)).await,
+        Err(ListPageError::Invalid(m)) if m.contains("prefix")
+    ));
+    assert!(matches!(
+        list_prefix_page(&store, &prefix, 2, Some(&cursor_a)).await,
+        Err(ListPageError::Invalid(m)) if m.contains("max_keys")
+    ));
+    assert_eq!(store.call_count(), 0);
+
+    // Limits at 1 and at 1000 are accepted, including a full page of 1000 names.
+    let at_min = ScriptedListStore::new(vec![Ok(page(&[], &[], None))]);
+    let empty_page = list_prefix_page(&at_min, &prefix, 1, None).await.unwrap();
+    assert!(empty_page.objects().is_empty());
+    assert_eq!(empty_page.next_cursor(), None);
+    assert_eq!(at_min.call_count(), 1);
+
+    let full_names: Vec<String> = (0..1000).map(|i| format!("scope/a/{i:04}")).collect();
+    let full_refs: Vec<&str> = full_names.iter().map(String::as_str).collect();
+    let at_max = ScriptedListStore::new(vec![Ok(page(&full_refs, &[], None))]);
+    let full_page = list_prefix_page(&at_max, &prefix, 1000, None)
+        .await
+        .unwrap();
+    assert_eq!(full_page.objects().len(), 1000);
+    assert_eq!(
+        full_page.objects()[0].location,
+        StorePath::from("scope/a/0000")
+    );
+    assert_eq!(
+        full_page.objects()[999].location,
+        StorePath::from("scope/a/0999")
+    );
+    assert_eq!(at_max.call_count(), 1);
+}
+
+#[tokio::test]
+async fn list_prefix_page_verifies_scope_order_limits_and_resume() {
+    let prefix = StorePath::from("scope/a");
+    let store = ScriptedListStore::new(vec![
+        Ok(page(
+            &["scope/a/0000000000000000", "scope/a/0000000000000001"],
+            &[],
+            Some("p2"),
+        )),
+        Ok(page(&["scope/a/0000000000000002"], &[], None)),
+    ]);
+
+    let first = list_prefix_page(&store, &prefix, 2, None).await.unwrap();
+    assert_eq!(first.objects().len(), 2);
+    let cursor = first.next_cursor().unwrap();
+    assert_eq!(cursor.prefix, prefix);
+    assert_eq!(cursor.last_key, StorePath::from("scope/a/0000000000000001"));
+
+    let second = list_prefix_page(&store, &prefix, 2, Some(cursor))
+        .await
+        .unwrap();
+    let (second_objects, second_cursor) = second.into_parts();
+    assert_eq!(second_objects.len(), 1);
+    assert_eq!(
+        second_objects[0].location,
+        StorePath::from("scope/a/0000000000000002")
+    );
+    assert_eq!(second_cursor, None);
+
+    {
+        let calls = store.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0.as_deref(), Some("scope/a/"));
+        assert_eq!(calls[0].1.delimiter, None);
+        assert_eq!(calls[0].1.offset, None);
+        assert_eq!(calls[0].1.max_keys, Some(2));
+        assert_eq!(calls[0].1.page_token, None);
+        assert_eq!(calls[1].0.as_deref(), Some("scope/a/"));
+        assert_eq!(calls[1].1.delimiter, None);
+        assert_eq!(calls[1].1.max_keys, Some(2));
+        assert_eq!(calls[1].1.page_token.as_deref(), Some("p2"));
+    }
+
+    // Forward lane-shaped keys with a legal empty final page after a cursor.
+    let lane_prefix = StorePath::from("lanes/run");
+    let lane_store = ScriptedListStore::new(vec![
+        Ok(page(
+            &["lanes/run/lane-0001", "lanes/run/lane-0002"],
+            &[],
+            Some("l2"),
+        )),
+        Ok(page(&["lanes/run/lane-0003"], &[], Some("l3"))),
+        Ok(page(&[], &[], None)),
+    ]);
+    let mut collected = Vec::new();
+    let mut next: Option<ListCursor> = None;
+    loop {
+        let current = list_prefix_page(&lane_store, &lane_prefix, 2, next.as_ref())
+            .await
+            .unwrap();
+        let (objs, cursor) = current.into_parts();
+        collected.extend(objs.into_iter().map(|m| m.location.to_string()));
+        next = cursor;
+        if next.is_none() {
+            break;
+        }
+    }
+    assert_eq!(
+        collected,
+        vec![
+            "lanes/run/lane-0001",
+            "lanes/run/lane-0002",
+            "lanes/run/lane-0003",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn list_prefix_page_limit_one_preserves_continuation_and_handles_final() {
+    let prefix = StorePath::from("scope/a");
+    let store = ScriptedListStore::new(vec![
+        Ok(page(&["scope/a/fffffffffffffffd"], &[], Some("more"))),
+        Ok(page(&["scope/a/fffffffffffffffe"], &[], None)),
+    ]);
+    let first = list_prefix_page(&store, &prefix, 1, None).await.unwrap();
+    assert_eq!(first.objects().len(), 1);
+    assert_eq!(
+        first.objects()[0].location,
+        StorePath::from("scope/a/fffffffffffffffd")
+    );
+    let cursor = first.next_cursor().unwrap();
+    assert_eq!(cursor.last_key, StorePath::from("scope/a/fffffffffffffffd"));
+    let second = list_prefix_page(&store, &prefix, 1, Some(cursor))
+        .await
+        .unwrap();
+    assert_eq!(
+        second.objects()[0].location,
+        StorePath::from("scope/a/fffffffffffffffe")
+    );
+    assert_eq!(second.next_cursor(), None);
+    {
+        let calls = store.calls.lock().unwrap();
+        assert_eq!(calls[0].0.as_deref(), Some("scope/a/"));
+        assert_eq!(calls[0].1.delimiter, None);
+        assert_eq!(calls[0].1.max_keys, Some(1));
+        assert_eq!(calls[0].1.page_token, None);
+        assert_eq!(calls[1].1.max_keys, Some(1));
+        assert_eq!(calls[1].1.page_token.as_deref(), Some("more"));
+    }
+
+    let final_one =
+        ScriptedListStore::new(vec![Ok(page(&["scope/a/ffffffffffffffff"], &[], None))]);
+    let page_one = list_prefix_page(&final_one, &prefix, 1, None)
+        .await
+        .unwrap();
+    assert_eq!(page_one.objects().len(), 1);
+    assert_eq!(page_one.next_cursor(), None);
+}
+
+#[tokio::test]
+async fn list_prefix_page_refuses_dishonest_responses() {
+    let prefix = StorePath::from("scope/a");
+    let k0 = "scope/a/0000000000000000";
+    let k1 = "scope/a/0000000000000001";
+    let k2 = "scope/a/0000000000000002";
+    let resume_cursor = cursor_for(&prefix, k1, 2, "p2").await;
+    let over_max_names: Vec<String> = (0..1001).map(|i| format!("scope/a/{i:04}")).collect();
+    let over_max_refs: Vec<&str> = over_max_names.iter().map(String::as_str).collect();
+
+    // `StorePath::from` would remove the trailing slash that `join` leaves here.
+    let mut trailing_slash = page(&[k0], &[], None);
+    let slashed = StorePath::from(k0).join("");
+    assert_eq!(slashed.as_ref(), "scope/a/0000000000000000/");
+    trailing_slash.result.objects.push(meta(slashed));
+
+    let cases: Vec<(PaginatedListResult, usize, Option<&ListCursor>, &str)> = vec![
+        // The same child again, with a slash at its end.
+        (trailing_slash, 2, None, "ends with a slash"),
+        // Common prefixes returned despite delimiter = None.
+        (
+            page(&[], &["scope/a/sub"], None),
+            2,
+            None,
+            "common prefixes",
+        ),
+        // More keys than requested max_keys at limit 1, 2, and 1000.
+        (page(&[k0, k1], &[], None), 1, None, "max_keys"),
+        (page(&[k0, k1, k2], &[], None), 2, None, "max_keys"),
+        (page(&over_max_refs, &[], None), 1000, None, "max_keys"),
+        // Unrelated prefix and sibling prefix leakage.
+        (
+            page(&["scope/other/0000000000000000"], &[], None),
+            2,
+            None,
+            "outside",
+        ),
+        (
+            page(&["scope/a-sibling/0000000000000000"], &[], None),
+            2,
+            None,
+            "outside",
+        ),
+        // Key equal to the prefix itself, and nested child below the prefix.
+        (page(&["scope/a"], &[], None), 2, None, "equals"),
+        (
+            page(&["scope/a/sub/0000000000000000"], &[], None),
+            2,
+            None,
+            "nested",
+        ),
+        // Out-of-order keys within one page, including 3 keys whose last two are swapped.
+        (page(&[k2, k1], &[], None), 2, None, "order"),
+        (page(&[k0, k2, k1], &[], None), 3, None, "order"),
+        // Duplicate key within one page, and cross-page duplicate or regression at cursor.
+        (page(&[k1, k1], &[], None), 2, None, "order"),
+        (page(&[k1], &[], None), 2, Some(&resume_cursor), "order"),
+        (page(&[k0], &[], None), 2, Some(&resume_cursor), "order"),
+        // Empty, repeated, and empty-truncated continuation tokens.
+        (page(&[k0], &[], Some("")), 2, None, "empty continuation"),
+        (
+            page(&[k2], &[], Some("p2")),
+            2,
+            Some(&resume_cursor),
+            "repeated",
+        ),
+        (page(&[], &[], Some("p2")), 2, None, "empty truncated"),
+        (
+            page(&[], &[], Some("p3")),
+            2,
+            Some(&resume_cursor),
+            "empty truncated",
+        ),
+    ];
+
+    for (resp, limit, cursor, expected_reason) in cases {
+        let store = ScriptedListStore::new(vec![Ok(resp)]);
+        assert_refused(
+            list_prefix_page(&store, &prefix, limit, cursor).await,
+            expected_reason,
+        );
+    }
+}
+
+#[tokio::test]
+async fn list_prefix_page_propagates_store_errors_and_formats_safely() {
+    fn assert_error_bounds<T: std::error::Error + Send + Sync + 'static>() {}
+
+    let prefix = StorePath::from("scope/a");
+    let err_store = ScriptedListStore::new(vec![Err(object_store::Error::Generic {
+        store: "fixture",
+        source: "https://secret.example/token".into(),
+    })]);
+    let err = list_prefix_page(&err_store, &prefix, 2, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ListPageError::Store(_)));
+    assert!(err.source().is_some());
+    let rendered = err.to_string();
+    assert!(!rendered.contains("secret.example"));
+    assert!(!rendered.ends_with('.'));
+    assert!(format!("{err:?}").contains("secret.example"));
+    assert!(ListPageError::Invalid("bad").source().is_none());
+    assert!(ListPageError::Refused("bad").source().is_none());
+
+    assert_error_bounds::<ListPageError>();
+    for msg in [
+        ListPageError::Invalid("prefix must be nonempty").to_string(),
+        ListPageError::Refused("keys out of lexical order").to_string(),
+    ] {
+        assert!(!msg.ends_with('.'));
+        assert!(msg.chars().next().is_some_and(char::is_lowercase));
+    }
+}
+
+/// In-process HTTP service serving scripted raw S3 `ListObjectsV2` XML pages.
+#[derive(Debug, Clone)]
+struct XmlListService {
+    queries: Arc<Mutex<Vec<BTreeMap<String, String>>>>,
+    bodies: Arc<Mutex<VecDeque<String>>>,
+}
+
+impl XmlListService {
+    /// Creates an XML fixture that returns `bodies` in FIFO order and records query pairs.
+    fn new(bodies: Vec<String>) -> Self {
+        Self {
+            queries: Arc::new(Mutex::new(Vec::new())),
+            bodies: Arc::new(Mutex::new(bodies.into())),
+        }
+    }
+
+    /// Builds an `AmazonS3` client with retries disabled wired to this fixture.
+    fn client(&self) -> AmazonS3 {
+        AmazonS3Builder::new()
+            .with_http_connector(self.clone())
+            .with_bucket_name("scratch")
+            .with_skip_signature(true)
+            .with_retry(RetryConfig {
+                max_retries: 0,
+                ..Default::default()
+            })
+            .build()
+            .unwrap()
+    }
+}
+
+/// Builds an `AmazonS3` client backed by one or more scripted XML list responses.
+fn xml_s3_client(bodies: Vec<String>) -> AmazonS3 {
+    XmlListService::new(bodies).client()
+}
+
+impl HttpConnector for XmlListService {
+    fn connect(&self, _: &ClientOptions) -> object_store::Result<HttpClient> {
+        Ok(HttpClient::new(self.clone()))
+    }
+}
+
+impl HttpService for XmlListService {
+    fn call<'a, 'f>(
+        &'a self,
+        request: HttpRequest,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<HttpResponse, HttpError>> + Send + 'f>>
+    where
+        'a: 'f,
+        Self: 'f,
+    {
+        assert_eq!(request.method(), reqwest::Method::GET);
+        let url = reqwest::Url::parse(&request.uri().to_string()).unwrap();
+        let pairs: BTreeMap<String, String> = url
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        self.queries.lock().unwrap().push(pairs);
+        let body = self
+            .bodies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("unexpected XML list request");
+        let response = HttpResponse::new(body.into_bytes().into());
+        Box::pin(std::future::ready(Ok(response)))
+    }
+}
+
+/// Renders one raw S3 `<ListBucketResult>` XML document without normalizing keys.
+fn s3_list_xml(
+    keys: &[&str],
+    common_prefixes: &[&str],
+    is_truncated: bool,
+    next_token: Option<&str>,
+) -> String {
+    let mut xml = format!("<ListBucketResult><IsTruncated>{is_truncated}</IsTruncated>");
+    for key in keys {
+        write!(
+            xml,
+            "<Contents><Key>{key}</Key><Size>1</Size>\
+             <LastModified>2026-01-01T00:00:00Z</LastModified><ETag>\"e\"</ETag></Contents>"
+        )
+        .unwrap();
+    }
+    for prefix in common_prefixes {
+        write!(
+            xml,
+            "<CommonPrefixes><Prefix>{prefix}</Prefix></CommonPrefixes>"
+        )
+        .unwrap();
+    }
+    if let Some(token) = next_token {
+        write!(
+            xml,
+            "<NextContinuationToken>{token}</NextContinuationToken>"
+        )
+        .unwrap();
+    }
+    xml.push_str("</ListBucketResult>");
+    xml
+}
+
+/// Lists one page from a single scripted XML response and asserts a refusal reason.
+async fn assert_xml_list_refused(prefix: &StorePath, xml: String, expected_reason: &str) {
+    let s3 = xml_s3_client(vec![xml]);
+    assert_refused(
+        list_prefix_page(&s3, prefix, 2, None).await,
+        expected_reason,
+    );
+}
+
+#[tokio::test]
+async fn list_prefix_page_verifies_s3_v2_queries_and_xml_faults() {
+    let prefix = StorePath::from("scope/a");
+    let service = XmlListService::new(vec![
+        s3_list_xml(
+            &["scope/a/0000000000000000", "scope/a/0000000000000001"],
+            &[],
+            true,
+            Some("tok-1"),
+        ),
+        s3_list_xml(&["scope/a/0000000000000002"], &[], false, None),
+        s3_list_xml(&["scope/a/fffffffffffffffd"], &[], true, Some("tok-more")),
+    ]);
+    let s3 = service.client();
+
+    let first = list_prefix_page(&s3, &prefix, 2, None).await.unwrap();
+    assert_eq!(first.objects().len(), 2);
+    let cursor = first.next_cursor().unwrap();
+    let second = list_prefix_page(&s3, &prefix, 2, Some(cursor))
+        .await
+        .unwrap();
+    assert_eq!(second.objects().len(), 1);
+    assert_eq!(second.next_cursor(), None);
+
+    let single = list_prefix_page(&s3, &prefix, 1, None).await.unwrap();
+    assert_eq!(single.objects().len(), 1);
+    assert_eq!(
+        single.objects()[0].location,
+        StorePath::from("scope/a/fffffffffffffffd")
+    );
+    assert!(single.next_cursor().is_some());
+
+    {
+        let queries = service.queries.lock().unwrap();
+        assert_eq!(queries.len(), 3);
+        for query in queries.iter() {
+            assert_eq!(query.get("list-type").map(String::as_str), Some("2"));
+            assert_eq!(query.get("prefix").map(String::as_str), Some("scope/a/"));
+            assert!(!query.contains_key("delimiter"));
+            assert!(!query.contains_key("start-after"));
+        }
+        assert_eq!(queries[0].get("max-keys").map(String::as_str), Some("2"));
+        assert!(!queries[0].contains_key("continuation-token"));
+        assert_eq!(queries[1].get("max-keys").map(String::as_str), Some("2"));
+        assert_eq!(
+            queries[1].get("continuation-token").map(String::as_str),
+            Some("tok-1")
+        );
+        assert_eq!(queries[2].get("max-keys").map(String::as_str), Some("1"));
+        assert!(!queries[2].contains_key("continuation-token"));
+    }
+
+    // Raw XML with CommonPrefixes or an empty NextContinuationToken tag is refused.
+    assert_xml_list_refused(
+        &prefix,
+        s3_list_xml(&[], &["scope/a/sub/"], false, None),
+        "common prefixes",
+    )
+    .await;
+    assert_xml_list_refused(
+        &prefix,
+        s3_list_xml(&["scope/a/0000000000000000"], &[], true, Some("")),
+        "empty continuation",
+    )
+    .await;
+
+    // Malformed XML paths (relative segments or empty segments) fail decoding as Store errors.
+    for malformed in ["scope/a/../escape", "scope/a//double"] {
+        let bad_s3 = xml_s3_client(vec![s3_list_xml(&[malformed], &[], false, None)]);
+        assert!(
+            matches!(
+                list_prefix_page(&bad_s3, &prefix, 2, None).await,
+                Err(ListPageError::Store(_))
+            ),
+            "expected Store decode error for {malformed:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn raw_s3_xml_decoder_limitations_are_pinned() {
+    let prefix = StorePath::from("scope/a");
+
+    // Limitation 1: object_store 0.14.1 discards IsTruncated when NextContinuationToken is absent,
+    // so both non-empty and empty truncated responses decode with next_cursor == None.
+    let truncated_no_token = xml_s3_client(vec![
+        s3_list_xml(&["scope/a/ffffffffffffffff"], &[], true, None),
+        s3_list_xml(&[], &[], true, None),
+    ]);
+    let non_empty = list_prefix_page(&truncated_no_token, &prefix, 2, None)
+        .await
+        .unwrap();
+    assert_eq!(non_empty.objects().len(), 1);
+    assert_eq!(non_empty.next_cursor(), None);
+
+    let empty = list_prefix_page(&truncated_no_token, &prefix, 2, None)
+        .await
+        .unwrap();
+    assert!(empty.objects().is_empty());
+    assert_eq!(empty.next_cursor(), None);
+
+    // Limitation 2: Path::parse strips a leading or trailing slash while decoding keys, so raw
+    // slash aliases normalize to the canonical StorePath.
+    let slash_aliases = xml_s3_client(vec![
+        s3_list_xml(&["scope/a/ffffffffffffffff/"], &[], false, None),
+        s3_list_xml(&["/scope/a/ffffffffffffffff"], &[], false, None),
+    ]);
+    for _ in 0..2 {
+        let normalized = list_prefix_page(&slash_aliases, &prefix, 2, None)
+            .await
+            .unwrap();
+        assert_eq!(normalized.objects().len(), 1);
+        assert_eq!(
+            normalized.objects()[0].location,
+            StorePath::from("scope/a/ffffffffffffffff")
+        );
+    }
+
+    // When both canonical and trailing-slash aliases appear on one page, normalization makes them
+    // equal and strict lexical ordering refuses the duplicate.
+    assert_xml_list_refused(
+        &prefix,
+        s3_list_xml(
+            &["scope/a/ffffffffffffffff", "scope/a/ffffffffffffffff/"],
+            &[],
+            false,
+            None,
+        ),
+        "order",
+    )
+    .await;
 }
