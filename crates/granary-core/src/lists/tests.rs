@@ -12,6 +12,15 @@ pub(super) const LEAF: &[u8] =
 pub(super) const FULL_LEAF: &[u8] =
     include_bytes!("../../fuzz/corpus/ordered_blocks_decode/sixteen-name-leaf");
 
+/// Checks that the shared count diagnostic covers rows and parts.
+#[test]
+fn row_count_error_message_mentions_rows_and_parts() {
+    assert_eq!(
+        super::ListEncodeError::RowCount.to_string(),
+        "invalid list row or part count"
+    );
+}
+
 std::thread_local! {
     /// Whether a bounded field was copied on this thread.
     pub(super) static COPIED_FIELD_BYTES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };

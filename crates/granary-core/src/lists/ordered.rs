@@ -380,7 +380,14 @@ pub(super) fn sort_rows<T, K: Ord>(
     }
     let mut rows = Vec::new();
     for row in input {
-        rows.try_reserve(1)
+        let additional = 1;
+        #[cfg(test)]
+        let additional = if tests::FAIL_SORT_ROW_RESERVATION.replace(false) {
+            usize::MAX
+        } else {
+            additional
+        };
+        rows.try_reserve(additional)
             .map_err(|_| ListEncodeError::OrderedBlockAllocationFailed)?;
         rows.push(row);
     }

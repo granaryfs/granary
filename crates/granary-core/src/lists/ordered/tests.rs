@@ -2,9 +2,37 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use crate::lists::dependency::{FactRow, PackageFacts};
 use crate::lists::tests::{
     FAIL_FIELD_RESERVATION, FAIL_RECORD_RESERVATION, FULL_LEAF, LEAF, block, child_rows,
 };
+use std::cell::Cell;
+use std::convert::Infallible;
+
+std::thread_local! {
+    /// Requests `usize::MAX` additional slots at the next sort buffer reservation on this thread.
+    pub(super) static FAIL_SORT_ROW_RESERVATION: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Exercises the sort buffer reservation with one valid fact before any block is delivered.
+#[test]
+fn sort_rows_reservation_failure_reaches_builder_without_delivering_blocks() {
+    let fact = FactRow::new("k".into(), vec![]).unwrap();
+    let mut sink_calls = 0;
+    FAIL_SORT_ROW_RESERVATION.set(true);
+    let result = PackageFacts::build([fact], |_, _| {
+        sink_calls += 1;
+        Ok::<_, Infallible>(())
+    });
+    FAIL_SORT_ROW_RESERVATION.set(false);
+    assert_eq!(
+        result,
+        Err(ListBuildError::Value(
+            ListEncodeError::OrderedBlockAllocationFailed
+        ))
+    );
+    assert_eq!(sink_calls, 0);
+}
 
 #[test]
 fn ordered_block_name_reservation_reports_ordered_block_error() {
