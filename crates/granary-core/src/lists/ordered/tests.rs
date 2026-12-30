@@ -130,3 +130,13 @@ fn ordered_block_encoder_rejects_component_count_overflow() {
     };
     assert_eq!(inner.encode(), Err(ListEncodeError::PathCountOverflow));
 }
+
+/// The first root fits inline before any deferred siblings need storage.
+#[test]
+fn ordered_walk_starts_without_allocating() {
+    let walk = OrderedWalk::<Name>::new(OrderedList {
+        row_count: 1,
+        root: Some(GrainId::of(LEAF)),
+    });
+    assert_eq!(walk.pending.capacity(), 0);
+}

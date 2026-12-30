@@ -16,6 +16,8 @@ pub mod read;
 pub mod rules;
 pub mod validate;
 
+pub use ordered::RecordValue;
+
 #[cfg(test)]
 mod tests;
 
@@ -126,6 +128,7 @@ pub enum ListDecodeError {
     AllocationFailed,
     FolderAllocationFailed,
     OrderedBlockAllocationFailed,
+    OrderedValueAllocationFailed,
 }
 
 impl fmt::Display for ListDecodeError {
@@ -153,6 +156,7 @@ impl fmt::Display for ListDecodeError {
             Self::AllocationFailed => "could not reserve space for file part rows",
             Self::FolderAllocationFailed => "could not reserve space for folder part fields",
             Self::OrderedBlockAllocationFailed => "could not reserve space for ordered block rows",
+            Self::OrderedValueAllocationFailed => "could not reserve space for record value bytes",
         })
     }
 }
