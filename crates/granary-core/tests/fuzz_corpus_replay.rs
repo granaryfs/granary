@@ -261,22 +261,20 @@ fn record_decode_seeds_reach_each_decoder() {
     use granary_core::encoding::record::{RecordDecodeError, RecordKind};
     use granary_core::testkit::record_decode_probe;
 
-    let cases: [(&str, &[u8], RecordKind); 3] = [
+    let birth = include_bytes!("../../granary-store/src/crypto/tests/genesis/fixtures/birth.bin");
+    let cases: [(&str, &[u8], RecordKind); 4] = [
         (
             "genesis-slot",
             include_bytes!("../../granary-store/src/crypto/tests/genesis/fixtures/slot.bin"),
             RecordKind::Slot,
         ),
-        (
-            "genesis-birth",
-            include_bytes!("../../granary-store/src/crypto/tests/genesis/fixtures/birth.bin"),
-            RecordKind::Birth,
-        ),
+        ("genesis-birth", birth, RecordKind::Birth),
         (
             "genesis-cover",
             include_bytes!("../../granary-store/src/crypto/tests/genesis/fixtures/cover.bin"),
             RecordKind::Cover,
         ),
+        ("genesis-authority", &birth[474..571], RecordKind::Birth),
     ];
     let dir = fuzz_dir().join("corpus/record_decode");
     let accepted = cases.map(|(name, _, _)| {
@@ -298,6 +296,12 @@ fn record_decode_seeds_reach_each_decoder() {
             seed[1 + 77] ^= 1; // Change the slot-zero nonce while keeping the envelope valid.
             DecodeError::Invalid {
                 what: "slot zero nonce",
+            }
+            .into()
+        } else if selector == 3 {
+            seed.pop();
+            DecodeError::Invalid {
+                what: "authority key count",
             }
             .into()
         } else {

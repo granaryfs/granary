@@ -483,7 +483,9 @@ pub const RECORD_DECODE_MAX_BYTES: usize = crate::encoding::record::COVER_MAX_BY
 ///
 /// Selector 0 decodes a control slot and re-encodes it on success. Selectors 1
 /// and 2 open a birth or cover envelope, respectively, then check its signed
-/// trailer if the envelope opens. Returns `None` for empty or unknown selectors.
+/// trailer if the envelope opens. Selector 3 decodes a standalone birth
+/// authority field and reports its enclosing kind. Returns `None` for empty or
+/// unknown selectors.
 ///
 /// # Errors
 /// Returns the selected reader's error or allocation failure during slot re-encoding.
@@ -493,8 +495,9 @@ pub const RECORD_DECODE_MAX_BYTES: usize = crate::encoding::record::COVER_MAX_BY
 /// allocation failure or produces different bytes.
 #[must_use]
 pub fn record_decode_probe(data: &[u8]) -> Option<Result<RecordKind, RecordDecodeError>> {
+    use crate::encoding::Cursor;
     use crate::encoding::control_slot::ControlSlot;
-    use crate::encoding::record::{BIRTH_MAX_BYTES, COVER_MAX_BYTES};
+    use crate::encoding::record::{AuthoritySet, BIRTH_MAX_BYTES, COVER_MAX_BYTES};
 
     let (&selector, bytes) = data.split_first()?;
     Some(match selector {
@@ -509,6 +512,12 @@ pub fn record_decode_probe(data: &[u8]) -> Option<Result<RecordKind, RecordDecod
         }),
         1 => signed_record_decode_probe(bytes, RecordKind::Birth, BIRTH_MAX_BYTES),
         2 => signed_record_decode_probe(bytes, RecordKind::Cover, COVER_MAX_BYTES),
+        3 => {
+            let mut cursor = Cursor::new(bytes);
+            AuthoritySet::take(&mut cursor)
+                .and_then(|_| cursor.finish().map_err(Into::into))
+                .map(|()| RecordKind::Birth)
+        }
         _ => return None,
     })
 }

@@ -1,12 +1,17 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
-use super::{KEY_ID_LEN, PUBLIC_KEY_LEN, RFC_TEST_1_SEED, SigningKey, hex, key_id, verify};
+use super::{RFC_TEST_1_SEED, SigningKey, hex, key_id};
+use crate::crypto::record::{
+    RecordVerifyError, SignerRole, VerifiedAuthorityKey, VerifiedAuthoritySet,
+    verify_authority_key, verify_authority_set, verify_signatures,
+};
+use crate::crypto::{KEY_ID_LEN, PUBLIC_KEY_LEN};
 use granary_core::encoding::control_slot::{ControlSlot, SLOT_MAX_BYTES, SlotPredecessor};
 use granary_core::encoding::{self, Cursor, DecodeError, record::*};
-use granary_core::enrollment::PrincipalId;
+use granary_core::enrollment::{PRINCIPAL_ID_LEN, PrincipalId};
 use granary_core::hash::{GRAIN_ID_BINARY_LEN, GrainId};
 use granary_core::root::{VOLUME_NAME_MAX, VolumeName};
 
@@ -43,6 +48,7 @@ fn genesis_matches_golden_bytes() {
     );
 }
 
+/// Refuses mismatched birth or recovery pins, inconsistent copies, and foreign slots.
 #[test]
 fn genesis_rejects_wrong_birth_and_cover() {
     let (pins, key) = fixture_pins();
@@ -58,7 +64,11 @@ fn genesis_rejects_wrong_birth_and_cover() {
     other.birth = hash_record(GOLDEN_SLOT, SLOT_MAX_BYTES).unwrap();
     assert_eq!(verify_genesis(&fixture, &other), Err(GenesisError::Pin));
     other = pins.clone();
-    other.recovery.keys[0].public[0] ^= 1;
+    let alternate = witness();
+    let changed =
+        VerifiedAuthorityKey::from_established(OFFLINE, alternate.key_id, alternate.public)
+            .unwrap();
+    other.recovery = VerifiedAuthoritySet::from_established(1, vec![changed]).unwrap();
     assert_eq!(
         verify_genesis(&fixture, &other),
         Err(GenesisError::Authority)
@@ -101,6 +111,7 @@ fn genesis_rejects_wrong_birth_and_cover() {
     );
 }
 
+/// Checks threshold counts, signer bindings, and invalid birth and cover signatures.
 #[test]
 fn genesis_rejects_wrong_signers() {
     let (pins, key) = fixture_pins();
@@ -128,77 +139,54 @@ fn genesis_rejects_wrong_signers() {
     );
 
     let second = SigningKey::from_seed(&[0x41; 32]).unwrap();
-    let signer = AuthorityKey {
-        principal: OFFLINE,
-        public: *key.public_key(),
+    let two_keys = |threshold, principal| {
+        let mut signers = [(OFFLINE, &key), (principal, &second)];
+        signers.sort_by_key(|(_, key)| key.key_id());
+        let keys = signers
+            .into_iter()
+            .map(|(principal, key)| {
+                VerifiedAuthorityKey::from_established(principal, key.key_id(), *key.public_key())
+                    .unwrap()
+            })
+            .collect();
+        VerifiedAuthoritySet::from_established(threshold, keys).unwrap()
     };
-    let other = AuthorityKey {
-        principal: WITNESS,
-        public: *second.public_key(),
-    };
-    let two = AuthoritySet {
-        threshold: 2,
-        keys: vec![signer, other],
-    };
-    let verify = |signers: &[(_, &SigningKey)]| {
+    let two = two_keys(2, WITNESS);
+    let verify = |authority: &VerifiedAuthoritySet, signers: &[(_, &SigningKey)]| {
         let bytes = push_signed(RecordKind::Cover, cover.body(), signers);
         let envelope = ControlCover::open_envelope(&bytes).unwrap();
-        verify_signers(&open_signed_record(envelope).unwrap(), &two)
+        verify_signers(&open_signed_record(envelope).unwrap(), authority)
     };
-    assert_eq!(verify(&[(OFFLINE, &key), (WITNESS, &second)]), Ok(()));
-    assert_eq!(verify(&[(OFFLINE, &key)]), Err(GenesisError::Authority));
+    let both = [(OFFLINE, &key), (WITNESS, &second)];
+    assert_eq!(verify(&two, &both), Ok(()));
     assert_eq!(
-        verify(&[(OFFLINE, &key), (OFFLINE, &second)]),
+        verify(&two, &[(OFFLINE, &key)]),
         Err(GenesisError::Authority)
     );
     assert_eq!(
-        verify(&[(OFFLINE, &key), (WITNESS, &key)]),
+        verify(&two, &[(OFFLINE, &key), (OFFLINE, &second)]),
         Err(GenesisError::Authority)
     );
     assert_eq!(
-        verify(&[(OFFLINE, &key), (PUBLISHER, &second)]),
+        verify(&two, &[(OFFLINE, &key), (WITNESS, &key)]),
         Err(GenesisError::Authority)
     );
-    // Give both descriptors an exact authority entry so uniqueness alone
-    // decides these cases.
-    for (signers, keys) in [
-        (
-            [(OFFLINE, &key), (OFFLINE, &second)],
-            vec![
-                signer,
-                AuthorityKey {
-                    principal: OFFLINE,
-                    ..other
-                },
-            ],
+    assert_eq!(
+        verify(&two, &[(OFFLINE, &key), (PUBLISHER, &second)]),
+        Err(GenesisError::Authority)
+    );
+    let one = two_keys(1, WITNESS);
+    assert_eq!(verify(&one, &[(OFFLINE, &key)]), Ok(()));
+    assert_eq!(verify(&one, &both), Err(GenesisError::Authority));
+    assert_eq!(
+        verify(
+            &two_keys(2, OFFLINE),
+            &[(OFFLINE, &key), (OFFLINE, &second)]
         ),
-        (
-            [(OFFLINE, &key), (WITNESS, &key)],
-            vec![
-                signer,
-                AuthorityKey {
-                    principal: WITNESS,
-                    ..signer
-                },
-            ],
-        ),
-    ] {
-        let bytes = push_signed(RecordKind::Cover, cover.body(), &signers);
-        let envelope = ControlCover::open_envelope(&bytes).unwrap();
-        assert_eq!(
-            verify_signers(
-                &open_signed_record(envelope).unwrap(),
-                &AuthoritySet { threshold: 2, keys }
-            ),
-            Err(GenesisError::Authority)
-        );
-    }
+        Ok(())
+    );
 
-    let mut damaged = push_signed(
-        RecordKind::Cover,
-        cover.body(),
-        &[(OFFLINE, &key), (WITNESS, &second)],
-    );
+    let mut damaged = push_signed(RecordKind::Cover, cover.body(), &both);
     *damaged.last_mut().unwrap() ^= 1;
     let envelope = ControlCover::open_envelope(&damaged).unwrap();
     assert_eq!(
@@ -214,6 +202,18 @@ fn genesis_checks_cover_signature_before_position() {
     for cover in &mut fixture.covers {
         cover[19 + 56] = 1; // Cover number in the signed body.
     }
+    assert_eq!(
+        verify_genesis(&fixture, &pins),
+        Err(GenesisError::Signature)
+    );
+}
+
+/// Refuses a bad signature before checking the signed birth's label.
+#[test]
+fn genesis_checks_birth_signature_before_body() {
+    let (pins, _) = fixture_pins();
+    let mut fixture = Genesis::from_golden();
+    fixture.birth[19 + 8] = b'm'; // The label begins after its length.
     assert_eq!(
         verify_genesis(&fixture, &pins),
         Err(GenesisError::Signature)
@@ -678,8 +678,7 @@ fn verify_signed_birth_body(
 ) -> Result<(), GenesisError> {
     let bytes = push_signed(RecordKind::Birth, body, &[(OFFLINE, key)]);
     let birth = open_record_envelope(&bytes, RecordKind::Birth, 3, 1, BIRTH_MAX_BYTES).unwrap();
-    verify_signers(&open_signed_record(birth).unwrap(), &pins.offline).unwrap();
-    Birth::verify(birth.body(), pins, children)
+    Birth::verify(birth, pins, children)
 }
 
 #[test]
@@ -745,15 +744,17 @@ fn signed_birth_checks_grant_block_and_rows() {
         ),
         ("zero-row block", scope, vec![], GenesisError::Block),
     ];
-    for (name, offset, value) in [
-        ("offline role", 26, 1),
-        ("recovery role", 26, 2),
-        ("landing role", 26, 4),
-        ("path scope", 108, 1),
+    for (name, offset, value, error) in [
+        ("offline role", 26, 1, GenesisError::Grant),
+        ("recovery role", 26, 2, GenesisError::Grant),
+        ("landing role", 26, 4, GenesisError::Grant),
+        ("publisher principal", 27, 0x12, GenesisError::Grant),
+        ("publisher key id", 44, 0xff, GenesisError::Authority),
+        ("path scope", 108, 1, GenesisError::Grant),
     ] {
         let mut row = grant.clone();
         row[19 + offset] = value;
-        cases.push((name, scope, vec![row], GenesisError::Grant));
+        cases.push((name, scope, vec![row], error));
     }
     for (name, block_scope, rows, error) in cases {
         let hash = OrderedBlock::put(
@@ -774,31 +775,46 @@ fn signed_birth_checks_grant_block_and_rows() {
     }
 }
 
+/// Checks authority fields and requires the initial settings to be ordered and unique.
 #[test]
 fn signed_birth_checks_authority_and_setting_order() {
     let (pins, key) = fixture_pins();
     let mut children = Genesis::from_golden().children;
     let birth =
         open_record_envelope(GOLDEN_BIRTH, RecordKind::Birth, 3, 1, BIRTH_MAX_BYTES).unwrap();
-    let mut descending = [pins.offline.keys[0], witness()];
-    descending.sort_by_key(|member| std::cmp::Reverse(key_id(&member.public)));
-    for (name, keys) in [
-        ("descending keys", descending),
-        ("duplicate key", [pins.offline.keys[0]; 2]),
-    ] {
-        let mut changed = pins.clone();
-        changed.offline.keys = keys.to_vec();
-        changed.recovery = changed.offline.clone();
-        let mut authority = Vec::new();
-        changed.offline.push(&mut authority);
-        let mut body = birth.body().to_vec();
-        body.splice(455..552, authority);
+    for end in [455, 463] {
         assert_eq!(
-            verify_signed_birth_body(&body, &changed, &key, &children),
-            Err(GenesisError::Authority),
-            "{name}"
+            verify_signed_birth_body(&birth.body()[..end], &pins, &key, &children),
+            Err(GenesisError::Encoding)
         );
     }
+    let mut body = birth.body().to_vec();
+    body[463..471].copy_from_slice(&1024u64.to_be_bytes()); // Offline key count.
+    assert_eq!(
+        verify_signed_birth_body(&body, &pins, &key, &children),
+        Err(GenesisError::Length)
+    );
+
+    let mut witness_bytes = Vec::new();
+    push_authority_key(&mut witness_bytes, &witness());
+    let start = birth
+        .body()
+        .windows(witness_bytes.len())
+        .position(|bytes| bytes == witness_bytes)
+        .unwrap();
+    let mut body = birth.body().to_vec();
+    body[start..start + PRINCIPAL_ID_LEN].copy_from_slice(PUBLISHER.as_bytes());
+    assert_eq!(
+        verify_signed_birth_body(&body, &pins, &key, &children),
+        Err(GenesisError::Birth)
+    );
+
+    body[start..start + PRINCIPAL_ID_LEN].copy_from_slice(WITNESS.as_bytes());
+    body[start + 17] ^= 1; // First byte of the witness key ID.
+    assert_eq!(
+        verify_signed_birth_body(&body, &pins, &key, &children),
+        Err(GenesisError::Authority)
+    );
 
     let scope = nonce_scope(NONCE);
     let ordered: Vec<_> = initial_settings()
@@ -840,30 +856,151 @@ fn authority_set_verifies_33_and_129_signers() {
             .iter()
             .map(|(principal, key)| AuthorityKey {
                 principal: *principal,
+                key_id: key.key_id(),
                 public: *key.public_key(),
             })
             .collect();
-        keys.sort_by_key(|key| key_id(&key.public));
-        let set = AuthoritySet { threshold, keys };
+        keys.sort_by_key(|key| key.key_id);
         let mut bytes = Vec::new();
-        set.push(&mut bytes);
+        push_authority_set(&mut bytes, threshold, &keys);
         let mut cursor = Cursor::new(&bytes);
         let decoded = AuthoritySet::take(&mut cursor).unwrap();
         cursor.finish().unwrap();
-        assert_eq!(decoded, set);
+        assert_eq!(decoded.threshold(), threshold);
+        assert_eq!(decoded.keys(), keys);
 
         let cover = push_signed(RecordKind::Cover, body, signers);
         let envelope = ControlCover::open_envelope(&cover).unwrap();
         let signed = open_signed_record(envelope).unwrap();
         assert_eq!(signed.descriptors().len(), threshold);
-        assert_eq!(verify_signers(&signed, &decoded), Ok(()));
+        let pins = keys
+            .iter()
+            .map(|key| {
+                VerifiedAuthorityKey::from_established(key.principal, key.key_id, key.public)
+                    .unwrap()
+            })
+            .collect();
+        let pinned = VerifiedAuthoritySet::from_established(threshold, pins).unwrap();
+        assert_eq!(verify_authority_set(&decoded, &pinned), Ok(()));
+        assert_eq!(verify_signers(&signed, &pinned), Ok(()));
 
         bytes[8..16].copy_from_slice(&u64::MAX.to_be_bytes());
         assert_eq!(
             AuthoritySet::take(&mut Cursor::new(&bytes)),
-            Err(GenesisError::Length)
+            Err(DecodeError::Invalid {
+                what: "authority key count"
+            }
+            .into())
         );
     }
+}
+
+#[test]
+fn declared_authority_id_must_match_raw_key() {
+    let (pins, _) = fixture_pins();
+    let mut authority = GOLDEN_BIRTH[474..571].to_vec();
+    authority[33] ^= 1; // First declared ID byte, leaving the raw key untouched.
+    let decoded = AuthoritySet::take(&mut Cursor::new(&authority)).unwrap();
+    assert_eq!(
+        verify_authority_set(&decoded, &pins.offline).unwrap_err(),
+        RecordVerifyError::KeyId
+    );
+    let offline = pins.offline.as_authority_set();
+    let member = &offline.keys()[0];
+    let changed =
+        VerifiedAuthorityKey::from_established(WITNESS, member.key_id, member.public).unwrap();
+    let other = VerifiedAuthoritySet::from_established(1, vec![changed]).unwrap();
+    assert_eq!(
+        verify_authority_set(offline, &other).unwrap_err(),
+        RecordVerifyError::AuthorityPin
+    );
+}
+
+#[test]
+fn record_authority_refuses_zero_public_key() {
+    let (pins, _) = fixture_pins();
+    let public = [0; 32];
+    let zero = AuthorityKey {
+        principal: WITNESS,
+        key_id: key_id(&public),
+        public,
+    };
+    let mut keys = vec![pins.offline.as_authority_set().keys()[0], zero];
+    keys.sort_by_key(|key| key.key_id);
+    let mut bytes = Vec::new();
+    push_authority_set(&mut bytes, 1, &keys);
+    let declared = AuthoritySet::take(&mut Cursor::new(&bytes)).unwrap();
+    assert_eq!(
+        verify_authority_set(&declared, &pins.offline).unwrap_err(),
+        RecordVerifyError::ZeroKey
+    );
+    assert_eq!(
+        VerifiedAuthorityKey::from_established(zero.principal, zero.key_id, zero.public)
+            .unwrap_err(),
+        RecordVerifyError::ZeroKey
+    );
+}
+
+/// Checks single-key declarations and binds the head signature to its role, grant, and principal.
+#[test]
+fn head_signature_requires_exact_role_grant_and_principal() {
+    let (pins, key) = fixture_pins();
+    let member = &pins.offline.as_authority_set().keys()[0];
+    let pinned =
+        VerifiedAuthorityKey::from_established(OFFLINE, member.key_id, member.public).unwrap();
+    assert_eq!(verify_authority_key(member, &pinned), Ok(()));
+    let mut false_id = *member;
+    false_id.key_id[0] ^= 1;
+    assert_eq!(
+        verify_authority_key(&false_id, &pinned),
+        Err(RecordVerifyError::KeyId)
+    );
+    let grant = b"\0\0\0\0\0\0\0\0\x01";
+    let other_grant = b"\0\0\0\0\0\0\0\0\x02";
+    let body = ControlCover::open_envelope(GOLDEN_COVER).unwrap().body();
+    let bytes = push_signed_with_role(RecordKind::Cover, body, &[(OFFLINE, &key)], 6, Some(grant));
+    let signed = open_signed_record(ControlCover::open_envelope(&bytes).unwrap()).unwrap();
+    let role = |purpose, key, grant_id| SignerRole::Single {
+        purpose,
+        key,
+        grant_id,
+    };
+    assert!(verify_signatures(&signed, role(6, &pinned, Some(grant))).is_ok());
+    assert_eq!(
+        verify_signatures(&signed, role(1, &pinned, Some(grant))).unwrap_err(),
+        RecordVerifyError::Purpose
+    );
+    assert_eq!(
+        verify_signatures(&signed, role(6, &pinned, Some(other_grant))).unwrap_err(),
+        RecordVerifyError::Grant
+    );
+    let conflicting = AuthorityKey {
+        principal: WITNESS,
+        ..*member
+    };
+    assert_eq!(
+        verify_authority_key(&conflicting, &pinned).unwrap_err(),
+        RecordVerifyError::AuthorityKeyPin
+    );
+    let other =
+        VerifiedAuthorityKey::from_established(WITNESS, member.key_id, member.public).unwrap();
+    assert_eq!(
+        verify_signatures(&signed, role(6, &other, Some(grant))).unwrap_err(),
+        RecordVerifyError::Principal
+    );
+}
+
+#[test]
+fn signature_binds_the_received_envelope() {
+    let (pins, _) = fixture_pins();
+    // Birth and cover are both signed kinds using the same offline purpose.
+    let mut rewrapped = GOLDEN_BIRTH.to_vec();
+    rewrapped[8] = 0x45;
+    let signed = open_signed_record(ControlCover::open_envelope(&rewrapped).unwrap()).unwrap();
+    assert_eq!(
+        verify_signers(&signed, &pins.offline),
+        Err(GenesisError::Signature)
+    );
 }
 
 // The independent genesis fixture pins the signed record caps.
@@ -874,26 +1011,14 @@ const OFFLINE: PrincipalId = PrincipalId::from_bytes([0x11; 16]);
 const WITNESS: PrincipalId = PrincipalId::from_bytes([0x12; 16]);
 const PUBLISHER: PrincipalId = PrincipalId::from_bytes([0x13; 16]);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct AuthorityKey {
-    principal: PrincipalId,
-    public: [u8; PUBLIC_KEY_LEN],
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct AuthoritySet {
-    threshold: usize,
-    keys: Vec<AuthorityKey>,
-}
-
 #[derive(Clone)]
 struct GenesisPins {
     birth: GrainId,
     instance: [u8; 16],
     incarnation: [u8; 16],
     route: [&'static [u8]; 8],
-    offline: AuthoritySet,
-    recovery: AuthoritySet,
+    offline: VerifiedAuthoritySet,
+    recovery: VerifiedAuthoritySet,
 }
 
 #[derive(Clone)]
@@ -947,16 +1072,13 @@ impl Genesis {
     }
 }
 
-/// Pins trust independently of the genesis input.
+/// Builds pins from the fixed genesis fixture values.
 fn fixture_pins() -> (GenesisPins, SigningKey) {
     let key = SigningKey::from_seed(&RFC_TEST_1_SEED).unwrap();
-    let offline = AuthoritySet {
-        threshold: 1,
-        keys: vec![AuthorityKey {
-            principal: OFFLINE,
-            public: hex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"),
-        }],
-    };
+    let public = hex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a");
+    let offline_key =
+        VerifiedAuthorityKey::from_established(OFFLINE, key_id(&public), public).unwrap();
+    let offline = VerifiedAuthoritySet::from_established(1, vec![offline_key]).unwrap();
     let pins = GenesisPins {
         birth: hash_record(GOLDEN_BIRTH, BIRTH_MAX_BYTES).unwrap(),
         instance: [0x22; 16],
@@ -1051,7 +1173,7 @@ fn build_genesis(pins: &GenesisPins, key: &SigningKey) -> Result<Genesis, Genesi
     })
 }
 
-/// Checks an ordinary genesis against independent pins and the zero-position copies.
+/// Checks an ordinary genesis against the supplied pins and the zero-position copies.
 fn verify_genesis(fixture: &Genesis, pins: &GenesisPins) -> Result<GrainId, GenesisError> {
     require(
         fixture.slots[0] == fixture.slots[1]
@@ -1063,8 +1185,7 @@ fn verify_genesis(fixture: &Genesis, pins: &GenesisPins) -> Result<GrainId, Gene
     )?;
 
     let birth = open_record_envelope(&fixture.birth, RecordKind::Birth, 3, 1, BIRTH_MAX_BYTES)?;
-    verify_signers(&open_signed_record(birth)?, &pins.offline)?;
-    Birth::verify(birth.body(), pins, &fixture.children)?;
+    Birth::verify(birth, pins, &fixture.children)?;
     let birth_hash = hash_record(&fixture.birth, BIRTH_MAX_BYTES)?;
     require(birth_hash == pins.birth, GenesisError::Pin)?;
     let envelope = ControlCover::open_envelope(&fixture.covers[0])?;
@@ -1115,33 +1236,22 @@ fn verify_copy_names(route: &[&[u8]; 8]) -> Result<(), GenesisError> {
     Ok(())
 }
 
-/// Requires exactly the pinned threshold of distinct offline principals and keys.
-fn verify_signers(signed: &SignedRecord<'_>, authority: &AuthoritySet) -> Result<(), GenesisError> {
-    require(
-        signed.descriptors().len() == authority.threshold,
-        GenesisError::Authority,
-    )?;
-    let mut principals = BTreeSet::new();
-    let mut keys = BTreeSet::new();
-    for (descriptor, signature) in signed.descriptors().iter().zip(signed.signatures()) {
-        require(
-            descriptor.purpose == 1
-                && principals.insert(descriptor.principal)
-                && keys.insert(descriptor.key_id),
-            GenesisError::Authority,
-        )?;
-        let member = authority
-            .keys
-            .iter()
-            .find(|member| {
-                member.principal == descriptor.principal
-                    && &key_id(&member.public) == descriptor.key_id
-            })
-            .ok_or(GenesisError::Authority)?;
-        verify(&member.public, signed.signed_prefix(), signature)
-            .map_err(|_| GenesisError::Signature)?;
-    }
-    Ok(())
+/// Checks the offline signatures for the fixture's pinned authority.
+fn verify_signers(
+    signed: &SignedRecord<'_>,
+    authority: &VerifiedAuthoritySet,
+) -> Result<(), GenesisError> {
+    verify_signatures(
+        signed,
+        SignerRole::Threshold {
+            purpose: 1,
+            authority,
+        },
+    )
+    .map_err(|error| match error {
+        RecordVerifyError::Signature => GenesisError::Signature,
+        _ => GenesisError::Authority,
+    })
 }
 
 struct Birth;
@@ -1162,7 +1272,8 @@ impl Birth {
         }
         body.extend_from_slice(&VolumeRules::build(children).to_bytes());
         body.extend_from_slice(&[0, 0]); // Empty folder and absent policy.
-        pins.offline.push(&mut body);
+        let offline = pins.offline.as_authority_set();
+        push_authority_set(&mut body, offline.threshold(), offline.keys());
         body.push(0); // Shared recovery.
         push_u64s(&mut body, [100]);
         body.push(0); // No co-approver.
@@ -1181,7 +1292,7 @@ impl Birth {
         body.extend_from_slice(&PLACE);
         body.extend_from_slice(&RECEIPT_INCARNATION);
         body.extend_from_slice(&ROLLBACK_DOMAIN);
-        witness().push(&mut body);
+        push_authority_key(&mut body, &witness());
         push_value(&mut body, children, RECEIPT_ROUTE)?;
         body.extend_from_slice(&ROUND);
         push_u64s(&mut body, [0]); // No copy IDs.
@@ -1194,9 +1305,14 @@ impl Birth {
         Ok(body)
     }
 
-    /// Checks the body and every referenced ordinary-fixture child.
-    fn verify(bytes: &[u8], pins: &GenesisPins, children: &Children) -> Result<(), GenesisError> {
-        let mut cursor = Cursor::new(bytes);
+    /// Verifies the birth signature before checking the declared authority and other body fields.
+    fn verify(
+        birth: RecordEnvelope<'_>,
+        pins: &GenesisPins,
+        children: &Children,
+    ) -> Result<(), GenesisError> {
+        verify_signers(&open_signed_record(birth)?, &pins.offline)?;
+        let mut cursor = Cursor::new(birth.body());
         let label = VolumeName::from_bytes(take_blob(&mut cursor, VOLUME_NAME_MAX)?)
             .map_err(|_| GenesisError::Birth)?;
         require(label.as_str().as_bytes() == LABEL, GenesisError::Birth)?;
@@ -1214,11 +1330,16 @@ impl Birth {
         }
         VolumeRules::verify(take_ref(&mut cursor)?, children)?;
         require(cursor.take(2)? == [0, 0], GenesisError::Birth)?;
-        let offline = AuthoritySet::take(&mut cursor)?;
-        require(
-            offline == pins.offline && cursor.u8()? == 0 && offline == pins.recovery,
-            GenesisError::Authority,
-        )?;
+        let offline = AuthoritySet::take(&mut cursor).map_err(|error| match error {
+            RecordDecodeError::Decode(DecodeError::Truncated) => GenesisError::Encoding,
+            RecordDecodeError::Decode(DecodeError::Invalid {
+                what: "authority key count",
+            }) => GenesisError::Length,
+            _ => GenesisError::Authority,
+        })?;
+        verify_authority_set(&offline, &pins.offline).map_err(|_| GenesisError::Authority)?;
+        require(cursor.u8()? == 0, GenesisError::Authority)?;
+        verify_authority_set(&offline, &pins.recovery).map_err(|_| GenesisError::Authority)?;
         require(
             cursor.u64()? == 100 && cursor.u8()? == 0,
             GenesisError::Birth,
@@ -1242,10 +1363,10 @@ impl Birth {
                 && cursor.u64()? == 1
                 && take_id(&mut cursor, GenesisError::Birth)? == PLACE
                 && take_id(&mut cursor, GenesisError::Birth)? == RECEIPT_INCARNATION
-                && take_id(&mut cursor, GenesisError::Birth)? == ROLLBACK_DOMAIN
-                && AuthorityKey::take(&mut cursor)? == witness(),
+                && take_id(&mut cursor, GenesisError::Birth)? == ROLLBACK_DOMAIN,
             GenesisError::Birth,
         )?;
+        check_authority_key(&mut cursor, &witness(), GenesisError::Birth)?;
         verify_value(&mut cursor, children, RECEIPT_ROUTE)?;
         require(
             take_id(&mut cursor, GenesisError::Birth)? == ROUND && cursor.u64()? == 0,
@@ -1270,72 +1391,44 @@ impl Birth {
                 && cursor.u64()? == 0,
             GenesisError::Birth,
         )?;
-        Ok(cursor.finish()?)
+        cursor.finish()?;
+        Ok(())
     }
 }
 
-impl AuthorityKey {
-    /// Writes the enrolled principal and algorithm-tagged public key with its digest.
-    fn push(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(self.principal.as_bytes());
-        out.push(1);
-        out.extend_from_slice(&key_id(&self.public));
-        out.extend_from_slice(&self.public);
-    }
-
-    /// Takes a key entry and checks the algorithm and digest against its exact key bytes.
-    fn take(cursor: &mut Cursor<'_>) -> Result<Self, GenesisError> {
-        let principal = PrincipalId::from_bytes(
-            cursor
-                .take(16)?
-                .try_into()
-                .map_err(|_| GenesisError::Length)?,
-        );
-        require(cursor.u8()? == 1, GenesisError::Authority)?;
-        let id = cursor.take(KEY_ID_LEN)?;
-        let public = cursor
-            .take(PUBLIC_KEY_LEN)?
-            .try_into()
-            .map_err(|_| GenesisError::Length)?;
-        require(id == key_id(&public), GenesisError::Authority)?;
-        Ok(Self { principal, public })
-    }
+/// Writes the key fields independently of the decoder for fixture comparisons.
+fn push_authority_key(out: &mut Vec<u8>, key: &AuthorityKey) {
+    out.extend_from_slice(key.principal.as_bytes());
+    out.push(1);
+    out.extend_from_slice(&key.key_id);
+    out.extend_from_slice(&key.public);
 }
 
-impl AuthoritySet {
-    /// Writes the threshold and the supplied keys in their existing order.
-    fn push(&self, out: &mut Vec<u8>) {
-        push_u64s(out, [to_u64(self.threshold), to_u64(self.keys.len())]);
-        for key in &self.keys {
-            key.push(out);
-        }
-    }
+/// Checks the fixture key encoding and then matches its expected binding.
+fn check_authority_key(
+    cursor: &mut Cursor<'_>,
+    key: &AuthorityKey,
+    mismatch: GenesisError,
+) -> Result<(), GenesisError> {
+    let principal = cursor.take(PRINCIPAL_ID_LEN)?;
+    require(cursor.u8()? == 1, GenesisError::Authority)?;
+    let id = cursor.take(KEY_ID_LEN)?;
+    let public = cursor
+        .take(PUBLIC_KEY_LEN)?
+        .try_into()
+        .map_err(|_| GenesisError::Length)?;
+    require(id == key_id(public), GenesisError::Authority)?;
+    require(
+        principal == key.principal.as_bytes() && public == &key.public,
+        mismatch,
+    )
+}
 
-    /// Takes an authority set after bounding its count by the available bytes.
-    fn take(cursor: &mut Cursor<'_>) -> Result<Self, GenesisError> {
-        let threshold = usize::try_from(cursor.u64()?).map_err(|_| GenesisError::Length)?;
-        let count = usize::try_from(cursor.u64()?).map_err(|_| GenesisError::Length)?;
-        require(
-            count <= cursor.remaining() / (16 + 1 + KEY_ID_LEN + PUBLIC_KEY_LEN),
-            GenesisError::Length,
-        )?;
-        require(threshold > 0 && threshold <= count, GenesisError::Authority)?;
-        let mut keys = Vec::new();
-        keys.try_reserve_exact(count)
-            .map_err(|_| GenesisError::Length)?;
-        let mut previous = None;
-        for _ in 0..count {
-            let key = AuthorityKey::take(cursor)?;
-            let id = key_id(&key.public);
-            // Distinct key IDs make the principal tie-breaker unreachable.
-            require(
-                previous.is_none_or(|previous| previous < id),
-                GenesisError::Authority,
-            )?;
-            previous = Some(id);
-            keys.push(key);
-        }
-        Ok(Self { threshold, keys })
+/// Writes the authority declarations in fixture order, including malformed fixtures.
+fn push_authority_set(out: &mut Vec<u8>, threshold: usize, keys: &[AuthorityKey]) {
+    push_u64s(out, [to_u64(threshold), to_u64(keys.len())]);
+    for key in keys {
+        push_authority_key(out, key);
     }
 }
 
@@ -1363,7 +1456,7 @@ impl Grant {
         body.push(0);
         push_u64s(&mut body, [1]);
         body.push(3);
-        publisher().push(&mut body);
+        push_authority_key(&mut body, &publisher());
         body.extend_from_slice(&[0; 4]); // Volume scope and three absent options.
         push_u64s(&mut body, [0]);
         encode(RecordKind::Grant, &body, ROW_MAX_BYTES)
@@ -1378,10 +1471,12 @@ impl Grant {
             cursor.take(scope.len())? == scope
                 && cursor.u8()? == 0
                 && cursor.u64()? == 1
-                && cursor.u8()? == 3
-                && AuthorityKey::take(&mut cursor)? == publisher()
-                && cursor.take(4)? == [0; 4]
-                && cursor.u64()? == 0,
+                && cursor.u8()? == 3,
+            GenesisError::Grant,
+        )?;
+        check_authority_key(&mut cursor, &publisher(), GenesisError::Grant)?;
+        require(
+            cursor.take(4)? == [0; 4] && cursor.u64()? == 0,
             GenesisError::Grant,
         )?;
         Ok(cursor.finish()?)
@@ -1441,17 +1536,21 @@ fn profiles() -> Vec<u8> {
 
 /// Returns the fixed RFC 8032 test 2 witness identity.
 fn witness() -> AuthorityKey {
+    let public = hex("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c");
     AuthorityKey {
         principal: WITNESS,
-        public: hex("3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c"),
+        key_id: key_id(&public),
+        public,
     }
 }
 
 /// Returns the fixed RFC 8032 test 3 publisher identity.
 fn publisher() -> AuthorityKey {
+    let public = hex("fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025");
     AuthorityKey {
         principal: PUBLISHER,
-        public: hex("fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025"),
+        key_id: key_id(&public),
+        public,
     }
 }
 
@@ -1769,6 +1868,17 @@ fn encode(kind: RecordKind, body: &[u8], cap: usize) -> Vec<u8> {
 
 /// Encodes a synthetic offline signed record over the prefix through all descriptors.
 fn push_signed(kind: RecordKind, body: &[u8], signers: &[(PrincipalId, &SigningKey)]) -> Vec<u8> {
+    push_signed_with_role(kind, body, signers, 1, None)
+}
+
+/// Encodes and signs a fixture with the supplied purpose and optional grant bytes.
+fn push_signed_with_role(
+    kind: RecordKind,
+    body: &[u8],
+    signers: &[(PrincipalId, &SigningKey)],
+    purpose: u8,
+    grant_id: Option<&[u8]>,
+) -> Vec<u8> {
     let cap = if kind == RecordKind::Birth {
         BIRTH_MAX_BYTES
     } else {
@@ -1779,11 +1889,12 @@ fn push_signed(kind: RecordKind, body: &[u8], signers: &[(PrincipalId, &SigningK
     let mut signers = signers.to_vec();
     signers.sort_by_key(|(principal, key)| (*principal, key.key_id()));
     for (principal, key) in &signers {
-        bytes.push(1);
+        bytes.push(purpose);
         bytes.extend_from_slice(principal.as_bytes());
         bytes.push(1);
         bytes.extend_from_slice(&key.key_id());
-        bytes.push(0);
+        bytes.push(u8::from(grant_id.is_some()));
+        bytes.extend_from_slice(grant_id.unwrap_or_default());
     }
     let signatures: Vec<_> = signers.iter().map(|(_, key)| key.sign(&bytes)).collect();
     bytes.extend_from_slice(signatures.as_flattened());

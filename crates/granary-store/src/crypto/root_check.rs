@@ -22,7 +22,7 @@
 
 use granary_core::root::{self, RootDoc, RootIdentityError};
 
-use super::{KEY_ID_LEN, PUBLIC_KEY_LEN, key_id, verify};
+use super::{KEY_ID_LEN, PUBLIC_KEY_LEN, is_trusted_public_key, key_id, verify};
 
 /// Why a set of trusted keys was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,7 +75,7 @@ impl TrustedKeys {
     ) -> Result<Self, TrustedKeysError> {
         let mut keys: Vec<([u8; KEY_ID_LEN], [u8; PUBLIC_KEY_LEN])> = Vec::new();
         for public in publics {
-            if public == [0_u8; PUBLIC_KEY_LEN] {
+            if !is_trusted_public_key(&public) {
                 return Err(TrustedKeysError::ZeroKey);
             }
             let id = key_id(&public);
