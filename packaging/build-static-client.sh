@@ -15,17 +15,17 @@ client_musl_target() {
     esac
 }
 
-# Builds gran for a musl target and records its link command.
+# Builds the client and server for a musl target and records their link commands.
 # Arguments are the target, target directory, rustflags separator and build log.
 build_static_client() {
     # These flags replace the ones in .cargo/config.toml. The notices use the
     # linker command printed by --print=link-args.
     link_flags="$CARGO_ENCODED_RUSTFLAGS$3-Ctarget-feature=+crt-static$3--print=link-args"
 
-    # Cargo prints a linker command only when it links. Remove an earlier gran
-    # from deps to relink it while keeping its dependencies. cargo clean
+    # Cargo prints a linker command only when it links. Remove the earlier binaries
+    # from deps to relink them while keeping their dependencies. cargo clean
     # refuses a target directory created by prepare_reproducible_build.
-    rm -f -- "$2/$1/release/deps/gran-"????????????????
+    rm -f -- "$2/$1/release/deps/gran-"???????????????? "$2/$1/release/deps/granary_server-"????????????????
     # Keep the same union of features in both release builders. CI also needs
     # the static granary-server from the archive build.
     CARGO_ENCODED_RUSTFLAGS=$link_flags cargo build --locked --release --target "$1" --target-dir "$2" \

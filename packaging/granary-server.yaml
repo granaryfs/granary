@@ -1,0 +1,91 @@
+# SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
+# SPDX-License-Identifier: Apache-2.0
+
+name: granary-server
+arch: ${GRANARY_PACKAGE_ARCH}
+version: ${GRANARY_PACKAGE_VERSION}
+release: ${GRANARY_PACKAGE_RELEASE}
+section: utils
+priority: optional
+maintainer: Adrian Ana <adrian@adrianana.com>
+homepage: https://github.com/granaryfs/granary
+license: AGPL-3.0-or-later
+description: |
+  GranaryFS server
+  Serves GranaryFS volumes and can run their publication authority.
+
+scripts:
+  postinstall: postinst
+  postremove: postrm
+
+deb:
+  breaks: ["granary (<< 0.1.0~)"]
+
+rpm:
+  group: Applications/System
+  buildhost: localhost
+  compression: gzip
+
+# The install script makes the service account with these tools.
+overrides:
+  deb:
+    depends: [passwd]
+    conflicts: ["systemd (<< 235)"]
+    replaces: ["granary (<< 0.1.0~)"]
+  rpm:
+    # The package that holds the account tools has another name on openSUSE.
+    depends: [/usr/bin/getent, /usr/sbin/groupadd, /usr/sbin/useradd]
+    conflicts: ["systemd < 235"]
+
+contents:
+  - src: ${GRANARY_PACKAGE_STAGE}/granary-server
+    dst: /usr/bin/granary-server
+    expand: true
+    file_info:
+      mode: 0755
+  - src: ${GRANARY_PACKAGE_STAGE}/granary-server.service
+    dst: /usr/lib/systemd/system/granary-server.service
+    expand: true
+    file_info:
+      mode: 0644
+  - dst: /usr/share/doc/granary-server
+    type: dir
+    packager: rpm
+    file_info:
+      mode: 0755
+  - src: ${GRANARY_PACKAGE_STAGE}/operating-the-server.md
+    dst: /usr/share/doc/granary-server/operating-the-server.md
+    expand: true
+    file_info:
+      mode: 0644
+  - src: ${GRANARY_PACKAGE_STAGE}/operating-the-authority-lifecycle.md
+    dst: /usr/share/doc/granary-server/operating-the-authority-lifecycle.md
+    expand: true
+    file_info:
+      mode: 0644
+  - src: ${GRANARY_PACKAGE_STAGE}/LICENSE-APACHE
+    dst: /usr/share/doc/granary-server/LICENSE-APACHE
+    expand: true
+    file_info:
+      mode: 0644
+  - src: ${GRANARY_PACKAGE_STAGE}/LICENSE-AGPL
+    dst: /usr/share/doc/granary-server/LICENSE-AGPL
+    expand: true
+    file_info:
+      mode: 0644
+  - src: ${GRANARY_PACKAGE_STAGE}/THIRD-PARTY-NOTICES
+    dst: /usr/share/doc/granary-server/THIRD-PARTY-NOTICES
+    expand: true
+    file_info:
+      mode: 0644
+  - src: ${GRANARY_PACKAGE_STAGE}/server.env.example
+    dst: /usr/share/doc/granary-server/server.env.example
+    expand: true
+    file_info:
+      mode: 0644
+  - src: ${GRANARY_PACKAGE_STAGE}/copyright
+    dst: /usr/share/doc/granary-server/copyright
+    packager: deb
+    expand: true
+    file_info:
+      mode: 0644

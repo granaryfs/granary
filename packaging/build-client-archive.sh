@@ -17,9 +17,10 @@ fi
 
 output_dir=$(pwd -P)
 source_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
-cd "$source_dir"
 # shellcheck source=packaging/reproducible.sh
-. ./packaging/reproducible.sh
+. "$source_dir/packaging/reproducible.sh"
+resolve_build_tmpdir "$output_dir"
+cd "$source_dir"
 # shellcheck source=packaging/build-static-client.sh
 . ./packaging/build-static-client.sh
 

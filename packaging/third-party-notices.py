@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 # SPDX-License-Identifier: Apache-2.0
-"""Write the third-party notices for the static gran of one build.
+"""Write the third-party notices for one static binary.
 
-  python3 -I packaging/third-party-notices.py [--target TARGET] BUILD_OUTPUT > THIRD-PARTY-NOTICES
+  python3 -I packaging/third-party-notices.py [--target TARGET] [--binary gran|granary-server] BUILD_OUTPUT > THIRD-PARTY-NOTICES
 
 TARGET is x86_64-unknown-linux-musl by default, or aarch64-unknown-linux-musl
 for an arm64 build.
 
 BUILD_OUTPUT is what `cargo build --message-format=json-render-diagnostics`
 printed on standard output with the compiler flag --print=link-args. It holds
-the linker command of gran. The notices list the packages named in that command
+a linker command for each binary. The notices list the packages named in that command
 and not what the manifests declare: a declared crate that no code uses is
 absent, and a feature that another package in the same build turns on is
 included.
@@ -24,6 +24,7 @@ The startup objects in the linker command need no notice: musl's license
 exempts its own, and those from GCC carry the GCC Runtime Library Exception.
 """
 
+import argparse
 from dataclasses import dataclass
 import json
 from pathlib import Path
@@ -99,8 +100,9 @@ def read_package(directory):
     return Package(name, package["version"], package["license"], find_texts(directory, name))
 
 
-def read_build_output(path):
-    """Return the linker arguments for gran and cargo's messages about the artifacts it built."""
+def read_build_output(path, binary="gran"):
+    """Return the linker arguments for the named binary and cargo's messages about the artifacts it built."""
+    output_name = re.escape(binary.replace("-", "_")) + r"-[0-9a-f]{16}"
     commands, artifacts = [], []
     for line in path.read_text(encoding="utf-8").splitlines():
         # Cargo starts each of its messages with a brace. The compiler prints
@@ -111,14 +113,14 @@ def read_build_output(path):
                 artifacts.append(message)
             continue
         arguments = shlex.split(line)
-        if "-o" in arguments and re.fullmatch(r"gran-[0-9a-f]{16}", Path(arguments[arguments.index("-o") + 1]).name):
+        if "-o" in arguments and re.fullmatch(output_name, Path(arguments[arguments.index("-o") + 1]).name):
             commands.append(arguments)
     if len(commands) != 1:
-        raise ValueError(f"{path}: found {len(commands)} linker commands for gran, expected one")
+        raise ValueError(f"{path}: found {len(commands)} linker commands for {binary}, expected one")
     return commands[0], artifacts
 
 
-def read_native_library(name, rustlib, target):
+def read_native_library(name, rustlib, target, binary="gran"):
     """Read the package behind a system library that the toolchain supplies for the target."""
     if name == "unwind":
         directory = rustlib / "src/rust/src/llvm-project/libunwind"
@@ -129,7 +131,7 @@ def read_native_library(name, rustlib, target):
         if MUSL_VERSION.encode() + b"\0" not in library.read_bytes():
             raise ValueError(f"{library} is not musl {MUSL_VERSION}: update MUSL_VERSION and packaging/LICENSE-musl-*")
         return Package("musl", MUSL_VERSION, "MIT", (read_text(PACKAGING, f"LICENSE-musl-{MUSL_VERSION}", "musl"),))
-    raise ValueError(f"gran links the native library {name}, which has no notice")
+    raise ValueError(f"{binary} links the native library {name}, which has no notice")
 
 
 def rust_version(rustlib):
@@ -154,16 +156,16 @@ def read_library_crate(name, rustlib):
     return read_package(found[0])
 
 
-def linked_packages(build_output, target=TARGET):
-    """Return the third-party packages that the linker command for gran names, sorted."""
+def linked_packages(build_output, target=TARGET, binary="gran"):
+    """Return the third-party packages that the linker command for the named binary names, sorted."""
     if target not in TARGETS:
         raise ValueError(f"unsupported Linux musl target: {target}")
-    arguments, artifacts = read_build_output(build_output)
+    arguments, artifacts = read_build_output(build_output, binary)
     built = {filename: message for message in artifacts for filename in message["filenames"]}
     crates = [Path(argument) for argument in arguments if argument.endswith(".rlib")]
     toolchain = [crate for crate in crates if crate.parent.parts[-4:] == ("lib", "rustlib", target, "lib")]
     if not toolchain:
-        raise ValueError("the linker command for gran names no crate of the standard library")
+        raise ValueError(f"the linker command for {binary} names no crate of the standard library")
     rustlib = toolchain[0].parents[2]
     packages = set()
     for crate in crates:
@@ -183,42 +185,47 @@ def linked_packages(build_output, target=TARGET):
             packages.add(read_package(Path(message["manifest_path"]).parent))
     for argument in arguments:
         if argument.startswith("-l"):
-            packages.add(read_native_library(argument.removeprefix("-l"), rustlib, target))
+            packages.add(read_native_library(argument.removeprefix("-l"), rustlib, target, binary))
         elif argument.endswith((".a", ".so")):
-            raise ValueError(f"gran links {argument}, which has no notice")
+            raise ValueError(f"{binary} links {argument}, which has no notice")
     return sorted(packages)
 
 
-def format_notices(packages):
+def format_notices(packages, binary="gran"):
     """Format the package list and each distinct license text once."""
     numbers = {}
     listing = []
     for package in packages:
         used = [str(numbers.setdefault(text, len(numbers) + 1)) for text in package.texts]
         listing.append(f"{package.name} {package.version}\n  License: {package.license}\n  Texts: {', '.join(used)}\n")
-    parts = [
-        "Third-party notices for the static gran client\n\n"
-        "The packages below are the packages named in the linker command of gran,\n"
-        "except those of GranaryFS itself, which is under the Apache License 2.0, in\n"
-        "LICENSE-APACHE. Each entry gives the package's license and the numbers of\n"
-        "the license texts that its sources carry. The texts follow the list.\n",
-        *listing,
-    ]
+    if binary == "granary-server":
+        header = (
+            "Third-party notices for the static granary-server\n\n"
+            "The packages below are named in the linker command of granary-server.\n"
+            "See LICENSE-AGPL for the server and LICENSE-APACHE for shared GranaryFS crates.\n"
+        )
+    else:
+        header = (
+            "Third-party notices for the static gran client\n\n"
+            "The packages below are the packages named in the linker command of gran,\n"
+            "except those of GranaryFS itself, which is under the Apache License 2.0, in\n"
+            "LICENSE-APACHE. Each entry gives the package's license and the numbers of\n"
+            "the license texts that its sources carry. The texts follow the list.\n"
+        )
+    parts = [header, *listing]
     parts.extend(f"{'=' * 72}\nText {number}\n{'=' * 72}\n\n{text}\n" for text, number in numbers.items())
     return "\n".join(parts)
 
 
 def main(arguments):
-    """Write notices from the given build log for gran's Linux musl target."""
-    target = TARGET
-    if len(arguments) == 3 and arguments[0] == "--target":
-        target = arguments[1]
-        arguments = arguments[2:]
-    if len(arguments) != 1:
-        print(f"Usage: python3 -I {Path(__file__).name} [--target TARGET] BUILD_OUTPUT", file=sys.stderr)
-        return 2
+    """Write notices for one binary from the Linux musl build log."""
+    parser = argparse.ArgumentParser(description=main.__doc__)
+    parser.add_argument("--target", choices=sorted(TARGETS), default=TARGET)
+    parser.add_argument("--binary", choices=("gran", "granary-server"), default="gran")
+    parser.add_argument("build_output", type=Path)
+    options = parser.parse_args(arguments)
     try:
-        notices = format_notices(linked_packages(Path(arguments[0]), target))
+        notices = format_notices(linked_packages(options.build_output, options.target, options.binary), options.binary)
     except (OSError, ValueError, KeyError) as error:
         print(f"Could not write the third-party notices: {error}", file=sys.stderr)
         return 1

@@ -2,19 +2,23 @@
 # SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 # SPDX-License-Identifier: Apache-2.0
 
-"""Build real client packages with nFPM and a stand-in for the Rust build."""
+"""Build real client and server packages with nFPM and a stand-in for the Rust build."""
 
+from configparser import ConfigParser
+from contextlib import redirect_stderr, redirect_stdout
 import gzip
 import hashlib
 import io
 import os
 from pathlib import Path
+import platform
 from runpy import run_path
 import re
 import shlex
 import shutil
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
@@ -41,6 +45,11 @@ VERSIONS = (
     "0.0.1~trial.1", "0.1.0~alpha.1", "0.1.0~alpha.2", "0.1.0~alpha.10",
     "0.1.0~beta.1", "0.1.0~rc.1", "0.1.0",
 )
+DEB_CONFIGURE_ARGS = ("configure", "configure 0.1.0~alpha.1-1")
+DEB_OTHER_POSTINST_ARGS = ("triggered", "abort-upgrade 1.2.4-1", "abort-remove", "abort-deconfigure")
+DEB_POSTRM_ARGS = ("upgrade 1.2.4-1", "remove", "purge", "failed-upgrade 0.1.0~alpha.1-1",
+                   "abort-install", "abort-install 0.1.0~alpha.1-1",
+                   "abort-upgrade 0.1.0~alpha.1-1", "disappear granary 1.2.4-1")
 PROGRAM = b"""#!/bin/sh
 case "$*" in
     --version) echo 'gran 1.2.3-trial.2' ;;
@@ -86,7 +95,40 @@ def snapshot_tree(root):
     return entries
 
 
+def package_contents(description):
+    """Read the fields used by the tests from the package description's contents list."""
+    _, contents = description.read_text().split("\ncontents:\n", 1)
+    for entry in contents.split("  - ")[1:]:
+        fields = dict(re.findall(r"^ *(src|dst|type|packager): (\S+)$", entry, re.MULTILINE))
+        yield fields["dst"], fields
+
+
 class PackageVersionTests(unittest.TestCase):
+    def test_server_version_usage_requires_two_arguments(self):
+        script = PACKAGING / "server-package-version.py"
+        for arguments in ((), ("granary-server",), ("granary-server", "build-output", "extra")):
+            with self.subTest(arguments=arguments):
+                result = subprocess.run([sys.executable, "-I", script, *arguments],
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual((result.returncode, result.stdout), (2, ""), result.stderr)
+                self.assertEqual(result.stderr,
+                                 "Usage: python3 -I server-package-version.py EXECUTABLE BUILD_OUTPUT\n")
+
+    def test_server_version_comes_from_the_exact_executable(self):
+        main = run_path(str(PACKAGING / "server-package-version.py"))["main"]
+        row = {"executable": "/target/granary-server", "target": {"name": "granary-server", "kind": ["bin"]},
+               "package_id": "path+file:///granary/crates/granary-server#2.3.4"}
+        with mock.patch.dict(main.__globals__, read_build_output=lambda *_: (None, [row])):
+            for executable, status, printed, diagnostic in (
+                ("/target/granary-server", 0, "2.3.4\n", ""),
+                ("/other/granary-server", 1, "", "expected one compiler artifact for /other/granary-server, found 0"),
+            ):
+                with (self.subTest(executable=executable), redirect_stdout(io.StringIO()) as output,
+                      redirect_stderr(io.StringIO()) as errors):
+                    self.assertEqual(main(executable, Path("build-output")), status)
+                    self.assertEqual(output.getvalue(), printed)
+                    self.assertIn(diagnostic, errors.getvalue())
+
     @unittest.skipUnless(shutil.which("dpkg"), "dpkg unavailable for Debian version comparisons")
     def test_dpkg_version_order(self):
         for older, newer in (*zip(VERSIONS, VERSIONS[1:]),
@@ -106,46 +148,155 @@ class PackageVersionTests(unittest.TestCase):
 
 class PackageGuideTests(unittest.TestCase):
     def test_guide_matches_package_and_archive_paths(self):
+        """Check the client guide's package and archive instructions."""
         guide = (PACKAGING.parent / "docs/operating-a-mount.md").read_text()
         package_guide = guide.split("## Install the static client archive", 1)[0]
         self.assertIn(f"`/{MOUNT_HELPER}`", package_guide)
         self.assertIn("`/sbin/mount.gran` is the same file", package_guide)
         self.assertIn(f"`/{DOCS}/operating-a-mount.md`", package_guide)
+        for label, target in (("build instructions", "packaging/README.md#build-the-client-and-server-packages"),
+                              ("server guide", "docs/operating-the-server.md#install-the-server-package")):
+            with self.subTest(link=label):
+                link, = re.findall(rf"\[{label}\]\(([^)]+)\)", package_guide)
+                self.assertEqual(link, f"https://github.com/granaryfs/granary/blob/main/{target}")
         removal = guide.split("### Remove\n", 1)[1].split("\n##", 1)[0]
         self.assertIn("sudo rm /usr/share/doc/granary/operating-a-mount.md "
                       "/usr/share/doc/granary/LICENSE-APACHE /usr/share/doc/granary/THIRD-PARTY-NOTICES", removal)
         self.assertIn("sudo rmdir /usr/share/doc/granary\n", removal)
+
+    def test_installed_guide_links_resolve(self):
+        """Check every link's target, and that the install sections link only to what the package holds."""
+        repository = PACKAGING.parent
+        online = "https://github.com/granaryfs/granary/blob/main/"
+        for description in (PACKAGING / "granary-client.yaml", PACKAGING / "granary-server.yaml"):
+            guides = {Path(dst): repository / "docs" / Path(fields["src"]).name
+                      for dst, fields in package_contents(description) if dst.endswith(".md")}
+            self.assertTrue(guides, description.name)
+            for installed, guide in guides.items():
+                markdown = guide.read_text()
+                install = "".join(re.findall(r"^## Install the (?:client|server) package\n.*?(?=^## |\Z)", markdown,
+                                             re.MULTILINE | re.DOTALL))
+                self.assertEqual(bool(install), guide.name != "operating-the-authority-lifecycle.md")
+                links = re.findall(r"\]\(([^)\s]+)\)|^\[([^\]\n]+)\]:[ \t]+(\S+)", markdown, re.MULTILINE)
+                for inline, label, reference in links:
+                    link = inline or reference
+                    path, _, anchor = link.partition("#")
+                    with self.subTest(guide=guide.name, link=link):
+                        if path.startswith(online):
+                            target = repository / path.removeprefix(online)
+                        elif "://" in path or path.startswith("mailto:"):
+                            continue
+                        elif path:
+                            target = guides.get(installed.parent / path)
+                            if target is None:
+                                use = rf"(?i)\[{re.escape(label)}\]" if label else rf"\]\({re.escape(link)}\)"
+                                self.assertNotRegex(install, use,
+                                                    "link target is missing from the package")
+                                target = guide.parent / path
+                        else:
+                            target = guide
+                        self.assertTrue(target.is_file(), target)
+                        if anchor and target.suffix == ".md":
+                            text = target.read_text()
+                            headings = re.findall(r"^#+ (.+)$", text, re.MULTILINE)
+                            anchors = {re.sub(r"[^\w -]", "", heading.lower()).replace(" ", "-")
+                                       for heading in headings}
+                            anchors.update(re.findall(r'<a id="([^"]+)">', text))
+                            self.assertIn(anchor, anchors)
+
+
+class BootCheckPreflightTests(ARCHIVE["ScratchTest"]):
+    def test_supplied_package_refuses_existing_payload_paths(self):
+        """Run the preflight alone, with a dangling link at each package path."""
+        root = self.scratch()
+        script = (PACKAGING.parent / "scripts/boot-check.sh").read_text()
+        preflight, marker, _ = script.partition("\n# shellcheck source=unit-lint.sh")
+        self.assertTrue(marker)
+        # Expand the unit globs inside the scratch root too.
+        preflight = preflight.replace("/{usr/lib,lib,etc,run}/", '"$FIXTURE_ROOT"/{usr/lib,lib,etc,run}/')
+        fixture = write(root / "fixture", """id() { echo 0; }
+readlink() { printf '%s\\n' "$3"; }
+dpkg-deb() { echo granary-client; }
+rpm() { echo granary-client; }
+command() { return 0; }
+function [ {
+    case "$1" in
+        -d|-x) return 0 ;;
+        -e|-L) case "$2" in "$FIXTURE_ROOT"/*) ;; *) set -- "$1" "$FIXTURE_ROOT$2" ']' ;; esac ;;
+    esac
+    builtin [ "$@"
+}
+""")
+        contents = list(package_contents(PACKAGING / "granary-client.yaml"))
+        self.assertTrue(contents)
+        self.assertLessEqual({fields.get("packager") for _, fields in contents}, {None, "deb", "rpm"})
+        for suffix in ("deb", "rpm"):
+            package = write(root / f"granary-client.{suffix}", "")
+            paths = {path for path, fields in contents if fields.get("packager", suffix) == suffix}
+            paths.add(f"/{DOCS}")
+            if suffix == "rpm":
+                # The RHEL 7 tree shares the systemd directory with other packages.
+                self.assertIn((f"/{UNITS}", "${GRANARY_PACKAGE_STAGE}/legacy"),
+                              {(path, fields.get("src")) for path, fields in contents
+                               if fields.get("type") == "tree" and fields.get("packager") == "rpm"})
+                paths.remove(f"/{UNITS}")
+                paths.add(f"/{DROPIN}/10-systemd-219.conf")
+            for path in ("", *sorted(paths)):
+                with self.subTest(suffix=suffix, path=path):
+                    fixture_root = self.scratch()
+                    if path:
+                        link = fixture_root / path.lstrip("/")
+                        link.parent.mkdir(parents=True, exist_ok=True)
+                        link.symlink_to(fixture_root / "missing")
+                    result = subprocess.run(
+                        ["/bin/bash", "-c", preflight + "\nexit 0", "boot-check.sh", "gran", "granary-server", package],
+                        env={**os.environ, "BASH_ENV": str(fixture), "FIXTURE_ROOT": str(fixture_root)},
+                        capture_output=True, text=True, timeout=10,
+                    )
+                    checked = path
+                    for parent in (f"/{DOCS}", f"/{DROPIN}"):
+                        if path.startswith(parent + "/"):
+                            checked = parent
+                    expected = (2, f"boot-check: {checked} is there already\n") if path else (0, "")
+                    self.assertEqual((result.returncode, result.stderr.replace(str(fixture_root), "")), expected)
 
 
 class PackageBuildTest(ARCHIVE["StaticClientBuildTest"]):
     nfpm_environment = {"GRANARY_NFPM_OFFLINE": "1"}
 
     def build_packages(self, processor="x86_64", *, scratch=None, source=None, script="build-client-packages.sh",
-                       prepare=None, program=PROGRAM, headers="  LOAD fixture", environment=None):
+                       prepare=None, program=PROGRAM, headers="  LOAD fixture", environment=None,
+                       elf_type="DYN",
+                       arguments=(), server=None):
         """Run the packaging command with a stand-in for the compiler and its ELF output."""
         machine = {"x86_64": "Advanced Micro Devices X86-64", "aarch64": "AArch64"}[processor]
 
         def prepare_build(build):
             # Version and completions come from a script, so supply readelf's evidence separately.
             write(build.scratch / "bin/readelf", "#!/bin/sh\nprintf '%s\\n' "
-                  f"'  Class: ELF64' '  Machine: {machine}' {shlex.quote(headers)}\n").chmod(0o755)
+                  f"'  Class: ELF64' '  Machine: {machine}' '  Type: {elf_type}' "
+                  f"'  Entry point address: 0x1000' {shlex.quote(headers)}\n").chmod(0o755)
             if prepare:
                 prepare(build)
 
         return self.build(environment={**self.nfpm_environment, **(environment or {})}, program=program,
                           gran=":", source=source, scratch=scratch, script=script, prepare=prepare_build,
-                          host=f"{processor}-unknown-linux-gnu", target=f"{processor}-unknown-linux-musl")
+                          host=f"{processor}-unknown-linux-gnu", target=f"{processor}-unknown-linux-musl",
+                          arguments=arguments, server=server)
 
     def copy_package_inputs(self, source):
         """Copy package source files into a scratch tree that tests can change."""
-        for path in (*PACKAGING.glob("*.*"), PACKAGING / "debian-postinst", PACKAGING / "debian-postrm",
+        for path in (*PACKAGING.glob("*.*"), PACKAGING / "client-postinst", PACKAGING / "systemd-postrm",
+                     PACKAGING / "server-postinst", PACKAGING / "server-copyright",
+                     PACKAGING.parent / "LICENSE-AGPL", PACKAGING.parent / "docs/operating-the-server.md",
+                     PACKAGING.parent / "docs/operating-the-authority-lifecycle.md",
                      PACKAGING / "client-copyright", PACKAGING.parent / "LICENSE-APACHE",
                      PACKAGING.parent / "docs/operating-a-mount.md"):
             if path.is_file():
                 write(source / path.relative_to(PACKAGING.parent), path.read_bytes())
 
 
-class ClientPackageTests(PackageBuildTest):
+class PackageArtifactTest(PackageBuildTest):
     @classmethod
     def setUpClass(cls):
         """Use a supplied pinned tool or fetch its release archive once for this suite."""
@@ -162,6 +313,33 @@ class ClientPackageTests(PackageBuildTest):
             archive, = (Path(cache.name) / "nfpm").glob("nfpm_*.tar.gz")
             cls.nfpm_environment["GRANARY_NFPM_ARCHIVE"] = str(archive)
 
+    def install_query_tools(self, build):
+        """Supply the tools needed by the two-build checker's isolated path."""
+        for tool in ("sha256sum", "bsdtar"):
+            path = shutil.which(tool)
+            self.assertIsNotNone(path, f"{tool} is required")
+            (build.scratch / "bin" / tool).symlink_to(path)
+        rpm = shutil.which("rpm")
+        self.assertIsNotNone(rpm, "rpm is required")
+        # Model an RPM database that records its absolute path on each query.
+        write(build.scratch / "bin/rpm", '#!/bin/sh\ntest "$1" = --dbpath || exit 2\n'
+              'mkdir -p "$2"\nprintf "%s\\n" "$2" > "$2/path"\n'
+              f'exec {shlex.quote(rpm)} "$@"\n').chmod(0o755)
+
+    def read_deb_control(self, package, epoch=EPOCH):
+        """Return Debian's control fields and the two shipped maintainer scripts."""
+        with tarfile.open(fileobj=io.BytesIO(read_member(package, "control.tar.gz"))) as control:
+            entries = control.getmembers()
+            self.assertCountEqual([entry.name for entry in entries],
+                                  ["./control", "./md5sums", "./postinst", "./postrm"])
+            for entry in entries:
+                mode = 0o755 if entry.name in ("./postinst", "./postrm") else 0o644
+                self.assertEqual((entry.mode, entry.uid, entry.gid, entry.uname, entry.gname, entry.mtime),
+                                 (mode, 0, 0, "", "", epoch))
+            return tuple(control.extractfile(f"./{name}").read().decode() for name in ("control", "postinst", "postrm"))
+
+
+class ClientPackageTests(PackageArtifactTest):
     def built_packages(self, processor="x86_64"):
         """Return the toolchain fixture and directory of a successful package build."""
         build, archive, result = self.build_packages(processor)
@@ -231,18 +409,6 @@ class ClientPackageTests(PackageBuildTest):
             rows = read_rpm(package, "--qf", "[%{FILENAMES}\t%{FILEUSERNAME}\t%{FILEGROUPNAME}\n]").splitlines()
             self.assertCountEqual(rows, [f"/{name}\troot\troot" for name in names])
 
-    def read_deb_control(self, package):
-        """Return Debian's control fields and the two shipped maintainer scripts."""
-        with tarfile.open(fileobj=io.BytesIO(read_member(package, "control.tar.gz"))) as control:
-            entries = control.getmembers()
-            self.assertCountEqual([entry.name for entry in entries],
-                                  ["./control", "./md5sums", "./postinst", "./postrm"])
-            for entry in entries:
-                mode = 0o755 if entry.name in ("./postinst", "./postrm") else 0o644
-                self.assertEqual((entry.mode, entry.uid, entry.gid, entry.uname, entry.gname, entry.mtime),
-                                 (mode, 0, 0, "", "", EPOCH))
-            return tuple(control.extractfile(f"./{name}").read().decode() for name in ("control", "postinst", "postrm"))
-
     def test_native_package_payloads_and_metadata(self):
         for processor, deb_arch in (("x86_64", "amd64"), ("aarch64", "arm64")):
             with self.subTest(processor=processor):
@@ -303,30 +469,18 @@ class ClientPackageTests(PackageBuildTest):
     def test_two_build_checker_refuses_a_path_in_the_rhel7_package_only(self):
         source = self.scratch()
         self.copy_package_inputs(source)
-        builder = source / "packaging/build-client-packages.sh"
-        with builder.open("a", encoding="utf-8") as file:
-            file.write(
-                '\nprintf "%s\\n" "$CARGO_HOME" >> "$dropin_dir/10-systemd-219.conf"\n'
-                'touch -r "$dropin_dir" "$dropin_dir/10-systemd-219.conf"\n'
-                'sh "$source_dir/packaging/nfpm.sh" package -f "$source_dir/packaging/granary-client.yaml" '
-                '-p rpm -t "$output_dir/granary-client-rhel7.rpm"\n')
+        builder = source / "packaging/build-packages.sh"
+        original = builder.read_text()
+        needle = '        run_nfpm granary-client rpm granary-client-rhel7.rpm'
+        self.assertIn(needle, original)
+        builder.write_text(original.replace(
+            needle, '        printf "%s\\n" "$CARGO_HOME" >> "$dropin_dir/10-systemd-219.conf"\n'
+            '        touch -r "$dropin_dir" "$dropin_dir/10-systemd-219.conf"\n' + needle))
         ARCHIVE["DEBIAN"]["commit_all"](source)
 
-        def install_query_tools(build):
-            """Supply the tools needed by the two-build checker's isolated path."""
-            for tool in ("sha256sum", "bsdtar"):
-                path = shutil.which(tool)
-                self.assertIsNotNone(path, f"{tool} is required")
-                (build.scratch / "bin" / tool).symlink_to(path)
-            rpm = shutil.which("rpm")
-            self.assertIsNotNone(rpm, "rpm is required")
-            # Model an RPM database that records its absolute path on each query.
-            write(build.scratch / "bin/rpm", '#!/bin/sh\ntest "$1" = --dbpath || exit 2\n'
-                  'mkdir -p "$2"\nprintf "%s\\n" "$2" > "$2/path"\n'
-                  f'exec {shlex.quote(rpm)} "$@"\n').chmod(0o755)
 
         _, _, result = self.build_packages(source=source, script="check-reproducible-client-packages.sh",
-                                          prepare=install_query_tools)
+                                          prepare=self.install_query_tools)
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertRegex(result.stderr, r"names\s+1 build-machine paths")
         self.assertIn("are byte-identical", result.stdout)
@@ -345,12 +499,9 @@ class ClientPackageTests(PackageBuildTest):
         _, output = self.built_packages()
         _, postinst, postrm = self.read_deb_control(output / DEB)
         scripts = [
-            (DEB, "postinst", postinst, ("configure", "configure 0.1.0~alpha.1-1"), True),
-            (DEB, "postinst", postinst, ("triggered", "abort-upgrade 1.2.4-1", "abort-remove", "abort-deconfigure"),
-             False),
-            (DEB, "postrm", postrm, ("upgrade 1.2.4-1", "remove", "purge", "failed-upgrade 0.1.0~alpha.1-1",
-                                     "abort-install", "abort-install 0.1.0~alpha.1-1",
-                                     "abort-upgrade 0.1.0~alpha.1-1", "disappear granary 1.2.4-1"), False),
+            (DEB, "postinst", postinst, DEB_CONFIGURE_ARGS, True),
+            (DEB, "postinst", postinst, DEB_OTHER_POSTINST_ARGS, False),
+            (DEB, "postrm", postrm, DEB_POSTRM_ARGS, False),
         ]
         for name in (RPM, EL7):
             rpm = output / name
@@ -358,15 +509,20 @@ class ClientPackageTests(PackageBuildTest):
             scripts += [(name, "postinstall", read_rpm(rpm, "--qf", "%{POSTIN}"), ("1", "2"), True),
                         (name, "postremove", read_rpm(rpm, "--qf", "%{POSTUN}"), ("0", "1", "2"), False)]
         for name, phase, script, arguments, creates in scripts:
+            self.assertEqual(script.partition("\n")[0], "#!/bin/sh", f"{name} {phase}")
             commands = "\n".join(line for line in script.splitlines() if not line.lstrip().startswith("#"))
             self.assertNotRegex(commands, r"\b(?:stop|disable|restart|try-restart|reload-or-restart|umount)\b")
             self.assertEqual(re.findall(r"\bsystemctl[^\n]*", commands), ["systemctl daemon-reload || :"])
-            # Any other question about a path can wait for a mount that does not answer.
-            self.assertEqual(re.findall(r"\[[^\n]*|\b(?:test|stat|ls|readlink|find)\s[^\n]*", commands),
-                             ["[ -d /run/systemd/system ]; then"])
+            # Only mkdir may access either base folder. The other expansion reports its error.
+            self.assertEqual([line.strip() for line in commands.splitlines()
+                              if re.search(r"\$\{?base\b|/gran\b|/var/cache/granary\b", line)], [
+                "for base in /gran /var/cache/granary; do",
+                'error=$(LC_ALL=C mkdir -m 0755 -- "$base" 2>&1) || case "$error" in',
+                "*) printf '%s\\n' \"$error\" \"granary: $base was not made\" >&2 ;;",
+            ] if phase in ("postinst", "postinstall") else [], f"{name} {phase}")
             for argument in arguments:
                 for systemd in ("absent", "directory", "file"):
-                    for state in ("empty", "dangling", "populated", "missing-cache-parent"):
+                    for state in ("absent", "empty", "dangling", "populated", "missing-cache-parent"):
                         with self.subTest(package=name, phase=phase, argument=argument, systemd=systemd, state=state):
                             self.check_install_script(script, argument, creates, systemd, state)
 
@@ -382,7 +538,7 @@ class ClientPackageTests(PackageBuildTest):
                 subprocess, "run", side_effect=AssertionError("shell was invoked")
             ) as run:
                 with self.assertRaisesRegex(AssertionError, f"outside the scratch root: {re.escape(path)}"):
-                    self.check_install_script(command, "0", False, "absent", "empty")
+                    self.check_install_script(command, "0", False, "absent", "absent")
                 run.assert_not_called()
 
     def check_install_script(self, script, argument, creates, systemd, state):
@@ -395,6 +551,9 @@ class ClientPackageTests(PackageBuildTest):
         elif systemd == "file":
             write(root / "run/systemd/system", b"not a directory\n")
         folders = ("gran", "var/cache/granary")
+        if state == "empty":
+            for folder in folders:
+                (root / folder).mkdir()
         if state == "dangling":
             for folder in folders:
                 (root / folder).symlink_to("missing")
@@ -420,6 +579,8 @@ class ClientPackageTests(PackageBuildTest):
         command = "\n".join(line for line in script.splitlines() if not line.lstrip().startswith("#"))
         paths = ("/gran", "/var/cache/granary", "/run/systemd/system")
         redirected = {path: str(root) + path for path in paths}
+        discard = root / "discarded-output"
+        redirected["/dev/null"] = str(discard)
         for path, scratch_path in redirected.items():
             literal = re.escape(path)
             command = re.sub(rf"(?<![^\s;|&<>()])(?:{literal}|'{literal}'|\"{literal}\")(?=$|[\s;|&<>()])",
@@ -448,6 +609,7 @@ class ClientPackageTests(PackageBuildTest):
         self.assertEqual(result.stdout, "")
 
         after = snapshot_tree(root)
+        after.pop(discard.name, None)
         if systemd == "directory":
             log_kind, _, _, _, log_bytes = after.pop(log.name, (None,) * 5)
             self.assertEqual((log_kind, log_bytes), (stat.S_IFREG, b"daemon-reload\n"))
@@ -456,6 +618,397 @@ class ClientPackageTests(PackageBuildTest):
                 kind, mode, _, _, _ = after.pop(folder, (None,) * 5)
                 self.assertEqual((kind, mode), (stat.S_IFDIR, 0o755), folder)
         self.assertEqual(after, before)
+
+
+SERVER_PROGRAM = b"/cargo/registry/src/index/unused-4.0.0/src/lib.rs\n"
+SERVER_DOCS = "usr/share/doc/granary-server"
+SERVER_UNIT = f"{UNITS}/granary-server.service"
+SERVER_FILES = {
+    "usr/bin/granary-server": 0o755,
+    SERVER_UNIT: 0o644,
+    **{f"{SERVER_DOCS}/{name}": 0o644 for name in (
+        "operating-the-server.md", "operating-the-authority-lifecycle.md",
+        "LICENSE-AGPL", "LICENSE-APACHE", "THIRD-PARTY-NOTICES", "server.env.example",
+    )},
+}
+
+
+class ServerUnitTests(unittest.TestCase):
+    def test_service_lifecycle_and_access(self):
+        unit = ConfigParser(interpolation=None, delimiters=("=",))
+        unit.optionxform = str
+        self.assertEqual(len(unit.read(PACKAGING / "granary-server.service")), 1)
+        for section, key, value in (
+            ("Unit", "Description", "GranaryFS server"),
+            ("Unit", "Documentation", "file:///usr/share/doc/granary-server/operating-the-server.md"),
+            ("Unit", "Wants", "network-online.target"),
+            ("Unit", "After", "network-online.target"),
+            ("Unit", "StartLimitIntervalSec", "0"),
+            ("Service", "Type", "simple"),
+            ("Service", "ExecStart", "/usr/bin/granary-server"),
+            ("Service", "EnvironmentFile", "/etc/granary/server.env"),
+            ("Service", "User", "granary"),
+            ("Service", "Group", "granary"),
+            ("Service", "StateDirectory", "granary/authority"),
+            ("Service", "StateDirectoryMode", "0700"),
+            ("Service", "KillSignal", "SIGTERM"),
+            ("Service", "TimeoutStopSec", "15s"),
+            ("Service", "Restart", "on-failure"),
+            ("Service", "RestartSec", "30s"),
+            ("Service", "RestartPreventExitStatus", "4"),
+            ("Service", "NoNewPrivileges", "yes"),
+            ("Service", "UMask", "0077"),
+            ("Install", "WantedBy", "multi-user.target"),
+        ):
+            with self.subTest(directive=key):
+                self.assertEqual(unit.get(section, key, fallback=None), value)
+        for key in ("ReadWritePaths", "ExecStartPre", "ExecStop", "SuccessExitStatus"):
+            with self.subTest(forbidden=key):
+                self.assertNotIn(key, unit["Service"])
+
+
+class ServerPackageTests(PackageArtifactTest):
+    def build_server(self, processor="x86_64", *, selection=("server",), **options):
+        """Build server packages and return the captured build and output directory."""
+        build, archive, result = self.build_packages(
+            processor, script="build-packages.sh", arguments=selection, server=SERVER_PROGRAM, **options)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return build, archive.parent
+
+    def test_server_payload_metadata_and_disjoint_paths(self):
+        for processor, deb_arch in (("x86_64", "amd64"), ("aarch64", "arm64")):
+            with self.subTest(processor=processor):
+                build, output = self.build_server(processor, selection=())
+                self.assertEqual({path.name for path in output.iterdir()},
+                                 {DEB, RPM, "granary-server.deb", "granary-server.rpm"} |
+                                 ({EL7} if processor == "x86_64" else set()))
+                calls = (build.scratch / "cargo-arguments").read_text().split()
+                self.assertEqual(calls.count("build"), 1, calls)
+                for suffix in ("deb", "rpm"):
+                    with self.subTest(format=suffix):
+                        self.check_server_package(output, suffix, deb_arch, processor)
+
+    def test_server_is_staged_before_client_packaging(self):
+        """Keep the built server even if its build output changes during client packaging."""
+        program = PROGRAM.replace(
+            b"echo 'bash completion for gran'",
+            b'echo changed >> "$CARGO_TARGET_DIR/x86_64-unknown-linux-musl/release/granary-server"; '
+            b"echo 'bash completion for gran'",
+        )
+        build, output = self.build_server(selection=(), program=program)
+        self.assertEqual(build.server.read_bytes(), SERVER_PROGRAM + b"changed\n")
+        with tarfile.open(fileobj=io.BytesIO(read_member(output / "granary-server.deb", "data.tar.gz"))) as payload:
+            self.assertEqual(payload.extractfile("./usr/bin/granary-server").read(), SERVER_PROGRAM)
+
+    def check_server_package(self, output, suffix, deb_arch, processor, epoch=EPOCH):
+        """Read each format and compare server contents and metadata independently."""
+        package = output / f"granary-server.{suffix}"
+        client = output / f"granary-client.{suffix}"
+        files = dict(SERVER_FILES)
+        if suffix == "deb":
+            files[f"{SERVER_DOCS}/copyright"] = 0o644
+            directories = {str(parent) for name in files for parent in Path(name).parents if parent != Path(".")}
+            data = read_member(package, "data.tar.gz")
+            client_data = read_member(client, "data.tar.gz")
+            self.assertEqual(ARCHIVE["DEBIAN"]["ar_member_dates"](package), [epoch] * 3)
+            control, _, _ = self.read_deb_control(package, epoch)
+            fields = dict(line.split(": ", 1) for line in control.splitlines() if line and not line[0].isspace())
+            for key, value in {
+                "Package": "granary-server", "Version": "2.3.4~beta.1-1", "Architecture": deb_arch,
+                "Description": "GranaryFS server", "Conflicts": "systemd (<< 235)", "Depends": "passwd",
+                "Breaks": "granary (<< 0.1.0~)", "Replaces": "granary (<< 0.1.0~)",
+            }.items():
+                with self.subTest(field=key):
+                    self.assertEqual(fields.get(key), value)
+            self.assertEqual(ARCHIVE["DEBIAN"]["debian_descriptions"](control),
+                             ["GranaryFS server\n Serves GranaryFS volumes and can run their publication authority."])
+            for key in ("Pre-Depends", "Recommends"):
+                self.assertNotIn(key, fields)
+        else:
+            directories = {SERVER_DOCS}
+            data = subprocess.check_output(["bsdtar", "-cf", "-", f"@{package}"], timeout=30)
+            client_data = subprocess.check_output(["bsdtar", "-cf", "-", f"@{client}"], timeout=30)
+            self.assertEqual(read_rpm(package, "--qf", "%{NAME} %{VERSION} %{RELEASE} %{ARCH} %{LICENSE} "
+                                      "%{BUILDTIME} %{BUILDHOST} %{PAYLOADCOMPRESSOR}\n"),
+                             f"granary-server 2.3.4~beta.1 1 {processor} AGPL-3.0-or-later {epoch} localhost gzip\n")
+            self.assertEqual(read_rpm(package, "--conflicts"), "systemd < 235\n")
+            self.assertEqual(read_rpm(package, "--obsoletes"), "")
+            self.assertEqual(read_rpm(package, "--qf", "[%{RECOMMENDNAME}\n]"), "")
+            requirements = {line for line in read_rpm(package, "--requires").splitlines()
+                            if not line.startswith("rpmlib(")}
+            self.assertEqual(requirements - {"/bin/sh"},
+                             {"/usr/bin/getent", "/usr/sbin/groupadd", "/usr/sbin/useradd"})
+            self.assertEqual(read_rpm(package, "--qf", "%{PREIN} %{PREUN}"), "(none) (none)")
+            self.assertCountEqual(
+                read_rpm(package, "--qf", "[%{FILENAMES}\t%{FILEUSERNAME}\t%{FILEGROUPNAME}\n]").splitlines(),
+                [f"/{name}\troot\troot" for name in (*files, *directories)],
+            )
+        with tarfile.open(fileobj=io.BytesIO(client_data)) as client_tar:
+            # Debian includes shared parent directories in both data archives.
+            client_paths = {entry.name.removeprefix("./") for entry in client_tar
+                            if suffix == "rpm" or not entry.isdir()}
+        self.assertFalse(client_paths & (set(files) | ({SERVER_DOCS} if suffix == "rpm" else set())))
+        with tarfile.open(fileobj=io.BytesIO(data)) as payload:
+            entries = {entry.name.removeprefix("./"): entry for entry in payload}
+            self.assertCountEqual([entry.name.removeprefix("./") for entry in payload], [*files, *directories])
+            for name, entry in entries.items():
+                with self.subTest(path=name):
+                    self.assertEqual((entry.uid, entry.gid, entry.mtime), (0, 0, epoch))
+                    self.assertEqual(entry.isdir(), name in directories)
+                    self.assertEqual(entry.mode, files.get(name, 0o755))
+                    if suffix == "deb":
+                        self.assertEqual((entry.uname, entry.gname), ("root", "root"))
+                    if name in files:
+                        self.assertTrue(entry.isfile())
+            self.assertEqual(payload.extractfile(entries["usr/bin/granary-server"]).read(), SERVER_PROGRAM)
+            for name, source in {
+                SERVER_UNIT: PACKAGING / "granary-server.service",
+                f"{SERVER_DOCS}/LICENSE-APACHE": PACKAGING.parent / "LICENSE-APACHE",
+                f"{SERVER_DOCS}/LICENSE-AGPL": PACKAGING.parent / "LICENSE-AGPL",
+                f"{SERVER_DOCS}/server.env.example": PACKAGING / "server.env.example",
+                f"{SERVER_DOCS}/operating-the-server.md": PACKAGING.parent / "docs/operating-the-server.md",
+                f"{SERVER_DOCS}/operating-the-authority-lifecycle.md":
+                    PACKAGING.parent / "docs/operating-the-authority-lifecycle.md",
+                **({f"{SERVER_DOCS}/copyright": PACKAGING / "server-copyright"} if suffix == "deb" else {}),
+            }.items():
+                with self.subTest(source=name):
+                    self.assertEqual(payload.extractfile(entries[name]).read(), source.read_bytes())
+            if suffix == "deb":
+                installed_size = int(fields["Installed-Size"])
+                sizes = [entry.size for entry in entries.values() if entry.isfile()]
+                self.assertLessEqual(sum(sizes) // 1024, installed_size)
+                self.assertLessEqual(installed_size, sum((size + 4095) // 4096 for size in sizes) * 4)
+            notices = payload.extractfile(entries[f"{SERVER_DOCS}/THIRD-PARTY-NOTICES"]).read()
+            self.assertEqual(notices.split(b"\n\n", 2)[:2], [
+                b"Third-party notices for the static granary-server",
+                b"The packages below are named in the linker command of granary-server.\n"
+                b"See LICENSE-AGPL for the server and LICENSE-APACHE for shared GranaryFS crates.",
+            ])
+            self.assertIn(b"unused 4.0.0", notices)
+            self.assertNotIn(b"demo-crate 1.2.3", notices)
+            with tarfile.open(fileobj=io.BytesIO(client_data)) as client_tar:
+                client_notices = next(entry for entry in client_tar if entry.name.endswith("/THIRD-PARTY-NOTICES"))
+                self.assertNotIn(b"unused 4.0.0", client_tar.extractfile(client_notices).read())
+
+    def test_server_builds_twice_under_distinct_paths_and_modes(self):
+        first, first_output = self.build_server()
+        time.sleep(1.1)
+        scratch = self.scratch()
+        scratch.chmod(0o2700)
+        second, second_output = self.build_server(scratch=scratch)
+        for suffix in ("deb", "rpm"):
+            with self.subTest(format=suffix):
+                a = first_output / f"granary-server.{suffix}"
+                b = second_output / a.name
+                self.assertEqual(a.read_bytes(), b.read_bytes())
+                unpacked = (b"".join(gzip.decompress(read_member(a, member))
+                                     for member in ("control.tar.gz", "data.tar.gz")) if suffix == "deb" else
+                            subprocess.check_output(["bsdtar", "-cf", "-", f"@{a}"], timeout=30) +
+                            read_rpm(a, "--scripts").encode())
+                for directory in (first.scratch, second.scratch, PACKAGING.parent):
+                    self.assertNotIn(os.fsencode(directory), unpacked)
+
+    def test_server_dates_follow_commit_and_explicit_epoch(self):
+        commit_epoch = int(subprocess.check_output(
+            ["git", "-C", PACKAGING.parent, "log", "-1", "--format=%ct"], text=True, timeout=30))
+        for value, epoch in (("", commit_epoch), ("4000000000", 4000000000)):
+            with self.subTest(epoch=epoch):
+                scratch = self.scratch()
+                scratch.chmod(0o2700)
+                _, output = self.build_server("aarch64", selection=(), scratch=scratch,
+                                              environment={"SOURCE_DATE_EPOCH": value})
+                self.assertEqual({stat.S_IMODE(path.stat().st_mode) for path in output.iterdir()}, {0o644})
+                for suffix in ("deb", "rpm"):
+                    self.check_server_package(output, suffix, "arm64", "aarch64", epoch)
+
+    @unittest.skipUnless(platform.system() == "Linux" and shutil.which("setfacl"), "needs Linux default ACLs")
+    def test_default_staging_acl_leaves_package_modes_unchanged(self):
+        scratch = self.scratch()
+        subprocess.run(["setfacl", "-m", "d:u::rwx,d:g::rwx,d:o::rwx", scratch], check=True, timeout=10)
+        probe = scratch / "probe"
+        probe.mkdir()
+        self.assertEqual(stat.S_IMODE(probe.stat().st_mode), 0o777)
+        _, output = self.build_server("aarch64", selection=(), scratch=scratch)
+        for suffix in ("deb", "rpm"):
+            self.check_server_package(output, suffix, "arm64", "aarch64")
+        self.assertEqual({stat.S_IMODE(path.stat().st_mode) for path in output.iterdir()}, {0o644})
+
+    def test_server_forces_a_relink_without_removing_its_library(self):
+        def earlier_build(build):
+            """Populate the two binaries and the server library as a warm Cargo target would."""
+            name = ARCHIVE["HASH"]
+            for filename in (f"gran-{name}", f"granary_server-{name}", f"libgranary_server-{name}.rlib"):
+                write(build.deps / filename, b"")
+
+        build, _ = self.build_server(prepare=earlier_build)
+        self.assertEqual({path.name for path in build.deps.iterdir()},
+                         {f'libgranary_server-{ARCHIVE["HASH"]}.rlib'})
+
+    def test_server_checker_accepts_a_caller_relative_tmpdir(self):
+        """Exercise each package builder and checker with TMPDIR relative to its caller."""
+        source = self.scratch()
+        self.copy_package_inputs(source)
+        ARCHIVE["DEBIAN"]["commit_all"](source)
+        for script, arguments, checker in (
+            ("build-client-packages.sh", (), False),
+            ("build-packages.sh", (), False),
+            ("check-reproducible-client-packages.sh", (), True),
+            ("check-reproducible-packages.sh", ("server",), True),
+        ):
+            with self.subTest(script=script):
+                scratch = self.scratch()
+                temp = scratch / "tmp"
+                temp.mkdir()
+                _, _, result = self.build_packages(
+                    scratch=scratch, source=source, script=script, arguments=arguments,
+                    prepare=self.install_query_tools if checker else None,
+                    server=SERVER_PROGRAM, environment={"TMPDIR": "../tmp"},
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("are byte-identical" if checker else "Built ", result.stdout)
+                for prefix in ("granary-reproducible", "granary-nfpm"):
+                    self.assertFalse(list(temp.glob(f"{prefix}.*")))
+
+    def test_checker_reads_the_server_rpm_and_its_program(self):
+        """Check that the two-build verifier reports faults in the server RPM or its payload."""
+        for change, message, path_variable in (
+            ('printf "%s\\n" "$CARGO_HOME" >> granary-server', "build-machine paths", "CARGO_HOME"),
+            ('printf "%s\\n" "$(cd "$RUSTUP_HOME" && pwd -P)" >> granary-server', "build-machine paths", "RUSTUP_HOME"),
+            ('printf "%s\\n" "$TMPDIR" >> granary-server', "build-machine paths", "TMPDIR"),
+            ('printf "dynamic\\n" >> granary-server', "granary-server needs a dynamic loader", None),
+            (None, "The first build wrote no granary-server.rpm.", None),
+            ('printf "%s\\n" "$PWD" >> server.env.example', "the two builds", None),
+        ):
+            with self.subTest(change=change):
+                source = self.scratch()
+                self.copy_package_inputs(source)
+                builder = source / "packaging/build-packages.sh"
+                if change is None:
+                    # Let the builder complete before simulating a missing published artifact.
+                    with builder.open("a") as script:
+                        script.write('\nrm -- "$output_dir/granary-server.rpm"\n')
+                else:
+                    needle = '        run_nfpm "$1" "$format" "$1.$format"'
+                    original = builder.read_text()
+                    self.assertIn(needle, original)
+                    builder.write_text(original.replace(
+                        needle, f'        if [ "$1.$format" = granary-server.rpm ]; then {change}; fi\n' + needle))
+                ARCHIVE["DEBIAN"]["commit_all"](source)
+
+                def prepare(build):
+                    """Make the readelf stand-in distinguish the altered RPM executable."""
+                    self.install_query_tools(build)
+                    readelf = build.scratch / "bin/readelf"
+                    with readelf.open("a") as tool:
+                        tool.write('for file do :; done\n'
+                                   'if grep -q dynamic "$file"; then echo "  INTERP detected"; fi\n')
+
+                environment = {}
+                if path_variable:
+                    paths = self.scratch()
+                    (paths / "physical").mkdir()
+                    link = paths / "link"
+                    link.symlink_to("physical")
+                    environment[path_variable] = str(link)
+                _, _, result = self.build_packages(source=source, script="check-reproducible-packages.sh",
+                                                  arguments=("server",), prepare=prepare, server=SERVER_PROGRAM,
+                                                  environment=environment)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(message, result.stderr)
+                if path_variable:
+                    self.assertIn(str(paths / "physical"), result.stderr)
+                if message == "the two builds":
+                    self.assertIn("./granary-server.rpm/usr/share/doc/granary-server/server.env.example", result.stderr)
+
+    def test_server_refuses_bad_elf_and_version_evidence(self):
+        for identity, headers, elf_type, diagnostic in (
+            ("path+file:///granary/crates/granary-server#bad", "  LOAD fixture", "DYN", "unsupported package ID"),
+            ("path+file:///granary/crates/granary-server#2.3.4", "  LOAD fixture\n  INTERP fixture", "DYN",
+             "granary-server needs a dynamic loader"),
+            ("path+file:///granary/crates/granary-server#2.3.4", "  LOAD fixture", "CORE",
+             "granary-server is not an executable ELF program"),
+        ):
+            with self.subTest(identity=identity, headers=headers, elf_type=elf_type):
+                def prepare(build):
+                    """Override the artifact ID that identifies the built binary."""
+                    build.server_package_id = identity
+
+                _, archive, result = self.build_packages(script="build-packages.sh", arguments=("server",),
+                                                         prepare=prepare, server=SERVER_PROGRAM, headers=headers,
+                                                         elf_type=elf_type)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(diagnostic, result.stderr)
+                self.assertFalse(list(archive.parent.iterdir()))
+
+    def test_server_install_scripts_leave_the_service_and_data_alone(self):
+        _, output = self.build_server()
+        _, postinst, postrm = self.read_deb_control(output / "granary-server.deb")
+        rpm = output / "granary-server.rpm"
+        for phase, script, install_args, other_args in (
+            ("DEB postinst", postinst, DEB_CONFIGURE_ARGS, DEB_OTHER_POSTINST_ARGS),
+            ("RPM postinstall", read_rpm(rpm, "--qf", "%{POSTIN}"), ("1", "2"), ()),
+            ("DEB postrm", postrm, (), DEB_POSTRM_ARGS),
+            ("RPM postremove", read_rpm(rpm, "--qf", "%{POSTUN}"), (), ("0", "1", "2")),
+        ):
+            self.assertEqual(script.partition("\n")[0], "#!/bin/sh", phase)
+            for argument in (*install_args, *other_args):
+                for account in ("present", "absent", "no-group", "no-user", "no-useradd", "no-groupadd",
+                                "groupadd-fails", "useradd-fails", "no-getent", "group-lookup-fails",
+                                "user-lookup-fails", "container"):
+                    with self.subTest(phase=phase, argument=argument, account=account):
+                        self.check_server_script(script, argument, account, argument in install_args)
+
+    def check_server_script(self, script, argument, account, creates):
+        """Exercise a shipped script with an isolated command path and scratch data."""
+        root = self.scratch()
+        log = root / "commands"
+        live_systemd = root / "run/systemd/system"
+        if account != "container":
+            live_systemd.mkdir(parents=True)
+        script = script.replace(" /run/systemd/system ", f" {shlex.quote(str(live_systemd))} ")
+        folders = (root / "gran", root / "var/cache/granary")
+        for folder in folders:
+            folder.mkdir(parents=True)
+        for path in ("var/lib/granary/authority/state", "etc/granary/server.env", "etc/granary/volumes/v.card"):
+            write(root / path, path)
+            script = script.replace(f" /{path}", f" {shlex.quote(str(root / path))}")
+        for tool in ("systemctl", "getent", "groupadd", "useradd", "chown", "chmod", "rm", "mkdir", "rmdir"):
+            if account == f"no-{tool}":
+                continue
+            if tool == "getent":
+                command = f'test "$2" = granary || exit 7\ncase "$1:{account}" in\n'
+                command += ('passwd:present|group:present|passwd:no-group|group:no-user|group:user-lookup-fails) exit 0 ;;\n'
+                            'group:group-lookup-fails|passwd:user-lookup-fails) exit 3 ;;\n*) exit 2 ;;\nesac')
+            elif tool == "rmdir":
+                command = 'case "$1" in /gran|/var/cache/granary) exec /bin/rmdir "$PWD$1" ;; *) exit 2 ;; esac'
+            else:
+                command = f'printf "%s %s\n" {tool} "$*" >> {shlex.quote(str(log))}\n'
+                command += f'exit {int(account == tool + "-fails")}'
+            write(root / f"bin/{tool}", "#!/bin/sh\n" + command + "\n").chmod(0o755)
+        result = subprocess.run(["/bin/sh", "-c", script, "script", *argument.split()], cwd=root,
+                                env={"PATH": str(root / "bin")}, capture_output=True, text=True, timeout=10)
+        expected = []
+        failure = creates and account in ("no-useradd", "no-groupadd", "groupadd-fails", "useradd-fails",
+                                          "no-getent", "group-lookup-fails", "user-lookup-fails")
+        if creates and account in ("absent", "no-group", "no-useradd", "groupadd-fails", "useradd-fails", "container"):
+            expected.append("groupadd -r granary")
+        if creates and account in ("absent", "no-user", "useradd-fails", "container"):
+            expected.append("useradd -r -g granary -d /var/lib/granary -M -s /bin/false granary")
+        if not failure and account != "container":
+            expected.append("systemctl daemon-reload")
+        self.assertEqual(log.read_text().splitlines() if log.exists() else [], expected)
+        self.assertEqual(result.returncode, int(failure), result.stderr)
+        if failure:
+            if account == "no-getent":
+                self.assertIn("could not look up the granary group because getent is missing", result.stderr)
+            elif account in ("no-groupadd", "groupadd-fails", "group-lookup-fails"):
+                self.assertIn("could not create the granary group", result.stderr)
+            else:
+                self.assertIn("could not create the granary user", result.stderr)
+        for name in ("var/lib/granary/authority/state", "etc/granary/server.env", "etc/granary/volumes/v.card"):
+            self.assertEqual((root / name).read_text(), name)
+        for folder in folders:
+            self.assertTrue(folder.is_dir(), f"{folder.relative_to(root)} was removed")
 
 
 class PackageInputTests(PackageBuildTest):
@@ -564,8 +1117,11 @@ class PackageInputTests(PackageBuildTest):
         """Check that a valid archive cannot run a program that fails the binary pin."""
         self.check_nfpm_extraction(binary_matches=False)
 
-    def check_nfpm_extraction(self, *, binary_matches):
-        """Exercise extraction from a pinned synthetic archive with independent binary pins."""
+    def test_nfpm_refuses_a_directory_at_the_archive_cache_path(self):
+        self.check_nfpm_extraction(binary_matches=True, cache_is_directory=True)
+
+    def check_nfpm_extraction(self, *, binary_matches, cache_is_directory=False):
+        """Exercise the wrapper with a synthetic archive and an independently pinned binary."""
         scratch = self.scratch()
         binary = b"#!/bin/sh\necho fixture extracted\n"
         archive = scratch / "nfpm-fixture.tar.gz"
@@ -581,13 +1137,27 @@ class PackageInputTests(PackageBuildTest):
         tar = shutil.which("tar", path=os.defpath)
         write(scratch / "bin/tar", '#!/bin/sh\ntest -z "${TAR_OPTIONS+x}${GZIP+x}" || exit 7\n'
               f'exec {shlex.quote(tar)} "$@"\n').chmod(0o755)
+        write(scratch / "bin/uname", '#!/bin/sh\ncase "$1" in -s) echo Linux ;; -m) echo x86_64 ;; esac\n').chmod(0o755)
+        (scratch / "bin/python3").symlink_to(sys.executable)
+        cached_archive = scratch / "target/nfpm/nfpm_2.49.2_Linux_x86_64.tar.gz"
+        (scratch / "tmp").mkdir()
+        if cache_is_directory:
+            cached_archive.mkdir(parents=True)
+            write(scratch / "bin/curl", '#!/bin/sh\nwhile [ "$1" != -o ]; do shift; done\n'
+                  f'cp {shlex.quote(str(archive))} "$2"\n').chmod(0o755)
         result = subprocess.run(
             ["sh", script_path, "--version"], cwd=scratch,
-            env={**os.environ, "PATH": f"{scratch / 'bin'}:{os.defpath}", "TMPDIR": str(scratch),
-                 "GRANARY_NFPM_ARCHIVE": str(archive), "GRANARY_NFPM_BINARY": "", "GRANARY_NFPM_OFFLINE": "1",
+            env={**os.environ, "PATH": f"{scratch / 'bin'}:{os.defpath}", "TMPDIR": "tmp",
+                 "CARGO_TARGET_DIR": str(scratch / "target"), "GRANARY_NFPM_BINARY": "",
+                 "GRANARY_NFPM_ARCHIVE": "" if cache_is_directory else str(archive),
+                 "GRANARY_NFPM_OFFLINE": "0" if cache_is_directory else "1",
                  "TAR_OPTIONS": "--strip-components=1", "GZIP": "--quiet"},
             capture_output=True, text=True, timeout=30)
-        if binary_matches:
+        if cache_is_directory:
+            self.assertEqual((result.returncode, result.stdout), (1, ""), result.stderr)
+            self.assertIn(str(cached_archive), result.stderr)
+            self.assertFalse(list(cached_archive.iterdir()))
+        elif binary_matches:
             self.assertEqual((result.returncode, result.stdout), (0, "fixture extracted\n"), result.stderr)
         else:
             self.assertEqual((result.returncode, result.stdout), (1, ""), result.stderr)

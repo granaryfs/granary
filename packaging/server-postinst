@@ -1,0 +1,31 @@
+#!/bin/sh
+# SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
+# SPDX-License-Identifier: Apache-2.0
+
+# Creates the service account when needed and asks systemd to reload units. Starts, stops and enables nothing.
+set -e
+
+case "$1" in
+configure | 1 | 2)
+    if ! command -v getent >/dev/null; then
+        echo 'granary-server: could not look up the granary group because getent is missing, so check with command -v getent' >&2
+        exit 1
+    fi
+    if getent group granary >/dev/null; then
+        :
+    elif [ "$?" -ne 2 ] || ! groupadd -r granary; then
+        echo 'granary-server: could not create the granary group, so check with getent group granary' >&2
+        exit 1
+    fi
+    if getent passwd granary >/dev/null; then
+        :
+    elif [ "$?" -ne 2 ] || ! useradd -r -g granary -d /var/lib/granary -M -s /bin/false granary; then
+        echo 'granary-server: could not create the granary user, so check with getent passwd granary' >&2
+        exit 1
+    fi
+    ;;
+esac
+
+if [ -d /run/systemd/system ]; then
+    systemctl daemon-reload || :
+fi

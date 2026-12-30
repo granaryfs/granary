@@ -8,6 +8,14 @@
 # `set -eu` and calls each function directly, so that a refusal ends the
 # calling script. SOURCE_DIR is the physical path of the source tree.
 
+# Keeps a relative TMPDIR anchored to the caller when a builder changes directory.
+resolve_build_tmpdir() {
+    case "${TMPDIR:-}" in
+        '' | /*) ;;
+        *) TMPDIR="$1/$TMPDIR"; export TMPDIR ;;
+    esac
+}
+
 # Resolves a directory, relative to the source tree, to its absolute physical
 # path, creating it if needed, so that the compiler flags below name the same
 # paths that cargo and rustc see.
@@ -178,6 +186,20 @@ check_two_builds() {
         )
     done
 
+    # Diagnose missing outputs before an extractor opens them.
+    same_builds=yes
+    missing=
+    for file in $built_files; do
+        for build in first second; do
+            if [ ! -e "$scratch/$build/$file" ]; then
+                printf 'The %s build wrote no %s.\n' "$build" "$file" >&2
+                missing=yes
+            fi
+        done
+        cmp -s -- "$scratch/first/$file" "$scratch/second/$file" || same_builds=
+    done
+    [ -z "$missing" ] || return 1
+
     first=$scratch/first/$package
     status=0
 
@@ -203,16 +225,6 @@ check_two_builds() {
         status=1
     fi
 
-    same_builds=yes
-    for file in $built_files; do
-        for build in first second; do
-            if [ ! -e "$scratch/$build/$file" ]; then
-                printf 'The %s build wrote no %s.\n' "$build" "$file" >&2
-            fi
-        done
-        # cmp also fails if a file is missing.
-        cmp -s -- "$scratch/first/$file" "$scratch/second/$file" || same_builds=
-    done
     if [ -n "$same_builds" ]; then
         printf 'Both builds of %s are byte-identical: %s\n' "$commit" "$(sha256sum -- "$first" | cut -d' ' -f1)"
     else

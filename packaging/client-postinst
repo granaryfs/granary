@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 # SPDX-License-Identifier: Apache-2.0
 #
-# Used by granary.deb and the client DEB/RPMs. RPM $1 is 1 on install and 2 on upgrade.
+# Used by the granary-client DEB and RPMs. RPM $1 is 1 on install and 2 on upgrade.
 # Makes the two base folders of gran-boot@.service. Starts, stops and enables nothing.
 set -e
 

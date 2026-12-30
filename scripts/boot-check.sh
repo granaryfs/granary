@@ -4,7 +4,7 @@
 #
 # Checks gran-boot@.service with real mounts on the systemd of this machine.
 #
-#   usage: boot-check.sh <gran> <granary-server> [<granary.deb>]
+#   usage: boot-check.sh <gran> <granary-server> [<granary-client.deb|granary-client.rpm>]
 #          boot-check.sh clean-up
 #
 # Run it as root on a machine that you can throw away, and never on one that uses
@@ -14,9 +14,8 @@
 # "clean-up" does the same after a run that was killed, and nothing if there
 # is no list. The script needs openssl, findmnt and unshare.
 #
-# On a system with dpkg, the volumes are mounted by an installed package: the one
-# given, or a small one from the same service and package scripts with <gran> in it.
-# On other systems the files are installed by hand.
+# Pass a client DEB or RPM to test the built package. With two arguments, use
+# a minimal client DEB on dpkg systems and install the files by hand elsewhere.
 #
 # Assertions print PASS or FAIL. After the first file is made, a failed prerequisite
 # stops the run and the script cleans up. The script prints "BOOT-CHECK: PASS" on success and does not reboot.
@@ -24,7 +23,7 @@ set -uo pipefail
 
 die() { echo "boot-check: $*" >&2; exit 2; }
 work=/var/lib/boot-check
-# Each line is a kind and a name: package, unit, mount, file, folder or tree. Only root
+# Each line is a kind and a name: package, rpm-package, unit, mount, file, folder or tree. Only root
 # can write in /var/lib, so nobody else can put a name on the list.
 made=/var/lib/boot-check.made
 units=/etc/systemd/system
@@ -91,7 +90,10 @@ clean_up() {
     esac
   done <<< "$records"
   while read -r kind name; do
-    [ "$kind" != package ] || dpkg --purge "$name" > /dev/null 2>&1
+    case $kind in
+      package) dpkg --purge "$name" > /dev/null 2>&1 ;;
+      rpm-package) rpm -e "$name" > /dev/null 2>&1 ;;
+    esac
   done <<< "$records"
   while read -r kind name; do
     case $kind in
@@ -100,6 +102,9 @@ clean_up() {
         dpkg -s "$name" > /dev/null 2>&1
         # For a single package, status 1 means there is no package record.
         [ "$?" = 1 ] && continue
+        ;;
+      rpm-package)
+        rows=$(rpm -qa --qf '%{NAME}\n') && [[ $'\n'$rows$'\n' != *$'\n'"$name"$'\n'* ]] && continue
         ;;
       mount) rows=$(on "$name") && [ -z "$rows" ] && continue ;;
       *) continue ;;
@@ -153,9 +158,26 @@ if [ "${1:-}" = clean-up ] && [ $# -eq 1 ]; then
   clean_up
   exit
 fi
-[ $# -eq 2 ] || [ $# -eq 3 ] || die "usage: $0 <gran> <granary-server> [<granary.deb>], or $0 clean-up"
+[ $# -eq 2 ] || [ $# -eq 3 ] || die "usage: $0 <gran> <granary-server> [<granary-client.deb|granary-client.rpm>], or $0 clean-up"
 REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd -P)
-gran=$(readlink -f -- "$1") server=$(readlink -f -- "$2") deb=${3:+$(readlink -f -- "$3")}
+gran=$(readlink -f -- "$1") server=$(readlink -f -- "$2") package=${3:+$(readlink -f -- "$3")}
+format=
+if [ $# -eq 3 ]; then
+  [ -f "$package" ] || die "the client package cannot be read: $3"
+  case "$package" in
+    *.deb)
+      [ "$(dpkg-deb -f "$package" Package)" = granary-client ] || die "expected a granary-client DEB"
+      format=deb
+      ;;
+    *.rpm)
+      [ "$(rpm -qp --qf '%{NAME}' "$package")" = granary-client ] || die "expected a granary-client RPM"
+      format=rpm
+      ;;
+    *) die "expected a client DEB or RPM: $package" ;;
+  esac
+elif command -v dpkg-deb > /dev/null; then
+  format=deb
+fi
 [ -d /run/systemd/system ] || die "systemd does not run here"
 [ -x "$gran" ] && [ -x "$server" ] || die "gran and granary-server must be executable"
 for tool in systemctl systemd-escape systemd-run journalctl findmnt unshare openssl runuser awk sed od timeout; do
@@ -165,9 +187,18 @@ id nobody > /dev/null 2>&1 || die "there is no user nobody"
 consumer=build-with-tools.service
 [ ! -e "$made" ] && [ ! -L "$made" ] ||
   die "$made is there from an earlier run, run sudo bash $(printf '%q' "$0") clean-up"
-for path in /gran /var/cache/granary /etc/granary /usr/bin/gran /usr/bin/granary-server /usr/local/bin/gran \
-  /usr/local/sbin/build-with-tools $work \
-  /{usr/lib,lib,etc,run}/systemd/system/{gran-boot@*,gran-mount@*,$consumer,var-cache-granary.mount,boot-check-*}; do
+paths=(/gran /var/cache/granary /etc/granary /usr/bin/gran /usr/bin/granary-server /usr/local/bin/gran
+  /usr/local/sbin/build-with-tools "$work"
+  /{usr/lib,lib,etc,run}/systemd/system/{gran-boot@*,gran-mount@*,$consumer,var-cache-granary.mount,boot-check-*})
+if [ -n "$package" ]; then
+  paths+=(/usr/sbin/mount.gran /usr/share/bash-completion/completions/gran
+    /usr/share/fish/vendor_completions.d/gran.fish /usr/share/doc/granary-client)
+  case "$format" in
+    deb) paths+=(/usr/share/zsh/vendor-completions/_gran) ;;
+    rpm) paths+=(/usr/share/zsh/site-functions/_gran) ;;
+  esac
+fi
+for path in "${paths[@]}"; do
   { [ -e "$path" ] || [ -L "$path" ]; } && die "$path is there already"
 done
 # shellcheck source=unit-lint.sh
@@ -182,7 +213,7 @@ letters=$(printf 'a%.0s' {1..63})
 # 226 bytes, the longest instance that gran takes. The hyphen counts as four.
 long=boot-check${letters:10}.$letters.${letters:32}/${letters//a/v}
 guide=$REPO_ROOT/docs/operating-a-mount.md
-packaged=0 failed=0
+failed=0
 
 # ---------------------------------------------------------------------------
 # Helpers.
@@ -389,21 +420,22 @@ check "%I is only in the description" "$(grep -v '^#' "$file" | grep '%I')" "Des
 
 # ---------------------------------------------------------------------------
 say "installation"
-small_package() (
+# Builds the client fixture for CI runs that supply only the two binaries.
+client_deb_fixture() (
   umask 022
-  mkdir -p package/DEBIAN package/usr/bin package/usr/lib/systemd/system
-  install -m 755 "$gran" package/usr/bin/gran
-  install -m 644 "$file" package/usr/lib/systemd/system
-  install -m 755 "$REPO_ROOT/packaging/debian-postinst" package/DEBIAN/postinst
-  install -m 755 "$REPO_ROOT/packaging/debian-postrm" package/DEBIAN/postrm
-  printf 'Package: granary\nVersion: 1\nArchitecture: all\nMaintainer: none\nDescription: check\n' \
-    > package/DEBIAN/control
-  dpkg-deb --build package granary.deb
+  mkdir -p package/DEBIAN package/usr/bin package/usr/lib/systemd/system &&
+    install -m 755 "$gran" package/usr/bin/gran &&
+    install -m 644 "$file" package/usr/lib/systemd/system &&
+    install -m 755 "$REPO_ROOT/packaging/client-postinst" package/DEBIAN/postinst &&
+    install -m 755 "$REPO_ROOT/packaging/systemd-postrm" package/DEBIAN/postrm &&
+    printf 'Package: granary-client\nVersion: 1\nArchitecture: all\nMaintainer: none\nDescription: check\n' \
+      > package/DEBIAN/control &&
+    dpkg-deb --build package granary-client.deb
 )
 # newer_package: the same package with a higher version.
 newer_package() (
   umask 022
-  dpkg-deb -R "$deb" newer && sed -i 's/^Version: .*/&+boot.check/' newer/DEBIAN/control &&
+  dpkg-deb -R "$package" newer && sed -i 's/^Version: .*/&+boot.check/' newer/DEBIAN/control &&
     dpkg-deb --build newer newer.deb
 )
 # install_unit <file>
@@ -420,28 +452,44 @@ for name in "$one" "$two" "$long"; do
   note tree "$units/$name.d"
 done
 note tree "/var/cache/granary/${one%/*}" "/var/cache/granary/${two%/*}" "/var/cache/granary/${long%/*}"
-if command -v dpkg-deb > /dev/null; then
-  dpkg -s granary > /dev/null 2>&1 && die "the package granary is installed already"
-  if [ -z "$deb" ]; then small_package > package.log 2>&1 || die "$(cat package.log)"; deb=$work/granary.deb; fi
-  packaged=1
-  put_in() { (umask 077; dpkg -i "${1:-$deb}"); }
-  note package granary
+if [ "$format" = deb ]; then
+  for name in granary granary-client; do
+    dpkg -s "$name" > /dev/null 2>&1 && die "the package $name is installed already"
+  done
+  if [ -z "$package" ]; then
+    client_deb_fixture > package.log 2>&1 || die "$(cat package.log)"
+    package=$work/granary-client.deb
+  fi
+  put_in() { (umask 077; dpkg -i "${1:-$package}"); }
+  remove_client() { dpkg -r granary-client; }
+  purge_client() { dpkg --purge granary-client; }
+  note package granary-client
+elif [ "$format" = rpm ]; then
+  packages=$(rpm -qa --qf '%{NAME}\n') || die "could not query the RPM database"
+  if grep -Eq '^(granary|granary-client)$' <<< "$packages"; then die "a GranaryFS client package is installed already"; fi
+  put_in() { (umask 077; rpm -U --replacepkgs "$package"); }
+  remove_client() { rpm -e granary-client; }
+  note rpm-package granary-client
+fi
+if [ -n "$format" ]; then
   echo "a file" > /gran
   ok "the package installs with a file named /gran" put_in
   check "and leaves it alone" "$(cat /gran) $(base /var/cache/granary)" "a file 755 root directory"
-  ok "it is purged" dpkg --purge granary
+  ok "it is removed" remove_client
+  if [ "$format" = deb ]; then ok "it is purged" purge_client; fi
   rm /gran; rmdir /var/cache/granary
   ln -s /nowhere/boot-check /gran
   mkdir -m 711 /var/cache/granary
   ok "the package installs with a dangling link and a changed directory" put_in
   check "and leaves both alone" "$(readlink /gran) $(base /var/cache/granary)" \
     "/nowhere/boot-check 711 root directory"
-  ok "it is removed" dpkg -r granary
+  ok "it is removed" remove_client
   rm /gran; mkdir disk; ln -s $work/disk /gran; rmdir /var/cache/granary
   ok "it installs with a link to a directory" put_in
   check "leaves the link, and makes the missing directory" "$(readlink /gran) $(base /var/cache/granary)" \
     "$work/disk 755 root directory"
-  ok "it is purged" dpkg --purge granary
+  ok "it is removed" remove_client
+  if [ "$format" = deb ]; then ok "it is purged" purge_client; fi
   check "and the directory stays" "$(base /var/cache/granary)" "755 root directory"
   rm /gran; rmdir /var/cache/granary
   ok "it installs without any of them" put_in
@@ -449,9 +497,9 @@ else
   note file /usr/bin/gran $units/gran-boot@.service
   put_in() {
     install -m 755 "$gran" /usr/bin/gran && install_unit "$file" &&
-      (umask 077; sh "$REPO_ROOT/packaging/debian-postinst" configure)
+      (umask 077; sh "$REPO_ROOT/packaging/client-postinst" configure)
   }
-  echo "no dpkg here: the files are installed by hand"
+  echo "installing the files by hand"
   ok "the files are installed" put_in
 fi
 check "both directories have 0755, also with umask 077" "$(base /gran), $(base /var/cache/granary)" \
@@ -775,7 +823,7 @@ check "whose service ends well" "$(row "$two")$(state "$(unit "$two")") $(prop "
 check "and the last one still works" "$(readme "$one")" "one, version 3"
 
 # ---------------------------------------------------------------------------
-if [ $packaged = 1 ]; then
+if [ -n "$format" ]; then
   say "upgrade, removal and new installation"
   systemctl enable "$(unit "$two")" 2> /dev/null
   seq_drop_in "$long" 41 || exit 1
@@ -793,24 +841,34 @@ if [ $packaged = 1 ]; then
   }
   chmod 751 /gran
   pid=$(prop "$(unit "$one")" MainPID)
-  ok "a newer package can be made" newer_package
-  old_version=$(dpkg-query -W -f '${Version}' granary)
-  ok "it is installed over a running service" put_in newer.deb
-  check "and is the newer version" "$(dpkg-query -W -f '${Version}' granary)" "$old_version+boot.check"
-  goes_on "upgrade"
-  check "upgrade: /gran keeps its mode" "$(stat -c %a /gran)" 751
+  action=reinstall
+  if [ "$format" = deb ]; then
+    action=upgrade
+    ok "a newer package can be made" newer_package
+    old_version=$(dpkg-query -W -f '${Version}' granary-client)
+    ok "it is installed over a running service" put_in newer.deb
+    check "and is the newer version" "$(dpkg-query -W -f '${Version}' granary-client)" "$old_version+boot.check"
+  else
+    ok "it is reinstalled over a running service" put_in
+  fi
+  goes_on "$action"
+  check "$action: /gran keeps its mode" "$(stat -c %a /gran)" 751
   chmod 755 /gran
-  check "upgrade: the settings are as before" "$(settings)" "enabled enabled disabled seq.conf"
+  check "$action: the settings are as before" "$(settings)" "enabled enabled disabled seq.conf"
   systemctl disable "$(unit "$two")" 2> /dev/null
   kept=$(tree /etc/granary /var/cache/granary) || { fail "the tree before package removal can be read" "tree read failed"; exit 1; }
-  ok "it is removed while a volume is mounted" dpkg -r granary
+  ok "it is removed while a volume is mounted" remove_client
   goes_on "removal"
   check "removal: the settings stay, with the change made just before" "$(settings)" \
     "enabled disabled disabled seq.conf"
-  ok "it is purged" dpkg --purge granary
-  goes_on "purge"
-  check_output "purge: cards and directories stay" "$kept" tree /etc/granary /var/cache/granary
-  check "purge: the settings stay" "$(settings)" "enabled disabled disabled seq.conf"
+  action=removal
+  if [ "$format" = deb ]; then
+    ok "it is purged" purge_client
+    action=purge
+    goes_on "$action"
+  fi
+  check_output "$action: cards and directories stay" "$kept" tree /etc/granary /var/cache/granary
+  check "$action: the settings stay" "$(settings)" "enabled disabled disabled seq.conf"
   ok "it is installed again" put_in
   goes_on "new installation"
   check "new installation: the instances are as before the removal" \

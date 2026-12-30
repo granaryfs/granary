@@ -2538,7 +2538,7 @@ start after 90 seconds by default, so raise the consumer's `TimeoutStartSec=`.
 Build the package for your machine's processor, or get that package from your
 maintainer. Use `granary-client-rhel7.rpm` on RHEL 7.9 x86_64 and
 `granary-client.rpm` on newer RPM systems. Follow the
-[build instructions](https://github.com/granaryfs/granary/blob/main/packaging/README.md#build-the-client-packages) to build it.
+[build instructions](https://github.com/granaryfs/granary/blob/main/packaging/README.md#build-the-client-and-server-packages) to build it.
 
 From the directory holding the package, run the command for your distribution.
 
@@ -2579,9 +2579,15 @@ ls -l /usr/local/bin/gran \
 If the machine has a `granary` package older than `0.1.0~`, installing only
 `granary-client` removes that package and its `/usr/bin/granary-server`.
 This includes `0.0.1~trial.1` and `0.0.1`.
-The server's data stays on the machine. The server package follows
-separately. If this machine needs the server, keep the old package until
-you can install both replacements in the same package-manager transaction.
+The server's data stays on the machine. If it needs both programs, install
+both replacements in one transaction.
+
+```sh
+sudo apt install ./granary-client.deb ./granary-server.deb
+```
+
+Follow the [server guide](https://github.com/granaryfs/granary/blob/main/docs/operating-the-server.md#install-the-server-package)
+to configure and start the server.
 
 ### Upgrade or remove the client package
 
