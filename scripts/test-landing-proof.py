@@ -5,8 +5,8 @@
 
 import hashlib
 import json
-import os
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -14,6 +14,7 @@ import unittest
 
 
 CHECK = Path(__file__).resolve().with_name("check-pr-message.py")
+MESSAGE_SUPPORT = runpy.run_path(str(CHECK.with_name("message-test-support.py")))
 AUTHOR = "Alice Example <alice@example.invalid>"
 ALICE = f"Signed-off-by: {AUTHOR}"
 BOB = "Signed-off-by: Bob Example <bob@example.invalid>"
@@ -38,22 +39,13 @@ class LandingProofTests(unittest.TestCase):
         self.message.write_bytes(f"change behavior\n\nExplain what changed.\n\n{METADATA}\n{ALICE}\n{BOB}\n".encode())
 
     def git(self, *args, data=None, author=AUTHOR):
-        name, email = author.split(" <", 1)
-        env = dict(os.environ, GIT_AUTHOR_NAME=name, GIT_AUTHOR_EMAIL=email[:-1],
-                   GIT_COMMITTER_NAME="Fixture", GIT_COMMITTER_EMAIL="fixture@example.invalid")
-        return subprocess.check_output(["git", *args], cwd=self.repo, env=env, input=data)
+        return MESSAGE_SUPPORT["git"](self.repo, *args, data=data, author=author)
 
     def tree(self, contents):
-        blob = self.git("hash-object", "-w", "--stdin", data=contents.encode()).strip()
-        return self.git("mktree", data=b"100644 blob " + blob + b"\tfile\n").decode().strip()
+        return MESSAGE_SUPPORT["create_tree"](self.repo, contents, author=AUTHOR)
 
     def commit(self, tree, parents, message, author=AUTHOR):
-        args = ["commit-tree", tree]
-        for parent in parents:
-            args.extend(["-p", parent])
-        if isinstance(message, str):
-            message = message.encode()
-        return self.git(*args, data=message, author=author).decode().strip()
+        return MESSAGE_SUPPORT["create_commit"](self.repo, tree, parents, message, author=author)
 
     def make_tested_merge(self, base, head):
         return self.commit(self.squash_tree, [base, head], "test merge\n")

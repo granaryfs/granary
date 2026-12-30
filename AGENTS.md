@@ -12,7 +12,7 @@ The repository rules apply to every agent and to the people directing them. Writ
 ## Start here
 
 - [README.md](README.md) describes the project and maps the crates.
-- [CONTRIBUTING.md](CONTRIBUTING.md) explains local checks, change classes, trailers, the DCO, review, and checked squash.
+- [CONTRIBUTING.md](CONTRIBUTING.md) explains local checks, change classes, trailers, the DCO, review, and landing through the merge queue.
 - [SECURITY.md](SECURITY.md) explains how to report vulnerabilities privately.
 - [docs/coding-standards.md](docs/coding-standards.md) lists the coding rules. Read all of them before editing code.
 - [docs/README.md](docs/README.md) points to development setup, operations, and other project guides.
@@ -105,7 +105,7 @@ Use the advisory consistency report in the `gates` job summary or run `python3 -
 
 Use [CONTRIBUTING.md](CONTRIBUTING.md) to choose the change class and fill in the `Class:`, `Assisted-by:`, and applicable `AI-Reviewed-by:` trailers. An agent never adds a `Signed-off-by:` line or signs on someone's behalf. The DCO sign-off is the human contributor's own certification.
 
-Never push to `main` or bypass review. Follow the [pull request template](.github/pull_request_template.md) and leave the checked squash to the maintainer.
+Never push to `main` or bypass review. Follow the [pull request template](.github/pull_request_template.md) and leave queueing the pull request to the maintainer.
 
 ## Security
 

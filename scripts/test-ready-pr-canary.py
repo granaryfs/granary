@@ -201,7 +201,8 @@ class ReadyCanaryTests(unittest.TestCase):
             copied = workflows / WORKFLOW.name
             shutil.copy2(GUARD_SPEC.origin, guard)
             shutil.copy2(WORKFLOW, copied)
-            shutil.copy2(WORKFLOW.with_name(GUARD.PR_METADATA_WORKFLOW), workflows)
+            for name in (GUARD.PR_METADATA_WORKFLOW, "ci.yml"):
+                shutil.copy2(WORKFLOW.with_name(name), workflows)
             command = [sys.executable, "-I", str(guard), "--public"]
             self.assertEqual(subprocess.run(command, capture_output=True).returncode, 0)
             copied.write_bytes(copied.read_bytes() + b"\n")

@@ -256,6 +256,7 @@ def fixture_workflow(workers):
 
 
 def self_test():
+    """Check CI classification, workflow bindings, and result aggregation."""
     from unittest.mock import patch
 
     cases = 0
@@ -367,8 +368,15 @@ def self_test():
             check("wrong head", ci_mode("pull_request", base, base, root), "full")
             check("wrong base", ci_mode("pull_request", head, head, root), "full")
             if label == "marked documents":
-                for event in ("push", "schedule", "workflow_dispatch", "merge_group", "future"):
+                for event in ("push", "schedule", "workflow_dispatch", "future"):
                     check(event, ci_mode(event, "", "", root), "full")
+                git("checkout", "--detach", "-q", head, cwd=root)
+                queue_parents = git("rev-list", "--parents", "-n", "1", "HEAD", cwd=root).stdout.decode().split()
+                check("merge_group fixture has one base parent", queue_parents, [head, base])
+                check("merge_group", ci_mode("merge_group", "", "", root), "full")
+                check("merge_group with marked commits", ci_mode("merge_group", head, base, root), "full")
+                check("merge_group with wrong base", ci_mode("merge_group", head, "bad", root), "full")
+                git("checkout", "--detach", "-q", merged, cwd=root)
                 put(root, "notes/" + MARKER, b"wrong\n")
                 bad = save(root)
                 check("base marker wrong bytes", merge_mode(bad, head, root), "full")
@@ -479,6 +487,16 @@ def self_test():
     # Exercise the exact workflow schema on PRs too, not just in the main freshness alarm.
     inventory = freshness()["inventory"]
     check("public matrix inventory", inventory(workflow, set(SKIPPABLE), detector=Path(__file__), public=True), None)
+    from runpy import run_path
+    guard = run_path(str(Path(__file__).with_name("check-fork-guard.py")))
+    workflow_mappings = run_path(str(Path(__file__).with_name("workflow-test-support.py")))["workflow_mappings"]
+    _, jobs = workflow_mappings(guard, workflow.name, text)
+    classify_step, = (step for step in jobs["changes"]["steps"] if step.get("id") == "mode")
+    check("changes step binds merge_group head and base", classify_step.get("env"), {
+        "EVENT": "${{ github.event_name }}",
+        "HEAD": "${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}",
+        "BASE": "${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}",
+    })
     declared_needs = re.search(r"(?m)^  ci-green:.*\n(?: +#.*\n)*    needs: \[([^\]]+)\]", text)
     if declared_needs is None:
         raise RuntimeError(f"ci-green needs fixture: got {declared_needs!r}")

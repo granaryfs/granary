@@ -114,7 +114,8 @@ def uncommented(text, *, keep_literal_runs=False):
         if line.strip() and not line.lstrip().startswith("#"):
             lines.append(line)
             if keep_literal_runs:
-                run = re.fullmatch(r"( *)(- )?run: \|(?: +#.*)? *", line)
+                # Match the same spacing around the block indicator as public_mapping.
+                run = re.fullmatch(r"( *)(- )?run: \s*\|(?:\s+#.*)?\s*", line)
                 if run:
                     run_indent = len(run[1]) + len(run[2] or "")
     return lines
@@ -310,7 +311,7 @@ def check_workflow(name, text, public=False, path=None, raw=None):
             digest = hashlib.sha256(raw if raw is not None else text.encode("utf-8")).hexdigest()
             if digest != REVIEWED_WORKFLOW_PINS[reviewed]:
                 raise ValueError(f"{name}: workflow differs from reviewed bytes")
-        check_public(name, root, on, blocks, lines, reviewed=reviewed)
+        check_public(name, root, on, blocks, lines, reviewed=reviewed, text=text)
         return len(blocks), 0
     if "ci-green" in blocks and any(line.startswith("defaults:") for line in root):
         raise ValueError(f"{name}: a workflow-level `defaults:` could let ci-green's refusal step fail softly")
@@ -325,6 +326,8 @@ def check_workflow(name, text, public=False, path=None, raw=None):
     if own and not on <= TRIGGERS:
         raise ValueError(f"{name}: a workflow with jobs on this repository's runners"
                          f" triggers on {sorted(on - TRIGGERS)}, which the fork guard does not read")
+    if "merge_group" in on:
+        check_merge_group_trigger(name, workflow_header(lines), on)
     return len(blocks), own
 
 
@@ -347,6 +350,15 @@ PR_METADATA_READ_ENV = {
 PR_METADATA_TYPES = {"opened", "reopened", "synchronize", "edited", "labeled", "unlabeled",
                      "ready_for_review", "converted_to_draft"}
 METADATA_PYTHON = '"$RUNNER_TEMP/pr-metadata-venv/bin/python"'
+QUEUE_MESSAGE_IF = "github.event_name == 'merge_group'"
+QUEUE_MESSAGE_ENV = {
+    "COMMIT": "${{ github.sha }}",
+    "BASE": "${{ github.event.merge_group.base_sha }}",
+    "REF": "${{ github.ref }}",
+}
+QUEUE_MESSAGE_COMMAND = (
+    f'{METADATA_PYTHON} -I scripts/check-pr-message.py queue-commit --base "$BASE" --ref "$REF" -- "$COMMIT"\n'
+)
 REVIEWED_WORKFLOW_PINS = {
     CANARY_WORKFLOW: "beb152a42ef031f16601624926548ffb392cdd5b860aab82ee4dbdaf364f98fc",
     LABEL_SYNC_WORKFLOW: "d1c85f0359df51cc978668fcce60a72170a65c50190292b717e85ade9eb572f2",
@@ -535,6 +547,17 @@ def job_steps(job, diagnostic):
     return steps
 
 
+def literal_run(step):
+    """Return the dedented shell script from a literal `run: |` step mapping."""
+    style, _, script = step["run"].partition("\n")
+    if style != "|":
+        raise ValueError("workflow replay requires a literal run block (run: |)")
+    lines = script.split("\n")
+    first = next((line for line in lines if line.strip(" ")), "")
+    indent = len(first) - len(first.lstrip(" "))
+    return "\n".join(line[indent:] for line in lines) + "\n" if first else ""
+
+
 def check_canonical_keys(name, text):
     """Refuse quoted and explicit keys, and workflow, job and step keys that are not lowercase.
 
@@ -664,6 +687,21 @@ def check_pr_metadata_triggers(header, on):
         raise ValueError(f"{PR_METADATA_WORKFLOW}: pull_request filters can skip required metadata checks")
 
 
+def check_merge_group_trigger(name, header, on, *, require_in_ci=False):
+    """Allow merge_group only in ci.yml with types: [checks_requested], requiring it when asked."""
+    if "merge_group" not in on:
+        if require_in_ci and name == "ci.yml":
+            raise ValueError(f"{name}: merge_group must specify exactly types: [checks_requested]")
+        return
+    if name != "ci.yml":
+        raise ValueError(f"{name}: merge_group is allowed only in ci.yml")
+    trigger = header["on"].get("merge_group") if isinstance(header.get("on"), dict) else None
+    types = trigger.get("types") if isinstance(trigger, dict) else None
+    if (not isinstance(trigger, dict) or set(trigger) != {"types"}
+            or types != ["checks_requested"]):
+        raise ValueError(f"{name}: merge_group must specify exactly types: [checks_requested]")
+
+
 def workspace_checkout(step, ref):
     return (
         str(step.get("uses", "")).startswith("actions/checkout@")
@@ -685,6 +723,13 @@ def unconditional_step(step):
 
 
 def check_ci_gate_suites(steps):
+    """Require full-history checkout, metadata suites, and the merge_group commit check in gates."""
+    checkout = steps[0]
+    if (not unconditional_step(checkout)
+            or not str(checkout.get("uses", "")).startswith("actions/checkout@")
+            or not isinstance(checkout.get("with"), dict)
+            or checkout["with"].get("fetch-depth") != "0"):
+        raise ValueError("ci.yml: gates job must check out full history (fetch-depth: 0) unconditionally")
     commands = {step["run"] for step in steps
                 if isinstance(step.get("run"), str) and unconditional_step(step)
                 and not matching_keys(step, "shell", "working-directory")}
@@ -692,6 +737,22 @@ def check_ci_gate_suites(steps):
         if f"'{METADATA_PYTHON} -I scripts/{suite}'" not in commands:
             raise ValueError(f"ci.yml: gates job must run {suite} unconditionally"
                              " with the default shell and working directory")
+    parser_install = next(
+        (index for index, step in enumerate(steps)
+         if step.get("name") == "Install pinned Markdown parser" and unconditional_step(step)),
+        None,
+    )
+    queue_checks = [
+        index for index, step in enumerate(steps)
+        if isinstance(step.get("run"), str) and step["run"].startswith("|\n")
+        and literal_run(step) == QUEUE_MESSAGE_COMMAND
+        and step.get("if") == QUEUE_MESSAGE_IF
+        and step.get("env") == QUEUE_MESSAGE_ENV
+        and not matching_keys(step, "shell", "working-directory")
+    ]
+    if parser_install is None or not any(index > parser_install for index in queue_checks):
+        raise ValueError("ci.yml: gates job must check the merge queue commit message on merge_group only"
+                         " with the default shell and working directory")
 
 
 def check_ref_group_job(name, job, steps):
@@ -783,7 +844,8 @@ def public_job_name(workflow, job, parsed):
     return match["name"].casefold()
 
 
-def check_public(name, root, on, blocks, lines, reviewed=None):
+def check_public(name, root, on, blocks, lines, *, text, reviewed=None):
+    """Check a public workflow, retaining the source for literal shell comparisons."""
     header = workflow_header(lines)
     ci = name == "ci.yml"
     metadata = name == PR_METADATA_WORKFLOW
@@ -798,7 +860,8 @@ def check_public(name, root, on, blocks, lines, reviewed=None):
         raise ValueError(f"{name}: expected the check-ref and sync jobs")
     if (metadata or label_workflow) and matching_keys(header, "concurrency"):
         raise ValueError(f"{name}: workflow concurrency can cancel check-ref before it runs")
-    sensitive = bool(on & {"pull_request", "workflow_call"})
+    check_merge_group_trigger(name, header, on, require_in_ci=True)
+    sensitive = bool(on & {"pull_request", "merge_group", "workflow_call"})
     if sensitive:
         public_context_scalars(header)
         # check_pr_metadata_job requires this binding in both read steps.
@@ -809,7 +872,8 @@ def check_public(name, root, on, blocks, lines, reviewed=None):
                 continue
             for expression in EXPRESSION.findall(line):
                 public_expression(expression)
-    if not on <= TRIGGERS | {"workflow_call"}:
+    allowed_triggers = TRIGGERS | {"workflow_call"} | ({"merge_group"} if ci else set())
+    if not on <= allowed_triggers:
         raise ValueError("unsupported public workflow trigger")
     if [line for line in root if line.startswith("permissions:")] != ["permissions: {}"]:
         raise ValueError("public workflow permissions must be empty")
@@ -863,7 +927,13 @@ def check_public(name, root, on, blocks, lines, reviewed=None):
             if not unconditional_step(steps[0]):
                 raise ValueError(f"{name}: expected an unconditional check-ref step")
         elif ci and job == "gates":
-            check_ci_gate_suites(steps)
+            raw_steps = job_steps(
+                workflow_job(jobs(uncommented(text, keep_literal_runs=True), name)["gates"]),
+                "public jobs require a nonempty canonical steps sequence",
+            )
+            check_ci_gate_suites(raw_steps)
+        elif name == "public-ci-candidate.yml" and not all(unconditional_step(step) for step in steps):
+            raise ValueError("candidate witness step must run unconditionally")
         if "uses" in parsed:
             raise ValueError("only candidate-identity may call a reusable workflow")
         for step in steps:
@@ -901,6 +971,7 @@ def check_public(name, root, on, blocks, lines, reviewed=None):
 
 
 def public_self_test():
+    """Exercise hosted-workflow rules against accepted and refused fixtures."""
     fixture = """name: fixture
 on: [pull_request]
 permissions: {}
@@ -1141,13 +1212,157 @@ jobs:
         case(f"CI gates soften {suite} with a case-variant key",
              text.replace(step, step + "        Continue-on-error: true\n", 1),
              "step keys must be lowercase: Continue-on-error", name=ci.name)
-    if cases != 158:
+    queue_step = (
+        "      - name: Check merge queue commit message\n"
+        "        if: github.event_name == 'merge_group'\n"
+        "        env:\n"
+        "          COMMIT: ${{ github.sha }}\n"
+        "          BASE: ${{ github.event.merge_group.base_sha }}\n"
+        "          REF: ${{ github.ref }}\n"
+        "        run: |\n"
+        f"          {METADATA_PYTHON} -I scripts/check-pr-message.py queue-commit --base \"$BASE\" --ref \"$REF\" -- \"$COMMIT\"\n"
+    )
+    if queue_step not in text:
+        raise RuntimeError("ci.yml gates job is missing the merge queue commit message check step")
+    queue_diag = "gates job must check the merge queue commit message on merge_group only"
+    case("CI gates missing merge queue commit check", text.replace(queue_step, "", 1),
+         queue_diag, name=ci.name)
+    case("CI gates unconditional merge queue commit check",
+         text.replace(queue_step, queue_step.replace("        if: github.event_name == 'merge_group'\n", "", 1), 1),
+         queue_diag, name=ci.name)
+    case("CI gates skipped merge queue commit check",
+         text.replace(queue_step, queue_step.replace("github.event_name == 'merge_group'", "false", 1), 1),
+         queue_diag, name=ci.name)
+    case("CI gates pull_request-only merge queue commit check",
+         text.replace(queue_step, queue_step.replace("github.event_name == 'merge_group'",
+                                                     "github.event_name == 'pull_request'", 1), 1),
+         queue_diag, name=ci.name)
+    case("CI gates case-variant condition on merge queue commit check",
+         text.replace(queue_step, queue_step.replace("        if:", "        If:", 1), 1),
+         "step keys must be lowercase: If", name=ci.name)
+    for binding, replacement in (
+            ("COMMIT: ${{ github.sha }}", "COMMIT: HEAD"),
+            ("BASE: ${{ github.event.merge_group.base_sha }}", "BASE: main"),
+            ("REF: ${{ github.ref }}", "REF: refs/heads/main")):
+        case(f"CI gates altered {binding.split(':', 1)[0]} on merge queue commit check",
+             text.replace(queue_step, queue_step.replace(binding, replacement, 1), 1),
+             queue_diag, name=ci.name)
+    case("CI gates override shell on merge queue commit check",
+         text.replace(queue_step, queue_step.replace("        env:\n", "        shell: bash\n        env:\n", 1), 1),
+         queue_diag, name=ci.name)
+    case("CI gates override working directory on merge queue commit check",
+         text.replace(queue_step,
+                      queue_step.replace("        env:\n", "        working-directory: .github\n        env:\n", 1), 1),
+         queue_diag, name=ci.name)
+    case("CI gates soften merge queue commit check",
+         text.replace(queue_step,
+                      queue_step.replace("        env:\n", "        continue-on-error: true\n        env:\n", 1), 1),
+         "required public steps cannot soften failures", name=ci.name)
+    case("CI gates comment line with expression before queue command",
+         text.replace(
+             queue_step,
+             queue_step.replace(
+                 "        run: |\n",
+                 "        run: |\n          # ${{ github.event.merge_group.head_commit.message }}\n", 1,
+             ), 1,
+         ),
+         queue_diag, name=ci.name)
+    case("CI gates blank line before queue command",
+         text.replace(queue_step, queue_step.replace("        run: |\n", "        run: |\n\n", 1), 1),
+         queue_diag, name=ci.name)
+    case("CI gates comment line after queue command",
+         text.replace(queue_step, queue_step + "          # trailing comment\n", 1),
+         queue_diag, name=ci.name)
+    for indicator in ("run:  |", "run: \t|", "run:  | # literal"):
+        case(f"CI gates queue script preserves comments with {indicator!r}",
+             text.replace(queue_step, queue_step.replace("run: |\n", indicator + "\n          # comment\n"), 1),
+             queue_diag, name=ci.name)
+    gates_start, gates_end = job_span(text, "gates")
+    shallow_gates = (text[:gates_start]
+                     + text[gates_start:gates_end].replace(", fetch-depth: 0", "", 1)
+                     + text[gates_end:])
+    case("CI gates checkout without full history", shallow_gates,
+         "gates job must check out full history", name=ci.name)
+    gates_checkout_with = "        with: { persist-credentials: false, fetch-depth: 0 }\n"
+    conditional_gates_checkout = (
+        text[:gates_start]
+        + text[gates_start:gates_end].replace(gates_checkout_with, "        if: false\n" + gates_checkout_with, 1)
+        + text[gates_end:]
+    )
+    if conditional_gates_checkout == text:
+        raise RuntimeError("ci.yml gates checkout mutation did not change workflow")
+    case("CI gates conditional checkout", conditional_gates_checkout,
+         "gates job must check out full history", name=ci.name)
+    case("merge_group in another workflow",
+         fixture.replace("on: [pull_request]\n",
+                         "on:\n  pull_request:\n  merge_group:\n    types: [checks_requested]\n", 1),
+         "merge_group is allowed only in ci.yml")
+    case("inline merge_group in another workflow",
+         fixture.replace("on: [pull_request]\n", "on: merge_group\n", 1),
+         "merge_group is allowed only in ci.yml")
+    case("reusable workflow with merge_group",
+         witness.replace("on:\n  workflow_call:\n",
+                         "on:\n  workflow_call:\n  merge_group:\n    types: [checks_requested]\n", 1),
+         "merge_group is allowed only in ci.yml", name=CANDIDATE_PATH.name)
+    mg_block = "  merge_group:\n    types: [checks_requested]\n"
+    if mg_block not in text:
+        raise RuntimeError("ci.yml does not declare merge_group with types: [checks_requested]")
+    case("CI merge_group with checks_requested", text, name=ci.name)
+    case("CI merge_group removed", text.replace(mg_block, "", 1),
+         "merge_group must specify exactly types: [checks_requested]", name=ci.name)
+    case("CI merge_group without types", text.replace(mg_block, "  merge_group:\n", 1),
+         "merge_group must specify exactly types: [checks_requested]", name=ci.name)
+    case("CI merge_group in inline trigger list",
+         re.sub(r"(?m)^on:\n(?:  .*\n)+", "on: [pull_request, merge_group]\n", text, count=1),
+         "merge_group must specify exactly types: [checks_requested]", name=ci.name)
+    for label, replacement in (
+            ("other type", "  merge_group:\n    types: [destroyed]\n"),
+            ("extra type", "  merge_group:\n    types: [checks_requested, destroyed]\n"),
+            ("duplicate type", "  merge_group:\n    types: [checks_requested, checks_requested]\n"),
+            ("empty types", "  merge_group:\n    types: []\n"),
+            ("extra filter key", "  merge_group:\n    types: [checks_requested]\n    branches: [main]\n"),
+            ("case-variant types key", "  merge_group:\n    Types: [checks_requested]\n")):
+        case(f"CI merge_group {label}", text.replace(mg_block, replacement, 1),
+             "merge_group must specify exactly types: [checks_requested]", name=ci.name)
+    case("merge_group-only workflow with explicit token",
+         re.sub(r"(?m)^on:\n(?:  .*\n)+", "on:\n" + mg_block, text, count=1)
+         .replace("      - run: cargo fmt --check\n", "      - run: echo '${{ github.token }}'\n", 1),
+         "explicit token", name=ci.name)
+    if cases != 191:
         raise RuntimeError(f"public guard controls missing: {cases}")
     print(f"public fork guard self-test: {cases}/{cases} fixture controls passed")
+    production_boundary_self_test()
     witness_self_test()
     canary_self_test()
     labels_sync_self_test()
     pr_metadata_self_test()
+
+
+def production_boundary_self_test():
+    """Verify the public production guard never loads unittest or *-test-support.py helpers."""
+    import subprocess
+    probe = (
+        "import os, runpy, sys\n"
+        "opened = []\n"
+        "def hook(event, args):\n"
+        "    if event == 'open' and isinstance(args[0], (str, bytes)):\n"
+        "        path = os.fsdecode(args[0])\n"
+        "        base = os.path.basename(path)\n"
+        "        if base.endswith('-test-support.py') or base.startswith('test-'):\n"
+        "            opened.append(path)\n"
+        "sys.addaudithook(hook)\n"
+        f"guard = runpy.run_path({str(Path(__file__).resolve())!r})\n"
+        "guard['check_tree'](guard['WORKFLOWS'], public=True)\n"
+        "loaded = sorted(name for name in sys.modules "
+        "if name == 'unittest' or name.startswith('unittest.') "
+        "or 'test_support' in name or 'test-support' in name)\n"
+        "assert not loaded, f'production guard loaded test modules: {loaded}'\n"
+        "assert not opened, f'production guard opened test helpers: {opened}'\n"
+    )
+    result = subprocess.run([sys.executable, "-I", "-c", probe], capture_output=True, text=True, check=False)
+    if result.returncode != 0:
+        raise RuntimeError(f"production guard boundary check failed: {result.stderr.strip()}")
+    print("public fork guard self-test: production guard loads no unittest or test-support helpers PASS")
 
 
 def canary_self_test():
@@ -1231,16 +1446,93 @@ def copied_workflow_self_test(workflow, text, diagnostic, *, label="copied path"
         raise RuntimeError(f"{workflow.name} {label} accepted")
 
 
+CANDIDATE_ENV = {
+    "PR_NUMBER": "${{ github.event.number }}",
+    "MERGE_GROUP_BASE_REF": "${{ github.event.merge_group.base_ref }}",
+    "MERGE_GROUP_BASE_SHA": "${{ github.event.merge_group.base_sha }}",
+    "MERGE_GROUP_HEAD_REF": "${{ github.event.merge_group.head_ref }}",
+    "MERGE_GROUP_HEAD_SHA": "${{ github.event.merge_group.head_sha }}",
+}
+
+
+def witness_script(text, name=CANDIDATE_PATH.name):
+    """Return the candidate witness shell script after checking its step wiring."""
+    lines = uncommented(text, keep_literal_runs=True)
+    workflow_header(lines)
+    parsed_jobs = {job: workflow_job(body) for job, body in jobs(lines, name).items()}
+    if set(parsed_jobs) != {"verify"}:
+        raise ValueError("candidate witness must define only the verify job")
+    job = parsed_jobs["verify"]
+    if not unconditional_step(job):
+        raise ValueError("candidate witness job must run unconditionally")
+    step, = job_steps(job, "expected verify step")
+    if not unconditional_step(step):
+        raise ValueError("candidate witness step must run unconditionally")
+    if matching_keys(step, "working-directory"):
+        raise ValueError("candidate witness step must not override working-directory")
+    if step.get("shell") != "bash":
+        raise ValueError("candidate witness step must use bash")
+    if step.get("env") != CANDIDATE_ENV:
+        raise ValueError(f"unexpected candidate witness env: {step.get('env')!r}")
+    return literal_run(step)
+
+
 def witness_self_test():
+    """Replay the candidate check with valid and invalid event identities."""
     import os
     import subprocess
-    import textwrap
     workflow = CANDIDATE_PATH
     text = workflow.read_text()
     check_workflow(workflow.name, text, public=True)
-    script = textwrap.dedent(text.split("        run: |\n", 1)[1])
+    script = witness_script(text, workflow.name)
+    for label, changed, diagnostic in (
+            ("conditional witness step",
+             text.replace("        shell: bash\n",
+                          "        if: github.event_name != 'merge_group'\n        shell: bash\n", 1),
+             "candidate witness step must run unconditionally"),
+            ("case-variant witness step condition",
+             text.replace("        shell: bash\n",
+                          "        If: false\n        shell: bash\n", 1),
+             "step keys must be lowercase: If"),
+            ("folded witness run block",
+             text.replace("        run: |\n", "        run: >\n", 1),
+             "literal run block")):
+        if changed == text:
+            raise RuntimeError(f"{label}: mutation did not change witness workflow")
+        try:
+            witness_script(changed, workflow.name)
+        except ValueError as exc:
+            if diagnostic not in str(exc):
+                raise RuntimeError(f"{label}: unexpected replay refusal {exc}") from exc
+        else:
+            raise RuntimeError(f"{label}: witness replay accepted mutated workflow")
+        if label != "folded witness run block":
+            try:
+                check_workflow(workflow.name, changed, public=True)
+            except ValueError as exc:
+                if diagnostic not in str(exc):
+                    raise RuntimeError(f"{label}: unexpected guard refusal {exc}") from exc
+            else:
+                raise RuntimeError(f"{label}: guard accepted mutated witness workflow")
+        print(f"candidate witness self-test: {label} PASS")
     good = dict(GITHUB_EVENT_NAME="pull_request", GITHUB_SHA="a" * 40,
-                GITHUB_REF="refs/pull/17/merge", PR_NUMBER="17")
+                GITHUB_REF="refs/pull/17/merge", PR_NUMBER="17",
+                MERGE_GROUP_BASE_REF="", MERGE_GROUP_BASE_SHA="",
+                MERGE_GROUP_HEAD_REF="", MERGE_GROUP_HEAD_SHA="")
+    queue_ref = "refs/heads/gh-readonly-queue/main/pr-17-" + "b" * 40
+    queue_env = dict(GITHUB_EVENT_NAME="merge_group", GITHUB_REF=queue_ref,
+                     MERGE_GROUP_BASE_REF="refs/heads/main", MERGE_GROUP_BASE_SHA="b" * 40,
+                     MERGE_GROUP_HEAD_REF=queue_ref, MERGE_GROUP_HEAD_SHA="a" * 40)
+    second_queue_ref = "refs/heads/gh-readonly-queue/main/pr-12-889d0210bea36161f5a2372c462e80413188040d"
+    second_queue_env = dict(
+        GITHUB_EVENT_NAME="merge_group",
+        GITHUB_SHA="3eaaaff19d444e4c0687f30e4e52825e4e7bc5d9",
+        GITHUB_REF=second_queue_ref,
+        MERGE_GROUP_BASE_REF="refs/heads/main",
+        MERGE_GROUP_BASE_SHA="889d0210bea36161f5a2372c462e80413188040d",
+        MERGE_GROUP_HEAD_REF=second_queue_ref,
+        MERGE_GROUP_HEAD_SHA="3eaaaff19d444e4c0687f30e4e52825e4e7bc5d9",
+    )
     cases = 0
     for label, changed, diagnostic in (
             ("PR merge identity", {}, None),
@@ -1255,6 +1547,28 @@ def witness_self_test():
             ("main schedule", {"GITHUB_EVENT_NAME": "schedule", "GITHUB_REF": "refs/heads/main"}, None),
             ("branch dispatch", {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": "refs/heads/topic"}, None),
             ("tag dispatch", {"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_REF": "refs/tags/v1"}, "branch ref required"),
+            *((f"{event} on merge queue ref", {**queue_env, "GITHUB_EVENT_NAME": event},
+               "merge queue ref requires merge_group") for event in (
+                   "workflow_dispatch", "pull_request", "push", "schedule", "issue_comment")),
+            ("main merge queue", queue_env, None),
+            ("main merge queue behind another PR", second_queue_env, None),
+            ("merge queue wrong base ref", {**queue_env, "MERGE_GROUP_BASE_REF": "refs/heads/other"}, "main base ref required"),
+            ("merge queue missing base ref", {**queue_env, "MERGE_GROUP_BASE_REF": ""}, "main base ref required"),
+            ("merge queue differing head ref", {**queue_env, "MERGE_GROUP_HEAD_REF": "refs/heads/gh-readonly-queue/main/pr-18-" + "b" * 40}, "merge group head ref mismatch"),
+            ("merge queue missing head ref", {**queue_env, "MERGE_GROUP_HEAD_REF": ""}, "merge group head ref mismatch"),
+            ("merge queue main ref", {**queue_env, "GITHUB_REF": "refs/heads/main", "MERGE_GROUP_HEAD_REF": "refs/heads/main"}, "main merge queue ref required"),
+            ("merge queue bare prefix", {**queue_env, "GITHUB_REF": "refs/heads/gh-readonly-queue/main", "MERGE_GROUP_HEAD_REF": "refs/heads/gh-readonly-queue/main"}, "main merge queue ref required"),
+            ("merge queue empty suffix", {**queue_env, "GITHUB_REF": "refs/heads/gh-readonly-queue/main/", "MERGE_GROUP_HEAD_REF": "refs/heads/gh-readonly-queue/main/"}, "main merge queue ref required"),
+            ("merge queue other base branch", {**queue_env, "GITHUB_REF": "refs/heads/gh-readonly-queue/other/pr-17-" + "b" * 40, "MERGE_GROUP_HEAD_REF": "refs/heads/gh-readonly-queue/other/pr-17-" + "b" * 40}, "main merge queue ref required"),
+            ("merge queue nested ref", {**queue_env, "GITHUB_REF": "refs/heads/gh-readonly-queue/main/nested/pr-17-" + "b" * 40, "MERGE_GROUP_HEAD_REF": "refs/heads/gh-readonly-queue/main/nested/pr-17-" + "b" * 40}, "main merge queue ref required"),
+            ("merge queue nested suffix", {**queue_env, "GITHUB_REF": "refs/heads/gh-readonly-queue/main/pr-17-" + "b" * 40 + "/extra", "MERGE_GROUP_HEAD_REF": "refs/heads/gh-readonly-queue/main/pr-17-" + "b" * 40 + "/extra"}, "main merge queue ref required"),
+            ("merge queue dotdot ref", {**queue_env, "GITHUB_REF": "refs/heads/gh-readonly-queue/main/pr-17/../other", "MERGE_GROUP_HEAD_REF": "refs/heads/gh-readonly-queue/main/pr-17/../other"}, "main merge queue ref required"),
+            ("merge queue trailing slash", {**queue_env, "GITHUB_REF": "refs/heads/gh-readonly-queue/main/pr-17/", "MERGE_GROUP_HEAD_REF": "refs/heads/gh-readonly-queue/main/pr-17/"}, "main merge queue ref required"),
+            ("merge queue zero PR number", {**queue_env, "GITHUB_REF": "refs/heads/gh-readonly-queue/main/pr-0-" + "b" * 40, "MERGE_GROUP_HEAD_REF": "refs/heads/gh-readonly-queue/main/pr-0-" + "b" * 40}, "main merge queue ref required"),
+            ("merge queue missing base SHA", {**queue_env, "MERGE_GROUP_BASE_SHA": ""}, "invalid merge group base SHA"),
+            ("merge queue well-formed wrong base SHA", {**queue_env, "MERGE_GROUP_BASE_SHA": "c" * 40}, "merge group ref base SHA mismatch"),
+            ("merge queue base SHA equals head", {**queue_env, "MERGE_GROUP_BASE_SHA": "a" * 40, "GITHUB_REF": "refs/heads/gh-readonly-queue/main/pr-17-" + "a" * 40, "MERGE_GROUP_HEAD_REF": "refs/heads/gh-readonly-queue/main/pr-17-" + "a" * 40}, "merge group base SHA matches head"),
+            ("merge queue head SHA mismatch", {**queue_env, "MERGE_GROUP_HEAD_SHA": "c" * 40}, "merge group head SHA mismatch"),
             ("unknown event", {"GITHUB_EVENT_NAME": "issue_comment"}, "unsupported candidate event")):
         result = subprocess.run(["bash", "-c", script], env={**os.environ, **good, **changed},
                                 capture_output=True, text=True)
@@ -1267,11 +1581,14 @@ def witness_self_test():
 
 
 def check_tree(root, public=False):
+    """Check all local workflows and require the CI and PR metadata workflows in public mode."""
     files = sorted([*root.glob("*.yml"), *root.glob("*.yaml")])
     if not files:
         raise ValueError(f"no workflow files under {root}")
-    if public and root / PR_METADATA_WORKFLOW not in files:
-        raise ValueError(f"{PR_METADATA_WORKFLOW} is required under {root}")
+    if public:
+        for name in (PR_METADATA_WORKFLOW, "ci.yml"):
+            if root / name not in files:
+                raise ValueError(f"{name} is required under {root}")
     total = own = 0
     for path in files:
         if path.is_symlink() or not path.is_file():
@@ -1322,13 +1639,14 @@ GUARD_LINE = f"    if: {GUARD}\n"
 
 
 def self_test(public=False):
+    """Exercise the private runner guard and optionally the public workflow guard."""
     cases = 0
 
-    def case(label, text, refusal):
+    def case(label, text, refusal, name="fixture.yml"):
         nonlocal cases
         cases += 1
         try:
-            check_workflow("fixture.yml", text)
+            check_workflow(name, text)
         except ValueError as exc:
             if refusal is None or refusal not in str(exc):
                 raise RuntimeError(f"{label}: wanted {refusal!r}, got refusal {exc}") from exc
@@ -1348,12 +1666,15 @@ def self_test(public=False):
     # Fixed fixture only: Python has the same &&/|| precedence and truthiness
     # for this nonempty array. Exercise routing separately from the whitelist.
     expression = runs_on(jobs(uncommented(switched_good), "fixture.yml")["ci-green"])
-    for event in ("pull_request", "push", "schedule", "workflow_dispatch"):
+    for event in ("pull_request", "push", "schedule", "workflow_dispatch", "merge_group"):
         for variable in ("", "true"):
-            for same_repo in ((False, True) if event == "pull_request" else (True,)):
+            for same_repo in ((False, True) if event == "pull_request" else (False,) if event == "merge_group" else (True,)):
                 resolved = expression
+                head_repo = ("own/repo" if same_repo
+                             else "" if event == "merge_group"
+                             else "fork/repo")
                 for context, literal in (
-                    ("github.event.pull_request.head.repo.full_name", "own/repo" if same_repo else "fork/repo"),
+                    ("github.event.pull_request.head.repo.full_name", head_repo),
                     ("github.repository", "own/repo"),
                     ("github.event_name", event),
                     ("vars.CI_GREEN_SELF_HOSTED", variable),
@@ -1361,6 +1682,8 @@ def self_test(public=False):
                     resolved = resolved.replace(context, repr(literal))
                 runner = eval(resolved.replace("&&", " and ").replace("||", " or "),
                               {"__builtins__": {}, "fromJSON": json.loads})
+                # GUARD does not read merge_group, so ROUTED would send it to own
+                # runners; rule 4 keeps merge_group out of TRIGGERS for own-runner workflows.
                 expected = ("ubuntu-24.04" if event == "pull_request" and (not same_repo or variable != "true")
                             else ["self-hosted", "linux"])
                 if runner != expected:
@@ -1492,14 +1815,26 @@ def self_test(public=False):
     case("own-runner workflow on workflow_run",
          GOOD.replace("on:\n  push:\n    branches: [main]\n  pull_request:\n", "on: [push, workflow_run]\n"),
          "which the fork guard does not read")
+    case("own-runner ci.yml on merge_group",
+         GOOD.replace("  pull_request:\n", "  pull_request:\n  merge_group:\n    types: [checks_requested]\n"),
+         "which the fork guard does not read", name="ci.yml")
     hosted_only = "name: fixture\non:\n  issue_comment:\njobs:\n  hosted:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: true\n"
     case("hosted-only workflow on another trigger", hosted_only, None)
+    hosted_mg = hosted_only.replace("  issue_comment:\n", "  merge_group:\n    types: [checks_requested]\n")
+    case("hosted-only ci.yml on merge_group", hosted_mg, None, name="ci.yml")
+    case("hosted-only other workflow on merge_group", hosted_mg, "merge_group is allowed only in ci.yml")
+    case("hosted-only ci.yml merge_group without types",
+         hosted_only.replace("  issue_comment:\n", "  merge_group:\n"),
+         "merge_group must specify exactly types: [checks_requested]", name="ci.yml")
+    case("hosted-only ci.yml merge_group with other type",
+         hosted_mg.replace("checks_requested", "destroyed"),
+         "merge_group must specify exactly types: [checks_requested]", name="ci.yml")
     case("no jobs", "name: fixture\non: [push]\njobs:\n", "no jobs")
     case("no trigger list", GOOD.replace("on:\n  push:\n    branches: [main]\n  pull_request:\n", ""), "no single readable `on:`")
     case("unreadable job declaration", GOOD.replace("  hosted:\n", "  hosted: { runs-on: ubuntu-24.04 }\n"),
          "unreadable job declaration")
     case("job declared twice", GOOD + "  build:\n    runs-on: ubuntu-24.04\n", "declared twice")
-    if cases != 71:
+    if cases != 78:
         raise RuntimeError(f"wrong fixture case count {cases}")
 
     if public:

@@ -5,6 +5,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  merge_group:
+    types: [checks_requested]
   schedule:
     - cron: '17 9 * * *'
   workflow_dispatch:   # full run after runner repairs or a freshness alarm
@@ -16,7 +18,7 @@ on:
 permissions: {}
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   CARGO_BUILD_WARNINGS: deny        # covers clippy too; cache-safe
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -42,8 +44,8 @@ jobs:
         id: mode
         env:
           EVENT: ${{ github.event_name }}
-          HEAD: ${{ github.event.pull_request.head.sha }}
-          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
         run: |
           set -euo pipefail
           mode=$(python3 -I scripts/ci-changes.py ci-mode --event "$EVENT" --head "$HEAD" --base "$BASE")
@@ -674,6 +676,14 @@ jobs:
       - run: '"$RUNNER_TEMP/pr-metadata-venv/bin/python" -I scripts/test-pr-message.py'
       - run: '"$RUNNER_TEMP/pr-metadata-venv/bin/python" -I scripts/test-labels.py'
       - run: '"$RUNNER_TEMP/pr-metadata-venv/bin/python" -I scripts/test-landing-evidence.py'
+      - name: Check merge queue commit message
+        if: github.event_name == 'merge_group'
+        env:
+          COMMIT: ${{ github.sha }}
+          BASE: ${{ github.event.merge_group.base_sha }}
+          REF: ${{ github.ref }}
+        run: |
+          "$RUNNER_TEMP/pr-metadata-venv/bin/python" -I scripts/check-pr-message.py queue-commit --base "$BASE" --ref "$REF" -- "$COMMIT"
       # The freshness checker's own controls run on every PR. Its scheduled
       # alarm is advisory and runs hours late.
       - run: python3 -I scripts/check-ci-freshness.py --public --self-test

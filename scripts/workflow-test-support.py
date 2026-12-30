@@ -3,8 +3,12 @@
 """Read workflow fixtures, check reviewed variants and replay shell steps."""
 
 from hashlib import sha256
+from pathlib import Path
+import runpy
 import subprocess
 from unittest.mock import patch
+
+literal_run = runpy.run_path(str(Path(__file__).with_name("check-fork-guard.py")))["literal_run"]
 
 
 def check_reviewed_workflow_fixture(guard, workflow, text):
@@ -59,16 +63,6 @@ def assert_shell_overrides_refused(test, check_fixture, text, selector, diagnost
             test.assertNotEqual(changed, text)
             with test.assertRaisesRegex(ValueError, expected):
                 check_fixture(changed)
-
-
-def literal_run(step):
-    style, _, script = step["run"].partition("\n")
-    if style != "|":
-        raise ValueError("workflow replay requires a literal run block (run: |)")
-    lines = script.split("\n")
-    first = next((line for line in lines if line.strip(" ")), "")
-    indent = len(first) - len(first.lstrip(" "))
-    return "\n".join(line[indent:] for line in lines) + "\n" if first else ""
 
 
 def run_check_ref(test, script, output, env):
