@@ -14,9 +14,17 @@ jobs:
         shell: bash
         env:
           PR_NUMBER: ${{ github.event.number }}
+          MERGE_GROUP_BASE_REF: ${{ github.event.merge_group.base_ref }}
+          MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          MERGE_GROUP_HEAD_REF: ${{ github.event.merge_group.head_ref }}
+          MERGE_GROUP_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
         run: |
           set -euo pipefail
           [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo 'invalid candidate SHA' >&2; exit 1; }
+          if [[ "$GITHUB_REF" == refs/heads/gh-readonly-queue/* && "$GITHUB_EVENT_NAME" != merge_group ]]; then
+            echo 'merge queue ref requires merge_group' >&2
+            exit 1
+          fi
           case "$GITHUB_EVENT_NAME" in
             pull_request)
               [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]] || { echo 'invalid PR number' >&2; exit 1; }
@@ -27,6 +35,15 @@ jobs:
               ;;
             workflow_dispatch)
               [[ "$GITHUB_REF" == refs/heads/?* ]] || { echo 'branch ref required' >&2; exit 1; }
+              ;;
+            merge_group)
+              [ "${MERGE_GROUP_BASE_REF:-}" = refs/heads/main ] || { echo 'main base ref required' >&2; exit 1; }
+              [ "${MERGE_GROUP_HEAD_REF:-}" = "$GITHUB_REF" ] || { echo 'merge group head ref mismatch' >&2; exit 1; }
+              [ "${MERGE_GROUP_HEAD_SHA:-}" = "$GITHUB_SHA" ] || { echo 'merge group head SHA mismatch' >&2; exit 1; }
+              [[ "${MERGE_GROUP_BASE_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || { echo 'invalid merge group base SHA' >&2; exit 1; }
+              [ "$MERGE_GROUP_BASE_SHA" != "$GITHUB_SHA" ] || { echo 'merge group base SHA matches head' >&2; exit 1; }
+              [[ "$GITHUB_REF" =~ ^refs/heads/gh-readonly-queue/main/pr-[1-9][0-9]*-[0-9a-f]{40}$ ]] || { echo 'main merge queue ref required' >&2; exit 1; }
+              [ "${GITHUB_REF##*-}" = "$MERGE_GROUP_BASE_SHA" ] || { echo 'merge group ref base SHA mismatch' >&2; exit 1; }
               ;;
             *) echo 'unsupported candidate event' >&2; exit 1 ;;
           esac

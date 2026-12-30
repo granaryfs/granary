@@ -55,13 +55,21 @@ you verified it. Write each short prose paragraph on one source line, with a
 blank line between paragraphs, so GitHub can wrap the text to fit the screen.
 Keep the line breaks that lists, code blocks, and trailers need.
 
-The title and description form the draft message for the squash commit. Put a
-blank line after the subject in the exact squash message. The checker warns when
-the subject exceeds 72 characters or the final body exceeds 500 words of prose.
-Both lengths are advisory.
+Put the final commit message, including a blank line after the subject, the
+required trailers, and the human sign-offs, in the pull request's single signed
+commit: the pull request title is the commit subject, and the pull request
+description is the commit body. The `pr-metadata` checker validates the PR
+title, description, and class label before queueing. Keep the subject within
+72 characters and the body within 500 words of prose. Both lengths are
+advisory: a longer subject draws a warning on the pull request, a longer body
+only in the queue build. The queue refuses a body larger than 128 KiB.
 
 Check the PR's **Checks** tab after opening it. GitHub may ask the maintainer
-to approve the first workflow run from a fork.
+to approve the first workflow run from a fork. On a pull request, GitHub runs
+the main CI workflow, `pr-metadata`, and the advisory consistency report in
+`gates`. The path-filtered `docs-gates` and `container-smoke` workflows also
+run on a pull request when their watched paths change, and must be green before
+queueing when they ran.
 
 Read the advisory consistency report in the `gates` job summary. The local
 command `python3 -I scripts/check-consistency.py` prints the full report for
@@ -71,11 +79,18 @@ name did or did not fit. See [the report's scope and commands](scripts/README.md
 
 Address any blocking review findings before the PR lands. Changes to product
 behavior, safety guarantees, or the checks that govern merging require
-independent review and explicit maintainer approval.
+independent review and explicit maintainer approval. A change to workflow files
+or trusted gate scripts must be reviewed by a person before queueing.
 
-The maintainer runs the checked squash command once the required reviews cover
-the change and CI passes for the current PR head and base. The command verifies
-the evidence and final message before merging, then checks the landed commit.
+Once the required reviews cover the change and the pre-queue checks pass
+(including `docs-gates` and `container-smoke` when they ran), a maintainer puts
+the approved pull request into the merge queue at its exact head commit. GitHub
+builds the queue commit from the pull request's single commit message, appending
+the pull request number (` (#N)`) to the subject and inserting a blank line
+before the `Signed-off-by:` trailers. In the queue, the main CI workflow runs
+again against the queued commit (without the PR-only checks), verifying its
+single base parent and final commit message with the trailers and human
+sign-offs in `gates`, before landing that commit.
 
 ### Choose a change class
 
@@ -91,14 +106,17 @@ Use the class that describes the strongest guarantee your change affects.
 
 End the completed PR description with a blank line and one contiguous block of
 trailers. Put the change class in `Class:`, followed by `Assisted-by:`, any
-applicable `AI-Reviewed-by:` credits, and the applicable human sign-offs. Drafts
-can omit the trailer block while the details are being worked out. When the
-PR has a `Class:` trailer, its one `class:` label must match. Only draft PRs
-may carry a class label without the matching `Class:` trailer. Ask a maintainer
-to apply the label if you lack permission. The checked squash requires the
-summary, `Class:`, `Assisted-by:`, and the verbatim human sign-offs from the
-contribution commits. The maintainer reviews the class and credits before
-merging.
+applicable `AI-Reviewed-by:` credits, and the applicable human sign-offs. In a
+ready PR and in the queue, the `Class:`, `Assisted-by:`, and `AI-Reviewed-by:`
+values use printable ASCII with at least one letter or digit, a space after
+every ampersand, and no angle brackets, square brackets, backticks, backslashes,
+asterisks, or tildes. Drafts can omit the trailer block while the details are
+being worked out. When the PR has a `Class:` trailer, its one `class:` label
+must match. Only draft PRs may carry a class label without the matching `Class:` trailer.
+Ask a maintainer to apply the label if you lack permission. The single commit
+message and ready PR description require the summary, `Class:`, `Assisted-by:`,
+and the verbatim human sign-offs. The maintainer reviews the class and credits
+before queueing.
 
 The `pr-metadata` workflow runs the checker from the observed PR target
 commit. Seed the `class:` labels and deploy a checker that supports
@@ -107,15 +125,13 @@ requiring class-label validation. The workflow passes the option when the
 target checker advertises it. With an older checker, it runs the draft message
 checks and warns that class-label validation is unavailable.
 
-For local PR message checks, squash proofs, and landing evidence, install the
-same pinned Markdown parser in a virtual environment. Run the scripts with
-that environment's Python.
+For local PR message checks, install the same pinned Markdown parser in a
+virtual environment. Run the script with that environment's Python.
 
 ```sh
 python3 -I -m venv .venv
 .venv/bin/python -I -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r scripts/ready-pr-metadata-requirements.txt
 .venv/bin/python -I scripts/check-pr-message.py --help
-.venv/bin/python -I scripts/check-landing-evidence.py --help
 ```
 
 This sample PR description records how a test for existing behavior was verified.
@@ -134,32 +150,36 @@ Before renaming a repository label, identify every open PR carrying it and
 pause landing those PRs. The rename can leave their `pr-metadata` checks stale
 because it changes the repository label without a PR label event.
 
-After the rename, edit each affected PR's description to trigger a fresh
-`pr-metadata` run for its current head and target branch. Resolve any label
-and trailer mismatch. Resume landing each PR after its fresh `pr-metadata`
-check passes, and run the live landing preflight as usual.
+If the class trailer needs to change, amend the signed commit and match its
+message in the PR. After the rename, edit each affected PR's description to
+trigger a fresh `pr-metadata` run for its current head and target branch.
+Resume queueing each PR after that check passes.
 
 ## Sign your commits
 
 Contributions are accepted under the **Developer Certificate of Origin**. There
 is no CLA and no copyright assignment — you keep the copyright in your work.
 
-Sign off each commit:
+Commits must carry both a cryptographic signature (`git commit -S`, see
+[commit signing setup](docs/dev-environment.md#commit-signing)) and a DCO
+sign-off (`git commit -s`). Create a signed commit with a sign-off in one
+command:
 
-```
-git commit -s
+```sh
+git commit -S -s
 ```
 
-which appends:
+The `-S` flag signs the Git commit object with your configured key, while `-s`
+appends the DCO certification line:
 
-```
+```text
 Signed-off-by: Your Name <your.email@example.com>
 ```
 
 By signing off you certify the DCO below. Use your real name; pseudonyms and
 anonymous contributions cannot be accepted.
 
-The squash commit preserves the required human sign-offs verbatim. Add your own
+The final commit preserves the required human sign-offs verbatim. Add your own
 sign-off and keep any existing sign-offs that apply to work you carry forward.
 
 Dependabot pull requests are update suggestions. The bot's sign-off is not a

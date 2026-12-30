@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 # SPDX-License-Identifier: Apache-2.0
-"""Exercise the public PR and squash message command from its file inputs."""
+"""Exercise pull request and commit message checks from their file inputs."""
 
+from contextlib import chdir
 from functools import partial
 from hashlib import sha256
 import json
@@ -22,7 +23,8 @@ ROOT = CHECK.resolve().parent.parent
 WORKFLOW = ROOT / ".github/workflows/pr-metadata.yml"
 GUARD = runpy.run_path(str(CHECK.with_name("check-fork-guard.py")))
 WORKFLOW_SUPPORT = runpy.run_path(str(CHECK.with_name("workflow-test-support.py")))
-GFM_CONTAINER_SUMMARIES = runpy.run_path(str(CHECK.with_name("message-test-support.py")))["gfm_container_summaries"]
+MESSAGE_SUPPORT = runpy.run_path(str(CHECK.with_name("message-test-support.py")))
+GFM_CONTAINER_SUMMARIES = MESSAGE_SUPPORT["gfm_container_summaries"]
 LITERAL_RUN = WORKFLOW_SUPPORT["literal_run"]
 RUN_CHECK_REF = WORKFLOW_SUPPORT["run_check_ref"]
 workflow_mappings = partial(WORKFLOW_SUPPORT["workflow_mappings"], GUARD, WORKFLOW.name)
@@ -108,6 +110,13 @@ class MessageTests(unittest.TestCase):
         workflow.write_bytes(WORKFLOW.read_bytes())
         with self.assertRaisesRegex(ValueError, "pr-metadata.yml.*required"):
             GUARD["check_tree"](self.directory, public=True)
+
+    def test_public_workflow_tree_requires_ci(self):
+        glob = Path.glob
+        with (patch.object(Path, "glob", lambda root, pattern: (
+                path for path in glob(root, pattern) if path.name != "ci.yml")),
+              self.assertRaisesRegex(ValueError, r"ci\.yml.*required")):
+            GUARD["check_tree"](WORKFLOW.parent, public=True)
 
     def test_workflow_rejects_a_duplicate_metadata_check(self):
         text = PUBLIC_JOB_FIXTURE.replace("  copy:\n", "  copy:\n    name: pr-metadata\n", 1)
@@ -781,7 +790,7 @@ class MessageTests(unittest.TestCase):
             with self.subTest(whitespace=whitespace):
                 self.draft(
                     "check runner timeout", f"{BODY}\n\nAI-Reviewed-by: {whitespace}",
-                    "AI-Reviewed-by is empty",
+                    "AI-Reviewed-by is empty", draft=True,
                 )
 
     def test_malformed_optional_draft_signoff_is_refused(self):
@@ -947,13 +956,13 @@ class MessageTests(unittest.TestCase):
                       r"[](Codex\)", "[](x)", "<span></span>"):
             with self.subTest(value=value):
                 self.draft("check runner timeout", f"{BODY}\n\nClass: I\nAssisted-by: {value}",
-                           labels=("class:I",))
+                           labels=("class:I",), draft=True)
 
     def test_draft_refuses_invisible_assistance(self):
         for value in INVISIBLE_ASSISTANCE:
             with self.subTest(value=value):
                 self.draft("check runner timeout", f"{BODY}\n\nClass: I\nAssisted-by: {value}",
-                           "Assisted-by needs a visible value")
+                           "Assisted-by needs a visible value", draft=True)
 
     def test_draft_refuses_ai_credit_after_signoff(self):
         self.draft("check runner timeout", f"{BODY}\n\n{METADATA}\n{ALICE}\nAI-Reviewed-by: Model",
@@ -1063,6 +1072,426 @@ class MessageTests(unittest.TestCase):
         words = "word " * 500
         result = self.squash(f"check runner timeout\n\n{words}\n\n{METADATA}\n{ALICE}\n", f"{ALICE}\n")
         self.assertEqual(result.stderr, "")
+
+
+class QueueCommitTests(unittest.TestCase):
+    """Exercise queue-commit verification against real Git objects and ci.yml."""
+
+    BOT = "Signed-off-by: dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>"
+    AUTHOR = "Alice Example <alice@example.invalid>"
+    LANDED_BODY = (
+        "The first paragraph is one line that is much longer than seventy-two characters, "
+        "because our real messages keep every paragraph on one line and must not be wrapped by anything.\n\n"
+        "## Tests\n\n"
+        "The invented checks pass. A list follows:\n\n"
+        "- one entry with `code` in it\n"
+        "- a second entry"
+    )
+    LANDED_CREDITS = (
+        "Class: E\n"
+        "Assisted-by: Example Model One, Example Model Two\n"
+        "AI-Reviewed-by: Example Model Three"
+    )
+    LANDED_SIGNOFFS = (
+        "Signed-off-by: Trial Person <trial@example.com>\n"
+        "Signed-off-by: Second Person <second@example.com>"
+    )
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.repo = Path(temp.name)
+        self.git("init", "-q")
+        self.git("config", "commit.gpgsign", "false")
+        self.base_tree = self.tree("base")
+        self.head_tree = self.tree("changed")
+        self.base = self.commit(self.base_tree, [], "base commit\n")
+
+    def git(self, *args, data=None, author=AUTHOR):
+        return MESSAGE_SUPPORT["git"](self.repo, *args, data=data, author=author)
+
+    def tree(self, contents):
+        return MESSAGE_SUPPORT["create_tree"](self.repo, contents, author=self.AUTHOR)
+
+    def commit(self, tree, parents, message, author=AUTHOR):
+        return MESSAGE_SUPPORT["create_commit"](self.repo, tree, parents, message, author=author)
+
+    def checkout(self, oid):
+        self.git("update-ref", "--no-deref", "HEAD", oid)
+
+    def queue_ref(self, number=12, base=None):
+        return f"refs/heads/gh-readonly-queue/main/pr-{number}-{base or self.base}"
+
+    def valid_message(self, title="Check runner timeout (#12)", body=BODY, trailers=f"{METADATA}\n{ALICE}", ending="\n"):
+        return f"{title}\n\n{body}\n\n{trailers}{ending}"
+
+    def check_queue(self, commit_oid, *, base=None, ref=None, expected_error=None):
+        result = subprocess.run(
+            [sys.executable, str(CHECK), "queue-commit",
+             "--base", self.base if base is None else base,
+             "--ref", self.queue_ref() if ref is None else ref,
+             "--", commit_oid],
+            cwd=self.repo, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(result.returncode, 0 if expected_error is None else 1, result.stderr)
+        if expected_error is None:
+            self.assertIn("queue-commit message checks passed", result.stdout)
+        else:
+            self.assertIn(expected_error, result.stderr)
+            self.assertEqual(result.stdout, "")
+        self.assertNotIn("Traceback", result.stderr)
+        return result
+
+    def test_rejoin_queue_signoffs_handles_exact_github_blank_line(self):
+        checker = runpy.run_path(str(CHECK))
+        rejoin = checker["rejoin_queue_signoffs"]
+        landed = f"{self.LANDED_BODY}\n\n{self.LANDED_CREDITS}\n\n{self.LANDED_SIGNOFFS}\n"
+        contiguous = f"{self.LANDED_BODY}\n\n{self.LANDED_CREDITS}\n{self.LANDED_SIGNOFFS}\n"
+        self.assertEqual(rejoin(landed), contiguous)
+        self.assertEqual(rejoin(contiguous), contiguous)
+        unchanged_cases = (
+            ("two blank lines", f"{self.LANDED_BODY}\n\n{self.LANDED_CREDITS}\n\n\n{self.LANDED_SIGNOFFS}\n"),
+            ("space blank line", f"{self.LANDED_BODY}\n\n{self.LANDED_CREDITS}\n \n{self.LANDED_SIGNOFFS}\n"),
+            ("blank between class and assisted", f"{BODY}\n\nClass: E\n\nAssisted-by: none\n{ALICE}\n"),
+            ("blank between assisted and reviewer",
+             f"{BODY}\n\n{METADATA}\n\nAI-Reviewed-by: Model\n{ALICE}\n"),
+            ("blank between two sign-offs", f"{BODY}\n\n{METADATA}\n{ALICE}\n\n{BOB}\n"),
+            ("blank before and between sign-offs", f"{BODY}\n\n{METADATA}\n\n{ALICE}\n\n{BOB}\n"),
+            ("non-signoff after blank line", f"{BODY}\n\n{METADATA}\n\n{ALICE}\nAI-Reviewed-by: Model\n"),
+            ("folded continuation after signoff", f"{BODY}\n\n{METADATA}\n\n{ALICE}\n continued\n"),
+            ("prose attached to credits", f"{BODY}\n{METADATA}\n\n{ALICE}\n"),
+            ("divider before signoffs", f"{BODY}\n\n---------\n\n{ALICE}\n{BOB}\n"),
+        )
+        for label, body in unchanged_cases:
+            with self.subTest(label=label):
+                self.assertEqual(rejoin(body), body)
+
+    def test_queue_commit_accepts_landed_queue_message_and_contiguous_form(self):
+        landed_trailers = f"{self.LANDED_CREDITS}\n\n{self.LANDED_SIGNOFFS}"
+        for label, trailers, ending in (
+                ("exact landed message", landed_trailers, ""),
+                ("landed message with final LF", landed_trailers, "\n"),
+                ("contiguous trailer block", f"{self.LANDED_CREDITS}\n{self.LANDED_SIGNOFFS}", ""),
+                ("task plus credits with blank line before one sign-off",
+                 f"Task: #2\n{self.LANDED_CREDITS}\n\nSigned-off-by: Trial Person <trial@example.com>", "\n"),
+        ):
+            with self.subTest(label=label):
+                message = self.valid_message(
+                    title="Add a second note (#2)", body=self.LANDED_BODY, trailers=trailers, ending=ending,
+                )
+                oid = self.commit(self.head_tree, [self.base], message)
+                self.assertEqual(self.git("cat-file", "commit", oid).partition(b"\n\n")[2], message.encode())
+                self.checkout(oid)
+                self.check_queue(oid, ref=self.queue_ref(number=2))
+
+    def test_queue_commit_refuses_invalid_trailer_blank_lines_and_order(self):
+        for label, body, trailers, diagnostic in (
+                ("two blank lines before sign-offs", self.LANDED_BODY,
+                 f"{self.LANDED_CREDITS}\n\n\n{self.LANDED_SIGNOFFS}", "keep the trailers together at the end"),
+                ("whitespace blank line before sign-offs", self.LANDED_BODY,
+                 f"{self.LANDED_CREDITS}\n \n{self.LANDED_SIGNOFFS}", "keep the trailers together at the end"),
+                ("blank line between Class and Assisted-by", self.LANDED_BODY,
+                 f"Class: E\n\nAssisted-by: Example Model One\n{self.LANDED_SIGNOFFS}",
+                 "keep the trailers together at the end"),
+                ("blank line between Assisted-by and AI-Reviewed-by", self.LANDED_BODY,
+                 f"Class: E\nAssisted-by: Example Model One\n\nAI-Reviewed-by: Example Model Three\n{self.LANDED_SIGNOFFS}",
+                 "keep the trailers together at the end"),
+                ("blank line between two sign-offs", self.LANDED_BODY,
+                 f"{self.LANDED_CREDITS}\nSigned-off-by: Trial Person <trial@example.com>\n\n"
+                 "Signed-off-by: Second Person <second@example.com>",
+                 "keep the trailers together at the end"),
+                ("blank line before and between two sign-offs", self.LANDED_BODY,
+                 f"{self.LANDED_CREDITS}\n\nSigned-off-by: Trial Person <trial@example.com>\n\n"
+                 "Signed-off-by: Second Person <second@example.com>",
+                 "keep the trailers together at the end"),
+                ("sign-off before credits contiguous", self.LANDED_BODY,
+                 f"Signed-off-by: Trial Person <trial@example.com>\n{self.LANDED_CREDITS}",
+                 "at most one literal Task may precede Class"),
+                ("sign-off before credits separated", self.LANDED_BODY,
+                 f"Signed-off-by: Trial Person <trial@example.com>\n\n{self.LANDED_CREDITS}\n\n"
+                 "Signed-off-by: Second Person <second@example.com>",
+                 "keep the trailers together at the end"),
+                ("second group of trailers earlier in body",
+                 f"{self.LANDED_BODY}\n\nClass: I\nAssisted-by: Earlier Model",
+                 f"{self.LANDED_CREDITS}\n\n{self.LANDED_SIGNOFFS}",
+                 "keep the trailers together at the end"),
+        ):
+            with self.subTest(label=label):
+                message = self.valid_message(
+                    title="Add a second note (#2)", body=body, trailers=trailers, ending="\n",
+                )
+                oid = self.commit(self.head_tree, [self.base], message)
+                self.checkout(oid)
+                self.check_queue(oid, ref=self.queue_ref(number=2), expected_error=diagnostic)
+
+    def test_queue_commit_refuses_oversized_body_before_parsing(self):
+        check = runpy.run_path(str(CHECK))["check_queue_commit"]
+        at_limit = "a" * (128 * 1024 - len(f"\n\n{METADATA}\n{ALICE}"))
+        for extra, blocked_call in (("é", "rejoin_queue_signoffs"), ("a", "render_gfm")):
+            with self.subTest(blocked_call=blocked_call):
+                message = self.valid_message(body=at_limit + extra, ending="")
+                oid = self.commit(self.head_tree, [self.base], message)
+                self.checkout(oid)
+                with (chdir(self.repo),
+                      patch.dict(check.__globals__, {blocked_call: lambda _: self.fail(f"called {blocked_call}")}),
+                      self.assertRaisesRegex(ValueError, "body exceeds the byte limit")):
+                    check(oid, self.base, self.queue_ref())
+
+    def test_queue_commit_accepts_body_at_limit_after_rejoining_signoffs(self):
+        summary = "a" * (128 * 1024 - len(f"\n\n{METADATA}\n{ALICE}"))
+        message = self.valid_message(body=summary, trailers=f"{METADATA}\n\n{ALICE}", ending="")
+        oid = self.commit(self.head_tree, [self.base], message)
+        self.checkout(oid)
+        self.check_queue(oid)
+
+    def test_queue_commit_removes_only_one_pr_number_suffix(self):
+        exact = self.commit(self.head_tree, [self.base], self.valid_message(title="a" * 72 + " (#12)"))
+        self.checkout(exact)
+        self.assertEqual(self.check_queue(exact).stderr, "")
+        double = self.commit(self.head_tree, [self.base], self.valid_message(title="a" * 67 + " (#12) (#12)"))
+        self.checkout(double)
+        self.assertIn("subject is 73 characters", self.check_queue(double).stderr)
+
+    def test_queue_commit_refuses_well_formed_wrong_base(self):
+        other_base = self.commit(self.base_tree, [self.base], "other base\n")
+        oid = self.commit(self.head_tree, [self.base], self.valid_message())
+        self.checkout(oid)
+        self.check_queue(oid, base=other_base, ref=self.queue_ref(base=other_base),
+                         expected_error="queue commit must have only the merge group base as its parent")
+
+    def test_queue_commit_refuses_missing_base_object(self):
+        missing = "f" * 40
+        oid = self.commit(self.head_tree, [self.base], self.valid_message())
+        self.checkout(oid)
+        self.check_queue(oid, base=missing, ref=self.queue_ref(base=missing),
+                         expected_error="could not read the input or required Git data")
+
+    def test_queue_commit_refuses_merge_commit_with_two_parents(self):
+        side = self.commit(self.head_tree, [self.base], "side\n")
+        merged = self.commit(self.head_tree, [self.base, side], self.valid_message())
+        self.checkout(merged)
+        self.check_queue(merged, expected_error="queue commit must have only the merge group base as its parent")
+
+    def test_queue_commit_refuses_root_commit_without_parent(self):
+        orphan = self.commit(self.head_tree, [], self.valid_message())
+        self.checkout(orphan)
+        self.check_queue(orphan, expected_error="queue commit must have only the merge group base as its parent")
+
+    def test_queue_commit_refuses_commit_matching_base(self):
+        self.checkout(self.base)
+        self.check_queue(self.base, expected_error="queue commit matches its base")
+
+    def test_queue_commit_refuses_checkout_head_mismatch(self):
+        oid = self.commit(self.head_tree, [self.base], self.valid_message())
+        other = self.commit(self.head_tree, [self.base], self.valid_message(title="Other (#12)"))
+        self.checkout(other)
+        self.check_queue(oid, expected_error="checkout HEAD differs from the queue commit")
+
+    def test_queue_commit_refuses_invalid_or_mismatched_refs(self):
+        oid = self.commit(self.head_tree, [self.base], self.valid_message())
+        self.checkout(oid)
+        for ref, diagnostic in (
+                (f"refs/heads/gh-readonly-queue/main/nested/pr-12-{self.base}", "expected a main merge queue ref"),
+                (f"refs/heads/gh-readonly-queue/other/pr-12-{self.base}", "expected a main merge queue ref"),
+                (f"refs/heads/gh-readonly-queue/main/pr-0-{self.base}", "expected a main merge queue ref"),
+                (f"refs/heads/gh-readonly-queue/main/pr-12-{'c' * 40}", "merge queue ref base SHA differs from base")):
+            with self.subTest(ref=ref):
+                self.check_queue(oid, ref=ref, expected_error=diagnostic)
+
+    def test_queue_commit_refuses_git_replace_and_graft(self):
+        side = self.commit(self.head_tree, [self.base], "side\n")
+        merged = self.commit(self.head_tree, [self.base, side], self.valid_message())
+        single = self.commit(self.head_tree, [self.base], self.valid_message())
+        self.git("replace", merged, single)
+        self.checkout(merged)
+        self.check_queue(merged, expected_error="queue commit must have only the merge group base as its parent")
+        self.git("replace", "-d", merged)
+        (self.repo / ".git/info/grafts").write_text(f"{merged} {self.base}\n", encoding="utf-8")
+        self.check_queue(merged, expected_error="queue commit must have only the merge group base as its parent")
+
+    def test_queue_commit_refuses_invalid_title_suffixes(self):
+        for title, diagnostic in (
+                ("Check runner timeout", "queue commit title must end with ' (#12)'"),
+                ("Check runner timeout (#13)", "queue commit title must end with ' (#12)'"),
+                ("Check runner timeout (#12) ", "queue commit title must end with ' (#12)'"),
+                (" (#12)", "title is empty"),
+                ("Check timeout (#12)\nSecond line (#12)", "title must be one line")):
+            with self.subTest(title=title):
+                oid = self.commit(self.head_tree, [self.base], self.valid_message(title=title))
+                self.checkout(oid)
+                self.check_queue(oid, expected_error=diagnostic)
+
+    def test_queue_commit_refuses_excess_trailing_newlines_and_crlf(self):
+        for label, message, diagnostic in (
+                ("two trailing newlines", self.valid_message(ending="\n\n"), "must not end with a blank line"),
+                ("three trailing newlines", self.valid_message(ending="\n\n\n"), "must not end with a blank line"),
+                ("trailing whitespace line", self.valid_message(ending="\n \n"), "must not end with a blank line"),
+                ("CRLF line endings", self.valid_message().replace("\n", "\r\n"), "LF line endings")):
+            with self.subTest(label=label):
+                oid = self.commit(self.head_tree, [self.base], message)
+                self.checkout(oid)
+                self.check_queue(oid, expected_error=diagnostic)
+
+    def test_queue_commit_refuses_missing_signoff(self):
+        oid = self.commit(self.head_tree, [self.base], self.valid_message(trailers=METADATA))
+        self.checkout(oid)
+        self.check_queue(oid, expected_error="queue commit has no human sign-off in the final trailer block")
+
+    def test_queue_commit_refuses_bot_only_signoff(self):
+        oid = self.commit(self.head_tree, [self.base], self.valid_message(trailers=f"{METADATA}\n{self.BOT}"))
+        self.checkout(oid)
+        self.check_queue(oid, expected_error="queue commit has no human sign-off in the final trailer block")
+
+    def test_queue_commit_refuses_signoff_only_in_prose_or_code(self):
+        for label, body, trailers, diagnostic in (
+                ("sign-off in prose paragraph", f"{BODY}\n\n{ALICE}\n\nMore prose.", METADATA,
+                 "keep the trailers together at the end"),
+                ("sign-off inline in prose", f"{BODY} Example: {ALICE}.", METADATA,
+                 "queue commit has no human sign-off in the final trailer block"),
+                ("sign-off in fenced code block", f"{BODY}\n\n```text\n{ALICE}\n```", METADATA,
+                 "queue commit has no human sign-off in the final trailer block"),
+                ("sign-off in HTML comment", f"{BODY}\n\n<!--\n{ALICE}\n-->", METADATA,
+                 "queue commit has no human sign-off in the final trailer block"),
+                ("sign-off folded into another trailer", BODY, f"{METADATA}\nNote: example\n {ALICE}",
+                 "keep the trailers together at the end")):
+            with self.subTest(label=label):
+                oid = self.commit(self.head_tree, [self.base], self.valid_message(body=body, trailers=trailers))
+                self.checkout(oid)
+                self.check_queue(oid, expected_error=diagnostic)
+
+    def test_queue_commit_refuses_two_commits_joined_by_github(self):
+        with_early_trailers = (
+            "Add note 9 (#9)\n\n"
+            "* Add note 9\n\n"
+            "Explain the first commit on one line.\n\n"
+            "Class: E\n"
+            "Assisted-by: Example Model One\n"
+            "AI-Reviewed-by: Example Model Two\n"
+            f"{ALICE}\n\n"
+            "* Second commit\n\n"
+            f"{BOB}\n\n"
+            "---------\n\n"
+            f"{ALICE}\n"
+            f"{BOB}\n"
+        )
+        without_early_trailers = (
+            "Add note 9 (#9)\n\n"
+            "* Add note 9\n\n"
+            "Explain the first commit on one line.\n\n"
+            "* Second commit\n\n"
+            "Explain the second commit on one line.\n\n"
+            "---------\n\n"
+            f"{ALICE}\n"
+            f"{BOB}\n"
+        )
+        for label, message, diagnostic in (
+                ("earlier trailers plus divider", with_early_trailers, "keep the trailers together at the end"),
+                ("divider with sign-offs only", without_early_trailers,
+                 "final trailer block needs one valid Class and one Assisted-by")):
+            with self.subTest(label=label):
+                oid = self.commit(self.head_tree, [self.base], message)
+                self.checkout(oid)
+                self.check_queue(oid, ref=self.queue_ref(number=9), expected_error=diagnostic)
+
+    def test_queue_commit_refuses_missing_class_or_assistance(self):
+        for trailers in (f"Assisted-by: none\n{ALICE}", f"Class: I\n{ALICE}", ALICE):
+            with self.subTest(trailers=trailers):
+                oid = self.commit(self.head_tree, [self.base], self.valid_message(trailers=trailers))
+                self.checkout(oid)
+                self.check_queue(oid, expected_error="final trailer block needs one valid Class and one Assisted-by")
+
+    def test_queue_commit_refuses_ai_reviewed_by_after_signoff(self):
+        oid = self.commit(self.head_tree, [self.base],
+                          self.valid_message(trailers=f"{METADATA}\n{ALICE}\nAI-Reviewed-by: Model"))
+        self.checkout(oid)
+        self.check_queue(oid, expected_error="AI-Reviewed-by must precede human sign-offs")
+
+    def test_ready_and_queue_check_the_same_credit_values(self):
+        check_pr = runpy.run_path(str(CHECK))["check_pr_message"]
+        values = (
+            ("Model & 2, _Reviewer_", True),
+            ("7", True),
+            ("R&D; QA", False),
+            ("AT&T; Gemini", False),
+            ("Research &copywriting", False),
+            ("Model &", False),
+            ("Model &amp; Reviewer", False),
+            ("Modèle", False),
+            ("☆", False),
+            ("--", False),
+            *[(f"Model{char}2", False) for char in "<>[]`\\*~\t\x7f"],
+        )
+        for key in ("Assisted-by", "AI-Reviewed-by"):
+            for value, accepted in values:
+                with self.subTest(key=key, value=value):
+                    credits = METADATA.replace("none", value) if key == "Assisted-by" else f"{METADATA}\n{key}: {value}"
+                    pr = {"title": "Check runner timeout", "body": f"{BODY}\n\n{credits}\n{ALICE}",
+                          "draft": False, "labels": [{"name": "class:I"}]}
+                    diagnostic = f"{key} must contain"
+                    if accepted:
+                        check_pr(pr)
+                    else:
+                        with self.assertRaisesRegex(ValueError, diagnostic):
+                            check_pr(pr)
+                    oid = self.commit(self.head_tree, [self.base], self.valid_message(trailers=f"{credits}\n\n{ALICE}"))
+                    self.checkout(oid)
+                    self.check_queue(oid, expected_error=None if accepted else diagnostic)
+
+    def test_queue_commit_accepts_angle_brackets_in_prose_and_unicode_signer(self):
+        message = self.valid_message(body="Read <file> here.",
+                                     trailers=f"{METADATA}\n\nSigned-off-by: 李 <li@example.invalid>")
+        oid = self.commit(self.head_tree, [self.base], message)
+        self.checkout(oid)
+        self.check_queue(oid)
+
+    def test_queue_commit_refuses_invisible_signer_name(self):
+        message = self.valid_message(trailers=f"{METADATA}\nSigned-off-by: \u3164 <alice@example.invalid>")
+        oid = self.commit(self.head_tree, [self.base], message)
+        self.checkout(oid)
+        self.check_queue(oid, expected_error="queue commit has no human sign-off")
+
+    def test_ci_gates_runs_queue_commit_step_with_expected_bindings(self):
+        ci = ROOT / ".github/workflows/ci.yml"
+        _, jobs = WORKFLOW_SUPPORT["workflow_mappings"](GUARD, ci.name, ci.read_text(encoding="utf-8"))
+        steps = GUARD["job_steps"](jobs["gates"], "expected gates steps")
+        self.assertTrue(GUARD["unconditional_step"](steps[0]))
+        self.assertEqual(steps[0]["with"]["fetch-depth"], "0")
+        matches = [step for step in steps if step.get("name") == "Check merge queue commit message"]
+        self.assertEqual(len(matches), 1)
+        step = matches[0]
+        self.assertEqual(step.get("if"), "github.event_name == 'merge_group'")
+        self.assertEqual(step.get("env"), {
+            "COMMIT": "${{ github.sha }}",
+            "BASE": "${{ github.event.merge_group.base_sha }}",
+            "REF": "${{ github.ref }}",
+        })
+        self.assertFalse(GUARD["matching_keys"](step, "shell", "working-directory", "continue-on-error"))
+        self.assertEqual(LITERAL_RUN(step), GUARD["QUEUE_MESSAGE_COMMAND"])
+        runner_temp = self.repo / "runner-temp"
+        log = self.repo / "recorded-args.json"
+        python = runner_temp / "pr-metadata-venv/bin/python"
+        python.parent.mkdir(parents=True)
+        python.write_text(
+            f"#!{sys.executable} -I\n"
+            "import json, sys\n"
+            "from pathlib import Path\n"
+            f"Path({str(log)!r}).write_text(json.dumps(sys.argv[1:]), encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        python.chmod(0o700)
+        head = "a" * 40
+        ref = self.queue_ref(number=12)
+        result = subprocess.run(
+            ["/bin/bash", "-eo", "pipefail", "-c", LITERAL_RUN(step)],
+            cwd=ROOT,
+            env={"PATH": "/usr/bin:/bin", "RUNNER_TEMP": str(runner_temp),
+                 "COMMIT": head, "BASE": self.base, "REF": ref},
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(log.read_text(encoding="utf-8")), [
+            "-I", "scripts/check-pr-message.py", "queue-commit", "--base", self.base, "--ref", ref, "--", head,
+        ])
 
 
 if __name__ == "__main__":
