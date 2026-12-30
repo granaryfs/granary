@@ -478,14 +478,15 @@ pub fn sheaf_decode_probe(data: &[u8]) {
 
 /// Fuzz input limit for `record_decode_probe`, including the selector and one
 /// byte beyond the largest record cap.
-pub const RECORD_DECODE_MAX_BYTES: usize = crate::encoding::record::COVER_MAX_BYTES + 1 + 1;
+pub const RECORD_DECODE_MAX_BYTES: usize = crate::encoding::control_cover::COVER_MAX_BYTES + 1 + 1;
 
 /// Runs the test-format decoder selected by the first byte and reports its result.
 ///
-/// Selector 0 decodes a control slot and re-encodes it on success. Selectors 1
-/// and 2 open a birth or cover envelope, respectively, then check its signed
-/// trailer if the envelope opens. Selector 3 decodes a standalone birth
-/// authority field and reports its enclosing kind. Selectors 4 and 5 open
+/// Selector 0 decodes a control slot and re-encodes it on success. Selector 1
+/// checks a birth envelope and its signed trailer. Selector 2 exercises cover
+/// framing, slot extraction, positions and the signed trailer. Selector 3
+/// decodes a standalone birth authority field and reports its enclosing
+/// kind. Selectors 4 and 5 open
 /// namespace identity (signed trailer) and custody marker (custody trailer)
 /// frames. Selectors 6–8 take an operation byte (1, 2, or 4) before a birth
 /// feature set, birth extension sequence, or folder extension (kind byte then
@@ -506,10 +507,11 @@ pub const RECORD_DECODE_MAX_BYTES: usize = crate::encoding::record::COVER_MAX_BY
 pub fn record_decode_probe(data: &[u8]) -> Option<Result<RecordKind, RecordDecodeError>> {
     use crate::encoding::Cursor;
     use crate::encoding::TEST_VERSION;
+    use crate::encoding::control_cover::ControlCover;
     use crate::encoding::control_slot::ControlSlot;
     use crate::encoding::record::{
-        AuthoritySet, BIRTH_MAX_BYTES, COVER_MAX_BYTES, CUSTODY_CHECKSUM_LEN, RecordOperation,
-        open_custody_record, open_record_for_operation,
+        AuthoritySet, BIRTH_MAX_BYTES, CUSTODY_CHECKSUM_LEN, RecordOperation, open_custody_record,
+        open_record_for_operation,
     };
 
     let (&selector, bytes) = data.split_first()?;
@@ -524,7 +526,14 @@ pub fn record_decode_probe(data: &[u8]) -> Option<Result<RecordKind, RecordDecod
             Ok(RecordKind::Slot)
         }),
         1 => signed_record_decode_probe(bytes, RecordKind::Birth, BIRTH_MAX_BYTES),
-        2 => signed_record_decode_probe(bytes, RecordKind::Cover, COVER_MAX_BYTES),
+        2 => ControlCover::open(bytes).and_then(|cover| {
+            let (_, slots) = cover.slots();
+            let position = cover.position();
+            cover.signed_record()?;
+            slots?;
+            position?;
+            Ok(RecordKind::Cover)
+        }),
         3 => {
             let mut cursor = Cursor::new(bytes);
             AuthoritySet::take(&mut cursor)

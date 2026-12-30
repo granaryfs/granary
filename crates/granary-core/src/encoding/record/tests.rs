@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use crate::encoding::control_cover::COVER_MAX_BYTES;
 use crate::encoding::{ObjectType, hex, open_envelope};
 
 const BIRTH: &[u8] =
@@ -118,6 +119,91 @@ fn signed_prefix_and_cap_are_exact() {
         open_signed_record(bound).unwrap_err(),
         RecordDecodeError::UnsignedKind
     );
+}
+
+#[test]
+fn record_envelope_prefix_separates_short_bodies_from_complete_envelopes() {
+    let declared_len =
+        usize::try_from(u64::from_be_bytes(COVER[11..19].try_into().unwrap())).unwrap();
+    assert!(matches!(
+        open_record_envelope_prefix(COVER, RecordKind::Cover, 3, RecordOperation::Read, COVER_MAX_BYTES),
+        Ok(RecordEnvelopePrefix::Complete(envelope)) if envelope.body().len() == declared_len
+    ));
+
+    let short = &COVER[..HEADER_LEN + 31];
+    assert!(matches!(
+        open_record_envelope_prefix(short, RecordKind::Cover, 3, RecordOperation::Read, COVER_MAX_BYTES),
+        Ok(RecordEnvelopePrefix::TruncatedBody(body)) if body == &short[HEADER_LEN..]
+    ));
+    assert_eq!(
+        open_record_envelope(short, RecordKind::Cover, 3, 1, COVER_MAX_BYTES).unwrap_err(),
+        DecodeError::Truncated.into()
+    );
+}
+
+/// Applies dispatch and length checks before a short cover can expose its body.
+#[test]
+fn short_cover_keeps_record_dispatch_error_order() {
+    use crate::encoding::control_cover::ControlCover;
+
+    // No body bytes, even though the header declares a nonempty body.
+    let short = &COVER[..HEADER_LEN];
+    for (name, changes, error) in [
+        (
+            "magic before version",
+            &[(0, 0), (9, 2)][..],
+            DecodeError::BadMagic.into(),
+        ),
+        (
+            "version before kind",
+            &[(8, 0xff), (9, 2)][..],
+            RecordDecodeError::UnknownVersion { version: 2 },
+        ),
+        (
+            "unknown kind before flags",
+            &[(8, 0xff), (10, 8)][..],
+            RecordDecodeError::UnknownKind { tag: 0xff },
+        ),
+        (
+            "known kind before flags",
+            &[(8, 0x13), (10, 8)][..],
+            RecordDecodeError::UnexpectedKind { tag: 0x13 },
+        ),
+        (
+            "invalid reserved flags",
+            &[(8, 0x0d), (10, 8)][..],
+            RecordDecodeError::InvalidFlags { flags: 8 },
+        ),
+        (
+            "reserved kind before length cap",
+            &[(8, 0x0e), (15, 1)][..],
+            RecordDecodeError::UnsupportedFeature {
+                feature: FeatureId::ReservedRecordKind(0x0e),
+                operation: RecordOperation::Read,
+            },
+        ),
+        (
+            "cover flags before length cap",
+            &[(10, 1), (15, 1)][..],
+            RecordDecodeError::InvalidFlags { flags: 1 },
+        ),
+        (
+            "length cap before truncation",
+            &[(15, 1)][..],
+            RecordDecodeError::TooLarge,
+        ),
+    ] {
+        let mut bytes = short.to_vec();
+        for &(offset, value) in changes {
+            bytes[offset] = value;
+        }
+        assert_eq!(ControlCover::open(&bytes).unwrap_err(), error, "{name}");
+        assert_eq!(
+            open_record_envelope(&bytes, RecordKind::Cover, 3, 1, COVER_MAX_BYTES).unwrap_err(),
+            error,
+            "{name}"
+        );
+    }
 }
 
 #[test]

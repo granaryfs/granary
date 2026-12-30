@@ -5,6 +5,7 @@
 //! The cursor reads fixed-width big-endian integers and bounds-checks each read.
 //! Binary decoders must validate lengths against a cap before allocating.
 
+pub mod control_cover;
 pub mod control_slot;
 pub mod record;
 
