@@ -26,6 +26,8 @@ const MIN_NAME_LEN: usize = LONG_LEN + 1;
 const MIN_LEAF_ROW_LEN: usize = MIN_NAME_LEN + 2 + 1;
 const MIN_UPPER_ROW_LEN: usize = GRAIN_ID_BINARY_LEN + MIN_NAME_LEN + 3 * LONG_LEN;
 const FOLDER_EXTENSION_MIN_KIND: u8 = 0x80;
+/// Canonical content tag of the empty folder.
+pub(crate) const EMPTY_FOLDER_TAG: u8 = 0;
 const POLICY: u8 = 1;
 const MTIME: u8 = 2;
 
@@ -146,7 +148,7 @@ impl FolderContent {
     /// Reads the short empty form or a folder root descriptor.
     pub(super) fn take(cursor: &mut Cursor<'_>) -> Result<Self, DecodeError> {
         match cursor.u8()? {
-            0 => Ok(Self::Empty),
+            EMPTY_FOLDER_TAG => Ok(Self::Empty),
             1 => Ok(Self::List(FolderRoot {
                 id: take_id(cursor, "folder root id")?,
                 height: cursor.u8()?,
@@ -161,7 +163,7 @@ impl FolderContent {
     /// Emits the short empty form or a folder root descriptor.
     pub(super) fn write(self, write: &mut impl FnMut(&[u8])) {
         match self {
-            Self::Empty => write(&[0]),
+            Self::Empty => write(&[EMPTY_FOLDER_TAG]),
             Self::List(root) => {
                 write(&[1]);
                 write(&root.id.to_bytes());

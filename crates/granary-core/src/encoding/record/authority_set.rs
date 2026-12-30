@@ -114,6 +114,23 @@ impl AuthoritySet {
         Ok(())
     }
 
+    /// Appends the threshold, count and complete key declarations.
+    pub(crate) fn write(&self, bytes: &mut Vec<u8>) {
+        bytes.extend_from_slice(&(self.threshold as u64).to_be_bytes());
+        bytes.extend_from_slice(&(self.keys.len() as u64).to_be_bytes());
+        for key in &self.keys {
+            key.write(bytes);
+        }
+    }
+
+    /// Returns the wire length, saturating at `usize::MAX`.
+    pub(crate) fn encoded_len(&self) -> usize {
+        self.keys
+            .len()
+            .saturating_mul(ENTRY_LEN)
+            .saturating_add(2 * size_of::<u64>())
+    }
+
     /// Returns the exact number of eligible keys required to sign.
     #[must_use]
     pub const fn threshold(&self) -> usize {

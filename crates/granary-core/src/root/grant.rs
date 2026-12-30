@@ -125,7 +125,7 @@ impl GrantIdentity {
 }
 
 /// Takes a one-based grant index without narrowing its wire width.
-fn take_index(cursor: &mut Cursor<'_>) -> Result<NonZeroU64, DecodeError> {
+pub(super) fn take_index(cursor: &mut Cursor<'_>) -> Result<NonZeroU64, DecodeError> {
     NonZeroU64::new(cursor.u64()?).ok_or(invalid("zero grant index"))
 }
 

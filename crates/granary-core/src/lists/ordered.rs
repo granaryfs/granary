@@ -26,8 +26,8 @@ use super::{
 
 mod scoped;
 mod value;
-pub(crate) use scoped::probe_block as scoped_block_decode_probe;
 pub use scoped::{RecordScope, ScopedList, ScopedRowKind};
+pub(crate) use scoped::{SCOPED_ROW_MAX_BYTES, probe_block as scoped_block_decode_probe};
 pub use value::RecordValue;
 pub(crate) use value::ValueChunk;
 

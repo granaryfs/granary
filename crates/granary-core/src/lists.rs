@@ -16,6 +16,8 @@ pub mod read;
 pub mod rules;
 pub mod validate;
 
+pub(crate) use cut::{FILE_DIVISOR, FILE_LOOK_BACK};
+pub(crate) use ordered::SCOPED_ROW_MAX_BYTES;
 pub use ordered::{RecordScope, RecordValue, ScopedList, ScopedRowKind};
 
 #[cfg(test)]
@@ -30,7 +32,7 @@ use crate::encoding::record::{
 use crate::encoding::{Cursor, DecodeError, TEST_VERSION};
 use crate::manifest::{Name, NameError, SymlinkTargetError};
 
-const MAX_HEIGHT: u8 = 15;
+pub(crate) const MAX_HEIGHT: u8 = 15;
 
 /// A failure to encode a list value or frame a piece.
 #[derive(Debug, Clone, PartialEq, Eq)]

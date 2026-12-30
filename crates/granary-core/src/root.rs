@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-//! Root format v1 — the ONE signed object type.
+//! Legacy roots and test-format volume records.
 //!
 //!
 //! A root is a volume's published state at one sequence number: what
@@ -72,6 +72,7 @@ use crate::encoding::{self, Cursor, DecodeError, ObjectType};
 use crate::hash::{GRAIN_ID_BINARY_LEN, GrainId};
 use crate::sheaf::{push_optional_id, push_timestamp, take_id, take_optional_id, take_timestamp};
 
+mod birth;
 mod control_route;
 mod grant;
 mod receipt_setup;
@@ -80,6 +81,7 @@ mod setting;
 mod volume_gate;
 
 pub use crate::sheaf::Timestamp;
+pub use birth::{Birth, BirthProfiles, CoApproverChoice, RecoveryChoice};
 pub use control_route::{
     CheckedControlLayout, ClosingForm, ControlList, ControlRoute, ControlRouteConfig,
     ControlRouteError, CopyLane, NumberedScope, RootLocation, RootLocator, RootProtocol,
