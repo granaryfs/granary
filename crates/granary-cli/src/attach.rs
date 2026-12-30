@@ -24,7 +24,7 @@
 //! `NoPinsRemedy::MountHasNoSecondRoute`.
 //! In the crate root, `cmd_mount_gran` forwards to `cmd_mount_gran_with_support`.
 //! That dispatch writes the `mount.gran` usage diagnostic on parse failure.
-// @file-disposition-lines: 6074
+// @file-disposition-lines: 6082
 // @file-disposition: SPLIT — The kernel's mount table is a second subject and lives in attach/mount_table.rs, whose one production reach back into this file is MountPreflightError. WHAT REMAINS THE SUBJECT HERE is the attachment LIFECYCLE — parsing, preflight, attachment, shutdown and detachment, whose ORDERING decides whether an attachment is stranded, an unrelated filesystem is detached, or shutdown is misreported. The mount_table child holds the OBSERVATION and this file holds the POLICY: TargetRows reports what the kernel's rows say, and umount_preflight_verdict and umount_postcheck_verdict decide what that permits, deliberately disagreeing about AllGran. The stop_signals child owns SIGHUP, SIGINT and SIGTERM from the start of the command, says which coordinator gets them, and lets a SIGINT or SIGTERM end a wait for a mount helper that hangs. The control child owns endpoint custody, the saved record of every mount, authenticated wire exchange and bounded result delivery. The dead_mount child owns the evidence on which gran umount removes a mount by name whose serving process has ended. The boot child owns the directories of a mount that a service starts from its card, and the command that makes them. The status child owns what gran status can find out about the mounts of this machine without touching a mountpoint. This file owns control startup, coordinator ordering, outcome classification and command policy. The evidence functions live in the children and their callers, which fix the ordering, stay in this file. check-file-dispositions.sh reads this directive at EVERY size, and the line-count assertion above is the half it can check; the subject sentences here are maintained by hand, because whether they are true is not a machine question.
 
 use std::borrow::Cow;
@@ -155,6 +155,9 @@ pub(crate) const MOUNT_HELP: &str = "gran mount <organization>/<volume> [mountpo
      [--cache-dir <path>] [--cache-size <size>] [--allow-other] [--seq N]\n\
      \x20        Read-only mount by name. Install a card from a trusted source at\n\
      \x20        /etc/granary/volumes/<organization>/<volume>.card. Cards are unsigned.\n\
+     \x20        Non-root users also use granary/volumes and granary/writers under\n\
+     \x20        absolute XDG_CONFIG_HOME, or HOME/.config. A card or writer settings\n\
+     \x20        file for the same name in both locations is refused.\n\
      \x20        Use a domain your organization controls, with at least two lowercase DNS\n\
      \x20        labels, no final dot, and a last label starting with a letter. Labels\n\
      \x20        have 1–63 letters, digits or hyphens and start and end with a letter\n\
@@ -162,10 +165,9 @@ pub(crate) const MOUNT_HELP: &str = "gran mount <organization>/<volume> [mountpo
      \x20        use up to 253 bytes. The pair may use up to 226 bytes after systemd\n\
      \x20        escaping, where / counts as one byte and each hyphen as four.\n\
      \x20        Keep each publisher key in one organization. To mount by name, you must\n\
-     \x20        be able to list /etc/granary/volumes and read the card. If\n\
-     \x20        /etc/granary/writers exists, you must be able to list its root and read\n\
-     \x20        the volume's settings file if present. You must also be able to search\n\
-     \x20        (enter) the selected organization's directory under writers if it exists.\n\
+     \x20        be able to list each volumes and writers directory that exists. You must\n\
+     \x20        also be able to search (enter) the selected organization's directories\n\
+     \x20        and read its card and any writer settings file.\n\
      \x20        Unreadable files and directories of other organizations give a warning\n\
      \x20        and do not stop a mount by name.\n\
      \x20        Root defaults to /gran/<organization>/<volume> and /var/cache/granary/<organization>/<volume>.\n\
@@ -3287,10 +3289,16 @@ pub(crate) fn mount_attempt_with_credentials(
     log: &mut dyn granary_client::LocalReporter,
     report: &dyn Fn(std::fmt::Arguments<'_>),
 ) -> Result<MountOutcome, MountRefusal> {
+    let system = granary_client::VolumeCards::system();
+    let cards = if matches!(margs.target, MountTarget::Configured { at_boot: false, .. }) {
+        crate::command::card::cards_for_user(system, credentials, std::env::var_os)
+    } else {
+        system
+    };
     mount_attempt(
         margs,
         credentials,
-        &granary_client::VolumeCards::system(),
+        &cards,
         &boot::Places::system(),
         std::env::var_os,
         log,

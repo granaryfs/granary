@@ -141,21 +141,20 @@ pub(crate) fn invoke(args: &[OsString]) -> ExitCode {
 
 /// Resolve the single selected store after the caller has checked set-ID admission.
 pub(crate) fn profile_root() -> Result<ProfileLocation, String> {
-    let env_path = |name| std::env::var_os(name).map(PathBuf::from);
-    if let Some(path) = env_path("GRANARY_PROFILE_DIR") {
+    use super::XdgHome;
+
+    if let Some(path) = std::env::var_os("GRANARY_PROFILE_DIR").map(PathBuf::from) {
         return if path.is_absolute() {
             Ok(ProfileLocation::Override(path))
         } else {
             Err(INVALID_OVERRIDE.to_owned())
         };
     }
-    if let Some(path) = env_path("XDG_CONFIG_HOME").filter(|path| path.is_absolute()) {
-        return Ok(ProfileLocation::XdgConfig(path));
+    match XdgHome::find("XDG_CONFIG_HOME", std::env::var_os) {
+        Some(XdgHome::Xdg(path)) => Ok(ProfileLocation::XdgConfig(path)),
+        Some(XdgHome::Home(path)) => Ok(ProfileLocation::Home(path)),
+        None => Err(INVALID_HOME.to_owned()),
     }
-    env_path("HOME")
-        .filter(|path| path.is_absolute())
-        .map(ProfileLocation::Home)
-        .ok_or_else(|| INVALID_HOME.to_owned())
 }
 
 pub(crate) fn load_for_cat(

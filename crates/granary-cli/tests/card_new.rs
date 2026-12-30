@@ -10,6 +10,8 @@
 )]
 
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+#[cfg(not(feature = "conformance-breakage"))]
+use std::path::Path;
 use std::process::Output;
 use std::{ffi::OsStr, fs};
 
@@ -155,6 +157,155 @@ fn card_new_reuses_a_card_file_and_an_imported_profile() {
         assert_eq!(card.volume.as_str(), "other");
         assert_eq!(card.suggested_profile.as_str(), "other");
     }
+}
+
+/// Creates `path` and its missing parents with no group or other permission bits.
+#[cfg(not(feature = "conformance-breakage"))]
+#[track_caller]
+fn create_private_dir(path: &Path) {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .unwrap();
+}
+
+/// Named commands use the calling user's configuration and agree on local refusals.
+#[test]
+#[cfg(not(feature = "conformance-breakage"))]
+fn named_user_commands_share_the_card_store() {
+    // The commands also read the real /etc/granary, so no installed card may share this name.
+    let name = "cards.example/tools";
+    let home = Home::new();
+    let owner = fs::metadata(&home.0).unwrap().uid();
+    if owner == 0 {
+        return;
+    }
+    let raw = card_new(&[
+        name,
+        "--endpoint",
+        ENDPOINT,
+        "--pin",
+        &pin(0x11),
+        "--root-key",
+        KEY,
+    ]);
+    let (original, _) = written(&raw);
+    let system_check = || home.command().args(["check", "cards"]).output().unwrap();
+    let before = system_check();
+    let card_dir = home.0.join(".config/granary/volumes/cards.example");
+    create_private_dir(&card_dir);
+    let path = card_dir.join("tools.card");
+    fs::write(&path, &raw.stdout).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let command = || {
+        let mut command = home.command();
+        command
+            .env("XDG_CONFIG_HOME", "ignored-relative-config")
+            .env_remove("XDG_CACHE_HOME");
+        command
+    };
+    let checked = command().args(["check", "cards", name]).output().unwrap();
+    assert!(checked.status.success(), "{checked:?}");
+    assert!(String::from_utf8_lossy(&checked.stderr).contains(path.to_str().unwrap()));
+    let checked = home
+        .command()
+        .env_remove("HOME")
+        .env("XDG_CONFIG_HOME", home.0.join(".config"))
+        .args(["check", "cards", name])
+        .output()
+        .unwrap();
+    assert!(checked.status.success(), "{checked:?}");
+    assert!(String::from_utf8_lossy(&checked.stderr).contains(path.to_str().unwrap()));
+    let after = system_check();
+    assert_eq!(after.status, before.status);
+    assert_eq!(after.stdout, before.stdout);
+    assert_eq!(after.stderr, before.stderr);
+    let args = ["newest", name, "--saved-minimum"];
+    let newest = command().args(args).output().unwrap();
+    // An unreadable card of another organization in the real /etc/granary only adds a warning.
+    assert!(newest.status.success(), "{newest:?}");
+    assert_eq!(newest.stdout, b"cards.example/tools: no saved minimum\n");
+    let output = command()
+        .args(NEW)
+        .args(["cards.example/other", "--from", name])
+        .output()
+        .unwrap();
+    assert_eq!(written(&output).0.publisher_key, original.publisher_key);
+    let missing = command()
+        .args(NEW)
+        .args(["cards.example/other", "--from", "cards.example/absent"])
+        .output()
+        .unwrap();
+    assert_eq!(missing.status.code(), Some(1));
+    let help = String::from_utf8_lossy(&missing.stderr);
+    assert!(
+        help.contains(card_dir.join("absent.card").to_str().unwrap()),
+        "{help}"
+    );
+    assert!(
+        help.contains("gran card new 'cards.example/other' --from 'cards.example/tools'"),
+        "{help}"
+    );
+
+    let writers = home.0.join(".config/granary/writers/cards.example");
+    create_private_dir(&writers);
+    let writer = writers.join("tools.toml");
+    fs::write(&writer, b"unknown = 'private-value'\n").unwrap();
+    fs::set_permissions(&writer, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(system_check().stderr, before.stderr);
+    for args in [
+        &["check", "cards", name][..],
+        &["mount", name, "unused-mountpoint"],
+        &["newest", name, "--saved-minimum"],
+        &["card", "new", "cards.example/other", "--from", name],
+    ] {
+        let output = command().args(args).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+        assert!(
+            stderr.contains(writer.to_str().unwrap()),
+            "{args:?}: {stderr}"
+        );
+        assert!(
+            stderr.contains("unknown: unknown setting"),
+            "{args:?}: {stderr}"
+        );
+        assert!(
+            stderr.contains("gran check cards cards.example/tools"),
+            "{args:?}: {stderr}"
+        );
+        assert!(!stderr.contains("private-value"), "{stderr}");
+    }
+}
+
+/// Without a configuration environment, folders in the current directory are not used.
+#[test]
+fn named_user_commands_with_no_configuration_environment() {
+    let empty = Home::new();
+    let args = ["check", "cards", "example.com/granary-absent-local-card"];
+    let missing_folder = empty.command().args(args).output().unwrap();
+    let home = Home::new();
+    for base in ["", ".config"] {
+        let base = home.0.join(base);
+        let directory = base.join("granary/volumes/example.com");
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&directory)
+            .unwrap();
+        fs::write(directory.join("granary-absent-local-card.card"), "").unwrap();
+    }
+    let missing_environment = home
+        .command()
+        .env_remove("HOME")
+        .args(args)
+        .output()
+        .unwrap();
+    assert_eq!(missing_environment.status, missing_folder.status);
+    assert_eq!(missing_environment.stdout, missing_folder.stdout);
+    assert_eq!(missing_environment.stderr, missing_folder.stderr);
 }
 
 /// An organization-less source can supply settings for a named organization.

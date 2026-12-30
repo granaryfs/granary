@@ -19,7 +19,9 @@
 
 use super::*;
 
-use crate::tests::{a_pin, install_mount_card, osstr, pause, root_key_str, vol};
+use crate::tests::{
+    a_pin, create_private_dir, install_mount_card, osstr, pause, root_key_str, vol,
+};
 use crate::usage;
 use granary_client::{FloorKind, LocalReport, LocalReporter as _};
 use granary_net::http_fixture;
@@ -8793,6 +8795,290 @@ fn mount_and_check(
         without(mount_messages, "gran mount: "),
         without(messages.into_inner(), "gran check cards: "),
     )
+}
+
+/// Writes `text` to `path` and leaves it to the owner alone, whatever the umask.
+fn write_private_file(path: &Path, text: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    std::fs::write(path, text).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+/// A user base in the system tree gives the same three refusals as no user base.
+#[test]
+fn named_commands_keep_system_refusals_for_user_bases_in_the_system_tree() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let name = "example.com/tools";
+    let system = MountScratchDir::new();
+    let mountpoint = system.0.join("unused-mountpoint");
+    let granary = system.0.join("granary");
+    let volumes = granary.join("volumes");
+    let writers = granary.join("writers");
+    create_private_dir(&volumes);
+    create_private_dir(&writers);
+    install_mount_card(&system.0, name, |_| {});
+    let owner = process_credentials().euid;
+    let cards = || granary_client::VolumeCards::new(system.0.clone(), owner);
+    let refusals = |cards: &granary_client::VolumeCards| {
+        let (mount, check) = mount_and_check(cards, name, &mountpoint, ExitCode::FAILURE);
+        let new = crate::command::card::new_from_configured_refusal(cards, name);
+        (mount, check, new)
+    };
+    for refused in [&granary, &volumes, &writers] {
+        fs::set_permissions(refused, fs::Permissions::from_mode(0o770)).unwrap();
+        let expected = refusals(&cards());
+        let message = expected.0.join("\n");
+        assert!(message.contains(refused.to_str().unwrap()), "{message}");
+        assert!(message.contains("permissions 770"), "{message}");
+        for base in [&system.0, &granary, &volumes, &writers] {
+            assert_eq!(
+                refusals(&cards().with_user(base.clone(), owner)),
+                expected,
+                "XDG_CONFIG_HOME={}, refused {}",
+                base.display(),
+                refused.display()
+            );
+        }
+        fs::set_permissions(refused, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+}
+
+/// Restores access to a private scratch directory made unreadable by a test.
+struct RestorePrivateDirectoryMode<'a>(&'a Path);
+
+impl<'a> RestorePrivateDirectoryMode<'a> {
+    /// Clear the permission bits of `directory` until the guard is dropped. Root can still read it.
+    fn after_unreadable(directory: &'a Path) -> Self {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        fs::set_permissions(directory, fs::Permissions::from_mode(0o000)).unwrap();
+        Self(directory)
+    }
+}
+
+impl Drop for RestorePrivateDirectoryMode<'_> {
+    /// Restore search and read access so scratch cleanup can run on unwind.
+    fn drop(&mut self) {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let result = fs::set_permissions(self.0, fs::Permissions::from_mode(0o700));
+        if !std::thread::panicking() {
+            result.unwrap();
+        }
+    }
+}
+
+/// The four named entry points report the refused entry and any personal install path.
+#[test]
+fn named_user_commands_report_card_refusals() {
+    let name = "example.com/tools";
+    let owner = process_credentials().euid;
+    let system = MountScratchDir::new();
+    let user = MountScratchDir::new();
+    let mountpoint = user.0.join("unused-mountpoint");
+    let base_file = user.0.join("base-file");
+    write_private_file(&base_file, "");
+    let foreign = user.0.join("foreign");
+    create_private_dir(&foreign.join("granary"));
+    let unreadable = user.0.join("unreadable");
+    let unreadable_volumes = unreadable.join("granary/volumes");
+    create_private_dir(&unreadable_volumes);
+    let _restore_mode = RestorePrivateDirectoryMode::after_unreadable(&unreadable_volumes);
+    let no_org = user.0.join("no-org");
+    create_private_dir(&no_org.join("granary/volumes"));
+    let missing = user.0.join("missing");
+    create_private_dir(&missing.join("granary/volumes/example.com"));
+    let damaged = user.0.join("damaged");
+    create_private_dir(&damaged.join("granary/volumes/example.com"));
+    let leaf = "granary/volumes/example.com/tools.card";
+    write_private_file(&damaged.join(leaf), "");
+
+    let mut mismatches = Vec::new();
+    for (base, uid, entry, reason, install) in [
+        (&base_file, owner, "", "not a directory", false),
+        (
+            &foreign,
+            owner ^ 1,
+            "granary",
+            "entry is owned by uid",
+            false,
+        ),
+        (
+            &unreadable,
+            owner,
+            "granary/volumes",
+            "Permission denied",
+            false,
+        ),
+        (
+            &no_org,
+            owner,
+            "granary/volumes/example.com",
+            "not found",
+            true,
+        ),
+        (&missing, owner, leaf, "not found", true),
+        (
+            &damaged,
+            owner,
+            leaf,
+            "card is missing the bech32m separator",
+            false,
+        ),
+    ] {
+        if base == &unreadable && owner == 0 {
+            continue;
+        }
+        let cards =
+            granary_client::VolumeCards::new(system.0.clone(), owner).with_user(base.clone(), uid);
+        let (mount, check) = mount_and_check(&cards, name, &mountpoint, ExitCode::FAILURE);
+        let new = crate::command::card::new_from_configured_refusal(&cards, name);
+        let newest = crate::command::newest::configured_refusal(cards, name);
+        let entry = if entry.is_empty() {
+            base.clone()
+        } else {
+            base.join(entry)
+        };
+        let card = base.join(leaf);
+        for (command, text) in [
+            ("mount", mount.join("\n")),
+            ("check cards", check.join("\n")),
+            ("newest", newest),
+            ("card new --from", new),
+        ] {
+            let next = if command == "newest" {
+                format!("gran newest {name} --saved-minimum")
+            } else {
+                format!("gran check cards {name}")
+            };
+            let install_text = if command == "newest" {
+                format!("install it as {}.", card.display())
+            } else {
+                format!("Install the card at {} and run", card.display())
+            };
+            if !text.contains(&format!("{}: {reason}", entry.display()))
+                || !text.trim_end().ends_with(&next)
+                || text.contains(&install_text) != install
+                || text.contains("The card is ")
+            {
+                mismatches.push(format!("{command} ({base:?}): {text}"));
+            }
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+/// Each named entry point reports the same refused file or conflict in a user lookup.
+#[test]
+fn named_user_mount_check_and_newest_agree() {
+    use std::fs;
+
+    let name = "example.com/tools";
+    let owner = process_credentials().euid;
+    let system = MountScratchDir::new();
+    let user = MountScratchDir::new();
+    let (system_cards, card) = install_mount_card(&system.0, name, |_| {});
+    let base = || granary_client::VolumeCards::new(system.0.clone(), owner);
+    let compare = |uid, reasons: &[&str]| {
+        let cards = base().with_user(user.0.clone(), uid);
+        let mountpoint = user.0.join("unused-mountpoint");
+        let (mount, check) = mount_and_check(&cards, name, &mountpoint, ExitCode::FAILURE);
+        let newest = crate::command::newest::configured_refusal(cards, name);
+        for message in [mount.join("\n"), check.join("\n"), newest] {
+            assert!(!message.contains("The card is "), "{message}");
+            for reason in reasons {
+                assert!(message.contains(reason), "missing {reason:?}: {message}");
+            }
+            assert!(
+                message.contains(&format!("gran check cards {name}")),
+                "{message}"
+            );
+        }
+    };
+    let user_granary = user.0.join("granary");
+    let user_volumes = user_granary.join("volumes");
+    create_private_dir(&user_volumes);
+    compare(
+        owner ^ 1,
+        &[user_granary.to_str().unwrap(), "is owned by uid"],
+    );
+    if owner != 0 {
+        let _restore_mode = RestorePrivateDirectoryMode::after_unreadable(&user_volumes);
+        compare(
+            owner,
+            &[user_volumes.to_str().unwrap(), "Permission denied"],
+        );
+    }
+    let (duplicate, _) = install_mount_card(&user.0, name, |_| {});
+    let configured = granary_client::ConfiguredVolume::parse(name.as_bytes()).unwrap();
+    let user_card = duplicate.path_of(&configured);
+    let system_card = system_cards.path_of(&configured);
+    compare(
+        owner,
+        &[
+            system_card.to_str().unwrap(),
+            user_card.to_str().unwrap(),
+            "same name is configured in both places",
+        ],
+    );
+    fs::remove_file(user_card).unwrap();
+
+    let system_writer = system.0.join("granary/writers/example.com/tools.toml");
+    let user_writer = user.0.join("granary/writers/example.com/tools.toml");
+    for path in [&system_writer, &user_writer] {
+        create_private_dir(path.parent().unwrap());
+        write_private_file(path, WRITER_SETTINGS);
+    }
+    compare(
+        owner,
+        &[
+            system_writer.to_str().unwrap(),
+            user_writer.to_str().unwrap(),
+            "same name is configured in both places",
+        ],
+    );
+    fs::remove_file(&system_writer).unwrap();
+    write_private_file(&user_writer, "unknown = 'hidden'\n");
+    compare(owner, &[user_writer.to_str().unwrap(), "unknown setting"]);
+    fs::remove_file(user_writer).unwrap();
+
+    let key = granary_net::connection_card::decode(card.as_bytes())
+        .unwrap()
+        .card()
+        .publisher_key;
+    install_mount_card(&user.0, "example.org/tools", |card| {
+        card.publisher_key = key;
+    });
+    let other_card = user_volumes.join("example.org/tools.card");
+    compare(
+        owner,
+        &[
+            other_card.to_str().unwrap(),
+            "another organization uses the same publisher key",
+        ],
+    );
+    fs::remove_file(other_card).unwrap();
+    let other_writer = user.0.join("granary/writers/example.org/tools.toml");
+    create_private_dir(other_writer.parent().unwrap());
+    write_private_file(
+        &other_writer,
+        &format!(
+            "{WRITER_SETTINGS}publisher-keys = ['ed25519:{}']\n",
+            granary_core::encoding::hex(&key)
+        ),
+    );
+    compare(
+        owner,
+        &[
+            other_writer.to_str().unwrap(),
+            "another organization uses the same publisher key",
+        ],
+    );
 }
 
 /// Both commands refuse a card for the same reason, and neither prints it.

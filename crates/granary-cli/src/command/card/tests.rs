@@ -238,6 +238,48 @@ fn check_cards_refuses_set_id() {
     }
 }
 
+/// Root and set-ID calls must ignore the user configuration environment.
+#[test]
+fn named_user_selection_ignores_environment_for_root_and_set_id() {
+    let root = ProcessCredentials {
+        ruid: 0,
+        euid: 0,
+        rgid: 0,
+        egid: 0,
+        set_id_tainted: false,
+    };
+    let user = ProcessCredentials {
+        ruid: 1000,
+        euid: 1000,
+        rgid: 1000,
+        egid: 1000,
+        set_id_tainted: false,
+    };
+    for credentials in [
+        root,
+        ProcessCredentials {
+            ruid: user.ruid,
+            ..root
+        },
+        ProcessCredentials {
+            ruid: root.ruid,
+            ..user
+        },
+        ProcessCredentials {
+            rgid: root.rgid,
+            ..user
+        },
+        ProcessCredentials {
+            set_id_tainted: true,
+            ..user
+        },
+    ] {
+        let _ = cards_for_user(VolumeCards::system(), &credentials, |name| {
+            panic!("looked up {name} for {credentials:?}");
+        });
+    }
+}
+
 /// The rows of `tests/card_new.rs` cannot hold such values.
 #[test]
 fn card_new_refuses_values_that_are_not_utf8() {
@@ -496,6 +538,71 @@ fn card_new_reads_no_store_for_suggestions_under_set_id() {
         &|| panic!("must not open a profile store"),
     );
     assert_eq!(help, None);
+}
+
+/// Root offers the name of a profile saved in its own store.
+#[test]
+fn card_new_root_resolves_saved_profile_suggestions() {
+    let credentials = process_credentials();
+    if credentials.euid != 0 {
+        return;
+    }
+    let scratch = ScratchDir::new();
+    let (cards, encoded) = install_mount_card(&scratch.0, "example.com/tools", |_| {});
+    let location = ProfileLocation::Override(scratch.0.join("profiles"));
+    let store = ProfileStore::new(location.clone(), credentials.euid);
+    store
+        .save(
+            &ProfileName::parse(b"root-saved").unwrap(),
+            &decode(encoded.as_bytes()).unwrap(),
+            None,
+        )
+        .unwrap();
+    let args = parse(&[
+        "example.com/other".into(),
+        "--from".into(),
+        "example.com/absent".into(),
+    ])
+    .unwrap();
+    let mut output = Vec::new();
+    let mut messages = Vec::new();
+    let exit = print_new(
+        args,
+        &cards,
+        &credentials,
+        &|| Ok(location.clone()),
+        &mut FailsAfter(0),
+        &mut output,
+        &mut |line| messages.push(line.to_owned()),
+    );
+    assert_eq!(exit, ExitCode::FAILURE);
+    assert!(output.is_empty());
+    let message = messages.join("\n");
+    assert!(
+        message.contains("example.com/tools, root-saved"),
+        "{message}"
+    );
+    assert!(message.contains("gran card new 'example.com/other' --from 'example.com/tools'"));
+}
+
+/// Runs a named `--from` refusal with no saved profiles.
+#[track_caller]
+pub(crate) fn new_from_configured_refusal(cards: &VolumeCards, source: &str) -> String {
+    let args = parse(&["example.com/other".into(), "--from".into(), source.into()]).unwrap();
+    let mut out = Vec::new();
+    let mut reports = Vec::new();
+    let status = print_new(
+        args,
+        cards,
+        &process_credentials(),
+        &|| Err("no profile store".to_owned()),
+        &mut FailsAfter(0),
+        &mut out,
+        &mut |line| reports.push(line.to_owned()),
+    );
+    assert_eq!(status, ExitCode::FAILURE);
+    assert!(out.is_empty());
+    reports.join("\n")
 }
 
 /// Both local stores say that a listing stopped at its entry limit.

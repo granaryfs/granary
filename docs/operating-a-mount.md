@@ -175,12 +175,16 @@ optional for both read-only and writable mounts.
 ## Mount by name
 
 Install one card from a trusted source in
-`/etc/granary/volumes/<organization>/<volume>.card`. A card is unsigned.
+`/etc/granary/volumes/<organization>/<volume>.card` for the machine, or in
+`granary/volumes/<organization>/<volume>.card` under your own configuration
+directory. GranaryFS uses absolute `$XDG_CONFIG_HOME` first and absolute
+`$HOME/.config` as the fallback. Without either, it uses the system files alone.
+A card is unsigned.
 [`gran card new`](operating-the-server.md#connection-cards-for-readers) writes
 one for an existing server.
 Use a domain your organization controls and put that organization and
 volume in the card. GranaryFS compares publisher keys across the cards
-and writer settings on this machine. Whoever hands out keys must keep
+and writer settings in both locations used for the lookup. Whoever hands out keys must keep
 each key to one organization.
 
 Use at least two lowercase domain labels, separated by dots, with no
@@ -192,18 +196,37 @@ using letters, digits or hyphens, with no hyphen at either end. The pair
 may use at most 226 bytes after systemd escaping. The slash counts as
 one byte and each hyphen inside a name counts as four.
 
-Each directory from `/etc/granary` and the card itself must belong to
-root and give group and others no write access. Use real directories
-and a regular card file. The card holds one unbroken card line, with
-optional surrounding whitespace.
+The `/etc/granary/volumes` and `/etc/granary/writers` trees, including their
+files and directories and the `/etc/granary` directory above them, must belong
+to root. The server's own files under `/etc/granary/tls` belong to its service
+user.
+Your configuration directory's `granary` folder and the directories and files
+in its `volumes` and `writers` trees must belong to your effective user. These
+directories and files must give group and others no write access. Use real
+directories and regular files. On macOS, remove any extended ACL entry that
+grants access. GranaryFS traverses the directories
+above each `granary` folder using ordinary path resolution, which can follow
+symbolic links, and starts its ownership, mode and ACL checks at `granary`.
+The card holds one unbroken card line, with optional surrounding whitespace.
 
-After installing new cards and before mounting the volumes again, run
-`gran check cards`. To check just one volume, run
-`gran check cards example.com/tools`. Both commands check the files without
-contacting the server or opening a mountpoint or cache. The all-card check
-reports refusals in cards and writer settings and exits with status 1 if
-the scan finds a refusal or has no files to check. A named check warns
-about unreadable or damaged files in other organizations. Run the check
+For ordinary non-root invocations, read-only `gran mount`, named `gran check cards`,
+`gran newest` and `gran card new --from` use both locations. The effective UID
+selects the user. If the path to the user's `granary` folder names
+`/etc/granary` or a directory under it, only the system location is used.
+When run as root, including through `sudo`, these commands use
+only `/etc/granary` for cards and writer settings. GranaryFS refuses set-ID
+execution. `gran prepare-mount` and the boot service use `/etc/granary` only.
+When both locations have a card for the same name,
+GranaryFS refuses the lookup and names both files.
+
+After installing a card or writer settings in your own configuration folder,
+check the volume by name before mounting it again. For example, run
+`gran check cards example.com/tools`. To scan all system cards and writer
+settings after installing them under `/etc/granary`, run `gran check cards`.
+Both commands check the files without contacting the server or opening a
+mountpoint or cache. The system scan reports refusals in cards and writer
+settings and exits with status 1 if it finds a refusal or has no files to check.
+A named check warns about unreadable or damaged files in other organizations. Run the check
 after installation is complete so it reads the intended set of files.
 
 `gran newest example.com/tools` then asks the server for the newest version, also
@@ -218,10 +241,12 @@ gran mount example.com/tools
 ```
 
 The default root cache is `/var/cache/granary/example.com/tools`. To mount by
-name, you must be able to list `/etc/granary/volumes` and read the card. If
-`/etc/granary/writers` exists, you must be able to list its root and read the
-volume's settings file if present. You must also be able to search (enter) the
-selected organization's directory under `writers` if it exists. Unreadable files
+name, you must be able to list each `volumes` and `writers` directory that exists.
+This includes `/etc/granary/writers` when it exists. You must also be able to search
+(enter) the selected organization's directories and read its card and any writer
+settings file. Missing `granary`, `volumes`
+and `writers` directories count as empty in a named lookup. A directory that
+exists and cannot be checked at those levels causes a refusal. Unreadable files
 and directories of other organizations give a warning and do not stop a mount by name.
 
 With `gran mount example.com/tools ./tools`, the cache defaults to
@@ -234,6 +259,18 @@ directory that gives group or others access. The directories above it
 may belong to root. They must give group and others no write access, unless
 they have the sticky bit. The refusal names the directory that is
 wrong. Use `--cache-dir` to choose another directory. Use `--allow-other` to let other local users read.
+
+For a personal card in the default configuration directory, install it
+and mount at a directory you own.
+
+```sh
+config="$HOME/.config/granary"
+install -d -m 0700 "$config" "$config/volumes" "$config/volumes/example.com"
+install -m 0600 tools.card "$config/volumes/example.com/tools.card"
+gran check cards example.com/tools
+mkdir -p ./tools
+gran mount example.com/tools ./tools
+```
 
 Several mounts can show the same source. Compare the mountpoint and the
 `user_id=` in the mount options. A root mount has `user_id=0`.
@@ -318,11 +355,14 @@ These limits remain after a crash:
 
 ### Checking writer settings
 
-A system card can have optional settings in
-`/etc/granary/writers/<organization>/<volume>.toml`. Apply the card
-ownership, mode and symlink rules to this tree too. On macOS, remove any
-extended ACL entry that grants access. See [Mount by name](#mount-by-name)
-for which files and directories users must be able to access.
+A card can have optional settings in
+`/etc/granary/writers/<organization>/<volume>.toml` or in
+`granary/writers/<organization>/<volume>.toml` under the user's configuration
+directory. The card and writer settings may be in different locations. GranaryFS
+refuses two writer settings files for the same name and names both files. Apply
+the same ownership, mode, symlink and access-list rules as for cards.
+See [Mount by name](#mount-by-name) for which files and directories users
+must be able to access.
 
 A file is UTF-8 TOML, at most 64 KiB. Put every setting at the top level.
 Unknown settings, tables and repeated setting names are refused. Every file needs

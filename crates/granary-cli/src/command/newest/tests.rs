@@ -24,7 +24,7 @@ use hyper::{Response, body::Bytes};
 use object_store::memory::InMemory;
 
 use super::*;
-use crate::tests::{ScratchDir, install_mount_card, signed_root, tainted_only};
+use crate::tests::{ScratchDir, create_private_dir, install_mount_card, signed_root, tainted_only};
 
 const NAME: &str = "example.com/tools";
 
@@ -74,6 +74,39 @@ struct Outcome {
     exit: ExitCode,
     stdout: String,
     reports: String,
+}
+
+/// Run a named settings refusal without opening a cache or server connection.
+#[track_caller]
+pub(crate) fn configured_refusal(cards: VolumeCards, name: &str) -> String {
+    let credentials = process_credentials();
+    let machine = Machine {
+        files: Arc::new(Files {
+            cards,
+            cache: None,
+            euid: credentials.euid,
+            #[cfg(target_os = "linux")]
+            boot: None,
+            slow: Duration::ZERO,
+        }),
+        credentials: &credentials,
+        limit: LIMIT,
+    };
+    let mut stdout = Vec::new();
+    let reports = RefCell::new(Vec::new());
+    assert_eq!(
+        run(
+            &[name.into(), SAVED_MINIMUM.into()],
+            logging::Flags::default(),
+            &|_| None,
+            &machine,
+            &mut stdout,
+            &|message| reports.borrow_mut().push(message.to_string()),
+        ),
+        ExitCode::FAILURE
+    );
+    assert!(stdout.is_empty());
+    reports.into_inner().join("\n")
 }
 
 fn key(seed: u8) -> SigningKey {
@@ -976,6 +1009,32 @@ fn nothing_is_created_or_changed() {
     assert_eq!(setup.call(&[NAME]).exit, ExitCode::SUCCESS);
     assert_eq!(tree(&setup.scratch.0), before);
     assert!(!held.is_read_only_degraded());
+}
+
+/// A checked personal volumes tree is the install target even without the organization.
+#[test]
+fn named_user_missing_card_names_the_users_place() {
+    let scratch = ScratchDir::new();
+    let user = scratch.0.join("own");
+    let euid = process_credentials().euid;
+    let install = format!(
+        "Get the connection card of example.org/tools from its publisher and install it as \
+         {}/granary/volumes/example.org/tools.card. Then run:\n",
+        user.display()
+    );
+    for directory in ["granary/volumes", "granary/volumes/example.org"] {
+        create_private_dir(&user.join(directory));
+        let cards = VolumeCards::new(scratch.0.clone(), euid).with_user(user.clone(), euid);
+        let text = configured_refusal(cards, "example.org/tools");
+        assert!(text.contains(&install), "{text}");
+    }
+}
+
+/// Preparing the named lookup must never read personal locations for a set-ID process.
+#[test]
+fn named_user_newest_skips_environment_under_set_id() {
+    let files = Files::for_process(&tainted_only(), |name| panic!("unexpected read of {name}"));
+    assert!(files.cache.is_none());
 }
 
 #[test]

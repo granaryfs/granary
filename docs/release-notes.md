@@ -10,6 +10,13 @@
 named checks and read-only mounts compare added publisher keys with keys from other
 organizations. See [Checking writer settings](operating-a-mount.md#checking-writer-settings).
 
+Non-root users can keep volume cards and writer settings under
+`granary/volumes` and `granary/writers` in their own configuration directory.
+Read-only `gran mount`, named `gran check cards`, `gran newest` and
+`gran card new --from` check both the system and user locations and refuse
+duplicate names or publisher keys shared by different organizations.
+See [Mount by name](operating-a-mount.md#mount-by-name).
+
 Writable `gran mount` and `gran recover` now identify a refused commit when
 its journal was lost or replaced with an older copy. If other unpublished
 changes remain, the printed command lets you consent to publishing those

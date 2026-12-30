@@ -5,6 +5,7 @@ use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::io::{IsTerminal as _, Write as _};
 use std::os::unix::ffi::OsStrExt as _;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use crate::{
@@ -22,6 +23,29 @@ pub(crate) mod profile;
 pub(crate) mod status;
 
 use completion::Value::{self, Choices, Path, Switch, TrustWord, Word};
+
+/// The absolute XDG base or the home directory for its default.
+enum XdgHome {
+    Xdg(PathBuf),
+    Home(PathBuf),
+}
+
+impl XdgHome {
+    /// Prefer the absolute value of the XDG variable, then an absolute HOME.
+    fn find(
+        variable: &'static str,
+        lookup: impl Fn(&'static str) -> Option<OsString>,
+    ) -> Option<Self> {
+        let absolute = |name| {
+            lookup(name)
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+        };
+        absolute(variable)
+            .map(Self::Xdg)
+            .or_else(|| absolute("HOME").map(Self::Home))
+    }
+}
 
 /// Split only an attached long option. Its value can be a native path.
 pub(crate) fn split_attached_long_option(arg: &OsStr) -> Option<(&str, &OsStr)> {

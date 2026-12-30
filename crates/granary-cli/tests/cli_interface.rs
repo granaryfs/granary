@@ -156,7 +156,7 @@ fn mount_by_a_wrong_name_exits_with_status_2() {
 /// Check is discoverable and rejects wrong use before it reads system cards.
 #[test]
 fn check_cards_help_and_usage() {
-    let when = "Run gran check cards after installing cards or writer settings.";
+    let when = "Run gran check cards NAME after installing a card or writer settings";
     let overview = stdout(run(&["help"]));
     let summary = "Check installed volume cards and writer settings";
     assert!(overview.contains(summary), "{overview}");

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-//! Descriptor custody for administrator-installed volume cards and writer settings.
+//! Descriptor custody for system and user volume cards and writer settings.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
