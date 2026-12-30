@@ -429,6 +429,27 @@ fn mount_control_replay_and_fuzz_use_shared_probe() {
     );
 }
 
+/// Pins the status option diagnostic and the encoding of its present value.
+#[test]
+fn mount_control_status_rejects_reserved_presence() {
+    use granary_core::encoding::DecodeError;
+    use granary_core::mount_control::{Error, decode, encode};
+
+    let seed = "ae22b9d0f4ae95c48fcb918443c809787f1d235a";
+    let mut bytes =
+        std::fs::read(fuzz_dir().join("corpus/mount_control_decode").join(seed)).unwrap();
+    assert_eq!(encode(&decode(&bytes).unwrap()), Ok(bytes.clone()));
+    let server_presence = 54;
+    assert_eq!(bytes[server_presence], 1);
+    bytes[server_presence] = 2;
+    assert_eq!(
+        decode(&bytes),
+        Err(Error::Fields(DecodeError::Invalid {
+            what: "mount control presence",
+        }))
+    );
+}
+
 /// Decodes a single-leaf scoped block under the supplied scope, row kind and row count.
 fn decode_scoped_leaf(
     bytes: &[u8],
@@ -969,6 +990,41 @@ fn record_position_seeds_reach_each_decoder() {
             record_decode_probe(&seed),
             Some(Err(DecodeError::Invalid { what }.into())),
             "{name}"
+        );
+    }
+}
+
+/// Checks the selected grant decoders accept exactly the seeded bytes.
+#[test]
+fn grant_seeds_reach_each_decoder() {
+    use granary_core::encoding::DecodeError;
+    use granary_core::encoding::record::{RecordDecodeError, RecordKind};
+    use granary_core::testkit::record_decode_probe;
+
+    let trailing = DecodeError::TrailingBytes { remaining: 1 };
+    for (seed, selector, kind, refusal) in [
+        (
+            "lab-publisher-grant",
+            13,
+            RecordKind::Grant,
+            trailing.clone().into(),
+        ),
+        (
+            "established-scoped-grant",
+            13,
+            RecordKind::Grant,
+            RecordDecodeError::TooLarge,
+        ),
+        ("birth-grant-id", 14, RecordKind::Setting, trailing.into()),
+    ] {
+        let mut bytes = std::fs::read(fuzz_dir().join("corpus/record_decode").join(seed)).unwrap();
+        assert_eq!(bytes.first(), Some(&selector), "{seed}");
+        assert_eq!(record_decode_probe(&bytes), Some(Ok(kind)), "{seed}");
+        bytes.push(0);
+        assert_eq!(
+            record_decode_probe(&bytes),
+            Some(Err(refusal)),
+            "{seed} with one trailing byte"
         );
     }
 }

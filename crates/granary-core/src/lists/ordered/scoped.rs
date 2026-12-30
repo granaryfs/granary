@@ -30,6 +30,7 @@ use std::error::Error;
 use crate::encoding::record::RecordKind;
 use crate::encoding::{Cursor, DecodeError};
 use crate::hash::{GrainId, HashAlgorithm};
+use crate::sheaf::take_id;
 
 use super::{
     BlockFormat, ListBuildError, ListDecodeError, ListEncodeError, ListReadError, OrderedList,
@@ -48,8 +49,21 @@ pub enum RecordScope {
 }
 
 impl RecordScope {
+    /// Takes a birth hash or birth nonce scope, as carried by a bound row.
+    pub(crate) fn take_birth(
+        cursor: &mut Cursor<'_>,
+        what_mode: &'static str,
+        what_hash: &'static str,
+    ) -> Result<Self, DecodeError> {
+        match cursor.u8()? {
+            0 => Ok(Self::Birth(take_id(cursor, what_hash)?)),
+            1 => Ok(Self::BirthNonce(cursor.array()?)),
+            _ => Err(DecodeError::Invalid { what: what_mode }),
+        }
+    }
+
     /// Passes the mode and its canonical identity bytes to a wire operation.
-    pub(in crate::lists) fn with_wire<R>(self, apply: impl FnOnce(u8, &[u8]) -> R) -> R {
+    pub(crate) fn with_wire<R>(self, apply: impl FnOnce(u8, &[u8]) -> R) -> R {
         match self {
             Self::Birth(id) => apply(0, &id.to_bytes()),
             Self::BirthNonce(id) => apply(1, &id),
@@ -58,7 +72,7 @@ impl RecordScope {
     }
 
     /// Checks that the identity is nonzero and that its lists can hold these rows.
-    pub(in crate::lists) fn check_row_kind(self, kind: ScopedRowKind) -> Result<(), DecodeError> {
+    pub(crate) fn check_row_kind(self, kind: ScopedRowKind) -> Result<(), DecodeError> {
         use ScopedRowKind::{CustodyMember, Grant, Path, ProjectionRoot, Setting};
         match (self, kind) {
             (Self::Birth(_), Grant | Setting | Path | ProjectionRoot)
@@ -167,9 +181,45 @@ impl ScopedList {
         scope: RecordScope,
         kind: ScopedRowKind,
     ) -> Result<Self, ListDecodeError> {
+        let mut cursor = Cursor::new(bytes);
+        let list = Self::take(&mut cursor, scope, kind)?;
+        cursor.finish()?;
+        Ok(list)
+    }
+
+    /// Takes an embedded list descriptor under the enclosing scope and selector.
+    pub(crate) fn take(
+        cursor: &mut Cursor<'_>,
+        scope: RecordScope,
+        kind: ScopedRowKind,
+    ) -> Result<Self, DecodeError> {
         let format = BlockFormat::scoped(scope, kind)?;
-        let list = OrderedList::decode(bytes)?;
+        let list = OrderedList::take(cursor)?;
         Ok(Self { list, format })
+    }
+
+    /// Appends a descriptor without fetching or writing its blocks.
+    pub(crate) fn write(self, bytes: &mut Vec<u8>) {
+        self.list.write(bytes);
+    }
+
+    /// Checks that the descriptor names at least one row of the expected scope and kind.
+    pub(crate) fn check_nonempty(
+        self,
+        scope: RecordScope,
+        kind: ScopedRowKind,
+    ) -> Result<(), DecodeError> {
+        if self.format.scope != Some(scope) || self.format.selector != kind as u8 {
+            return Err(DecodeError::Invalid {
+                what: "scoped list format",
+            });
+        }
+        if self.list.row_count == 0 {
+            return Err(DecodeError::Invalid {
+                what: "empty scoped list",
+            });
+        }
+        Ok(())
     }
 
     /// Yields decoded rows in strict order, stopping at the first error.

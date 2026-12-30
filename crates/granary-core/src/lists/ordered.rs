@@ -389,14 +389,13 @@ impl OrderedList {
     }
 
     /// Reads a descriptor, requiring a root exactly when the count is positive.
-    pub(super) fn take(cursor: &mut Cursor<'_>) -> Result<Self, ListDecodeError> {
+    pub(super) fn take(cursor: &mut Cursor<'_>) -> Result<Self, DecodeError> {
         let count = cursor.u64()?;
         let root = take_optional_id(cursor, "ordered root presence", "ordered root id")?;
         if root.is_none() != (count == 0) {
             return Err(DecodeError::Invalid {
                 what: "ordered list root",
-            }
-            .into());
+            });
         }
         Ok(Self {
             row_count: count,

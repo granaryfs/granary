@@ -19,6 +19,7 @@
 use super::{Cursor, DecodeError, MAGIC, TEST_VERSION};
 use crate::enrollment::{PRINCIPAL_ID_LEN, PrincipalId};
 use crate::hash::{DIGEST_LEN, GrainId, GrainIdHasher, HashAlgorithm};
+use crate::root::GrantId;
 use crate::sheaf::take_id;
 
 mod authority_set;
@@ -691,19 +692,10 @@ fn take_signer_descriptor<'a>(
         | (RecordKind::NamespaceIdentity, PROVISIONER_PURPOSE, 0) => None,
         (RecordKind::Cover, 6, 1) => {
             let grant = cursor.remaining_bytes();
-            match cursor.u8()? {
-                0 if cursor.u64()? > 0 => {}
-                tag @ (1 | 2) => {
-                    take_id(cursor, "grant id").map_err(|error| match error {
-                        DecodeError::Truncated => error.into(),
-                        _ => RecordDecodeError::InvalidSigner,
-                    })?;
-                    if tag == 2 && cursor.u64()? == 0 {
-                        return Err(RecordDecodeError::InvalidSigner);
-                    }
-                }
-                _ => return Err(RecordDecodeError::InvalidSigner),
-            }
+            GrantId::take(cursor).map_err(|error| match error {
+                DecodeError::Truncated => error.into(),
+                _ => RecordDecodeError::InvalidSigner,
+            })?;
             Some(cursor.consumed_bytes(grant)?)
         }
         _ => return Err(RecordDecodeError::InvalidSigner),

@@ -15,7 +15,6 @@ use crate::lists::{
     ListDecodeError, ListEncodeError, RecordScope, ScopedRowKind, decode_record,
     write_record_header,
 };
-use crate::sheaf::take_id;
 
 /// A path descriptor with its declared birth hash or nonce.
 /// The row alone grants no authority and does not validate its name blocks.
@@ -55,16 +54,7 @@ impl PathRow {
     /// Refuses malformed framing, reserved modes, a zero nonce and empty paths.
     pub fn decode(bytes: &[u8]) -> Result<Self, ListDecodeError> {
         decode_record(bytes, RecordKind::PathRow, Self::MAX_BYTES, |cursor| {
-            let scope = match cursor.u8()? {
-                0 => RecordScope::Birth(take_id(cursor, "path row birth hash")?),
-                1 => RecordScope::BirthNonce(cursor.array()?),
-                _ => {
-                    return Err(DecodeError::Invalid {
-                        what: "path row mode",
-                    }
-                    .into());
-                }
-            };
+            let scope = RecordScope::take_birth(cursor, "path row mode", "path row birth hash")?;
             let path = TreePath::take(cursor)?;
             let row = Self { scope, path };
             row.validate()?;
