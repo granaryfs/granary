@@ -4,7 +4,6 @@
 //! Conditional-write checks on disposable data and instance-control scratch keys.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::error::Error as _;
 use std::fmt;
 use std::future::{Future, poll_fn};
 use std::num::NonZeroU32;
@@ -14,12 +13,12 @@ use std::time::Duration;
 
 use granary_core::rng::{ProcessRng, Rng};
 use granary_core::rootstore::{RefusalKind, RootStoreError};
-use object_store::client::{HttpError, HttpErrorKind};
+use object_store::client::HttpErrorKind;
 use object_store::path::Path;
 use object_store::{Error as StoreError, ObjectStore, ObjectStoreExt, PutMode, UpdateVersion};
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
-use super::collect_bounded;
+use super::{collect_bounded, connection_unopened, http_error, put_revision};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECT_ATTEMPTS: u32 = 3;
@@ -790,11 +789,9 @@ async fn request<T, F: Future<Output = Result<T, ConditionError>>>(
 
 /// Attaches the operation and scratch key without exposing the store diagnostic in Display.
 fn store_error(operation: &'static str, path: &Path, source: StoreError) -> ConditionError {
-    if let StoreError::Generic { source: cause, .. } = &source {
-        let mut cause: Option<&dyn std::error::Error> = Some(cause.as_ref());
-        for _ in 0..16 {
-            let Some(error) = cause else { break };
-            if let Some(http) = error.downcast_ref::<HttpError>() {
+    if let Some(http) = http_error(&source) {
+        match http.kind() {
+            HttpErrorKind::Connect | HttpErrorKind::Timeout => {
                 if connection_unopened(http) {
                     return ConditionError::Connect {
                         operation,
@@ -803,32 +800,15 @@ fn store_error(operation: &'static str, path: &Path, source: StoreError) -> Cond
                         source,
                     };
                 }
-                if http.kind() == HttpErrorKind::Timeout {
-                    return timed_out(operation, path);
-                }
-                break;
+                return timed_out(operation, path);
             }
-            cause = error.source();
+            _ => {}
         }
     }
     ConditionError::Store {
         operation,
         path: path.clone(),
         source,
-    }
-}
-
-/// Recognizes a typed failure before the connector handed HTTP a usable connection.
-fn connection_unopened(http: &HttpError) -> bool {
-    // object_store checks timeout first. The nested reqwest error
-    // still carries the connector phase for a connect timeout.
-    match http.kind() {
-        HttpErrorKind::Connect => true,
-        HttpErrorKind::Timeout => http
-            .source()
-            .and_then(|source| source.downcast_ref::<reqwest::Error>())
-            .is_some_and(reqwest::Error::is_connect),
-        _ => false,
     }
 }
 
@@ -891,10 +871,7 @@ async fn put(
             .put_opts(path, body.as_bytes().to_vec().into(), mode.clone().into())
             .await
         {
-            Ok(result) => Ok(Write::Acknowledged(UpdateVersion {
-                e_tag: result.e_tag.filter(|tag| !tag.is_empty()),
-                version: result.version,
-            })),
+            Ok(result) => Ok(Write::Acknowledged(put_revision(result))),
             Err(source @ StoreError::AlreadyExists { .. })
                 if mode == PutMode::Create && !is_s3_conflict(&source) =>
             {

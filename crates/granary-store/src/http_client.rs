@@ -47,17 +47,16 @@
 //! proxy is a deployment decision this module does not take: `object_store`'s
 //! own proxy options are refused like any other it does not reproduce.
 //!
-//! **What it cannot see:** `ClientOptions::with_root_certificate` and
-//! `with_default_headers` have no configuration key, so a caller setting them
-//! would have them dropped without an error. Neither caller sets them; a change
-//! that starts to must move them into this connector first.
+//! `ClientOptions::with_root_certificate` and `with_default_headers` are not applied here.
+//! `object_store` itself adds default headers to some requests, an object PUT among them, so
+//! the single-send connector refuses them.
 //!
 //! On an `object_store` upgrade, re-read `ClientOptions::client` and the
 //! `ClientConfigKey` list against `UNSUPPORTED` and this module's tests, and
 //! restate `USER_AGENT`: a setting `object_store` starts applying is not
 //! applied here until it is named.
 
-use std::time::Duration;
+use std::{error::Error, time::Duration};
 
 use object_store::client::{HttpClient, HttpConnector};
 use object_store::{ClientConfigKey, ClientOptions};
@@ -90,17 +89,38 @@ pub struct NoRedirectConnector;
 
 impl HttpConnector for NoRedirectConnector {
     fn connect(&self, options: &ClientOptions) -> object_store::Result<HttpClient> {
-        client(options)
-            .map(HttpClient::new)
-            .map_err(|reason| object_store::Error::Generic {
-                store: "S3",
-                source: reason.into(),
-            })
+        client(options, false).map_err(s3_error)
     }
 }
 
-/// The client for one `connect`, or why these options cannot be honoured.
-pub(crate) fn client(options: &ClientOptions) -> Result<reqwest::Client, String> {
+/// Wraps a diagnostic as a generic S3 error.
+pub(super) fn s3_error(source: impl Into<Box<dyn Error + Send + Sync>>) -> object_store::Error {
+    object_store::Error::Generic {
+        store: "S3",
+        source: source.into(),
+    }
+}
+
+/// Builds a no-redirect transport without retries or pooled connections.
+#[derive(Debug)]
+pub(crate) struct SingleSendConnector;
+
+impl HttpConnector for SingleSendConnector {
+    /// Disables reqwest retries and connection reuse regardless of the idle pool setting.
+    fn connect(&self, options: &ClientOptions) -> object_store::Result<HttpClient> {
+        client(options, true).map_err(s3_error)
+    }
+}
+
+/// Builds the no-redirect client, optionally disabling retries and connection reuse.
+fn client(options: &ClientOptions, single_send: bool) -> Result<HttpClient, String> {
+    if single_send
+        && options
+            .get_default_headers()
+            .is_some_and(|headers| !headers.is_empty())
+    {
+        return Err("default request headers are unsupported for conditional create".into());
+    }
     for (key, default) in UNSUPPORTED {
         let set = options.get_config_value(&key).unwrap_or_default();
         if set != default {
@@ -127,6 +147,8 @@ pub(crate) fn client(options: &ClientOptions) -> Result<reqwest::Client, String>
         .https_only(!flag(ClientConfigKey::AllowHttp)?);
     if flag(ClientConfigKey::Http1Only)? {
         builder = builder.http1_only();
+    } else if single_send {
+        return Err("HTTP/1-only is required for conditional create".into());
     }
     if let Some(text) = options.get_config_value(&ClientConfigKey::Timeout) {
         builder = builder.timeout(parse_duration(&text)?);
@@ -141,7 +163,11 @@ pub(crate) fn client(options: &ClientOptions) -> Result<reqwest::Client, String>
             .map_err(|_| format!("{key:?} is {text:?}, not a whole number"))?;
         builder = builder.pool_max_idle_per_host(max_idle);
     }
-    builder.build().map_err(|e| e.to_string())
+    if single_send {
+        builder = builder.pool_max_idle_per_host(0);
+        builder = builder.retry(reqwest::retry::never());
+    }
+    Ok(HttpClient::new(builder.build().map_err(|e| e.to_string())?))
 }
 
 /// The proxy variables reqwest would read from the environment, in the

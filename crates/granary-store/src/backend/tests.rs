@@ -26,6 +26,294 @@ use object_store::list::PaginatedListResult;
 use object_store::{ClientOptions, Extensions, ListResult, RetryConfig};
 
 use super::*;
+use std::net::SocketAddr;
+use tokio::io::BufReader;
+use tokio::net::TcpStream;
+
+#[path = "../../tests/common/stalled_resolver.rs"]
+mod stalled_resolver;
+
+/// A real reqwest connect timeout arrives as Timeout with an unopened connection.
+#[tokio::test(start_paused = true)]
+async fn create_once_classifies_reqwest_connect_timeout_as_unopened() {
+    let resolver = stalled_resolver::StalledResolver::default();
+    let builder = AmazonS3Builder::new()
+        .with_endpoint("https://fixture.invalid")
+        .with_bucket_name("scratch")
+        .with_skip_signature(true);
+    let client = build_create_client(builder, resolver.clone()).unwrap();
+    let result = create_once(&client, &StorePath::from("key"), PutPayload::default()).await;
+    assert_eq!(resolver.lookup_count(), 1, "{result:?}");
+    assert!(matches!(result, CreateOutcome::Unopened(_)), "{result:?}");
+}
+
+/// Refuses address fragments and requires both endpoint parsers to accept the setting.
+#[test]
+fn create_client_refuses_fragments_in_address_settings() {
+    use object_store::aws::AmazonS3ConfigKey::{Bucket, Endpoint, Region, S3Endpoint};
+
+    let builder = AmazonS3Builder::new()
+        .with_bucket_name("scratch")
+        .with_skip_signature(true);
+    assert!(CreateClient::new(builder.clone()).is_ok());
+    for (key, value) in [
+        (Bucket, "scratch/fixed#"),
+        (Endpoint, "https://fixture.invalid/fixed#"),
+        (Region, "us-west-2/fixed#"),
+        (S3Endpoint, "https://fixture.invalid/fixed#"),
+    ] {
+        let error = CreateClient::new(builder.clone().with_config(key, value)).expect_err(value);
+        assert!(error.to_string().contains("address setting"), "{error:?}");
+    }
+    for key in [Endpoint, S3Endpoint] {
+        for value in [
+            "https://fixture.invalid:99999",
+            "https://fixture.invalid/gateway v1",
+            "https://%66ixture.invalid",
+            "foo:bar",
+        ] {
+            let Err(error) = CreateClient::new(builder.clone().with_config(key, value)) else {
+                panic!("{key:?}: {value} was accepted");
+            };
+            assert!(error.to_string().contains("address setting"), "{error:?}");
+        }
+        for value in ["https://fixture.invalid:443/", "http://127.0.0.1:9000"] {
+            CreateClient::new(
+                builder
+                    .clone()
+                    .with_allow_http(true)
+                    .with_config(key, value),
+            )
+            .unwrap_or_else(|error| panic!("{key:?} = {value}: {error}"));
+        }
+    }
+}
+
+/// A caller's default headers cannot change the conditional PUT into a different operation.
+#[test]
+fn create_client_refuses_nonempty_default_headers() {
+    use object_store::ClientOptions;
+    use object_store::client::ReqwestConnector;
+    use reqwest::header::HeaderMap;
+
+    let builder = AmazonS3Builder::new()
+        .with_http_connector(ReqwestConnector::default())
+        .with_bucket_name("scratch")
+        .with_skip_signature(true);
+    let mut headers = HeaderMap::new();
+    let empty = ClientOptions::default().with_default_headers(headers.clone());
+    assert!(CreateClient::new(builder.clone().with_client_options(empty)).is_ok());
+
+    headers.insert("x-amz-copy-source", "/scratch/source".parse().unwrap());
+    let supplied = ClientOptions::default().with_default_headers(headers);
+    let error = CreateClient::new(builder.with_client_options(supplied)).unwrap_err();
+    assert!(
+        error.to_string().contains("default request headers"),
+        "{error:?}"
+    );
+}
+
+/// Reads a complete conditional PUT from a scripted loopback connection.
+async fn read_create_request(
+    stream: &mut BufReader<TcpStream>,
+    peer: SocketAddr,
+    calls: &Mutex<Vec<(String, SocketAddr)>>,
+) -> Option<(String, [u8; 7])> {
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _};
+
+    let mut line = String::new();
+    if stream.read_line(&mut line).await.unwrap() == 0 {
+        return None;
+    }
+    let mut parts = line.split_ascii_whitespace();
+    let method = parts.next();
+    let path = parts.next().unwrap().to_owned();
+    // Record the target even if a redirect changed the method to GET.
+    calls.lock().unwrap().push((path.clone(), peer));
+    assert_eq!(method, Some("PUT"), "{line:?}");
+    assert_eq!(parts.next(), Some("HTTP/1.1"));
+
+    let mut condition = None;
+    let mut length = None;
+    loop {
+        line.clear();
+        assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+        if line == "\r\n" {
+            break;
+        }
+        let (name, value) = line.split_once(':').unwrap();
+        if name.eq_ignore_ascii_case("if-none-match") {
+            assert!(condition.replace(value.trim().to_owned()).is_none());
+        }
+        if name.eq_ignore_ascii_case("content-length") {
+            assert!(length.replace(value.trim().to_owned()).is_none());
+        }
+        assert!(!name.eq_ignore_ascii_case("if-match"));
+    }
+    assert_eq!(condition.as_deref(), Some("*"));
+    assert_eq!(length.as_deref(), Some("7"));
+    let mut body = [0; 7];
+    stream.read_exact(&mut body).await.unwrap();
+    Some((path, body))
+}
+
+/// Serves scripted PUT replies, keeping the first committed body across resends.
+async fn serve_create_connection(
+    stream: TcpStream,
+    peer: SocketAddr,
+    calls: &Mutex<Vec<(String, SocketAddr)>>,
+    committed: &Mutex<Option<[u8; 7]>>,
+) {
+    use tokio::io::AsyncWriteExt as _;
+
+    let mut stream = BufReader::new(stream);
+    while let Some((path, body)) = read_create_request(&mut stream, peer, calls).await {
+        assert_eq!(&body, b"fixture");
+        let status = match path.as_str() {
+            "/scratch/tests/commit" => {
+                let mut slot = committed.lock().unwrap();
+                if slot.is_some() {
+                    "412 Precondition Failed\r\n"
+                } else {
+                    *slot = Some(body);
+                    "500 Internal Server Error\r\n"
+                }
+            }
+            "/scratch/tests/redirect" => "302 Found\r\nLocation: /scratch/tests/other\r\n",
+            "/scratch/tests/see-other" => "303 See Other\r\nLocation: /scratch/tests/other\r\n",
+            "/scratch/tests/lost" => "",
+            "/scratch/tests/first" | "/scratch/tests/second" => "200 OK\r\nETag: \"e\"\r\n",
+            "/scratch/tests/body-401" => "401 Unauthorized\r\n",
+            "/scratch/tests/body-403" => "403 Forbidden\r\n",
+            "/scratch/tests/body-404" => "404 Not Found\r\n",
+            "/scratch/tests/body-409" => "409 Conflict\r\n",
+            "/scratch/tests/body-412" => "412 Precondition Failed\r\n",
+            _ => panic!("unexpected request path {path}"),
+        };
+        if status.is_empty() {
+            return;
+        }
+        let truncated = path.starts_with("/scratch/tests/body-");
+        let response = format!(
+            "HTTP/1.1 {status}Content-Length: {}\r\n\r\n",
+            usize::from(truncated)
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+        if truncated {
+            return;
+        }
+    }
+}
+
+/// Checks socket requests, including a committed create whose first answer is 500.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "serves real loopback connections outside the simulator"
+)]
+#[tokio::test]
+async fn create_once_through_production_connector() {
+    use object_store::aws::{AmazonS3ConfigKey, S3ConditionalPut};
+    use object_store::client::ReqwestConnector;
+    use object_store::{ClientConfigKey, RetryConfig};
+    use std::future::{Future as _, poll_fn};
+    use std::pin::pin;
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+    use tokio::task::JoinSet;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let client = CreateClient::new(
+        AmazonS3Builder::new()
+            .with_http_connector(ReqwestConnector::default())
+            .with_endpoint(endpoint)
+            .with_allow_http(true)
+            .with_bucket_name("scratch")
+            .with_skip_signature(true)
+            .with_conditional_put(S3ConditionalPut::Disabled)
+            .with_config(
+                AmazonS3ConfigKey::Client(ClientConfigKey::PoolMaxIdlePerHost),
+                "5",
+            )
+            .with_retry(RetryConfig {
+                max_retries: 1,
+                ..Default::default()
+            }),
+    )
+    .unwrap();
+
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let committed = Arc::new(Mutex::new(None));
+    let mut connections = JoinSet::new();
+    let mut serve = pin!(async {
+        loop {
+            let (stream, peer) = listener.accept().await.unwrap();
+            let calls = Arc::clone(&calls);
+            let committed = Arc::clone(&committed);
+            connections.spawn(async move {
+                serve_create_connection(stream, peer, &calls, &committed).await;
+            });
+            while let Some(result) = connections.try_join_next() {
+                result.unwrap();
+            }
+        }
+    });
+    let regular = ["commit", "lost", "redirect", "see-other", "first", "second"];
+    let truncated = ["body-401", "body-403", "body-404", "body-409", "body-412"];
+    let keys = regular.into_iter().chain(truncated);
+    let mut create = pin!(async {
+        let mut results = Vec::new();
+        for key in keys.clone() {
+            let path = StorePath::from(format!("tests/{key}"));
+            results.push(create_once(&client, &path, PutPayload::from_static(b"fixture")).await);
+        }
+        results
+    });
+    let results = tokio::time::timeout(
+        Duration::from_secs(10),
+        poll_fn(|cx| {
+            let _ = serve.as_mut().poll(cx);
+            create.as_mut().poll(cx)
+        }),
+    )
+    .await
+    .expect("scripted S3 creates timed out");
+
+    assert_eq!(*committed.lock().unwrap(), Some(*b"fixture"));
+    let calls = calls.lock().unwrap();
+    assert!(
+        calls
+            .iter()
+            .map(|(path, _)| path.strip_prefix("/scratch/tests/"))
+            .eq(keys.clone().map(Some)),
+        "{calls:?}"
+    );
+    let peers: std::collections::BTreeSet<_> = calls.iter().map(|(_, peer)| peer).collect();
+    assert_eq!(
+        peers.len(),
+        calls.len(),
+        "each create needs a fresh connection: {calls:?}"
+    );
+    assert!(
+        matches!(
+            results.as_slice(),
+            [
+                CreateOutcome::Unknown(_),
+                CreateOutcome::Unknown(_),
+                CreateOutcome::Unknown(_),
+                CreateOutcome::Unknown(_),
+                CreateOutcome::Created(_),
+                CreateOutcome::Created(_),
+                CreateOutcome::Failed(_),
+                CreateOutcome::Failed(_),
+                CreateOutcome::Failed(_),
+                CreateOutcome::Conflict(_),
+                CreateOutcome::Occupied,
+            ]
+        ),
+        "{results:?}"
+    );
+}
 
 /// The allocation clamp, pinned here for the same reason
 /// `conditional_token` is: it is UNOBSERVABLE end-to-end. Every

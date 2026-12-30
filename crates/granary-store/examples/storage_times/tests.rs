@@ -17,6 +17,10 @@ use tokio::net::TcpListener;
 use tokio::task::JoinSet;
 use tokio::time::timeout_at;
 
+#[path = "../../tests/common/stalled_resolver.rs"]
+mod stalled_resolver;
+use stalled_resolver::StalledResolver;
+
 /// A range read consumes 4 KiB, and cleanup preserves unrelated names.
 #[tokio::test]
 async fn bounded_fixture_read_and_exact_cleanup() {
@@ -944,32 +948,6 @@ async fn probe_stops_on_client_timeout_after_first_create() {
     }
 }
 
-#[derive(Clone, Debug, Default)]
-struct StalledResolver(Arc<AtomicUsize>);
-
-impl reqwest::dns::Resolve for StalledResolver {
-    /// Leaves resolution pending without performing DNS or opening a socket.
-    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        assert_eq!(name.as_str(), "fixture.invalid");
-        self.0.fetch_add(1, Ordering::Relaxed);
-        Box::pin(std::future::pending())
-    }
-}
-
-impl HttpConnector for StalledResolver {
-    /// Installs the in-process resolver on a client with a short connect timeout.
-    fn connect(&self, _: &ClientOptions) -> object_store::Result<HttpClient> {
-        Ok(HttpClient::new(
-            reqwest::Client::builder()
-                .no_proxy()
-                .connect_timeout(Duration::from_millis(100))
-                .dns_resolver(Arc::new(self.clone()))
-                .build()
-                .unwrap(),
-        ))
-    }
-}
-
 /// A real reqwest connect timeout can exhaust all three probe attempts without a socket.
 #[tokio::test(start_paused = true)]
 async fn probe_retries_typed_connect_timeout() {
@@ -996,7 +974,7 @@ async fn probe_retries_typed_connect_timeout() {
     )
     .await
     .unwrap_err();
-    assert_eq!(resolver.0.load(Ordering::Relaxed), 3, "{error:?}");
+    assert_eq!(resolver.lookup_count(), 3, "{error:?}");
     assert!(
         matches!(
             error,
