@@ -424,8 +424,9 @@ fn sample_root(volume: &VolumeName, seq: u64, parent: Option<GrainId>) -> Vec<u8
 }
 
 /// `count` records of one legal log: for each entry a decision, its
-/// attestation and its landed outcome, the next entry's decision on top
-/// of the last one's root. Any prefix is legal, an open entry included.
+/// attestation and its landed outcome share a sequence number. The next
+/// entry's decision builds on the last one's root. Any prefix is legal,
+/// an open entry included.
 ///
 /// # Panics
 /// If a fixture record cannot be built, a defect in this file.
@@ -511,6 +512,7 @@ impl Script {
         }
     }
 
+    /// Gets the encoded append at the zero-based record index.
     fn append(&self, index: usize) -> Result<&Append, LogRunFailure> {
         self.appends
             .get(index)
@@ -1012,7 +1014,7 @@ fn execute_variant(
     let (outcome, steps, window, append_window) = run(DRIVER_SEED, task);
     match outcome {
         Ok(()) => {
-            let sync_steps = log_steps(&sim.trace())
+            let sync_steps = log_steps(&sim.trace(), 0)
                 .iter()
                 .enumerate()
                 .filter(|(_, (op, _))| matches!(op, LogOp::FileSync { .. } | LogOp::DirSync { .. }))
@@ -1173,34 +1175,23 @@ fn run_plan_with(
 
 // ------------------------------------------------------------ trace queries
 
-/// Every decision-log entry of `trace`, in order.
-fn log_ops(trace: &Trace) -> impl Iterator<Item = (&LogOp, Outcome)> {
-    trace.entries().iter().filter_map(|e| match &e.op {
-        Op::Log(op) => Some((op, e.outcome)),
+/// Decision-log entries in trace order, optionally limited to one node.
+fn log_ops(trace: &Trace, node: Option<u32>) -> impl Iterator<Item = (&LogOp, Outcome)> {
+    trace.entries().iter().filter_map(move |e| match &e.op {
+        Op::Log(op) if node.is_none_or(|node| e.node == node) => Some((op, e.outcome)),
         _ => None,
     })
 }
 
-/// The steps of the decision-log fake in `trace`, in the order they were
-/// taken: position is the step index a fault names.
+/// The decision-log steps recorded for `node`, in trace order.
+///
+/// Positions match fault indices for a single handle issuing steps
+/// sequentially and recording each one. For exact issue indices, including
+/// overlapping or cancelled steps, use [`SimDecisionLog::step_records`].
 #[must_use]
-pub fn log_steps(trace: &Trace) -> Vec<(LogOp, Outcome)> {
-    log_ops(trace)
-        .filter(|(op, _)| {
-            matches!(
-                op,
-                LogOp::Write { .. }
-                    | LogOp::FileSync { .. }
-                    | LogOp::DirSync { .. }
-                    | LogOp::Create { .. }
-                    | LogOp::Mkdir { .. }
-                    | LogOp::Link { .. }
-                    | LogOp::Unlink { .. }
-                    | LogOp::Rename { .. }
-                    | LogOp::Truncate { .. }
-                    | LogOp::Read { .. }
-            )
-        })
+pub fn log_steps(trace: &Trace, node: u32) -> Vec<(LogOp, Outcome)> {
+    log_ops(trace, Some(node))
+        .filter(|(op, _)| op.is_step())
         .map(|(op, outcome)| (op.clone(), outcome))
         .collect()
 }
@@ -1211,7 +1202,7 @@ pub fn log_steps(trace: &Trace) -> Vec<(LogOp, Outcome)> {
 pub fn first_crash_rows(trace: &Trace) -> Vec<DrawRow> {
     let mut crashes = 0;
     let mut rows = Vec::new();
-    for (op, _) in log_ops(trace) {
+    for (op, _) in log_ops(trace, None) {
         match op {
             LogOp::Crash { .. } => crashes += 1,
             LogOp::Row { row, .. } if crashes == 1 => rows.push(*row),
@@ -1221,13 +1212,16 @@ pub fn first_crash_rows(trace: &Trace) -> Vec<DrawRow> {
     rows
 }
 
-/// Whether the first process was cut by a host crash before the first
-/// `log-crash`: a step refused as injected precedes it. A failed sync is
-/// recorded as a sync failure, never as an injected step, so this is a
-/// crash and nothing else.
+/// Whether an injected step refusal precedes the first host-crash entry
+/// in the trace (or occurs in a trace with no host-crash entry).
+///
+/// This detects a process crash in the scripted run, whether scheduled at
+/// a log step or caused by process death. Disk loss alone and a failed sync
+/// have distinct outcomes. A `FailSync` aimed at a non-sync step also
+/// records an injected refusal.
 #[must_use]
 pub fn cut_by_a_crash(trace: &Trace) -> bool {
-    for (op, outcome) in log_ops(trace) {
+    for (op, outcome) in log_ops(trace, None) {
         match op {
             LogOp::Crash { .. } => return false,
             LogOp::Call { .. } => {}
@@ -1241,7 +1235,7 @@ pub fn cut_by_a_crash(trace: &Trace) -> bool {
 /// The row of every unacknowledged append a host crash drew, in order.
 #[must_use]
 pub fn log_rows(trace: &Trace) -> Vec<DrawRow> {
-    log_ops(trace)
+    log_ops(trace, None)
         .filter_map(|(op, _)| match op {
             LogOp::Row { row, .. } => Some(*row),
             _ => None,
@@ -1252,7 +1246,7 @@ pub fn log_rows(trace: &Trace) -> Vec<DrawRow> {
 /// Every recovery verdict of `trace`, in order.
 #[must_use]
 pub fn log_verdicts(trace: &Trace) -> Vec<Verdict> {
-    log_ops(trace)
+    log_ops(trace, None)
         .filter_map(|(op, _)| match op {
             LogOp::Verdict { verdict, .. } => Some(*verdict),
             _ => None,
@@ -1263,7 +1257,7 @@ pub fn log_verdicts(trace: &Trace) -> Vec<Verdict> {
 /// How many host crashes `trace` records.
 #[must_use]
 pub fn host_crashes(trace: &Trace) -> usize {
-    log_ops(trace)
+    log_ops(trace, None)
         .filter(|(op, _)| matches!(op, LogOp::Crash { .. }))
         .count()
 }
@@ -1272,7 +1266,7 @@ pub fn host_crashes(trace: &Trace) -> usize {
 /// injects on a sync step.
 #[must_use]
 pub fn failed_syncs(trace: &Trace) -> usize {
-    log_ops(trace)
+    log_ops(trace, None)
         .filter(|(op, outcome)| {
             matches!(op, LogOp::FileSync { .. } | LogOp::DirSync { .. })
                 && *outcome == Outcome::Failed(TraceError::SyncFailed)
@@ -1280,12 +1274,14 @@ pub fn failed_syncs(trace: &Trace) -> usize {
         .count()
 }
 
-/// How many steps of `trace` were refused by a crash: a
-/// [`LogFault::CrashAt`] and the dead process's steps after it. A failed
-/// sync is recorded differently, as [`TraceError::SyncFailed`].
+/// How many steps in the trace were refused as [`TraceError::Injected`].
+///
+/// These include steps cut off by [`LogFault::CrashAt`], process death or a
+/// process restart, and `FailSync` on a non-sync step. A disk loss alone
+/// and a failed sync each have their own outcome.
 #[must_use]
 pub fn injected_steps(trace: &Trace) -> usize {
-    log_ops(trace)
+    log_ops(trace, None)
         .filter(|(op, outcome)| {
             !matches!(op, LogOp::Call { .. }) && *outcome == Outcome::Failed(TraceError::Injected)
         })
@@ -1295,7 +1291,7 @@ pub fn injected_steps(trace: &Trace) -> usize {
 /// Every media fault of `trace` that fired, in order.
 #[must_use]
 pub fn log_damage(trace: &Trace) -> Vec<Damage> {
-    log_ops(trace)
+    log_ops(trace, None)
         .filter_map(|(op, outcome)| match op {
             LogOp::Damage { damage, .. } if outcome == Outcome::Ok => Some(*damage),
             _ => None,
@@ -1306,7 +1302,7 @@ pub fn log_damage(trace: &Trace) -> Vec<Damage> {
 /// What each host crash of `trace` did to an unsynced truncation.
 #[must_use]
 pub fn truncation_draws(trace: &Trace) -> Vec<TruncationDraw> {
-    log_ops(trace)
+    log_ops(trace, None)
         .filter_map(|(op, _)| match op {
             LogOp::Draw { truncation, .. } => Some(*truncation),
             _ => None,
@@ -1314,11 +1310,11 @@ pub fn truncation_draws(trace: &Trace) -> Vec<TruncationDraw> {
         .collect()
 }
 
-/// How many `resync` calls of `trace` returned: an adopted survivor made
-/// durable again.
+/// How many `resync` calls of `trace` returned success. After an earlier
+/// failed sync such a call may have made nothing durable.
 #[must_use]
 pub fn resyncs(trace: &Trace) -> usize {
-    log_ops(trace)
+    log_ops(trace, None)
         .filter(|(op, outcome)| {
             matches!(
                 op,
@@ -1353,13 +1349,12 @@ pub fn fault_fired(kind: LogFaultKind, trace: &Trace) -> bool {
     }
 }
 
-/// Whether step `at` of `trace` is a sync that failed: the failed sync
-/// landed on the step the fault-free script names.
+/// Whether position `at` in [`log_steps`] for `node` is a failed sync.
 #[must_use]
-pub fn failed_sync_at(trace: &Trace, at: u32) -> bool {
+pub fn failed_sync_at(trace: &Trace, node: u32, at: u32) -> bool {
     usize::try_from(at)
         .ok()
-        .and_then(|index| log_steps(trace).into_iter().nth(index))
+        .and_then(|index| log_steps(trace, node).into_iter().nth(index))
         .is_some_and(|(op, outcome)| {
             matches!(op, LogOp::FileSync { .. } | LogOp::DirSync { .. })
                 && outcome == Outcome::Failed(TraceError::SyncFailed)

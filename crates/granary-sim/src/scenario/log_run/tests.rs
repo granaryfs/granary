@@ -12,6 +12,7 @@ use granary_core::authlog::{LogErrorReason, classify};
 use granary_core::testkit::DecisionLogFixture;
 
 use crate::decision_log::Mutation;
+use crate::sched::{block_on, suspend_polls};
 
 const SWEEP: u64 = 512;
 
@@ -116,8 +117,8 @@ fn a_run_is_a_function_of_its_seed() {
     }
 }
 
-/// Every failed sync lands on the step of the fault-free script the seed
-/// names, read off the trace: the fault's own entry, at its own index.
+/// Every failed sync lands on the step the seed names. The first such seed is
+/// also replayed and gives the same trace.
 #[test]
 fn a_fail_sync_fails_a_real_sync_on_the_step_it_names() {
     let mut fired = 0;
@@ -128,7 +129,7 @@ fn a_fail_sync_fails_a_real_sync_on_the_step_it_names() {
             (LogFaultKind::FailSync, Some(at)) => {
                 assert!(at < run.steps, "seed {n}");
                 assert!(
-                    failed_sync_at(&trace, at),
+                    failed_sync_at(&trace, 0, at),
                     "seed {n}: no failed sync at step {at}"
                 );
                 assert_eq!(failed_syncs(&trace), 1, "seed {n}");
@@ -137,6 +138,10 @@ fn a_fail_sync_fails_a_real_sync_on_the_step_it_names() {
                         second > at,
                         "seed {n}: a second crash before the failed sync"
                     );
+                }
+                if fired == 0 {
+                    let replay = crate::scenario::replay_run(seed(n)).unwrap();
+                    assert_eq!(replay.trace(), trace, "seed {n}");
                 }
                 fired += 1;
             }
@@ -148,6 +153,68 @@ fn a_fail_sync_fails_a_real_sync_on_the_step_it_names() {
         }
     }
     assert!(fired > 0);
+}
+
+/// Another node's read does not shift the index of a failed marker sync.
+#[test]
+fn failed_sync_uses_the_issuing_nodes_step_index() {
+    let sim = Sim::new();
+    let reader = sim.decision_log(0, LogFaults::none());
+    let writer = sim.decision_log(1, LogFaults::just(LogFault::FailSync { at: 4 }));
+    block_on(reader.read_marker()).unwrap();
+    assert_eq!(
+        block_on(writer.write_marker(&running_marker())),
+        Err(LogIoError::SyncFailed)
+    );
+    let trace = sim.trace();
+    assert!(failed_sync_at(&trace, 1, 4), "node 1 failed at step 4");
+    assert!(!failed_sync_at(&trace, 0, 4));
+    assert_eq!(failed_syncs(&trace), 1, "the count takes in every node");
+}
+
+/// A suspended step reports disk loss separately from a process crash.
+#[test]
+fn a_log_step_refused_after_disk_loss_or_process_death() {
+    for (disk_loss, process_death) in [(true, false), (false, true), (true, true)] {
+        let sim = Sim::new();
+        let log = sim.decision_log(0, LogFaults::none());
+        let mut pending = Box::pin(log.read_marker());
+        suspend_polls(&mut pending, 1);
+        if disk_loss {
+            sim.lose_disk(0);
+        }
+        if process_death {
+            sim.kill_process(0);
+        }
+        assert_eq!(block_on(pending), Err(LogIoError::Io(IoErrorKind::Other)));
+        let trace = sim.trace();
+        assert_eq!(cut_by_a_crash(&trace), process_death);
+        assert_eq!(injected_steps(&trace), usize::from(process_death));
+        let expected = if process_death {
+            TraceError::Injected
+        } else {
+            TraceError::DiskLost
+        };
+        assert_eq!(
+            log_steps(&trace, 0),
+            [(
+                LogOp::Read {
+                    path: LogPath::Marker,
+                },
+                Outcome::Failed(expected),
+            )]
+        );
+        let reason = if process_death {
+            "injected"
+        } else {
+            "disk-lost"
+        };
+        assert!(
+            trace
+                .render()
+                .contains(&format!("log-read path=marker -> failed({reason})\n"))
+        );
+    }
 }
 
 /// A crash is recorded as an injected step and never as a failed sync, so
@@ -215,7 +282,12 @@ fn every_run_in_a_sweep_holds_the_run_wide_properties() {
         let trace = run.sim.trace();
         let text = trace.render();
         assert!(!text.contains("log-violation"), "seed {n}:\n{text}");
-        let refused = log_verdicts(&trace)
+        let verdicts = log_verdicts(&trace);
+        assert!(
+            !verdicts.is_empty(),
+            "seed {n} recorded no recovery verdict"
+        );
+        let refused = verdicts
             .iter()
             .any(|v| matches!(v, Verdict::Refused { .. }));
         assert!(

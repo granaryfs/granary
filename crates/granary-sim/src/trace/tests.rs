@@ -4,22 +4,11 @@
 //! Unit tests for `crate::trace` — the sim's replay artifact:
 //! the structured event log the fakes append to, and its
 //! formatter.
-//!
-//! Out-of-line: `granary-sim`'s non-test artifact has its
-//! own `tests/` directory
-//! (`crates/granary-sim/tests/replay_across_processes.rs`,
-//! `scenarios.rs`) and its own `[[bin]]`
-//! (`src/bin/sim-replay.rs`) — either alone is enough. What
-//! does NOT apply: nothing in the workspace depends on
-//! `granary-sim`; `granary-sim` depends on `granary-client`,
-//! not the reverse. So the module's own tests move out of
-//! the parent file while it keeps its path and declares
-//! `#[cfg(test)] mod tests;` — the sibling-directory form.
 
 use super::{
-    Address, AnswerDamage, Barrier, Damage, DrawRow, Fill, IoKind, LogCall, LogOp, LogPath,
-    LogViolation, Op, Outcome, Refusal, StoreEffect, Trace, TraceError, TruncationDraw, Verdict,
-    Volume,
+    Address, AnswerDamage, Barrier, Damage, DrawRow, Fill, IoKind, LocalArea, LogCall, LogOp,
+    LogPath, LogViolation, Op, Outcome, Refusal, RollbackDomain, StoreEffect, Trace, TraceError,
+    TruncationDraw, Verdict, Volume,
 };
 use std::io;
 
@@ -120,6 +109,12 @@ fn every_variant() -> Trace {
     for op in every_log_op() {
         t.record(5, Op::Log(op), Outcome::Ok);
     }
+    record_refused_log(&mut t);
+    t
+}
+
+/// Add log entries whose step or call failed.
+fn record_refused_log(t: &mut Trace) {
     t.record(
         5,
         Op::Log(LogOp::FileSync {
@@ -135,7 +130,13 @@ fn every_variant() -> Trace {
         }),
         Outcome::Failed(TraceError::OutOfRange),
     );
-    t
+    t.record(
+        5,
+        Op::Log(LogOp::Read {
+            path: LogPath::Marker,
+        }),
+        Outcome::Failed(TraceError::DiskLost),
+    );
 }
 
 /// Add one row for each named store operation and the competing create, then
@@ -174,6 +175,7 @@ fn record_named(t: &mut Trace) {
         None,
     );
     record_damaged(t);
+    record_state_loss(t);
 }
 
 /// Add one row for each damaged read outcome so the alphabet and format tests cover them.
@@ -218,12 +220,87 @@ fn record_damaged(t: &mut Trace) {
     );
 }
 
+/// Add rows for state loss and each area that a local write can target.
+fn record_state_loss(t: &mut Trace) {
+    t.record(
+        0,
+        Op::PutLocal {
+            area: LocalArea::Memory,
+            key: A,
+            addr: B,
+        },
+        Outcome::Ok,
+    );
+    t.record(
+        0,
+        Op::PutLocal {
+            area: LocalArea::Cache,
+            key: A,
+            addr: B,
+        },
+        Outcome::Ok,
+    );
+    t.record(4, Op::SnapshotStore { snapshot: 1 }, Outcome::Ok);
+    t.record(
+        4,
+        Op::RollbackStore {
+            domain: RollbackDomain::Data,
+            snapshot: 1,
+        },
+        Outcome::Ok,
+    );
+    t.record(
+        4,
+        Op::RollbackStore {
+            domain: RollbackDomain::Control,
+            snapshot: 2,
+        },
+        Outcome::Absent,
+    );
+    t.record(
+        4,
+        Op::RollbackStore {
+            domain: RollbackDomain::Both,
+            snapshot: 3,
+        },
+        Outcome::Ok,
+    );
+    t.record(0, Op::ProcessDeath, Outcome::Ok);
+}
+
 /// Every [`LogOp`] variant at least once, and every path, call, row,
 /// barrier and violation name.
 fn every_log_op() -> Vec<LogOp> {
     let mut ops = log_calls_and_steps();
     ops.extend(log_crash_and_harness_ops());
     ops
+}
+
+/// The queries for the steps of a log and for handoffs tell the calls and
+/// steps of a node from every entry that the harness makes.
+#[test]
+fn log_queries_tell_calls_and_steps_from_harness_entries() {
+    use crate::fakes::Sim;
+    use crate::scenario::{handoffs, log_steps};
+
+    let check = |op: LogOp, step: bool, issued: bool| {
+        for node in [1, Sim::ORACLE_NODE, Sim::ADMIN_NODE] {
+            let mut trace = Trace::new();
+            trace.record(0, Op::MaxSeq { volume: demo() }, Outcome::Ok);
+            trace.record(node, Op::Log(op.clone()), Outcome::Ok);
+            trace.record(0, Op::MaxSeq { volume: demo() }, Outcome::Ok);
+            assert_eq!(log_steps(&trace, node).len(), usize::from(step), "{op:?}");
+            let expected = if issued && node == 1 { 2 } else { 0 };
+            assert_eq!(handoffs(&trace), expected, "node {node}: {op:?}");
+        }
+    };
+    for op in log_calls_and_steps() {
+        let step = !matches!(op, LogOp::Call { .. });
+        check(op, step, true);
+    }
+    for op in log_crash_and_harness_ops() {
+        check(op, false, false);
+    }
 }
 
 /// [`every_log_op`]'s first half: the calls and the steps.
@@ -376,6 +453,7 @@ fn log_crash_and_harness_ops() -> Vec<LogOp> {
         },
         LogOp::SeedEmptyStateDir,
         LogOp::Reset,
+        LogOp::DiskLoss,
     ]);
     ops
 }
@@ -499,6 +577,10 @@ fn record_held_and_admin(t: &mut Trace) {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the expected artifact lists every trace entry"
+)]
 fn render_pins_the_line_format() {
     let (a, b, c) = ("aa".repeat(32), "bb".repeat(32), "cc".repeat(32));
     let expected = format!(
@@ -529,6 +611,13 @@ fn render_pins_the_line_format() {
          n0 get-meta vol=demo addr={a} effect=read -> damaged(corrupt:addr={b})\n\
          n0 get-named name={a} effect=read -> damaged(stale:versions-back=1)\n\
          n0 get-meta vol=demo addr={c} effect=read -> damaged(missing)\n\
+         n0 put-local area=memory key={a} addr={b} -> ok\n\
+         n0 put-local area=cache key={a} addr={b} -> ok\n\
+         n4 snapshot-store snapshot=1 -> ok\n\
+         n4 rollback-store domain=data snapshot=1 -> ok\n\
+         n4 rollback-store domain=control snapshot=2 -> absent\n\
+         n4 rollback-store domain=both snapshot=3 -> ok\n\
+         n0 process-death -> ok\n\
          n5 log-call call=read-marker -> ok\n\
          n5 log-call call=write-marker -> ok\n\
          n5 log-call call=read -> ok\n\
@@ -589,8 +678,10 @@ fn render_pins_the_line_format() {
          n5 log-seed path=tmp:demo len=0 addr={c} -> ok\n\
          n5 log-seed-empty-state-dir -> ok\n\
          n5 log-reset -> ok\n\
+         n5 log-disk-loss -> ok\n\
          n5 log-file-sync path=marker -> failed(sync-failed)\n\
-         n5 log-call call=truncate vol=demo -> failed(out-of-range)\n"
+         n5 log-call call=truncate vol=demo -> failed(out-of-range)\n\
+         n5 log-read path=marker -> failed(disk-lost)\n"
     );
     assert_eq!(every_variant().render(), expected);
 }
@@ -752,16 +843,19 @@ fn a_volume_cannot_smuggle_a_second_line_into_the_artifact() {
     assert_ne!(one.render(), two.render(), "{}", one.render());
 }
 
+/// Builds a trace with one entry and no store effect.
+fn single_entry_trace(node: u32, op: Op, outcome: Outcome) -> Trace {
+    let mut trace = Trace::new();
+    trace.record(node, op, outcome);
+    trace
+}
+
 /// The root-writing operations for the injectivity corpus below. They
 /// share every field — `(volume, seq, addr)` — so only the operation
 /// word tells a PUT from its later release or from an operator's plant,
 /// and the durable effect tells a held write's two fates apart.
 fn root_writing_corpus() -> Vec<(&'static str, Trace)> {
-    let one = |op: Op, outcome| {
-        let mut t = Trace::new();
-        t.record(0, op, outcome);
-        t
-    };
+    let one = |op, outcome| single_entry_trace(0, op, outcome);
     let (seq, addr) = (1, A);
     let put = |effect, outcome| {
         let mut t = Trace::new();
@@ -925,6 +1019,119 @@ fn damaged_answers_render_distinctly_from_each_other_and_clean_reads() {
     assert_distinct_renderings(&corpus);
 }
 
+/// Every [`RollbackDomain`] variant, different snapshot ids, process death, and
+/// disk loss render distinctly from each other and from log reset/restart.
+#[test]
+fn state_loss_events_render_distinctly() {
+    let corpus = [
+        (
+            "rollback data snap 1",
+            single_entry_trace(
+                4,
+                Op::RollbackStore {
+                    domain: RollbackDomain::Data,
+                    snapshot: 1,
+                },
+                Outcome::Ok,
+            ),
+        ),
+        (
+            "rollback control snap 1",
+            single_entry_trace(
+                4,
+                Op::RollbackStore {
+                    domain: RollbackDomain::Control,
+                    snapshot: 1,
+                },
+                Outcome::Ok,
+            ),
+        ),
+        (
+            "rollback both snap 1",
+            single_entry_trace(
+                4,
+                Op::RollbackStore {
+                    domain: RollbackDomain::Both,
+                    snapshot: 1,
+                },
+                Outcome::Ok,
+            ),
+        ),
+        (
+            "rollback data snap 2",
+            single_entry_trace(
+                4,
+                Op::RollbackStore {
+                    domain: RollbackDomain::Data,
+                    snapshot: 2,
+                },
+                Outcome::Ok,
+            ),
+        ),
+        (
+            "rollback absent",
+            single_entry_trace(
+                4,
+                Op::RollbackStore {
+                    domain: RollbackDomain::Data,
+                    snapshot: 1,
+                },
+                Outcome::Absent,
+            ),
+        ),
+        (
+            "process death n0",
+            single_entry_trace(0, Op::ProcessDeath, Outcome::Ok),
+        ),
+        (
+            "process death n1",
+            single_entry_trace(1, Op::ProcessDeath, Outcome::Ok),
+        ),
+        (
+            "disk loss n0",
+            single_entry_trace(0, Op::Log(LogOp::DiskLoss), Outcome::Ok),
+        ),
+        (
+            "disk loss n1",
+            single_entry_trace(1, Op::Log(LogOp::DiskLoss), Outcome::Ok),
+        ),
+        (
+            "log reset n0",
+            single_entry_trace(0, Op::Log(LogOp::Reset), Outcome::Ok),
+        ),
+        (
+            "log restart n0",
+            single_entry_trace(0, Op::Log(LogOp::Restart), Outcome::Ok),
+        ),
+    ];
+    assert_distinct_renderings(&corpus);
+}
+
+/// Local writes that differ by exactly one field or by outcome.
+fn local_writing_corpus() -> [(&'static str, Trace); 5] {
+    use LocalArea::{Cache, Memory};
+
+    [
+        ("local memory", Memory, A, B, Outcome::Ok),
+        ("local cache", Cache, A, B, Outcome::Ok),
+        ("different key", Memory, C, B, Outcome::Ok),
+        ("different bytes", Memory, A, C, Outcome::Ok),
+        (
+            "refused local write",
+            Memory,
+            A,
+            B,
+            Outcome::Failed(TraceError::Injected),
+        ),
+    ]
+    .map(|(name, area, key, addr, outcome)| {
+        (
+            name,
+            single_entry_trace(0, Op::PutLocal { area, key, addr }, outcome),
+        )
+    })
+}
+
 /// Rule 5, as the property and not as an anecdote: no two
 /// structurally different traces render the same bytes. Each pair
 /// isolates a difference for the node, operation, outcome, durable
@@ -1021,6 +1228,7 @@ fn structurally_different_traces_never_render_identically() {
     ]
     .into_iter()
     .chain(root_writing_corpus())
+    .chain(local_writing_corpus())
     .collect();
     assert_distinct_renderings(&corpus);
 }
@@ -1033,7 +1241,7 @@ fn structurally_different_traces_never_render_identically() {
 /// a new arm satisfy the compiler alone.
 #[test]
 fn every_variant_really_builds_every_op() {
-    const OP_KINDS: usize = 21;
+    const OP_KINDS: usize = 25;
     /// Give each operation kind a distinct index for the fixture coverage check.
     fn kind(op: &Op) -> usize {
         match op {
@@ -1058,6 +1266,10 @@ fn every_variant_really_builds_every_op() {
             Op::CreateNamed { .. } => 18,
             Op::ReplaceNamed { .. } => 19,
             Op::AdminPlantNamed { .. } => 20,
+            Op::RollbackStore { .. } => 21,
+            Op::ProcessDeath => 22,
+            Op::SnapshotStore { .. } => 23,
+            Op::PutLocal { .. } => 24,
         }
     }
     let mut seen: Vec<usize> = every_variant()
@@ -1106,6 +1318,35 @@ fn every_variant_really_builds_every_answer_damage() {
     );
 }
 
+/// Ensure `every_variant` covers every [`RollbackDomain`] variant.
+#[test]
+fn every_variant_really_builds_every_rollback_domain() {
+    const DOMAIN_KINDS: usize = 3;
+    /// Map each rollback domain to a distinct index without a catch-all arm.
+    fn kind(domain: RollbackDomain) -> usize {
+        match domain {
+            RollbackDomain::Data => 0,
+            RollbackDomain::Control => 1,
+            RollbackDomain::Both => 2,
+        }
+    }
+    let mut seen: Vec<usize> = every_variant()
+        .entries()
+        .iter()
+        .filter_map(|e| match e.op {
+            Op::RollbackStore { domain, .. } => Some(kind(domain)),
+            _ => None,
+        })
+        .collect();
+    seen.sort_unstable();
+    seen.dedup();
+    assert_eq!(
+        seen,
+        (0..DOMAIN_KINDS).collect::<Vec<usize>>(),
+        "every_variant no longer builds every RollbackDomain"
+    );
+}
+
 /// Pin each named invocation's fault kind and exclude effects outside that index.
 #[test]
 fn named_trace_operations_classify_only_invocations_as_store_ops() {
@@ -1122,6 +1363,18 @@ fn named_trace_operations_classify_only_invocations_as_store_ops() {
                 Op::CreateNamed { .. } => "named create",
                 Op::ReplaceNamed { .. } => "named replace",
                 Op::AdminPlantNamed { .. } => "competing create",
+                Op::PutLocal {
+                    area: LocalArea::Memory,
+                    ..
+                } => "local memory",
+                Op::PutLocal {
+                    area: LocalArea::Cache,
+                    ..
+                } => "local cache",
+                Op::SnapshotStore { .. } => "store snapshot",
+                Op::RollbackStore { .. } => "rollback store",
+                Op::ProcessDeath => "process death",
+                Op::Log(LogOp::DiskLoss) => "disk loss",
                 _ => return None,
             };
             Some((name, StoreOp::from_op(&entry.op)))
@@ -1137,6 +1390,14 @@ fn named_trace_operations_classify_only_invocations_as_store_ops() {
             ("named replace", Some(StoreOp::ReplaceNamed)),
             ("competing create", None),
             ("named get", Some(StoreOp::GetNamed)),
+            ("local memory", None),
+            ("local cache", None),
+            ("store snapshot", None),
+            ("rollback store", None),
+            ("rollback store", None),
+            ("rollback store", None),
+            ("process death", None),
+            ("disk loss", None),
         ]
     );
 }
@@ -1145,7 +1406,7 @@ fn named_trace_operations_classify_only_invocations_as_store_ops() {
 /// [`every_log_op`], so the alphabet and ambient-value tests cover it.
 #[test]
 fn every_log_op_really_builds_every_log_variant() {
-    const LOG_KINDS: usize = 23;
+    const LOG_KINDS: usize = 24;
     fn kind(op: &LogOp) -> usize {
         match op {
             LogOp::Call { .. } => 0,
@@ -1171,6 +1432,7 @@ fn every_log_op_really_builds_every_log_variant() {
             LogOp::Seed { .. } => 19,
             LogOp::SeedEmptyStateDir => 20,
             LogOp::Reset => 21,
+            LogOp::DiskLoss => 23,
         }
     }
     let mut seen: Vec<usize> = every_log_op().iter().map(kind).collect();

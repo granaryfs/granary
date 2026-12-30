@@ -56,8 +56,8 @@
 //!    half of a backend error, so [`TraceError::Backend`] carries none;
 //!    and the volume name, so it is a [`Volume`] and not a `String` —
 //!    an unconstrained volume puts a temp path in `vol=…` with nothing
-//!    to stop it. Named object keys are recorded by their digests, so
-//!    raw caller-supplied names cannot introduce paths or separators.
+//!    to stop it. Named object and local write keys are recorded by their
+//!    digests, so raw caller-supplied keys cannot introduce paths or separators.
 //! 4. **[`Trace::is_empty`] exists so the meta-test can refuse a vacuous
 //!    artifact.** Two empty renderings compare equal; a comparison that
 //!    does not first assert the artifact recorded something is a check
@@ -326,8 +326,10 @@ pub enum TraceError {
     RangeOverflow,
     /// Stored bytes did not match the address they were stored under.
     Corrupt,
-    /// The fault schedule made this operation fail.
+    /// A simulated fault or refusal.
     Injected,
+    /// A decision-log step was refused because its disk was lost.
+    DiskLost,
     /// The fault schedule told the caller the request failed and
     /// HELD it for a later release — distinct from
     /// [`TraceError::Injected`], because a held write may still land.
@@ -356,6 +358,7 @@ impl fmt::Display for TraceError {
             Self::RangeOverflow => f.write_str("range-overflow"),
             Self::Corrupt => f.write_str("corrupt"),
             Self::Injected => f.write_str("injected"),
+            Self::DiskLost => f.write_str("disk-lost"),
             Self::Deferred => f.write_str("deferred"),
             Self::StoreFull => f.write_str("store-full"),
             Self::Io(kind) => write!(f, "io:{kind}"),
@@ -516,6 +519,32 @@ pub enum Op {
         /// Volume namespace.
         volume: Volume,
     },
+    /// Both store domains were captured for a later rollback.
+    SnapshotStore {
+        /// The snapshot's world-local number.
+        snapshot: u64,
+    },
+    /// The simulated store was told to turn back to a captured snapshot. It did
+    /// if the outcome is [`Outcome::Ok`]. [`Outcome::Absent`] means that this
+    /// world never took the snapshot, and nothing changed.
+    RollbackStore {
+        /// Which domain of store state to turn back.
+        domain: RollbackDomain,
+        /// The snapshot's number in the world that took it.
+        snapshot: u64,
+    },
+    /// A simulated node's process died, clearing its volatile memory while leaving
+    /// its local disk and queued remote requests intact.
+    ProcessDeath,
+    /// A write to a node's volatile memory or disk cache.
+    PutLocal {
+        /// Where the node attempted the write.
+        area: LocalArea,
+        /// Digest of the key.
+        key: Address,
+        /// Address of the submitted bytes.
+        addr: Address,
+    },
     /// One entry of the decision-log fake ([`crate::decision_log`]).
     Log(LogOp),
 }
@@ -565,8 +594,35 @@ impl fmt::Display for Op {
                 write!(f, "admin-delete-root vol={volume} seq={seq}")
             }
             Self::AdminListRoots { volume } => write!(f, "admin-list-roots vol={volume}"),
+            Self::SnapshotStore { snapshot } => write!(f, "snapshot-store snapshot={snapshot}"),
+            Self::RollbackStore { domain, snapshot } => {
+                write!(f, "rollback-store domain={domain} snapshot={snapshot}")
+            }
+            Self::ProcessDeath => f.write_str("process-death"),
+            Self::PutLocal { area, key, addr } => {
+                write!(f, "put-local area={area} key={key} addr={addr}")
+            }
             Self::Log(op) => op.fmt(f),
         }
+    }
+}
+
+/// Where a node stores a local key and its bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalArea {
+    /// Volatile process memory.
+    Memory,
+    /// The node's disk cache.
+    Cache,
+}
+
+impl fmt::Display for LocalArea {
+    /// Render the local area in the artifact's fixed vocabulary.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Memory => "memory",
+            Self::Cache => "cache",
+        })
     }
 }
 
@@ -772,8 +828,10 @@ pub enum LogViolation {
     /// A mutating call after this process was fenced: a sync failed, or
     /// a mutating call failed after it had begun.
     AfterFence,
-    /// A mutating call by a later process in the same boot as a fence:
-    /// only a host crash clears it.
+    /// A mutating call by a later process on a disk fenced in the same boot.
+    /// A host crash clears the disk fence. Disk loss discards it while a
+    /// surviving process keeps its own fence. A new process on the replacement
+    /// disk starts unfenced.
     SameBootAfterFence,
     /// An append to a log whose bytes run past its committed prefix: a
     /// tail recovery never truncated.
@@ -1096,6 +1154,28 @@ pub enum LogOp {
     SeedEmptyStateDir,
     /// The test harness returning the filesystem to empty.
     Reset,
+    /// Disk loss removing this node's local log and local cache while keeping the
+    /// remote store and other nodes intact.
+    DiskLoss,
+}
+
+impl LogOp {
+    /// Whether this is a step that a log call issues to the filesystem.
+    pub(crate) const fn is_step(&self) -> bool {
+        matches!(
+            self,
+            Self::Write { .. }
+                | Self::FileSync { .. }
+                | Self::DirSync { .. }
+                | Self::Create { .. }
+                | Self::Mkdir { .. }
+                | Self::Link { .. }
+                | Self::Unlink { .. }
+                | Self::Rename { .. }
+                | Self::Truncate { .. }
+                | Self::Read { .. }
+        )
+    }
 }
 
 impl fmt::Display for LogOp {
@@ -1170,7 +1250,30 @@ impl fmt::Display for LogOp {
             }
             Self::SeedEmptyStateDir => f.write_str("log-seed-empty-state-dir"),
             Self::Reset => f.write_str("log-reset"),
+            Self::DiskLoss => f.write_str("log-disk-loss"),
         }
+    }
+}
+
+/// Which domain of simulated store state a rollback turns back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RollbackDomain {
+    /// Data and publication objects (`roots`, `hints`, `bins`, `meta`).
+    Data,
+    /// Named control objects and their read history.
+    Control,
+    /// Both data and control objects together.
+    Both,
+}
+
+impl fmt::Display for RollbackDomain {
+    /// Render the rollback domain in the artifact's fixed vocabulary.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Data => "data",
+            Self::Control => "control",
+            Self::Both => "both",
+        })
     }
 }
 
@@ -1218,7 +1321,7 @@ pub enum Outcome {
     Novel,
     /// A write request whose bytes were already present.
     Unchanged,
-    /// A read that succeeded and found nothing.
+    /// The item sought was absent.
     Absent,
     /// A read delivered a damaged answer while stored state stayed intact.
     Damaged(AnswerDamage),

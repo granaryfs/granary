@@ -18,7 +18,10 @@
 //!    never pends makes interleaving impossible however the scheduler is
 //!    written, because the first publisher polled runs to completion
 //!    before the second is polled at all. Only a planned answer delay
-//!    adds suspension points to a call after admission.
+//!    adds suspension points to a call after admission. The call of a process
+//!    that dies while it waits for admission is refused and does nothing. If
+//!    the process dies during an answer delay, the effect stays and the answer
+//!    is never delivered.
 //! 3. **It consults the fault schedule** ([`Faults`]).
 //!
 //! `checked_volume` enforces the DNS-1123 `VolumeName` contract for
@@ -26,13 +29,8 @@
 //! Named get, create and replace operations use the caller's string as
 //! the object key. Bins and local grains use content addresses.
 //!
-//! **The local seam is the one exception to (2), by construction.**
-//! [`GrainSource`] is SYNCHRONOUS — the local store is a filesystem and
-//! `Store::get`/`Store::has` are sync, so the trait has no future to
-//! suspend. Its two operations still trace and still stop at a crash;
-//! they simply have no await point to offer, and they need none: the
-//! interleaving the scheduler explores is over REMOTE operations, which
-//! are the ones two publishers contend on.
+//! [`GrainSource`] reads and the local memory and cache operations are
+//! synchronous. They have no admission yield.
 //!
 //! # Shared conformance tests
 //!
@@ -45,8 +43,9 @@
 //! # Request and answer faults
 //!
 //! [`Fault::On`] counts zero-based occurrences of one operation on each
-//! handle. An exact global index takes precedence over a named occurrence,
-//! followed by standing refusals. [`SimStore::unfired_faults`] reports
+//! handle. An exact index across all operations on that handle takes
+//! precedence over a named occurrence, followed by standing refusals.
+//! [`SimStore::unfired_faults`] reports
 //! planned effects that did not apply.
 //!
 //! Request delay uses a count of intervening run store operations. Held
@@ -79,10 +78,10 @@
 //! # Operation indices
 //!
 //! The fault indices count [`RootStore`], [`BinStore`] and named object
-//! calls **per node**, from 0, in issue order. Local reads are traced but not indexed: the crash model
-//! is about the remote store, and the simulated publish path only ever
-//! READS the local one. Held request executions, separate answer deliveries,
-//! and admin effects are traced outside the issuing node's indices.
+//! calls **per store handle**, from 0, in issue order. Local memory and
+//! cache writes, local grain reads, held request executions, separate
+//! answer deliveries and admin effects are traced outside that index.
+//! Reading local memory or cache emits no trace entry.
 //!
 //! **The count is data-dependent, so a sweep must discover it rather
 //! than hard-code it.** For [`crate::scenario::ONE`], the one-file
@@ -98,14 +97,16 @@
 //!
 //! # Crash semantics
 //!
-//! [`Fault::CrashAt`] POISONS the node: the named operation applies
-//! nothing, and so does every operation that node attempts afterwards.
+//! [`Fault::CrashAt`] POISONS one [`SimStore`] handle: the named operation
+//! applies nothing, and so does every operation attempted through that handle
+//! afterwards. The node's other handles and its memory go on;
+//! [`StoreFault::ProcessDeath`] ends the whole process of the node.
 //! Requests already held by the store can still land after the crash.
 //! The publish future still unwinds its own error path, so a crash at
 //! `put_root` is followed in the trace by the refused `get_root` probe.
 
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -122,7 +123,10 @@ use granary_core::root::{Timestamp, VolumeName};
 use granary_core::rootstore::{HintRead, HintToken, RootStore, RootStoreError, filter_above};
 
 use crate::sched::yield_once;
-use crate::trace::{Address, AnswerDamage, Op, Outcome, StoreEffect, Trace, TraceError, Volume};
+use crate::trace::{
+    Address, AnswerDamage, LocalArea, LogOp, LogPath, Op, Outcome, RollbackDomain, StoreEffect,
+    Trace, TraceError, Volume,
+};
 
 // --------------------------------------------------------------- faults
 
@@ -188,16 +192,20 @@ impl StoreOp {
             Op::GetNamed { .. } => Some(Self::GetNamed),
             Op::CreateNamed { .. } => Some(Self::CreateNamed),
             Op::ReplaceNamed { .. } => Some(Self::ReplaceNamed),
-            // Local reads, delivery, administration and the decision log
+            // Local operations, delivery, administration and the decision log
             // use no index in the remote store's fault schedule.
             Op::GetGrain { .. }
             | Op::HasGrain { .. }
+            | Op::PutLocal { .. }
             | Op::ReleaseRoot { .. }
             | Op::DeliverAnswer { .. }
             | Op::AdminPlantRoot { .. }
             | Op::AdminPlantNamed { .. }
             | Op::AdminDeleteRoot { .. }
             | Op::AdminListRoots { .. }
+            | Op::SnapshotStore { .. }
+            | Op::RollbackStore { .. }
+            | Op::ProcessDeath
             | Op::Log(_) => None,
         }
     }
@@ -267,12 +275,29 @@ pub enum StoreFault {
     /// Report an existing `get_named`, `get_meta` or `get_bin_range` object as absent without changing stored state.
     /// Never fires and stays in [`SimStore::unfired_faults`] on any other operation, or when the read fails or already finds nothing.
     MissingAnswer,
+    /// Turn back the named store domain to a captured [`StoreSnapshot`] before this operation executes.
+    /// Never fires and stays in [`SimStore::unfired_faults`] when `snapshot` does not exist in this world.
+    Rollback {
+        /// Captured store point to restore.
+        snapshot: StoreSnapshot,
+        /// Which store domain(s) to turn back.
+        domain: RollbackDomain,
+    },
+    /// Kill this node's process before its request takes effect. Its local
+    /// disk and any requests still queued at the store survive.
+    ProcessDeath,
+    /// Wipe this node's local disk (decision log and local cache) before this operation executes,
+    /// while leaving the remote store, this node's volatile memory, and other nodes intact.
+    DiskLoss,
 }
 
 /// One injected failure.
+///
+/// A call that is refused for its volume name uses up its index, and no
+/// fault fires on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fault {
-    /// Apply an effect to a particular occurrence of one operation on this node.
+    /// Apply an effect to a particular occurrence of one operation on this handle.
     On {
         /// Operation whose occurrences are counted.
         op: StoreOp,
@@ -281,10 +306,10 @@ pub enum Fault {
         /// What happens at the named occurrence.
         effect: StoreFault,
     },
-    /// The node's store operation at this index errors, and nothing it
+    /// The handle's store operation at this index errors, and nothing it
     /// would have written lands.
     Fail(u32),
-    /// The node's store operation at this index APPLIES its change and
+    /// The handle's store operation at this index APPLIES its change and
     /// reports failure anyway — the ambiguous PUT that the ONE-PROBE
     /// RULE exists for, and the one fault no real backend produces on
     /// demand.
@@ -293,9 +318,10 @@ pub enum Fault {
     /// state, so there is nothing for it to land. Target a write to get
     /// the behaviour this variant is named for.
     LandButReportFailure(u32),
-    /// Every `get_root` this node issues after one of its own
-    /// `put_root`s failed — for ANY reason, injected or a genuine
-    /// occupied seq — fails too, reporting [`INJECTED_PROBE`].
+    /// A `put_root` whose store answer is a failure arms probe failure when
+    /// that answer is delivered. A live handle can then select this fault for
+    /// a validated `get_root` with no higher-priority fault. It reports
+    /// [`INJECTED_PROBE`].
     ///
     /// That read is the PROBE: `commit`'s one read-back, the whole of
     /// the ONE-PROBE RULE. Failing it reaches the arm that returns
@@ -304,45 +330,24 @@ pub enum Fault {
     /// collapsing "nothing landed" with "the probe itself failed" into
     /// one discarded message.
     ///
-    /// **The message differs from [`INJECTED`] on purpose.** That arm's
-    /// claim is that it carries the put's own message AND the probe's
-    /// OWN message, in their own fields; with one message for both
-    /// injected failures the claim is unassertable, and an arm rewritten
-    /// to swap which message lands in which field passes every test in
-    /// the workspace. The ARTIFACT's vocabulary is unchanged —
-    /// both paths record `failed(injected)`, because trace errors use
-    /// a fixed vocabulary rather than caller-visible messages — so the
-    /// distinction is caller-visible only.
+    /// The distinct message lets a test tell the probe's error from an
+    /// injected put error. Both can appear as `failed(injected)` in the trace.
     ///
-    /// **The scoping is the point, not an implementation detail.** A
-    /// `get_root` BEFORE any `put_root` failure is the head read at the
-    /// start of a publish, and failing that would stop the publish
-    /// before it ever reached `commit` — so the fault would never
-    /// exercise what it is named for.
+    /// This lets a new handle read the head at the start of a publish
+    /// before its commit sends a `put_root`.
     FailProbe,
-    /// The node dies at this store operation: it applies nothing, and
-    /// neither does anything the node attempts afterwards.
+    /// This store handle dies at this operation: it applies nothing, and
+    /// neither does anything attempted through the handle afterwards. For the
+    /// death of the node's whole process see [`StoreFault::ProcessDeath`].
     CrashAt(u32),
-    /// Every operation at or past this index is refused — the smallest
-    /// expression of "the seam flips to refusing-all", the shape a
-    /// server that has gone down and STAYS down leaves behind. Unlike
-    /// [`Fault::CrashAt`] this never poisons the node
-    /// ([`SimStore::crashed`] stays `false`): nothing here models a
-    /// local process failure, only a remote that stops answering, so a
-    /// LOCAL read this node already holds (the disk cache a degraded
-    /// read goes through) is unaffected. A fault planned for one exact
-    /// operation comes first and replaces the refusal there.
+    /// Refuse store operations at or past this index while leaving the
+    /// handle live. A fault at an exact index or named occurrence comes first.
     FailFrom(u32),
-    /// The node's `put_root` at index `at` is HELD: the caller is told
-    /// it failed ([`INJECTED`], recorded as `failed(deferred)`), and the
-    /// write lands LATER — after `release_after` further store
-    /// operations, issued by any of the RUN's handles on this world, have
-    /// passed (the oracle's reads are the check, not the run, and never
-    /// count — [`Sim::oracle`]). It
-    /// is applied immediately before the next one acts, create-only
-    /// exactly like a live `put_root`, and its fate — landed, or refused
-    /// because the seq was taken meanwhile — is recorded as a
-    /// `release-root` entry under this node.
+    /// Hold the handle's `put_root` at index `at` and return [`INJECTED`],
+    /// recorded as `failed(deferred)`. After `release_after` further
+    /// admissions from live run handles, the next such admission tries
+    /// the create and records a `release-root` entry under the issuer.
+    /// Oracle operations neither count nor release requests.
     ///
     /// The release point is a COUNT of operations, never a timer (see
     /// the module doc on why delay is the scheduler's job): the same
@@ -351,7 +356,7 @@ pub enum Fault {
     /// operation acts — which, for a publish, is the ONE-PROBE RULE's
     /// read-back.
     ///
-    /// A held write outlives its node: a crash or a dropped handle
+    /// A held write outlives its caller: a crash or a dropped handle
     /// does not retract a request the store already has. A write whose
     /// release point the run never reaches stays held and never lands;
     /// its `put_root` entry still says `failed(deferred)`.
@@ -365,7 +370,7 @@ pub enum Fault {
     /// On any operation other than `put_root` this degenerates to
     /// [`Fault::Fail`]: only a root PUT is deferred.
     DeferPut {
-        /// The node's store-operation index of the `put_root` to hold.
+        /// The handle's store-operation index of the `put_root` to hold.
         at: u32,
         /// How many later store operations pass before it is released.
         release_after: u32,
@@ -389,9 +394,9 @@ struct Occurrence {
     number: u64,
 }
 
-/// A node's fault schedule.
+/// A store handle's fault schedule.
 ///
-/// A later [`Faults::with`] for the same global index or the same named
+/// A later [`Faults::with`] for the same index or the same named
 /// occurrence replaces the earlier effect at that position.
 #[derive(Debug, Clone, Default)]
 pub struct Faults {
@@ -454,6 +459,56 @@ impl Faults {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NamedRevision(u64);
 
+/// An opaque handle to a captured state of the simulated store in one [`Sim`] world.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct StoreSnapshot {
+    /// The world-local number shown in the trace.
+    number: u64,
+    /// A process-wide identity used only when matching snapshot handles.
+    identity: u64,
+}
+
+/// Read-only view of one simulated node's local domains, observed without
+/// advancing held requests or affecting fault counts.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct NodeSnapshot {
+    /// Volatile in-memory entries currently held by the node's process.
+    pub memory: BTreeMap<String, Vec<u8>>,
+    /// Whether the node's local decision-log state directory exists on disk.
+    pub log_state_dir: bool,
+    /// Files currently present in the node's local decision-log filesystem.
+    pub log_files: BTreeMap<LogPath, Vec<u8>>,
+    /// Entries currently present in the node's local disk cache.
+    pub cache: BTreeMap<String, Vec<u8>>,
+}
+
+/// Captured data and control domains of the remote store at one [`StoreSnapshot`].
+#[derive(Debug, Clone)]
+struct StorePoint {
+    roots: BTreeMap<(String, u64), Vec<u8>>,
+    hints: BTreeMap<String, (u64, u64)>,
+    bins: BTreeMap<[u8; DIGEST_LEN], Vec<u8>>,
+    meta: BTreeMap<(String, GrainId), Vec<u8>>,
+    named: BTreeMap<String, (Vec<u8>, NamedRevision)>,
+    named_history: BTreeMap<String, Vec<(Vec<u8>, NamedRevision)>>,
+}
+
+/// Volatile in-memory state and process incarnation of one simulated node.
+#[derive(Debug, Default)]
+struct NodeProcess {
+    generation: u64,
+    memory: BTreeMap<String, Vec<u8>>,
+}
+
+/// Persistent local disk state of one simulated node: its decision-log filesystem
+/// and its local cache.
+#[derive(Debug, Default)]
+pub(crate) struct NodeDisk {
+    pub(crate) log: crate::decision_log::disk::Disk,
+    pub(crate) generation: u64,
+    cache: BTreeMap<String, Vec<u8>>,
+}
+
 /// Whether a named create wrote bytes or found those exact bytes already stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NamedCreate {
@@ -472,6 +527,8 @@ struct State {
     /// The advisory CURRENT hint: `(seq, version)`, the version standing
     /// in for the store's `ETag`.
     hints: BTreeMap<String, (u64, u64)>,
+    /// The last hint version for each volume, retained across data rollbacks.
+    hint_versions: BTreeMap<String, u64>,
     /// Bins, addressed by digest alone — bins are global, not
     /// per-volume.
     bins: BTreeMap<[u8; DIGEST_LEN], Vec<u8>>,
@@ -489,6 +546,10 @@ struct State {
     /// held — a `Vec`, so two released at one boundary apply in that
     /// order on every run.
     held: Vec<HeldRequest>,
+    /// Captured store points that rollback can restore.
+    snapshots: BTreeMap<StoreSnapshot, StorePoint>,
+    /// The last snapshot id assigned in this world.
+    next_snapshot: u64,
 }
 
 impl State {
@@ -549,21 +610,104 @@ impl fmt::Debug for HeldRequest {
     }
 }
 
-/// The state and the artifact, behind separate locks so that recording
-/// an operation and applying it never need both at once. The decision
-/// log's filesystem ([`crate::decision_log`]) is a third, separate
-/// lock: no store operation touches it.
+/// Store state and trace use separate locks. Node disks and volatile process
+/// state have their own locks, also used by store operations that check process
+/// liveness or apply node faults.
 #[derive(Debug, Default)]
 pub(crate) struct World {
     state: Mutex<State>,
     pub(crate) trace: Mutex<Trace>,
-    pub(crate) disk: Mutex<crate::decision_log::disk::Disk>,
-    /// Whether a decision-log handle on `disk` is live
-    /// ([`Sim::decision_log`]: one per world).
-    pub(crate) decision_log_live: AtomicBool,
+    /// Per-node local disks (decision log and local cache), keyed by node index.
+    disks: Mutex<BTreeMap<u32, Arc<Mutex<NodeDisk>>>>,
+    /// Per-node volatile process state and incarnation counter, keyed by node index.
+    nodes: Mutex<BTreeMap<u32, NodeProcess>>,
+    /// Nodes with a live decision-log handle ([`Sim::decision_log`] and
+    /// [`Sim::decision_log_variant`]).
+    pub(crate) live_logs: Mutex<BTreeSet<u32>>,
 }
 
 impl World {
+    /// Return the persistent local disk for `node`, creating an empty one if absent.
+    pub(crate) fn node_disk(&self, node: u32) -> Arc<Mutex<NodeDisk>> {
+        let mut disks = lock(&self.disks);
+        Arc::clone(disks.entry(node).or_default())
+    }
+
+    /// Return the current process incarnation counter for `node`.
+    pub(crate) fn node_generation(&self, node: u32) -> u64 {
+        lock(&self.nodes).get(&node).map_or(0, |p| p.generation)
+    }
+
+    /// Restore `domain` of the remote store to `snapshot` when it exists in this world.
+    ///
+    /// Unknown snapshots are recorded as `Outcome::Absent` only when
+    /// `record_absent` is set for a direct call.
+    fn rollback_store(
+        &self,
+        snapshot: StoreSnapshot,
+        domain: RollbackDomain,
+        record_absent: bool,
+    ) -> bool {
+        let applied = {
+            let mut state = lock(&self.state);
+            if let Some(point) = state.snapshots.get(&snapshot).cloned() {
+                if matches!(domain, RollbackDomain::Data | RollbackDomain::Both) {
+                    state.roots = point.roots;
+                    state.hints = point.hints;
+                    state.bins = point.bins;
+                    state.meta = point.meta;
+                }
+                if matches!(domain, RollbackDomain::Control | RollbackDomain::Both) {
+                    state.named = point.named;
+                    state.named_history = point.named_history;
+                }
+                true
+            } else {
+                false
+            }
+        };
+        if applied || record_absent {
+            let outcome = if applied {
+                Outcome::Ok
+            } else {
+                Outcome::Absent
+            };
+            lock(&self.trace).record(
+                Sim::ADMIN_NODE,
+                Op::RollbackStore {
+                    domain,
+                    snapshot: snapshot.number,
+                },
+                outcome,
+            );
+        }
+        applied
+    }
+
+    /// Clear `node`'s volatile in-memory state and advance its process incarnation
+    /// without altering its local disk or requests already queued at the store.
+    fn kill_process(&self, node: u32) {
+        {
+            let mut nodes = lock(&self.nodes);
+            let process = nodes.entry(node).or_default();
+            process.generation = process.generation.saturating_add(1);
+            process.memory.clear();
+        }
+        lock(&self.trace).record(node, Op::ProcessDeath, Outcome::Ok);
+    }
+
+    /// Remove `node`'s local decision log and local cache without altering the remote
+    /// store, `node`'s volatile memory, or any other node.
+    fn lose_disk(&self, node: u32) {
+        if let Some(disk) = lock(&self.disks).get(&node).cloned() {
+            let mut disk = lock(&disk);
+            disk.log.reset();
+            disk.cache.clear();
+            disk.generation = disk.generation.saturating_add(1);
+        }
+        lock(&self.trace).record(node, Op::Log(LogOp::DiskLoss), Outcome::Ok);
+    }
+
     /// Create a root out of band and record the result under the admin node.
     /// Explicit admin calls also record refusals.
     fn plant_root(&self, volume: Volume, seq: u64, bytes: Vec<u8>, record_refusal: bool) -> bool {
@@ -682,11 +826,21 @@ impl Sim {
         Self::default()
     }
 
+    /// Assert that `node` is a caller node index rather than a reserved harness role.
+    pub(crate) fn assert_node(node: u32) {
+        assert!(
+            node != Self::ORACLE_NODE && node != Self::ADMIN_NODE,
+            "sim node {node} is reserved (ORACLE_NODE = {}, ADMIN_NODE = {}); a publisher \
+             must use another index, and the oracle's handle is Sim::oracle()",
+            Self::ORACLE_NODE,
+            Self::ADMIN_NODE
+        );
+    }
+
     /// A node's handle on the world.
     ///
-    /// `node` names the issuer in the trace and `faults` is that node's
-    /// schedule; the operation indices the schedule refers to are this
-    /// handle's own, counted from 0.
+    /// `node` names the issuer in the trace. `faults` uses this handle's
+    /// operation indices, counted from 0.
     ///
     /// # Panics
     /// If `node` is [`Sim::ORACLE_NODE`] or [`Sim::ADMIN_NODE`]: those
@@ -695,13 +849,7 @@ impl Sim {
     /// them. The oracle's own handle is [`Sim::oracle`].
     #[must_use]
     pub fn node(&self, node: u32, faults: Faults) -> SimStore {
-        assert!(
-            node != Self::ORACLE_NODE && node != Self::ADMIN_NODE,
-            "sim node {node} is reserved (ORACLE_NODE = {}, ADMIN_NODE = {}); a publisher \
-             must use another index, and the oracle's handle is Sim::oracle()",
-            Self::ORACLE_NODE,
-            Self::ADMIN_NODE
-        );
+        Self::assert_node(node);
         self.handle(node, faults)
     }
 
@@ -716,9 +864,11 @@ impl Sim {
     }
 
     fn handle(&self, node: u32, faults: Faults) -> SimStore {
+        let generation = self.world.node_generation(node);
         SimStore {
             world: Arc::clone(&self.world),
             node,
+            generation,
             progress: Mutex::new(FaultProgress {
                 remaining: faults.clone(),
                 ..FaultProgress::default()
@@ -728,6 +878,74 @@ impl Sim {
             crashed: AtomicBool::new(false),
             put_root_failed: AtomicBool::new(false),
         }
+    }
+
+    /// Capture both store domains and record the capture in the trace.
+    ///
+    /// # Panics
+    /// If the simulator has exhausted its snapshot identities or numbers.
+    #[must_use]
+    pub fn snapshot_store(&self) -> StoreSnapshot {
+        static NEXT_IDENTITY: AtomicU64 = AtomicU64::new(0);
+        let identity = NEXT_IDENTITY
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .unwrap_or_else(|_| panic!("sim snapshot identities exhausted"));
+        let id = {
+            let mut state = lock(&self.world.state);
+            state.next_snapshot = state
+                .next_snapshot
+                .checked_add(1)
+                .unwrap_or_else(|| panic!("sim snapshot numbers exhausted"));
+            let id = StoreSnapshot {
+                number: state.next_snapshot,
+                identity,
+            };
+            let point = StorePoint {
+                roots: state.roots.clone(),
+                hints: state.hints.clone(),
+                bins: state.bins.clone(),
+                meta: state.meta.clone(),
+                named: state.named.clone(),
+                named_history: state.named_history.clone(),
+            };
+            state.snapshots.insert(id, point);
+            id
+        };
+        lock(&self.world.trace).record(
+            Self::ADMIN_NODE,
+            Op::SnapshotStore {
+                snapshot: id.number,
+            },
+            Outcome::Ok,
+        );
+        id
+    }
+
+    /// Turn back `domain` of the remote store to `snapshot`, returning `true` when
+    /// `snapshot` exists in this world.
+    #[must_use]
+    pub fn rollback_store(&self, snapshot: StoreSnapshot, domain: RollbackDomain) -> bool {
+        self.world.rollback_store(snapshot, domain, true)
+    }
+
+    /// Kill `node`'s live process, clearing its volatile memory and poisoning its
+    /// existing handles while leaving its local disk and queued store requests intact.
+    ///
+    /// # Panics
+    /// If `node` is [`Sim::ORACLE_NODE`] or [`Sim::ADMIN_NODE`].
+    pub fn kill_process(&self, node: u32) {
+        Self::assert_node(node);
+        self.world.kill_process(node);
+    }
+
+    /// Wipe `node`'s local disk (decision log and local cache) without altering the
+    /// remote store, `node`'s volatile memory, or any other node.
+    ///
+    /// # Panics
+    /// If `node` is [`Sim::ORACLE_NODE`] or [`Sim::ADMIN_NODE`].
+    pub fn lose_disk(&self, node: u32) {
+        Self::assert_node(node);
+        self.world.lose_disk(node);
     }
 
     /// Seed the local store with an object, under its own id.
@@ -936,11 +1154,12 @@ impl Admin {
 // ------------------------------------------------------------ the store
 
 /// One node's handle: [`RootStore`], [`BinStore`] and [`GrainSource`] in
-/// one type, over the shared world, under this node's fault schedule.
+/// one type, over the shared world, under this handle's fault schedule.
 #[derive(Debug)]
 pub struct SimStore {
     world: Arc<World>,
     node: u32,
+    generation: u64,
     faults: Faults,
     progress: Mutex<FaultProgress>,
     ops: AtomicU64,
@@ -980,7 +1199,7 @@ fn injected_probe() -> RootStoreError {
 }
 
 impl SimStore {
-    /// How many store operations this node has issued.
+    /// How many store operations this handle has issued.
     ///
     /// The way a sweep discovers its own range: run once with
     /// [`Faults::none`], read this, then sweep `0..count`. Writing the
@@ -1005,10 +1224,108 @@ impl SimStore {
         self.node
     }
 
-    /// Whether the schedule has crashed this node.
+    /// Whether the schedule or process death has crashed this handle.
     #[must_use]
     pub fn crashed(&self) -> bool {
         self.crashed.load(Ordering::Relaxed)
+            || self.world.node_generation(self.node) != self.generation
+    }
+
+    /// Store `bytes` under `key` in this node's volatile memory, replacing any existing value.
+    /// Returns `false` without writing when this handle is dead or is the oracle.
+    #[must_use]
+    pub fn put_memory(&self, key: &str, bytes: Vec<u8>) -> bool {
+        self.put_local(LocalArea::Memory, key, bytes)
+    }
+
+    /// Read `key` from this node's volatile memory, returning `None` when absent or dead.
+    #[must_use]
+    pub fn get_memory(&self, key: &str) -> Option<Vec<u8>> {
+        if self.crashed() {
+            return None;
+        }
+        lock(&self.world.nodes)
+            .get(&self.node)
+            .and_then(|p| p.memory.get(key).cloned())
+    }
+
+    /// Store `bytes` under `key` in this node's local disk cache, replacing any existing value.
+    /// Returns `false` without writing when this handle is dead or is the oracle.
+    #[must_use]
+    pub fn put_cache(&self, key: &str, bytes: Vec<u8>) -> bool {
+        self.put_local(LocalArea::Cache, key, bytes)
+    }
+
+    /// Store a local value for a live node and trace the write or refusal.
+    fn put_local(&self, area: LocalArea, key: &str, bytes: Vec<u8>) -> bool {
+        let op = Op::PutLocal {
+            area,
+            key: Address::of(key.as_bytes()),
+            addr: Address::of(&bytes),
+        };
+        let stored = self.node != Sim::ORACLE_NODE
+            && match area {
+                LocalArea::Memory if !self.crashed.load(Ordering::Relaxed) => {
+                    let mut nodes = lock(&self.world.nodes);
+                    let process = nodes.entry(self.node).or_default();
+                    if process.generation == self.generation {
+                        process.memory.insert(key.to_owned(), bytes);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                LocalArea::Cache if !self.crashed() => {
+                    let disk = self.world.node_disk(self.node);
+                    lock(&disk).cache.insert(key.to_owned(), bytes);
+                    true
+                }
+                LocalArea::Memory | LocalArea::Cache => false,
+            };
+        let outcome = if stored {
+            Outcome::Ok
+        } else {
+            Outcome::Failed(TraceError::Injected)
+        };
+        self.record(op, outcome);
+        stored
+    }
+
+    /// Read `key` from this node's local disk cache, returning `None` when absent or dead.
+    #[must_use]
+    pub fn get_cache(&self, key: &str) -> Option<Vec<u8>> {
+        if self.crashed() {
+            return None;
+        }
+        let disk = lock(&self.world.disks).get(&self.node).cloned()?;
+        lock(&disk).cache.get(key).cloned()
+    }
+
+    /// Observe `node`'s local memory, log, and cache without modifying state or held requests.
+    /// A check of the simulation, not an operation of this node: any handle may ask for any
+    /// node, also after its own process has died.
+    #[must_use]
+    pub fn node_snapshot(&self, node: u32) -> NodeSnapshot {
+        let mut snap = NodeSnapshot {
+            memory: lock(&self.world.nodes)
+                .get(&node)
+                .map(|p| p.memory.clone())
+                .unwrap_or_default(),
+            ..NodeSnapshot::default()
+        };
+        if let Some(disk) = lock(&self.world.disks).get(&node).cloned() {
+            let disk = lock(&disk);
+            snap.log_state_dir = disk.log.state_dir();
+            snap.log_files = disk.log.listing().into_iter().collect();
+            snap.cache = disk.cache.clone();
+        }
+        snap
+    }
+
+    /// Count remote store requests queued for delayed or repeated execution without releasing them.
+    #[must_use]
+    pub fn queued_request_count(&self) -> usize {
+        self.state().held.len()
     }
 
     /// This operation is about to act: let the world release what is
@@ -1301,8 +1618,8 @@ impl SimStore {
 
     /// Admit and apply a store request, planting a competitor only for a planned collision.
     ///
-    /// Even malformed requests advance the held queue after the admission yield.
-    /// Preparation checks them before fault selection.
+    /// Requests from live run handles advance the held queue after the admission yield,
+    /// even if preparation rejects them before fault selection.
     ///
     /// # Cancellation safety
     /// Once the request acts, cancelling answer delivery leaves its effect in the world.
@@ -1335,6 +1652,31 @@ impl SimStore {
         self.execute_inner(kind, prepare, |_| false, damage).await
     }
 
+    /// Apply a pre-operation world fault (`Collision`, `Rollback`, or `DiskLoss`) and
+    /// mark it fired when it takes effect.
+    fn apply_pre_op_fault(
+        &self,
+        fault: Option<Fault>,
+        effect: Option<StoreFault>,
+        op: &Op,
+        plant_collision: impl FnOnce(&Op) -> bool,
+    ) {
+        let fired = match effect {
+            Some(StoreFault::Collision) => plant_collision(op),
+            Some(StoreFault::Rollback { snapshot, domain }) => {
+                self.world.rollback_store(snapshot, domain, false)
+            }
+            Some(StoreFault::DiskLoss) => {
+                self.world.lose_disk(self.node);
+                true
+            }
+            _ => false,
+        };
+        if fired && let Some(fault) = fault {
+            self.mark_fired(fault);
+        }
+    }
+
     /// Execute a store operation with optional collision planting and read-answer damage.
     ///
     /// # Cancellation safety
@@ -1351,7 +1693,10 @@ impl SimStore {
     {
         let occurrence = self.next_op(kind);
         yield_once().await;
-        self.pass_store_op();
+        // Calls from dead handles leave the held queue alone.
+        if !self.crashed() {
+            self.pass_store_op();
+        }
         let (op, apply) = prepare()?;
         let (fault, effect) = self.verdict(occurrence);
         let apply = move |state: &mut State| match apply(state) {
@@ -1402,13 +1747,13 @@ impl SimStore {
                 StoreEffect::Refused(TraceError::StoreFull),
                 true,
             ),
+            Some(StoreFault::ProcessDeath) => {
+                self.crashed.store(true, Ordering::Relaxed);
+                self.world.kill_process(self.node);
+                (Err(injected()), injected_answer, StoreEffect::None, true)
+            }
             _ => {
-                if effect == Some(StoreFault::Collision)
-                    && plant_collision(&op)
-                    && let Some(fault) = fault
-                {
-                    self.mark_fired(fault);
-                }
+                self.apply_pre_op_fault(fault, effect, &op, plant_collision);
                 self.apply_with_answer_fault(effect, apply, damage)
             }
         };
@@ -1442,7 +1787,7 @@ impl SimStore {
             trace.record_answer(index, answer);
         }
         if polls != 0 {
-            self.delay_answer(index, answer, polls, arm_probe).await;
+            self.delay_answer(index, answer, polls, arm_probe).await?;
         }
         result
     }
@@ -1609,18 +1954,29 @@ impl SimStore {
         .await
     }
 
-    /// Append an answer to a recorded invocation after scheduler yields.
+    /// Append an answer to a recorded invocation after scheduler yields,
+    /// unless the handle has died when polled.
     ///
     /// # Cancellation safety
     /// Cancellation leaves the store effect recorded with no answer and does not arm the probe.
-    async fn delay_answer(&self, index: usize, answer: Outcome, polls: u32, arm_probe: bool) {
+    async fn delay_answer(
+        &self,
+        index: usize,
+        answer: Outcome,
+        polls: u32,
+        arm_probe: bool,
+    ) -> Result<(), RootStoreError> {
         for _ in 0..polls {
             yield_once().await;
+            if self.crashed() {
+                return Err(injected());
+            }
         }
         if arm_probe {
             self.put_root_failed.store(true, Ordering::Relaxed);
         }
         lock(&self.world.trace).record_answer(index, answer);
+        Ok(())
     }
 
     /// Read the requested extent, accepting an overhang only from inside the bin.
@@ -1721,6 +2077,7 @@ impl RootStore for SimStore {
         .await
     }
 
+    /// Write a hint with a new version even if the data domain was rolled back.
     async fn write_hint(&self, volume: &str, seq: u64) -> Result<(), RootStoreError> {
         self.execute(StoreOp::WriteHint, || {
             let volume = self.checked_volume(volume, |volume| Op::WriteHint { volume, seq })?;
@@ -1729,13 +2086,16 @@ impl RootStore for SimStore {
                 seq,
             };
             Ok((op, move |state: &mut State| {
-                let (next, effect) = state
-                    .hints
-                    .get(volume.as_str())
-                    .map_or((1, StoreEffect::Created), |&(_, v)| {
-                        (v.saturating_add(1), StoreEffect::Rewritten)
-                    });
-                state.hints.insert(volume.as_str().to_owned(), (seq, next));
+                let name = volume.as_str().to_owned();
+                let version = state.hint_versions.entry(name.clone()).or_default();
+                *version = version
+                    .checked_add(1)
+                    .ok_or_else(|| RootStoreError::Backend("hint versions exhausted".to_owned()))?;
+                let effect = if state.hints.insert(name, (seq, *version)).is_some() {
+                    StoreEffect::Rewritten
+                } else {
+                    StoreEffect::Created
+                };
                 Ok(((), Outcome::Ok, effect))
             }))
         })

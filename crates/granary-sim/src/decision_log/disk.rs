@@ -29,14 +29,14 @@
 //! makes it durable, so an unsynced truncation is drawn per inode (kept
 //! or undone), independently of the namespace prefix.
 //!
-//! **A failed sync poisons what it covered until the host crashes.**
+//! **A failed sync poisons what it covered until host crash or disk loss.**
 //! For file data this is reproduced fact, the fsyncgate hazard: on a
 //! real kernel a failed writeback can leave its pages clean in the page
 //! cache, so a restarted process reads them back, its re-sync
 //! "succeeds" without writing anything, and the next power loss can
 //! still lose them — so a failed file sync marks its inode, and a later
-//! successful sync of it moves nothing to the medium until the next
-//! host crash. For the namespace this fake goes further, by a
+//! successful sync of that poisoned inode moves nothing to the medium.
+//! For the namespace this fake goes further, by a
 //! **deliberately stronger, unverified** adversarial model: a failed
 //! directory sync marks every pending namespace operation, and while
 //! marked, a later successful sync of any directory moves nothing to
@@ -44,10 +44,10 @@
 //! actually do after a failed directory sync — it is conservative for
 //! operations issued after the failure, which costs nothing a correct
 //! caller relies on: after a failed sync every further mutating call is
-//! already a fence violation, so a correct caller issues none before
-//! the host crashes and so never observes the difference. Only a host
-//! crash clears the marks, and with them the disk's own record that a
-//! sync failed since the last boot.
+//! already a fence violation on that disk, so a correct caller never
+//! observes the difference. A host crash clears the marks and the disk's
+//! fence. Disk loss discards both with the disk and leaves the surviving
+//! process's fence intact. A new process on the replacement disk starts unfenced.
 //!
 //! **After a crash the draw is the new medium.** Every surviving byte
 //! and name becomes durable, so a second crash draws only from what was
@@ -98,8 +98,7 @@ pub(super) struct Inode {
     cache: Vec<u8>,
     stable: usize,
     pairs: Vec<Pair>,
-    /// A sync of this inode failed since the last host crash (module
-    /// docs).
+    /// A failed sync poisoned this inode (module docs).
     poisoned: bool,
     /// Where a log's committed prefix ends, when bytes follow it that
     /// recovery has not yet truncated: noted when a host crash or a
@@ -413,8 +412,8 @@ pub(crate) struct Disk {
     /// A directory sync failed while namespace operations were pending
     /// (module docs).
     ns_poisoned: bool,
-    /// A sync failed, or a mutating call failed after it began, since
-    /// the last host crash.
+    /// A sync failed, or a call that fences failed after it began, since
+    /// the last host crash or disk loss.
     fenced: bool,
 }
 
@@ -431,13 +430,12 @@ impl Disk {
         ino
     }
 
-    /// Whether a sync failed, or a mutating call failed after it began,
-    /// since the last host crash.
+    /// Whether [`Self::fence`] ran on this disk in this boot.
     pub(super) fn fenced(&self) -> bool {
         self.fenced
     }
 
-    /// Fence the disk until the next host crash.
+    /// Fence the disk until the next host crash or disk loss.
     pub(super) fn fence(&mut self) {
         self.fenced = true;
     }
@@ -486,7 +484,7 @@ impl Disk {
     }
 
     /// Whether the state directory exists, in the process's view.
-    pub(super) fn state_dir(&self) -> bool {
+    pub(crate) fn state_dir(&self) -> bool {
         self.current.state_dir
     }
 
@@ -647,7 +645,7 @@ impl Disk {
     }
 
     /// Every file the process's view names, with its bytes.
-    pub(super) fn listing(&self) -> Vec<(LogPath, Vec<u8>)> {
+    pub(crate) fn listing(&self) -> Vec<(LogPath, Vec<u8>)> {
         self.current
             .files
             .iter()
@@ -737,7 +735,7 @@ impl Disk {
     }
 
     /// Back to just-constructed: nothing on the medium, no fence.
-    pub(super) fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         *self = Self::default();
     }
 

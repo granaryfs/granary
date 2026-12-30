@@ -62,7 +62,7 @@ use granary_store::crypto::SigningKey;
 
 use crate::fakes::{Fault, Faults, Sim, SimStore, StoreOp, oracle_head_context};
 use crate::sched::{Scheduler, Task};
-use crate::trace::{Entry, Op, Outcome, Trace, TraceError};
+use crate::trace::{Entry, LogOp, Op, Outcome, Trace, TraceError};
 
 /// The volume every scenario publishes to.
 pub const VOLUME: &str = "sim-vol";
@@ -585,7 +585,9 @@ pub fn replay_run(given: u64) -> Result<Sim, ReplayError> {
             let run = decision_log_run(given).map_err(|e| ReplayError::LogRun(Box::new(e)))?;
             let trace = run.sim.trace();
             let fired = log_fault_fired(run.plan.kind, &trace)
-                && run.fail_sync_at.is_none_or(|at| failed_sync_at(&trace, at));
+                && run
+                    .fail_sync_at
+                    .is_none_or(|at| failed_sync_at(&trace, 0, at));
             if !fired {
                 return Err(ReplayError::FaultDidNotFire { seed: given });
             }
@@ -668,8 +670,8 @@ pub fn resolve_seq_collecting(sim: &Sim, seq: u64) -> ResolveWithObjects {
 
 /// Whether an operation counts in the fault index space.
 ///
-/// The fault indices count REMOTE operations only: the local seam is
-/// synchronous and traced but not indexed (see [`crate::fakes`]).
+/// The fault indices count remote operations only. The local operations
+/// that emit trace entries are outside this index (see [`crate::fakes`]).
 /// When counting entries, also exclude those with [`Entry::release_of`]
 /// because some releases use the original operation kind.
 #[must_use]
@@ -680,8 +682,9 @@ pub const fn is_store_op(op: &Op) -> bool {
 /// One node's store invocations, in trace order.
 ///
 /// In a fault-free run, positions give the operation indices named by
-/// [`Fault`] when calls on this handle are sequential and each one is
-/// recorded. A call claims its index on its first poll: overlapping calls
+/// [`Fault`] when the node had only one handle, and calls on it are
+/// sequential and each one is recorded. Every new handle counts from zero
+/// again. A call claims its index on its first poll: overlapping calls
 /// can reach the trace in a different order, and a call dropped before it
 /// is admitted leaves its index without an entry.
 #[must_use]
@@ -695,7 +698,7 @@ pub fn store_ops(trace: &Trace, node: u32) -> Vec<&Entry> {
 
 /// The store-operation index of `node`'s first `put_root` — the commit
 /// point, and the boundary the re-run scenario's two arms sit either
-/// side of.
+/// side of. The limits of [`store_ops`] apply.
 #[must_use]
 pub fn first_put_root(trace: &Trace, node: u32) -> Option<u32> {
     let at = store_ops(trace, node)
@@ -712,25 +715,24 @@ pub fn first_put_root(trace: &Trace, node: u32) -> Option<u32> {
 ///
 /// Only operations a node ISSUED count: a deferred write's release is
 /// recorded under its issuer at a boundary another node's operation
-/// reached, and an admin call is the driver, not a node — counting
-/// either would report a switch between nodes the scheduler never made.
-/// Delayed answer deliveries likewise carry the original issuer without
-/// issuing another call.
+/// reached, a delayed answer's delivery carries the original issuer, and
+/// the oracle and the admin handle are the check and the driver, not
+/// nodes — counting any of them would report a switch between nodes the
+/// scheduler never made. A process death, and every log event that is
+/// not a step or the answer of a log call, come from the harness too.
 #[must_use]
 pub fn handoffs(trace: &Trace) -> usize {
     let issued: Vec<u32> = trace
         .entries()
         .iter()
         .filter(|e| {
-            e.release_of.is_none()
-                && !matches!(
-                    e.op,
-                    Op::ReleaseRoot { .. }
-                        | Op::DeliverAnswer { .. }
-                        | Op::AdminPlantRoot { .. }
-                        | Op::AdminDeleteRoot { .. }
-                        | Op::AdminListRoots { .. }
-                )
+            let reserved = e.node == Sim::ORACLE_NODE || e.node == Sim::ADMIN_NODE;
+            let by_harness = match &e.op {
+                Op::ReleaseRoot { .. } | Op::DeliverAnswer { .. } | Op::ProcessDeath => true,
+                Op::Log(op) => !(matches!(op, LogOp::Call { .. }) || op.is_step()),
+                _ => false,
+            };
+            e.release_of.is_none() && !reserved && !by_harness
         })
         .map(|e| e.node)
         .collect();
