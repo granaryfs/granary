@@ -5,6 +5,7 @@
 //! The cursor reads fixed-width big-endian integers and bounds-checks each read.
 //! Binary decoders must validate lengths against a cap before allocating.
 
+pub mod control_slot;
 pub mod record;
 
 /// 8-byte object magic (`GRANARY\0`; renamed from the pre-naming
@@ -182,40 +183,42 @@ impl<'a> Cursor<'a> {
         Ok(head)
     }
 
+    /// Takes the next `N` bytes as a fixed-width array.
+    ///
+    /// # Errors
+    /// [`DecodeError::Truncated`] if fewer than `N` bytes remain.
+    pub(crate) fn array<const N: usize>(&mut self) -> Result<[u8; N], DecodeError> {
+        self.take(N)?.try_into().map_err(|_| DecodeError::Truncated)
+    }
+
     /// # Errors
     /// [`DecodeError::Truncated`] if the input is exhausted.
     pub fn u8(&mut self) -> Result<u8, DecodeError> {
         self.take(1)?.first().copied().ok_or(DecodeError::Truncated)
     }
 
+    /// Takes a big-endian 16-bit integer.
+    ///
     /// # Errors
     /// [`DecodeError::Truncated`] if fewer than 2 bytes remain.
     pub fn u16(&mut self) -> Result<u16, DecodeError> {
-        let b: [u8; 2] = self
-            .take(2)?
-            .try_into()
-            .map_err(|_| DecodeError::Truncated)?;
-        Ok(u16::from_be_bytes(b))
+        self.array().map(u16::from_be_bytes)
     }
 
+    /// Takes a big-endian 32-bit integer.
+    ///
     /// # Errors
     /// [`DecodeError::Truncated`] if fewer than 4 bytes remain.
     pub fn u32(&mut self) -> Result<u32, DecodeError> {
-        let b: [u8; 4] = self
-            .take(4)?
-            .try_into()
-            .map_err(|_| DecodeError::Truncated)?;
-        Ok(u32::from_be_bytes(b))
+        self.array().map(u32::from_be_bytes)
     }
 
+    /// Takes a big-endian 64-bit integer.
+    ///
     /// # Errors
     /// [`DecodeError::Truncated`] if fewer than 8 bytes remain.
     pub fn u64(&mut self) -> Result<u64, DecodeError> {
-        let b: [u8; 8] = self
-            .take(8)?
-            .try_into()
-            .map_err(|_| DecodeError::Truncated)?;
-        Ok(u64::from_be_bytes(b))
+        self.array().map(u64::from_be_bytes)
     }
 
     /// Strict-decode terminator: fails unless every byte was consumed.

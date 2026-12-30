@@ -290,7 +290,7 @@ fn the_fuzz_lane_fits_inside_its_own_job_timeout() {
     let timeout = *timeouts.first().unwrap();
     assert_eq!(
         (budget, timeout),
-        (9_720, 190),
+        (10_140, 190),
         "fuzz schedule arithmetic changed"
     );
     assert!(

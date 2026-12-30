@@ -101,6 +101,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "record_decode"
+path = "fuzz_targets/record_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "cacheindex_decode"
 path = "fuzz_targets/cacheindex_decode.rs"
 test = false

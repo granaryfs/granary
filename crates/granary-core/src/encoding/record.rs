@@ -10,6 +10,10 @@ use crate::sheaf::take_id;
 
 pub(crate) const HEADER_LEN: usize = MAGIC.len() + 3 + size_of::<u64>();
 pub(crate) const OPERATION_FLAGS: u8 = 7;
+/// Maximum size of a complete test-format birth record.
+pub(crate) const BIRTH_MAX_BYTES: usize = 49_152;
+/// Maximum size of a complete test-format cover record.
+pub(crate) const COVER_MAX_BYTES: usize = 1_130_496;
 const SIGNATURE_LEN: usize = 64;
 const MIN_DESCRIPTOR_LEN: usize = 1 + PRINCIPAL_ID_LEN + 1 + DIGEST_LEN + 1;
 
@@ -131,16 +135,27 @@ impl<'a> SignedRecord<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecordDecodeError {
     Decode(DecodeError),
-    UnknownKind { tag: u8 },
-    UnexpectedKind { tag: u8 },
-    UnknownVersion { version: u8 },
-    InvalidFlags { flags: u8 },
-    InvalidOperation { operation: u8 },
+    UnknownKind {
+        tag: u8,
+    },
+    UnexpectedKind {
+        tag: u8,
+    },
+    UnknownVersion {
+        version: u8,
+    },
+    InvalidFlags {
+        flags: u8,
+    },
+    InvalidOperation {
+        operation: u8,
+    },
     LengthOverflow,
     TooLarge,
     InvalidSigner,
     SignerOrder,
     SignerCount,
+    /// Reservation for record encoding or decoding failed.
     AllocationFailed,
     UnsignedKind,
 }
@@ -167,7 +182,7 @@ impl std::fmt::Display for RecordDecodeError {
             Self::InvalidSigner => f.write_str("invalid signer descriptor"),
             Self::SignerOrder => f.write_str("signer descriptors are out of order or duplicated"),
             Self::SignerCount => f.write_str("invalid signer count"),
-            Self::AllocationFailed => f.write_str("could not reserve space for signer descriptors"),
+            Self::AllocationFailed => f.write_str("could not reserve space for record data"),
             Self::UnsignedKind => f.write_str("record kind has no signed trailer"),
         }
     }

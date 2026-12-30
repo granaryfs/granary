@@ -10,6 +10,7 @@
 
 use std::future::Future;
 
+use crate::encoding::record::{RecordDecodeError, RecordKind};
 use crate::hash::GrainId;
 
 mod lists;
@@ -472,6 +473,59 @@ pub fn sheaf_decode_probe(data: &[u8]) {
             .unwrap_or_else(|err| panic!("decoded implies encodable: {err}"));
         assert_eq!(re, data, "canonical-form violation (sheaf)");
     }
+}
+
+/// Fuzz input limit for `record_decode_probe`, including the selector and one
+/// byte beyond the largest record cap.
+pub const RECORD_DECODE_MAX_BYTES: usize = crate::encoding::record::COVER_MAX_BYTES + 1 + 1;
+
+/// Runs the test-format decoder selected by the first byte and reports its result.
+///
+/// Selector 0 decodes a control slot and re-encodes it on success. Selectors 1
+/// and 2 open a birth or cover envelope, respectively, then check its signed
+/// trailer if the envelope opens. Returns `None` for empty or unknown selectors.
+///
+/// # Errors
+/// Returns the selected reader's error or allocation failure during slot re-encoding.
+///
+/// # Panics
+/// Panics if re-encoding an accepted slot fails for a reason other than
+/// allocation failure or produces different bytes.
+#[must_use]
+pub fn record_decode_probe(data: &[u8]) -> Option<Result<RecordKind, RecordDecodeError>> {
+    use crate::encoding::control_slot::ControlSlot;
+    use crate::encoding::record::{BIRTH_MAX_BYTES, COVER_MAX_BYTES};
+
+    let (&selector, bytes) = data.split_first()?;
+    Some(match selector {
+        0 => ControlSlot::decode(bytes).and_then(|slot| {
+            let encoded = match slot.encode() {
+                Ok(encoded) => encoded,
+                Err(error @ RecordDecodeError::AllocationFailed) => return Err(error),
+                Err(error) => panic!("decoded control slot cannot be re-encoded: {error}"),
+            };
+            assert_eq!(encoded, bytes, "canonical-form violation (control slot)");
+            Ok(RecordKind::Slot)
+        }),
+        1 => signed_record_decode_probe(bytes, RecordKind::Birth, BIRTH_MAX_BYTES),
+        2 => signed_record_decode_probe(bytes, RecordKind::Cover, COVER_MAX_BYTES),
+        _ => return None,
+    })
+}
+
+/// Opens the signed envelope, then checks the trailer if the envelope opens.
+fn signed_record_decode_probe(
+    bytes: &[u8],
+    kind: RecordKind,
+    cap: usize,
+) -> Result<RecordKind, RecordDecodeError> {
+    use crate::encoding::TEST_VERSION;
+    use crate::encoding::record::{RecordOperation, open_record_envelope, open_signed_record};
+
+    let envelope =
+        open_record_envelope(bytes, kind, TEST_VERSION, RecordOperation::Read as u8, cap)?;
+    open_signed_record(envelope)?;
+    Ok(kind)
 }
 
 /// Fuzz probe: cache-index decode totality + canonical form, for BOTH
