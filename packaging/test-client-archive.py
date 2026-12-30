@@ -13,6 +13,7 @@ import shlex
 import shutil
 import struct
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
@@ -61,9 +62,10 @@ def elf_program(machine=62, interpreter=False, library=False):
 class Build:
     """A stand-in toolchain, crate sources and the output of a build that links gran."""
 
-    def __init__(self, scratch):
+    def __init__(self, scratch, target=TARGET):
+        """Set up the target's Cargo artifacts and toolchain license sources."""
         self.scratch = scratch
-        self.deps = scratch / "target" / TARGET / "release/deps"
+        self.deps = scratch / "target" / target / "release/deps"
         self.sysroot = scratch / "toolchain"
         self.rustlib = self.sysroot / "lib/rustlib"
         self.gran = self.deps.parent / "gran"
@@ -73,10 +75,10 @@ class Build:
         self.add_sources(library / "vendor/rustc-demangle-0.1.27", "rustc-demangle", "0.1.27", "demangle text\n")
         write(self.rustlib / "src/rust/src/llvm-project/libunwind/LICENSE.TXT", "libunwind text\n")
         write(self.sysroot / "share/doc/rust/licenses/Unicode-3.0.txt", "Unicode text\n")
-        write(self.rustlib / TARGET / "lib/self-contained/libc.a", b"musl 1.2.5\0")
+        write(self.rustlib / target / "lib/self-contained/libc.a", b"musl 1.2.5\0")
         write(self.sysroot / "bin/rustc", "#!/bin/sh\necho 'rustc 1.97.1 (stand-in)'\n").chmod(0o755)
         self.artifacts = []
-        self.linked = [self.rustlib / TARGET / f"lib/lib{name}-{HASH}.rlib" for name in ("std", "core", "rustc_demangle")]
+        self.linked = [self.rustlib / target / f"lib/lib{name}-{HASH}.rlib" for name in ("std", "core", "rustc_demangle")]
         self.native = ["-lunwind", "-lc"]
         self.add_crate("demo-crate", "1.2.3", "demo text\r\n")
         self.add_crate("unused", "4.0.0", "unused text\n", linked=False)
@@ -129,6 +131,29 @@ class ScratchTest(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         return Path(directory.name).resolve()
+
+
+@unittest.skipUnless(shutil.which("readelf"), "readelf unavailable for the arm64 ELF check")
+class ClientProgramTests(ScratchTest):
+    def test_package_checker_requires_a_static_arm64_program(self):
+        gran = self.scratch() / "gran"
+        for program, reason in (
+            (elf_program(machine=183), None),
+            (elf_program(), "gran is not an AArch64 program"),
+            (elf_program(machine=183, interpreter=True), "gran needs a dynamic loader"),
+            (elf_program(machine=183, library=True), "gran needs shared libraries"),
+        ):
+            with self.subTest(reason=reason):
+                gran.write_bytes(program)
+                result = subprocess.run(
+                    [sys.executable, "-I", PACKAGING / "check-client-archive.py", "--check-program", "aarch64", gran],
+                    capture_output=True, text=True, timeout=30,
+                )
+                if reason is None:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                else:
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertIn(reason, result.stderr)
 
 
 class ThirdPartyNoticesTests(ScratchTest):
@@ -224,12 +249,13 @@ class ThirdPartyNoticesTests(ScratchTest):
             NOTICES["linked_packages"](output)
 
 
-@unittest.skipUnless(GNU_TOOLS, NEEDS_GNU_TOOLS)
-class ClientArchiveTests(ScratchTest):
+class StaticClientBuildTest(ScratchTest):
+    """Run a packaging script against a shell stand-in for the static build."""
+
     def build(self, environment=None, gran=None, source=None, script="build-client-archive.sh", prepare=None,
-              program=None, host="x86_64-unknown-linux-gnu", scratch=None):
+              program=None, host="x86_64-unknown-linux-gnu", scratch=None, target=TARGET):
         """Run a real packaging script with stand-ins for cargo and rustc."""
-        build = Build(scratch or self.scratch())
+        build = Build(scratch or self.scratch(), target)
         if prepare:
             prepare(build)
         # The program names a registry crate and a standard library crate.
@@ -241,16 +267,18 @@ class ClientArchiveTests(ScratchTest):
         # cargo moves the target directory in the output to the one it is given.
         cargo = f"""test "$1" = build || exit 0
         printf %s "$CARGO_ENCODED_RUSTFLAGS" > {shlex.quote(str(build.scratch / "rustflags"))}
-        printf '%s ' "$@" > {shlex.quote(str(build.scratch / "cargo-arguments"))}
+        printf '%s ' "$@" >> {shlex.quote(str(build.scratch / "cargo-arguments"))}
         while [ "$1" != --target-dir ]; do shift; done
         target=$2
-        mkdir -p "$target/{TARGET}/release"
-        {{ cat {shlex.quote(str(base))}; {gran}; }} > "$target/{TARGET}/release/gran"
+        mkdir -p "$target/{target}/release"
+        {{ cat {shlex.quote(str(base))}; {gran}; }} > "$target/{target}/release/gran"
+        chmod 0755 "$target/{target}/release/gran"
         sed "s|{build.scratch}/target/|$target/|g" {shlex.quote(str(build.scratch / "cargo-output"))}"""
         tools = build.scratch / "bin"
         for name, command in (("cargo", cargo),
                               ("rustc", DEBIAN["rustc_stand_in"](build.sysroot).replace("aarch64-unknown-linux-gnu", host))):
             write(tools / name, f"#!/bin/sh\n{command}\n").chmod(0o755)
+        (tools / "python3").symlink_to(sys.executable)
         work = build.scratch / "work"
         work.mkdir()
         env = {
@@ -263,6 +291,9 @@ class ClientArchiveTests(ScratchTest):
                                 capture_output=True, text=True, timeout=60)
         return build, work / ARCHIVE, result
 
+
+@unittest.skipUnless(GNU_TOOLS, NEEDS_GNU_TOOLS)
+class ClientArchiveTests(StaticClientBuildTest):
     def built(self, **options):
         build, archive, result = self.build(**options)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -487,7 +518,7 @@ class ClientArchiveTests(ScratchTest):
                 source = scratch / "granary"
                 for name in ("LICENSE-APACHE", "docs/operating-a-mount.md", "packaging/gran-boot@.service",
                              "packaging/gran-mount@.service", "packaging/gran-mount-systemd-219.conf", "packaging/LICENSE-musl-1.2.5",
-                             "packaging/build-client-archive.sh",
+                             "packaging/build-client-archive.sh", "packaging/build-static-client.sh",
                              "packaging/check-client-archive.py", "packaging/check-reproducible-client-archive.sh",
                              "packaging/reproducible.sh", "packaging/third-party-notices.py"):
                     write(source / name, (PACKAGING.parent / name).read_bytes())

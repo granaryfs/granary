@@ -1,0 +1,111 @@
+# SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
+# SPDX-License-Identifier: Apache-2.0
+
+name: granary-client
+arch: ${GRANARY_PACKAGE_ARCH}
+version: ${GRANARY_PACKAGE_VERSION}
+release: ${GRANARY_PACKAGE_RELEASE}
+section: utils
+priority: optional
+maintainer: Adrian Ana <adrian@adrianana.com>
+homepage: https://github.com/granaryfs/granary
+license: Apache-2.0
+description: |
+  GranaryFS filesystem client
+  Command-line client and systemd units for mounting GranaryFS volumes.
+
+scripts:
+  postinstall: postinst
+  postremove: postrm
+
+deb:
+  breaks: ["granary (<< 0.1.0~)"]
+
+rpm:
+  group: Applications/System
+  buildhost: localhost
+  compression: gzip
+
+overrides:
+  deb:
+    replaces: ["granary (<< 0.1.0~)"]
+    recommends: [fuse3]
+  rpm:
+    # nFPM skips dependency entries that expand to an empty string.
+    conflicts: ["${GRANARY_RPM_SYSTEMD_CONFLICT}"]
+    recommends: ["${GRANARY_RPM_FUSE}"]
+
+contents:
+  - src: ${GRANARY_PACKAGE_STAGE}/gran
+    dst: /usr/bin/gran
+    expand: true
+    file_info:
+      mode: 0755
+  - src: /usr/bin/gran
+    dst: /usr/sbin/mount.gran
+    type: symlink
+    file_info:
+      mode: 0777
+  - src: ${GRANARY_PACKAGE_STAGE}/gran-boot@.service
+    dst: /usr/lib/systemd/system/gran-boot@.service
+    expand: true
+    file_info:
+      mode: 0644
+  - src: ${GRANARY_PACKAGE_STAGE}/gran-mount@.service
+    dst: /usr/lib/systemd/system/gran-mount@.service
+    expand: true
+    file_info:
+      mode: 0644
+  - dst: /usr/share/doc/granary-client
+    type: dir
+    packager: rpm
+    file_info:
+      mode: 0755
+  - src: ${GRANARY_PACKAGE_STAGE}/operating-a-mount.md
+    dst: /usr/share/doc/granary-client/operating-a-mount.md
+    expand: true
+    file_info:
+      mode: 0644
+  - src: ${GRANARY_PACKAGE_STAGE}/LICENSE-APACHE
+    dst: /usr/share/doc/granary-client/LICENSE-APACHE
+    expand: true
+    file_info:
+      mode: 0644
+  - src: ${GRANARY_PACKAGE_STAGE}/THIRD-PARTY-NOTICES
+    dst: /usr/share/doc/granary-client/THIRD-PARTY-NOTICES
+    expand: true
+    file_info:
+      mode: 0644
+  - src: ${GRANARY_PACKAGE_STAGE}/copyright
+    dst: /usr/share/doc/granary-client/copyright
+    packager: deb
+    expand: true
+    file_info:
+      mode: 0644
+  - src: ${GRANARY_PACKAGE_STAGE}/gran.bash
+    dst: /usr/share/bash-completion/completions/gran
+    expand: true
+    file_info:
+      mode: 0644
+  - src: ${GRANARY_PACKAGE_STAGE}/gran.zsh
+    dst: /usr/share/zsh/vendor-completions/_gran
+    packager: deb
+    expand: true
+    file_info:
+      mode: 0644
+  - src: ${GRANARY_PACKAGE_STAGE}/gran.zsh
+    dst: /usr/share/zsh/site-functions/_gran
+    packager: rpm
+    expand: true
+    file_info:
+      mode: 0644
+  - src: ${GRANARY_PACKAGE_STAGE}/gran.fish
+    dst: /usr/share/fish/vendor_completions.d/gran.fish
+    expand: true
+    file_info:
+      mode: 0644
+  - src: ${GRANARY_PACKAGE_STAGE}/legacy
+    dst: /usr/lib/systemd/system
+    packager: rpm
+    type: tree
+    expand: true

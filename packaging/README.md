@@ -1,5 +1,73 @@
 # Build packages
 
+## Build the client packages
+
+Use native x86_64 or arm64 GNU/Linux, the Rust toolchain pinned in
+`rust-toolchain.toml` with `rust-src`, a C compiler, musl tools, CMake,
+pkg-config, Python 3.11 or newer, `readelf`, curl and `shasum`. Install the musl
+target for the build machine.
+
+| Build machine | Command |
+| --- | --- |
+| x86_64 | `rustup target add x86_64-unknown-linux-musl` |
+| arm64 | `rustup target add aarch64-unknown-linux-musl` |
+
+Run the build from the repository root.
+
+```sh
+sh packaging/build-client-packages.sh
+```
+
+The command writes `granary-client.deb` and `granary-client.rpm` in the
+directory where you ran it. On x86_64 it also writes
+`granary-client-rhel7.rpm`, with release `0.el7` and the systemd 219
+drop-in. After upgrading the system from RHEL 7.9 to RHEL 8 or later, install
+the ordinary RPM with `sudo dnf install ./granary-client.rpm`. Until then,
+the RHEL 7 RPM keeps its drop-in in place and mounts continue to use it.
+The ordinary RPM has release `1` and conflicts with systemd before 235.
+All packages use the same static `gran` built by that invocation.
+The package version comes from `gran --version`. See the mount guide for
+[installation and upgrades](../docs/operating-a-mount.md#install-the-client-package).
+
+The build downloads nFPM 2.49.2 on demand and caches its release archive
+under `target/nfpm/`, or under `nfpm/` in `CARGO_TARGET_DIR` if you set that. It checks the pinned SHA-256 of the archive and of the
+executable it runs. For offline builds, set `GRANARY_NFPM_OFFLINE=1` to use
+the cache. Any non-empty value other than `0` enables offline mode.
+You can also set `GRANARY_NFPM_ARCHIVE` to a copy of the release
+archive or `GRANARY_NFPM_BINARY` to the executable from it. The same pins
+apply to those inputs. The two-build check and the package tests below use
+their own target directories, so set one of these two paths to run them
+offline. The Rust build needs the pinned toolchain, target
+and Cargo dependencies available locally when building offline.
+
+The packages use `SOURCE_DATE_EPOCH` or the commit time for their dates.
+Use a clean checkout and the same toolchain, build dependencies and Cargo
+configuration for byte-for-byte rebuilds. Use Linux with `ar`, `bsdtar`,
+`rpm`, `readelf` and `strings` installed for the two-build check.
+
+```sh
+sh packaging/check-reproducible-client-packages.sh
+```
+
+The check builds the committed `HEAD` in two fresh worktrees with separate
+target directories. It compares every package's bytes, reads every payload,
+checks the installed program's ELF architecture and linkage, and scans the
+extracted files and maintainer scripts for the known build paths. Relative
+`GRANARY_NFPM_ARCHIVE` and `GRANARY_NFPM_BINARY` paths are relative to the
+directory where you run the command.
+
+The package-format tests need `ar`, `bsdtar`, `rpm` and `sha256sum`. Version-order tests
+report a skip when their comparison tool (`dpkg` or `rpm`) is missing.
+
+```sh
+python3 -I packaging/test-client-packages.py -v
+```
+
+The tests use nFPM and read real package files. A stand-in supplies the
+build output, including the link command and completion output. This lets
+the tests run on macOS arm64 as well as Linux. Package-manager installation,
+systemd and FUSE require Linux.
+
 ## Build a local Debian package
 
 Use a native Debian build environment and the Rust toolchain pinned in

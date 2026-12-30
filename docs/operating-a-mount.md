@@ -408,8 +408,9 @@ A shared key causes a refusal. The mount verifies releases using the card's key.
 ## Mount at boot
 
 `gran-boot@.service` mounts a volume from its card at `/gran/<organization>/<volume>`
-when the machine starts. One instance serves one volume. The Debian package installs the
-service. [Below](#set-up-the-service-without-the-debian-package) are the steps without it.
+when the machine starts. One instance serves one volume. The
+[client package](#install-the-client-package) installs the service.
+[Below](#set-up-the-boot-service-from-the-archive) are the steps for the static archive.
 
 1. Install the card as [Mount by name](#mount-by-name) says, and check it. The other
    commands of this section use the name of the service in `$unit`.
@@ -527,7 +528,8 @@ Wants=network-online.target
 ### The directories
 
 The package makes `/gran` and `/var/cache/granary` once, with mode `0755`, if nothing has
-that name. The service makes the rest and refuses a directory with wrong rights.
+that name. If it cannot, it names the folder and leaves it to you. The service makes the
+rest and refuses a directory with wrong rights.
 [Making the directories for a mount at boot](cli.md#making-the-directories-for-a-mount-at-boot)
 lists the rules.
 
@@ -732,7 +734,7 @@ directories with the saved minimums, your drop-ins and the enabled instances as 
 After a new installation, an instance is enabled again if it was enabled before. An upgrade
 changes no running service: it uses the new `gran` after its next start.
 
-### Set up the service without the Debian package
+### Set up the boot service from the archive
 
 The [static client archive](#install-the-static-client-archive) holds the service too. The
 service starts `/usr/bin/gran`, and the archive installs `/usr/local/bin/gran`. Run this in
@@ -2531,6 +2533,77 @@ waits for the mount today — poll, as above, in the consumer's own `ExecStartPr
 The poll and the read after it can take more than 95 seconds, and systemd stops a
 start after 90 seconds by default, so raise the consumer's `TimeoutStartSec=`.
 
+## Install the client package
+
+Build the package for your machine's processor, or get that package from your
+maintainer. Use `granary-client-rhel7.rpm` on RHEL 7.9 x86_64 and
+`granary-client.rpm` on newer RPM systems. Follow the
+[build instructions](https://github.com/granaryfs/granary/blob/main/packaging/README.md#build-the-client-packages) to build it.
+
+From the directory holding the package, run the command for your distribution.
+
+| System | Install |
+| --- | --- |
+| Debian or Ubuntu | `sudo apt install ./granary-client.deb` |
+| RHEL 8 or later, Fedora or Amazon Linux 2023 | `sudo dnf install ./granary-client.rpm` |
+| RHEL 7.9 x86_64 | `sudo yum localinstall ./granary-client-rhel7.rpm` |
+| openSUSE Leap 16 | `sudo zypper install ./granary-client.rpm` |
+
+The package installs `/usr/bin/gran`, `/usr/sbin/mount.gran`, both mount
+service templates and shell completions. On the systems listed above,
+`/sbin` links to `/usr/sbin`, so `/sbin/mount.gran` is the same file.
+This guide is available at
+`/usr/share/doc/granary-client/operating-a-mount.md`. The install scripts create
+`/gran` and `/var/cache/granary` if those names are free, and ask systemd to
+reload where it runs. If a folder cannot be made, the script names it and the
+installation goes on. Use [Mount at boot](#mount-at-boot) to enable an instance.
+On RHEL 7.9, run `sudo yum install fuse` if you need the `fusermount`
+helper. Its RPM version has no support for package recommendations.
+
+If you installed the static archive, see its [removal steps](#remove). They
+delete `10-systemd-219.conf`. If you changed that file, leave out its line: the
+file then overrides the drop-in of the RHEL 7 package.
+
+A local file can override the package. The installer leaves these four in place
+and does not report them. This command shows the ones you have:
+
+```sh
+ls -l /usr/local/bin/gran \
+  /etc/systemd/system/gran-mount@.service \
+  /etc/systemd/system/gran-boot@.service \
+  /etc/systemd/system/gran-mount@.service.d/10-systemd-219.conf
+```
+
+### Replace the old Debian package
+
+If the machine has a `granary` package older than `0.1.0~`, installing only
+`granary-client` removes that package and its `/usr/bin/granary-server`.
+This includes `0.0.1~trial.1` and `0.0.1`.
+The server's data stays on the machine. The server package follows
+separately. If this machine needs the server, keep the old package until
+you can install both replacements in the same package-manager transaction.
+
+### Upgrade or remove the client package
+
+For an upgrade, use the command below with the new file. Running mounts keep
+their existing process until you stop or restart them. Use the mount's normal
+stop procedure first if you need it to switch to the new binary immediately.
+After upgrading a RHEL 7.9 host to RHEL 8 or later, install the ordinary RPM
+with `sudo dnf install ./granary-client.rpm`. Until you install it, the RHEL 7
+RPM keeps its drop-in in place and mounts continue to use it. Release `1`
+is newer than `0.el7` for the same GranaryFS version.
+
+| System | Upgrade | Remove |
+| --- | --- | --- |
+| Debian or Ubuntu | `sudo apt install ./granary-client.deb` | `sudo apt remove granary-client` |
+| RHEL 8 or later, Fedora or Amazon Linux 2023 | `sudo dnf upgrade ./granary-client.rpm` | `sudo dnf remove granary-client` |
+| RHEL 7.9 x86_64 | `sudo yum update ./granary-client-rhel7.rpm` | `sudo yum remove granary-client` |
+| openSUSE Leap 16 | `sudo zypper install ./granary-client.rpm` | `sudo zypper remove granary-client` |
+
+To retire a mount, stop it and disable any service instance that starts it at
+boot before removing the package. On Debian or Ubuntu, `sudo apt purge granary-client`
+also leaves your mounts, enabled instances, cards, drop-ins, caches and data in place.
+
 ## Install the static client archive
 
 `granary-client-x86_64-linux.tar.gz` holds a static `gran` for x86_64 Linux. It
@@ -2597,8 +2670,9 @@ SELinux, systemd refuses to start a program with a wrong label. A moved file
 keeps the label of the folder it came from, and `cp` over an existing file
 keeps the label of that file, also a wrong one.
 
-Use either the Debian package or this archive on one system, and remove the
-package first, because both install `/usr/share/doc/granary/LICENSE-APACHE`.
+Use one installation method on a machine. Remove the package before installing
+the archive so that the executable and service templates come from the same
+installation.
 
 1. Check the download. **Stop here if the check does not print `OK`.**
 
@@ -2684,7 +2758,7 @@ may hold unpublished work. Keep the old archive in case you want to go back.
 4. In an empty folder, follow all steps of [Install](#install) with the new
    archive. They replace the files and, if you installed the unit, reload
    systemd. If you use `gran-boot@.service`, also repeat the steps of
-   [Set up the service without the Debian package](#set-up-the-service-without-the-debian-package).
+   [Set up the boot service from the archive](#set-up-the-boot-service-from-the-archive).
 5. Start each unit that you noted, for example `sudo systemctl start gran-mount@<volume>`.
    Start the other mounts again by hand.
 
@@ -2734,8 +2808,11 @@ Services of both kinds can run on one machine.
 instance per mount. **The instance name IS the volume name**, so the unit, its
 cache and its configuration cannot disagree about which volume they are for.
 
-Install. After an installation from the [static client archive](#install-the-static-client-archive),
-step 1 is done, and step 3 only if you installed the unit. The unit does not
+Install. After installing the [client package](#install-the-client-package),
+skip steps 1 and 3: the package has its own `/usr/bin/gran` and its unit in
+`/usr/lib/systemd/system`. After an installation from the
+[static client archive](#install-the-static-client-archive), step 1 is done, and step 3
+only if you installed the unit. The unit does not
 start on every systemd: see
 [Which systemd the unit needs](#which-systemd-the-unit-needs).
 
@@ -2843,7 +2920,9 @@ exists, so restarting would only flap.
 Install the optional drop-in on systemd 219. It creates the cache,
 sets `CACHE_DIRECTORY`, and keeps the shared control folder when a mount
 stops. From the repository root, run these commands as root after step 4.
-The example uses a volume named `tools`.
+The example uses a volume named `tools`. The RHEL 7.9 client package includes
+this drop-in. With that package installed, run the two `systemctl` commands
+that enable and start the instance.
 
 ```sh
 install -D -m 0644 packaging/gran-mount-systemd-219.conf /etc/systemd/system/gran-mount@.service.d/10-systemd-219.conf
@@ -2861,10 +2940,12 @@ Use the readiness probe above. systemd 219 ignores `Type=exec`, so
 `start` can return 0 even when systemd could not run `gran`.
 
 The cache folders and `/run/granary-umount` must belong to root. The unit's
-capability limit prevents it from fixing a wrong owner. To move the cache,
-edit `CACHE_DIRECTORY` and both cache creation lines in the installed drop-in,
-then reload systemd. A second drop-in cannot replace just one
-`ExecStartPre=` line.
+capability limit prevents it from fixing a wrong owner.
+
+The drop-in keeps the caches in `/var/cache/granary`. Moving them on systemd 219
+is not described yet. If you changed a local drop-in to move them, keep that file
+and its caches on every upgrade, also when you change to the package. The caches
+hold the saved minimum versions, which protect against replay of an old version.
 
 On the tested systemd 219 build, the system call, architecture and address
 family limits have no effect because that build lacks seccomp. The settings
@@ -2872,10 +2953,16 @@ that systemd reports as unknown also have no effect. Check the journal for
 those messages.
 
 After an upgrade to systemd 235 or later, check the main unit on a test host
-running the upgraded build, with two configured test volumes and no drop-in.
-Distributions can add features to older releases, so check what the build does.
+running the upgraded build. Distributions can add features to older releases,
+so check what the build does.
 
-1. Start both mounts with fresh test caches. Use the readiness probe and
+1. Configure two test volumes. If the test host has the RHEL 7 RPM, run
+   `sudo dnf install ./granary-client.rpm` to replace it with the ordinary RPM
+   and remove the packaged drop-in. If you installed a local copy of the
+   219 drop-in on the test host, remove it with
+   `sudo rm /etc/systemd/system/gran-mount@.service.d/10-systemd-219.conf`
+   and run `sudo systemctl daemon-reload`.
+   Start both mounts with fresh test caches. Use the readiness probe and
    check that systemd created each cache at the expected path, owned by root
    with mode 0700.
    For each daemon, check that its `CACHE_DIRECTORY` is that path. For example,
@@ -2890,15 +2977,14 @@ Distributions can add features to older releases, so check what the build does.
 
 2. Stop one test mount. Check that `stat -c '%U %a' /run/granary-umount`
    still prints `root 700` and that `gran umount` of the other mount returns 0.
-3. Once those checks pass, stop the mounts on the upgraded host and run
-   the following as root. Before starting the mounts again, check that the
-   main unit will use the cache paths you intend, especially if you moved
-   the caches.
-
-   ```sh
-   rm /etc/systemd/system/gran-mount@.service.d/10-systemd-219.conf
-   systemctl daemon-reload
-   ```
+3. Once those checks pass, go to the other upgraded hosts. On each one, stop
+   the mounts. If it has the RHEL 7 RPM, install the ordinary RPM with
+   `sudo dnf install ./granary-client.rpm`. The upgrade removes the packaged
+   drop-in. If you installed a local copy and did not change it, remove it with
+   `sudo rm /etc/systemd/system/gran-mount@.service.d/10-systemd-219.conf`
+   and run `sudo systemctl daemon-reload`.
+   Before starting the mounts again, check that the main unit will use the
+   cache paths you intend, especially if you moved the caches.
 
 The manual mount test used the following versions. Tested does not mean supported.
 
@@ -3217,7 +3303,8 @@ signature and complete structure can be checked before it serves requests.
 - **No backgrounding.** `gran mount` never detaches from its terminal, so a
   supervisor such as systemd must keep it running.
 - **`mount.gran` runs in the foreground and needs `-o foreground`.** To install
-  it, create `/sbin/mount.gran` as a symlink to `gran`.
+  it with the archive, create `/sbin/mount.gran` as a symlink to `gran`.
+  The client package supplies that link.
   It accepts `-o endpoint=`, `pin=`, `root_key=`, `cache_dir=`, `cache_size=`, `seq=`,
   `uid=`, `gid=`, and bare `allow_other`, `foreground`, `reset_floor`,
   `force`, and `no_manifest_prefetch` ([#246]).

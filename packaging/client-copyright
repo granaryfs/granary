@@ -1,0 +1,10 @@
+SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
+SPDX-License-Identifier: Apache-2.0
+
+GranaryFS
+Source: https://github.com/granaryfs/granary
+
+The gran client is licensed under the Apache License, Version 2.0.
+The licence text is installed in LICENSE-APACHE alongside this file.
+THIRD-PARTY-NOTICES lists the licences of the code linked into gran.
+The upstream source files carry their own SPDX notices.

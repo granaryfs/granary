@@ -2,19 +2,24 @@
 # SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 # SPDX-License-Identifier: Apache-2.0
 #
+# Used by granary.deb and the client DEB/RPMs. RPM $1 is 1 on install and 2 on upgrade.
 # Makes the two base folders of gran-boot@.service. Starts, stops and enables nothing.
 set -e
 
-if [ "$1" = configure ]; then
+case "$1" in
+configure | 1 | 2)
     for base in /gran /var/cache/granary; do
         # Whatever has this name already stays as it is, also a dangling link.
-        if [ ! -e "$base" ] && [ ! -L "$base" ]; then
-            # Without the folder the service refuses to start and names the command
-            # that makes it, so the installation can go on.
-            mkdir -m 0755 -- "$base" || echo "granary: $base was not made" >&2
-        fi
+        # Only mkdir asks: a file test waits for a mount here that does not answer.
+        error=$(LC_ALL=C mkdir -m 0755 -- "$base" 2>&1) || case "$error" in
+        *": File exists") ;;
+        # Without the folder the service refuses to start and names the command
+        # that makes it, so the installation can go on.
+        *) printf '%s\n' "$error" "granary: $base was not made" >&2 ;;
+        esac
     done
-fi
+    ;;
+esac
 
 if [ -d /run/systemd/system ]; then
     systemctl daemon-reload || :
