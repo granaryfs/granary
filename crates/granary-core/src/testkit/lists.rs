@@ -1,6 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::BTreeMap;
+use std::convert::Infallible;
+use std::sync::LazyLock;
+
 use crate::encoding::record::RecordOperation;
 use crate::lists::RecordValue;
 use crate::lists::dependency::{DependencyRow, FactRow, PackageFacts};
@@ -10,12 +14,20 @@ use crate::lists::ordered::{NeutralRow, OrderedBlock, ValueChunk, scoped_block_d
 use crate::lists::path::TreePath;
 use crate::lists::rules::{RuleRow, VolumeRules};
 use crate::manifest::Name;
+use crate::root::{
+    ControlRoute, ControlRouteConfig, CopyLane, NumberedScope, RootLocation, RootLocator,
+    RootProtocol,
+};
 
 mod walk;
 pub use walk::list_walk_probe;
 
-/// Scoped-block and value-codec outcomes reported by [`ordered_blocks_decode_probe`] for one input.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Outcomes reported by [`ordered_blocks_decode_probe`] for one input.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each bool records acceptance by an independent decoder"
+)]
 pub struct OrderedBlocksProbeOutcome {
     /// Whether the input decoded and canonically re-encoded as a record value block.
     pub value_block: bool,
@@ -24,6 +36,14 @@ pub struct OrderedBlocksProbeOutcome {
     /// Whether the input decoded and canonically re-encoded as a scoped ordered block under one of
     /// the fixed probe scopes.
     pub scoped_block: bool,
+    /// Whether the input decoded and canonically re-encoded as a [`RootLocator`].
+    pub locator: bool,
+    /// Whether the input decoded and canonically re-encoded as a [`ControlRoute`].
+    pub route: bool,
+    /// Record number parsed by the fixed [`NumberedScope`] fixture, if any.
+    pub numbered: Option<u64>,
+    /// Copy number parsed by the fixed [`CopyLane`] fixture, if any.
+    pub copy: Option<u64>,
 }
 
 /// Exercises file and folder part decoding and checks exact re-encoding of accepted input.
@@ -47,13 +67,76 @@ pub fn list_parts_decode_probe(data: &[u8]) {
     }
 }
 
-/// Exercises scoped and neutral ordered blocks, path descriptors and record value descriptors.
-///
-/// Returns whether the input was accepted as a record value block, a record value descriptor or a
-/// scoped ordered block under one of the fixed probe scopes.
+/// Shared lab control-route configuration used by unit tests and fuzz name probes.
+pub(crate) const LAB_CONTROL_ROUTE: ControlRouteConfig<'static> = ControlRouteConfig {
+    location: RootLocation {
+        protocol: RootProtocol::ProtectedLocal,
+        namespace: b"labfs",
+        root: b"lab",
+    },
+    members: [
+        b"list/a",
+        b"list/b",
+        b"cover",
+        b"close",
+        b"successor",
+        b"repair",
+    ],
+    numbered_kinds: &[b"serving", b"export"],
+};
+
+/// Fixed scope and copy lane used to fuzz control storage-name parsers.
+static CONTROL_NAMES: LazyLock<(NumberedScope, CopyLane)> = LazyLock::new(|| {
+    let config = LAB_CONTROL_ROUTE;
+    let mut parts = BTreeMap::new();
+    let mut value = |raw| {
+        RecordValue::build(raw, |id, bytes| {
+            parts.insert(id, bytes.to_vec());
+            Ok::<_, Infallible>(())
+        })
+        .unwrap_or_else(|error| panic!("fixed control route value: {error}"))
+    };
+    let locator = RootLocator::new(
+        config.location.protocol,
+        value(config.location.namespace),
+        value(config.location.root),
+    )
+    .unwrap_or_else(|error| panic!("fixed control route locator: {error}"));
+    let route = ControlRoute::new(locator, config.members.map(value))
+        .unwrap_or_else(|error| panic!("fixed control route: {error}"));
+    let layout = route
+        .check(&config, |id, _| {
+            Ok::<_, Infallible>(parts.get(&id).map(Vec::as_slice))
+        })
+        .unwrap_or_else(|error| panic!("fixed control layout: {error}"));
+    let scope = layout
+        .numbered_scope(b"serving", b"opaque")
+        .unwrap_or_else(|error| panic!("fixed numbered scope: {error}"));
+    let lane = layout
+        .successor_lane()
+        .unwrap_or_else(|error| panic!("fixed copy lane: {error}"));
+    (scope, lane)
+});
+
+/// Returns the fixed scope and copy lane checked by [`ordered_blocks_decode_probe`].
 ///
 /// # Panics
-/// Panics if an accepted block or descriptor fails to reproduce its input bytes.
+/// Panics if initializing the fixed control-route fixture fails or if a prior initialization
+/// panicked and poisoned the `LazyLock`.
+#[must_use]
+pub fn control_names_fixture() -> &'static (NumberedScope, CopyLane) {
+    &CONTROL_NAMES
+}
+
+/// Exercises scoped and neutral ordered blocks, path and record value descriptors,
+/// control locators and routes, and storage names.
+///
+/// Returns acceptance for value blocks, value descriptors, scoped blocks, locators and routes,
+/// plus any numbers parsed by the fixed numbered scope and copy lane.
+///
+/// # Panics
+/// Panics if the fixed control-route fixture fails to initialize or is poisoned, an accepted input
+/// fails to reproduce its bytes, or an accepted block fails to reproduce its row count.
 #[must_use]
 pub fn ordered_blocks_decode_probe(data: &[u8]) -> OrderedBlocksProbeOutcome {
     let scoped_block = scoped_block_decode_probe(data);
@@ -71,10 +154,35 @@ pub fn ordered_blocks_decode_probe(data: &[u8]) -> OrderedBlocksProbeOutcome {
     } else {
         false
     };
+    let locator = if let Ok(locator) = RootLocator::decode(data) {
+        assert_eq!(locator.encode(), data);
+        true
+    } else {
+        false
+    };
+    let route = if let Ok(route) = ControlRoute::decode(data) {
+        assert_eq!(route.encode(), data);
+        true
+    } else {
+        false
+    };
+    let (scope, lane) = control_names_fixture();
+    let numbered = scope.parse_number(data);
+    if let Some(number) = numbered {
+        assert_eq!(scope.name(number).as_deref(), Ok(data));
+    }
+    let copy = lane.parse_number(data);
+    if let Some(number) = copy {
+        assert_eq!(lane.name(number).as_deref(), Ok(data));
+    }
     OrderedBlocksProbeOutcome {
         value_block,
         value_descriptor,
         scoped_block,
+        locator,
+        route,
+        numbered,
+        copy,
     }
 }
 

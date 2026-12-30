@@ -19,7 +19,7 @@ pub mod validate;
 pub use ordered::{RecordScope, RecordValue, ScopedList, ScopedRowKind};
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::{collections::TryReserveError, fmt};
 

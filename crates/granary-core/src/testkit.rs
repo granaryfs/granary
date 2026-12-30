@@ -14,9 +14,11 @@ use crate::encoding::record::{RecordDecodeError, RecordKind};
 use crate::hash::GrainId;
 
 mod lists;
+#[cfg(test)]
+pub(crate) use lists::LAB_CONTROL_ROUTE;
 pub use lists::{
-    OrderedBlocksProbeOutcome, list_parts_decode_probe, list_rows_decode_probe, list_walk_probe,
-    ordered_blocks_decode_probe,
+    OrderedBlocksProbeOutcome, control_names_fixture, list_parts_decode_probe,
+    list_rows_decode_probe, list_walk_probe, ordered_blocks_decode_probe,
 };
 
 #[cfg(feature = "test-root-decodes")]

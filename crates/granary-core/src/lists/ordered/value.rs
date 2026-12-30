@@ -71,12 +71,25 @@ impl RecordValue {
     /// Encodes the byte length and optional root without an envelope.
     #[must_use]
     pub fn encode(self) -> Vec<u8> {
-        // The descriptor has the same wire layout as an ordered list.
+        self.to_ordered_list().encode()
+    }
+
+    /// Returns the opaque byte length declared by this descriptor.
+    pub(crate) const fn byte_len(self) -> u64 {
+        self.byte_len
+    }
+
+    /// Appends this descriptor to a containing field.
+    pub(crate) fn write(self, bytes: &mut Vec<u8>) {
+        self.to_ordered_list().write(bytes);
+    }
+
+    /// Uses the shared count and optional-root encoding.
+    const fn to_ordered_list(self) -> OrderedList {
         OrderedList {
             row_count: self.byte_len,
             root: self.root,
         }
-        .encode()
     }
 
     /// Decodes a complete record value descriptor without fetching its blocks.
@@ -85,11 +98,20 @@ impl RecordValue {
     /// Refuses malformed descriptors, including a root whose presence disagrees
     /// with the byte length.
     pub fn decode(bytes: &[u8]) -> Result<Self, ListDecodeError> {
-        let descriptor = OrderedList::decode(bytes)?;
-        Ok(Self {
-            byte_len: descriptor.row_count,
-            root: descriptor.root,
-        })
+        Ok(Self::from_ordered_list(OrderedList::decode(bytes)?))
+    }
+
+    /// Reads a descriptor inside a containing field.
+    pub(crate) fn take(cursor: &mut Cursor<'_>) -> Result<Self, ListDecodeError> {
+        Ok(Self::from_ordered_list(OrderedList::take(cursor)?))
+    }
+
+    /// Interprets the ordered descriptor count as a byte length.
+    const fn from_ordered_list(OrderedList { row_count, root }: OrderedList) -> Self {
+        Self {
+            byte_len: row_count,
+            root,
+        }
     }
 
     /// Returns the complete bytes after checking all referenced blocks and chunks.

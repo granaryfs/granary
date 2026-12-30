@@ -624,32 +624,25 @@ fn ordered_blocks_replay_reaches_scoped_block_and_value_probes() {
         wrong_scope,
     ] = verify_scoped_corpus_seeds(&corpus);
 
+    let rejected = OrderedBlocksProbeOutcome::default();
     let scoped_ok = OrderedBlocksProbeOutcome {
-        value_block: false,
-        value_descriptor: false,
         scoped_block: true,
-    };
-    let rejected = OrderedBlocksProbeOutcome {
-        value_block: false,
-        value_descriptor: false,
-        scoped_block: false,
+        ..rejected
     };
     for (bytes, expected, message) in [
         (
             leaf,
             OrderedBlocksProbeOutcome {
                 value_block: true,
-                value_descriptor: false,
-                scoped_block: false,
+                ..rejected
             },
             "one-value-leaf seed must be accepted only as a value block",
         ),
         (
             descriptor,
             OrderedBlocksProbeOutcome {
-                value_block: false,
                 value_descriptor: true,
-                scoped_block: false,
+                ..rejected
             },
             "one-value-descriptor seed must be accepted only as a value descriptor",
         ),
@@ -685,6 +678,79 @@ fn ordered_blocks_replay_reaches_scoped_block_and_value_probes() {
             LAST_ORDERED_BLOCKS_PROBE_OUTCOME.get(),
             Some(expected),
             "{message}"
+        );
+    }
+}
+
+/// Checks that the registered ordered-blocks replay observes committed descriptor and name seeds.
+#[test]
+fn ordered_blocks_control_names_replay_and_fuzz_use_shared_probe() {
+    let (_, probe) = REGISTRY
+        .iter()
+        .find(|(name, _)| *name == "ordered_blocks_decode")
+        .unwrap();
+    let source =
+        std::fs::read_to_string(fuzz_dir().join("fuzz_targets/ordered_blocks_decode.rs")).unwrap();
+    assert!(
+        source
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .any(|line| line.contains("granary_core::testkit::ordered_blocks_decode_probe(data)")),
+        "ordered_blocks_decode target must call the shared probe"
+    );
+    let (scope, lane) = granary_core::testkit::control_names_fixture();
+    let corpus = fuzz_dir().join("corpus/ordered_blocks_decode");
+    let none = OrderedBlocksProbeOutcome::default();
+    for (seed, prefix, expected) in [
+        (
+            "lab-root-locator",
+            None,
+            OrderedBlocksProbeOutcome {
+                locator: true,
+                ..none
+            },
+        ),
+        (
+            "lab-control-route",
+            None,
+            OrderedBlocksProbeOutcome {
+                route: true,
+                ..none
+            },
+        ),
+        (
+            "lab-numbered-name",
+            Some(scope.prefix()),
+            OrderedBlocksProbeOutcome {
+                numbered: Some(1),
+                ..none
+            },
+        ),
+        ("lab-bad-numbered-name", Some(scope.prefix()), none),
+        (
+            "lab-copy-name",
+            Some(lane.prefix()),
+            OrderedBlocksProbeOutcome {
+                copy: Some(1),
+                ..none
+            },
+        ),
+        ("lab-bad-copy-name", Some(lane.prefix()), none),
+    ] {
+        let bytes = std::fs::read(corpus.join(seed))
+            .unwrap_or_else(|error| panic!("missing ordered-blocks seed {seed}: {error}"));
+        if let Some(prefix) = prefix {
+            assert!(
+                bytes.starts_with(prefix),
+                "seed {seed} does not start with expected fixture prefix"
+            );
+        }
+        LAST_ORDERED_BLOCKS_PROBE_OUTCOME.set(None);
+        probe(&bytes);
+        assert_eq!(
+            LAST_ORDERED_BLOCKS_PROBE_OUTCOME.take(),
+            Some(expected),
+            "registered replay outcome for {seed}"
         );
     }
 }
