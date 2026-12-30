@@ -492,8 +492,10 @@ pub const RECORD_DECODE_MAX_BYTES: usize = crate::encoding::control_cover::COVER
 /// namespace identity (signed trailer) and custody marker (custody trailer)
 /// frames. Selectors 6–8 take an operation byte (1, 2, or 4) before a birth
 /// feature set, birth extension sequence, or folder extension (kind byte then
-/// grammar, flags, length, and payload), respectively, and require no trailing
-/// bytes. Returns `None` for empty or unknown selectors.
+/// grammar, flags, length, and payload), respectively. Selectors 9–12 check
+/// `Line`, `Position`, `End` and `PositionEvidence`, respectively,
+/// returning `Setting` as a probe marker for these bare fields. Field probes
+/// require no trailing bytes. Returns `None` for empty or unknown selectors.
 ///
 /// # Errors
 /// Returns decode errors or allocation failure during slot re-encoding.
@@ -503,8 +505,8 @@ pub const RECORD_DECODE_MAX_BYTES: usize = crate::encoding::control_cover::COVER
 ///
 /// # Panics
 /// Panics if re-encoding an accepted slot fails for a reason other than
-/// allocation failure or produces different bytes, or if the custody slices
-/// differ from the received bytes.
+/// allocation failure, if an accepted slot or common field re-encodes to
+/// different bytes, or if custody slices differ from the received bytes.
 #[must_use]
 pub fn record_decode_probe(data: &[u8]) -> Option<Result<RecordKind, RecordDecodeError>> {
     use crate::encoding::Cursor;
@@ -560,6 +562,7 @@ pub fn record_decode_probe(data: &[u8]) -> Option<Result<RecordKind, RecordDecod
             RecordKind::CustodyMarker
         }),
         6..=8 => record_feature_decode_probe(selector, bytes),
+        9..=12 => record_position_decode_probe(selector, bytes),
         _ => return None,
     })
 }
@@ -603,6 +606,30 @@ fn record_feature_decode_probe(
     };
     cursor.finish()?;
     Ok(kind)
+}
+
+/// Decodes one bare common field and checks complete input and canonical bytes.
+fn record_position_decode_probe(
+    selector: u8,
+    bytes: &[u8],
+) -> Result<RecordKind, RecordDecodeError> {
+    use crate::encoding::{Cursor, record};
+
+    let mut cursor = Cursor::new(bytes);
+    let mut canonical = Vec::new();
+    match selector {
+        9 => canonical.extend_from_slice(&record::Line::take(&mut cursor)?.to_bytes()),
+        10 => canonical.extend_from_slice(&record::Position::take(&mut cursor)?.to_bytes()),
+        11 => canonical.extend_from_slice(&record::End::take(&mut cursor)?.to_bytes()),
+        _ => record::PositionEvidence::take(&mut cursor)?
+            .write(&mut |field| canonical.extend_from_slice(field)),
+    }
+    cursor.finish()?;
+    assert_eq!(
+        canonical, bytes,
+        "canonical-form violation (common record field)"
+    );
+    Ok(RecordKind::Setting)
 }
 
 /// Opens the signed envelope, then checks the trailer if the envelope opens.
