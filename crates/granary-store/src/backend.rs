@@ -54,8 +54,11 @@ use granary_core::rootstore::{
     HintRead, HintToken, RefusalKind, RootStore, RootStoreError, SEQ_KEY_DIGITS, format_hint_body,
     parse_hint_body,
 };
+use object_store::list::{PaginatedListOptions, PaginatedListStore};
 use object_store::path::Path as StorePath;
-use object_store::{GetOptions, ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload};
+use object_store::{
+    GetOptions, ObjectMeta, ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload,
+};
 
 /// Hashes the exact chunks that the backend will write.
 fn payload_id(payload: &PutPayload) -> GrainId {
@@ -1260,6 +1263,212 @@ pub fn listed_root_seq(prefix: &StorePath, location: &StorePath) -> Option<u64> 
     let seq = parse_hint_body(name.as_ref()).ok()?;
     // Zero cannot decode as a root, and MAX is reserved.
     (seq != 0 && seq != u64::MAX).then_some(seq)
+}
+
+/// Maximum keys permitted in one [`list_prefix_page`] request.
+pub const LIST_PAGE_MAX_KEYS: usize = 1000;
+
+/// Opaque continuation cursor binding a validated listing page to its prefix, `max_keys`, and
+/// last key.
+///
+/// External callers cannot construct or mutate a cursor, so every resumed page stays bound to
+/// the same prefix and `max_keys` and strictly advances past the previous page's last key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListCursor {
+    prefix: StorePath,
+    max_keys: usize,
+    last_key: StorePath,
+    token: String,
+}
+
+/// One validated page from a bounded lexical prefix listing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListPage {
+    objects: Vec<ObjectMeta>,
+    next_cursor: Option<ListCursor>,
+}
+
+impl ListPage {
+    /// Returns the listed direct children in strict ascending lexical order.
+    #[must_use]
+    pub fn objects(&self) -> &[ObjectMeta] {
+        &self.objects
+    }
+
+    /// Returns the continuation cursor when the store reported another page.
+    ///
+    /// A `None` cursor reflects only the absence of a continuation token from the
+    /// underlying adapter; `object_store` does not expose `IsTruncated` separately.
+    #[must_use]
+    pub fn next_cursor(&self) -> Option<&ListCursor> {
+        self.next_cursor.as_ref()
+    }
+
+    /// Consumes the page and returns its objects and optional continuation cursor.
+    #[must_use]
+    pub fn into_parts(self) -> (Vec<ObjectMeta>, Option<ListCursor>) {
+        (self.objects, self.next_cursor)
+    }
+}
+
+/// Failure or contract refusal from a bounded lexical prefix listing.
+///
+/// `Display` omits store diagnostics and is safe for logs. `Debug` and the
+/// error source chain can contain diagnostics such as URLs and response bodies.
+#[derive(Debug)]
+pub enum ListPageError {
+    /// Caller arguments violated preconditions before I/O.
+    Invalid(&'static str),
+    /// Store returned an error.
+    Store(object_store::Error),
+    /// Store response violated prefix, depth, order, limit, delimiter, or token invariants.
+    Refused(&'static str),
+}
+
+impl std::fmt::Display for ListPageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(reason) => write!(f, "invalid prefix listing: {reason}"),
+            Self::Store(_) => f.write_str("prefix listing store error"),
+            Self::Refused(reason) => write!(f, "prefix listing refused: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for ListPageError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        if let Self::Store(error) = self {
+            Some(error)
+        } else {
+            None
+        }
+    }
+}
+
+/// Checks that `location` is a direct child under `prefix`.
+fn check_direct_child(prefix: &StorePath, location: &StorePath) -> Result<(), ListPageError> {
+    let Some(mut below) = location.prefix_match(prefix) else {
+        return Err(ListPageError::Refused("key outside prefix"));
+    };
+    if below.next().is_none() {
+        return Err(ListPageError::Refused("key equals prefix"));
+    }
+    if below.next().is_some() {
+        return Err(ListPageError::Refused("nested key below prefix"));
+    }
+    // `prefix_match` drops a trailing slash that `StorePath::join` can leave in a path.
+    if location.as_ref().ends_with('/') {
+        return Err(ListPageError::Refused("key ends with a slash"));
+    }
+    Ok(())
+}
+
+/// Lists one bounded page of direct children below `prefix/` with no delimiter.
+///
+/// Checks caller bounds and the cursor's prefix and `max_keys` before I/O, sends the exact
+/// trailing-slash prefix with `delimiter = None`, and verifies no common prefixes, page length
+/// within `max_keys`, direct-child scope, and strict ascending full-path lexical order across
+/// pages. For continuation marks, the check refuses an empty mark and a mark equal to the one
+/// that asked for this page; longer cycles are not detected by the mark, and the strict order of
+/// names stops a repeated page.
+///
+/// A resumed listing must use the same store handle and the same `max_keys` as the page that
+/// produced `cursor`. The function enforces `prefix` and `max_keys` before I/O, and cannot check
+/// the store handle. `max_keys` limits the accepted names, not the size of the answer that
+/// `object_store` reads from the store.
+///
+/// # What this check cannot show
+///
+/// The service must return names in lexical order and without gaps: a service that leaves a name
+/// out is not detected, and S3 directory buckets do not list in lexical order, so a correct
+/// answer from one can be refused. Because `object_store` discards S3 `IsTruncated` when no
+/// continuation token is present and strips leading or trailing slashes when decoding keys, a
+/// tokenless page cannot by itself prove completeness and normalized keys cannot prove raw
+/// spelling.
+///
+/// # Errors
+/// Returns [`ListPageError`] on invalid arguments, store errors, or contract violations.
+///
+/// # Cancellation safety
+/// Dropping the future stops waiting for the answer; a request that was already sent can still
+/// finish at the store. The function changes nothing in the store.
+pub async fn list_prefix_page(
+    store: &dyn PaginatedListStore,
+    prefix: &StorePath,
+    max_keys: usize,
+    cursor: Option<&ListCursor>,
+) -> Result<ListPage, ListPageError> {
+    // `StorePath::join` can leave empty segments, which would address another folder.
+    if prefix.as_ref().split('/').any(str::is_empty) {
+        return Err(ListPageError::Invalid("prefix has an empty segment"));
+    }
+    if !(1..=LIST_PAGE_MAX_KEYS).contains(&max_keys) {
+        return Err(ListPageError::Invalid("max_keys out of range"));
+    }
+    if let Some(cursor) = cursor {
+        if cursor.prefix != *prefix {
+            return Err(ListPageError::Invalid("cursor prefix mismatch"));
+        }
+        if cursor.max_keys != max_keys {
+            return Err(ListPageError::Invalid("cursor max_keys mismatch"));
+        }
+    }
+
+    let exact_prefix = format!("{}/", prefix.as_ref());
+    let opts = PaginatedListOptions {
+        max_keys: Some(max_keys),
+        page_token: cursor.map(|c| c.token.clone()),
+        delimiter: None,
+        ..Default::default()
+    };
+    let response = store
+        .list_paginated(Some(&exact_prefix), opts)
+        .await
+        .map_err(ListPageError::Store)?;
+    if !response.result.common_prefixes.is_empty() {
+        return Err(ListPageError::Refused("common prefixes returned"));
+    }
+    let objects = response.result.objects;
+    if objects.len() > max_keys {
+        return Err(ListPageError::Refused("page exceeded max_keys"));
+    }
+    let mut prev = cursor.map(|c| &c.last_key);
+    for meta in &objects {
+        check_direct_child(prefix, &meta.location)?;
+        if let Some(prev_key) = prev
+            && meta.location.as_ref() <= prev_key.as_ref()
+        {
+            return Err(ListPageError::Refused("keys out of lexical order"));
+        }
+        prev = Some(&meta.location);
+    }
+    // Refuse an empty mark or a mark equal to the one that asked for this page.
+    // Longer cycles are not detected by the mark; the strict order of names above
+    // stops a repeated page.
+    let next_cursor = match response.page_token {
+        Some(token) => {
+            if token.is_empty() {
+                return Err(ListPageError::Refused("empty continuation token"));
+            }
+            if cursor.is_some_and(|c| c.token == token) {
+                return Err(ListPageError::Refused("repeated continuation token"));
+            }
+            let Some(last) = objects.last() else {
+                return Err(ListPageError::Refused("empty truncated page"));
+            };
+            Some(ListCursor {
+                prefix: prefix.clone(),
+                max_keys,
+                last_key: last.location.clone(),
+                token,
+            })
+        }
+        None => None,
+    };
+    Ok(ListPage {
+        objects,
+        next_cursor,
+    })
 }
 
 #[cfg(test)]
