@@ -900,3 +900,42 @@ fn receipt_setup_corpus_reaches_the_registered_decoder() {
         Some(OrderedBlocksProbeOutcome::default()),
     );
 }
+
+/// Checks named seeds and malformed variants through the scheduled dispatcher.
+#[test]
+fn record_position_seeds_reach_each_decoder() {
+    use granary_core::encoding::DecodeError;
+    use granary_core::encoding::record::RecordKind;
+    use granary_core::testkit::record_decode_probe;
+
+    let cases = [
+        ("line", 9, 25, 24, "line id"),
+        ("position", 10, 41, 40, "position entry and index"),
+        ("position-end", 11, 75, 41, "position end kind"),
+        ("position-enclosing", 12, 42, 1, "position evidence arm"),
+        ("position-established", 12, 76, 42, "position end kind"),
+    ];
+    let dir = fuzz_dir().join("corpus/record_decode");
+    for (name, selector, width, offset, what) in cases {
+        let mut seed = std::fs::read(dir.join(name)).unwrap();
+        assert_eq!((seed[0], seed.len()), (selector, width), "{name}");
+        assert_eq!(
+            record_decode_probe(&seed),
+            Some(Ok(RecordKind::Setting)),
+            "{name}"
+        );
+        let mut trailing = seed.clone();
+        trailing.push(0);
+        assert_eq!(
+            record_decode_probe(&trailing),
+            Some(Err(DecodeError::TrailingBytes { remaining: 1 }.into())),
+            "{name}"
+        );
+        seed[offset] ^= if name == "position-enclosing" { 2 } else { 1 };
+        assert_eq!(
+            record_decode_probe(&seed),
+            Some(Err(DecodeError::Invalid { what }.into())),
+            "{name}"
+        );
+    }
+}

@@ -2,6 +2,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Framing for records in the test environment.
+//!
+//! # Common conformance matrix
+//!
+//! Writers use test grammar 03 and flags 07. Readers check the expected kind,
+//! grammar, operation and byte limits. Record identity covers the entire
+//! record, including its trailer.
+//!
+//! | Form | Framing and authority check | Refusal cases |
+//! | --- | --- | --- |
+//! | Signed | Birth, namespace identity and cover select the ordered Ed25519 trailer. Verify the exact prefix and the eligible signer purpose, principal, key and grant. | Wrong domain, scope, purpose, key, algorithm, counts, order, signatures or trailer. |
+//! | Custody | Marker and inventory end in the 32-byte derive-key checksum. Verify it over the received prefix with the custody context and match separately held custody evidence. | Wrong checksum, domain, scope, extra or short trailer, or absent custody evidence. |
+//! | Bound | The record ends with its body. The owning proof binds its exact bytes or typed hash and establishes its scope. | Wrong parent or reference, unexpected trailer, unknown required form or operation. |
+//! | Position | Line is 24 bytes and position is 40 bytes. Enclosing evidence is 41 bytes and needs inclusion in the released entry or selected reset. Established evidence is 75 bytes and needs the exact independently proved predecessor. | Wrong arm, zero line ID, inconsistent zero entry and index, wrong end kind for the generation or entry, missing or mismatched proof, or a same-line predecessor at or after the enclosing entry. |
 
 use super::{Cursor, DecodeError, MAGIC, TEST_VERSION};
 use crate::enrollment::{PRINCIPAL_ID_LEN, PrincipalId};
@@ -13,6 +26,8 @@ pub use authority_set::{AuthorityKey, AuthoritySet};
 mod features;
 pub(crate) use features::EXTENSION_PAYLOAD_MAX_BYTES;
 pub use features::{Extension, Extensions, FeatureId, take_required_feature_ids};
+mod position;
+pub use position::{End, Line, Position, PositionEvidence};
 
 pub(crate) const HEADER_LEN: usize = MAGIC.len() + 3 + size_of::<u64>();
 pub(crate) const OPERATION_FLAGS: u8 = 7;

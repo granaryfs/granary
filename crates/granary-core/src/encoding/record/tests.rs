@@ -1147,3 +1147,110 @@ fn record_byte_changes_are_canonical() {
         }
     }
 }
+
+/// Checks the fixed position vectors and rejects noncanonical fields.
+#[test]
+fn common_position_bytes_are_canonical() {
+    let line_bytes = [7_u64.to_be_bytes().as_slice(), &[0x51; 16]].concat();
+    let pos_bytes = [&line_bytes[..], &12_u64.to_be_bytes(), &3_u64.to_be_bytes()].concat();
+    let enclosing = [&[0][..], &pos_bytes].concat();
+    let established = [&[1][..], &pos_bytes, &[0x30, 1], &[0x92; 32]].concat();
+    let anchor = |generation: u64, kind| {
+        [
+            &[1][..],
+            &generation.to_be_bytes(),
+            &[0x51; 16],
+            &[0; 16],
+            &[kind, 1],
+            &[0x92; 32],
+        ]
+        .concat()
+    };
+    let (birth, reset) = (anchor(0, 0x10), anchor(7, 0x51));
+    let line = Line::new(7, [0x51; 16]).unwrap();
+    let pos = Position::new(line, 12, 3).unwrap();
+    assert_eq!(line.to_bytes().as_slice(), line_bytes);
+    assert_eq!(pos.to_bytes().as_slice(), pos_bytes);
+    for bytes in [&enclosing, &established, &birth, &reset] {
+        let mut cursor = Cursor::new(bytes);
+        let evidence = PositionEvidence::take(&mut cursor).unwrap();
+        cursor.finish().unwrap();
+        let mut actual = Vec::new();
+        evidence.write(&mut |field| actual.extend_from_slice(field));
+        assert_eq!(&actual, bytes);
+        for cut in 0..bytes.len() {
+            assert!(
+                PositionEvidence::take(&mut Cursor::new(&bytes[..cut])).is_err(),
+                "cut {cut}"
+            );
+        }
+    }
+    for (offset, replacement) in [(0, 2), (41, 0x10), (42, 2)] {
+        let mut bad = established.clone();
+        bad[offset] = replacement;
+        assert!(
+            PositionEvidence::take(&mut Cursor::new(&bad)).is_err(),
+            "offset {offset}"
+        );
+    }
+    let mut bad = enclosing.clone();
+    bad[9..25].fill(0);
+    assert!(
+        PositionEvidence::take(&mut Cursor::new(&bad)).is_err(),
+        "zero id"
+    );
+    for start in [25, 33] {
+        let mut bad = enclosing.clone();
+        bad[start..start + 8].fill(0);
+        assert!(
+            PositionEvidence::take(&mut Cursor::new(&bad)).is_err(),
+            "zero at {start}"
+        );
+    }
+    let max = Position::new(Line::new(u64::MAX, [1; 16]).unwrap(), u64::MAX, u64::MAX).unwrap();
+    assert_eq!(Position::take(&mut Cursor::new(&max.to_bytes())), Ok(max));
+}
+
+/// Checks the custody checksum against exact received domain and body bytes.
+#[test]
+fn custody_checksum_binds_the_received_domain_and_body() {
+    let prefix = &CUSTODY_MARKER_BYTES[..23];
+    let checksum = blake3::derive_key("granary storage custody marker", prefix);
+    let bytes = [prefix, &checksum].concat();
+    let verifies = |bytes: &[u8], kind, domain| {
+        open_record_for_operation(bytes, kind, 3, RecordOperation::Read, 55)
+            .and_then(open_custody_record)
+            .is_ok_and(|opened| {
+                blake3::derive_key(domain, opened.authenticated_prefix()) == *opened.checksum()
+            })
+    };
+    assert!(verifies(
+        &bytes,
+        RecordKind::CustodyMarker,
+        CUSTODY_CHECKSUM_CONTEXT
+    ));
+    assert!(!verifies(
+        &bytes,
+        RecordKind::CustodyMarker,
+        "other context"
+    ));
+    for offset in [9, 10, 18, 19, 22, 23, 54] {
+        let mut damaged = bytes.clone();
+        damaged[offset] ^= 1;
+        assert!(
+            !verifies(
+                &damaged,
+                RecordKind::CustodyMarker,
+                CUSTODY_CHECKSUM_CONTEXT
+            ),
+            "offset {offset}"
+        );
+    }
+    let mut other_kind = bytes.clone();
+    other_kind[8] = 0x14;
+    assert!(!verifies(
+        &other_kind,
+        RecordKind::AuthorityInventory,
+        CUSTODY_CHECKSUM_CONTEXT
+    ));
+}
