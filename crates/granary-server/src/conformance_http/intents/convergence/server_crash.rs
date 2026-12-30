@@ -5,6 +5,7 @@
 
 use super::super::{Fixture, roomy};
 use super::*;
+use crate::ResponsePieces;
 use crate::authority::crash::{self, Plan, Site};
 use granary_core::{binstore::BinStore, rootstore::RootStore};
 use http_body_util::{BodyExt as _, Full};
@@ -62,7 +63,7 @@ impl<R> Clone for ObservedService<R> {
     }
 }
 impl<R: RootStore + BinStore + 'static> Service<Request<Incoming>> for ObservedService<R> {
-    type Response = Response<Full<Bytes>>;
+    type Response = Response<ResponsePieces>;
     type Error = io::Error;
     type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
     fn call(&self, request: Request<Incoming>) -> Self::Future {
@@ -126,7 +127,7 @@ impl<R: RootStore + BinStore + 'static> Service<Request<Incoming>> for ObservedS
             }
             std::fs::write(path.with_extension("request"), []).unwrap();
             if let Some(error) = request_error {
-                let mut response = Response::new(Full::new(Bytes::from(error)));
+                let mut response = Response::new(ResponsePieces::new([Bytes::from(error)]));
                 *response.status_mut() = hyper::StatusCode::INTERNAL_SERVER_ERROR;
                 return Ok(response);
             }
@@ -155,9 +156,9 @@ impl<R: RootStore + BinStore + 'static> Service<Request<Incoming>> for ObservedS
 
 async fn record_response(
     path: &Path,
-    response: Response<Full<Bytes>>,
+    response: Response<ResponsePieces>,
     lose_reply: bool,
-) -> io::Result<Response<Full<Bytes>>> {
+) -> io::Result<Response<ResponsePieces>> {
     let (parts, body) = response.into_parts();
     let bytes = match body.collect().await {
         Ok(body) => body.to_bytes(),
@@ -190,7 +191,7 @@ async fn record_response(
             "disk-loss fixture dropped recorded ownership reply",
         ));
     }
-    Ok(Response::from_parts(parts, Full::new(bytes)))
+    Ok(Response::from_parts(parts, ResponsePieces::new([bytes])))
 }
 
 async fn hold_takeover(tap: &Path) {

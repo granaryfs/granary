@@ -3,6 +3,7 @@
 
 //! HTTP gateway evidence over simulated and production decision logs.
 use super::*;
+use crate::ResponsePieces;
 use granary_core::authority_answer::{self as codec, PublishAnswer};
 use granary_core::enrollment::{ClientSpkiDigest, TenantName};
 use granary_net::identity::ConnectionIdentity;
@@ -25,7 +26,7 @@ mod status;
 mod support_writer;
 use fixture::*;
 
-fn check(response: &Response<Full<Bytes>>, status: u16, token: Option<&str>) {
+fn check(response: &Response<ResponsePieces>, status: u16, token: Option<&str>) {
     assert_eq!(response.status().as_u16(), status, "{response:?}");
     assert_eq!(
         response
@@ -47,7 +48,7 @@ fn check(response: &Response<Full<Bytes>>, status: u16, token: Option<&str>) {
     );
 }
 async fn binary(
-    response: Response<Full<Bytes>>,
+    response: Response<ResponsePieces>,
     status: u16,
     token: Option<&str>,
     kind: u8,

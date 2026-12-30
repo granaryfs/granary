@@ -16,7 +16,7 @@ async fn finish_queue_wait(
     fx: &Fx,
     req: hyper::Request<Full<Bytes>>,
     drain: bool,
-) -> Response<Full<Bytes>> {
+) -> Response<ResponsePieces> {
     let mut response = std::pin::pin!(fx.send(req));
     if drain {
         let mut context = std::task::Context::from_waker(std::task::Waker::noop());

@@ -69,7 +69,7 @@ tracing-subscriber = { workspace = true }
 # outside hyper's feature gates, so the member line adds no features to
 # the workspace entry's empty default.
 hyper = { workspace = true }
-# `Full` for response bodies and `BodyExt::frame` for the refusal drain.
+# `BodyExt::frame` for the refusal drain, and `Full` for bodies in tests.
 http-body-util = { workspace = true }
 # REGULAR, not dev-only: the drain calls `tokio::time::timeout` in library
 # code, so a dev-only tokio would not compile the lib at all.

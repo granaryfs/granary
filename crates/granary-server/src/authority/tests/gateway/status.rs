@@ -22,7 +22,7 @@ fn get(v: &VolumeName) -> hyper::Request<Full<Bytes>> {
 }
 
 async fn status_bytes(
-    response: Response<Full<Bytes>>,
+    response: Response<ResponsePieces>,
     status: u16,
     token: Option<&str>,
 ) -> Vec<u8> {

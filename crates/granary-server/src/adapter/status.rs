@@ -5,7 +5,7 @@
 //! memory budget and bounded content drain. No principal or read permit applies.
 
 use super::{
-    AuthorityHandle, Body, Bounds, Bytes, Full, Outcome, ReadKind, Response, VolumeName,
+    AuthorityHandle, Body, Bounds, Bytes, Outcome, ReadKind, Response, ResponsePieces, VolumeName,
     drain_to_budget, render, render_charged,
 };
 use crate::authority::{TerminalState, VolumeView};
@@ -44,7 +44,7 @@ pub(super) async fn answer<B>(
     volume: &VolumeName,
     body: B,
     bounds: &Bounds<'_>,
-) -> Response<Full<Bytes>>
+) -> Response<ResponsePieces>
 where
     B: Body<Data = Bytes> + Unpin,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,

@@ -20,7 +20,7 @@ use granary_core::sheaf::Timestamp;
 /// Status, `Granary-Error` and `Cache-Control`, as one comparable value.
 type Answered = (u16, Option<String>, Option<String>);
 
-fn answered(response: &Response<Full<Bytes>>) -> Answered {
+fn answered(response: &Response<ResponsePieces>) -> Answered {
     (
         response.status().as_u16(),
         token(response),

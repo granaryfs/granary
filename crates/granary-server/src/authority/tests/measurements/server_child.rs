@@ -1067,7 +1067,7 @@ async fn run_serve(path: &Path, base: &Path, handoff: &Path, bind: IpAddr) -> Re
                 });
                 let (reply, result) = tokio::sync::oneshot::channel();
                 let passed = markers.send((start, reply)).await.is_ok() && result.await == Ok(true);
-                let mut response = hyper::Response::new(Full::new(Bytes::new()));
+                let mut response = hyper::Response::new(crate::ResponsePieces::new([]));
                 *response.status_mut() = if passed {
                     hyper::StatusCode::NO_CONTENT
                 } else {

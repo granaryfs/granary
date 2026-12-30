@@ -100,7 +100,7 @@ impl Gated {
         }
     }
 
-    async fn readback(&self, volume: &VolumeName) -> Response<Full<Bytes>> {
+    async fn readback(&self, volume: &VolumeName) -> Response<ResponsePieces> {
         let path = format!("/volume/{}/intent", volume.as_str());
         self.fx.send(request("GET", &path, Full::default())).await
     }

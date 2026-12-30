@@ -52,10 +52,10 @@ use hyper::{HeaderMap, Uri};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use rustls::{ClientConfig, RootCertStore};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use tokio::time::timeout;
+use tokio::time::{error::Elapsed, timeout};
 use tokio_rustls::TlsConnector;
 
 use crate::adapter::{
@@ -163,6 +163,16 @@ where
 /// primitive this workspace leaves available.
 async fn pause(gap: Duration) {
     let _expired = timeout(gap, std::future::pending::<()>()).await;
+}
+
+/// Waits up to `GENEROUS` for the predicate to succeed.
+async fn wait_until(predicate: impl Fn() -> bool) -> Result<(), Elapsed> {
+    timeout(GENEROUS, async {
+        while !predicate() {
+            pause(Duration::from_millis(5)).await;
+        }
+    })
+    .await
 }
 
 // ------------------------------------------------- the certificate factory
@@ -364,15 +374,26 @@ impl Loopback {
 }
 
 impl<R: RootStore + BinStore + 'static> Loopback<R> {
+    /// Binds an ephemeral loopback port and runs the fixture there.
     async fn serve_store(store: Arc<R>, service: GrainService<R>, config: AcceptConfig) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap_or_else(|e| panic!("bind: {e}"));
+        Self::serve_on(listener, store, service, config)
+    }
+
+    /// Runs the loopback fixture on an already bound listener.
+    fn serve_on(
+        listener: TcpListener,
+        store: Arc<R>,
+        service: GrainService<R>,
+        config: AcceptConfig,
+    ) -> Self {
         let certs = mint();
         let tls = Arc::new(
             server_tls_config(vec![certs.leaf.clone()], certs.key, ClientAuth::None)
                 .unwrap_or_else(|e| panic!("server tls config: {e}")),
         );
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .unwrap_or_else(|e| panic!("bind: {e}"));
         let addr = listener
             .local_addr()
             .unwrap_or_else(|e| panic!("local addr: {e}"));
@@ -3751,13 +3772,18 @@ const WIDE_BIN: usize = 256 * 1024;
 /// Stores a bin of [`WIDE_BIN`] times `byte` and returns it with its target.
 async fn plant_wide_bin(store: &impl BinStore, byte: u8) -> (Vec<u8>, String) {
     let bin = vec![byte; WIDE_BIN];
-    let target = target_for(&bin);
-    let digest = *GrainId::of(&bin).digest();
-    assert!(
-        store.put_bin(&digest, bin.clone()).await.is_ok(),
-        "planting the wide bin"
-    );
+    let target = plant_bin(store, bin.clone()).await;
     (bin, target)
+}
+
+/// Stores `bin` under its own digest and returns its target.
+async fn plant_bin(store: &impl BinStore, bin: Vec<u8>) -> String {
+    let id = GrainId::of(&bin);
+    assert!(
+        store.put_bin(id.digest(), bin).await.is_ok(),
+        "planting the bin"
+    );
+    format!("/bin/{}", id.digest_hex())
 }
 
 type OpenRead = (H2, h2::client::ResponseFuture, h2::SendStream<Bytes>);
@@ -3880,6 +3906,7 @@ async fn a_stalled_reader_gives_the_read_charge_back_at_the_lifetime_bound() {
 async fn a_completed_read_gives_its_charge_back() {
     let server = Loopback::start().await;
     let mut client = server.h2().await;
+    let mut client_h1 = server.h1().await;
     assert_eq!(server.service.read_budget().in_flight(), 0);
 
     for _ in 0..4 {
@@ -3888,19 +3915,185 @@ async fn a_completed_read_gives_its_charge_back() {
             .await;
         assert_eq!(reply.status, 206);
         assert_eq!(reply.body.len(), 100);
+        assert_eq!(reply.headers["content-length"], "100");
+        // The transport can still own the frame after the peer reads its final byte.
+        wait_for_read_charge_return(&server).await;
+        let reply = client_h1
+            .request(
+                &h1(
+                    "GET",
+                    bin_target().as_bytes(),
+                    &[("Range", b"bytes=0-99")],
+                    None,
+                ),
+                true,
+            )
+            .await;
+        assert_eq!(reply.status, 206);
+        assert_eq!(reply.field("content-length"), Some("100"));
+        assert_eq!(reply.body.len(), 100);
+        wait_for_read_charge_return(&server).await;
     }
-    // The bodies are collected and dropped by `collect`, so every charge
-    // has been given back by the time the last reply lands.
-    assert_eq!(
-        server.service.read_budget().in_flight(),
-        0,
-        "a served read must credit the budget"
-    );
     assert_eq!(
         server.service.read_permits_available(),
         READ_PERMITS,
         "and must give its read permit back"
     );
+}
+
+/// Waits for the transport to return all outstanding read charges.
+async fn wait_for_read_charge_return(server: &Loopback) {
+    wait_until(|| server.service.read_budget().in_flight() == 0)
+        .await
+        .expect("transport retained the response charge");
+}
+
+/// HTTP/2 returns a parked response charge on stream reset and on connection loss.
+#[tokio::test]
+async fn h2_read_charge_returns_on_reset_and_disconnect() {
+    let server = Loopback::start().await;
+    let (_bin, target) = plant_wide_bin(&*server.store, 0x72).await;
+    for reset in [true, false] {
+        let mut stalled = StalledRead::park(open_wide_read(&server, &target).await).await;
+        assert_eq!(server.service.read_budget().in_flight(), WIDE_BIN as u64);
+        if reset {
+            stalled.reset();
+            wait_for_read_charge_return(&server).await;
+            // The unread bytes hold the connection's flow-control window until
+            // the handles of the reset stream are gone.
+            let StalledRead {
+                body,
+                send,
+                mut client,
+            } = stalled;
+            drop((body, send));
+            let hint = format!("/volume/{VOLUME}/max-seq");
+            let reply = timeout(GENEROUS, client.request("GET", &hint, &[]))
+                .await
+                .expect("the connection did not serve a request after the reset");
+            assert_eq!(reply.status, 200);
+        } else {
+            // H2::drop aborts the driver that owns the TLS socket. The send
+            // and receive stream handles stay in scope during the wait.
+            drop(stalled.client);
+            wait_for_read_charge_return(&server).await;
+        }
+    }
+}
+
+/// TCP backpressure holds an HTTP/1.1 piece until a reset, the end of the peer's stream, or expiry.
+#[tokio::test]
+async fn h1_read_charge_returns_on_reset_shutdown_and_lifetime() {
+    use crate::metrics::MetricsMode;
+    use crate::metrics::tests::{new_metrics, sample};
+
+    #[derive(PartialEq)]
+    enum End {
+        Reset,
+        Shutdown,
+        Lifetime,
+    }
+
+    const TCP_BUFFER: u32 = 16 * 1024;
+    // Some systems grow the buffers of a connection to several MiB.
+    const EXTENT: usize = 16 * 1024 * 1024;
+    let lifetime = Duration::from_secs(3);
+    let store = Arc::new(FakeSeam::default());
+    let target = plant_bin(&*store, vec![0x73; EXTENT]).await;
+    let range = format!("bytes=0-{}", EXTENT - 1);
+    let request = h1(
+        "GET",
+        target.as_bytes(),
+        &[("Range", range.as_bytes())],
+        None,
+    );
+
+    for end in [End::Reset, End::Shutdown, End::Lifetime] {
+        let metrics = Arc::new(new_metrics(MetricsMode::Standalone));
+        let mut config = AcceptConfig {
+            observer: Some(metrics.clone()),
+            ..AcceptConfig::default()
+        };
+        if end == End::Lifetime {
+            config.connection_max_lifetime = lifetime;
+        }
+        // Set SO_SNDBUF before listen for the accepted sockets and SO_RCVBUF
+        // before connect for the advertised window. Even with Linux doubling
+        // these sizes, the body exceeds those buffers and TLS read/write ahead.
+        let listener = TcpSocket::new_v4().unwrap();
+        listener.set_send_buffer_size(TCP_BUFFER).unwrap();
+        listener.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let service = GrainService::new(Arc::clone(&store), BASE, TEST_WORKER_THREADS);
+        let server = Loopback::serve_on(
+            listener.listen(1).unwrap(),
+            store.clone(),
+            service,
+            config.clone(),
+        );
+        let socket = TcpSocket::new_v4().unwrap();
+        socket.set_recv_buffer_size(TCP_BUFFER).unwrap();
+        let tcp = timeout(GENEROUS, socket.connect(server.addr))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut client = RawH1 {
+            stream: timeout(
+                GENEROUS,
+                tls_handshake(tcp, client_config(&server.ca, ALPN_HTTP11)),
+            )
+            .await
+            .unwrap(),
+            buffered: Vec::new(),
+        };
+        let head = client.request(&request, false).await;
+        assert_eq!(head.status, 206);
+        assert_eq!(
+            head.field("content-length"),
+            Some(EXTENT.to_string().as_str())
+        );
+        // Give the server time to fill the buffers, so that only the stall holds the piece.
+        pause(BRIEF).await;
+        assert_eq!(server.service.read_budget().in_flight(), EXTENT as u64);
+        match end {
+            End::Reset => {
+                client.stream.get_ref().0.set_zero_linger().unwrap();
+                drop(client);
+                wait_for_read_charge_return(&server).await;
+            }
+            End::Shutdown => {
+                // Closing a socket with unread bytes can send a reset. A TLS
+                // shutdown sends close_notify and then FIN.
+                timeout(GENEROUS, client.stream.shutdown())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                wait_for_read_charge_return(&server).await;
+                drop(client);
+            }
+            End::Lifetime => {
+                let wire = server.service.wire_bytes();
+                wait_until(|| {
+                    let text = metrics
+                        .snapshot(wire.metrics_sources(&metrics, &config, None))
+                        .render_prometheus()
+                        .unwrap();
+                    let ended =
+                        sample(&text, "connection_limit_ends_total{limit=\"lifetime\"}") == 1;
+                    // The server drops the connection and records its end without
+                    // a pause between them, and this runtime has one thread.
+                    assert!(
+                        ended || server.service.read_budget().in_flight() == EXTENT as u64,
+                        "the charge came back before the lifetime ended"
+                    );
+                    ended
+                })
+                .await
+                .expect("the server did not report LifetimeExpired");
+                wait_for_read_charge_return(&server).await;
+                drop(client);
+            }
+        }
+    }
 }
 
 // ==================================================== the exact-range shield

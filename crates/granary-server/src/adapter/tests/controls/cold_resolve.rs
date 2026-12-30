@@ -19,7 +19,7 @@ struct ClientSeam {
 }
 
 impl ClientSeam {
-    async fn get(&self, path: &str, range: Option<String>) -> Response<Full<Bytes>> {
+    async fn get(&self, path: &str, range: Option<String>) -> Response<ResponsePieces> {
         let mut req = request(Method::GET, path, Some(DA), empty());
         if let Some(range) = range {
             req.headers_mut()
