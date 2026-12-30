@@ -3,7 +3,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Write the third-party notices for the static gran of one build.
 
-  python3 -I packaging/third-party-notices.py BUILD_OUTPUT > THIRD-PARTY-NOTICES
+  python3 -I packaging/third-party-notices.py [--target TARGET] BUILD_OUTPUT > THIRD-PARTY-NOTICES
+
+TARGET is x86_64-unknown-linux-musl by default, or aarch64-unknown-linux-musl
+for an arm64 build.
 
 BUILD_OUTPUT is what `cargo build --message-format=json-render-diagnostics`
 printed on standard output with the compiler flag --print=link-args. It holds
@@ -32,6 +35,7 @@ import tomllib
 
 PACKAGING = Path(__file__).resolve().parent
 TARGET = "x86_64-unknown-linux-musl"
+TARGETS = (TARGET, "aarch64-unknown-linux-musl")
 # The musl release that the pinned toolchain links.
 MUSL_VERSION = "1.2.5"
 # A license name without an extension or with a text ending. The two names with
@@ -114,14 +118,14 @@ def read_build_output(path):
     return commands[0], artifacts
 
 
-def read_native_library(name, rustlib):
+def read_native_library(name, rustlib, target):
     """Read the package behind a system library that the toolchain supplies for the target."""
     if name == "unwind":
         directory = rustlib / "src/rust/src/llvm-project/libunwind"
         return Package("LLVM libunwind", f"(from Rust {rust_version(rustlib)})", "Apache-2.0 WITH LLVM-exception",
                        find_texts(directory, "LLVM libunwind"))
     if name == "c":
-        library = rustlib / TARGET / "lib/self-contained/libc.a"
+        library = rustlib / target / "lib/self-contained/libc.a"
         if MUSL_VERSION.encode() + b"\0" not in library.read_bytes():
             raise ValueError(f"{library} is not musl {MUSL_VERSION}: update MUSL_VERSION and packaging/LICENSE-musl-*")
         return Package("musl", MUSL_VERSION, "MIT", (read_text(PACKAGING, f"LICENSE-musl-{MUSL_VERSION}", "musl"),))
@@ -150,12 +154,14 @@ def read_library_crate(name, rustlib):
     return read_package(found[0])
 
 
-def linked_packages(build_output):
+def linked_packages(build_output, target=TARGET):
     """Return the third-party packages that the linker command for gran names, sorted."""
+    if target not in TARGETS:
+        raise ValueError(f"unsupported Linux musl target: {target}")
     arguments, artifacts = read_build_output(build_output)
     built = {filename: message for message in artifacts for filename in message["filenames"]}
     crates = [Path(argument) for argument in arguments if argument.endswith(".rlib")]
-    toolchain = [crate for crate in crates if crate.parent.parts[-4:] == ("lib", "rustlib", TARGET, "lib")]
+    toolchain = [crate for crate in crates if crate.parent.parts[-4:] == ("lib", "rustlib", target, "lib")]
     if not toolchain:
         raise ValueError("the linker command for gran names no crate of the standard library")
     rustlib = toolchain[0].parents[2]
@@ -177,7 +183,7 @@ def linked_packages(build_output):
             packages.add(read_package(Path(message["manifest_path"]).parent))
     for argument in arguments:
         if argument.startswith("-l"):
-            packages.add(read_native_library(argument.removeprefix("-l"), rustlib))
+            packages.add(read_native_library(argument.removeprefix("-l"), rustlib, target))
         elif argument.endswith((".a", ".so")):
             raise ValueError(f"gran links {argument}, which has no notice")
     return sorted(packages)
@@ -203,11 +209,16 @@ def format_notices(packages):
 
 
 def main(arguments):
+    """Write notices from the given build log for gran's Linux musl target."""
+    target = TARGET
+    if len(arguments) == 3 and arguments[0] == "--target":
+        target = arguments[1]
+        arguments = arguments[2:]
     if len(arguments) != 1:
-        print(f"Usage: python3 -I {Path(__file__).name} BUILD_OUTPUT", file=sys.stderr)
+        print(f"Usage: python3 -I {Path(__file__).name} [--target TARGET] BUILD_OUTPUT", file=sys.stderr)
         return 2
     try:
-        notices = format_notices(linked_packages(Path(arguments[0])))
+        notices = format_notices(linked_packages(Path(arguments[0]), target))
     except (OSError, ValueError, KeyError) as error:
         print(f"Could not write the third-party notices: {error}", file=sys.stderr)
         return 1

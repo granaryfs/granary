@@ -18,8 +18,10 @@ fi
 output_dir=$(pwd -P)
 source_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
 cd "$source_dir"
-# shellcheck source=reproducible.sh
-. "$source_dir/packaging/reproducible.sh"
+# shellcheck source=packaging/reproducible.sh
+. ./packaging/reproducible.sh
+# shellcheck source=packaging/build-static-client.sh
+. ./packaging/build-static-client.sh
 
 rustc_version=$(rustc -vV)
 rust_host=$(printf '%s\n' "$rustc_version" | sed -n 's/^host: //p')
@@ -31,10 +33,6 @@ target=x86_64-unknown-linux-musl
 name=granary-client-x86_64-linux
 
 prepare_reproducible_build "$source_dir" "$rustc_version"
-# These flags replace the ones for this target in .cargo/config.toml, so repeat
-# crt-static. The notices are made from the linker command that link-args prints.
-CARGO_ENCODED_RUSTFLAGS="$CARGO_ENCODED_RUSTFLAGS$flag_separator-Ctarget-feature=+crt-static"
-CARGO_ENCODED_RUSTFLAGS="$CARGO_ENCODED_RUSTFLAGS$flag_separator--print=link-args"
 # tar and gzip read default options from these.
 unset TAR_OPTIONS GZIP
 
@@ -51,16 +49,7 @@ trap 'exit 143' TERM
 # Stage beside the output, so that the finished files can be renamed into place.
 staging=$(mktemp -d "$output_dir/.granary-client.XXXXXX")
 
-# Cargo prints a linker command only when it links, so remove the gran of an
-# earlier build. Cargo then links it again and keeps its dependencies. `cargo
-# clean` is no help here: it refuses a target directory that it did not create
-# itself, and prepare_reproducible_build creates this one.
-rm -f -- "$build_dir/$target/release/deps/gran-"????????????????
-# Cargo merges the features of all packages in one command, so each build of
-# this archive must name the same three. CI also needs the static granary-server.
-cargo build --locked --release --target "$target" --target-dir "$build_dir" \
-    --message-format=json-render-diagnostics \
-    -p granary-cli -p granary-client -p granary-server > "$staging/build-output"
+build_static_client "$target" "$build_dir" "$flag_separator" "$staging/build-output"
 
 # To add a file, install it here and list it in check-client-archive.py and its test.
 package_dir="$staging/$name"

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 # SPDX-License-Identifier: Apache-2.0
-"""Check a static client archive against the build it came from.
+"""Check a static client archive against its build, or check a standalone gran.
 
   SOURCE_DATE_EPOCH=SECONDS python3 -I packaging/check-client-archive.py ARCHIVE BUILD_OUTPUT
+  python3 -I packaging/check-client-archive.py --check-program x86_64|aarch64 GRAN [BUILD_OUTPUT]
 
 The archive must hold exactly the entries in FILES, in name order, with fixed
 owner, mode and time, and with the bytes of the build and of this checkout. The
@@ -11,6 +12,9 @@ gran in it must be a static x86-64 program.
 BUILD_OUTPUT is the output that third-party-notices.py reads. It names the
 built gran and what that gran links. The checksum file is read next to the
 archive. Every difference is reported, and any difference fails the check.
+
+--check-program checks a standalone gran for the named processor. If given
+BUILD_OUTPUT, it also checks that the notices cover the crates named in gran.
 """
 
 import gzip
@@ -76,8 +80,10 @@ def read_archive(tar):
     return entries, contents
 
 
-def program_problems(program):
-    """Return a line for each reason why the program would not run as a static x86-64 one."""
+def program_problems(program, processor="x86_64"):
+    """Return the reasons why the program is not a static ELF64 for the given processor."""
+    machine, label = {"x86_64": ("Advanced Micro Devices X86-64", "x86-64"),
+                      "aarch64": ("AArch64", "AArch64")}[processor]
     with tempfile.NamedTemporaryFile() as file:
         file.write(program)
         file.flush()
@@ -87,8 +93,8 @@ def program_problems(program):
     found = []
     if result.returncode != 0 or not re.search(r"^  Class: +ELF64$", result.stdout, re.MULTILINE):
         return [f"gran is not a readable 64-bit ELF program: {result.stderr.strip()}"]
-    if not re.search(r"^  Machine: +Advanced Micro Devices X86-64$", result.stdout, re.MULTILINE):
-        found.append("gran is not an x86-64 program")
+    if not re.search(rf"^  Machine: +{machine}$", result.stdout, re.MULTILINE):
+        found.append(f"gran is not an {label} program")
     if not re.search(r"^  LOAD ", result.stdout, re.MULTILINE):
         found.append("gran has no program to load")
     if re.search(r"^  INTERP ", result.stdout, re.MULTILINE):
@@ -101,6 +107,16 @@ def program_problems(program):
 def describe(entry):
     name, kind, mode, uid, gid, owner, group, mtime = entry
     return f"{name}: {kind}, mode {mode:04o}, owner {owner}:{group} ({uid}:{gid}), time {mtime}"
+
+
+def notice_problems(program, packages):
+    """Compare the crate names in gran's source paths with the packages in its notices."""
+    # The names in panic paths and the linker's inputs are independent evidence.
+    listed = {(package.name, package.version) for package in packages}
+    named = {(name.decode(), version.decode()) for name, version in CRATE_PATH.findall(program)}
+    if not named:
+        return ["gran names no crate, so its notices could not be compared with it"]
+    return [f"gran contains {name} {version}, which has no notice" for name, version in sorted(named - listed)]
 
 
 def problems(archive, build_output, epoch):
@@ -127,13 +143,7 @@ def problems(archive, build_output, epoch):
     found.extend(f"{name}: its bytes differ from its source" for name in sorted(expected.keys() & contents.keys())
                  if contents[name] != expected[name])
 
-    # Panic messages in the packed gran name some of its crates. The linker
-    # command is not involved, so this also shows that both belong together.
-    listed = {(package.name, package.version) for package in packages}
-    named = {(name.decode(), version.decode()) for name, version in CRATE_PATH.findall(contents.get("gran", b""))}
-    if not named:
-        found.append("gran names no crate, so its notices could not be compared with it")
-    found.extend(f"gran contains {name} {version}, which has no notice" for name, version in sorted(named - listed))
+    found.extend(notice_problems(contents.get("gran", b""), packages))
 
     if "gran" in contents:
         found.extend(program_problems(contents["gran"]))
@@ -148,8 +158,23 @@ def problems(archive, build_output, epoch):
 
 
 def main(arguments):
+    """Check a client archive or a standalone ELF program and any build output supplied with it."""
+    if len(arguments) in (3, 4) and arguments[0] == "--check-program" and arguments[1] in ("x86_64", "aarch64"):
+        _, processor, program, *build_outputs = arguments
+        try:
+            contents = Path(program).read_bytes()
+            found = program_problems(contents, processor)
+            if build_outputs:
+                packages = NOTICES["linked_packages"](Path(build_outputs[0]), f"{processor}-unknown-linux-musl")
+                found.extend(notice_problems(contents, packages))
+        except (OSError, ValueError, KeyError) as error:
+            found = [f"could not finish: {error}"]
+        for problem in found:
+            print(f"{program}: {problem}", file=sys.stderr)
+        return int(bool(found))
     if len(arguments) != 2 or not re.fullmatch(r"[0-9]+", os.environ.get("SOURCE_DATE_EPOCH", "")):
         print(f"Usage: SOURCE_DATE_EPOCH=SECONDS python3 -I {Path(__file__).name} ARCHIVE BUILD_OUTPUT", file=sys.stderr)
+        print(f"       python3 -I {Path(__file__).name} --check-program x86_64|aarch64 GRAN [BUILD_OUTPUT]", file=sys.stderr)
         return 2
     archive, build_output = map(Path, arguments)
     try:

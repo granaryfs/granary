@@ -816,6 +816,11 @@ that would be disqualifying on the `cargo deny` allow-list is not a
 concern here. Pinned by VERSION (a git-sha pin, the norm for a GitHub
 Action, does not apply to a tool a pinned action *installs*).
 
+- **nFPM 2.49.2** (`packaging/nfpm.sh`), licence MIT. It assembles the
+  GranaryFS client DEB and RPM files. The wrapper pins the release archive
+  and the executable by SHA-256 for each supported build host and verifies
+  the copies it extracts or runs. Neither the tool nor its dependencies
+  ship in the packages.
 - **shellcheck 0.11.0** (`scripts/check-shellcheck.sh`), licence
   GPL-3.0-or-later. Installed in CI from `taiki-e/install-action`'s
   supported-tools list at the pinned version; installed locally with
