@@ -2,9 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::encoding::record::RecordOperation;
+use crate::lists::dependency::{DependencyRow, FactRow, PackageFacts};
 use crate::lists::file::FilePart;
 use crate::lists::folder::{FolderPart, FolderProfile};
-use crate::lists::ordered::OrderedBlock;
+use crate::lists::ordered::{OrderedBlock, OrderedRow};
 use crate::lists::path::TreePath;
 use crate::lists::rules::{RuleRow, VolumeRules};
 use crate::manifest::Name;
@@ -33,23 +34,28 @@ pub fn list_parts_decode_probe(data: &[u8]) {
     }
 }
 
-/// Exercises ordered name blocks, ordered rule blocks and path descriptor decoding.
+/// Exercises neutral ordered blocks and path descriptors.
 ///
 /// # Panics
 /// Panics if an accepted block or descriptor fails to reproduce its input bytes.
 pub fn ordered_blocks_decode_probe(data: &[u8]) {
-    if let Ok((block, _, total)) = OrderedBlock::<Name>::decode(data) {
-        assert_eq!(block.encode(), Ok((data.to_vec(), total)));
-    }
-    if let Ok((block, _, total)) = OrderedBlock::<RuleRow>::decode(data) {
-        assert_eq!(block.encode(), Ok((data.to_vec(), total)));
-    }
+    probe_ordered_block::<Name>(data);
+    probe_ordered_block::<RuleRow>(data);
+    probe_ordered_block::<DependencyRow>(data);
+    probe_ordered_block::<FactRow>(data);
     if let Ok(path) = TreePath::decode(data) {
         assert_eq!(path.encode(), data);
     }
 }
 
-/// Exercises neutral rule row and volume rules descriptor decoding.
+/// Checks that an accepted block reproduces its exact bytes and row count.
+fn probe_ordered_block<T: OrderedRow>(data: &[u8]) {
+    if let Ok((block, _, total)) = OrderedBlock::<T>::decode(data) {
+        assert_eq!(block.encode(), Ok((data.to_vec(), total)));
+    }
+}
+
+/// Exercises neutral rule, dependency and package fact records.
 ///
 /// # Panics
 /// Panics if an accepted record fails to reproduce its input bytes.
@@ -59,5 +65,14 @@ pub fn list_rows_decode_probe(data: &[u8]) {
     }
     if let Ok(rules) = VolumeRules::decode(data) {
         assert_eq!(rules.encode().as_deref(), Ok(data));
+    }
+    if let Ok(row) = DependencyRow::decode(data) {
+        assert_eq!(row.encode().as_deref(), Ok(data));
+    }
+    if let Ok(facts) = PackageFacts::decode(data) {
+        assert_eq!(facts.encode().as_deref(), Ok(data));
+    }
+    if let Ok(row) = FactRow::decode(data) {
+        assert_eq!(row.encode().as_deref(), Ok(data));
     }
 }

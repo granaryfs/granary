@@ -131,6 +131,36 @@ pub enum FolderContent {
     List(FolderRoot),
 }
 
+impl FolderContent {
+    /// Reads the short empty form or a folder root descriptor.
+    pub(super) fn take(cursor: &mut Cursor<'_>) -> Result<Self, DecodeError> {
+        match cursor.u8()? {
+            0 => Ok(Self::Empty),
+            1 => Ok(Self::List(FolderRoot {
+                id: take_id(cursor, "folder root id")?,
+                height: cursor.u8()?,
+                totals: FolderTotals::take(cursor)?,
+            })),
+            _ => Err(DecodeError::Invalid {
+                what: "folder content tag",
+            }),
+        }
+    }
+
+    /// Emits the short empty form or a folder root descriptor.
+    pub(super) fn write(self, write: &mut impl FnMut(&[u8])) {
+        match self {
+            Self::Empty => write(&[0]),
+            Self::List(root) => {
+                write(&[1]);
+                write(&root.id.to_bytes());
+                write(&[root.height]);
+                root.totals.write(write);
+            }
+        }
+    }
+}
+
 /// A named occurrence with optional policy and modification time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FolderEntry {
@@ -489,32 +519,15 @@ impl FolderEntry {
             None
         };
         let kind = match tag {
-            1 => FolderEntryKind::Folder(match cursor.u8()? {
-                0 => FolderContent::Empty,
-                1 => FolderContent::List(FolderRoot {
-                    id: take_id(cursor, "folder root id")?,
-                    height: cursor.u8()?,
-                    totals: FolderTotals::take(cursor)?,
-                }),
-                _ => {
-                    return Err(DecodeError::Invalid {
-                        what: "folder content tag",
-                    }
-                    .into());
-                }
-            }),
+            1 => FolderEntryKind::Folder(FolderContent::take(cursor)?),
             2 | 3 => FolderEntryKind::File {
                 executable: tag == 3,
                 content: FileContent::take(cursor)?,
             },
-            4 => FolderEntryKind::Symlink(
-                SymlinkTarget::new(take_bytes(
-                    cursor,
-                    SYMLINK_TARGET_MAX,
-                    "symlink target length",
-                )?)
-                .map_err(ListDecodeError::SymlinkTarget)?,
-            ),
+            4 => FolderEntryKind::Symlink(take_symlink_target(
+                cursor,
+                ListDecodeError::FolderAllocationFailed,
+            )?),
             0x80..=0xff => {
                 let grammar = cursor.u8()?;
                 let flags = cursor.u8()?;
@@ -526,7 +539,12 @@ impl FolderEntry {
                     tag,
                     grammar,
                     flags,
-                    payload: take_bytes(cursor, EXTENSION_PAYLOAD_MAX, "folder extension length")?,
+                    payload: take_bytes(
+                        cursor,
+                        EXTENSION_PAYLOAD_MAX,
+                        "folder extension length",
+                        ListDecodeError::FolderAllocationFailed,
+                    )?,
                 }
             }
             _ => {
@@ -573,13 +591,7 @@ impl FolderEntry {
             write(&mtime.nanos.to_be_bytes());
         }
         match &self.kind {
-            FolderEntryKind::Folder(FolderContent::Empty) => write(&[0]),
-            FolderEntryKind::Folder(FolderContent::List(root)) => {
-                write(&[1]);
-                write(&root.id.to_bytes());
-                write(&[root.height]);
-                root.totals.write(write);
-            }
+            FolderEntryKind::Folder(content) => content.write(write),
             FolderEntryKind::File { content, .. } => content.write(write),
             FolderEntryKind::Symlink(target) => write_bytes(target.as_bytes(), write),
             FolderEntryKind::Unknown {
@@ -633,6 +645,20 @@ impl FolderEntry {
     }
 }
 
+/// Reads a bounded raw link target and checks its byte-level invariants.
+pub(super) fn take_symlink_target(
+    cursor: &mut Cursor<'_>,
+    allocation_error: ListDecodeError,
+) -> Result<SymlinkTarget, ListDecodeError> {
+    let bytes = take_bytes(
+        cursor,
+        SYMLINK_TARGET_MAX,
+        "symlink target length",
+        allocation_error,
+    )?;
+    SymlinkTarget::new(bytes).map_err(ListDecodeError::SymlinkTarget)
+}
+
 /// Checks that the extension flags contain only defined operation bits.
 fn validate_extension_flags(flags: u8) -> Result<(), ListEncodeError> {
     if flags & !OPERATION_FLAGS != 0 {
@@ -646,9 +672,9 @@ fn take_bytes(
     cursor: &mut Cursor<'_>,
     cap: usize,
     what: &'static str,
+    allocation_error: ListDecodeError,
 ) -> Result<Vec<u8>, ListDecodeError> {
-    copy_bytes(take_bounded_bytes(cursor, cap, what)?)
-        .map_err(|_| ListDecodeError::FolderAllocationFailed)
+    copy_bytes(take_bounded_bytes(cursor, cap, what)?).map_err(|_| allocation_error)
 }
 
 /// Reads a long-form name and applies the shared byte-level name rules.

@@ -25,10 +25,13 @@ pub enum RecordKind {
     VolumeRules = 0x11,
     OrderedBlock = 0x15,
     RuleRow = 0x1a,
+    DependencyRow = 0x1d,
+    PackageFacts = 0x1e,
     Slot = 0x44,
     Cover = 0x45,
     Grant = 0x70,
     Setting = 0x7c,
+    FactRow = 0xaf,
 }
 
 impl RecordKind {
@@ -42,10 +45,13 @@ impl RecordKind {
             0x11 => Ok(Self::VolumeRules),
             0x15 => Ok(Self::OrderedBlock),
             0x1a => Ok(Self::RuleRow),
+            0x1d => Ok(Self::DependencyRow),
+            0x1e => Ok(Self::PackageFacts),
             0x44 => Ok(Self::Slot),
             0x45 => Ok(Self::Cover),
             0x70 => Ok(Self::Grant),
             0x7c => Ok(Self::Setting),
+            0xaf => Ok(Self::FactRow),
             _ => Err(RecordDecodeError::UnknownKind { tag }),
         }
     }

@@ -2,15 +2,26 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
-use crate::lists::tests::{FAIL_FIELD_RESERVATION, FULL_LEAF, LEAF, block, child_rows};
+use crate::lists::tests::{
+    FAIL_FIELD_RESERVATION, FAIL_RECORD_RESERVATION, FULL_LEAF, LEAF, block, child_rows,
+};
 
 #[test]
 fn ordered_block_name_reservation_reports_ordered_block_error() {
-    FAIL_FIELD_RESERVATION.set(true);
+    FAIL_FIELD_RESERVATION.set(Some(0));
     assert_eq!(
         OrderedBlock::<Name>::decode(LEAF).unwrap_err(),
         ListDecodeError::OrderedBlockAllocationFailed
     );
+}
+
+#[test]
+fn ordered_block_encode_reports_record_reservation_failure() {
+    let (block, _, _) = OrderedBlock::<Name>::decode(LEAF).unwrap();
+    FAIL_RECORD_RESERVATION.set(true);
+    let encoded = block.encode();
+    FAIL_RECORD_RESERVATION.set(false);
+    assert_eq!(encoded, Err(ListEncodeError::OrderedBlockAllocationFailed));
 }
 
 #[test]

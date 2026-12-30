@@ -3,21 +3,25 @@
 
 //! Neutral ordered blocks and their shared 16-way fill and walk.
 
+use std::cmp::Ordering;
 use std::iter::{Peekable, from_fn};
 use std::vec::IntoIter;
 
 use crate::encoding::record::{
     HEADER_LEN, RecordDecodeError, RecordKind, RecordOperation, TEST_VERSION, open_record_envelope,
-    record_envelope, take_bounded_bytes, write_bytes,
+    take_bounded_bytes, write_bytes,
 };
 use crate::encoding::{Cursor, DecodeError};
 use crate::hash::{GRAIN_ID_BINARY_LEN, GrainId};
 use crate::manifest::name::{NAME_MAX, Name};
+use crate::manifest::node::check_strictly_sorted;
 use crate::sheaf::{push_optional_id, take_id, take_optional_id};
 
 use super::build::{ListBuildError, deliver};
 use super::fetch::{ListReadError, fetch_part};
-use super::{ListDecodeError, ListEncodeError, MAX_HEIGHT, decode_name, take_rows};
+use super::{
+    ListDecodeError, ListEncodeError, MAX_HEIGHT, decode_name, take_rows, write_record_header,
+};
 
 pub(super) const BLOCK_FANOUT: usize = 16;
 const NEUTRAL_SCOPE: u8 = 0x02;
@@ -27,11 +31,18 @@ const BLOCK_HEADER_BYTES: usize = 3 + 2 * COUNT_BYTES;
 const CHILD_BYTES: usize = COUNT_BYTES + GRAIN_ID_BINARY_LEN;
 const NAME_ROW_BYTES: usize = COUNT_BYTES + NAME_MAX;
 
-/// Wire fields of the two neutral leaf row types.
+/// Wire fields of a neutral leaf row.
 pub(crate) trait OrderedRow: Sized {
     const SELECTOR: u8;
     const MIN_BYTES: usize;
     const MAX_BYTES: usize;
+
+    /// Encodes a row outside a block.
+    fn encode(&self) -> Result<Vec<u8>, ListEncodeError> {
+        let mut bytes = Vec::new();
+        self.write(&mut bytes)?;
+        Ok(bytes)
+    }
 
     /// Counts the row bytes apart from the block's length prefix.
     fn encoded_len(&self) -> usize;
@@ -125,16 +136,13 @@ impl<T: OrderedRow> OrderedBlock<T> {
                 count * CHILD_BYTES
             }
         };
-        let body_len = BLOCK_HEADER_BYTES + row_bytes;
-        let header = record_envelope(
+        let mut bytes = Vec::new();
+        write_record_header(
+            &mut bytes,
             RecordKind::OrderedBlock,
-            TEST_VERSION,
-            body_len as u64,
+            HEADER_LEN + BLOCK_HEADER_BYTES + row_bytes,
             block_cap::<T>(height),
-        )
-        .map_err(ListEncodeError::Record)?;
-        let mut bytes = Vec::with_capacity(HEADER_LEN + body_len);
-        bytes.extend_from_slice(&header);
+        )?;
         bytes.extend_from_slice(&[NEUTRAL_SCOPE, T::SELECTOR, height]);
         bytes.extend_from_slice(&total.to_be_bytes());
         bytes.extend_from_slice(&(count as u64).to_be_bytes());
@@ -250,6 +258,21 @@ pub(super) struct OrderedList {
 }
 
 impl OrderedList {
+    /// Encodes the descriptor without a record envelope.
+    pub(super) fn encode(self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(self.encoded_len());
+        self.write(&mut bytes);
+        bytes
+    }
+
+    /// Decodes the complete descriptor without a record envelope.
+    pub(super) fn decode(bytes: &[u8]) -> Result<Self, ListDecodeError> {
+        let mut cursor = Cursor::new(bytes);
+        let list = Self::take(&mut cursor)?;
+        cursor.finish()?;
+        Ok(list)
+    }
+
     /// Counts the descriptor bytes without a record envelope.
     pub(super) const fn encoded_len(self) -> usize {
         COUNT_BYTES
@@ -341,6 +364,46 @@ impl OrderedList {
     }
 }
 
+/// Collects inputs with fallible reservation, sorts by key and refuses duplicates.
+pub(super) fn sort_rows<T, K: Ord>(
+    rows: impl IntoIterator<Item = T>,
+    key: impl Fn(&T) -> &K,
+    duplicate: ListEncodeError,
+) -> Result<Vec<T>, ListEncodeError> {
+    let input = rows.into_iter();
+    // The lower bound permits early refusal without trusting it for allocation.
+    if (isize::MAX as usize)
+        .checked_div(size_of::<T>())
+        .is_some_and(|max| input.size_hint().0 > max)
+    {
+        return Err(ListEncodeError::OrderedBlockAllocationFailed);
+    }
+    let mut rows = Vec::new();
+    for row in input {
+        rows.try_reserve(1)
+            .map_err(|_| ListEncodeError::OrderedBlockAllocationFailed)?;
+        rows.push(row);
+    }
+    rows.sort_unstable_by(|left, right| key(left).cmp(key(right)));
+    if !check_strictly_sorted(&rows, key) {
+        return Err(duplicate);
+    }
+    Ok(rows)
+}
+
+/// Requires a strictly increasing pair, preserving the caller's two error cases.
+pub(super) fn check_order(
+    order: Ordering,
+    duplicate: ListDecodeError,
+    inversion: ListDecodeError,
+) -> Result<(), ListDecodeError> {
+    match order {
+        Ordering::Less => Ok(()),
+        Ordering::Equal => Err(duplicate),
+        Ordering::Greater => Err(inversion),
+    }
+}
+
 /// Fills a subtree, optionally continuing after a full first child.
 /// Builds each leaf's rows before delivering that leaf.
 fn build_block<T, E, I, S>(
@@ -356,18 +419,23 @@ where
     S: FnMut(GrainId, &[u8]) -> Result<(), E>,
 {
     let block = if let Some(child_height) = height.checked_sub(1) {
-        let mut children = Vec::with_capacity(BLOCK_FANOUT);
+        let mut children = Vec::new();
+        children
+            .try_reserve_exact(BLOCK_FANOUT)
+            .map_err(|_| ListEncodeError::OrderedBlockAllocationFailed)?;
         children.extend(first);
         while children.len() < BLOCK_FANOUT && rows.peek().is_some() {
             children.push(build_block(child_height, None, rows, build_row, sink)?);
         }
         OrderedBlock::Inner { height, children }
     } else {
-        let rows = rows
-            .take(BLOCK_FANOUT)
-            .map(|row| build_row(row, sink))
-            .collect::<Result<_, _>>()?;
-        OrderedBlock::Leaf(rows)
+        let mut leaf = Vec::new();
+        leaf.try_reserve_exact(BLOCK_FANOUT)
+            .map_err(|_| ListEncodeError::OrderedBlockAllocationFailed)?;
+        for row in rows.take(BLOCK_FANOUT) {
+            leaf.push(build_row(row, sink)?);
+        }
+        OrderedBlock::Leaf(leaf)
     };
     let (bytes, component_count) = block.encode()?;
     let id = deliver(&bytes, block_cap::<T>(height), sink)?;

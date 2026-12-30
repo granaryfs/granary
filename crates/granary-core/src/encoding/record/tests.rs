@@ -90,7 +90,8 @@ fn dispatch_refuses_other_kinds_versions_and_flags() {
         let actual = open_record_envelope(&changed, RecordKind::VolumeRules, 3, 1, 30);
         match byte {
             0x11 => assert!(actual.is_ok()),
-            0x0b | 0x0c | 0x0f | 0x10 | 0x15 | 0x1a | 0x44 | 0x45 | 0x70 | 0x7c => {
+            0x0b | 0x0c | 0x0f | 0x10 | 0x15 | 0x1a | 0x1d | 0x1e | 0x44 | 0x45 | 0x70 | 0x7c
+            | 0xaf => {
                 assert_eq!(
                     actual.unwrap_err(),
                     RecordDecodeError::UnexpectedKind { tag: byte }

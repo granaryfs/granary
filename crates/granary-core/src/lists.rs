@@ -5,6 +5,7 @@
 
 pub mod build;
 mod cut;
+pub mod dependency;
 mod fetch;
 pub mod file;
 pub mod folder;
@@ -19,7 +20,10 @@ mod tests;
 
 use std::{collections::TryReserveError, fmt};
 
-use crate::encoding::record::RecordDecodeError;
+use crate::encoding::record::{
+    HEADER_LEN, RecordDecodeError, RecordKind, RecordOperation, TEST_VERSION, open_record_envelope,
+    record_envelope,
+};
 use crate::encoding::{Cursor, DecodeError};
 use crate::manifest::{Name, NameError, SymlinkTargetError};
 
@@ -48,6 +52,9 @@ pub enum ListEncodeError {
     OrderedBlockAllocationFailed,
     PathCountOverflow,
     DuplicateRulePath,
+    DuplicateFactKey,
+    DuplicateDependency,
+    InvalidField(DecodeError),
     VolumeRules(DecodeError),
 }
 
@@ -71,12 +78,15 @@ impl fmt::Display for ListEncodeError {
             Self::FolderChildTotals => "invalid folder child totals",
             Self::FolderTotalsOverflow => "folder totals overflow",
             Self::FolderAllocationFailed => "could not reserve space for folder part bytes",
-            Self::OrderedBlockAllocationFailed => "could not reserve space for ordered block rows",
+            Self::OrderedBlockAllocationFailed => "could not reserve space for list data",
             Self::UnknownFolderTotals { tag } => {
                 return write!(f, "unknown folder totals for extension 0x{tag:02x}");
             }
             Self::PathCountOverflow => "path component count overflow",
             Self::DuplicateRulePath => "duplicate rule path",
+            Self::DuplicateFactKey => "duplicate fact key",
+            Self::DuplicateDependency => "duplicate dependency path pair",
+            Self::InvalidField(error) => return error.fmt(f),
         })
     }
 }
@@ -86,6 +96,7 @@ impl std::error::Error for ListEncodeError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Record(error) => Some(error),
+            Self::InvalidField(error) => Some(error),
             Self::Folder(error) | Self::OrderedBlock(error) | Self::VolumeRules(error) => {
                 Some(error)
             }
@@ -194,11 +205,7 @@ fn copy_bytes(source: &[u8]) -> Result<Vec<u8>, TryReserveError> {
     let mut bytes = Vec::new();
     let capacity = source.len();
     #[cfg(test)]
-    let capacity = if tests::FAIL_FIELD_RESERVATION.replace(false) {
-        usize::MAX
-    } else {
-        capacity
-    };
+    let capacity = tests::field_reservation_capacity(capacity);
     bytes.try_reserve_exact(capacity)?;
     bytes.extend_from_slice(source);
     #[cfg(test)]
@@ -209,4 +216,45 @@ fn copy_bytes(source: &[u8]) -> Result<Vec<u8>, TryReserveError> {
 /// Copies and validates a bounded name field, using the caller's reservation error.
 fn decode_name(bytes: &[u8], allocation_error: ListDecodeError) -> Result<Name, ListDecodeError> {
     Name::new(copy_bytes(bytes).map_err(|_| allocation_error)?).map_err(ListDecodeError::Name)
+}
+
+/// Reads an unsigned neutral record and requires exact exhaustion of its body.
+fn decode_record<T>(
+    bytes: &[u8],
+    kind: RecordKind,
+    cap: usize,
+    take: impl FnOnce(&mut Cursor<'_>) -> Result<T, ListDecodeError>,
+) -> Result<T, ListDecodeError> {
+    let envelope =
+        open_record_envelope(bytes, kind, TEST_VERSION, RecordOperation::Read as u8, cap)
+            .map_err(ListDecodeError::Record)?;
+    let mut cursor = Cursor::new(envelope.body());
+    let record = take(&mut cursor)?;
+    cursor.finish()?;
+    Ok(record)
+}
+
+/// Appends the record header after reserving space for the full bounded record.
+fn write_record_header(
+    bytes: &mut Vec<u8>,
+    kind: RecordKind,
+    len: usize,
+    cap: usize,
+) -> Result<(), ListEncodeError> {
+    let body_len = len
+        .checked_sub(HEADER_LEN)
+        .ok_or(ListEncodeError::Record(RecordDecodeError::LengthOverflow))?;
+    let header = record_envelope(kind, TEST_VERSION, body_len as u64, cap)
+        .map_err(ListEncodeError::Record)?;
+    #[cfg(test)]
+    let len = if tests::FAIL_RECORD_RESERVATION.replace(false) {
+        usize::MAX
+    } else {
+        len
+    };
+    bytes
+        .try_reserve_exact(len)
+        .map_err(|_| ListEncodeError::OrderedBlockAllocationFailed)?;
+    bytes.extend_from_slice(&header);
+    Ok(())
 }

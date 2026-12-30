@@ -14,22 +14,16 @@
 //! has an empty list and a clear flag. A rules volume has a nonempty list.
 //! Rules occupy complete records within neutral ordered blocks (15).
 
-use std::cmp::Ordering;
-
-use crate::encoding::record::{
-    HEADER_LEN, RecordKind, RecordOperation, TEST_VERSION, open_record_envelope, record_envelope,
-    take_bounded_bytes,
-};
+use crate::encoding::record::{HEADER_LEN, RecordKind, take_bounded_bytes};
 use crate::encoding::{Cursor, DecodeError};
 use crate::hash::GrainId;
 use crate::manifest::Name;
-use crate::manifest::node::check_strictly_sorted;
 
 use super::build::ListBuildError;
 use super::fetch::ListReadError;
-use super::ordered::{OrderedList, OrderedRow};
+use super::ordered::{OrderedList, OrderedRow, check_order, sort_rows};
 use super::path::TreePath;
-use super::{ListDecodeError, ListEncodeError};
+use super::{ListDecodeError, ListEncodeError, decode_record, write_record_header};
 
 const VOLUME_RULES_CAP: usize = 63;
 
@@ -54,11 +48,9 @@ impl RuleRow {
     /// Encodes the complete neutral rule row.
     ///
     /// # Errors
-    /// Returns a framing error if the row cannot be encoded.
+    /// Returns a framing or allocation failure.
     pub fn encode(self) -> Result<Vec<u8>, ListEncodeError> {
-        let mut bytes = Vec::with_capacity(self.encoded_len());
-        self.write(&mut bytes)?;
-        Ok(bytes)
+        OrderedRow::encode(&self)
     }
 
     /// Decodes the row and its path descriptor.
@@ -66,25 +58,17 @@ impl RuleRow {
     /// # Errors
     /// Refuses malformed records and unknown rule numbers.
     pub fn decode(bytes: &[u8]) -> Result<Self, ListDecodeError> {
-        let envelope = open_record_envelope(
-            bytes,
-            RecordKind::RuleRow,
-            TEST_VERSION,
-            RecordOperation::Read as u8,
-            Self::MAX_BYTES,
-        )
-        .map_err(ListDecodeError::Record)?;
-        let mut cursor = Cursor::new(envelope.body());
-        let path = TreePath::take(&mut cursor)?;
-        let kind = match cursor.u8()? {
-            1 => RuleKind::GrowingFolder,
-            2 => RuleKind::FixedMember,
-            3 => RuleKind::MovingLink,
-            4 => RuleKind::SafeRemovalFolder,
-            tag => return Err(ListDecodeError::UnknownRule { tag }),
-        };
-        cursor.finish()?;
-        Ok(Self { path, kind })
+        decode_record(bytes, RecordKind::RuleRow, Self::MAX_BYTES, |cursor| {
+            let path = TreePath::take(cursor)?;
+            let kind = match cursor.u8()? {
+                1 => RuleKind::GrowingFolder,
+                2 => RuleKind::FixedMember,
+                3 => RuleKind::MovingLink,
+                4 => RuleKind::SafeRemovalFolder,
+                tag => return Err(ListDecodeError::UnknownRule { tag }),
+            };
+            Ok(Self { path, kind })
+        })
     }
 }
 
@@ -100,14 +84,12 @@ impl OrderedRow for RuleRow {
     /// Writes one complete framed rule row.
     fn write(&self, bytes: &mut Vec<u8>) -> Result<(), ListEncodeError> {
         let path = self.path.to_ordered_list();
-        let header = record_envelope(
+        write_record_header(
+            bytes,
             RecordKind::RuleRow,
-            TEST_VERSION,
-            (path.encoded_len() + 1) as u64,
+            self.encoded_len(),
             Self::MAX_BYTES,
-        )
-        .map_err(ListEncodeError::Record)?;
-        bytes.extend_from_slice(&header);
+        )?;
         path.write(bytes);
         bytes.push(self.kind as u8);
         Ok(())
@@ -148,24 +130,12 @@ impl VolumeRules {
         prohibit_fixed_name_reassignment: bool,
         sink: impl FnMut(GrainId, &[u8]) -> Result<(), E>,
     ) -> Result<Self, ListBuildError<E>> {
-        let input = declarations.into_iter();
-        // Use the lower bound only to reject a count that cannot fit in a Vec.
-        let max_declarations = isize::MAX as usize / size_of::<(Vec<Name>, RuleKind)>();
-        if input.size_hint().0 > max_declarations {
-            return Err(ListEncodeError::OrderedBlockAllocationFailed.into());
-        }
-        let mut declarations = Vec::new();
-        for declaration in input {
-            declarations
-                .try_reserve(1)
-                .map_err(|_| ListEncodeError::OrderedBlockAllocationFailed)?;
-            declarations.push(declaration);
-        }
         // Vec<Name> uses the same component ordering as TreePath::compare.
-        declarations.sort_unstable_by(|left, right| left.0.cmp(&right.0));
-        if !check_strictly_sorted(&declarations, |row| &row.0) {
-            return Err(ListEncodeError::DuplicateRulePath.into());
-        }
+        let declarations = sort_rows(
+            declarations,
+            |row| &row.0,
+            ListEncodeError::DuplicateRulePath,
+        )?;
         if declarations.is_empty() && prohibit_fixed_name_reassignment {
             return Err(ListEncodeError::VolumeRules(DecodeError::Invalid {
                 what: "volume rules mode, list or reassignment flag",
@@ -195,18 +165,15 @@ impl VolumeRules {
     /// Encodes the complete neutral volume rules descriptor.
     ///
     /// # Errors
-    /// Returns a framing error if the descriptor cannot be encoded.
+    /// Returns a framing or allocation failure.
     pub fn encode(self) -> Result<Vec<u8>, ListEncodeError> {
-        let body_len = self.list.encoded_len() + 2;
-        let header = record_envelope(
+        let mut bytes = Vec::new();
+        write_record_header(
+            &mut bytes,
             RecordKind::VolumeRules,
-            TEST_VERSION,
-            body_len as u64,
+            HEADER_LEN + self.list.encoded_len() + 2,
             VOLUME_RULES_CAP,
-        )
-        .map_err(ListEncodeError::Record)?;
-        let mut bytes = Vec::with_capacity(HEADER_LEN + body_len);
-        bytes.extend_from_slice(&header);
+        )?;
         bytes.push(u8::from(self.list.root.is_some()));
         self.list.write(&mut bytes);
         bytes.push(u8::from(self.prohibit_fixed_name_reassignment));
@@ -218,31 +185,23 @@ impl VolumeRules {
     /// # Errors
     /// Refuses malformed records or a mode that disagrees with the list or flag.
     pub fn decode(bytes: &[u8]) -> Result<Self, ListDecodeError> {
-        let envelope = open_record_envelope(
-            bytes,
-            RecordKind::VolumeRules,
-            TEST_VERSION,
-            RecordOperation::Read as u8,
-            VOLUME_RULES_CAP,
-        )
-        .map_err(ListDecodeError::Record)?;
-        let mut cursor = Cursor::new(envelope.body());
-        let mode = cursor.u8()?;
-        let list = OrderedList::take(&mut cursor)?;
-        let flag = cursor.u8()?;
-        if !matches!(
-            (mode, list.root.is_some(), flag),
-            (0, false, 0) | (1, true, 0 | 1)
-        ) {
-            return Err(DecodeError::Invalid {
-                what: "volume rules mode, list or reassignment flag",
+        decode_record(bytes, RecordKind::VolumeRules, VOLUME_RULES_CAP, |cursor| {
+            let mode = cursor.u8()?;
+            let list = OrderedList::take(cursor)?;
+            let flag = cursor.u8()?;
+            if !matches!(
+                (mode, list.root.is_some(), flag),
+                (0, false, 0) | (1, true, 0 | 1)
+            ) {
+                return Err(DecodeError::Invalid {
+                    what: "volume rules mode, list or reassignment flag",
+                }
+                .into());
             }
-            .into());
-        }
-        cursor.finish()?;
-        Ok(Self {
-            list,
-            prohibit_fixed_name_reassignment: flag == 1,
+            Ok(Self {
+                list,
+                prohibit_fixed_name_reassignment: flag == 1,
+            })
         })
     }
 
@@ -259,20 +218,15 @@ impl VolumeRules {
         let mut previous: Option<TreePath> = None;
         self.list.rows(fetch, move |row: &RuleRow, fetch| {
             if let Some(path) = previous {
-                match path.compare(row.path, &mut *fetch)? {
-                    Ordering::Less => {}
-                    Ordering::Equal => {
-                        return Err(ListReadError::Decode(ListDecodeError::DuplicateRulePath));
-                    }
-                    Ordering::Greater => {
-                        return Err(ListReadError::Decode(ListDecodeError::RulePathOrder));
-                    }
-                }
+                check_order(
+                    path.compare(row.path, &mut *fetch)?,
+                    ListDecodeError::DuplicateRulePath,
+                    ListDecodeError::RulePathOrder,
+                )
+                .map_err(ListReadError::Decode)?;
             }
             // Comparison can stop early. Check the entire path before yielding it.
-            for name in row.path.names(fetch) {
-                name?;
-            }
+            row.path.validate(fetch)?;
             previous = Some(row.path);
             Ok(())
         })
