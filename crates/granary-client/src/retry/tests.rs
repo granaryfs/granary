@@ -68,20 +68,65 @@ fn classify_never_reads_the_display_string_io_case() {
     );
 }
 
-// `hyper_util::client::legacy::Error` has no public constructor, so
-// `is_connect()` (the connection-acquisition U1 case) has nothing
-// to hand-build a test over: the ONLY way to obtain a real one is a
-// real client dialling a closed or dead connection. The unit row
-// `metrics_offered_bytes_count_failed_attempts_on_independent_pooled_facades`
-// in `http_store/tests.rs` is the witness: a dead port makes both an
-// Idempotent and a Never seam offer the body twice, which requires
-// `classify_lib_error`'s `is_connect()` arm to return `Unsent`.
-
 fn empty_request() -> hyper::Request<Empty<Bytes>> {
     hyper::Request::builder()
         .uri("/")
         .body(Empty::new())
         .unwrap_or_else(|error| panic!("request: {error}"))
+}
+
+/// Supplies an error the legacy client classifies as a connect error without opening a socket.
+#[derive(Clone, Copy)]
+struct AlertConnector(rustls::AlertDescription);
+
+impl tower_service::Service<hyper::Uri> for AlertConnector {
+    type Response = TokioIo<tokio::net::TcpStream>;
+    type Error = io::Error;
+    type Future = std::future::Ready<Result<Self::Response, Self::Error>>;
+
+    /// Reports readiness to return the scripted connector error.
+    fn poll_ready(
+        &mut self,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<(), Self::Error>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    /// Returns the alert in the same I/O error kind as Tokio's TLS connector.
+    fn call(&mut self, _uri: hyper::Uri) -> Self::Future {
+        std::future::ready(Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            rustls::Error::AlertReceived(self.0),
+        )))
+    }
+}
+
+#[tokio::test]
+async fn tls_refusals_stop_resends_only_during_startup() {
+    use rustls::AlertDescription::{InternalError, UnknownCA};
+
+    for (alert, startup_decision) in [
+        (UnknownCA, None),
+        (InternalError, Some((RetryClass::Unsent, false))),
+    ] {
+        let client = crate::http_store::pooled_client_builder()
+            .build::<_, Empty<Bytes>>(AlertConnector(alert));
+        let error = client
+            .get("https://example.com/".parse().unwrap())
+            .await
+            .unwrap_err();
+        assert!(error.is_connect(), "{error:?}");
+        assert_eq!(
+            classify_lib_error(&error, RetryPolicy::Idempotent, true),
+            startup_decision,
+            "{alert:?} during startup"
+        );
+        assert_eq!(
+            classify_lib_error(&error, RetryPolicy::Idempotent, false),
+            Some((RetryClass::Unsent, true)),
+            "{alert:?} during ordinary reads"
+        );
+    }
 }
 
 #[tokio::test]

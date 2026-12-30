@@ -39,11 +39,11 @@
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use crate::credential::ClientCredential;
-use crate::retry::{self, RetryClass, RetryJitter, retry_delay_ms};
+use crate::retry::{self, RetryClass, RetryJitter, RetryPolicy, retry_delay_ms};
 use crate::sync::{SyncRuntime as _, TokioSyncRuntime};
 use granary_core::binfmt::BIN_MAX_BYTES;
 use granary_core::binstore::BinStore;
@@ -54,9 +54,7 @@ use granary_core::rootstore::{
     HintRead, HintToken, RefusalKind, RootStore, RootStoreError, SEQ_KEY_DIGITS, filter_above,
     format_hint_body, parse_hint_body,
 };
-use granary_net::pin::{
-    PinSetError, PinnedServerVerifier, SpkiPin, is_pin_rejection, is_tls_error,
-};
+use granary_net::pin::{PinSetError, PinnedServerVerifier, SpkiPin, is_pin_rejection};
 use granary_net::tls::client_tls_config;
 use granary_store::bounds::{META_MAX_BYTES, ROOT_MAX_BYTES};
 use http_body_util::{BodyExt, Full};
@@ -69,33 +67,6 @@ use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::{Builder as ClientBuilder, Client};
 use hyper_util::rt::{TokioExecutor, TokioTimer};
-
-/// Application retry choices, independent of the connector's disabled retries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RetryPolicy {
-    /// No second application attempt unless the first request was returned
-    /// provably unsent.
-    Never,
-    /// Retry only a remote refused stream, whose request was not processed.
-    CreateRoot,
-    /// Retry a refused stream or a classified connection failure once for
-    /// reads and idempotent writes (`put_bin`, `put_meta`, `put_hint`).
-    Idempotent,
-}
-impl RetryPolicy {
-    pub(crate) fn permits(self, class: RetryClass) -> bool {
-        if class == RetryClass::Unsent {
-            return true;
-        }
-        matches!(
-            (self, class),
-            (
-                Self::CreateRoot | Self::Idempotent,
-                RetryClass::StreamRefused
-            ) | (Self::Idempotent, RetryClass::ConnectionFailed)
-        )
-    }
-}
 
 /// The `Granary-Error` field (§8.2). Lowercase because `HeaderName` is,
 /// and the comparison happens on the parsed name rather than on text.
@@ -658,6 +629,8 @@ pub struct HttpStore {
     /// reason its membership test is allowed to be variable-time.
     pins: Vec<SpkiPin>,
     pin_rejected: AtomicBool,
+    /// A strong reference exists only while the refusal policy is active.
+    stop_on_tls_refusal: Weak<()>,
     /// The TLS key identity, retained after the credential enters the connector.
     key_identity: Option<crate::FileIdentity>,
     /// The client's process-wide response-byte counter — `Arc`, because
@@ -883,6 +856,7 @@ impl HttpStore {
             client,
             pins: kept,
             pin_rejected: AtomicBool::new(false),
+            stop_on_tls_refusal: Weak::new(),
             key_identity,
             wire: Arc::new(ResponseByteCounter::new()),
             head: crate::metrics::HeadRequests::default(),
@@ -909,8 +883,8 @@ impl HttpStore {
         pooled_client_builder().build(connector)
     }
 
-    /// Preserve the authenticated connector and shared observations while
-    /// giving another runtime a connection pool of its own.
+    /// Give another runtime its own pool while retaining the authenticated
+    /// connector, shared observations and active TLS refusal policy.
     fn fresh_pool_facade(&self, metrics: Option<crate::ClientMetrics>) -> Self {
         let connector = self.connector.clone();
         let client = Self::build_client(connector.clone());
@@ -920,6 +894,7 @@ impl HttpStore {
             client,
             pins: self.pins.clone(),
             pin_rejected: AtomicBool::new(false),
+            stop_on_tls_refusal: self.stop_on_tls_refusal.clone(),
             key_identity: self.key_identity,
             wire: Arc::clone(&self.wire),
             head: metrics
@@ -928,6 +903,18 @@ impl HttpStore {
             metrics,
             upload_retry: None,
         }
+    }
+
+    /// Runs an operation whose HTTP requests return the first TLS refusal without resending.
+    ///
+    /// The store and facades made from it share this policy for the duration of
+    /// the call. The operation must drive its requests before it returns.
+    /// Ordinary retries resume when the call ends, even on a store retained
+    /// in a returned session. Callers must use a single scope per operation.
+    pub fn with_stop_on_tls_refusal<T>(mut self, run: impl FnOnce(Self) -> T) -> T {
+        let scope = Arc::new(());
+        self.stop_on_tls_refusal = Arc::downgrade(&scope);
+        run(self)
     }
 
     /// Enables bounded retries for rate-limited bin and metadata PUTs. Calls
@@ -1026,12 +1013,12 @@ impl HttpStore {
         Target::volume(&self.base, volume, tail)
     }
 
-    /// Issue a request under an explicit retry policy. Every policy may resend
-    /// once when the HTTP stack returns the request provably unsent. Other
-    /// policies retry AT MOST ONCE for two failure classes:
-    /// a remote `REFUSED_STREAM` reset on any seam, or, except on `put_root`,
-    /// a connection failure from the closed list: an I/O failure in the
-    /// source chain or remote GOAWAY. Other failures are not retried here.
+    /// Issue a request under an explicit retry policy. Each seam may resend
+    /// once when the HTTP stack returns the request provably unsent, unless
+    /// the store is stopping at a TLS refusal. `CreateRoot` and `Idempotent`
+    /// also permit one resend after a remote `REFUSED_STREAM` reset.
+    /// `Idempotent` also permits a resend after an I/O failure in the source
+    /// chain or a remote GOAWAY. Other failures are not retried here.
     /// NO self-timeout of its own: the per-call deadline wraps the whole
     /// seam call one level up, in each [`RootStore`]/[`BinStore`] method —
     /// both attempts this function may make, plus the caller's own
@@ -1095,25 +1082,23 @@ impl HttpStore {
         match self.request_attempt(first_req, None).await {
             Ok(resp) => Ok(resp),
             Err(first_err) => {
-                let class = retry::classify_lib_error(&first_err);
-                let should_retry = policy.permits(class);
-                if !should_retry {
+                let Some((class, prior_tls_error)) = retry::classify_lib_error(
+                    &first_err,
+                    policy,
+                    self.stop_on_tls_refusal.strong_count() != 0,
+                ) else {
                     return Err(self.transport_failure(&first_err, false));
-                }
+                };
                 // Retain the seam and retry class; provider error chains stay local.
                 let retry = crate::observe::OperatorDiagnostic::seam_attempt_failed_retrying_once(
                     crate::observe::HttpSeam::from_adapter(seam),
                     match class {
-                        crate::retry::RetryClass::Unsent => crate::observe::WireRetryClass::Unsent,
-                        crate::retry::RetryClass::StreamRefused => {
-                            crate::observe::WireRetryClass::StreamRefused
-                        }
-                        crate::retry::RetryClass::ConnectionFailed => {
+                        RetryClass::Unsent => crate::observe::WireRetryClass::Unsent,
+                        RetryClass::StreamRefused => crate::observe::WireRetryClass::StreamRefused,
+                        RetryClass::ConnectionFailed => {
                             crate::observe::WireRetryClass::ConnectionFailed
                         }
-                        crate::retry::RetryClass::NotRetryable => {
-                            crate::observe::WireRetryClass::NotRetryable
-                        }
+                        RetryClass::NotRetryable => crate::observe::WireRetryClass::NotRetryable,
                     },
                     if is_pin_rejection(&first_err) {
                         crate::FailureClass::Refused
@@ -1123,12 +1108,10 @@ impl HttpStore {
                 );
                 match self.request_attempt(retry_req, Some(retry)).await {
                     Ok(mut response) => {
-                        response.body_mut().prior_tls_error = is_tls_error(&first_err);
+                        response.body_mut().prior_tls_error = prior_tls_error;
                         Ok(response)
                     }
-                    Err(second_err) => {
-                        Err(self.transport_failure(&second_err, is_tls_error(&first_err)))
-                    }
+                    Err(second_err) => Err(self.transport_failure(&second_err, prior_tls_error)),
                 }
             }
         }
@@ -1144,9 +1127,9 @@ impl HttpStore {
     /// Preserves a connect or send failure's evidence and renders the last attempt.
     ///
     /// The typed pin check appends the configured pin values to a final
-    /// pin refusal. A refusal on the first attempt only constrains how a
-    /// failed resend is classified. The last attempt's bounded error chain
-    /// still supplies the diagnostic.
+    /// pin refusal. When a resend retains evidence of an earlier TLS error,
+    /// that evidence constrains classification. The last attempt's bounded
+    /// error chain supplies the diagnostic.
     fn transport_failure(
         &self,
         error: &(dyn std::error::Error + 'static),

@@ -57,7 +57,7 @@ impl Service<Name> for NameResolver {
     }
 }
 
-/// A Hyper body failure with any trust evidence from the preceding attempt.
+/// A Hyper body failure with any retained TLS evidence from the preceding attempt.
 #[derive(Debug)]
 pub(crate) struct ResponseBodyError {
     pub(super) source: hyper::Error,
@@ -82,8 +82,8 @@ pub(super) fn store_failure(
     message: String,
     prior_tls_error: bool,
 ) -> RootStoreError {
-    // After a TLS refusal, the last failure supplies the diagnostic for an
-    // unclassified Backend.
+    // A TLS error or retained TLS evidence keeps the outcome in Backend,
+    // with the last failure's diagnostic.
     if prior_tls_error
         || error
             .downcast_ref::<ResponseBodyError>()

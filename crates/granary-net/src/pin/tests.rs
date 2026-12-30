@@ -12,8 +12,42 @@
 //! of the parent file while it keeps its path and declares
 //! `#[cfg(test)] mod tests;` — the sibling-directory form.
 
-use super::{CHAIN_MAX, is_pin_rejection};
-use rustls::{CertificateError, Error};
+use super::{CHAIN_MAX, is_pin_rejection, is_tls_refusal};
+use rustls::{AlertDescription, CertificateError, Error};
+
+#[test]
+fn tls_refusal_distinguishes_rejections_from_interrupted_handshakes() {
+    for (error, refused) in [
+        (
+            Error::InvalidCertificate(CertificateError::ApplicationVerificationFailure),
+            true,
+        ),
+        (
+            Error::InvalidCertificate(CertificateError::UnknownIssuer),
+            true,
+        ),
+        (Error::AlertReceived(AlertDescription::UnknownCA), true),
+        (
+            Error::AlertReceived(AlertDescription::ProtocolVersion),
+            true,
+        ),
+        (Error::AlertReceived(AlertDescription::InternalError), false),
+        (Error::AlertReceived(AlertDescription::CloseNotify), false),
+    ] {
+        assert_eq!(
+            is_tls_refusal(&wrapped(error.clone(), 2)),
+            refused,
+            "{error:?}"
+        );
+    }
+    for kind in [
+        std::io::ErrorKind::ConnectionReset,
+        std::io::ErrorKind::UnexpectedEof,
+        std::io::ErrorKind::TimedOut,
+    ] {
+        assert!(!is_tls_refusal(&std::io::Error::from(kind)), "{kind:?}");
+    }
+}
 
 /// Wrap `error` in `depth` nested [`std::io::Error`] layers — the
 /// shape `tokio-rustls`/`hyper-rustls` actually produce, measured at

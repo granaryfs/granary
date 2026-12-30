@@ -246,6 +246,59 @@ pub fn is_tls_error(error: &(dyn std::error::Error + 'static)) -> bool {
     matches_tls_error(error, |_| true)
 }
 
+/// Checks for a definite TLS trust or protocol refusal in the error chain.
+#[must_use]
+pub fn is_tls_refusal(error: &(dyn std::error::Error + 'static)) -> bool {
+    use rustls::AlertDescription as Alert;
+
+    matches_tls_error(error, |tls| {
+        matches!(
+            tls,
+            Error::InvalidCertificate(_)
+                | Error::NoCertificatesPresented
+                | Error::UnsupportedNameType
+                | Error::PeerIncompatible(_)
+                | Error::PeerMisbehaved(_)
+                | Error::InvalidMessage(_)
+                | Error::InappropriateMessage { .. }
+                | Error::InappropriateHandshakeMessage { .. }
+                | Error::DecryptError
+                | Error::PeerSentOversizedRecord
+                | Error::NoApplicationProtocol
+                | Error::AlertReceived(
+                    Alert::UnexpectedMessage
+                        | Alert::BadRecordMac
+                        | Alert::RecordOverflow
+                        | Alert::HandshakeFailure
+                        | Alert::NoCertificate
+                        | Alert::BadCertificate
+                        | Alert::UnsupportedCertificate
+                        | Alert::CertificateRevoked
+                        | Alert::CertificateExpired
+                        | Alert::CertificateUnknown
+                        | Alert::IllegalParameter
+                        | Alert::UnknownCA
+                        | Alert::AccessDenied
+                        | Alert::DecodeError
+                        | Alert::DecryptError
+                        | Alert::ProtocolVersion
+                        | Alert::InsufficientSecurity
+                        | Alert::InappropriateFallback
+                        | Alert::MissingExtension
+                        | Alert::UnsupportedExtension
+                        | Alert::CertificateUnobtainable
+                        | Alert::UnrecognisedName
+                        | Alert::BadCertificateStatusResponse
+                        | Alert::BadCertificateHashValue
+                        | Alert::UnknownPSKIdentity
+                        | Alert::CertificateRequired
+                        | Alert::NoApplicationProtocol
+                        | Alert::EncryptedClientHelloRequired
+                )
+        )
+    })
+}
+
 /// Checks whether a rustls error in the bounded chain matches the predicate.
 fn matches_tls_error(
     error: &(dyn std::error::Error + 'static),

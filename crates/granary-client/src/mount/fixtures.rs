@@ -136,7 +136,11 @@ pub fn mount_gran_argv(
 /// Plaintext of the touching file grains in publication order.
 pub const PAIR_BYTES: [&[u8]; 2] = [b"first frame", b"second frame"];
 
-fn mount_publication(
+/// Build the signed mount fixture and return its store and touching pair.
+///
+/// # Panics
+/// Panics if the publication cannot be created.
+pub fn mount_publication(
     runtime: &tokio::runtime::Runtime,
     key: &SigningKey,
 ) -> (Arc<GranaryStore<InMemory>>, [GrainSlice; 2]) {

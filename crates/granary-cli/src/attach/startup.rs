@@ -19,10 +19,6 @@ fn wait_reason(error: &MountError) -> Option<&'static str> {
     let MountError::Resolve(ResolveError::Remote(error)) = error else {
         return None;
     };
-    // After a TLS or pin refusal, a status on a trusted resend is the
-    // latest answer. A cut resend still surfaces the refusal as Backend.
-    // A deadline on the resend surfaces as Elapsed and permits another
-    // attempt, which can then end on the refusal.
     Some(match error {
         RootStoreError::Transport { cause, .. } => match cause {
             TransportCause::NameLookup => "name lookup failed",
