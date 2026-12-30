@@ -84,10 +84,10 @@ fn tail_discarded(trace: &Trace) -> bool {
         .any(|v| matches!(v, Verdict::Log { tail, .. } if *tail > 0))
 }
 
-/// A host crash between a truncation and its sync: the sync step is the
-/// one the crash refused.
+/// A process crash between a truncation and its sync: the sync step is
+/// the one the crash refused.
 fn crash_between_truncate_and_sync(trace: &Trace) -> bool {
-    let steps = scenario::log_steps(trace);
+    let steps = scenario::log_steps(trace, 0);
     steps.windows(2).any(|pair| {
         matches!(
             pair,

@@ -5,18 +5,9 @@
 //! `RootStore`, `BinStore` and `GrainSource` over `BTreeMap`s, plus the
 //! fault schedule the scenarios inject through it.
 //!
-//! Out-of-line: `granary-sim`'s non-test artifact has its
-//! own `tests/` directory
-//! (`crates/granary-sim/tests/replay_across_processes.rs`,
-//! `scenarios.rs`) and its own `[[bin]]`
-//! (`src/bin/sim-replay.rs`) — either alone is enough. What
-//! does NOT apply: nothing in the workspace depends on
-//! `granary-sim`; `granary-sim` depends on `granary-client`,
-//! not the reverse. So the module's own tests move out of
-//! the parent file while it keeps its path and declares
-//! `#[cfg(test)] mod tests;` — the sibling-directory form.
-
 #![cfg(test)]
+
+mod state_loss;
 
 use super::*;
 use crate::sched::{Scheduler, Task};
@@ -852,47 +843,8 @@ fn failed_put_root_arms_probe_before_recording() {
     });
 }
 
-#[test]
-fn crash_at_refuses_that_operation_and_every_one_after_it() {
-    let sim = Sim::new();
-    let grain = sim.put_grain(b"a local object".to_vec());
-    let (digest, bin) = a_bin();
-    let store = sim.node(0, Faults::just(Fault::CrashAt(1)));
-
-    assert_eq!(pends_once(store.put_bin(&digest, bin.clone())), Ok(true));
-    assert!(!store.crashed());
-    assert!(pends_once(store.put_root(VOL, 1, b"r".to_vec())).is_err());
-    assert!(store.crashed(), "the crash point poisons the node");
-    assert!(
-        pends_once(store.write_hint(VOL, 1)).is_err(),
-        "everything after the crash point is refused too"
-    );
-    assert!(
-        store.get(&grain).is_err(),
-        "a dead node does not read its local store either"
-    );
-
-    let reader = sim.node(1, Faults::none());
-    assert_eq!(pends_once(reader.get_root(VOL, 1)), Ok(None));
-    assert!(
-        matches!(
-            pends_once(reader.read_hint(VOL, None)),
-            Ok(HintRead::Missing)
-        ),
-        "the hint write was after the crash point"
-    );
-    assert_eq!(
-        pends_once(reader.get_bin_range(&digest, 0, 100)),
-        Ok(bin),
-        "what landed BEFORE the crash point survives it"
-    );
-}
-
-/// [`Fault::FailFrom`]: ordinary before the threshold, refused at and
-/// past it — the "the transport just went down and stays down" shape,
-/// distinct from [`Fault::CrashAt`] in that the node itself is never
-/// poisoned (`crashed()` stays `false`): this models a remote that
-/// stopped answering, not a local process that died.
+/// [`Fault::FailFrom`] refuses operations at and past the threshold
+/// while the handle stays live.
 #[test]
 fn fail_from_refuses_every_operation_at_or_past_the_index_without_crashing() {
     let sim = Sim::new();
@@ -1975,7 +1927,7 @@ fn delivery_repeated_request_survives_crash() {
     );
     let trace = sim.trace();
     assert_eq!(writer.store_ops(), 2);
-    assert_eq!(crate::scenario::handoffs(&trace), 2);
+    assert_eq!(crate::scenario::handoffs(&trace), 1);
     let [original, crash, oracle_read, copy, read] = trace.entries() else {
         panic!("expected a write, crash, oracle read, release and reader call: {trace}");
     };
@@ -2571,7 +2523,7 @@ fn counts_past_the_plan_repeat_no_single_fault() {
     assert_eq!(pends_once(failing.get_named(NAMED)), Err(injected()));
 }
 
-/// A global index comes before a named occurrence, and that before a standing refusal.
+/// An exact index comes before a named occurrence, and that before a standing refusal.
 #[test]
 fn competing_faults_apply_in_the_documented_order() {
     let sim = Sim::new();

@@ -3,9 +3,10 @@
 
 //! The simulator's crash-consistency `DecisionLog`
 //! ([`granary_core::decisionlog::DecisionLog`]): a filesystem of inodes
-//! and names over the sim's shared world (the `disk` submodule), driven one step at
-//! a time, with the two ends of a run, the injected faults, and the
-//! ordering checks that hold a caller to the log's durability rules.
+//! and names on a simulated node's local disk (the `disk` submodule),
+//! driven one step at a time, with the two ends of a run, the injected
+//! faults, and the ordering checks that hold a caller to the log's
+//! durability rules.
 //!
 //!
 //! # Every internal step is its own operation
@@ -39,9 +40,11 @@
 //! and no temporary is left behind. That `AlreadyExists` comes after
 //! the call began, so it fences like any other such error (below).
 //!
-//! **One live handle per world** ([`Sim::decision_log`]): a handle's
-//! process state describes the world's one filesystem, and a second
-//! live handle is refused rather than left to disagree with it.
+//! **One live handle per node** ([`Sim::decision_log`]): each node has
+//! its own local disk, and a handle's process state describes that
+//! node's filesystem alone. A second live handle on the same node is
+//! refused rather than left to disagree with it, while distinct nodes
+//! may hold live handles at the same time.
 //!
 //! # The two ends of a run
 //!
@@ -54,8 +57,9 @@
 //! barrier's progress is per process — and both end the old one: a call
 //! still suspended mid-sequence dies at its next step and applies
 //! nothing more. What a failed sync covered stays unsynced through a
-//! restart, and so does the fence: only a host crash clears either
-//! (the `disk` submodule's docs).
+//! restart, and the disk keeps its fence. A host crash clears the disk's
+//! sync-failure marks and fence. Disk loss discards both with the old disk.
+//! A surviving process keeps its fence (the `disk` submodule's docs).
 //!
 //! # The ordering checks
 //!
@@ -106,8 +110,10 @@
 //!   and neither does a marker write whose temporary's exclusive
 //!   create finds the name already taken (spec §6.2: nothing was
 //!   written and the marker is unchanged). A failed marker write
-//!   otherwise fences like any other failed sync (spec §6.2): only a
-//!   host crash clears it.
+//!   otherwise fences like any other failed sync (spec §6.2). A host
+//!   crash clears the disk fence and starts a new process. Disk loss
+//!   discards the disk fence. A surviving process keeps its own fence,
+//!   and a new process on the replacement disk starts unfenced.
 //! - **A second mutating call on one log while one is in flight**
 //!   ([`LogViolation::ConcurrentCall`]); the marker counts as one log.
 //!   Claims belong to their process: a restart or a host crash releases
@@ -155,7 +161,7 @@ use granary_core::root::VolumeName;
 use granary_core::runmarker::EncodedMarker;
 use granary_core::testkit::DecisionLogFixture;
 
-use crate::fakes::{Sim, World, lock};
+use crate::fakes::{NodeDisk, Sim, World, lock};
 use crate::rng::Rng;
 use crate::sched::yield_once;
 use crate::trace::{
@@ -172,7 +178,8 @@ pub enum LogFault {
     /// The process dies at this step: it applies nothing, and neither
     /// does anything the process attempts until the next
     /// [`SimDecisionLog::restart_process`] or
-    /// [`SimDecisionLog::crash_host`].
+    /// [`SimDecisionLog::crash_host`], or a fixture's reset. The store handles and the memory of
+    /// the node stay ([`Sim::kill_process`] ends those).
     CrashAt(u32),
     /// The sync at this step returns [`LogIoError::SyncFailed`], and the
     /// bytes it covered stay unsynced. On a step that is not a sync it
@@ -362,6 +369,9 @@ pub enum Mutation {
 struct Process {
     crashed: bool,
     fenced: bool,
+    /// Which incarnation of the node's local disk this barrier timeline describes.
+    /// [`Process::sync_disk`] updates it when a live process starts a mutating call.
+    disk_generation: u64,
     /// The position of this process's latest successful step, from 1.
     clock: u64,
     mkdir_at: Option<u64>,
@@ -380,6 +390,21 @@ struct Process {
 }
 
 impl Process {
+    /// Clear on-disk barrier progress when the node's local disk has been
+    /// replaced, keeping this process's crash and fence state.
+    fn sync_disk(&mut self, disk_generation: u64) {
+        if self.disk_generation != disk_generation {
+            self.disk_generation = disk_generation;
+            self.mkdir_at = None;
+            self.marker_renamed = None;
+            self.marker_created_at = None;
+            self.dir_synced.clear();
+            self.file_synced.clear();
+            self.linked.clear();
+            self.completed.clear();
+        }
+    }
+
     fn dir_synced_after(&self, dir: &LogPath, after: u64) -> bool {
         self.dir_synced.get(dir).is_some_and(|&at| at > after)
     }
@@ -557,12 +582,13 @@ fn envelope_of(bytes: &[u8], volume: &VolumeName) -> Option<(Epoch, bool)> {
 
 // ----------------------------------------------------------------- handle
 
-/// Which call a step belongs to: the process it began in, its id in
-/// [`SimDecisionLog`]'s call registry (0 for a read, which is not
-/// registered), and the seam method it is.
+/// Which call a step belongs to: the process and disk incarnation it began
+/// in, its id in [`SimDecisionLog`]'s call registry (0 for a read, which is
+/// not registered), and the seam method it is.
 #[derive(Debug, Clone, Copy)]
 struct Cx {
     generation: u64,
+    disk_generation: u64,
     id: u64,
     call: LogCall,
 }
@@ -602,6 +628,8 @@ struct CallState {
     /// steps are then [`LogViolation::AfterFence`]'s, not
     /// [`LogViolation::StepAfterFence`]'s.
     began_fenced: bool,
+    /// The disk incarnation this call began against.
+    disk_generation: u64,
     /// Steps this call has issued: it has begun once this is non-zero.
     steps: u32,
 }
@@ -617,10 +645,8 @@ enum Cover {
     Outside,
 }
 
-/// A registered call's handle: it settles the call when it returns,
-/// and fences if it is dropped after it began. A call a restart or a
-/// host crash retired is no longer registered, and its guard does
-/// nothing — the retirement already settled it.
+/// Settles a registered call when it returns or is dropped. A call that a
+/// dead process refused, or that is retired, has no registration to settle.
 struct CallGuard<'a> {
     log: &'a SimDecisionLog,
     cx: Cx,
@@ -659,11 +685,11 @@ pub struct CrashReport {
     pub unfired: usize,
 }
 
-/// One process's handle on the simulated filesystem: a
-/// [`DecisionLog`] under a fault schedule (module docs).
+/// A [`DecisionLog`] handle for a node's local filesystem under a fault schedule.
 #[derive(Debug)]
 pub struct SimDecisionLog {
     world: Arc<World>,
+    disk: Arc<Mutex<NodeDisk>>,
     node: u32,
     indexed: BTreeMap<u32, FiredFault>,
     media: Mutex<Vec<MediaFault>>,
@@ -673,6 +699,8 @@ pub struct SimDecisionLog {
     /// crash, so a call begun under an earlier one dies at its next
     /// step instead of acting on a world that has moved on.
     generation: AtomicU64,
+    /// Node process incarnation at which this handle became active.
+    process_generation: AtomicU64,
     process: Mutex<Process>,
     violations: Mutex<Vec<LogViolation>>,
     /// The mutating calls of the current process, by id.
@@ -689,23 +717,26 @@ pub struct SimDecisionLog {
 
 impl Drop for SimDecisionLog {
     fn drop(&mut self) {
-        self.world.decision_log_live.store(false, Ordering::SeqCst);
+        lock(&self.world.live_logs).remove(&self.node);
     }
 }
 
 impl Sim {
-    /// A decision log over this world's filesystem, recorded under
+    /// A decision log over `node`'s local filesystem, recorded under
     /// `node` with `faults` as its schedule.
     ///
-    /// **One live handle per world.** The world holds one filesystem,
-    /// and a handle's process state (its fence, its barriers' progress,
-    /// its generation) describes that filesystem alone; two live
-    /// handles would each believe they were the only process on it. A
-    /// handle dropped frees the filesystem for the next, which then
-    /// starts as a new process on the same disk.
+    /// **One live handle per node.** Each node holds its own local
+    /// filesystem, and a handle's process state (its fence, its
+    /// barriers' progress, its generation) describes that node's
+    /// filesystem alone; two live handles on the same node would each
+    /// believe they were the only process on it. Distinct nodes may hold
+    /// live handles at the same time. Dropping a handle frees that node
+    /// for the next, which then starts as a new process on the same
+    /// disk.
     ///
     /// # Panics
-    /// If another handle on this world is still live.
+    /// If `node` is [`Sim::ORACLE_NODE`] or [`Sim::ADMIN_NODE`], or if
+    /// another handle on `node` is still live.
     #[must_use]
     pub fn decision_log(&self, node: u32, faults: LogFaults) -> SimDecisionLog {
         self.decision_log_handle(node, faults, None)
@@ -726,24 +757,30 @@ impl Sim {
         self.decision_log_handle(node, faults, Some(mutation))
     }
 
+    /// Construct a decision-log handle bound to `node`'s local disk.
     fn decision_log_handle(
         &self,
         node: u32,
         faults: LogFaults,
         mutation: Option<Mutation>,
     ) -> SimDecisionLog {
+        Self::assert_node(node);
         assert!(
-            !self.world.decision_log_live.swap(true, Ordering::SeqCst),
-            "one live decision-log handle per sim world: drop the first before taking another"
+            lock(&self.world.live_logs).insert(node),
+            "one live decision-log handle per sim node {node}: drop the first before taking another"
         );
+        let disk = self.world.node_disk(node);
+        let process_generation = self.world.node_generation(node);
         SimDecisionLog {
             world: Arc::clone(&self.world),
+            disk,
             node,
             indexed: faults.at,
             media: Mutex::new(faults.media),
             mutation,
             steps: AtomicU32::new(0),
             generation: AtomicU64::new(0),
+            process_generation: AtomicU64::new(process_generation),
             process: Mutex::new(Process::default()),
             violations: Mutex::new(Vec::new()),
             calls: Mutex::new(BTreeMap::new()),
@@ -781,13 +818,15 @@ impl SimDecisionLog {
         lock(&self.violations).clone()
     }
 
-    /// Whether the schedule has crashed this process.
+    /// Whether the schedule or process death has crashed this process.
     #[must_use]
     pub fn crashed(&self) -> bool {
         lock(&self.process).crashed
+            || self.world.node_generation(self.node)
+                != self.process_generation.load(Ordering::SeqCst)
     }
 
-    /// Register a mutating call and claim `path` for it, recording a
+    /// Register a live process's mutating call and claim `path` for it, recording a
     /// [`LogViolation::ConcurrentCall`] if another call of this process
     /// holds the claim, and, for a call the token covers, a
     /// [`LogViolation::OverlappingCall`] if another such call of this
@@ -799,7 +838,21 @@ impl SimDecisionLog {
         cover: Cover,
         call: LogCall,
     ) -> CallGuard<'_> {
-        let id = self.next_call.fetch_add(1, Ordering::SeqCst);
+        let guard = CallGuard {
+            log: self,
+            cx: Cx {
+                generation: self.generation(),
+                disk_generation: self.disk_generation(),
+                id: self.next_call.fetch_add(1, Ordering::SeqCst),
+                call,
+            },
+            finished: false,
+        };
+        // The refusal has its own ID, so settling it cannot release a pending claim.
+        if self.crashed() {
+            return guard;
+        }
+        let id = guard.cx.id;
         let claimed = {
             let mut in_flight = lock(&self.in_flight);
             if in_flight.contains_key(&path) {
@@ -828,24 +881,18 @@ impl SimDecisionLog {
                 fences,
                 cover,
                 began_fenced,
+                disk_generation: guard.cx.disk_generation,
                 steps: 0,
             },
         );
-        CallGuard {
-            log: self,
-            cx: Cx {
-                generation: self.generation(),
-                id,
-                call,
-            },
-            finished: false,
-        }
+        guard
     }
 
     /// A read's context: it is not registered and never fences.
     fn read_cx(&self, call: LogCall) -> Cx {
         Cx {
             generation: self.generation(),
+            disk_generation: self.disk_generation(),
             id: 0,
             call,
         }
@@ -861,8 +908,8 @@ impl SimDecisionLog {
     }
 
     /// Settle call `id`: release its own claim, and fence if it `failed`
-    /// after it began. A call no longer registered was retired by a
-    /// restart or a host crash, which settled it then.
+    /// after it began and its kind of call fences. A call that a dead process
+    /// refused, or that is retired, has no registration.
     fn settle(&self, id: u64, failed: bool) {
         let Some(call) = lock(&self.calls).remove(&id) else {
             return;
@@ -875,31 +922,50 @@ impl SimDecisionLog {
         }
         if call.fences && failed && call.steps > 0 {
             lock(&self.process).fenced = true;
-            self.fence_disk();
+            self.fence_disk_if_generation(call.disk_generation);
         }
     }
 
-    /// Fence the disk until the next host crash.
-    fn fence_disk(&self) {
-        lock(&self.world.disk).fence();
+    /// Fence the node's local disk if it is still the incarnation
+    /// `disk_generation` that the failing call began on.
+    fn fence_disk_if_generation(&self, disk_generation: u64) {
+        let mut disk = lock(&self.disk);
+        if disk.generation == disk_generation {
+            disk.log.fence();
+        }
     }
 
-    /// End the current process's calls: each that had begun is cut off,
-    /// and fences the disk at once (the process it would fence is the
-    /// one ending); every claim is released. A retired call's guard, and
-    /// its next step, then do nothing but fail.
+    /// End the current process's calls and release every claim. A call that
+    /// had begun, and that fences when it is cut off, fences the disk it began
+    /// on at once, if that disk is still in place (the process it would fence
+    /// is the one ending). Its guard has nothing left to settle, and its
+    /// next step returns a refusal.
     fn retire_calls(&self) {
         let calls = std::mem::take(&mut *lock(&self.calls));
         lock(&self.in_flight).clear();
         for call in calls.into_values() {
             if call.fences && call.steps > 0 {
-                self.fence_disk();
+                self.fence_disk_if_generation(call.disk_generation);
             }
         }
     }
 
     fn generation(&self) -> u64 {
         self.generation.load(Ordering::SeqCst)
+    }
+
+    /// Return the current incarnation counter of this node's local disk.
+    fn disk_generation(&self) -> u64 {
+        lock(&self.disk).generation
+    }
+
+    /// Advance the handle's generation, sync to the node's current process
+    /// incarnation, and install a fresh [`Process`] state.
+    fn begin_new_process(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.process_generation
+            .store(self.world.node_generation(self.node), Ordering::SeqCst);
+        *lock(&self.process) = Process::default();
     }
 
     fn mutant(&self, mutation: Mutation) -> bool {
@@ -977,10 +1043,12 @@ impl SimDecisionLog {
 
     /// A process restart in the same boot (module docs): nothing is
     /// lost, nothing is drawn, and a new process begins.
+    ///
+    /// It ends the log's own process only. The store handles and the memory of
+    /// the node stay: [`Sim::kill_process`] ends those, and can come first.
     pub fn restart_process(&self) {
         self.retire_calls();
-        self.generation.fetch_add(1, Ordering::SeqCst);
-        *lock(&self.process) = Process::default();
+        self.begin_new_process();
         self.record(LogOp::Restart, Outcome::Ok);
     }
 
@@ -988,15 +1056,18 @@ impl SimDecisionLog {
     /// the new medium, apply any pending media fault, and begin a new
     /// process. Every draw's boundaries, the namespace kept, and a
     /// digest of every resulting file go into the trace.
+    ///
+    /// It ends the log's own process only. The store handles and the memory of
+    /// the node stay: [`Sim::kill_process`] ends those, and can come first.
     pub fn crash_host(&self, rng: &mut Rng) -> CrashReport {
         self.retire_calls();
-        self.generation.fetch_add(1, Ordering::SeqCst);
         let as_u64 = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
         let media = std::mem::take(&mut *lock(&self.media));
         let mut report = CrashReport::default();
         let mut entries = Vec::new();
         {
-            let mut disk = lock(&self.world.disk);
+            let mut node_disk = lock(&self.disk);
+            let disk = &mut node_disk.log;
             let draw = disk.crash(rng);
             entries.push((
                 LogOp::Crash {
@@ -1075,7 +1146,7 @@ impl SimDecisionLog {
                 ));
             }
         }
-        *lock(&self.process) = Process::default();
+        self.begin_new_process();
         for (op, outcome) in entries {
             self.record(op, outcome);
         }
@@ -1083,9 +1154,10 @@ impl SimDecisionLog {
     }
 
     /// Run one step through the op order: index, suspend, consult the
-    /// schedule, apply, record. `cx.generation` is the process the call
-    /// began in: if a restart or a host crash has happened since, the
-    /// step applies nothing and the call dies.
+    /// schedule, apply, record. `cx` names the process and the disk the
+    /// call began with: if that process has died, or a restart, a host
+    /// crash or a disk loss has happened since, the step applies nothing
+    /// and the call dies.
     async fn step(&self, cx: Cx, step: Step<'_>) -> Result<Done, LogIoError> {
         let idx = self.steps.fetch_add(1, Ordering::Relaxed);
         if let Some(call) = lock(&self.calls).get_mut(&cx.id) {
@@ -1124,8 +1196,15 @@ impl SimDecisionLog {
         }
         yield_once().await;
         let op = step.op();
-        if self.generation() != cx.generation {
-            self.record(op, Outcome::Failed(TraceError::Injected));
+        let refusal = if self.generation() != cx.generation || self.crashed() {
+            Some(TraceError::Injected)
+        } else if self.disk_generation() != cx.disk_generation {
+            Some(TraceError::DiskLost)
+        } else {
+            None
+        };
+        if let Some(reason) = refusal {
+            self.record(op, Outcome::Failed(reason));
             return Err(dead());
         }
         let injection = {
@@ -1151,9 +1230,9 @@ impl SimDecisionLog {
         match injection {
             Some(FiredFault::FailSync) if step.is_sync() => {
                 if let Step::FileSync(path) | Step::DirSync(path) = step {
-                    lock(&self.world.disk).poison(path);
+                    lock(&self.disk).log.poison(path);
                 }
-                self.fence_disk();
+                self.fence_disk_if_generation(cx.disk_generation);
                 self.record(op, Outcome::Failed(TraceError::SyncFailed));
                 return Err(LogIoError::SyncFailed);
             }
@@ -1190,7 +1269,8 @@ impl SimDecisionLog {
     /// Apply one step to the filesystem and, on success, to this
     /// process's timeline.
     fn apply(&self, step: Step<'_>) -> (Result<Done, LogIoError>, Option<LogViolation>) {
-        let mut disk = lock(&self.world.disk);
+        let mut node_disk = lock(&self.disk);
+        let disk = &mut node_disk.log;
         let mut process = lock(&self.process);
         let mut violation = None;
         let result = match step {
@@ -1274,19 +1354,21 @@ impl SimDecisionLog {
     }
 
     /// Start a mutating call: refuse if the process is dead, and record
-    /// a fence violation if a sync has failed — in this process, or in
-    /// an earlier one of the same boot.
+    /// a violation if this process is fenced, or if an earlier process of
+    /// the same boot fenced the disk that is still in place.
     fn begin_mutating(&self) -> Result<(), LogIoError> {
-        let (crashed, fenced) = {
-            let process = lock(&self.process);
-            (process.crashed, process.fenced)
-        };
-        if crashed {
+        if self.crashed() {
             return Err(dead());
         }
+        let disk_generation = self.disk_generation();
+        let fenced = {
+            let mut process = lock(&self.process);
+            process.sync_disk(disk_generation);
+            process.fenced
+        };
         if fenced {
             self.violate(LogViolation::AfterFence);
-        } else if lock(&self.world.disk).fenced() {
+        } else if lock(&self.disk).log.fenced() {
             self.violate(LogViolation::SameBootAfterFence);
         }
         Ok(())
@@ -1302,12 +1384,9 @@ impl SimDecisionLog {
         Ok(())
     }
 
+    /// Refuse a read before claiming a step when this handle's process is dead.
     fn crashed_guard(&self) -> Result<(), LogIoError> {
-        if lock(&self.process).crashed {
-            Err(dead())
-        } else {
-            Ok(())
-        }
+        if self.crashed() { Err(dead()) } else { Ok(()) }
     }
 
     /// The per-log checks an append makes before its first step (module
@@ -1316,7 +1395,8 @@ impl SimDecisionLog {
     fn check_append(&self, append: &Append) {
         let path = log_path(append.volume());
         let (name_durable, truncation_pending, bytes_pending, tail, envelope) = {
-            let disk = lock(&self.world.disk);
+            let node_disk = lock(&self.disk);
+            let disk = &node_disk.log;
             let Some(inode) = disk.file(&path) else {
                 return;
             };
@@ -1364,12 +1444,12 @@ impl SimDecisionLog {
     }
 
     fn log_exists(&self, path: &LogPath) -> bool {
-        lock(&self.world.disk).file(path).is_some()
+        lock(&self.disk).log.file(path).is_some()
     }
 
     async fn write_marker_steps(&self, g: Cx, bytes: &[u8]) -> Result<(), LogIoError> {
         self.begin_mutating()?;
-        let state_dir = lock(&self.world.disk).state_dir();
+        let state_dir = lock(&self.disk).log.state_dir();
         if !state_dir {
             self.step(g, Step::Mkdir).await?;
         }
@@ -1406,7 +1486,7 @@ impl SimDecisionLog {
         self.begin_log_write()?;
         let volume = envelope.volume();
         let (log, temp) = (log_path(volume), temp_path(volume));
-        let state_dir = lock(&self.world.disk).state_dir();
+        let state_dir = lock(&self.disk).log.state_dir();
         if !state_dir {
             self.step(g, Step::Mkdir).await?;
         }
@@ -1481,7 +1561,8 @@ impl SimDecisionLog {
     async fn truncate_steps(&self, g: Cx, volume: &VolumeName, len: u64) -> Result<(), LogIoError> {
         self.begin_log_write()?;
         let log = log_path(volume);
-        let current = lock(&self.world.disk)
+        let current = lock(&self.disk)
+            .log
             .file(&log)
             .map(|inode| inode.bytes().len());
         let Some(current) = current else {
@@ -1644,7 +1725,7 @@ impl DecisionLogFixture for SimDecisionLog {
             len: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
             addr: Address::new(*GrainId::of(&bytes).digest()),
         };
-        lock(&self.world.disk).seed_file(&path, bytes);
+        lock(&self.disk).log.seed_file(&path, bytes);
         self.record(op, Outcome::Ok);
     }
 
@@ -1654,12 +1735,14 @@ impl DecisionLogFixture for SimDecisionLog {
             len: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
             addr: Address::new(*GrainId::of(bytes).digest()),
         };
-        lock(&self.world.disk).seed_file(&LogPath::Marker, bytes.to_vec());
+        lock(&self.disk)
+            .log
+            .seed_file(&LogPath::Marker, bytes.to_vec());
         self.record(op, Outcome::Ok);
     }
 
     async fn seed_empty_state_dir(&self) {
-        lock(&self.world.disk).seed_empty_state_dir();
+        lock(&self.disk).log.seed_empty_state_dir();
         self.record(LogOp::SeedEmptyStateDir, Outcome::Ok);
     }
 
@@ -1670,7 +1753,7 @@ impl DecisionLogFixture for SimDecisionLog {
             len: 0,
             addr: Address::new(*GrainId::of(&[]).digest()),
         };
-        lock(&self.world.disk).seed_file(&path, Vec::new());
+        lock(&self.disk).log.seed_file(&path, Vec::new());
         self.record(op, Outcome::Ok);
     }
 
@@ -1678,12 +1761,15 @@ impl DecisionLogFixture for SimDecisionLog {
         // Calls in flight are settled against the old disk first, so
         // none can fence the fresh one.
         self.retire_calls();
-        lock(&self.world.disk).reset();
-        self.generation.fetch_add(1, Ordering::SeqCst);
-        *lock(&self.process) = Process::default();
+        {
+            let mut disk = lock(&self.disk);
+            disk.log.reset();
+            disk.generation = disk.generation.saturating_add(1);
+        }
+        self.begin_new_process();
         self.record(LogOp::Reset, Outcome::Ok);
     }
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

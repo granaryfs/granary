@@ -172,9 +172,112 @@ fn a_release_or_an_admin_call_is_not_a_handoff() {
         Op::AdminListRoots { volume: vol() },
         Outcome::Ok,
     );
+    t.record(
+        Sim::ADMIN_NODE,
+        Op::AdminPlantNamed { name: addr, addr },
+        Outcome::Ok,
+    );
     t.record(1, Op::MaxSeq { volume: vol() }, Outcome::Ok);
     assert_eq!(super::handoffs(&t), 0, "{}", t.render());
     // …while a genuine switch between issuing nodes still counts.
     t.record(0, Op::MaxSeq { volume: vol() }, Outcome::Ok);
     assert_eq!(super::handoffs(&t), 1, "{}", t.render());
+}
+
+/// The oracle checks a run and is no node of it, whatever it reads or writes.
+#[test]
+fn oracle_operations_are_not_handoffs() {
+    use granary_core::rootstore::RootStore as _;
+
+    use crate::fakes::Faults;
+    use crate::sched::block_on;
+
+    let sim = Sim::new();
+    let (node, oracle, vol) = (sim.node(0, Faults::none()), sim.oracle(), volume());
+    block_on(node.max_seq(vol.as_str())).unwrap();
+    block_on(oracle.max_seq(vol.as_str())).unwrap();
+    assert!(!oracle.put_cache("key", vec![1]));
+    block_on(node.max_seq(vol.as_str())).unwrap();
+    assert_eq!(super::handoffs(&sim.trace()), 0, "{}", sim.trace().render());
+}
+
+/// A local write of a node is an operation it issued, in both local areas.
+#[test]
+fn local_writes_of_nodes_are_handoffs() {
+    use crate::fakes::{Faults, SimStore};
+
+    for put in [SimStore::put_memory, SimStore::put_cache] {
+        let sim = Sim::new();
+        let [first, second] = [0, 1].map(|node| sim.node(node, Faults::none()));
+        assert!(put(&first, "key", vec![1]));
+        assert!(put(&second, "key", vec![1]));
+        assert_eq!(super::handoffs(&sim.trace()), 1, "{}", sim.trace().render());
+    }
+}
+
+/// What the harness does to the log of one node is not a handoff, a call on it is.
+#[test]
+fn log_harness_events_are_not_handoffs() {
+    use granary_core::decisionlog::DecisionLog as _;
+    use granary_core::testkit::DecisionLogFixture as _;
+
+    use crate::decision_log::{LogFaults, SimDecisionLog};
+    use crate::rng::Rng;
+    use crate::sched::block_on;
+
+    let events: [fn(&SimDecisionLog); 5] = [
+        |log| block_on(log.reset()),
+        |log| block_on(log.seed_empty_state_dir()),
+        |log| block_on(log.seed_marker_bytes(b"marker")),
+        SimDecisionLog::restart_process,
+        |log| {
+            let _ = log.crash_host(&mut Rng::seeded(0, 0));
+        },
+    ];
+    for event in events {
+        let sim = Sim::new();
+        let [first, second] = [0, 1].map(|node| sim.decision_log(node, LogFaults::none()));
+        block_on(first.read_marker()).unwrap();
+        event(&second);
+        block_on(first.read_marker()).unwrap();
+        assert_eq!(super::handoffs(&sim.trace()), 0, "{}", sim.trace().render());
+        let _ = block_on(second.read_marker());
+        assert_eq!(super::handoffs(&sim.trace()), 1, "{}", sim.trace().render());
+    }
+}
+
+#[test]
+fn state_loss_events_are_not_handoffs() {
+    use granary_core::rootstore::RootStore as _;
+
+    use crate::fakes::Faults;
+    use crate::sched::block_on;
+    use crate::trace::RollbackDomain;
+
+    let counts = ["rollback", "death", "disk loss", "snapshot"].map(|event| {
+        let sim = Sim::new();
+        let writer = sim.node(0, Faults::none());
+        let vol = volume();
+        let snapshot = sim.snapshot_store();
+        block_on(writer.max_seq(vol.as_str())).unwrap();
+        match event {
+            "rollback" => assert!(sim.rollback_store(snapshot, RollbackDomain::Both)),
+            "death" => sim.kill_process(1),
+            "disk loss" => sim.lose_disk(1),
+            _ => {
+                let _ = sim.snapshot_store();
+            }
+        }
+        block_on(writer.max_seq(vol.as_str())).unwrap();
+        (event, super::handoffs(&sim.trace()))
+    });
+    assert_eq!(
+        counts,
+        [
+            ("rollback", 0),
+            ("death", 0),
+            ("disk loss", 0),
+            ("snapshot", 0)
+        ]
+    );
 }

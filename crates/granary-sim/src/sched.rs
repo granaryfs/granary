@@ -355,5 +355,33 @@ impl Scheduler {
     }
 }
 
+/// Drive a single fake future to completion without a scheduler.
+///
+/// For unit tests driving one future whose steps each suspend once and wake
+/// themselves; multi-task contention tests use [`Scheduler`].
+#[cfg(test)]
+pub(crate) fn block_on<F: Future>(fut: F) -> F::Output {
+    let mut fut = std::pin::pin!(fut);
+    let mut cx = Context::from_waker(Waker::noop());
+    loop {
+        if let Poll::Ready(value) = fut.as_mut().poll(&mut cx) {
+            return value;
+        }
+    }
+}
+
+#[cfg(test)]
+/// Poll the future the given number of times and require it to suspend each time.
+#[track_caller]
+pub(crate) fn suspend_polls<F: Future>(fut: &mut Pin<Box<F>>, polls: usize) {
+    let mut cx = Context::from_waker(Waker::noop());
+    for poll in 0..polls {
+        assert!(
+            fut.as_mut().poll(&mut cx).is_pending(),
+            "future finished early on poll {poll} of {polls}"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests;
