@@ -140,3 +140,8 @@ fn ordered_walk_starts_without_allocating() {
     });
     assert_eq!(walk.pending.capacity(), 0);
 }
+
+/// Forms a present ordered descriptor from an independently supplied total and root.
+pub(super) fn ordered_descriptor(total: u64, root: GrainId) -> Vec<u8> {
+    [total.to_be_bytes().as_slice(), &[1], &root.to_bytes()].concat()
+}

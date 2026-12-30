@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-//! Neutral ordered blocks and their shared 16-way fill and walk.
+//! Ordered blocks and their shared 16-way fill and walk.
 
 use std::cmp::Ordering;
 use std::iter::{Peekable, from_fn};
@@ -20,10 +20,14 @@ use crate::sheaf::{push_optional_id, take_id, take_optional_id};
 use super::build::{ListBuildError, deliver};
 use super::fetch::{ListReadError, fetch_part};
 use super::{
-    ListDecodeError, ListEncodeError, MAX_HEIGHT, decode_name, take_rows, write_record_header,
+    ListDecodeError, ListEncodeError, MAX_HEIGHT, copy_bytes, decode_name, take_rows,
+    write_record_header,
 };
 
+mod scoped;
 mod value;
+pub(crate) use scoped::probe_block as scoped_block_decode_probe;
+pub use scoped::{RecordScope, ScopedList, ScopedRowKind};
 pub use value::RecordValue;
 pub(crate) use value::ValueChunk;
 
@@ -35,9 +39,8 @@ const BLOCK_HEADER_BYTES: usize = 3 + 2 * COUNT_BYTES;
 const CHILD_BYTES: usize = COUNT_BYTES + GRAIN_ID_BINARY_LEN;
 const NAME_ROW_BYTES: usize = COUNT_BYTES + NAME_MAX;
 
-/// Wire fields of a neutral leaf row.
+/// Wire fields of a leaf row.
 pub(crate) trait OrderedRow: Sized {
-    const SELECTOR: u8;
     const MIN_BYTES: usize;
     const MAX_BYTES: usize;
 
@@ -56,8 +59,16 @@ pub(crate) trait OrderedRow: Sized {
     fn take(cursor: &mut Cursor<'_>) -> Result<Self, ListDecodeError>;
 }
 
-impl OrderedRow for Name {
+/// A leaf codec with its own neutral selector.
+pub(crate) trait NeutralRow: OrderedRow {
+    const SELECTOR: u8;
+}
+
+impl NeutralRow for Name {
     const SELECTOR: u8 = NAME_SELECTOR;
+}
+
+impl OrderedRow for Name {
     const MIN_BYTES: usize = COUNT_BYTES + 1;
     const MAX_BYTES: usize = NAME_ROW_BYTES;
 
@@ -80,14 +91,82 @@ impl OrderedRow for Name {
     }
 }
 
-/// Returns the complete byte cap for the selected rows at this height.
-pub(super) const fn block_cap<T: OrderedRow>(height: u8) -> usize {
+/// Reads nonempty length-prefixed row bytes into fallibly reserved storage.
+fn take_row_bytes(
+    cursor: &mut Cursor<'_>,
+    cap: usize,
+    field: &'static str,
+    empty: &'static str,
+) -> Result<Vec<u8>, ListDecodeError> {
+    let bytes = take_bounded_bytes(cursor, cap, field)?;
+    if bytes.is_empty() {
+        return Err(DecodeError::Invalid { what: empty }.into());
+    }
+    copy_bytes(bytes).map_err(|_| ListDecodeError::OrderedBlockAllocationFailed)
+}
+
+/// The expected scope and row selector shared by every block in a list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BlockFormat {
+    scope: Option<RecordScope>,
+    selector: u8,
+}
+
+impl BlockFormat {
+    /// Selects the neutral scope and the row codec's selector.
+    const fn neutral<T: NeutralRow>() -> Self {
+        Self {
+            scope: None,
+            selector: T::SELECTOR,
+        }
+    }
+
+    /// Counts the header bytes added by the scope after its mode.
+    const fn scope_len(self) -> usize {
+        match self.scope {
+            None => 0,
+            Some(RecordScope::Birth(_)) => GRAIN_ID_BINARY_LEN,
+            Some(RecordScope::BirthNonce(_) | RecordScope::Inventory(_)) => 16,
+        }
+    }
+
+    /// Appends the mode and its exact scope bytes.
+    fn write_scope(self, bytes: &mut Vec<u8>) {
+        match self.scope {
+            None => bytes.push(NEUTRAL_SCOPE),
+            Some(scope) => scope.with_wire(|mode, id| {
+                bytes.push(mode);
+                bytes.extend_from_slice(id);
+            }),
+        }
+    }
+
+    /// Checks the wire scope against the caller's mode and identity.
+    fn check_scope(self, cursor: &mut Cursor<'_>) -> Result<(), DecodeError> {
+        let actual = cursor.u8()?;
+        let matches = match self.scope {
+            None => actual == NEUTRAL_SCOPE,
+            Some(scope) => scope.with_wire(|mode, id| {
+                Ok::<_, DecodeError>(actual == mode && cursor.take(id.len())? == id)
+            })?,
+        };
+        if !matches {
+            return Err(DecodeError::Invalid {
+                what: "ordered block scope",
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Returns the complete byte cap for the selected rows and scope at this height.
+const fn block_cap<T: OrderedRow>(format: BlockFormat, height: u8) -> usize {
     let row_bytes = if height == 0 {
         COUNT_BYTES + T::MAX_BYTES
     } else {
         CHILD_BYTES
     };
-    HEADER_LEN + BLOCK_HEADER_BYTES + BLOCK_FANOUT * row_bytes
+    HEADER_LEN + BLOCK_HEADER_BYTES + format.scope_len() + BLOCK_FANOUT * row_bytes
 }
 
 /// A reference to an ordered child and its asserted component count.
@@ -97,7 +176,7 @@ pub(crate) struct OrderedChild {
     pub(super) component_count: u64,
 }
 
-/// The rows or children of one neutral ordered block.
+/// The rows or children of one ordered block.
 #[derive(Debug)]
 pub(crate) enum OrderedBlock<T> {
     Leaf(Vec<T>),
@@ -108,8 +187,16 @@ pub(crate) enum OrderedBlock<T> {
 }
 
 impl<T: OrderedRow> OrderedBlock<T> {
-    /// Encodes the complete block and returns its total leaf row count.
-    pub(crate) fn encode(&self) -> Result<(Vec<u8>, u64), ListEncodeError> {
+    /// Encodes a neutral block and returns its total leaf row count.
+    pub(crate) fn encode(&self) -> Result<(Vec<u8>, u64), ListEncodeError>
+    where
+        T: NeutralRow,
+    {
+        self.encode_with_format(BlockFormat::neutral::<T>())
+    }
+
+    /// Encodes the block under the selected scope and row selector.
+    fn encode_with_format(&self, format: BlockFormat) -> Result<(Vec<u8>, u64), ListEncodeError> {
         let (height, total, count) = match self {
             Self::Leaf(rows) => (0, rows.len() as u64, rows.len()),
             Self::Inner { height, children } => {
@@ -144,10 +231,11 @@ impl<T: OrderedRow> OrderedBlock<T> {
         write_record_header(
             &mut bytes,
             RecordKind::OrderedBlock,
-            HEADER_LEN + BLOCK_HEADER_BYTES + row_bytes,
-            block_cap::<T>(height),
+            HEADER_LEN + BLOCK_HEADER_BYTES + format.scope_len() + row_bytes,
+            block_cap::<T>(format, height),
         )?;
-        bytes.extend_from_slice(&[NEUTRAL_SCOPE, T::SELECTOR, height]);
+        format.write_scope(&mut bytes);
+        bytes.extend_from_slice(&[format.selector, height]);
         bytes.extend_from_slice(&total.to_be_bytes());
         bytes.extend_from_slice(&(count as u64).to_be_bytes());
         match self {
@@ -167,31 +255,37 @@ impl<T: OrderedRow> OrderedBlock<T> {
         Ok((bytes, total))
     }
 
-    /// Decodes one block and checks its framing and local shape.
-    pub(crate) fn decode(bytes: &[u8]) -> Result<(Self, u8, u64), ListDecodeError> {
+    /// Decodes one neutral block and checks its framing and local shape.
+    pub(crate) fn decode(bytes: &[u8]) -> Result<(Self, u8, u64), ListDecodeError>
+    where
+        T: NeutralRow,
+    {
+        Self::decode_with_format(bytes, BlockFormat::neutral::<T>())
+    }
+
+    /// Decodes a block under the expected scope and selector and checks its local shape.
+    fn decode_with_format(
+        bytes: &[u8],
+        format: BlockFormat,
+    ) -> Result<(Self, u8, u64), ListDecodeError> {
         let envelope = open_record_envelope(
             bytes,
             RecordKind::OrderedBlock,
             TEST_VERSION,
             RecordOperation::Read as u8,
-            block_cap::<T>(0),
+            block_cap::<T>(format, 0),
         )
         .map_err(ListDecodeError::Record)?;
         let mut cursor = Cursor::new(envelope.body());
-        if cursor.u8()? != NEUTRAL_SCOPE {
-            return Err(DecodeError::Invalid {
-                what: "ordered block scope",
-            }
-            .into());
-        }
-        if cursor.u8()? != T::SELECTOR {
+        format.check_scope(&mut cursor)?;
+        if cursor.u8()? != format.selector {
             return Err(DecodeError::Invalid {
                 what: "ordered block selector",
             }
             .into());
         }
         let height = cursor.u8()?;
-        if bytes.len() > block_cap::<T>(height) {
+        if bytes.len() > block_cap::<T>(format, height) {
             return Err(ListDecodeError::Record(RecordDecodeError::TooLarge));
         }
         let total = cursor.u64()?;
@@ -314,6 +408,21 @@ impl OrderedList {
     /// Blocks are filled in input order and delivered after their children.
     pub(super) fn build<T, E, I, S>(
         rows: I,
+        build_row: impl FnMut(I::Item, &mut S) -> Result<T, ListBuildError<E>>,
+        sink: S,
+    ) -> Result<Self, ListBuildError<E>>
+    where
+        T: NeutralRow,
+        I: Iterator,
+        S: FnMut(GrainId, &[u8]) -> Result<(), E>,
+    {
+        Self::build_with_format(BlockFormat::neutral::<T>(), rows, build_row, sink)
+    }
+
+    /// Fills a list in input order and delivers each block in the selected format.
+    fn build_with_format<T, E, I, S>(
+        format: BlockFormat,
+        rows: I,
         mut build_row: impl FnMut(I::Item, &mut S) -> Result<T, ListBuildError<E>>,
         mut sink: S,
     ) -> Result<Self, ListBuildError<E>>
@@ -327,14 +436,21 @@ impl OrderedList {
             return Ok(Self::default());
         }
         let mut height = 0;
-        let mut root = build_block(height, None, &mut rows, &mut build_row, &mut sink)?;
+        let mut root = build_block(format, height, None, &mut rows, &mut build_row, &mut sink)?;
         // Only add a level when another row cannot fit in the previous root.
         while rows.peek().is_some() {
             height = height
                 .checked_add(1)
                 .filter(|&height| height <= MAX_HEIGHT)
                 .ok_or(ListEncodeError::PathCountOverflow)?;
-            root = build_block(height, Some(root), &mut rows, &mut build_row, &mut sink)?;
+            root = build_block(
+                format,
+                height,
+                Some(root),
+                &mut rows,
+                &mut build_row,
+                &mut sink,
+            )?;
         }
         Ok(Self {
             row_count: root.component_count,
@@ -344,22 +460,36 @@ impl OrderedList {
 
     /// Yields rows from verified blocks after applying the caller's row check.
     /// The check can use the same fetch callback. A block or row error ends the walk.
-    pub(super) fn rows<T: OrderedRow, E, B: AsRef<[u8]>, F>(
+    pub(super) fn rows<T: NeutralRow, E, B: AsRef<[u8]>, F>(
         self,
-        mut fetch: F,
+        fetch: F,
         mut check_row: impl FnMut(&T, &mut F) -> Result<(), ListReadError<E>>,
     ) -> impl Iterator<Item = Result<T, ListReadError<E>>>
     where
         F: FnMut(GrainId, usize) -> Result<Option<B>, E>,
     {
-        let mut walk = Some(OrderedWalk::new(self));
+        self.rows_with_format(BlockFormat::neutral::<T>(), fetch, move |row, fetch| {
+            check_row(&row, fetch)?;
+            Ok(row)
+        })
+    }
+
+    /// Applies the caller's row decoder to a walk that ends after the first error.
+    fn rows_with_format<T: OrderedRow, R, E, B: AsRef<[u8]>, F>(
+        self,
+        format: BlockFormat,
+        mut fetch: F,
+        mut read_row: impl FnMut(T, &mut F) -> Result<R, ListReadError<E>>,
+    ) -> impl Iterator<Item = Result<R, ListReadError<E>>>
+    where
+        F: FnMut(GrainId, usize) -> Result<Option<B>, E>,
+    {
+        let mut walk = Some(OrderedWalk::with_format(self, format));
         from_fn(move || {
-            let result = walk.as_mut()?.next_row(&mut fetch).and_then(|row| {
-                if let Some(row) = &row {
-                    check_row(row, &mut fetch)?;
-                }
-                Ok(row)
-            });
+            let result = walk
+                .as_mut()?
+                .next_row(&mut fetch)
+                .and_then(|row| row.map(|row| read_row(row, &mut fetch)).transpose());
             if !matches!(result, Ok(Some(_))) {
                 walk = None;
             }
@@ -418,6 +548,7 @@ pub(super) fn check_order(
 /// Fills a subtree, optionally continuing after a full first child.
 /// Builds each leaf's rows before delivering that leaf.
 fn build_block<T, E, I, S>(
+    format: BlockFormat,
     height: u8,
     first: Option<OrderedChild>,
     rows: &mut Peekable<I>,
@@ -436,7 +567,14 @@ where
             .map_err(|_| ListEncodeError::OrderedBlockAllocationFailed)?;
         children.extend(first);
         while children.len() < BLOCK_FANOUT && rows.peek().is_some() {
-            children.push(build_block(child_height, None, rows, build_row, sink)?);
+            children.push(build_block(
+                format,
+                child_height,
+                None,
+                rows,
+                build_row,
+                sink,
+            )?);
         }
         OrderedBlock::Inner { height, children }
     } else {
@@ -448,8 +586,8 @@ where
         }
         OrderedBlock::Leaf(leaf)
     };
-    let (bytes, component_count) = block.encode()?;
-    let id = deliver(&bytes, block_cap::<T>(height), sink)?;
+    let (bytes, component_count) = block.encode_with_format(format)?;
+    let id = deliver(&bytes, block_cap::<T>(format, height), sink)?;
     Ok(OrderedChild {
         id,
         component_count,
@@ -457,6 +595,7 @@ where
 }
 
 pub(super) struct OrderedWalk<T> {
+    format: BlockFormat,
     root: Option<(u8, OrderedChild)>,
     pending: Vec<(u8, OrderedChild)>,
     rows: IntoIter<T>,
@@ -464,7 +603,15 @@ pub(super) struct OrderedWalk<T> {
 
 impl<T: OrderedRow> OrderedWalk<T> {
     /// Keeps the root inline at the smallest height that fits the descriptor's row count.
-    pub(super) fn new(list: OrderedList) -> Self {
+    pub(super) fn new(list: OrderedList) -> Self
+    where
+        T: NeutralRow,
+    {
+        Self::with_format(list, BlockFormat::neutral::<T>())
+    }
+
+    /// Sets the expected format and keeps the shortest-height root inline.
+    fn with_format(list: OrderedList, format: BlockFormat) -> Self {
         let root = list.root.map(|id| {
             let component_count = list.row_count;
             let height = component_count
@@ -481,6 +628,7 @@ impl<T: OrderedRow> OrderedWalk<T> {
             )
         });
         Self {
+            format,
             root,
             pending: Vec::new(),
             rows: IntoIter::default(),
@@ -499,13 +647,13 @@ impl<T: OrderedRow> OrderedWalk<T> {
             let Some((height, child)) = self.root.take().or_else(|| self.pending.pop()) else {
                 return Ok(None);
             };
-            let cap = block_cap::<T>(height);
+            let cap = block_cap::<T>(self.format, height);
             let block = fetch_part(
                 child.id,
                 cap,
                 (height, child.component_count),
                 fetch,
-                OrderedBlock::decode,
+                |bytes| OrderedBlock::decode_with_format(bytes, self.format),
             )?;
             match block {
                 OrderedBlock::Leaf(rows) => self.rows = rows.into_iter(),

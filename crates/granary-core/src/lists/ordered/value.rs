@@ -5,14 +5,13 @@
 
 use std::borrow::Cow;
 
-use crate::encoding::record::take_bounded_bytes;
 use crate::encoding::{Cursor, DecodeError};
 use crate::hash::GrainId;
 use crate::lists::build::ListBuildError;
 use crate::lists::fetch::ListReadError;
 use crate::lists::{ListDecodeError, ListEncodeError, copy_bytes};
 
-use super::{OrderedList, OrderedRow};
+use super::{NeutralRow, OrderedList, OrderedRow, take_row_bytes};
 
 const CHUNK_BYTES: usize = 4_096;
 
@@ -162,8 +161,11 @@ impl RecordValue {
 #[derive(Debug)]
 pub(crate) struct ValueChunk<'a>(Cow<'a, [u8]>);
 
-impl OrderedRow for ValueChunk<'_> {
+impl NeutralRow for ValueChunk<'_> {
     const SELECTOR: u8 = 0xfd;
+}
+
+impl OrderedRow for ValueChunk<'_> {
     const MIN_BYTES: usize = 1;
     const MAX_BYTES: usize = CHUNK_BYTES;
 
@@ -179,14 +181,12 @@ impl OrderedRow for ValueChunk<'_> {
 
     /// Checks a chunk's wire length before copying it into owned storage.
     fn take(cursor: &mut Cursor<'_>) -> Result<Self, ListDecodeError> {
-        let bytes = take_bounded_bytes(cursor, CHUNK_BYTES, "record value chunk")?;
-        if bytes.is_empty() {
-            return Err(DecodeError::Invalid {
-                what: "record value chunk length",
-            }
-            .into());
-        }
-        let bytes = copy_bytes(bytes).map_err(|_| ListDecodeError::OrderedBlockAllocationFailed)?;
+        let bytes = take_row_bytes(
+            cursor,
+            CHUNK_BYTES,
+            "record value chunk",
+            "record value chunk length",
+        )?;
         Ok(Self(Cow::Owned(bytes)))
     }
 }

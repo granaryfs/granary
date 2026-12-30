@@ -21,7 +21,7 @@ use crate::manifest::Name;
 
 use super::build::ListBuildError;
 use super::fetch::ListReadError;
-use super::ordered::{OrderedList, OrderedRow, check_order, sort_rows};
+use super::ordered::{NeutralRow, OrderedList, OrderedRow, check_order, sort_rows};
 use super::path::TreePath;
 use super::{ListDecodeError, ListEncodeError, decode_record, write_record_header};
 
@@ -72,8 +72,11 @@ impl RuleRow {
     }
 }
 
-impl OrderedRow for RuleRow {
+impl NeutralRow for RuleRow {
     const SELECTOR: u8 = RecordKind::RuleRow as u8;
+}
+
+impl OrderedRow for RuleRow {
     const MIN_BYTES: usize = 29;
     const MAX_BYTES: usize = 62;
 

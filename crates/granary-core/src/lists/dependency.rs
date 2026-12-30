@@ -25,7 +25,7 @@ use super::build::ListBuildError;
 use super::fetch::ListReadError;
 use super::file::FileContent;
 use super::folder::{FolderContent, take_symlink_target};
-use super::ordered::{OrderedList, OrderedRow, check_order, sort_rows};
+use super::ordered::{NeutralRow, OrderedList, OrderedRow, check_order, sort_rows};
 use super::path::TreePath;
 use super::{ListDecodeError, ListEncodeError, copy_bytes, decode_record, write_record_header};
 
@@ -117,8 +117,11 @@ fn copy_key(key: &str) -> Result<String, ListDecodeError> {
     Ok(owned)
 }
 
-impl OrderedRow for FactRow {
+impl NeutralRow for FactRow {
     const SELECTOR: u8 = RecordKind::FactRow as u8;
+}
+
+impl OrderedRow for FactRow {
     const MIN_BYTES: usize = 36;
     const MAX_BYTES: usize = 4_386;
 
@@ -355,8 +358,11 @@ impl DependencyRow {
     }
 }
 
-impl OrderedRow for DependencyRow {
+impl NeutralRow for DependencyRow {
     const SELECTOR: u8 = RecordKind::DependencyRow as u8;
+}
+
+impl OrderedRow for DependencyRow {
     const MIN_BYTES: usize = 40;
     const MAX_BYTES: usize = 4_242;
 

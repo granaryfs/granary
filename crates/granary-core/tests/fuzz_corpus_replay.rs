@@ -20,12 +20,21 @@
 
 #![expect(clippy::unwrap_used, reason = "test code (standards rule 3)")]
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+
+use granary_core::testkit::OrderedBlocksProbeOutcome;
 
 /// One registered probe body (also keeps `REGISTRY` below
 /// `clippy::type_complexity`-clean).
 type Probe = fn(&[u8]);
+
+thread_local! {
+    /// Last outcome recorded by the `"ordered_blocks_decode"` entry in `REGISTRY` on this thread.
+    static LAST_ORDERED_BLOCKS_PROBE_OUTCOME: Cell<Option<OrderedBlocksProbeOutcome>> =
+        const { Cell::new(None) };
+}
 
 /// The ONE list. Probe bodies are the same `testkit` functions the
 /// libFuzzer targets call — keep that invariant when adding entries.
@@ -109,10 +118,10 @@ const REGISTRY: &[(&str, Probe)] = &[
         granary_core::testkit::list_rows_decode_probe,
     ),
     ("list_walk", granary_core::testkit::list_walk_probe),
-    (
-        "ordered_blocks_decode",
-        granary_core::testkit::ordered_blocks_decode_probe,
-    ),
+    ("ordered_blocks_decode", |data| {
+        let outcome = granary_core::testkit::ordered_blocks_decode_probe(data);
+        LAST_ORDERED_BLOCKS_PROBE_OUTCOME.set(Some(outcome));
+    }),
     ("manifest_walk", granary_core::testkit::manifest_walk_probe),
     (
         "authlog_classify",
@@ -354,6 +363,266 @@ fn mount_control_replay_and_fuzz_use_shared_probe() {
         cases.0 > 0 && cases.1 > 0,
         "valid/rejected corpus counts={cases:?}"
     );
+}
+
+/// Decodes a single-leaf scoped block under the supplied scope, row kind and row count.
+fn decode_scoped_leaf(
+    bytes: &[u8],
+    scope: granary_core::lists::RecordScope,
+    kind: granary_core::lists::ScopedRowKind,
+    row_count: u64,
+) -> Result<Vec<Vec<u8>>, granary_core::lists::read::ListReadError<std::convert::Infallible>> {
+    use granary_core::hash::GrainId;
+    use granary_core::lists::ScopedList;
+    use granary_core::lists::read::ListReadError;
+
+    let leaf_id = GrainId::of(bytes);
+    let descriptor = [
+        row_count.to_be_bytes().as_slice(),
+        &[1],
+        &leaf_id.to_bytes(),
+    ]
+    .concat();
+    let list = ScopedList::decode(&descriptor, scope, kind).map_err(ListReadError::Decode)?;
+    let mut index = 0u64;
+    list.rows(
+        row_count,
+        |id, cap| {
+            assert!(bytes.len() <= cap);
+            Ok((id == leaf_id).then_some(bytes))
+        },
+        |row, _| {
+            let order = index;
+            index += 1;
+            Ok((row.to_vec(), order))
+        },
+        |a, b, _| Ok(a.cmp(b)),
+    )?
+    .collect()
+}
+
+/// Checks that `wrong-scope` is a 55-byte neutral name leaf with scope byte `0x03` rather than
+/// a valid scoped leaf, and that `TreePath` refuses it for its scope byte.
+#[track_caller]
+fn check_wrong_scope_neutral_leaf(bytes: &[u8]) {
+    use granary_core::encoding::DecodeError;
+    use granary_core::hash::GrainId;
+    use granary_core::lists::ListDecodeError;
+    use granary_core::lists::path::TreePath;
+    use granary_core::lists::read::ListReadError;
+
+    assert_eq!(bytes.len(), 55);
+    assert_eq!(bytes.get(19..21), Some([3, 0xfc].as_slice()));
+    let id = GrainId::of(bytes);
+    let path =
+        TreePath::decode(&[1u64.to_be_bytes().as_slice(), &[1], &id.to_bytes()].concat()).unwrap();
+    let result = path
+        .names(|actual, cap| {
+            assert!(bytes.len() <= cap);
+            Ok::<_, std::convert::Infallible>((actual == id).then_some(bytes))
+        })
+        .next();
+    assert!(matches!(
+        result,
+        Some(Err(ListReadError::Decode(ListDecodeError::Decode(
+            DecodeError::Invalid {
+                what: "ordered block scope"
+            }
+        ))))
+    ));
+}
+
+/// Reads and independently decodes each scoped corpus seed under its own mode, identity and
+/// selector so replacing one seed with another fails regardless of probe booleans.
+#[track_caller]
+fn verify_scoped_corpus_seeds(corpus: &Path) -> [Vec<u8>; 5] {
+    use granary_core::encoding::DecodeError;
+    use granary_core::hash::{GrainId, HashAlgorithm};
+    use granary_core::lists::read::ListReadError;
+    use granary_core::lists::{ListDecodeError, RecordScope, ScopedRowKind};
+
+    let read_seed = |name: &str| {
+        std::fs::read(corpus.join(name))
+            .unwrap_or_else(|error| panic!("could not read {name} seed: {error}"))
+    };
+    let birth_leaf = read_seed("one-birth-scoped-leaf");
+    let setting_leaf = read_seed("one-scoped-setting-leaf");
+    let custody_leaf = read_seed("one-scoped-custody-leaf");
+    let foreign_custody_leaf = read_seed("one-foreign-scoped-custody-leaf");
+    let wrong_scope = read_seed("wrong-scope");
+
+    for (name, bytes, scope, kind, row_count, first_row) in [
+        (
+            "one-birth-scoped-leaf",
+            birth_leaf.as_slice(),
+            RecordScope::Birth(GrainId::from_parts(HashAlgorithm::Blake3, [0x91; 32])),
+            ScopedRowKind::Grant,
+            1u64,
+            Some([42u8].as_slice()),
+        ),
+        (
+            "one-scoped-setting-leaf",
+            setting_leaf.as_slice(),
+            RecordScope::BirthNonce([0x21; 16]),
+            ScopedRowKind::Setting,
+            16,
+            None,
+        ),
+        (
+            "one-scoped-custody-leaf",
+            custody_leaf.as_slice(),
+            RecordScope::Inventory([0x73; 16]),
+            ScopedRowKind::CustodyMember,
+            1,
+            Some([42u8].as_slice()),
+        ),
+        (
+            "one-foreign-scoped-custody-leaf",
+            foreign_custody_leaf.as_slice(),
+            RecordScope::Inventory([0x74; 16]),
+            ScopedRowKind::CustodyMember,
+            1,
+            Some([42u8].as_slice()),
+        ),
+    ] {
+        let rows = decode_scoped_leaf(bytes, scope, kind, row_count)
+            .unwrap_or_else(|error| panic!("{name} failed independent decode: {error}"));
+        assert_eq!(rows.len() as u64, row_count, "{name} row count");
+        if let Some(expected_row) = first_row {
+            assert_eq!(
+                rows.first().map(Vec::as_slice),
+                Some(expected_row),
+                "{name} row"
+            );
+        }
+    }
+
+    let foreign_mismatch = decode_scoped_leaf(
+        &foreign_custody_leaf,
+        RecordScope::Inventory([0x73; 16]),
+        ScopedRowKind::CustodyMember,
+        1,
+    );
+    assert!(
+        matches!(
+            foreign_mismatch,
+            Err(ListReadError::Decode(ListDecodeError::Decode(
+                DecodeError::Invalid {
+                    what: "ordered block scope"
+                }
+            )))
+        ),
+        "one-foreign-scoped-custody-leaf must be refused for its scope identity: {foreign_mismatch:?}"
+    );
+    check_wrong_scope_neutral_leaf(&wrong_scope);
+    [
+        birth_leaf,
+        setting_leaf,
+        custody_leaf,
+        foreign_custody_leaf,
+        wrong_scope,
+    ]
+}
+
+/// Checks that named corpus seeds reach the scoped block, record value block and nonempty
+/// descriptor probes through the `"ordered_blocks_decode"` entry in `REGISTRY`.
+#[test]
+fn ordered_blocks_replay_reaches_scoped_block_and_value_probes() {
+    use granary_core::hash::GrainId;
+    use granary_core::lists::RecordValue;
+
+    let (_, probe) = REGISTRY
+        .iter()
+        .find(|(name, _)| *name == "ordered_blocks_decode")
+        .unwrap();
+    let corpus = fuzz_dir().join("corpus/ordered_blocks_decode");
+    let read_seed = |name: &str| {
+        std::fs::read(corpus.join(name))
+            .unwrap_or_else(|error| panic!("could not read {name} seed: {error}"))
+    };
+    let leaf = read_seed("one-value-leaf");
+    let descriptor = read_seed("one-value-descriptor");
+    let leaf_id = GrainId::of(&leaf);
+    let resolved = RecordValue::decode(&descriptor)
+        .unwrap()
+        .resolve(3, |id, cap| {
+            assert!(leaf.len() <= cap);
+            Ok::<_, std::convert::Infallible>((id == leaf_id).then_some(leaf.as_slice()))
+        })
+        .unwrap();
+    assert_eq!(resolved, b"abc", "one-value-descriptor must be nonempty");
+
+    let [
+        birth_leaf,
+        setting_leaf,
+        custody_leaf,
+        foreign_custody_leaf,
+        wrong_scope,
+    ] = verify_scoped_corpus_seeds(&corpus);
+
+    let scoped_ok = OrderedBlocksProbeOutcome {
+        value_block: false,
+        value_descriptor: false,
+        scoped_block: true,
+    };
+    let rejected = OrderedBlocksProbeOutcome {
+        value_block: false,
+        value_descriptor: false,
+        scoped_block: false,
+    };
+    for (bytes, expected, message) in [
+        (
+            leaf,
+            OrderedBlocksProbeOutcome {
+                value_block: true,
+                value_descriptor: false,
+                scoped_block: false,
+            },
+            "one-value-leaf seed must be accepted only as a value block",
+        ),
+        (
+            descriptor,
+            OrderedBlocksProbeOutcome {
+                value_block: false,
+                value_descriptor: true,
+                scoped_block: false,
+            },
+            "one-value-descriptor seed must be accepted only as a value descriptor",
+        ),
+        (
+            birth_leaf,
+            scoped_ok,
+            "one-birth-scoped-leaf seed must be accepted as a scoped block",
+        ),
+        (
+            setting_leaf,
+            scoped_ok,
+            "one-scoped-setting-leaf seed must be accepted as a scoped block",
+        ),
+        (
+            custody_leaf,
+            scoped_ok,
+            "one-scoped-custody-leaf seed must be accepted as a scoped block",
+        ),
+        (
+            foreign_custody_leaf,
+            rejected,
+            "one-foreign-scoped-custody-leaf seed must be refused because its inventory identity differs from the probe scope",
+        ),
+        (
+            wrong_scope,
+            rejected,
+            "wrong-scope (55-byte neutral name leaf with scope byte 0x03) must not be accepted as a scoped block, value block or descriptor",
+        ),
+    ] {
+        LAST_ORDERED_BLOCKS_PROBE_OUTCOME.set(None);
+        probe(&bytes);
+        assert_eq!(
+            LAST_ORDERED_BLOCKS_PROBE_OUTCOME.get(),
+            Some(expected),
+            "{message}"
+        );
+    }
 }
 
 #[test]

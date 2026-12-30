@@ -16,7 +16,7 @@ pub mod read;
 pub mod rules;
 pub mod validate;
 
-pub use ordered::RecordValue;
+pub use ordered::{RecordScope, RecordValue, ScopedList, ScopedRowKind};
 
 #[cfg(test)]
 mod tests;
