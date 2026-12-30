@@ -17,6 +17,28 @@ use super::{
 use std::io;
 use std::path::{Path, PathBuf};
 
+#[test]
+fn abort_handle_writes_one_command_and_closes() {
+    use std::io::Read as _;
+
+    let (abort, mut reader) = std::os::unix::net::UnixStream::pair().unwrap();
+    super::FuseAbort(std::os::fd::OwnedFd::from(abort).into())
+        .abort()
+        .unwrap();
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes, b"1");
+}
+
+#[test]
+fn abort_handle_returns_the_write_error() {
+    let file = std::fs::File::open("/dev/null").unwrap();
+    assert_eq!(
+        super::FuseAbort(file).abort().unwrap_err().raw_os_error(),
+        Some(fuser::Errno::EBADF.code())
+    );
+}
+
 /// A verdict reduced to what a row compares: the variant's name and, for
 /// the variants that carry one, the error's kind, raw errno and text.
 type Shape = (&'static str, Option<(io::ErrorKind, Option<i32>, String)>);

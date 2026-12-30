@@ -22,6 +22,105 @@ use std::path::{Path, PathBuf};
 
 use granary_core::secure_random::{EntropyUnavailable, SecureRandom};
 
+/// The pinned writable abort file of an attested FUSE connection.
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Debug)]
+pub struct FuseAbort(std::fs::File);
+
+#[cfg(any(test, target_os = "linux"))]
+impl FuseAbort {
+    /// Ends this connection if the kernel still has it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error from writing the fusectl command.
+    pub fn abort(mut self) -> io::Result<()> {
+        use std::io::Write as _;
+
+        self.0.write_all(b"1")
+    }
+}
+
+/// Pins the fusectl directory and returns its mount ID, without a request to a
+/// filesystem that is mounted over it or over a directory above.
+#[cfg(target_os = "linux")]
+fn open_fusectl() -> io::Result<(std::os::fd::OwnedFd, u64)> {
+    use nix::fcntl::{OFlag, open, openat};
+    use nix::sys::stat::Mode;
+
+    // Resolve only one component at a time. O_PATH skips the inode's open
+    // operation, and the next lookup starts only in a verified kernel filesystem.
+    let flags = OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let mut directory = open("/sys", flags, Mode::empty())?;
+    let sys_id = check_mount_filesystem(&directory, b"sysfs")?;
+    for name in ["fs", "fuse"] {
+        let child = openat(&directory, name, flags, Mode::empty())?;
+        if mount_id(&child)? != sys_id {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        directory = child;
+    }
+    let control = openat(&directory, "connections", flags, Mode::empty())?;
+    let control_id = check_mount_filesystem(&control, b"fusectl")?;
+    Ok((control, control_id))
+}
+
+/// Pins the directory of connection `minor` below the fusectl directory
+/// `control`, whose mount ID is `control_id`, without a request to a filesystem
+/// that is mounted over it.
+#[cfg(target_os = "linux")]
+fn open_connection(
+    control: &std::os::fd::OwnedFd,
+    control_id: u64,
+    minor: u32,
+) -> io::Result<std::os::fd::OwnedFd> {
+    use nix::fcntl::{OFlag, openat};
+    use nix::sys::stat::Mode;
+
+    let connection = openat(
+        control,
+        minor.to_string().as_str(),
+        OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+        Mode::empty(),
+    )?;
+    // Not as NotFound, which says that the directory itself is missing.
+    if mount_id(&connection).map_err(io::Error::other)? != control_id {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    Ok(connection)
+}
+
+/// Returns the descriptor's mount ID after checking in mountinfo that it is the
+/// whole of this filesystem type, not a bind mount of one of its folders.
+#[cfg(target_os = "linux")]
+fn check_mount_filesystem(fd: &std::os::fd::OwnedFd, filesystem: &[u8]) -> io::Result<u64> {
+    let id = mount_id(fd)?;
+    if !mountinfo_rows(&read_mountinfo()?)?.iter().any(|row| {
+        u64::from(row.mount_id) == id && row.filesystem == filesystem && row.root == b"/"
+    }) {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    Ok(id)
+}
+
+/// Reads the mount ID of a pinned descriptor, including for bind mounts.
+///
+/// Linux can reuse the ID once the mount is gone.
+///
+/// # Errors
+///
+/// Fails if fdinfo is inaccessible or lacks a numeric mount ID.
+#[cfg(target_os = "linux")]
+pub fn mount_id(fd: &std::os::fd::OwnedFd) -> io::Result<u64> {
+    use std::os::fd::AsRawFd as _;
+
+    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.as_raw_fd()))?;
+    info.lines()
+        .find_map(|line| line.strip_prefix("mnt_id:"))
+        .and_then(|id| id.trim().parse().ok())
+        .ok_or_else(|| io::Error::other("missing descriptor mount ID"))
+}
+
 #[doc(hidden)]
 pub mod fuzz_probe;
 
@@ -280,31 +379,57 @@ impl MountIdentity {
     ///
     /// # Errors
     ///
-    /// Fails if fusectl is unavailable or the connection directory cannot be checked.
+    /// Fails if fusectl is unavailable, or if the connection directory is covered
+    /// by another mount or cannot be checked.
     #[cfg(target_os = "linux")]
     pub fn connection_alive(&self) -> io::Result<bool> {
-        use nix::errno::Errno;
-        use nix::fcntl::{AtFlags, OFlag, open};
-        use nix::sys::stat::{Mode, fstatat};
-        use nix::sys::statfs::{FsType, fstatfs};
-
-        // FUSE_CTL_SUPER_MAGIC from linux/magic.h.
-        const FUSECTL: FsType = FsType(0x6573_5543);
-        let control = open(
-            "/sys/fs/fuse/connections",
-            OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-            Mode::empty(),
-        )?;
-        if fstatfs(&control)?.filesystem_type() != FUSECTL {
-            return Err(io::ErrorKind::Unsupported.into());
-        }
+        let (control, control_id) = open_fusectl()?;
         // Check relative to the verified directory even if its mount is replaced.
         let (_, minor) = self.device;
-        match fstatat(&control, minor.to_string().as_str(), AtFlags::empty()) {
+        match open_connection(&control, control_id, minor) {
             Ok(_) => Ok(true),
-            Err(Errno::ENOENT) => Ok(false),
-            Err(error) => Err(error.into()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
         }
+    }
+
+    /// Pins the abort file while this marked mount is still on top at `path`.
+    ///
+    /// # Errors
+    ///
+    /// Fails for an unmarked or non-anonymous device, inaccessible fusectl,
+    /// a mount crossing within fusectl, or a failed mount attestation.
+    #[cfg(target_os = "linux")]
+    pub fn open_abort(&self, path: &Path) -> io::Result<FuseAbort> {
+        use nix::fcntl::{OFlag, open, openat};
+        use nix::sys::stat::Mode;
+        use std::os::fd::AsRawFd as _;
+
+        let (major, minor) = self.device;
+        if major != 0 || self.mark.is_none() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let (control, control_id) = open_fusectl()?;
+        let connection = open_connection(&control, control_id, minor)?;
+        let abort = openat(
+            &connection,
+            "abort",
+            OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )?;
+        if mount_id(&abort)? != control_id
+            || self.check_unmount_target(path)? != UnmountAction::Proceed
+        {
+            return Err(io::ErrorKind::NotFound.into());
+        }
+        // The procfs magic link opens the pinned fusectl inode even if a
+        // mount has since covered its name. Keep the path fd alive through open.
+        let abort = open(
+            format!("/proc/self/fd/{}", abort.as_raw_fd()).as_str(),
+            OFlag::O_WRONLY | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )?;
+        Ok(FuseAbort(abort.into()))
     }
 
     /// Whether a FUSE row carrying this mount's device and mark is mounted at

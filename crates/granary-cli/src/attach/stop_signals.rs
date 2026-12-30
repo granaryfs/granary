@@ -226,6 +226,7 @@ fn act(signal: libc::c_int, route: &Route) {
                     now().saturating_duration_since(since) >= serving.helper_timeout
                 })
             {
+                super::abort_before_exit();
                 end(signal);
             }
             // Without a coordinator the process is already on its way out.

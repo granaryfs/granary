@@ -21,6 +21,7 @@ use std::os::unix::{
     fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _},
     process::{CommandExt as _, ExitStatusExt as _},
 };
+use std::time::Duration;
 
 #[cfg(not(feature = "conformance-breakage"))]
 mod boot_mount;
@@ -1377,6 +1378,8 @@ struct DaemonSetup<B, K> {
     mode: granary_core::mount_control::Mode,
     facts: Option<granary_client::MountFacts>,
     keepalive: K,
+    /// Receives the settled outcome on the daemon thread, after its fixture cleanup.
+    finish: fn(MountOutcome) -> MountOutcome,
 }
 
 /// A FUSE worker, by its place in the order `run` joins them.
@@ -1413,6 +1416,7 @@ pub(super) struct ReadProbe {
     stop: tokio::sync::watch::Receiver<bool>,
     runtime: tokio::runtime::Runtime,
     held_reply: Option<Arc<HeldPoolRead>>,
+    held_read: Option<std::sync::mpsc::Sender<()>>,
 }
 
 impl ReadProbe {
@@ -1454,11 +1458,20 @@ impl ReadProbe {
 }
 
 impl granary_fuse::CallbackObserver for ReadProbe {
-    /// Parks non-target read workers outside both locks until the daemon stops.
+    /// Parks a held READ or keeps non-target workers outside both locks until stop.
     fn begin(
         &self,
         callback: granary_fuse::Callback,
     ) -> Option<Box<dyn granary_fuse::CallbackScope>> {
+        if callback == granary_fuse::Callback::Read
+            && let Some(held) = &self.held_read
+        {
+            held.send(()).unwrap();
+            // The only worker keeps this READ until the process exits.
+            loop {
+                std::thread::park();
+            }
+        }
         if callback == granary_fuse::Callback::Read
             && let Some(target) = self.panics_on
             && let Some(here) = std::thread::current()
@@ -1710,6 +1723,7 @@ impl Daemon {
                     },
                     facts: None,
                     keepalive: (),
+                    finish: std::convert::identity,
                 }
             },
         )
@@ -1723,6 +1737,16 @@ impl Daemon {
         let scratch = crate::tests::ScratchDir::new();
         let mountpoint = scratch.0.join("mnt");
         std::fs::create_dir_all(&mountpoint).unwrap();
+        Self::start_read_only_at(scratch, mountpoint, panics_on, held_reply)
+    }
+
+    /// Starts the read-only fixture at an existing mountpoint.
+    fn start_read_only_at(
+        scratch: crate::tests::ScratchDir,
+        mountpoint: PathBuf,
+        panics_on: Option<PanicsOn>,
+        held_reply: Option<Arc<HeldPoolRead>>,
+    ) -> ReadDaemon {
         let endings = std::sync::Arc::default();
         let (read_stop, stopped) = tokio::sync::watch::channel(false);
         let (notice, notices) = std::sync::mpsc::channel();
@@ -1746,6 +1770,7 @@ impl Daemon {
                 stop: stopped,
                 runtime: http_fixture::loopback_runtime(),
                 held_reply,
+                held_read: None,
             })),
             endings: std::sync::Arc::clone(&endings),
             ..LiveBackend::default()
@@ -1791,6 +1816,7 @@ impl Daemon {
                     mode: granary_core::mount_control::Mode::ReadOnly,
                     facts: None,
                     keepalive: (),
+                    finish: std::convert::identity,
                 }
             },
         );
@@ -1866,6 +1892,7 @@ impl Daemon {
                     },
                     facts,
                     keepalive: (sync_runtime, control),
+                    finish: std::convert::identity,
                 }
             },
         )
@@ -1966,7 +1993,7 @@ impl Daemon {
                 let _ = outlived_give.send(outlived);
             }
             drop(setup.keepalive);
-            let _ = exited.send(outcome);
+            let _ = exited.send((setup.finish)(outcome));
         });
         let signals = take.recv_timeout(HANG).unwrap();
         if !real_signals {
@@ -4520,6 +4547,391 @@ fn start_readers(
         });
     }
     reads
+}
+
+const HELD_NOTICE_CHILD: &str = "GRANARY_TEST_HELD_NOTICE_CHILD";
+/// Whether that child ends by a stop signal: `true` or `false`.
+const HELD_NOTICE_FORCED: &str = "GRANARY_TEST_HELD_NOTICE_FORCED";
+const HELD_NOTICE_EXIT: i32 = 73;
+
+/// Mounts a filesystem at `target` that never answers.
+fn silent_mount(target: &Path) -> fuser::Session<impl fuser::Filesystem> {
+    let (exit, _) = std::sync::mpsc::channel();
+    let backend = DaemonBackend {
+        session: LiveBackend::default(),
+        cache_close: Arc::new(std::sync::Mutex::new(None)),
+        exit,
+    };
+    let filesystem = granary_fuse::GranaryFs::new(
+        empty_mount_snapshot(true, 0).unwrap(),
+        backend,
+        1,
+        granary_fuse::MountWritability::ReadOnly,
+    )
+    .unwrap();
+    // Nothing runs the session.
+    fuser::Session::new(
+        filesystem,
+        target,
+        &granary_fuse::session_config_with_source(false, "example.com/tools"),
+    )
+    .unwrap()
+}
+
+const ABORT_LOOKUP_CASE: &str = "GRANARY_TEST_ABORT_LOOKUP_CASE";
+/// The exit code of a child that has finished its abort lookup case.
+const ABORT_LOOKUP_EXIT: i32 = 74;
+
+/// Runs one abort lookup case in a child whose mount changes stay private.
+fn assert_abort_lookup(case: &str) {
+    if !require_root(case) {
+        return;
+    }
+    let mut child = OwnedChild(
+        std::process::Command::new("unshare")
+            .args(["--mount", "--propagation", "private"])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "attach::tests::daemon_linux::daemon_linux_abort_lookup_child",
+                "--nocapture",
+            ])
+            .env(ABORT_LOOKUP_CASE, case)
+            .spawn()
+            .unwrap(),
+    );
+    // A test program that finds no such test exits with 0.
+    assert_eq!(
+        child.wait().code(),
+        Some(ABORT_LOOKUP_EXIT),
+        "abort lookup case {case}"
+    );
+}
+
+#[test]
+fn daemon_linux_abort_lookup_refuses_a_covered_target() {
+    assert_abort_lookup("covered-target");
+}
+
+#[test]
+fn daemon_linux_abort_lookup_refuses_a_covered_connection() {
+    assert_abort_lookup("covered-connection");
+}
+
+#[test]
+fn daemon_linux_abort_lookup_refuses_a_covered_file() {
+    assert_abort_lookup("covered-file");
+}
+
+/// An abort would let fuser unmount the cover, which the daemon left alone.
+#[test]
+fn daemon_linux_abort_lookup_offers_no_abort_after_a_refused_unmount() {
+    assert_abort_lookup("refused-unmount");
+}
+
+#[test]
+fn daemon_linux_abort_lookup_starts_under_its_own_cover() {
+    assert_abort_lookup("own-cover");
+}
+
+/// Opens the real abort path with a cover on one part of the lookup.
+#[test]
+#[ignore = "launched in a private mount namespace by assert_abort_lookup"]
+fn daemon_linux_abort_lookup_child() {
+    let Ok(case) = std::env::var(ABORT_LOOKUP_CASE) else {
+        return;
+    };
+    check_abort_lookup(&case);
+    std::process::exit(ABORT_LOOKUP_EXIT);
+}
+
+/// Changes mounts below `/sys`, so it needs a private mount namespace.
+fn check_abort_lookup(case: &str) {
+    let control = Path::new("/sys/fs/fuse/connections");
+    let scratch = crate::tests::ScratchDir::new();
+    if case == "own-cover" {
+        // Reveal the underlying sysfs directory as the new daemon's mountpoint.
+        granary_fuse::detach_unmount(control).unwrap();
+        let mounted = Daemon::start_read_only_at(scratch, control.to_owned(), None, None);
+        assert!(mounted.daemon.open_root().metadata().unwrap().is_dir());
+        mounted.daemon.signal();
+        assert_eq!(mounted.daemon.exited(), MountOutcome::Clean);
+        assert!(!mounted.daemon.listed());
+        return;
+    }
+
+    let daemon = Daemon::start(committed(), false, Duration::ZERO, None);
+    let target = &daemon.mountpoint;
+    let identity = MountIdentity::capture(target).unwrap();
+    drop(identity.open_abort(target).unwrap());
+    match case {
+        "covered-target" => {
+            mount_tmpfs("abort-lookup-cover", target);
+            let refused = identity.open_abort(target);
+            granary_fuse::detach_unmount(target).unwrap();
+            refused.unwrap_err();
+        }
+        "covered-connection" => {
+            assert!(identity.connection_alive().unwrap());
+            // Its number is not found below a bind mount of one connection.
+            run_mount_tool(
+                "mount",
+                &[
+                    OsStr::new("--bind"),
+                    daemon.connection().as_os_str(),
+                    control.as_os_str(),
+                ],
+            );
+            let unknown = identity.connection_alive();
+            granary_fuse::detach_unmount(control).unwrap();
+            assert_eq!(unknown.unwrap_err().kind(), std::io::ErrorKind::Unsupported);
+            // Any request to this directory's filesystem would wait for a worker.
+            let cover = silent_mount(&daemon.connection());
+            let refused = identity.open_abort(target);
+            let unknown = identity.connection_alive();
+            drop(cover);
+            assert_eq!(refused.unwrap_err().kind(), std::io::ErrorKind::Unsupported);
+            assert_eq!(unknown.unwrap_err().kind(), std::io::ErrorKind::Unsupported);
+        }
+        "covered-file" => {
+            let fifo = scratch.0.join("fifo");
+            run_mount_tool("mkfifo", &[fifo.as_os_str()]);
+            let abort = daemon.connection().join("abort");
+            run_mount_tool(
+                "mount",
+                &[OsStr::new("--bind"), fifo.as_os_str(), abort.as_os_str()],
+            );
+            // A writable O_NONBLOCK open would get ENXIO before checking the mount ID.
+            let refused = identity.open_abort(target);
+            granary_fuse::detach_unmount(&abort).unwrap();
+            assert_eq!(refused.unwrap_err().kind(), std::io::ErrorKind::NotFound);
+        }
+        "refused-unmount" => {
+            mount_tmpfs("abort-lookup-cover", target);
+            daemon.signal();
+            assert_ne!(daemon.exited(), MountOutcome::Clean);
+            assert!(set_exit_abort(None).is_none());
+            granary_fuse::detach_unmount(target).unwrap();
+            assert!(identity.listed().unwrap());
+            granary_fuse::detach_unmount(target).unwrap();
+            return;
+        }
+        _ => panic!("unknown abort lookup case {case}"),
+    }
+    daemon.signal();
+    assert_eq!(daemon.exited(), MountOutcome::Clean);
+}
+
+/// Releases a failed child's blocked syscall before `OwnedChild` kills and reaps it.
+struct AbortOnDrop(std::fs::File);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        use std::io::Write as _;
+
+        let _ = self.0.write_all(b"1");
+    }
+}
+
+/// An exit after the shutdown releases a READ that a blocked notice waits for.
+#[test]
+fn daemon_linux_exit_aborts_a_blocked_notice() {
+    assert_exit_aborts_a_blocked_notice("daemon_linux_exit_aborts_a_blocked_notice", false);
+}
+
+/// So does the exit by a stop signal that ends the wait for an unmount helper.
+#[test]
+fn daemon_linux_forced_exit_aborts_a_blocked_notice() {
+    assert_exit_aborts_a_blocked_notice("daemon_linux_forced_exit_aborts_a_blocked_notice", true);
+}
+
+/// Exit must release a buffered READ even when a kernel notice keeps the daemon alive.
+fn assert_exit_aborts_a_blocked_notice(row: &str, forced: bool) {
+    if !require_root(row) {
+        return;
+    }
+    let neighbour = Daemon::start(committed(), false, Duration::ZERO, None);
+    let scratch = crate::tests::ScratchDir::new();
+    let mountpoint = scratch.0.join("mnt");
+    let _files = ControlFiles::new(&mountpoint, 0);
+    let mut command = signal_state_command(["SIGHUP", "default", "blocked", "none"]);
+    command
+        .args([
+            "--ignored",
+            "--exact",
+            "attach::tests::daemon_linux::daemon_linux_exit_aborts_a_blocked_notice_child",
+            "--nocapture",
+        ])
+        .env(HELD_NOTICE_CHILD, &scratch.0)
+        .env(HELD_NOTICE_FORCED, forced.to_string())
+        // Zero seconds: the first signal during the wait ends the process.
+        .env("HELPER_TIMEOUT", "0");
+    let mut mounted = MountedChild {
+        child: Some(OwnedChild(command.spawn().unwrap())),
+        target: mountpoint.clone(),
+    };
+    let child = mounted.child.as_mut().unwrap();
+    wait_owner_ready(child, &scratch.0.join("ready"));
+    // The child cannot start its notification until the parent sends a READ.
+    let _cleanup = AbortOnDrop(
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(Daemon::connection_path(&mountpoint).join("abort"))
+            .unwrap(),
+    );
+    let reads = start_readers(&mountpoint, 1);
+    if forced {
+        assert_eq!(child.wait().signal(), Some(libc::SIGTERM));
+    } else {
+        assert_eq!(child.wait().code(), Some(HELD_NOTICE_EXIT));
+    }
+    let error = reads.recv_timeout(HANG).unwrap().unwrap_err();
+    assert!(
+        matches!(
+            error.raw_os_error(),
+            Some(libc::ECONNABORTED | libc::EIO | libc::ENOTCONN)
+        ),
+        "{error}"
+    );
+    drop(neighbour.open_root());
+    neighbour.signal();
+    assert_eq!(neighbour.exited(), MountOutcome::Clean);
+}
+
+/// Holds the session's sole READ reply and verifies its notice is blocked in the kernel.
+#[test]
+#[ignore = "launched by daemon_linux_exit_aborts_a_blocked_notice"]
+fn daemon_linux_exit_aborts_a_blocked_notice_child() {
+    let Some(directory) = std::env::var_os(HELD_NOTICE_CHILD).map(PathBuf::from) else {
+        return;
+    };
+    let forced = std::env::var(HELD_NOTICE_FORCED).unwrap() == "true";
+    if forced {
+        stop_signals::watch().unwrap();
+    }
+    let mountpoint = directory.join("mnt");
+    std::fs::create_dir(&mountpoint).unwrap();
+    let (entered, reading) = std::sync::mpsc::channel();
+    let (notifier, bound) = std::sync::mpsc::channel();
+    let engine = Arc::new(FakeStop::answering(committed()));
+    let daemon = Daemon::start_body(
+        mountpoint.clone(),
+        None,
+        Some(Arc::clone(&engine)),
+        #[cfg(feature = "overlay-fault-tests")]
+        None,
+        None,
+        forced,
+        move |serving| {
+            let args = parse_mount(&mount_argv(&["--trust-server"])).unwrap();
+            let explicit = args.explicit();
+            let store = HttpStore::new(
+                &explicit.endpoint,
+                explicit.tls_pins.clone(),
+                &AmbientNetwork,
+            )
+            .unwrap();
+            DaemonSetup {
+                backend: LiveBackend {
+                    read_probe: Some(Arc::new(ReadProbe {
+                        panics_on: None,
+                        notices: std::sync::mpsc::channel().0,
+                        stop: tokio::sync::watch::channel(false).1,
+                        runtime: http_fixture::loopback_runtime(),
+                        held_reply: None,
+                        held_read: Some(entered),
+                    })),
+                    ..LiveBackend::default()
+                },
+                snapshot: read_mount_snapshot(),
+                writability: granary_fuse::MountWritability::ReadOnly,
+                config: granary_fuse::writable_session_config(),
+                wire: MountWireSnapshot {
+                    config: None,
+                    handle: store.wire_bytes(),
+                    endpoint: explicit.endpoint.clone(),
+                    pinned_seq: None,
+                },
+                bind: Some(Box::new(move |mut view| {
+                    notifier.send(view.take_notifier().unwrap()).unwrap();
+                    let _ = serving.send(());
+                    Ok(())
+                })),
+                stop: Some(engine),
+                reads: None,
+                store: PathBuf::from("store"),
+                mode: granary_core::mount_control::Mode::Writable {
+                    bound_seconds: 1,
+                    store: b"store".to_vec(),
+                },
+                facts: None,
+                keepalive: (),
+                finish: |outcome| {
+                    assert_eq!(outcome, MountOutcome::CacheCloseFailed);
+                    drop(AbortAtExit);
+                    std::process::exit(HELD_NOTICE_EXIT);
+                },
+            }
+        },
+    );
+    daemon.wait_mounted();
+    let ino = std::fs::metadata(mountpoint.join("data-0")).unwrap().ino();
+    if forced {
+        // The daemon hands over the file just before it waits for an unmount helper.
+        let identity = MountIdentity::capture(&mountpoint).unwrap();
+        set_exit_abort(Some(identity.open_abort(&mountpoint).unwrap()));
+    }
+    std::fs::write(directory.join("ready"), b"").unwrap();
+    reading
+        .recv_timeout(HANG)
+        .expect("no READ reached the worker");
+    wait_for_blocked_notice(bound.recv_timeout(HANG).unwrap(), ino);
+    if forced {
+        let _wait = stop_signals::HelperWait::start();
+        // Not from the parent: starting `kill` there closes its copy of the file
+        // being read, and that FLUSH would wait for the held worker.
+        send_signal("TERM", std::process::id());
+        pause(HANG);
+        panic!("the stop signal did not end the child");
+    }
+    daemon.signal();
+    panic!(
+        "daemon returned instead of exiting the child: {:?}",
+        daemon.exited()
+    );
+}
+
+/// Starts a real inode invalidation and waits for its uninterruptible kernel sleep.
+fn wait_for_blocked_notice(notifier: Arc<dyn granary_fuse::ViewNotifier>, ino: u64) {
+    let (task, notifying) = std::sync::mpsc::channel();
+    let notice = std::thread::spawn(move || {
+        task.send(std::fs::read_link("/proc/thread-self").unwrap())
+            .unwrap();
+        notifier.inval_inode(ino)
+    });
+    let status = Path::new("/proc")
+        .join(notifying.recv_timeout(HANG).unwrap())
+        .join("status");
+    let started = std::time::Instant::now();
+    loop {
+        assert!(
+            !notice.is_finished(),
+            "notice returned before the READ ended"
+        );
+        assert!(
+            started.elapsed() < HANG,
+            "notice never blocked in the kernel"
+        );
+        if stop_signals::read_status(status.to_str().unwrap())
+            .unwrap()
+            .lines()
+            .any(|line| line.starts_with("State:\tD"))
+        {
+            break;
+        }
+        pause(Duration::from_millis(5));
+    }
 }
 
 /// Holds a pool worker beyond the drain deadline after it has sent its reply.

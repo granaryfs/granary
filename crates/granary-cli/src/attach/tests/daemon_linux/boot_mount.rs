@@ -266,30 +266,6 @@ fn daemon_linux_boot_mount_from_its_card() {
     assert!(mounted.child.as_mut().unwrap().wait().success());
 }
 
-/// Mounts a filesystem at `target` that never answers.
-fn silent_mount(target: &Path) -> fuser::Session<impl fuser::Filesystem> {
-    let (exit, _) = std::sync::mpsc::channel();
-    let backend = DaemonBackend {
-        session: LiveBackend::default(),
-        cache_close: Arc::new(std::sync::Mutex::new(None)),
-        exit,
-    };
-    let filesystem = granary_fuse::GranaryFs::new(
-        empty_mount_snapshot(true, 0).unwrap(),
-        backend,
-        1,
-        granary_fuse::MountWritability::ReadOnly,
-    )
-    .unwrap();
-    // Nothing runs the session.
-    fuser::Session::new(
-        filesystem,
-        target,
-        &granary_fuse::session_config_with_source(false, "example.com/tools"),
-    )
-    .unwrap()
-}
-
 /// A mount that never answers keeps every caller waiting that touches its path.
 #[test]
 fn daemon_linux_boot_does_not_touch_a_mount_that_never_answers() {

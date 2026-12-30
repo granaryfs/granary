@@ -2,14 +2,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::ffi::OsStr;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io;
-use std::os::fd::{AsRawFd as _, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::PathBuf;
 
 use crate::Mount;
 use granary_dir_stream::DirStream;
+use granary_fuse::mount_id;
 use nix::fcntl::{AtFlags, OFlag, open, openat};
 use nix::sys::stat::{FileStat, Mode, SFlag, dev_t, fstat, fstatat, major, minor};
 
@@ -112,16 +113,6 @@ fn entry_kind(stat: &FileStat) -> io::Result<SFlag> {
     } else {
         Err(io::Error::other("linked or special entry"))
     }
-}
-
-/// The ID of the mount that holds `fd`. Linux can give it out again when that
-/// mount is gone.
-pub(super) fn mount_id(fd: &OwnedFd) -> io::Result<u64> {
-    let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.as_raw_fd()))?;
-    info.lines()
-        .find_map(|line| line.strip_prefix("mnt_id:"))
-        .and_then(|id| id.trim().parse().ok())
-        .ok_or_else(|| io::Error::other("missing descriptor mount ID"))
 }
 
 #[cfg(test)]
