@@ -229,7 +229,7 @@ use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::task::Poll;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use granary_core::binfmt::BIN_MAX_BYTES;
@@ -239,8 +239,8 @@ use granary_core::rootstore::{RootStore, SEQ_KEY_DIGITS};
 use granary_net::accept::SHUTDOWN_DEADLINE;
 use granary_store::bounds::{META_MAX_BYTES, ROOT_MAX_BYTES};
 use granary_store::shield::ShieldedStore;
-use http_body_util::{BodyExt, Full};
-use hyper::body::{Body, Bytes, Incoming};
+use http_body_util::BodyExt;
+use hyper::body::{Body, Bytes, Frame, Incoming, SizeHint};
 use hyper::header::{
     ALLOW, CACHE_CONTROL, CONNECTION, CONTENT_RANGE, CONTENT_TYPE, ETAG, HeaderName, HeaderValue,
     IF_NONE_MATCH, RANGE, RETRY_AFTER,
@@ -1346,17 +1346,10 @@ impl ReadBudget {
     }
 }
 
-/// A live charge against a [`ReadBudget`], released on DROP.
+/// A live charge against a [`ReadBudget`], released on drop.
 ///
-/// **RAII, and here the destructor is doing something no matched release
-/// call could.** This value does not live on the request's stack: it is
-/// moved into the response body and dropped by the TRANSPORT, whenever
-/// the last clone of the body's bytes goes away — which is after the
-/// final frame is written, or when the peer disappears mid-response, or
-/// when the connection's lifetime bound closes it under a peer that
-/// stopped reading. There is no point in this layer's code where "the
-/// response is finished" could be written down, which is exactly why the
-/// release is a destructor and not a statement.
+/// Once attached to a piece, its charge follows the bytes through the last
+/// transport clone or nonempty slice, including flow-control waits and cancellation.
 #[derive(Debug)]
 pub(crate) struct ReadCharge {
     budget: Arc<ReadBudget>,
@@ -1377,8 +1370,7 @@ impl Drop for ReadCharge {
     }
 }
 
-/// `Bytes::from_owner` keeps the vector charge or store pin alive through
-/// the last transport clone or slice, including HTTP/2 flow-control waits.
+/// Owns a response piece and its optional read charge.
 #[derive(Debug)]
 struct ChargedBody {
     body: ResponseBody,
@@ -1390,6 +1382,82 @@ struct ChargedBody {
 impl AsRef<[u8]> for ChargedBody {
     fn as_ref(&self) -> &[u8] {
         self.body.as_ref()
+    }
+}
+
+impl ChargedBody {
+    /// Moves a piece into bytes that retain its charge or pin through the last clone or nonempty slice.
+    fn into_bytes(self) -> Bytes {
+        match self {
+            Self {
+                body: ResponseBody::Owned(body),
+                _charge: None,
+            } => Bytes::from(body),
+            owner => Bytes::from_owner(owner),
+        }
+    }
+}
+
+/// An HTTP response body that yields one data frame per nonempty piece.
+///
+/// Each frame's bytes retain their own storage and any charge or store pin.
+#[derive(Debug)]
+pub struct ResponsePieces {
+    // A single piece needs no allocation for the queue.
+    first: Option<Bytes>,
+    rest: std::vec::IntoIter<Bytes>,
+    // Unknown if the total wire length exceeds u64::MAX.
+    remaining: Option<u64>,
+}
+
+impl ResponsePieces {
+    /// Keeps the pieces in wire order, drops empty ones and adds up the lengths if the sum fits.
+    pub(crate) fn new(pieces: impl IntoIterator<Item = Bytes>) -> Self {
+        let mut pieces = pieces.into_iter().filter(|piece| !piece.is_empty());
+        let first = pieces.next();
+        let rest = pieces.collect::<Vec<_>>().into_iter();
+        let remaining = first
+            .iter()
+            .chain(rest.as_slice())
+            .try_fold(0_u64, |len, piece| {
+                len.checked_add(u64::try_from(piece.len()).ok()?)
+            });
+        Self {
+            first,
+            rest,
+            remaining,
+        }
+    }
+}
+
+impl Body for ResponsePieces {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    /// Transfers one piece and updates the length hint when it is known.
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        let piece = self.first.take().or_else(|| self.rest.next());
+        Poll::Ready(piece.map(|piece| {
+            self.remaining = self
+                .remaining
+                .and_then(|len| len.checked_sub(u64::try_from(piece.len()).ok()?));
+            Ok(Frame::data(piece))
+        }))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.first.is_none() && self.rest.as_slice().is_empty()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        match self.remaining {
+            Some(len) => SizeHint::with_exact(len),
+            None if self.is_end_stream() => SizeHint::with_exact(0),
+            None => SizeHint::default(),
+        }
     }
 }
 
@@ -1746,7 +1814,7 @@ fn insert_computed(headers: &mut HeaderMap, name: HeaderName, value: &str) {
 /// so it goes over through `HeaderValue::from_static` and cannot fail.
 /// The body is MOVED, never copied. `Date` and `Content-Length` are
 /// hyper's to supply.
-fn render(outcome: Outcome, drain: Drain) -> Response<Full<Bytes>> {
+fn render(outcome: Outcome, drain: Drain) -> Response<ResponsePieces> {
     render_charged(outcome, drain, None)
 }
 
@@ -1756,7 +1824,7 @@ fn render_charged(
     outcome: Outcome,
     drain: Drain,
     charge: Option<ReadCharge>,
-) -> Response<Full<Bytes>> {
+) -> Response<ResponsePieces> {
     let status = code(outcome.status());
     let mut headers = HeaderMap::new();
 
@@ -1800,14 +1868,12 @@ fn render_charged(
     }
 
     let refusal = outcome.error();
-    let bytes = match (outcome.into_response_body(), charge) {
-        (ResponseBody::Owned(body), None) => Bytes::from(body),
-        (body, charge) => Bytes::from_owner(ChargedBody {
-            body,
-            _charge: charge,
-        }),
-    };
-    let mut response = Response::new(Full::new(bytes));
+    let bytes = ChargedBody {
+        body: outcome.into_response_body(),
+        _charge: charge,
+    }
+    .into_bytes();
+    let mut response = Response::new(ResponsePieces::new([bytes]));
     if let Some(reason) = refusal {
         response.extensions_mut().insert(reason);
     }
@@ -2265,7 +2331,7 @@ impl<R> GrainService<R> {
     }
 
     #[cfg(test)]
-    pub(crate) async fn request_for_test<B>(&self, request: Request<B>) -> Response<Full<Bytes>>
+    pub(crate) async fn request_for_test<B>(&self, request: Request<B>) -> Response<ResponsePieces>
     where
         R: RootStore + BinStore,
         B: Body<Data = Bytes> + Unpin,
@@ -2592,7 +2658,7 @@ impl<R> std::fmt::Debug for GrainService<R> {
 }
 
 impl<R: RootStore + BinStore + 'static> Service<Request<Incoming>> for GrainService<R> {
-    type Response = Response<Full<Bytes>>;
+    type Response = Response<ResponsePieces>;
     /// **`Infallible`, and that is a property of this layer.** Every
     /// refusal is a response with a status and a token; there is no
     /// error a `GranaryFS` server reports by failing to answer.
@@ -2697,7 +2763,7 @@ async fn respond<R, B>(
     max_extent: Option<u32>,
     bounds: Bounds<'_>,
     request: Request<B>,
-) -> Response<Full<Bytes>>
+) -> Response<ResponsePieces>
 where
     R: RootStore + BinStore,
     B: Body<Data = Bytes> + Unpin,
@@ -2937,14 +3003,12 @@ fn method_label(method: &Method) -> &'static str {
 /// `response_bytes_produced` total. It measures production by the adapter,
 /// before the peer's receipt of response-body DATA frames.
 fn served(
-    response: &Response<Full<Bytes>>,
+    response: &Response<ResponsePieces>,
     operation: Option<&'static str>,
     request_bytes: Option<u64>,
     write_budget: &WriteBudget,
 ) {
-    // Exact for `Full`, whose whole body is in hand; `0` is the honest
-    // reading of a body whose length is unknown, and no such body is
-    // constructible here.
+    // The length includes all pieces before the transport takes any frames.
     let bytes = response.body().size_hint().exact().unwrap_or(0);
     write_budget.record_response_bytes(bytes);
     // Every token this server writes comes from §8.2's closed vocabulary
@@ -3020,7 +3084,7 @@ async fn answer<R, B>(
     observation: Option<&mut RequestObservation<'_>>,
     request_bytes: &mut Option<u64>,
     principal_observed: &mut Option<PrincipalId>,
-) -> Response<Full<Bytes>>
+) -> Response<ResponsePieces>
 where
     R: RootStore + BinStore,
     B: Body<Data = Bytes> + Unpin,
@@ -3140,7 +3204,7 @@ async fn answer_intent_or_other<R, B>(
     body: B,
     request_bytes: &mut Option<u64>,
     principal_observed: &mut Option<PrincipalId>,
-) -> Response<Full<Bytes>>
+) -> Response<ResponsePieces>
 where
     R: RootStore + BinStore,
     B: Body<Data = Bytes> + Unpin,
@@ -3319,7 +3383,7 @@ where
             // **CHARGED and SHED sequence their releases differently, and
             // the difference is what takes over from the permit.** On the
             // charged path the CHARGE does: these bytes are accounted
-            // from here to the response body's destructor, so the permit
+            // for as long as the piece's bytes are held, so the permit
             // goes back and the buffer travels with the response. On the
             // shed path NOTHING does — the budget has just said it cannot
             // hold them — so keeping them across the drain would be the
@@ -3534,7 +3598,7 @@ async fn accept_and_dispatch<R, B>(
     declared_len: Option<u64>,
     body: B,
     request_bytes: &mut Option<u64>,
-) -> Response<Full<Bytes>>
+) -> Response<ResponsePieces>
 where
     R: RootStore + BinStore,
     B: Body<Data = Bytes> + Unpin,

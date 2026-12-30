@@ -13,11 +13,12 @@ use granary_core::rootstore::{HintRead, HintToken, RootStore, RootStoreError};
 use granary_net::accept::AcceptConfig;
 use granary_store::shield::{ShieldConfig, ShieldMode, ShieldedStore};
 use tokio::sync::watch;
-use tokio::time::{error::Elapsed, timeout};
+use tokio::time::timeout;
 
 use super::{
-    BASE, BRIEF, Duration, GENEROUS, JoinHandle, Loopback, OpenRead, Reply, StalledRead, WIDE_BIN,
+    BASE, BRIEF, GENEROUS, JoinHandle, Loopback, OpenRead, Reply, StalledRead, WIDE_BIN,
     assert_extent_refusals, bin_body, open_wide_read, pause, plant, plant_wide_bin, ranged, spawn,
+    wait_until,
 };
 use crate::adapter::{GrainService, READ_PERMITS, TEST_WORKER_THREADS};
 use crate::admission::DECLARED_MAX_EXTENT;
@@ -174,7 +175,7 @@ impl ShieldLoop {
     // An entered request may still be choosing between leading and waiting.
     // Wait for each one to reach the gated origin or register as a waiter.
     async fn wait_for_reads(&self, count: u64) {
-        let arrived = until(|| {
+        let arrived = wait_until(|| {
             let waiting = self.server.store.stats().active_waiters();
             self.origin_bin_reads()
                 .saturating_add(u64::try_from(waiting).unwrap_or(u64::MAX))
@@ -183,15 +184,6 @@ impl ShieldLoop {
         .await;
         assert!(arrived.is_ok(), "requests never arrived");
     }
-}
-
-async fn until(predicate: impl Fn() -> bool) -> Result<(), Elapsed> {
-    timeout(GENEROUS, async {
-        while !predicate() {
-            pause(Duration::from_millis(5)).await;
-        }
-    })
-    .await
 }
 
 fn slice(from: usize, to: usize) -> Vec<u8> {
@@ -425,7 +417,7 @@ async fn assert_read_accounting(
     free_permits: usize,
 ) {
     let budget = fixture.server.service.read_budget();
-    let settled = until(|| {
+    let settled = wait_until(|| {
         (
             budget.in_flight(),
             fixture.server.service.read_permits_available(),

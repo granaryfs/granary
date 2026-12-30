@@ -258,7 +258,7 @@ impl Material {
     where
         S: hyper::service::Service<
                 hyper::Request<hyper::body::Incoming>,
-                Response = hyper::Response<http_body_util::Full<hyper::body::Bytes>>,
+                Response = hyper::Response<crate::ResponsePieces>,
                 Error = std::convert::Infallible,
             > + Clone
             + Send

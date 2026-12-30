@@ -80,14 +80,14 @@ impl<S> ObservedService<S> {
     }
 }
 
-impl<S, B> Service<Request<B>> for ObservedService<S>
+impl<S, B, R> Service<Request<B>> for ObservedService<S>
 where
-    S: Service<Request<B>, Response = Response<Full<Bytes>>> + Send + Sync + 'static,
+    S: Service<Request<B>, Response = Response<R>> + Send + Sync + 'static,
     S::Future: Send + 'static,
     S::Error: Send + 'static,
     B: Send + 'static,
 {
-    type Response = Response<Full<Bytes>>;
+    type Response = Response<R>;
     type Error = S::Error;
     type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
 

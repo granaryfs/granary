@@ -4,11 +4,11 @@
 //! Export happens after the timed interval. The runner attaches venue metadata.
 
 use super::*;
+use crate::ResponsePieces;
 pub(super) use crate::quantile;
 use granary_core::authority_answer as codec;
-use http_body_util::{BodyExt as _, Full};
+use http_body_util::BodyExt as _;
 use hyper::Response;
-use hyper::body::Bytes;
 use std::fmt::Write as _;
 use std::io::Write as _;
 
@@ -104,7 +104,7 @@ pub(super) fn checked_status(
     codec::decode_status(bytes).map_err(|_| "status success body does not decode")
 }
 pub(super) async fn status(
-    response: Response<Full<Bytes>>,
+    response: Response<ResponsePieces>,
 ) -> Result<codec::VolumeStatus, &'static str> {
     let (parts, body) = response.into_parts();
     let bytes = body

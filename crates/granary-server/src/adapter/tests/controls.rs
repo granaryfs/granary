@@ -100,7 +100,7 @@ pub(super) fn request<B>(
     request
 }
 
-async fn through<R, B>(service: &GrainService<R>, request: Request<B>) -> Response<Full<Bytes>>
+async fn through<R, B>(service: &GrainService<R>, request: Request<B>) -> Response<ResponsePieces>
 where
     R: RootStore + BinStore,
     B: Body<Data = Bytes> + Unpin,
@@ -1492,7 +1492,7 @@ impl Drop for AuthorityVenue {
     }
 }
 
-async fn response_tuple_controls(response: Response<Full<Bytes>>) -> ResponseTuple {
+async fn response_tuple_controls(response: Response<ResponsePieces>) -> ResponseTuple {
     use http_body_util::BodyExt;
     let status = response.status().as_u16();
     let token = response

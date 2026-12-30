@@ -203,7 +203,7 @@ mod conformance_http;
 #[cfg(test)]
 mod stream_floor;
 
-pub use adapter::{Draining, GrainService, WireByteHandle, worker_threads};
+pub use adapter::{Draining, GrainService, ResponsePieces, WireByteHandle, worker_threads};
 pub use admission::{Admitted, Conditionals, Operation, Refusal, RequestHead, admit};
 pub use authority::content::{
     PublicationValidator, ValidationAttempt, ValidationCandidate, ValidationError,

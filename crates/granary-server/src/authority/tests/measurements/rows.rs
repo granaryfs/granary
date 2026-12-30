@@ -7,6 +7,7 @@ use super::super::super::file_log::{FileLogOn, StdFileOps};
 use super::io::{Call, DiskStore, TimedFileOps, TimedStore, Timings};
 use super::output::{distribution, status, write};
 use super::*;
+use crate::ResponsePieces;
 use granary_core::binstore::BinStore;
 use granary_core::enrollment::{ClientSpkiDigest, EnrollmentSet, TenantName, encode_set};
 use http_body_util::{BodyExt as _, Full};
@@ -278,7 +279,7 @@ where
             driver,
         ))
     }
-    pub(super) async fn send(&self, r: Request<Full<Bytes>>) -> hyper::Response<Full<Bytes>> {
+    pub(super) async fn send(&self, r: Request<Full<Bytes>>) -> hyper::Response<ResponsePieces> {
         self.service.request_for_test(r).await
     }
 

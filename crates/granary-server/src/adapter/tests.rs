@@ -14,10 +14,11 @@
 //! mod tests;` — the sibling-directory form.
 
 use super::{
-    Accepted, BodyCap, Bounds, DRAIN_BUDGET_BYTES, DRAIN_MAX_WAIT, Drain, GRANARY_ERROR,
-    GrainService, HeadParts, OTHER_METHOD, OverCap, PERMITTED_READ_TRANSIENT_CEILING_BYTES,
-    READ_BODY_BUDGET_BYTES, READ_PERMITS, READ_TRANSIENT_PEAK_BYTES, ReadBudget, ReadKind,
-    SHUTDOWN_DEADLINE, TEST_WORKER_THREADS, UploadPace, VERIFY_PERMIT_MAX_WAIT, VERIFY_PERMITS_MAX,
+    Accepted, BodyCap, Bounds, ChargedBody, DRAIN_BUDGET_BYTES, DRAIN_MAX_WAIT, Drain,
+    GRANARY_ERROR, GrainService, HeadParts, OTHER_METHOD, OverCap,
+    PERMITTED_READ_TRANSIENT_CEILING_BYTES, READ_BODY_BUDGET_BYTES, READ_PERMITS,
+    READ_TRANSIENT_PEAK_BYTES, ReadBudget, ReadKind, ResponsePieces, SHUTDOWN_DEADLINE,
+    TEST_WORKER_THREADS, UploadPace, VERIFY_PERMIT_MAX_WAIT, VERIFY_PERMITS_MAX,
     WRITE_ACCEPT_MAX_WAIT, WRITE_ACCEPT_MAX_WAIT_SHIPPED, WRITE_ACCEPT_STEP_BYTES,
     WRITE_ACCEPT_STEP_BYTES_SHIPPED, WRITE_BODY_BUDGET_BYTES, WRITE_BUDGET_GRANULE_BYTES,
     WriteBudget, accept_body, answer, charge_target, drain_to_budget, modelled_transient_peak,
@@ -32,7 +33,7 @@ use crate::loopback::{not_a_decodable_bin, target_for, valid_bin};
 use crate::policy::VerifyPolicy;
 use crate::wire::{
     Allow, CacheControl, ContentType, ETag, ErrorToken, Outcome, PublishConflict, PublishRefusal,
-    Resource, Status, StatusRefusal,
+    Resource, ResponseBody, Status, StatusRefusal,
 };
 use granary_core::binfmt::{BIN_MAX_BYTES, FRAME_COMP_MAX};
 use granary_core::binstore::BinStore;
@@ -61,7 +62,7 @@ use std::time::Duration;
 use tokio::sync::{Semaphore, watch};
 use tokio::time::timeout;
 
-/// A no-runtime executor for the rendering rows: a `Full` body is
+/// A no-runtime executor for the rendering rows: a `ResponsePieces` body is
 /// `Ready` on its first poll, so a `Pending` would mean the test is
 /// wrong rather than the code.
 fn block_on<F: Future>(future: F) -> F::Output {
@@ -69,7 +70,7 @@ fn block_on<F: Future>(future: F) -> F::Output {
     let mut context = Context::from_waker(Waker::noop());
     match future.as_mut().poll(&mut context) {
         Poll::Ready(value) => value,
-        Poll::Pending => panic!("a Full body never yields"),
+        Poll::Pending => panic!("a ResponsePieces body never yields"),
     }
 }
 
@@ -79,21 +80,164 @@ fn body(bytes: Vec<u8>) -> Full<Bytes> {
 }
 
 /// The rendered response's body, collected.
-fn body_of(response: Response<Full<Bytes>>) -> Bytes {
+fn body_of(response: Response<ResponsePieces>) -> Bytes {
     let Ok(collected) = block_on(response.into_body().collect());
     collected.to_bytes()
 }
 
 /// A named field's value as a string, or `None`.
-fn field(response: &Response<Full<Bytes>>, name: &HeaderName) -> Option<String> {
+fn field(response: &Response<ResponsePieces>, name: &HeaderName) -> Option<String> {
     response
         .headers()
         .get(name)
         .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned())
 }
 
-fn token(response: &Response<Full<Bytes>>) -> Option<String> {
+fn token(response: &Response<ResponsePieces>) -> Option<String> {
     field(response, &GRANARY_ERROR)
+}
+
+/// Checks the length and ownership boundary at each transition of a two-piece body.
+#[tokio::test]
+async fn response_pieces_release_independently() {
+    for frames_to_take in 0..=2 {
+        let budget = Arc::new(ReadBudget::new(10));
+        let pieces = [b"ab".to_vec(), b"cde".to_vec()].map(|data| {
+            let charge = budget.take(data.len() as u64, ReadKind::Bulk).unwrap();
+            ChargedBody {
+                body: ResponseBody::Owned(data),
+                _charge: Some(charge),
+            }
+            .into_bytes()
+        });
+        let mut body = ResponsePieces::new(pieces);
+        assert_eq!(body.size_hint().exact(), Some(5));
+        assert!(!body.is_end_stream());
+        assert_eq!(budget.in_flight(), 5);
+        if frames_to_take != 0 {
+            let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+            assert_eq!(first, b"ab".as_slice());
+            assert_eq!(body.size_hint().exact(), Some(3));
+            assert!(!body.is_end_stream());
+            assert_eq!(budget.in_flight(), 5, "first frame is still live");
+            if frames_to_take == 1 {
+                drop(body);
+                assert_eq!(budget.in_flight(), 2, "only the queued piece was released");
+                drop(first);
+                assert_eq!(budget.in_flight(), 0);
+                continue;
+            }
+            drop(first);
+            assert_eq!(budget.in_flight(), 3);
+        }
+        if frames_to_take == 2 {
+            let second = body.frame().await.unwrap().unwrap().into_data().unwrap();
+            assert_eq!(second, b"cde".as_slice());
+            assert_eq!(body.size_hint().exact(), Some(0));
+            assert!(body.is_end_stream());
+            assert!(body.frame().await.is_none());
+            assert_eq!(budget.in_flight(), 3, "second frame is still live");
+            drop(second);
+            assert_eq!(budget.in_flight(), 0);
+        }
+        drop(body);
+        assert_eq!(
+            budget.in_flight(),
+            0,
+            "dropped after {frames_to_take} frames"
+        );
+    }
+}
+
+/// An absent or empty piece contributes neither a frame nor a wire byte.
+#[test]
+fn response_pieces_skip_empty_frames() {
+    let mut empty = ResponsePieces::new([]);
+    assert_eq!(empty.size_hint().exact(), Some(0));
+    assert!(empty.is_end_stream());
+    assert!(block_on(empty.frame()).is_none());
+
+    let mut body = ResponsePieces::new([
+        Bytes::from_static(b"a"),
+        Bytes::new(),
+        Bytes::from_static(b"bc"),
+    ]);
+    assert_eq!(body.size_hint().exact(), Some(3));
+    for expected in [b"a".as_slice(), b"bc"] {
+        let data = block_on(body.frame())
+            .unwrap()
+            .unwrap()
+            .into_data()
+            .unwrap();
+        assert_eq!(data, expected);
+    }
+    assert!(block_on(body.frame()).is_none());
+}
+
+/// Filtering an empty charged piece releases its backing allocation immediately.
+#[test]
+fn response_pieces_release_empty_capacity_before_polling() {
+    let data = Vec::with_capacity(8);
+    let capacity = u64::try_from(data.capacity()).unwrap();
+    assert!(capacity > 0);
+    let budget = Arc::new(ReadBudget::new(capacity));
+    let bytes = ChargedBody {
+        body: ResponseBody::Owned(data),
+        _charge: Some(budget.take(capacity, ReadKind::Bulk).unwrap()),
+    }
+    .into_bytes();
+    assert_eq!(budget.in_flight(), capacity);
+
+    let mut body = ResponsePieces::new([bytes]);
+    assert_eq!(budget.in_flight(), 0);
+    assert!(body.is_end_stream());
+    assert!(block_on(body.frame()).is_none());
+}
+
+/// The frame queue determines EOF even when the length counter cannot be used.
+#[test]
+fn response_pieces_end_stream_follows_queue() {
+    let mut body = ResponsePieces::new([Bytes::from_static(b"a"), Bytes::from_static(b"b")]);
+    // Simulate an unusable length counter without allocating an overflowing body.
+    body.remaining = None;
+    for expected in [b"a", b"b"] {
+        assert!(!body.is_end_stream());
+        let hint = body.size_hint();
+        assert_eq!((hint.lower(), hint.upper()), (0, None));
+        let data = block_on(body.frame())
+            .unwrap()
+            .unwrap()
+            .into_data()
+            .unwrap();
+        assert_eq!(data, expected.as_slice());
+    }
+    assert!(body.is_end_stream());
+    assert_eq!(body.size_hint().exact(), Some(0));
+    assert!(block_on(body.frame()).is_none());
+}
+
+/// A frame's last slice keeps the actual response allocation charged.
+#[tokio::test]
+async fn response_frame_charge_outlives_body_and_clones() {
+    let service = GrainService::new(Arc::new(RoomySeam), "", TEST_WORKER_THREADS);
+    let target = format!("/bin/{}", hex64(&[0xCC_u8; DIGEST_LEN]));
+    let response = service
+        .request_for_test(range_request(&target, "bytes=10-2009"))
+        .await;
+    let budget = service.read_budget();
+    let mut body = response.into_body();
+    assert_eq!(body.size_hint().exact(), Some(ROOMY_LEN as u64));
+    let data = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    drop(body);
+    assert_eq!(budget.in_flight(), ROOMY_CAPACITY as u64);
+    let clone = data.clone();
+    let slice = clone.slice(1..);
+    drop(data);
+    assert_eq!(budget.in_flight(), ROOMY_CAPACITY as u64);
+    drop(clone);
+    assert_eq!(budget.in_flight(), ROOMY_CAPACITY as u64);
+    drop(slice);
+    assert_eq!(budget.in_flight(), 0);
 }
 
 #[test]
@@ -1985,7 +2129,7 @@ async fn against_stalled(
     target: &str,
     range: Option<&str>,
     body: Vec<u8>,
-) -> Response<Full<Bytes>> {
+) -> Response<ResponsePieces> {
     let store = StalledSeam::default();
     let budget = Arc::new(WriteBudget::new(WRITE_BODY_BUDGET_BYTES));
     let read_budget = Arc::new(ReadBudget::new(READ_BODY_BUDGET_BYTES));
@@ -2206,7 +2350,7 @@ async fn raced_by_the_drain(
     target: &str,
     range: Option<&str>,
     body: Vec<u8>,
-) -> Response<Full<Bytes>> {
+) -> Response<ResponsePieces> {
     let (drain, watched) = watch::channel(false);
     let metrics = crate::metrics::tests::new_metrics(crate::metrics::MetricsMode::Standalone);
     let mut request = pin!(against_stalled(
@@ -2398,7 +2542,7 @@ async fn read_under<R: RootStore + BinStore>(
     permit_wait: Duration,
     target: &str,
     range: Option<&str>,
-) -> Response<Full<Bytes>> {
+) -> Response<ResponsePieces> {
     read_under_with_body(
         store,
         read_budget,
@@ -2419,7 +2563,7 @@ async fn read_under_with_body<R, B>(
     target: &str,
     range: Option<&str>,
     body: B,
-) -> Response<Full<Bytes>>
+) -> Response<ResponsePieces>
 where
     R: RootStore + BinStore,
     B: Body<Data = Bytes, Error = Infallible> + Unpin,
@@ -4976,7 +5120,7 @@ async fn instrumented<R: RootStore + BinStore>(
     target: &str,
     range: Option<&str>,
     body: Vec<u8>,
-) -> Response<Full<Bytes>> {
+) -> Response<ResponsePieces> {
     let budget = Arc::new(WriteBudget::new(write_budget));
     let read_budget = Arc::new(ReadBudget::new(READ_BODY_BUDGET_BYTES));
     let permits = Semaphore::new(verify_permits(TEST_WORKER_THREADS));

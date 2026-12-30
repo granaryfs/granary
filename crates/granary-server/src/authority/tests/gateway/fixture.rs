@@ -446,7 +446,7 @@ impl Fx {
                 );
         self
     }
-    pub(super) async fn send<B>(&self, request: Request<B>) -> Response<Full<Bytes>>
+    pub(super) async fn send<B>(&self, request: Request<B>) -> Response<ResponsePieces>
     where
         B: Body<Data = Bytes> + Unpin,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
