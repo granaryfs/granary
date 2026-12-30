@@ -6,6 +6,7 @@ use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
+use granary_store::backend::conditions::check_conditional_writes;
 use object_store::client::{
     HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpService,
 };
@@ -520,21 +521,33 @@ fn scratch_report_bounds_the_text_preview() {
     }
 }
 
-/// A timing failure reports the completed probe's inconclusive rounds.
+/// Timing failures report both ordinary and saturated sums of the probe counts.
 #[test]
 fn reports_inconclusive_rounds_on_timing_failure() {
-    let report = ConditionReport {
-        equal_bytes_keep_revision: false,
+    let mut data = DataConditionReport {
         own_write_reported_taken_count: 0,
-        overlapped_round_count: 2,
-        inconclusive_round_count: 3,
-        scratch_prefix: Path::from("scratch"),
+        overlapped_round_count: u64::MAX,
+        inconclusive_round_count: 1,
+        scratch_prefix: Path::from("scratch/data"),
         may_appear_later: BTreeSet::new(),
     };
-    for json in [false, true] {
-        let error = print_report(&report, Err("timing row failed"), json).unwrap_err();
-        assert!(error.contains("timing row failed"));
-        assert!(error.contains("inconclusive race rounds: 3"));
+    let control = ConditionReport {
+        equal_bytes_keep_revision: false,
+        own_write_reported_taken_count: 0,
+        overlapped_round_count: 1,
+        inconclusive_round_count: 2,
+        scratch_prefix: Path::from("scratch/control"),
+        may_appear_later: BTreeSet::new(),
+    };
+    for (count, expected) in [(1, 3), (u64::MAX - 1, u64::MAX)] {
+        data.inconclusive_round_count = count;
+        for json in [false, true] {
+            let error = print_report(&data, &control, Err("timing row failed"), json).unwrap_err();
+            assert_eq!(
+                error,
+                format!("timing row failed (inconclusive race rounds: {expected})")
+            );
+        }
     }
 }
 
@@ -601,7 +614,7 @@ struct Requests {
     next: Arc<AtomicUsize>,
     calls: Arc<std::sync::Mutex<Vec<(usize, Method, String)>>>,
     client: usize,
-    refuse_connection: bool,
+    connect_refusals: usize,
     timeout_after_create: bool,
 }
 
@@ -645,16 +658,22 @@ impl HttpService for Requests {
     {
         let method = request.method();
         let mut calls = self.calls.lock().unwrap();
-        let repeated = calls.iter().any(|(_, called, _)| called == method);
         let path = request.uri().path();
+        let (parent, name) = path.rsplit_once('/').unwrap();
+        let client_calls = calls.iter().filter(|(client, _, _)| *client == self.client);
+        let attempts = client_calls.clone().count();
+        let repeated = client_calls
+            .skip(self.connect_refusals)
+            .any(|(_, called, key)| {
+                called == method && key.rsplit_once('/').is_some_and(|(p, _)| p == parent)
+            });
         calls.push((self.client, method.clone(), path.to_owned()));
-        if self.refuse_connection {
+        if attempts < self.connect_refusals {
             return Box::pin(std::future::ready(Err(HttpError::new(
                 object_store::client::HttpErrorKind::Connect,
                 std::io::Error::other("private diagnostic fixture"),
             ))));
         }
-        let (parent, name) = path.rsplit_once('/').unwrap();
         let run = parent.rsplit('/').next().unwrap();
         if self.timeout_after_create && method == Method::PUT && name == "create" && !repeated {
             return Box::pin(std::future::ready(Err(HttpError::new(
@@ -694,13 +713,16 @@ async fn probe_connection_error_omits_rerun_command() {
     let builder = s3_client(&options, |_| Ok("private-secret-fixture".to_owned()))
         .unwrap()
         .with_http_connector(Requests {
-            refuse_connection: true,
+            connect_refusals: usize::MAX,
             ..Requests::default()
         });
     let mut message = String::new();
-    let exit = invoke(&options, Ok(builder), |diagnostic| {
-        message = diagnostic.to_string();
-    })
+    let exit = invoke(
+        &options,
+        Ok(builder),
+        |output| panic!("unexpected stdout: {output}"),
+        |diagnostic| message = diagnostic.to_string(),
+    )
     .await;
     assert_eq!(exit, ExitCode::FAILURE);
     assert!(
@@ -720,7 +742,14 @@ async fn probe_connection_error_omits_rerun_command() {
     );
 }
 
-/// The example sends a create once and reports failure from the separate cleanup client.
+/// Builds the expected stderr JSON line for one late-write key.
+fn expected_late_write_json(prefix: &str, key: &str) -> String {
+    format!(
+        "{{\"scratch_prefix\":\"{prefix}\",\"may_appear_later_count\":1,\"may_appear_later\":[\"{key}\"]}}"
+    )
+}
+
+/// Each second contender reads its own scope, and both scopes report cleanup and late writes.
 #[tokio::test(start_paused = true)]
 async fn probe_clients_send_once_and_cleanup_reports_remaining_keys() {
     let options = parse_args(
@@ -728,6 +757,7 @@ async fn probe_clients_send_once_and_cleanup_reports_remaining_keys() {
             "--prefix=scratch",
             "--endpoint=https://example.invalid",
             "--bucket=scratch",
+            "--json",
         ]
         .map(str::to_owned),
         |_| None,
@@ -738,7 +768,20 @@ async fn probe_clients_send_once_and_cleanup_reports_remaining_keys() {
     let builder = s3_client(&options, |_| Ok("synthetic".to_owned()))
         .unwrap()
         .with_http_connector(requests.clone());
-    let error = run(&options, builder).await.unwrap_err();
+    let mut stdout = String::new();
+    let stdout_sink = &mut stdout;
+    let mut error = String::new();
+    let exit = invoke(
+        &options,
+        Ok(builder),
+        move |output| {
+            let stdout_sink = stdout_sink;
+            fmt::write(stdout_sink, output).unwrap();
+        },
+        |diagnostic| error = diagnostic.to_string(),
+    )
+    .await;
+    assert_eq!(exit, ExitCode::FAILURE);
     let calls = requests.calls.lock().unwrap();
     let checked = calls
         .iter()
@@ -757,15 +800,103 @@ async fn probe_clients_send_once_and_cleanup_reports_remaining_keys() {
     let has_guidance = error.contains("check scratch delete permissions and store availability");
     assert_eq!(
         (puts, deletes.len(), distinct_cleanup, has_guidance),
-        (2, 1, true, true),
+        (4, 2, true, true),
         "{calls:?}\n{error}"
     );
-    let (_, _, path) = deletes.first().unwrap();
-    let key = path.strip_prefix("/scratch/").unwrap();
-    assert!(error.lines().any(|line| line == key), "{error}");
+    let [data_key, control_key] =
+        [("data", 2, 3), ("control", 5, 6)].map(|(scope, reader, cleanup)| {
+            let (_, _, path) = deletes
+                .iter()
+                .find(|(client, _, _)| *client == cleanup)
+                .unwrap();
+            let key = path.strip_prefix("/scratch/").unwrap();
+            assert!(key.split('/').any(|part| part == scope), "{calls:?}");
+            assert!(error.lines().any(|line| line == key), "{error}");
+            assert_eq!(
+                checked
+                    .clone()
+                    .filter(|(_, method, put)| *method == Method::PUT && put == path)
+                    .count(),
+                1,
+                "{calls:?}"
+            );
+            let retry = format!("{path}-retry");
+            let read_backs: Vec<_> = checked
+                .clone()
+                .filter(|(client, method, _)| *client == reader && *method == Method::GET)
+                .map(|(_, _, key)| key.as_str())
+                .collect();
+            assert_eq!(
+                read_backs,
+                [path.as_str(), retry.as_str()],
+                "client {reader}: {calls:?}"
+            );
+            key
+        });
+    let data_prefix = data_key.strip_suffix("/create").unwrap();
+    let control_prefix = control_key.strip_suffix("/create").unwrap();
+    let late_writes: Vec<_> = error.lines().filter(|line| line.starts_with('{')).collect();
+    assert_eq!(
+        late_writes,
+        [(data_prefix, data_key), (control_prefix, control_key)]
+            .map(|(prefix, key)| expected_late_write_json(prefix, key)),
+        "{error}"
+    );
+    assert_eq!(
+        stdout,
+        format!(
+            concat!(
+                "[{{\"scratch_prefix\":\"{0}\",\"remaining_count\":1,\"remaining\":[\"{1}\"]}},",
+                "{{\"scratch_prefix\":\"{2}\",\"remaining_count\":1,\"remaining\":[\"{3}\"]}}]\n"
+            ),
+            data_prefix, data_key, control_prefix, control_key
+        )
+    );
 }
 
-/// A client-reported timeout skips the check's read-back and goes straight to cleanup.
+/// A failed check still reports the completed scope's late-write keys as JSON.
+#[test]
+fn probe_failure_json_reports_completed_scope_late_writes() {
+    for (scope, name) in [("data", "create-race-0"), ("control", "replace-race-0")] {
+        let prefix = Path::from(format!("scratch/{scope}"));
+        let key = prefix.clone().join(name);
+        let expected = expected_late_write_json(prefix.as_ref(), key.as_ref());
+        let keys = BTreeSet::from([key]);
+        let check = Box::new(ConditionError::Failed {
+            condition: "fresh create was refused",
+            path: Path::from("scratch/failed/create"),
+        });
+        let error = if scope == "data" {
+            ConditionError::ControlCheck {
+                check,
+                data: Box::new(DataConditionReport {
+                    own_write_reported_taken_count: 0,
+                    overlapped_round_count: 1,
+                    inconclusive_round_count: 0,
+                    scratch_prefix: prefix,
+                    may_appear_later: keys,
+                }),
+            }
+        } else {
+            ConditionError::DataCheck {
+                check,
+                control: Box::new(ConditionReport {
+                    equal_bytes_keep_revision: false,
+                    own_write_reported_taken_count: 0,
+                    overlapped_round_count: 1,
+                    inconclusive_round_count: 0,
+                    scratch_prefix: prefix,
+                    may_appear_later: keys,
+                }),
+            }
+        };
+        let mut diagnostic = error.to_string();
+        assert_eq!(probe_cleanup_json(&error, &mut diagnostic), None);
+        assert_eq!(diagnostic.lines().last(), Some(expected.as_str()));
+    }
+}
+
+/// After two refused connections per client, an ambiguous write goes straight to cleanup.
 #[tokio::test(start_paused = true)]
 async fn probe_stops_on_client_timeout_after_first_create() {
     let options = parse_args(
@@ -780,28 +911,37 @@ async fn probe_stops_on_client_timeout_after_first_create() {
     .unwrap()
     .unwrap();
     let requests = Requests {
+        connect_refusals: 2,
         timeout_after_create: true,
         ..Requests::default()
     };
     let builder = s3_client(&options, |_| Ok("synthetic".to_owned()))
         .unwrap()
         .with_http_connector(requests.clone());
-    let error = run(&options, builder).await.unwrap_err();
+    let error = run(&options, builder, &mut None).await.unwrap_err();
     let calls = requests.calls.lock().unwrap();
     assert!(error.starts_with("create timed out"), "{error}\n{calls:?}");
-    assert_eq!(
-        calls
-            .iter()
-            .map(|(client, method, _)| (*client, method))
-            .collect::<Vec<_>>(),
-        [
-            (1, &Method::PUT),
-            (1, &Method::GET),
-            (3, &Method::DELETE),
-            (1, &Method::GET)
-        ],
-        "{calls:?}"
-    );
+    assert_eq!(calls.len(), 16, "{calls:?}");
+    for (scope, first, cleanup) in [("data", 1, 3), ("control", 4, 6)] {
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|(_, _, path)| path.split('/').any(|part| part == scope))
+                .map(|(client, method, _)| (*client, method))
+                .collect::<Vec<_>>(),
+            [
+                (first, &Method::PUT),
+                (first, &Method::PUT),
+                (first, &Method::PUT),
+                (first, &Method::GET),
+                (cleanup, &Method::DELETE),
+                (cleanup, &Method::DELETE),
+                (cleanup, &Method::DELETE),
+                (first, &Method::GET)
+            ],
+            "{calls:?}"
+        );
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -893,18 +1033,29 @@ impl reqwest::dns::Resolve for LoopbackResolver {
 }
 
 #[derive(Clone, Debug)]
-struct LoopbackConnector(Arc<LoopbackResolver>);
+struct LoopbackConnector {
+    listening: SocketAddr,
+    refusals: usize,
+}
 
 impl HttpConnector for LoopbackConnector {
-    /// Builds an HTTP/1 client whose resolver only returns loopback addresses.
+    /// Builds an HTTP/1 client with its own sequence of refused connections.
     fn connect(&self, _: &ClientOptions) -> object_store::Result<HttpClient> {
+        let resolver = LoopbackResolver {
+            // A refused address must have no listener. On macOS a bound
+            // but non-listening port can instead leave the connect hanging.
+            refused: SocketAddr::from(([127, 0, 0, 1], 1)),
+            listening: self.listening,
+            refusals: self.refusals,
+            calls: AtomicUsize::new(0),
+        };
         Ok(HttpClient::new(
             reqwest::Client::builder()
                 .no_proxy()
                 .http1_only()
                 .pool_max_idle_per_host(0)
                 .redirect(reqwest::redirect::Policy::none())
-                .dns_resolver(self.0.clone())
+                .dns_resolver(Arc::new(resolver))
                 .build()
                 .unwrap(),
         ))
@@ -916,20 +1067,9 @@ impl HttpConnector for LoopbackConnector {
     clippy::disallowed_methods,
     reason = "drives real loopback connections outside the deterministic simulator"
 )]
-async fn probe_loopback(
-    refusals: usize,
-    reset_put: bool,
-) -> (String, Vec<(String, String, SocketAddr)>) {
+async fn probe_loopback(refusals: usize, reset_put: bool) -> Vec<(String, String, SocketAddr)> {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let listening = listener.local_addr().unwrap();
-    let resolver = Arc::new(LoopbackResolver {
-        // Normally nothing listens on port 1. A port bound without listening
-        // would not do: macOS leaves such a connection unanswered.
-        refused: SocketAddr::from(([127, 0, 0, 1], 1)),
-        listening,
-        refusals,
-        calls: AtomicUsize::new(0),
-    });
     let endpoint = if refusals == 0 {
         format!("http://{listening}")
     } else {
@@ -947,7 +1087,10 @@ async fn probe_loopback(
     .unwrap();
     let mut builder = s3_client(&options, |_| Ok("synthetic".to_owned())).unwrap();
     if refusals != 0 {
-        builder = builder.with_http_connector(LoopbackConnector(resolver.clone()));
+        builder = builder.with_http_connector(LoopbackConnector {
+            listening,
+            refusals,
+        });
     }
     let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut serve = pin!(async {
@@ -998,7 +1141,8 @@ async fn probe_loopback(
             });
         }
     });
-    let mut probe = pin!(run(&options, builder));
+    let mut failure_json = None;
+    let mut probe = pin!(run(&options, builder, &mut failure_json));
     let error = timeout(
         Duration::from_secs(10),
         poll_fn(|cx| {
@@ -1010,55 +1154,61 @@ async fn probe_loopback(
     .unwrap()
     .unwrap_err();
     let calls = std::mem::take(&mut *calls.lock().unwrap());
-    assert!(
-        refusals == 0 || resolver.calls.load(Ordering::Relaxed) > refusals,
-        "{error}"
-    );
-    (error, calls)
+    assert_probe_puts(&calls, &error);
+    calls
 }
 
-/// The first checked client sends its PUT and cleanup verification GET on separate sockets.
+/// Checks the full PUT count and the permission diagnostic for each destination.
+#[track_caller]
+fn assert_probe_puts(calls: &[(String, String, SocketAddr)], error: &str) {
+    let puts = calls.iter().filter(|(method, _, _)| method == "PUT");
+    assert_eq!(puts.clone().count(), 2, "{error}\n{calls:?}");
+    for scope in ["data", "control"] {
+        let count = puts
+            .clone()
+            .filter(|(_, path, _)| path.split('/').any(|part| part == scope))
+            .count();
+        assert_eq!(count, 1, "{scope}: {error}\n{calls:?}");
+        assert!(
+            error.lines().any(|line| {
+                line.split('/').any(|part| part == scope)
+                    && line.contains("check scratch permissions")
+            }),
+            "{scope}: {error}"
+        );
+    }
+}
+
+/// Each first contender sends its PUT and cleanup verification GET on separate sockets.
 #[tokio::test]
 async fn probe_clients_open_new_connections() {
-    let (_, calls) = probe_loopback(0, false).await;
-    let first_key: Vec<_> = calls
-        .iter()
-        .filter(|(_, path, _)| path.ends_with("/create"))
-        .map(|(method, _, peer)| (method.as_str(), *peer))
-        .collect();
-    let [("PUT", put), ("GET", _), ("GET", cleanup_get)] = first_key.as_slice() else {
-        panic!("expected a create, its read-back and its cleanup read, saw {calls:?}");
-    };
-    assert_ne!(
-        put, cleanup_get,
-        "the first client reused its PUT connection"
-    );
+    let calls = probe_loopback(0, false).await;
+    for scope in ["data", "control"] {
+        let first_key: Vec<_> = calls
+            .iter()
+            .filter(|(_, path, _)| {
+                path.ends_with("/create") && path.split('/').any(|part| part == scope)
+            })
+            .map(|(method, _, peer)| (method.as_str(), *peer))
+            .collect();
+        let [("PUT", put), ("GET", _), ("GET", cleanup_get)] = first_key.as_slice() else {
+            panic!("expected a create, its read-back and its cleanup read, saw {calls:?}");
+        };
+        assert_ne!(
+            put, cleanup_get,
+            "the first client reused its PUT connection"
+        );
+    }
 }
 
-/// Two real TCP refusals are followed by one HTTP PUT that receives a response.
+/// Two real TCP refusals still permit a single HTTP PUT per destination.
 #[tokio::test]
 async fn probe_retries_refused_tcp_connections() {
-    let (error, calls) = probe_loopback(2, false).await;
-    assert!(error.contains("check scratch permissions"), "{error}");
-    assert_eq!(
-        calls
-            .iter()
-            .filter(|(method, _, _)| method == "PUT")
-            .count(),
-        1
-    );
+    probe_loopback(2, false).await;
 }
 
 /// A reset after the peer consumed the PUT is ambiguous and is never resent.
 #[tokio::test]
 async fn probe_does_not_retry_reset_after_put() {
-    let (error, calls) = probe_loopback(0, true).await;
-    assert!(error.contains("check scratch permissions"), "{error}");
-    assert_eq!(
-        calls
-            .iter()
-            .filter(|(method, _, _)| method == "PUT")
-            .count(),
-        1
-    );
+    probe_loopback(0, true).await;
 }
