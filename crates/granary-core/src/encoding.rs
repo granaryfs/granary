@@ -13,6 +13,10 @@ pub mod record;
 pub const MAGIC: [u8; 8] = *b"GRANARY\0";
 /// The version byte used by the v1 envelope.
 pub const VERSION_V1: u8 = 0x01;
+/// The version byte reserved for the permanent root envelope.
+pub(crate) const PERMANENT_VERSION: u8 = 0x02;
+/// The version byte used by test record envelopes and reserved for test roots.
+pub(crate) const TEST_VERSION: u8 = 0x03;
 
 /// Fixed prefix of a v1 hashed object: [`MAGIC`] + type tag +
 /// version byte. New object-size ceilings derive from this rather than

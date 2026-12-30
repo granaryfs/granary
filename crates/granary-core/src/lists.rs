@@ -21,10 +21,10 @@ mod tests;
 use std::{collections::TryReserveError, fmt};
 
 use crate::encoding::record::{
-    HEADER_LEN, RecordDecodeError, RecordKind, RecordOperation, TEST_VERSION, open_record_envelope,
+    HEADER_LEN, RecordDecodeError, RecordKind, RecordOperation, open_record_envelope,
     record_envelope,
 };
-use crate::encoding::{Cursor, DecodeError};
+use crate::encoding::{Cursor, DecodeError, TEST_VERSION};
 use crate::manifest::{Name, NameError, SymlinkTargetError};
 
 const MAX_HEIGHT: u8 = 15;

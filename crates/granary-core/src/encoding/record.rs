@@ -3,13 +3,12 @@
 
 //! Framing for records in the test environment.
 
-use super::{Cursor, DecodeError, MAGIC};
+use super::{Cursor, DecodeError, MAGIC, TEST_VERSION};
 use crate::enrollment::{PRINCIPAL_ID_LEN, PrincipalId};
 use crate::hash::{DIGEST_LEN, GrainId, GrainIdHasher, HashAlgorithm};
 use crate::sheaf::take_id;
 
 pub(crate) const HEADER_LEN: usize = MAGIC.len() + 3 + size_of::<u64>();
-pub(crate) const TEST_VERSION: u8 = 3;
 pub(crate) const OPERATION_FLAGS: u8 = 7;
 const SIGNATURE_LEN: usize = 64;
 const MIN_DESCRIPTOR_LEN: usize = 1 + PRINCIPAL_ID_LEN + 1 + DIGEST_LEN + 1;

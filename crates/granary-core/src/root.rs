@@ -72,7 +72,12 @@ use crate::encoding::{self, Cursor, DecodeError, ObjectType};
 use crate::hash::{GRAIN_ID_BINARY_LEN, GrainId};
 use crate::sheaf::{push_optional_id, push_timestamp, take_id, take_optional_id, take_timestamp};
 
+mod volume_gate;
+
 pub use crate::sheaf::Timestamp;
+pub use volume_gate::{
+    CheckedVolumeRoute, VolumeKind, VolumePolicy, VolumeRoute, VolumeRouteError, check_volume_route,
+};
 
 /// Max volume-name length: the DNS-1123 label limit.
 pub const VOLUME_NAME_MAX: usize = 63;
