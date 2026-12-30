@@ -260,3 +260,10 @@ path = "fuzz_targets/ordered_blocks_decode.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "list_rows_decode"
+path = "fuzz_targets/list_rows_decode.rs"
+test = false
+doc = false
+bench = false

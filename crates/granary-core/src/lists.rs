@@ -11,6 +11,7 @@ pub mod folder;
 pub(crate) mod ordered;
 pub mod path;
 pub mod read;
+pub mod rules;
 pub mod validate;
 
 #[cfg(test)]
@@ -46,6 +47,8 @@ pub enum ListEncodeError {
     OrderedBlock(DecodeError),
     OrderedBlockAllocationFailed,
     PathCountOverflow,
+    DuplicateRulePath,
+    VolumeRules(DecodeError),
 }
 
 impl fmt::Display for ListEncodeError {
@@ -62,15 +65,18 @@ impl fmt::Display for ListEncodeError {
             Self::TotalsOverflow => "file totals overflow",
             Self::AllocationFailed => "could not reserve space for file list data",
             Self::Record(error) => return error.fmt(f),
-            Self::Folder(error) | Self::OrderedBlock(error) => return error.fmt(f),
+            Self::Folder(error) | Self::OrderedBlock(error) | Self::VolumeRules(error) => {
+                return error.fmt(f);
+            }
             Self::FolderChildTotals => "invalid folder child totals",
             Self::FolderTotalsOverflow => "folder totals overflow",
             Self::FolderAllocationFailed => "could not reserve space for folder part bytes",
-            Self::OrderedBlockAllocationFailed => "could not reserve space for ordered block names",
+            Self::OrderedBlockAllocationFailed => "could not reserve space for ordered block rows",
             Self::UnknownFolderTotals { tag } => {
                 return write!(f, "unknown folder totals for extension 0x{tag:02x}");
             }
             Self::PathCountOverflow => "path component count overflow",
+            Self::DuplicateRulePath => "duplicate rule path",
         })
     }
 }
@@ -80,7 +86,9 @@ impl std::error::Error for ListEncodeError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Record(error) => Some(error),
-            Self::Folder(error) | Self::OrderedBlock(error) => Some(error),
+            Self::Folder(error) | Self::OrderedBlock(error) | Self::VolumeRules(error) => {
+                Some(error)
+            }
             _ => None,
         }
     }
@@ -97,6 +105,9 @@ pub enum ListDecodeError {
     InvalidValue(ListEncodeError),
     TotalsMismatch,
     FolderTotalsMismatch,
+    DuplicateRulePath,
+    RulePathOrder,
+    UnknownRule { tag: u8 },
     RequiredFolderExtension { tag: u8, grammar: u8 },
     PieceLengthMismatch,
     PieceIdMismatch,
@@ -116,6 +127,9 @@ impl fmt::Display for ListDecodeError {
             Self::InvalidValue(error) => return error.fmt(f),
             Self::TotalsMismatch => "file part totals do not match its rows",
             Self::FolderTotalsMismatch => "folder part totals do not match its rows",
+            Self::DuplicateRulePath => "duplicate rule path",
+            Self::RulePathOrder => "rule paths are out of order",
+            Self::UnknownRule { tag } => return write!(f, "unknown rule 0x{tag:02x}"),
             Self::RequiredFolderExtension { tag, grammar } => {
                 return write!(
                     f,
