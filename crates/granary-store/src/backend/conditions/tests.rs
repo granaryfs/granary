@@ -4,7 +4,8 @@
 #![cfg(test)]
 
 use super::*;
-use object_store::aws::{AmazonS3Builder, S3ConditionalPut};
+use crate::backend::{CreateOutcome, build_create_client, classify_create, create_once};
+use object_store::aws::{AmazonS3Builder, Checksum, S3ConditionalPut};
 use object_store::client::{
     HttpClient, HttpConnector, HttpError, HttpErrorKind, HttpRequest, HttpResponse, HttpService,
 };
@@ -14,11 +15,12 @@ use object_store::{
     ObjectMeta, PutMultipartOptions, PutOptions, PutPayload, PutResult, RetryConfig,
 };
 use std::cell::Cell;
+use std::error::Error as _;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 type RecordedRequests = std::sync::Arc<Mutex<Vec<(Path, &'static str)>>>;
 
@@ -172,12 +174,48 @@ impl FaultStore {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct ConflictResponse(reqwest::StatusCode);
+enum PutAnswer {
+    Status(reqwest::StatusCode),
+    Unreadable(reqwest::StatusCode),
+    Transport(HttpErrorKind),
+    Acknowledged(Option<&'static str>, Option<&'static str>),
+    Accepted,
+}
+
+#[derive(Debug, Clone)]
+struct ConflictResponse {
+    first: PutAnswer,
+    next: PutAnswer,
+    calls: Arc<AtomicUsize>,
+    create_only: bool,
+    metadata: Option<(reqwest::StatusCode, Arc<AtomicUsize>)>,
+    session: Option<Arc<AtomicUsize>>,
+}
 
 impl ConflictResponse {
+    /// Repeats a status for the legacy create and replace checks.
+    fn status(status: reqwest::StatusCode) -> Self {
+        Self {
+            first: PutAnswer::Status(status),
+            next: PutAnswer::Status(status),
+            calls: Arc::default(),
+            create_only: false,
+            metadata: None,
+            session: None,
+        }
+    }
+
+    /// Configures an S3 adapter whose requests are answered by this fixture.
+    fn builder(&self) -> AmazonS3Builder {
+        AmazonS3Builder::new()
+            .with_http_connector(self.clone())
+            .with_bucket_name("scratch")
+            .with_skip_signature(true)
+    }
+
     /// Returns the error from an S3 conditional PUT through an in-process HTTP service.
     async fn put(path: &Path, mode: PutMode) -> object_store::Result<PutResult> {
-        Self(reqwest::StatusCode::CONFLICT)
+        Self::status(reqwest::StatusCode::CONFLICT)
             .put_with_status(path, mode, 0)
             .await
     }
@@ -189,10 +227,7 @@ impl ConflictResponse {
         mode: PutMode,
         max_retries: usize,
     ) -> object_store::Result<PutResult> {
-        AmazonS3Builder::new()
-            .with_http_connector(self)
-            .with_bucket_name("scratch")
-            .with_skip_signature(true)
+        self.builder()
             .with_conditional_put(S3ConditionalPut::ETagMatch)
             .with_retry(RetryConfig {
                 max_retries,
@@ -206,13 +241,14 @@ impl ConflictResponse {
 }
 
 impl HttpConnector for ConflictResponse {
+    /// Routes S3 calls to the scripted answers.
     fn connect(&self, _: &ClientOptions) -> object_store::Result<HttpClient> {
-        Ok(HttpClient::new(*self))
+        Ok(HttpClient::new(self.clone()))
     }
 }
 
 impl HttpService for ConflictResponse {
-    // Return the wire status for either conditional request header.
+    /// Records credential fetches and conditional PUTs before returning scripted answers.
     fn call<'a, 'f>(
         &'a self,
         request: HttpRequest,
@@ -221,13 +257,88 @@ impl HttpService for ConflictResponse {
         'a: 'f,
         Self: 'f,
     {
+        if request.uri().host() == Some("169.254.170.2") {
+            assert_eq!(request.method(), reqwest::Method::GET);
+            assert_eq!(request.uri().path(), "/credentials");
+            let (status, calls) = self.metadata.as_ref().unwrap();
+            calls.fetch_add(1, Ordering::Relaxed);
+            let body = br#"{"AccessKeyId":"synthetic","SecretAccessKey":"synthetic","Token":"fixture","Expiration":"2099-01-01T00:00:00Z"}"#;
+            let mut response = HttpResponse::new(body.to_vec().into());
+            *response.status_mut() = *status;
+            return Box::pin(std::future::ready(Ok(response)));
+        }
+        if let Some(sessions) = &self.session {
+            assert!(request.headers().contains_key("authorization"));
+            if request.method() == reqwest::Method::GET {
+                assert_eq!(request.uri().query(), Some("session"));
+                sessions.fetch_add(1, Ordering::Relaxed);
+                let body = concat!(
+                    "<CreateSessionOutput><Credentials>",
+                    "<AccessKeyId>synthetic</AccessKeyId><SecretAccessKey>synthetic</SecretAccessKey>",
+                    "<SessionToken>fixture</SessionToken><Expiration>2099-01-01T00:00:00Z</Expiration>",
+                    "</Credentials></CreateSessionOutput>"
+                );
+                return Box::pin(std::future::ready(Ok(HttpResponse::new(
+                    body.as_bytes().to_vec().into(),
+                ))));
+            }
+            assert_eq!(request.headers()["x-amz-s3session-token"], "fixture");
+            assert_eq!(request.uri().query(), None);
+        }
         assert_eq!(request.method(), reqwest::Method::PUT);
+        if self.metadata.is_some() {
+            assert_eq!(request.headers()["x-amz-security-token"], "fixture");
+            assert!(request.headers().contains_key("authorization"));
+        }
         assert!(
             request.headers().contains_key("if-match")
                 || request.headers().contains_key("if-none-match")
         );
+        if self.create_only {
+            assert_eq!(
+                request.uri().path_and_query().unwrap().as_str(),
+                "/scratch/tests/key"
+            );
+            assert_eq!(request.headers()["if-none-match"], "*");
+            assert!(!request.headers().contains_key("if-match"));
+            assert_eq!(request.body().content_length(), b"fixture".len());
+            assert_eq!(
+                request.headers()["x-amz-checksum-sha256"],
+                "8W0F7GspJI0sYa2x6SY/eOT3us4blVAUotF4cs/kBk0="
+            );
+        }
+        let answer = match self.calls.fetch_add(1, Ordering::Relaxed) {
+            0 => self.first,
+            _ => self.next,
+        };
         let mut response = HttpResponse::new(Vec::new().into());
-        *response.status_mut() = self.0;
+        match answer {
+            PutAnswer::Status(status) => *response.status_mut() = status,
+            PutAnswer::Unreadable(status) => {
+                *response.status_mut() = status;
+                *response.body_mut() = vec![0xff].into();
+            }
+            PutAnswer::Transport(kind) => {
+                let source = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+                return Box::pin(std::future::ready(Err(HttpError::new(kind, source))));
+            }
+            PutAnswer::Acknowledged(tag, version) => {
+                if let Some(tag) = tag {
+                    response.headers_mut().insert("etag", tag.parse().unwrap());
+                }
+                if let Some(version) = version {
+                    response
+                        .headers_mut()
+                        .insert("x-amz-version-id", version.parse().unwrap());
+                }
+            }
+            PutAnswer::Accepted => {
+                *response.status_mut() = reqwest::StatusCode::ACCEPTED;
+                response
+                    .headers_mut()
+                    .insert("etag", "\"pending\"".parse().unwrap());
+            }
+        }
         Box::pin(std::future::ready(Ok(response)))
     }
 }
@@ -2770,12 +2881,12 @@ async fn s3_status_mapping_with_and_without_retries() {
                 version: None,
             }),
         ] {
-            let conflict = ConflictResponse(reqwest::StatusCode::CONFLICT)
+            let conflict = ConflictResponse::status(reqwest::StatusCode::CONFLICT)
                 .put_with_status(&path, mode.clone(), max_retries)
                 .await
                 .unwrap_err();
             assert!(is_s3_conflict(&conflict), "{conflict:?}");
-            let refused = ConflictResponse(reqwest::StatusCode::PRECONDITION_FAILED)
+            let refused = ConflictResponse::status(reqwest::StatusCode::PRECONDITION_FAILED)
                 .put_with_status(&path, mode.clone(), max_retries)
                 .await
                 .unwrap_err();
@@ -2790,6 +2901,528 @@ async fn s3_status_mapping_with_and_without_retries() {
             );
         }
     }
+}
+
+/// Issues a classified create through the S3 adapter and counts its HTTP calls.
+async fn scripted_create(first: PutAnswer) -> (CreateOutcome, usize) {
+    let fixture = ConflictResponse {
+        first,
+        next: PutAnswer::Status(reqwest::StatusCode::PRECONDITION_FAILED),
+        calls: Arc::default(),
+        create_only: true,
+        metadata: None,
+        session: None,
+    };
+    let client = build_create_client(
+        fixture.builder().with_checksum_algorithm(Checksum::SHA256),
+        fixture.clone(),
+    )
+    .unwrap();
+    let result = create_once(
+        &client,
+        &Path::from("tests/key"),
+        PutPayload::from_static(b"fixture"),
+    )
+    .await;
+    (result, fixture.calls.load(Ordering::Relaxed))
+}
+
+#[tokio::test(start_paused = true)]
+async fn create_once_requires_http_200_even_with_a_revision() {
+    let (result, calls) = scripted_create(PutAnswer::Accepted).await;
+    assert_eq!(calls, 1);
+    assert!(matches!(result, CreateOutcome::Unknown(_)), "{result:?}");
+}
+
+/// An address that does not end in the key must fail before the transport sees an object PUT.
+#[tokio::test(start_paused = true)]
+async fn create_once_refuses_mismatched_request_addresses() {
+    use reqwest::StatusCode;
+
+    let fixture = ConflictResponse::status(StatusCode::PRECONDITION_FAILED);
+    for (builder, keys) in [
+        (
+            fixture.builder().with_bucket_name("scratch/fixed?"),
+            &["first", "second", "fixed", "scratch/fixed", "ixed"][..],
+        ),
+        (
+            fixture
+                .builder()
+                .with_endpoint("https://fixture.invalid/fixed?"),
+            &["fixed"],
+        ),
+    ] {
+        let client = build_create_client(builder, fixture.clone()).expect("adapter must build");
+        for key in keys {
+            let result =
+                create_once(&client, &Path::parse(key).unwrap(), PutPayload::default()).await;
+            assert_eq!(
+                fixture.calls.load(Ordering::Relaxed),
+                0,
+                "{key}: {result:?}"
+            );
+            assert!(
+                matches!(result, CreateOutcome::Failed(_)),
+                "{key}: {result:?}"
+            );
+        }
+    }
+}
+
+/// Checks the query and the segment boundary on requests that the adapter did not build.
+#[tokio::test(start_paused = true)]
+async fn create_service_checks_query_and_key_boundary() {
+    use crate::backend::{CreateHttpService, CreateRequest};
+    use reqwest::{Method, StatusCode};
+    use std::sync::OnceLock;
+
+    let fixture = ConflictResponse::status(StatusCode::PRECONDITION_FAILED);
+    let transport = CreateHttpService(HttpClient::new(fixture.clone()));
+    for (target, key) in [
+        ("https://fixture.invalid/scratch/key?", "key"),
+        ("https://fixture.invalid/scratch/not-key", "key"),
+        ("https://fixture.invalid/scratch%2Fkey", "key"),
+        ("https://fixture.invalid/first%2Fsecond", "first/second"),
+    ] {
+        let create = Arc::new(CreateRequest {
+            path: Path::from(key),
+            reply: OnceLock::new(),
+        });
+        let mut request = HttpRequest::new(PutPayload::default().into());
+        *request.method_mut() = Method::PUT;
+        *request.uri_mut() = target.parse().unwrap();
+        request
+            .headers_mut()
+            .insert("if-none-match", "*".parse().unwrap());
+        request.extensions_mut().insert(Arc::clone(&create));
+        let result = transport.call(request).await;
+        assert_eq!(
+            fixture.calls.load(Ordering::Relaxed),
+            0,
+            "{target}: {result:?}"
+        );
+        assert!(
+            matches!(create.reply.get(), Some(Err(()))),
+            "{target}: {result:?}"
+        );
+    }
+}
+
+/// Path-style, virtual-hosted and deferred addresses can carry percent-encoded keys.
+#[tokio::test(start_paused = true)]
+async fn create_once_sends_encoded_keys_in_supported_address_styles() {
+    use reqwest::StatusCode;
+
+    let fixture = ConflictResponse::status(StatusCode::PRECONDITION_FAILED);
+    for builder in [
+        fixture
+            .builder()
+            .with_endpoint("https://fixture.invalid/gateway//v1"),
+        fixture
+            .builder()
+            .with_virtual_hosted_style_request(true)
+            .with_endpoint("https://scratch.fixture.invalid/prefix"),
+        fixture
+            .builder()
+            .with_url("https://scratch.s3.us-west-2.amazonaws.com"),
+        fixture
+            .builder()
+            .with_virtual_hosted_style_request(true)
+            .with_endpoint("https://access-123.s3-accesspoint.us-west-2.amazonaws.com"),
+    ] {
+        let before = fixture.calls.load(Ordering::Relaxed);
+        let client = build_create_client(builder, fixture.clone()).unwrap();
+        let path = Path::parse("tests/a %#?é").unwrap();
+        let result = create_once(&client, &path, PutPayload::default()).await;
+        assert_eq!(
+            fixture.calls.load(Ordering::Relaxed),
+            before + 1,
+            "{result:?}"
+        );
+        assert!(matches!(result, CreateOutcome::Occupied), "{result:?}");
+    }
+}
+
+/// S3 Express fetches a session separately and sends its token in a query-free PUT.
+#[tokio::test(start_paused = true)]
+async fn create_once_sends_signed_s3_express_put() {
+    let sessions = Arc::new(AtomicUsize::new(0));
+    let fixture = ConflictResponse {
+        session: Some(Arc::clone(&sessions)),
+        ..ConflictResponse::status(reqwest::StatusCode::PRECONDITION_FAILED)
+    };
+    let builder = fixture
+        .builder()
+        .with_bucket_name("scratch--use1-az1--x-s3")
+        .with_s3_express(true)
+        .with_skip_signature(false)
+        .with_access_key_id("synthetic")
+        .with_secret_access_key("synthetic");
+    let client = build_create_client(builder, fixture.clone()).unwrap();
+    let path = Path::parse("tests/a %#?é").unwrap();
+    let result = create_once(&client, &path, PutPayload::default()).await;
+    assert_eq!(sessions.load(Ordering::Relaxed), 1);
+    assert_eq!(fixture.calls.load(Ordering::Relaxed), 1);
+    assert!(matches!(result, CreateOutcome::Occupied), "{result:?}");
+}
+
+/// The key limit is in bytes and a rejected key never reaches the transport.
+#[tokio::test(start_paused = true)]
+async fn create_once_checks_path_length_before_dispatch() {
+    let fixture = ConflictResponse::status(reqwest::StatusCode::PRECONDITION_FAILED);
+    let prefix = "https://fixture.invalid/";
+    let endpoint = format!("{prefix}{}", "p".repeat(16_384));
+    let builder = fixture.builder().with_endpoint(endpoint);
+    let client = build_create_client(builder, fixture.clone()).unwrap();
+    let key = "é".repeat(512);
+    for path in [Path::default(), Path::parse(format!("{key}a")).unwrap()] {
+        let result = create_once(&client, &path, PutPayload::default()).await;
+        assert!(matches!(result, CreateOutcome::Failed(_)), "{result:?}");
+        assert_eq!(fixture.calls.load(Ordering::Relaxed), 0);
+    }
+    let result = create_once(&client, &Path::parse(key).unwrap(), PutPayload::default()).await;
+    assert!(matches!(result, CreateOutcome::Occupied), "{result:?}");
+    assert_eq!(fixture.calls.load(Ordering::Relaxed), 1);
+}
+
+/// The metadata reply cannot supply the status of the conditional object PUT.
+#[tokio::test(start_paused = true)]
+async fn create_once_records_only_the_object_status() {
+    use object_store::aws::AmazonS3ConfigKey::ContainerCredentialsRelativeUri;
+    use reqwest::StatusCode;
+
+    for status in [
+        StatusCode::OK,
+        StatusCode::CONFLICT,
+        StatusCode::PRECONDITION_FAILED,
+    ] {
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let fixture = ConflictResponse {
+            metadata: Some((status, Arc::clone(&fetches))),
+            ..ConflictResponse::status(StatusCode::PRECONDITION_FAILED)
+        };
+        let builder = fixture
+            .builder()
+            .with_skip_signature(false)
+            .with_config(ContainerCredentialsRelativeUri, "/credentials");
+        let client = build_create_client(builder, fixture.clone()).unwrap();
+        let result = create_once(&client, &Path::from("tests/key"), PutPayload::default()).await;
+        assert_eq!(fetches.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            fixture.calls.load(Ordering::Relaxed),
+            usize::from(status == StatusCode::OK)
+        );
+        assert!(
+            match status {
+                StatusCode::OK => matches!(result, CreateOutcome::Occupied),
+                _ => matches!(result, CreateOutcome::Unknown(_)),
+            },
+            "{status}: {result:?}"
+        );
+    }
+}
+
+#[derive(Debug)]
+struct RefusedCredentials;
+
+impl object_store::CredentialProvider for RefusedCredentials {
+    type Credential = object_store::aws::AwsCredential;
+
+    /// Reports a credential failure with the same variant the adapter uses for HTTP 412.
+    fn get_credential<'a, 'f>(
+        &'a self,
+    ) -> Pin<Box<dyn Future<Output = object_store::Result<Arc<Self::Credential>>> + Send + 'f>>
+    where
+        'a: 'f,
+        Self: 'f,
+    {
+        Box::pin(std::future::ready(Err(StoreError::Precondition {
+            path: "credentials".into(),
+            source: "credentials unavailable".into(),
+        })))
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn create_once_does_not_infer_occupancy_from_credentials() {
+    let fixture = ConflictResponse::status(reqwest::StatusCode::OK);
+    let builder = fixture
+        .builder()
+        .with_skip_signature(false)
+        .with_credentials(Arc::new(RefusedCredentials));
+    let client = build_create_client(builder, fixture.clone()).unwrap();
+    let result = create_once(
+        &client,
+        &Path::from("tests/key"),
+        PutPayload::from_static(b"fixture"),
+    )
+    .await;
+    assert_eq!(fixture.calls.load(Ordering::Relaxed), 0);
+    assert!(matches!(result, CreateOutcome::Unknown(_)), "{result:?}");
+}
+
+/// A retry would hide the first answer behind the scripted 412.
+#[tokio::test(start_paused = true)]
+async fn create_once_never_resends_retryable_statuses() {
+    use reqwest::StatusCode;
+
+    let mut repeats = Vec::new();
+    for status in [
+        StatusCode::INTERNAL_SERVER_ERROR,
+        StatusCode::REQUEST_TIMEOUT,
+        StatusCode::TOO_MANY_REQUESTS,
+    ] {
+        let (result, calls) = scripted_create(PutAnswer::Status(status)).await;
+        if calls != 1 || !matches!(result, CreateOutcome::Unknown(StoreError::Generic { .. })) {
+            repeats.push((status, calls, result));
+        }
+    }
+    assert!(
+        repeats.is_empty(),
+        "expected one call and unknown delivery: {repeats:?}"
+    );
+}
+
+/// S3 conflict, occupancy, denial and malformed acknowledgement carry distinct evidence.
+#[tokio::test(start_paused = true)]
+async fn create_once_classifies_s3_statuses() {
+    use reqwest::StatusCode;
+
+    let (conflict, calls) = scripted_create(PutAnswer::Status(StatusCode::CONFLICT)).await;
+    assert_eq!(calls, 1);
+    assert!(
+        matches!(
+            conflict,
+            CreateOutcome::Conflict(StoreError::AlreadyExists { .. })
+        ),
+        "{conflict:?}"
+    );
+    let (occupied, calls) =
+        scripted_create(PutAnswer::Status(StatusCode::PRECONDITION_FAILED)).await;
+    assert_eq!(calls, 1);
+    assert!(matches!(occupied, CreateOutcome::Occupied), "{occupied:?}");
+    let (denied, calls) = scripted_create(PutAnswer::Status(StatusCode::FORBIDDEN)).await;
+    assert_eq!(calls, 1);
+    assert!(
+        matches!(
+            denied,
+            CreateOutcome::Failed(StoreError::PermissionDenied { .. })
+        ),
+        "{denied:?}"
+    );
+    for status in [StatusCode::NOT_MODIFIED, StatusCode::OK] {
+        let (result, calls) = scripted_create(PutAnswer::Status(status)).await;
+        assert_eq!(calls, 1);
+        assert!(
+            matches!(result, CreateOutcome::Unknown(_)),
+            "{status}: {result:?}"
+        );
+    }
+}
+
+/// A recorded refusal survives a body that the S3 adapter cannot decode.
+#[tokio::test(start_paused = true)]
+async fn create_once_classifies_unreadable_refusals_by_status() {
+    use reqwest::StatusCode;
+
+    for status in [
+        StatusCode::CONFLICT,
+        StatusCode::PRECONDITION_FAILED,
+        StatusCode::UNAUTHORIZED,
+        StatusCode::FORBIDDEN,
+        StatusCode::NOT_FOUND,
+        StatusCode::BAD_REQUEST,
+    ] {
+        let (result, calls) = scripted_create(PutAnswer::Unreadable(status)).await;
+        assert_eq!(calls, 1);
+        assert!(
+            match status {
+                StatusCode::CONFLICT => matches!(result, CreateOutcome::Conflict(_)),
+                StatusCode::PRECONDITION_FAILED => matches!(result, CreateOutcome::Occupied),
+                StatusCode::BAD_REQUEST => matches!(result, CreateOutcome::Unknown(_)),
+                _ => matches!(result, CreateOutcome::Failed(_)),
+            },
+            "{status}: {result:?}"
+        );
+    }
+}
+
+/// Acknowledgement requires at least one nonempty revision field.
+#[tokio::test(start_paused = true)]
+async fn create_once_requires_nonempty_revision() {
+    for (tag, version, expected) in [
+        (Some(""), None, None),
+        (Some(""), Some(""), None),
+        (None, None, None),
+        (Some("\"etag\""), None, Some((Some("\"etag\""), None))),
+        (Some("\"etag\""), Some(""), Some((Some("\"etag\""), None))),
+        (Some(""), Some("v1"), Some((None, Some("v1")))),
+        (None, Some("v1"), None),
+        (
+            Some("\"etag\""),
+            Some("v1"),
+            Some((Some("\"etag\""), Some("v1"))),
+        ),
+    ] {
+        let (result, calls) = scripted_create(PutAnswer::Acknowledged(tag, version)).await;
+        assert_eq!(calls, 1);
+        match (expected, result) {
+            (None, CreateOutcome::Unknown(_)) => {}
+            (Some(expected), CreateOutcome::Created(revision)) => {
+                assert_eq!(
+                    (revision.e_tag.as_deref(), revision.version.as_deref()),
+                    expected
+                );
+            }
+            (expected, result) => {
+                panic!("{tag:?}, {version:?}: expected {expected:?}, got {result:?}")
+            }
+        }
+    }
+}
+
+/// Only connector evidence can show a create never reached a usable connection.
+#[tokio::test(start_paused = true)]
+async fn create_once_distinguishes_unopened_connection_from_lost_reply() {
+    let (result, calls) = scripted_create(PutAnswer::Transport(HttpErrorKind::Connect)).await;
+    assert_eq!(calls, 1);
+    assert!(
+        matches!(result, CreateOutcome::Unopened(StoreError::Generic { .. })),
+        "{result:?}"
+    );
+    for kind in [
+        HttpErrorKind::Request,
+        HttpErrorKind::Interrupted,
+        HttpErrorKind::Timeout,
+    ] {
+        let (result, calls) = scripted_create(PutAnswer::Transport(kind)).await;
+        assert_eq!(calls, 1);
+        assert!(
+            matches!(result, CreateOutcome::Unknown(StoreError::Generic { .. })),
+            "{kind:?}: {result:?}"
+        );
+    }
+}
+
+/// A recorded object reply precludes an unopened connection even with a connect error.
+#[test]
+fn create_once_requires_no_status_for_unopened() {
+    for status in [None, Some(reqwest::StatusCode::INTERNAL_SERVER_ERROR)] {
+        let result = classify_create(status, Err(connect_error()));
+        assert!(
+            matches!(
+                (status, &result),
+                (None, CreateOutcome::Unopened(_)) | (Some(_), CreateOutcome::Unknown(_))
+            ),
+            "{status:?}: {result:?}"
+        );
+    }
+    let error = StoreError::PermissionDenied {
+        path: "key".into(),
+        source: "permission denied".into(),
+    };
+    let result = classify_create(None, Err(error));
+    assert!(matches!(
+        result,
+        CreateOutcome::Failed(StoreError::PermissionDenied { .. })
+    ));
+}
+
+/// An occupied result requires the adapter to have refused the create.
+#[test]
+fn create_classification_requires_error_for_occupied() {
+    let result = classify_create(
+        Some(reqwest::StatusCode::PRECONDITION_FAILED),
+        Ok(PutResult {
+            e_tag: Some("tag".into()),
+            version: None,
+            extensions: Extensions::default(),
+        }),
+    );
+    assert!(matches!(result, CreateOutcome::Unknown(_)), "{result:?}");
+}
+
+/// Both classifiers inspect only the first HTTP error among the first 16 generic causes.
+#[test]
+fn store_error_keeps_http_error_chain_boundaries() {
+    let path = Path::from("tests/key");
+    for (depth, expected_connect) in [(1, true), (16, true), (17, false)] {
+        let [probe, create] = std::array::from_fn(|_| {
+            let mut error = connect_error();
+            for _ in 1..depth {
+                error = StoreError::Generic {
+                    store: "fixture",
+                    source: Box::new(error),
+                };
+            }
+            error
+        });
+        let result = classify_create(None, Err(create));
+        assert!(
+            matches!(
+                (expected_connect, &result),
+                (true, CreateOutcome::Unopened(_)) | (false, CreateOutcome::Unknown(_))
+            ),
+            "classify_create at depth {depth}: {result:?}"
+        );
+        let error = store_error("create", &path, probe);
+        assert_eq!(
+            matches!(
+                error,
+                ConditionError::Connect {
+                    attempt_count: 1,
+                    ..
+                }
+            ),
+            expected_connect,
+            "HTTP error at depth {depth}: {error:?}"
+        );
+    }
+
+    let [probe, create] = std::array::from_fn(|_| StoreError::Generic {
+        store: "fixture",
+        source: Box::new(HttpError::new(
+            HttpErrorKind::Timeout,
+            HttpError::new(
+                HttpErrorKind::Connect,
+                std::io::Error::from(std::io::ErrorKind::ConnectionRefused),
+            ),
+        )),
+    });
+    let result = classify_create(None, Err(create));
+    assert!(
+        matches!(result, CreateOutcome::Unknown(_)),
+        "classify_create: {result:?}"
+    );
+    let error = store_error("create", &path, probe);
+    assert!(matches!(error, ConditionError::Timeout { .. }), "{error:?}");
+
+    let [probe, create] = std::array::from_fn(|_| StoreError::PermissionDenied {
+        path: path.to_string(),
+        source: Box::new(HttpError::new(
+            HttpErrorKind::Connect,
+            std::io::Error::from(std::io::ErrorKind::ConnectionRefused),
+        )),
+    });
+    let result = classify_create(None, Err(create));
+    assert!(
+        matches!(
+            result,
+            CreateOutcome::Failed(StoreError::PermissionDenied { .. })
+        ),
+        "classify_create: {result:?}"
+    );
+    let error = store_error("create", &path, probe);
+    assert!(
+        matches!(
+            error,
+            ConditionError::Store {
+                source: StoreError::PermissionDenied { .. },
+                ..
+            }
+        ),
+        "{error:?}"
+    );
 }
 
 /// Each race kind must produce an overlapping, decisive round.

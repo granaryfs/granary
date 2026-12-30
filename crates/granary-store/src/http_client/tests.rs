@@ -51,12 +51,133 @@ fn a_duration_this_parser_cannot_read_is_refused_not_guessed() {
 #[test]
 fn a_callers_options_and_the_metadata_overrides_both_build() {
     let caller = ClientOptions::default().with_timeout(Duration::from_secs(30));
-    assert!(client(&caller).is_ok(), "{:?}", client(&caller).err());
+    assert!(
+        client(&caller, false).is_ok(),
+        "{:?}",
+        client(&caller, false).err()
+    );
     let metadata = caller
         .clone()
         .with_allow_http(true)
         .with_connect_timeout(Duration::from_secs(1));
-    assert!(client(&metadata).is_ok(), "{:?}", client(&metadata).err());
+    assert!(
+        client(&metadata, false).is_ok(),
+        "{:?}",
+        client(&metadata, false).err()
+    );
+}
+
+/// Single-send clients require HTTP/1-only, the default in `object_store`.
+#[test]
+fn single_send_requires_http1_only() {
+    let options = ClientOptions::default();
+    assert!(SingleSendConnector.connect(&options).is_ok());
+    let options = options.with_config(ClientConfigKey::Http1Only, "false");
+    let error = SingleSendConnector
+        .connect(&options)
+        .expect_err("single-send must refuse HTTP/2 negotiation");
+    assert!(error.to_string().contains("HTTP/1-only"), "{error}");
+}
+
+/// Checks the ALPN sent on the wire by both connector configurations.
+#[tokio::test]
+async fn single_send_offers_http1_only_in_alpn() {
+    let options = ClientOptions::default();
+    let single_send = SingleSendConnector.connect(&options).unwrap();
+    let control = NoRedirectConnector
+        .connect(&options.with_config(ClientConfigKey::Http1Only, "false"))
+        .unwrap();
+
+    let hello = read_client_hello(&single_send).await;
+    let protocols = client_hello_alpn(&hello);
+    assert_eq!(protocols, [b"http/1.1".as_slice()]);
+
+    let hello = read_client_hello(&control).await;
+    let protocols = client_hello_alpn(&hello);
+    assert!(protocols.contains(&b"h2".as_slice()), "{protocols:?}");
+}
+
+/// Captures the pinned client's first TLS record and closes the socket to abort the request.
+async fn read_client_hello(client: &HttpClient) -> Vec<u8> {
+    use std::future::{Future as _, poll_fn};
+    use std::pin::pin;
+
+    use object_store::client::{HttpRequest, HttpRequestBody};
+    use tokio::io::AsyncReadExt as _;
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut request = HttpRequest::new(HttpRequestBody::empty());
+    *request.uri_mut() = format!("https://{}/", listener.local_addr().unwrap())
+        .try_into()
+        .unwrap();
+    let read = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        assert_eq!(stream.read_u8().await.unwrap(), 22, "TLS handshake record");
+        let _legacy_version = stream.read_u16().await.unwrap();
+        let length = usize::from(stream.read_u16().await.unwrap());
+        let mut record = vec![0; length];
+        stream.read_exact(&mut record).await.unwrap();
+        record
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut send = pin!(client.execute(request));
+        let mut read = pin!(read);
+        let record = poll_fn(|cx| {
+            assert!(
+                send.as_mut().poll(cx).is_pending(),
+                "request ended before the ClientHello"
+            );
+            read.as_mut().poll(cx)
+        })
+        .await;
+        assert!(send.await.is_err(), "the peer closes after the ClientHello");
+        record
+    })
+    .await
+    .expect("TLS ClientHello exchange timed out")
+}
+
+/// Extracts the RFC 7301 ALPN list from a complete `ClientHello` record.
+#[track_caller]
+fn client_hello_alpn(record: &[u8]) -> Vec<&[u8]> {
+    use granary_core::encoding::Cursor;
+
+    let mut hello = Cursor::new(record);
+    let header = hello.u32().unwrap();
+    assert_eq!(header >> 24, 1, "ClientHello");
+    assert_eq!(
+        usize::try_from(header & 0xff_ffff).unwrap(),
+        hello.remaining()
+    );
+    hello.take(2 + 32).unwrap(); // legacy version and random
+    let session_id = usize::from(hello.u8().unwrap());
+    hello.take(session_id).unwrap();
+    let cipher_suites = usize::from(hello.u16().unwrap());
+    hello.take(cipher_suites).unwrap();
+    let compression_methods = usize::from(hello.u8().unwrap());
+    hello.take(compression_methods).unwrap();
+    let length = usize::from(hello.u16().unwrap());
+    let mut extensions = Cursor::new(hello.take(length).unwrap());
+    hello.finish().unwrap();
+    while extensions.remaining() > 0 {
+        let kind = extensions.u16().unwrap();
+        let length = usize::from(extensions.u16().unwrap());
+        let body = extensions.take(length).unwrap();
+        if kind == 16 {
+            let mut alpn = Cursor::new(body);
+            let length = usize::from(alpn.u16().unwrap());
+            let mut list = Cursor::new(alpn.take(length).unwrap());
+            alpn.finish().unwrap();
+            let mut protocols = Vec::new();
+            while list.remaining() > 0 {
+                let length = usize::from(list.u8().unwrap());
+                protocols.push(list.take(length).unwrap());
+            }
+            return protocols;
+        }
+    }
+    panic!("ClientHello omitted ALPN");
 }
 
 /// An option the connector does not reproduce is refused, naming it, rather
@@ -71,7 +192,7 @@ fn an_option_this_connector_does_not_apply_is_refused_by_name() {
         (ClientConfigKey::ReadTimeout, "10s"),
     ] {
         let options = ClientOptions::default().with_config(key, value);
-        let reason = client(&options).expect_err("an unsupported option must refuse");
+        let reason = client(&options, false).expect_err("an unsupported option must refuse");
         assert!(reason.contains(&format!("{key:?}")), "{reason}");
     }
 }
@@ -133,7 +254,7 @@ fn every_client_option_is_applied_ignored_by_design_or_refused() {
             _ => "http://x.invalid",
         };
         let options = ClientOptions::default().with_config(key, set);
-        let reason = client(&options).expect_err("a refused option must refuse");
+        let reason = client(&options, false).expect_err("a refused option must refuse");
         assert!(reason.contains(&format!("{key:?}")), "{key:?}: {reason}");
     }
 }
@@ -178,7 +299,7 @@ fn the_connector_is_stated_for_the_locked_object_store_version() {
 fn the_client_installs_no_ambient_proxy() {
     let ours = format!(
         "{:?}",
-        client(&ClientOptions::default()).expect("the default options build")
+        client(&ClientOptions::default(), false).expect("the default options build")
     );
     assert!(
         !ours.contains("proxies"),
@@ -195,6 +316,18 @@ fn the_client_installs_no_ambient_proxy() {
         "POSITIVE CONTROL FAILED: a default client's ambient matcher does not show in \
          Debug, so the row above cannot see one: {ambient_only}"
     );
+}
+
+/// Checks the pinned reqwest redirect policy without needing a listening socket.
+#[test]
+fn single_send_connector_disables_redirects() {
+    let control = HttpClient::new(reqwest::Client::builder().build().unwrap());
+    let client = SingleSendConnector
+        .connect(&ClientOptions::default())
+        .unwrap();
+    let disabled = format!("{:?}", reqwest::redirect::Policy::none());
+    assert!(!format!("{control:?}").contains(&disabled));
+    assert!(format!("{client:?}").contains(&disabled), "{client:?}");
 }
 
 /// The report names what is set and never returns a value.
@@ -220,7 +353,7 @@ fn a_boolean_option_that_is_not_true_or_false_is_refused_by_name() {
     for key in [ClientConfigKey::AllowHttp, ClientConfigKey::Http1Only] {
         for value in ["yes", "1", "TRUE", ""] {
             let options = ClientOptions::default().with_config(key, value);
-            let reason = client(&options).expect_err("a non-boolean flag must refuse");
+            let reason = client(&options, false).expect_err("a non-boolean flag must refuse");
             assert!(
                 reason.contains(&format!("{key:?}")) && reason.contains("not a boolean"),
                 "{key:?} = {value:?}: {reason}"
@@ -229,9 +362,9 @@ fn a_boolean_option_that_is_not_true_or_false_is_refused_by_name() {
         for value in ["true", "false"] {
             let options = ClientOptions::default().with_config(key, value);
             assert!(
-                client(&options).is_ok(),
+                client(&options, false).is_ok(),
                 "{key:?} = {value:?}: {:?}",
-                client(&options).err()
+                client(&options, false).err()
             );
         }
     }
@@ -243,7 +376,7 @@ fn a_boolean_option_that_is_not_true_or_false_is_refused_by_name() {
 fn an_unreadable_timeout_option_refuses_the_client() {
     for key in [ClientConfigKey::Timeout, ClientConfigKey::ConnectTimeout] {
         let options = ClientOptions::default().with_config(key, "ten seconds");
-        let reason = client(&options).expect_err("an unreadable duration must refuse");
+        let reason = client(&options, false).expect_err("an unreadable duration must refuse");
         assert!(
             reason.contains("is not a whole number"),
             "{key:?}: {reason}"
@@ -257,7 +390,7 @@ fn an_idle_pool_limit_accepts_whole_numbers() {
     let key = ClientConfigKey::PoolMaxIdlePerHost;
     for value in ["0", "7"] {
         let options = ClientOptions::default().with_config(key, value);
-        client(&options).unwrap_or_else(|reason| panic!("{key:?} = {value:?}: {reason}"));
+        client(&options, false).unwrap_or_else(|reason| panic!("{key:?} = {value:?}: {reason}"));
     }
 }
 
@@ -267,7 +400,7 @@ fn an_idle_pool_limit_refuses_invalid_values_by_name() {
     let key = ClientConfigKey::PoolMaxIdlePerHost;
     for value in ["1.5", "", "-1", "18446744073709551616"] {
         let options = ClientOptions::default().with_config(key, value);
-        let reason = client(&options).expect_err("an invalid idle pool limit must refuse");
+        let reason = client(&options, false).expect_err("an invalid idle pool limit must refuse");
         assert_eq!(reason, format!("{key:?} is {value:?}, not a whole number"));
     }
 }

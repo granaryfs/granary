@@ -24,7 +24,7 @@
 //! MPU race is a documented footgun); `PutMode::Create` conflicts
 //! surface immediately and the caller resolves them by the ONE-PROBE
 //! RULE, stated normatively (and only) in the `rootstore` module docs
-//! (`object_store`'s in-crate retry covers only the Update path);
+//! (`object_store` retries HTTP 409 only on the Update path);
 //! listing
 //! order is NEVER trusted (`max_seq` parses and takes the numeric max
 //! client-side); the CURRENT hint is ADVISORY ONLY — its body strict-
@@ -46,6 +46,10 @@
 
 pub mod conditions;
 
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, OnceLock};
+
 use granary_core::binfmt::{BIN_MAX_BYTES, FRAME_COMP_MAX};
 use granary_core::binstore::BinStore;
 use granary_core::hash::{DIGEST_LEN, GrainId, GrainIdHasher, HashAlgorithm};
@@ -54,11 +58,248 @@ use granary_core::rootstore::{
     HintRead, HintToken, RefusalKind, RootStore, RootStoreError, SEQ_KEY_DIGITS, format_hint_body,
     parse_hint_body,
 };
+use object_store::aws::{AmazonS3, AmazonS3Builder, AmazonS3ConfigKey, S3ConditionalPut};
+use object_store::client::{
+    HttpClient, HttpConnector, HttpError, HttpErrorKind, HttpRequest, HttpResponse, HttpService,
+};
 use object_store::list::{PaginatedListOptions, PaginatedListStore};
 use object_store::path::Path as StorePath;
 use object_store::{
-    GetOptions, ObjectMeta, ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload,
+    Error as StoreError, GetOptions, ObjectMeta, ObjectStore, ObjectStoreExt, PutMode, PutOptions,
+    PutPayload, PutResult, Result as StoreResult, RetryConfig, UpdateVersion,
 };
+
+use crate::http_client::{SingleSendConnector, s3_error};
+use reqwest::StatusCode;
+
+/// An S3 client configured for conditional creates without resends.
+/// Keep `Debug` and build errors out of user-facing output. They can contain
+/// the endpoint, including any user information in it.
+#[derive(Debug)]
+pub struct CreateClient(AmazonS3);
+
+impl CreateClient {
+    /// Builds a single-send client, overriding the connector, retries and conditional PUT mode.
+    /// Requires HTTP/1-only, empty default headers and valid endpoint URLs. Bucket, region and
+    /// endpoint settings refuse `#`. `AmazonS3Builder::with_url` drops fragments.
+    ///
+    /// # Errors
+    /// Returns the S3 build error if the client cannot be configured.
+    pub fn new(builder: AmazonS3Builder) -> object_store::Result<Self> {
+        build_create_client(builder, SingleSendConnector)
+    }
+}
+
+/// Whether both URL parsers on the way to a request accept the endpoint, with a scheme.
+fn is_absolute_endpoint(value: &str) -> bool {
+    let mut probe = HttpRequest::new(object_store::client::HttpRequestBody::empty());
+    let uri = value.try_into().map(|uri| *probe.uri_mut() = uri);
+    uri.is_ok() && probe.uri().scheme().is_some() && reqwest::Url::parse(value).is_ok()
+}
+
+/// Builds the conditional S3 adapter, checking that endpoints are absolute request URIs.
+fn build_create_client(
+    builder: AmazonS3Builder,
+    connector: impl HttpConnector,
+) -> object_store::Result<CreateClient> {
+    use AmazonS3ConfigKey::{Bucket, Endpoint, Region, S3Endpoint};
+
+    for key in [Bucket, Endpoint, Region, S3Endpoint] {
+        if builder.get_config_value(&key).is_some_and(|value| {
+            value.contains('#')
+                || matches!(key, Endpoint | S3Endpoint) && !is_absolute_endpoint(&value)
+        }) {
+            return Err(s3_error("invalid S3 address setting"));
+        }
+    }
+    builder
+        .with_http_connector(CreateConnector(connector))
+        .with_conditional_put(S3ConditionalPut::ETagMatch)
+        .with_retry(RetryConfig {
+            max_retries: 0,
+            ..RetryConfig::default()
+        })
+        .build()
+        .map(CreateClient)
+}
+
+const MAX_S3_KEY_BYTES: usize = 1024;
+const CREATE_ADDRESS_MISMATCH: &str =
+    "conditional create request does not address the requested object path";
+
+#[derive(Debug)]
+struct CreateConnector<C>(C);
+
+impl<C: HttpConnector> HttpConnector for CreateConnector<C> {
+    /// Wraps the transport to check and observe the object request.
+    fn connect(&self, options: &object_store::ClientOptions) -> object_store::Result<HttpClient> {
+        Ok(HttpClient::new(CreateHttpService(self.0.connect(options)?)))
+    }
+}
+
+#[derive(Debug)]
+struct CreateRequest {
+    path: StorePath,
+    reply: OnceLock<Result<StatusCode, ()>>,
+}
+
+#[derive(Debug)]
+struct CreateHttpService(HttpClient);
+
+impl HttpService for CreateHttpService {
+    /// Checks the object address before dispatch and records the reply status.
+    fn call<'a, 'f>(
+        &'a self,
+        request: HttpRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<HttpResponse, HttpError>> + Send + 'f>>
+    where
+        'a: 'f,
+        Self: 'f,
+    {
+        let create = request.extensions().get::<Arc<CreateRequest>>().cloned();
+        Box::pin(async move {
+            let Some(create) = create else {
+                return self.0.execute(request).await;
+            };
+            let uri = request.uri();
+            let raw = uri.path();
+            let path = raw
+                .rmatch_indices('/')
+                .nth(create.path.parts_count().saturating_sub(1))
+                .and_then(|(boundary, _)| raw.get(boundary..))
+                .and_then(|suffix| StorePath::from_url_path(suffix).ok());
+            if uri.query().is_some() || path.as_ref() != Some(&create.path) {
+                let _ = create.reply.set(Err(()));
+                let reason = CREATE_ADDRESS_MISMATCH.into();
+                return Err(HttpError::new_boxed(HttpErrorKind::Unknown, reason));
+            }
+            let response = self.0.execute(request).await?;
+            let _ = create.reply.set(Ok(response.status()));
+            Ok(response)
+        })
+    }
+}
+
+/// Evidence returned by one conditional create attempt.
+/// Keep `Debug` and retained errors out of user-facing output. They can contain
+/// the endpoint, including any user information in it.
+#[derive(Debug)]
+#[must_use]
+pub enum CreateOutcome {
+    /// HTTP 200 acknowledged the create with at least one nonempty revision field.
+    Created(UpdateVersion),
+    /// HTTP 412 refused the create because the key was occupied at evaluation time.
+    Occupied,
+    /// HTTP 409 reported a conflict without establishing occupancy.
+    Conflict(StoreError),
+    /// The connector failed before it opened a usable HTTP connection.
+    Unopened(StoreError),
+    /// The create is unsettled. Use read-back to establish the stored state.
+    Unknown(StoreError),
+    /// The create failed definitively, for example because permission was denied.
+    Failed(StoreError),
+}
+
+/// Sends at most one S3 object PUT per call, with `If-None-Match: *`.
+///
+/// Credential or session requests can precede the object PUT.
+/// The object path must contain 1 to 1,024 bytes.
+///
+/// # Cancellation safety
+/// Dropping the future after it has been polled may leave the create unsettled.
+pub async fn create_once(
+    client: &CreateClient,
+    path: &StorePath,
+    payload: PutPayload,
+) -> CreateOutcome {
+    if path.is_root() || path.as_ref().len() > MAX_S3_KEY_BYTES {
+        return CreateOutcome::Failed(s3_error(
+            "conditional create requires an object path of 1 to 1024 bytes",
+        ));
+    }
+    let create = Arc::new(CreateRequest {
+        path: path.clone(),
+        reply: OnceLock::new(),
+    });
+    let mut options = PutOptions::from(PutMode::Create);
+    options.extensions.insert(Arc::clone(&create));
+    let result = client.0.put_opts(path, payload, options).await;
+    match create.reply.get().copied().transpose() {
+        Ok(status) => classify_create(status, result),
+        Err(()) => CreateOutcome::Failed(s3_error(CREATE_ADDRESS_MISMATCH)),
+    }
+}
+
+/// Classifies one create from the observed object status and the adapter result.
+fn classify_create(status: Option<StatusCode>, result: StoreResult<PutResult>) -> CreateOutcome {
+    let error = match result {
+        Ok(result) if status == Some(StatusCode::OK) => {
+            let mut revision = put_revision(result);
+            revision.version = revision.version.filter(|version| !version.is_empty());
+            return if revision.e_tag.is_some() || revision.version.is_some() {
+                CreateOutcome::Created(revision)
+            } else {
+                CreateOutcome::Unknown(s3_error("conditional create returned no revision"))
+            };
+        }
+        Ok(_) => {
+            return CreateOutcome::Unknown(s3_error(format!(
+                "expected HTTP 200 for conditional create, observed {status:?}"
+            )));
+        }
+        Err(error) => error,
+    };
+    match status {
+        Some(StatusCode::PRECONDITION_FAILED) => CreateOutcome::Occupied,
+        Some(StatusCode::CONFLICT) => CreateOutcome::Conflict(error),
+        // These statuses establish refusal even if the adapter cannot read the body.
+        Some(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND) => {
+            CreateOutcome::Failed(error)
+        }
+        None if http_error(&error).is_some_and(connection_unopened) => {
+            CreateOutcome::Unopened(error)
+        }
+        None => match error {
+            StoreError::PermissionDenied { .. }
+            | StoreError::Unauthenticated { .. }
+            | StoreError::NotFound { .. }
+            | StoreError::InvalidPath { .. }
+            | StoreError::NotSupported { .. }
+            | StoreError::NotImplemented { .. }
+            | StoreError::UnknownConfigurationKey { .. } => CreateOutcome::Failed(error),
+            _ => CreateOutcome::Unknown(error),
+        },
+        Some(_) => CreateOutcome::Unknown(error),
+    }
+}
+
+/// Extracts the revision from an acknowledged PUT, discarding an empty `ETag`.
+fn put_revision(result: PutResult) -> UpdateVersion {
+    let mut revision = UpdateVersion::from(result);
+    revision.e_tag = revision.e_tag.filter(|tag| !tag.is_empty());
+    revision
+}
+
+/// Returns the first HTTP error among the first 16 sources of a generic store error.
+fn http_error(source: &StoreError) -> Option<&HttpError> {
+    let StoreError::Generic { source, .. } = source else {
+        return None;
+    };
+    let first: &dyn std::error::Error = source.as_ref();
+    std::iter::successors(Some(first), |cause| cause.source())
+        .take(16)
+        .find_map(|error| error.downcast_ref())
+}
+
+/// Recognizes a typed failure before the connector handed HTTP a usable connection.
+fn connection_unopened(http: &HttpError) -> bool {
+    // object_store reports connect timeouts as Timeout, with the phase in the reqwest source.
+    http.kind() == HttpErrorKind::Connect
+        || (http.kind() == HttpErrorKind::Timeout
+            && std::error::Error::source(http)
+                .and_then(|source| source.downcast_ref::<reqwest::Error>())
+                .is_some_and(reqwest::Error::is_connect))
+}
 
 /// Hashes the exact chunks that the backend will write.
 fn payload_id(payload: &PutPayload) -> GrainId {
