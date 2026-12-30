@@ -472,6 +472,7 @@ fn main() {
         );
     }
 
+    let remote_uploads = store_config.remote_uploads;
     if let Some((config, boot)) = authority {
         // Resolution may block, so finish it on the main thread before the
         // host is polled. Readiness still requires binding only in its callback.
@@ -505,6 +506,7 @@ fn main() {
                 let reader = EnrollmentReader::open(&directory, accept_unsupported)?;
                 let service = GrainService::with_deadline(Arc::new(store), BASE, workers, deadline)
                     .with_bin_range_pieces()
+                    .with_remote_uploads(remote_uploads)
                     .with_debug_grants(&grant_host, &directory, accept_unsupported, capture)?;
                 Ok::<_, granary_server::ReaderStartError>((reader, service))
             }))
@@ -702,6 +704,7 @@ fn main() {
         grant_host,
         capture,
         allow_unauthenticated_writes,
+        remote_uploads,
         shield_wire_env,
         export,
     }
@@ -726,6 +729,7 @@ struct Standalone {
     grant_host: granary_server::DebugGrantHost,
     capture: granary_server::CaptureHandle,
     allow_unauthenticated_writes: bool,
+    remote_uploads: bool,
     shield_wire_env: Option<(String, String, String)>,
     export: Option<metrics_export::Export>,
 }
@@ -793,7 +797,8 @@ impl Standalone {
             self.serve(service, signalled, Some(store), bind);
         }
         let service = GrainService::with_deadline(Arc::new(origin), BASE, workers, deadline)
-            .with_bin_range_pieces();
+            .with_bin_range_pieces()
+            .with_remote_uploads(self.remote_uploads);
         self.serve(
             service,
             signalled,

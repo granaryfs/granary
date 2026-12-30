@@ -1536,6 +1536,7 @@ async fn authority_measurement_serve_fixture_exposes_intents() -> Result<(), Str
         admission: crate::Admission::chain_fixture(),
         store: Arc::new(object_store::memory::InMemory::new()),
         dispatch_deadline: None,
+        remote_uploads: false,
         ignored_proxy_variables: Vec::new(),
     };
     let digest = Material::for_host("127.0.0.1").unwrap().digest();

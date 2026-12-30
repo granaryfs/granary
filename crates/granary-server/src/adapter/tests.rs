@@ -25,6 +25,7 @@ use super::{
     render, respond, shed_then_drain, takes_a_read_permit, until_draining, verify_permits,
     worker_threads, write_cap,
 };
+use crate::admission::tests::req;
 use crate::admission::{Conditionals, DECLARED_MAX_EXTENT, Operation, RequestHead, admit};
 use crate::config::STORE_DISPATCH_DEADLINE;
 use crate::fake::{FakeSeam, ReadCountingStore};
@@ -55,12 +56,44 @@ use std::convert::Infallible;
 use std::future::Future;
 use std::num::NonZeroU64;
 use std::pin::{Pin, pin};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 use tokio::sync::{Semaphore, watch};
 use tokio::time::timeout;
+
+/// Owns a buffer and records the remaining charge after freeing it.
+struct UploadProbe {
+    bytes: Vec<u8>,
+    budget: Arc<WriteBudget>,
+    charge_at_drop: Arc<AtomicU64>,
+}
+
+impl AsRef<[u8]> for UploadProbe {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl Drop for UploadProbe {
+    fn drop(&mut self) {
+        drop(std::mem::take(&mut self.bytes));
+        self.charge_at_drop
+            .store(self.budget.in_flight(), Ordering::Relaxed);
+    }
+}
+
+/// Gives the test a buffer whose drop records the remaining charge.
+pub(crate) fn observe_upload(bytes: Vec<u8>, budget: &Arc<WriteBudget>) -> (Bytes, Arc<AtomicU64>) {
+    let charge_at_drop = Arc::new(AtomicU64::new(u64::MAX));
+    let body = Bytes::from_owner(UploadProbe {
+        bytes,
+        budget: Arc::clone(budget),
+        charge_at_drop: Arc::clone(&charge_at_drop),
+    });
+    (body, charge_at_drop)
+}
 
 /// A no-runtime executor for the rendering rows: a `ResponsePieces` body is
 /// `Ready` on its first poll, so a `Pending` would mean the test is
@@ -913,8 +946,7 @@ async fn the_accept_counts_framed_bytes_and_stops_at_the_cap() {
     );
 }
 
-/// **What a write is charged is what it SENT, rounded up to one
-/// granule and never past its cap.**
+/// A retained capacity charge rounds up to a granule within the body cap.
 ///
 /// The rows are the boundaries: nothing sent is nothing charged, one
 /// byte is one granule, the granule itself is one granule, one byte
@@ -939,8 +971,7 @@ fn the_charge_is_the_granule_above_what_arrived_and_never_past_the_cap() {
     assert_eq!(charge_target(1, hint), hint);
     assert_eq!(charge_target(hint, hint), hint);
 
-    // A root is exactly one charge for its whole body, which is the
-    // claim the granule's own doc makes about the small kinds.
+    // A root's retained charge fits in one granule.
     assert_eq!(charge_target(1, ROOT_MAX_BYTES), ROOT_MAX_BYTES);
     assert_eq!(
         charge_target(ROOT_MAX_BYTES, ROOT_MAX_BYTES),
@@ -1017,6 +1048,130 @@ async fn a_body_that_outgrows_the_budget_mid_stream_is_shed_and_gives_it_back() 
     .await;
     assert!(matches!(accepted, Accepted::Body(content) if content.len() == total));
     assert_eq!(ample.in_flight(), 0);
+}
+
+/// Allocation follows frame sizes and the budget covers the retained capacity.
+#[tokio::test(start_paused = true)]
+async fn upload_charge_covers_retained_capacity() {
+    let budget = ample();
+    let granule = usize::try_from(WRITE_BUDGET_GRANULE_BYTES).unwrap();
+    for (frames, size, capacity) in [
+        (0, 1, 0),
+        (1, 1, 8),
+        (1, granule - 1, granule - 1),
+        (16, granule / 16, granule),
+        (1, granule + 1, granule + 1),
+        (129, granule / 64, 4 * granule),
+    ] {
+        let mut charge = budget.claim();
+        let (outcome, counted) = accept_body(
+            Drip::new(frames, size, Duration::ZERO),
+            BIN_MAX_BYTES,
+            &mut charge,
+            None,
+            UploadPace::IN_FORCE,
+        )
+        .await;
+        let Accepted::Body(content) = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(counted, (frames * size) as u64);
+        assert_eq!(content.len(), frames * size);
+        assert!(content.iter().all(|byte| *byte == 0x5a));
+        assert_eq!(
+            budget.in_flight(),
+            charge_target(capacity as u64, BIN_MAX_BYTES),
+            "{frames} frames of {size}"
+        );
+        assert_eq!(content.capacity(), capacity);
+        drop(content);
+        drop(charge);
+        assert_eq!(budget.in_flight(), 0);
+    }
+}
+
+/// A move at the bin limit fits even when doubling would exceed the limit.
+#[tokio::test(start_paused = true)]
+async fn upload_growth_stops_at_the_bin_cap() {
+    use upload_pace::Schedule;
+
+    let mib = 1024 * 1024;
+    let cap = usize::try_from(BIN_MAX_BYTES).unwrap();
+    let budget = Arc::new(WriteBudget::new(385 * mib as u64));
+    for extra in [false, true] {
+        let mut frames = vec![(0, 129 * mib), (0, cap - 129 * mib)];
+        if extra {
+            frames.push((0, 1));
+        }
+        let mut charge = budget.claim();
+        let (outcome, counted) = accept_body(
+            Schedule::new(frames, true),
+            BIN_MAX_BYTES,
+            &mut charge,
+            None,
+            UploadPace::IN_FORCE,
+        )
+        .await;
+        assert_eq!(counted, BIN_MAX_BYTES + u64::from(extra));
+        if extra {
+            assert!(matches!(outcome, Accepted::TooLarge));
+        } else {
+            let Accepted::Body(content) = outcome else {
+                panic!("{outcome:?}");
+            };
+            assert_eq!(content.len(), cap);
+            assert_eq!(content.capacity(), cap);
+            assert_eq!(budget.in_flight(), BIN_MAX_BYTES);
+        }
+        drop(charge);
+        assert_eq!(budget.in_flight(), 0);
+    }
+}
+
+/// Growth reserves the new capacity before asking the allocator to extend the same Vec.
+#[test]
+fn upload_growth_charges_capacity_before_moving() {
+    for (limit, fits) in [(19, false), (20, true)] {
+        let budget = Arc::new(WriteBudget::new(limit));
+        let mut charge = budget.reserve(4).unwrap();
+        let mut bytes = Vec::with_capacity(4);
+        bytes.extend_from_slice(b"body");
+        let grew = charge.grow(&mut bytes, 16, 16, |buffer, additional| {
+            assert_eq!(
+                budget.in_flight(),
+                20,
+                "old capacity plus the new reservation"
+            );
+            assert_eq!(buffer.as_slice(), b"body");
+            assert_eq!(additional, 12);
+            buffer.try_reserve_exact(additional)
+        });
+        assert_eq!(grew, fits);
+        assert_eq!(bytes, b"body");
+        assert_eq!(bytes.capacity(), if fits { 16 } else { 4 });
+        assert_eq!(budget.in_flight(), bytes.capacity() as u64);
+        drop(bytes);
+        drop(charge);
+        assert_eq!(budget.in_flight(), 0);
+    }
+}
+
+/// Allocation refusal returns the candidate charge and preserves the old buffer.
+#[test]
+fn upload_growth_returns_the_charge_on_allocation_failure() {
+    let budget = Arc::new(WriteBudget::new(20));
+    let mut charge = budget.reserve(4).unwrap();
+    let mut bytes = Vec::with_capacity(4);
+    bytes.extend_from_slice(b"body");
+    assert!(!charge.grow(&mut bytes, 16, 16, |replacement, _| {
+        assert_eq!(budget.in_flight(), 20);
+        replacement.try_reserve_exact(usize::MAX)
+    }));
+    assert_eq!(bytes, b"body");
+    assert_eq!(budget.in_flight(), 4);
+    drop(bytes);
+    drop(charge);
+    assert_eq!(budget.in_flight(), 0);
 }
 
 // -- The process-wide request-byte counter ---------------------------
@@ -1940,6 +2095,7 @@ async fn a_fast_drip_overflows_on_the_whole_wait_and_not_before() {
 struct StalledSeam {
     range_read_polls: AtomicUsize,
     bin_writes: AtomicUsize,
+    bin_capacity: AtomicUsize,
     later_bin_reply: Option<Result<bool, RootStoreError>>,
 }
 
@@ -1975,12 +2131,13 @@ impl RootStore for StalledSeam {
 }
 
 impl BinStore for StalledSeam {
-    /// Count entries so a pending upload can be distinguished from a queued one.
+    /// Observe entry and retained capacity before parking or replying.
     async fn put_bin(
         &self,
         _digest: &[u8; DIGEST_LEN],
-        _bytes: Vec<u8>,
+        bytes: Vec<u8>,
     ) -> Result<bool, RootStoreError> {
+        self.bin_capacity.store(bytes.capacity(), Ordering::Relaxed);
         if self.bin_writes.fetch_add(1, Ordering::Relaxed) > 0
             && let Some(reply) = &self.later_bin_reply
         {
@@ -2018,6 +2175,136 @@ fn bin_request(bytes: Vec<u8>) -> Request<Full<Bytes>> {
     controls::request(Method::PUT, &target_for(&bytes), None, body(bytes))
 }
 
+/// The in-memory store retains only the first frame's allocation for a small bin.
+#[tokio::test]
+async fn memory_store_retains_small_bin_without_upload_slack() {
+    use object_store::{ObjectStore, ObjectStoreExt};
+
+    let origin = Arc::new(object_store::memory::InMemory::new());
+    let store = granary_store::backend::GranaryStore::new(Arc::clone(&origin));
+    let service = GrainService::new(Arc::new(store), "", TEST_WORKER_THREADS);
+    let bin = valid_bin();
+    let response = service.request_for_test(bin_request(bin.clone())).await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+
+    let mut listed = origin.list(None);
+    let object = std::future::poll_fn(|cx| listed.as_mut().poll_next(cx))
+        .await
+        .unwrap()
+        .unwrap();
+    let retained = origin
+        .get(&object.location)
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    origin.delete(&object.location).await.unwrap();
+    let retained = retained.try_into_mut().unwrap();
+    assert_eq!(retained.as_ref(), bin);
+    assert_eq!(retained.capacity(), bin.len());
+    assert_eq!(service.write_budget().in_flight(), 0);
+}
+
+/// A transport can retain S3 bin, metadata, and root payloads after cancellation.
+/// Before dispatch starts, dropping the future frees the upload before its charge.
+#[tokio::test]
+async fn cancelled_s3_writes_stay_charged_while_transport_owns_bytes() {
+    use object_store::ClientOptions;
+    use object_store::client::{
+        HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpService,
+    };
+
+    #[derive(Debug, Clone)]
+    struct ParkedUpload(Arc<std::sync::Mutex<Option<Bytes>>>);
+
+    impl HttpConnector for ParkedUpload {
+        fn connect(&self, _: &ClientOptions) -> object_store::Result<HttpClient> {
+            Ok(HttpClient::new(self.clone()))
+        }
+    }
+
+    impl HttpService for ParkedUpload {
+        fn call<'a, 'f>(
+            &'a self,
+            request: HttpRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<HttpResponse, HttpError>> + Send + 'f>>
+        where
+            'a: 'f,
+        {
+            Box::pin(async move {
+                let mut body = request.into_body();
+                let data = body.frame().await.unwrap().unwrap().into_data().unwrap();
+                *self.0.lock().unwrap() = Some(data);
+                std::future::pending().await
+            })
+        }
+    }
+
+    let parked = ParkedUpload(Arc::default());
+    let origin = object_store::aws::AmazonS3Builder::new()
+        .with_bucket_name("test-bucket")
+        .with_region("us-east-1")
+        .with_skip_signature(true)
+        .with_http_connector(parked.clone())
+        .build()
+        .unwrap();
+    let store =
+        crate::metrics::ObservedStore::new(granary_store::backend::GranaryStore::new(origin), None);
+    let service =
+        GrainService::new(Arc::new(store), "", TEST_WORKER_THREADS).with_remote_uploads(true);
+    let payload = valid_bin();
+    let path = target_for(&payload);
+    let admitted = admit(&req("PUT", &path))
+        .unwrap_or_else(|refusal| panic!("bin upload refused: {:?}", refusal.outcome().status()));
+    assert!(matches!(admitted.operation(), Operation::PutBin { .. }));
+    let bytes = payload.clone();
+    let capacity = bytes.capacity() as u64;
+    let budget = Arc::new(WriteBudget::new(capacity));
+    let charge = budget.reserve(capacity).unwrap();
+    let mut upload = super::ChargedUpload::new(bytes, Some(charge));
+    let (probe, charge_at_drop) = observe_upload(Vec::new(), &budget);
+    upload.content_drop = probe;
+    assert!(service.upload_writer.is_some());
+    drop(super::dispatch_upload(
+        service.store.as_ref(),
+        service.upload_writer,
+        admitted,
+        upload,
+        VerifyPolicy::verifying(),
+        None,
+    ));
+    assert_eq!(
+        charge_at_drop.load(Ordering::Relaxed),
+        capacity,
+        "an unpolled native dispatch must free the upload before returning its charge"
+    );
+    assert_eq!(budget.in_flight(), 0);
+    assert!(parked.0.lock().unwrap().is_none());
+
+    let mut retained = Vec::new();
+    for path in [
+        path,
+        format!("/volume/test/meta/{}", GrainId::of(&payload)),
+        format!("/volume/test/root/{}", seq_key(1)),
+    ] {
+        {
+            let request = controls::request(Method::PUT, &path, None, body(payload.clone()));
+            let mut response = pin!(service.request_for_test(request));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(response.as_mut().poll(&mut cx).is_pending(), "{path}");
+            assert_eq!(
+                parked.0.lock().unwrap().as_deref(),
+                Some(payload.as_slice())
+            );
+        }
+        retained.push(service.write_budget().in_flight());
+        drop(parked.0.lock().unwrap().take());
+        assert_eq!(service.write_budget().in_flight(), 0);
+    }
+    assert_eq!(retained, [WRITE_BUDGET_GRANULE_BYTES; 3]);
+}
+
 /// A verified upload keeps its byte charge while a second upload verifies and finishes.
 #[tokio::test(start_paused = true)]
 async fn a_stalled_bin_write_releases_the_verify_permit() {
@@ -2040,6 +2327,10 @@ async fn a_stalled_bin_write_releases_the_verify_permit() {
         assert_eq!(
             service.write_budget().in_flight(),
             WRITE_BUDGET_GRANULE_BYTES
+        );
+        assert_eq!(
+            store.bin_capacity.load(Ordering::Relaxed),
+            valid_bin().len()
         );
 
         let second = timeout(
@@ -2073,6 +2364,20 @@ async fn the_verify_permit_returns_after_refusal_cancellation_and_store_failure(
     // where a test could park it for the full queue wait.
     let held = service.verify_permits_handle().acquire().await.unwrap();
     assert_eq!(service.verify_permits_available(), 0);
+    {
+        let mut cancelled = pin!(service.request_for_test(bin_request(valid_bin())));
+        assert!(
+            timeout(Duration::from_millis(1), &mut cancelled)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            service.write_budget().in_flight(),
+            WRITE_BUDGET_GRANULE_BYTES
+        );
+        assert_eq!(store.bin_writes.load(Ordering::Relaxed), 0);
+    }
+    assert_eq!(service.write_budget().in_flight(), 0);
     let mut queued = pin!(service.request_for_test(bin_request(valid_bin())));
     let before_limit = VERIFY_PERMIT_MAX_WAIT
         .checked_sub(Duration::from_millis(10))
@@ -2090,6 +2395,7 @@ async fn the_verify_permit_returns_after_refusal_cancellation_and_store_failure(
         .await;
     assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
     assert_eq!(token(&refused).as_deref(), Some("verify-failed"));
+    assert_eq!(service.write_budget().in_flight(), 0);
     assert_eq!(store.bin_writes.load(Ordering::Relaxed), 0);
     assert_eq!(service.verify_permits_available(), 1);
 
@@ -2164,6 +2470,7 @@ async fn against_stalled(
     let declared = u64::try_from(body.len()).unwrap_or(u64::MAX);
     answer(
         &store,
+        None,
         None,
         "",
         // SEAM-ONLY, so the row is about the DEADLINE and not about
@@ -2598,6 +2905,7 @@ where
     answer(
         store,
         None,
+        None,
         "",
         VerifyPolicy::seam_only(),
         Some(DECLARED_MAX_EXTENT),
@@ -3017,6 +3325,7 @@ async fn answered_under(
     let _drained = store.taken();
     let response = answer(
         store,
+        None,
         None,
         "",
         VerifyPolicy::seam_only(),
@@ -3865,6 +4174,7 @@ fn driven(
         let uri: Uri = target.parse().unwrap_or_else(|e| panic!("{target:?}: {e}"));
         answer(
             &*store,
+            None,
             None,
             "",
             VerifyPolicy::seam_only(),
@@ -5146,6 +5456,7 @@ async fn instrumented<R: RootStore + BinStore>(
     }
     respond(
         store,
+        None,
         None,
         "",
         VerifyPolicy::seam_only(),

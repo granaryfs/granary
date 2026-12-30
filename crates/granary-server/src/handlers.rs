@@ -562,13 +562,37 @@ pub(crate) async fn put_bin<R: RootStore + BinStore>(
     policy: VerifyPolicy,
     verify_permit: impl VerifyPermit,
 ) -> Outcome {
-    if !within_cap(&body, BIN_MAX_BYTES) {
+    put_bin_with(
+        |body| store.put_bin(digest, body),
+        digest,
+        body,
+        policy,
+        verify_permit,
+    )
+    .await
+}
+
+/// Verifies a bin before handing its buffer to the selected create-only write.
+///
+/// # Cancellation safety
+/// Verification is synchronous. The store may still land an issued write.
+pub(crate) async fn put_bin_with<
+    B: AsRef<[u8]>,
+    F: Future<Output = Result<bool, RootStoreError>>,
+>(
+    put: impl FnOnce(B) -> F,
+    digest: &[u8; DIGEST_LEN],
+    body: B,
+    policy: VerifyPolicy,
+    verify_permit: impl VerifyPermit,
+) -> Outcome {
+    if !within_cap(body.as_ref(), BIN_MAX_BYTES) {
         return Outcome::too_large();
     }
     // §5.1: "The server MUST verify the address before storing."
     // Presence is never integrity, and a mismatched pair would store
     // bytes under an id that does not name them.
-    if GrainId::of(&body).digest() != digest {
+    if GrainId::of(body.as_ref()).digest() != digest {
         return Outcome::address_mismatch();
     }
     // §5.1's third and second duties, in the order §5.1 fixes: the
@@ -589,7 +613,7 @@ pub(crate) async fn put_bin<R: RootStore + BinStore>(
     // stylistic: `&&` is what keeps a seam-only server from paying for a
     // verification whose answer it then discards.
     if policy.verifies()
-        && let Err(error) = verify_bin(&body, INGEST_UNPACKED_SUM_MAX)
+        && let Err(error) = verify_bin(body.as_ref(), INGEST_UNPACKED_SUM_MAX)
     {
         return match error {
             BinVerifyError::Undecodable(_) | BinVerifyError::GrainInvalid { .. } => {
@@ -600,7 +624,7 @@ pub(crate) async fn put_bin<R: RootStore + BinStore>(
         };
     }
     drop(verify_permit);
-    match store.put_bin(digest, body).await {
+    match put(body).await {
         Ok(true) => Outcome::created(),
         Ok(false) => Outcome::already_present(),
         Err(error) => seam_failure(&error),
@@ -734,13 +758,25 @@ pub(crate) async fn put_meta<R: RootStore + BinStore>(
     id: &GrainId,
     body: Vec<u8>,
 ) -> Outcome {
-    if !within_cap(&body, META_MAX_BYTES) {
+    put_meta_with(|body| store.put_meta(volume, id, body), id, body).await
+}
+
+/// Checks metadata's cap and address before its create-only write.
+pub(crate) async fn put_meta_with<
+    B: AsRef<[u8]>,
+    F: Future<Output = Result<bool, RootStoreError>>,
+>(
+    put: impl FnOnce(B) -> F,
+    id: &GrainId,
+    body: B,
+) -> Outcome {
+    if !within_cap(body.as_ref(), META_MAX_BYTES) {
         return Outcome::too_large();
     }
-    if GrainId::of(&body) != *id {
+    if GrainId::of(body.as_ref()) != *id {
         return Outcome::address_mismatch();
     }
-    match store.put_meta(volume, id, body).await {
+    match put(body).await {
         Ok(true) => Outcome::created(),
         Ok(false) => Outcome::already_present(),
         Err(error) => seam_failure(&error),
@@ -794,10 +830,21 @@ pub(crate) async fn put_root<R: RootStore + BinStore>(
     seq: u64,
     body: Vec<u8>,
 ) -> Outcome {
-    if !within_cap(&body, ROOT_MAX_BYTES) {
+    put_root_with(|body| store.put_root(volume, seq, body), body).await
+}
+
+/// Checks the root cap before writing the opaque bytes to a vacant sequence.
+pub(crate) async fn put_root_with<
+    B: AsRef<[u8]>,
+    F: Future<Output = Result<(), RootStoreError>>,
+>(
+    put: impl FnOnce(B) -> F,
+    body: B,
+) -> Outcome {
+    if !within_cap(body.as_ref(), ROOT_MAX_BYTES) {
         return Outcome::too_large();
     }
-    match store.put_root(volume, seq, body).await {
+    match put(body).await {
         Ok(()) => Outcome::created(),
         Err(RootStoreError::AlreadyExists) => Outcome::already_exists(),
         Err(error) => seam_failure(&error),

@@ -161,6 +161,7 @@ use gate::{FenceCell, LogGate};
 use join::{JoinAll, Joined};
 use worker::{Engine, Request, Worker};
 
+use crate::adapter::ChargedUpload;
 use crate::race::{Raced, race};
 
 /// The engine's pause seam: how a worker waits between re-issues. A
@@ -561,7 +562,7 @@ impl AuthorityHandle {
         let work = intent_worker::Work::Request {
             principal,
             operation: IntentOperation::Readback,
-            bytes: Vec::new(),
+            bytes: ChargedUpload::new(Vec::new(), None),
         };
         let (answer, place) = self.intent_work(volume, work, place.0).await;
         (answer.into_outcome(), ReadbackPlace(place))
@@ -591,14 +592,35 @@ impl AuthorityHandle {
         operation: IntentOperation,
         bytes: Vec<u8>,
     ) -> crate::wire::Outcome {
+        self.intent_with_charge(
+            volume,
+            principal,
+            operation,
+            ChargedUpload::new(bytes, None),
+        )
+        .await
+    }
+
+    /// Sends an intent to the worker, releasing any upload before waiting for a readback place.
+    ///
+    /// # Cancellation safety
+    /// For writes the worker owns the bytes and charge after handoff, even if the reply is dropped.
+    pub(crate) async fn intent_with_charge(
+        &self,
+        volume: &VolumeName,
+        principal: granary_core::enrollment::PrincipalId,
+        operation: IntentOperation,
+        upload: ChargedUpload<impl Into<Vec<u8>> + Send>,
+    ) -> crate::wire::Outcome {
         if operation == IntentOperation::Readback {
+            drop(upload);
             let place = self.acquire_readback_place(volume).await;
             return self.readback(volume, principal, place).await.0;
         }
         let work = intent_worker::Work::Request {
             principal,
             operation,
-            bytes,
+            bytes: upload.map(Into::into),
         };
         self.intent_work(volume, work, None).await.0.into_outcome()
     }
@@ -680,38 +702,32 @@ impl AuthorityHandle {
     /// runs to its end, its decision record included, and a later
     /// submission of the same accepted candidate gets its recorded answer.
     pub async fn submit(&self, submission: Submission) -> Answer {
-        self.submit_inner(
-            submission,
-            #[cfg(feature = "crash-points")]
-            || {},
-        )
-        .await
+        self.submit_with_charge(ChargedSubmission::new(submission, None), None)
+            .await
     }
 
-    /// Observe successful inbox handoff, before waiting for the worker's reply.
-    #[cfg(feature = "crash-points")]
-    pub(crate) async fn submit_observed(
+    /// Sends a submission and its optional upload charge, then awaits the answer.
+    /// Sets the supplied flag after inbox handoff.
+    ///
+    /// # Cancellation safety
+    /// After handoff the worker owns the submission and charge even if the reply is dropped.
+    pub(crate) async fn submit_with_charge(
         &self,
-        submission: Submission,
-        dispatched: impl FnOnce() + Send,
-    ) -> Answer {
-        self.submit_inner(submission, dispatched).await
-    }
-
-    async fn submit_inner(
-        &self,
-        submission: Submission,
-        #[cfg(feature = "crash-points")] dispatched: impl FnOnce() + Send,
+        upload: ChargedSubmission,
+        dispatched: Option<&mut bool>,
     ) -> Answer {
         if let Some(answer) = self.terminal(Answer::Fenced, Answer::Stopped) {
             return answer;
         }
-        let Some(inbox) = self.inner.inboxes.get(submission.volume()) else {
+        let Some(inbox) = self.inner.inboxes.get(upload.submission.volume()) else {
             return Answer::UnconfiguredVolume;
         };
         let (reply, answer) = oneshot::channel();
+        let upload = Arc::new(upload);
+        #[cfg(feature = "crash-points")]
+        let observed = dispatched.is_some().then(|| Arc::clone(&upload));
         let request = Request::Submit {
-            submission: Box::new(submission),
+            upload,
             reply,
             #[cfg(test)]
             queue: tracing::trace_span!("authority_queue"),
@@ -720,7 +736,12 @@ impl AuthorityHandle {
             return self.down(Answer::Fenced, Answer::Stopped);
         }
         #[cfg(feature = "crash-points")]
-        dispatched();
+        if let Some(observed) = observed {
+            observed.submission.observe_dispatch();
+        }
+        if let Some(dispatched) = dispatched {
+            *dispatched = true;
+        }
         answer
             .await
             .unwrap_or_else(|_| self.down(Answer::Fenced, Answer::Stopped))
@@ -827,6 +848,26 @@ impl AuthorityHandle {
             fenced
         } else {
             stopped
+        }
+    }
+}
+
+/// Owns a submission. Field order drops the submission before releasing its charge.
+#[derive(Debug)]
+pub(crate) struct ChargedSubmission {
+    submission: Submission,
+    _charge: Option<crate::adapter::Reservation>,
+}
+
+impl ChargedSubmission {
+    /// Pairs the submission with its charge before handing it off.
+    pub(crate) const fn new(
+        submission: Submission,
+        charge: Option<crate::adapter::Reservation>,
+    ) -> Self {
+        Self {
+            submission,
+            _charge: charge,
         }
     }
 }

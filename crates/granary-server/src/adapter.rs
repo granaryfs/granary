@@ -212,7 +212,7 @@
 
 mod status;
 
-use crate::authority::{AuthorityHandle, Submission};
+use crate::authority::{AuthorityHandle, ChargedSubmission, Submission};
 use crate::config::authority::AuthorityConfig;
 use crate::controls::{AdmissionRefusal, PrincipalControls, WritePermit};
 use crate::enrollment::EnrollmentReader;
@@ -220,7 +220,7 @@ use crate::principal::{WritePrincipal, resolve_write_principal};
 use crate::refusals::RefusalCounters;
 use granary_core::enrollment::PrincipalId;
 use granary_core::root::VolumeName;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, TryReserveError};
 pub(crate) mod publish;
 use hyper::http::Extensions;
 use std::convert::Infallible;
@@ -259,7 +259,8 @@ use crate::admission::{
 };
 use crate::authority::{Answer, InvalidCandidate};
 use crate::handlers::{
-    RangeFuture, RangeReader, VerifyPermit, bin_range_outcome, dispatch_with_reader,
+    RangeFuture, RangeReader, VerifyPermit, bin_range_outcome, dispatch_with_reader, put_bin_with,
+    put_meta_with, put_root_with,
 };
 use crate::metrics::{
     Limit, MetricsSources, ObservedStore, RequestObservation, ServerMetrics, ShieldMetrics,
@@ -471,8 +472,7 @@ impl UploadPace {
     };
 }
 
-/// How many bytes of request content this PROCESS will hold across all
-/// in-flight writes at once.
+/// Aggregate upload-buffer capacity across all in-flight writes.
 ///
 /// **A byte budget and not a request count, because the quantity at risk
 /// is memory.** Without one, the bound on what a node holds resident is
@@ -480,39 +480,19 @@ impl UploadPace {
 /// against the largest body each may send — a figure in the hundreds of
 /// terabytes, which is to say no bound at all.
 ///
-/// **What two gibibytes admits is decided by what was SENT, never by
-/// which endpoint was addressed**, and the two constants have to be read
-/// together: eight concurrent maximal bins, or some thirty-two thousand
-/// writes with a [`WRITE_BUDGET_GRANULE_BYTES`] on the wire each, and
-/// every mixture in between.
-/// Charging the endpoint kind's worst case would instead admit only eight
-/// writes of any size. The charge follows the granules that arrived, so a
-/// small body costs one granule rather than a maximal body's reservation.
+/// The charge follows the capacity allocated as frames arrive. It covers
+/// both buffers during a move, and the retained capacity through dispatch.
+/// Eight fully collected maximal bins fill the budget; a bin still growing
+/// may need room for its previous buffer as well.
 ///
 /// A FIELD on the service rather than a process static: a test needs a
 /// budget it can fill, and a static would make "fill the budget" mean
 /// two gibibytes of test.
 pub(crate) const WRITE_BODY_BUDGET_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
-/// The unit the write budget is charged in, as content arrives.
+/// The unit for retained upload capacity charges, bounded by the body cap.
 ///
-/// **The charge tracks bytes that LANDED, so the unit is a trade rather
-/// than a detail.** Per frame is a compare-and-swap on the process's
-/// most contended atomic for every 16 KiB an HTTP/2 peer sends. Per body
-/// is the endpoint kind's worst case — which charges a one-kilobyte
-/// upload 256 MiB, admits exactly eight writes of any size, and lets
-/// eight streams that send a byte and stall shed every other write on
-/// the server. The granule fixes both ends at once: a peer holds at most
-/// one granule it has not sent, and the atomic is touched once per
-/// granule, so a maximal bin costs 4096 charges against a gibibyte of
-/// hashing.
-///
-/// Sixty-four kibibytes is `ROOT_MAX_BYTES`, the smallest write cap, and
-/// that is the reason for the figure rather than a coincidence: a root
-/// or a hint is charged exactly ONCE for its whole body — the same count
-/// the worst-case reservation cost it — so the small kinds pay nothing
-/// for the change and only the large ones charge more than once. The
-/// relations are asserted below rather than remembered.
+/// Small allocations may share one granule of a request's charge as they grow.
 pub(crate) const WRITE_BUDGET_GRANULE_BYTES: u64 = 64 * 1024;
 
 /// How long an admitted bin upload may wait for a verify permit before
@@ -531,16 +511,13 @@ pub(crate) const WRITE_BUDGET_GRANULE_BYTES: u64 = 64 * 1024;
 pub(crate) const VERIFY_PERMIT_MAX_WAIT: Duration = Duration::from_secs(5);
 
 const _: () = {
-    // The divisor in `charge_target`, and the smallest thing the budget
-    // can hold: a granule larger than the budget admits no write at all.
+    // The divisor in `charge_target`. A granule must fit in the budget.
     assert!(WRITE_BUDGET_GRANULE_BYTES > 0);
     assert!(WRITE_BUDGET_GRANULE_BYTES <= WRITE_BODY_BUDGET_BYTES);
-    // The claim the doc above makes about the small kinds. A `>=`, so a
-    // cap that shrank keeps it and a cap that grew surfaces here.
+    // A root's retained capacity fits in one granule.
     assert!(
         WRITE_BUDGET_GRANULE_BYTES >= ROOT_MAX_BYTES,
-        "a root is charged once for its whole body, or the sentence above \
-         is false"
+        "a root's retained capacity must fit in one granule"
     );
     // The permit queue's own derivation, pinned against the deadline it
     // is derived from rather than restated as a number.
@@ -569,10 +546,8 @@ const _: () = {
 /// bound at all: a hundred streams on one connection already retain
 /// several gibibytes, and the process dies.
 ///
-/// This is half the write budget. A write's residency is bounded by `BIN_MAX_BYTES`
-/// (268 435 456), a read's by [`DECLARED_MAX_EXTENT`] (78 479 383) — so
-/// where two gibibytes admits eight concurrent maximal WRITES, the
-/// bulk share of one gibibyte admits twelve concurrent maximal READS,
+/// This is half the write budget. The bulk share of one gibibyte
+/// admits twelve concurrent reads of [`DECLARED_MAX_EXTENT`],
 /// and a great many more of the small ones: a `404`, a `max-seq` and a 707-byte root
 /// charge their actual payload capacities.
 ///
@@ -974,10 +949,8 @@ impl WriteBudget {
     /// An EMPTY claim on this budget, which always succeeds because it
     /// takes nothing.
     ///
-    /// A write starts here and grows its charge as content lands, so a
-    /// peer that sends nothing costs nothing and a peer that stalls
-    /// holds what it managed to send rather than what its endpoint might
-    /// one day carry.
+    /// A write starts here and takes a charge for each buffer as content
+    /// lands. A peer that sends nothing takes no budget.
     pub(crate) fn claim(self: &Arc<Self>) -> Reservation {
         Reservation {
             budget: Arc::clone(self),
@@ -1028,9 +1001,7 @@ impl WriteBudget {
         }
     }
 
-    /// A claim already charged with `bytes`, or `None` — the shape a row
-    /// fills the budget from the outside with.
-    #[cfg(test)]
+    /// Takes a claim charged with `bytes`, or refuses it if the budget is full.
     pub(crate) fn reserve(self: &Arc<Self>, bytes: u64) -> Option<Reservation> {
         let mut claim = self.claim();
         claim.charge(bytes).then_some(claim)
@@ -1044,15 +1015,7 @@ impl WriteBudget {
     }
 }
 
-/// How much a write that has had `counted` bytes land, under a cap of
-/// `limit`, must have charged.
-///
-/// The next granule boundary at or above `counted`, never past the cap —
-/// a `PUT hint` has twenty legal octets and is charged twenty, not a
-/// granule. The result is always at least `counted`, so the charge can
-/// never lag the bytes being held: `counted <= limit` on every call
-/// (the cap is enforced before this is asked), and the rounding only
-/// ever moves upwards.
+/// Rounds a capacity charge up to a granule, capped at `limit`.
 fn charge_target(counted: u64, limit: u64) -> u64 {
     let rounded = counted
         .div_ceil(WRITE_BUDGET_GRANULE_BYTES)
@@ -1072,11 +1035,6 @@ fn charge_target(counted: u64, limit: u64) -> u64 {
 /// `return`, by a `?`, or by the future being DROPPED mid-await when the
 /// peer disappears — which is the one exit no matched call could ever
 /// cover.
-///
-/// **It GROWS.** A write charges nothing until content lands and then
-/// tops up a granule at a time, so the drop releases whatever the charge
-/// had reached; there is no shape in which a partial charge escapes,
-/// because there is only one value and only one destructor.
 #[derive(Debug)]
 pub(crate) struct Reservation {
     budget: Arc<WriteBudget>,
@@ -1108,6 +1066,38 @@ impl Reservation {
     /// How much this charge holds right now.
     pub(crate) const fn held(&self) -> u64 {
         self.bytes
+    }
+
+    /// Grows the same upload Vec after reserving room for a possible allocator move.
+    fn grow(
+        &mut self,
+        content: &mut Vec<u8>,
+        target: u64,
+        retained: u64,
+        reserve_exact: impl FnOnce(&mut Vec<u8>, usize) -> Result<(), TryReserveError>,
+    ) -> bool {
+        let Ok(capacity) = usize::try_from(target) else {
+            return false;
+        };
+        let peak = (content.capacity() as u64)
+            .saturating_add(target)
+            .max(retained);
+        let Some(mut extra) = self.budget.reserve(peak.saturating_sub(self.held())) else {
+            return false;
+        };
+        // The pinned global RawVec records the requested element count in grow_exact.
+        // System's realloc can extend or remap the existing allocation.
+        if reserve_exact(content, capacity.saturating_sub(content.len())).is_err() {
+            return false;
+        }
+        debug_assert_eq!(content.capacity(), capacity);
+        // Reassign the combined charge so dropping extra returns the unused part.
+        extra.bytes = self
+            .bytes
+            .saturating_add(extra.bytes)
+            .saturating_sub(retained);
+        self.bytes = retained;
+        true
     }
 }
 
@@ -1172,11 +1162,8 @@ impl ReadKind {
 /// bound.
 ///
 /// **A sibling of [`WriteBudget`] and deliberately not the same type.**
-/// The write budget grows a granule at a time as content ARRIVES;
-/// each read charge covers a known allocation capacity, and has to be `Send + 'static` so it
-/// can ride into the response body and be released by whoever drops the
-/// last clone of it. Merging them would put a growing charge and a
-/// riding one behind the same API for the sake of thirty shared lines.
+/// A write reservation grows with the same upload buffer.
+/// A read charge is fixed to one piece through its last transport owner.
 #[derive(Debug)]
 pub(crate) struct ReadBudget {
     limit: u64,
@@ -1465,11 +1452,8 @@ pub(crate) enum Accepted {
     /// never read, which is the difference between a cap and a
     /// measurement.
     TooLarge,
-    /// The process budget ran out while the content was still arriving.
-    /// Reading stops here too, and the answer is the same `503` an
-    /// up-front refusal would have given: the difference is only that
-    /// this server waited to find out how large the body actually was
-    /// before deciding it could not hold it.
+    /// The write budget or the allocator refused to grow the upload.
+    /// Reading stops and the answer is `503`.
     BudgetExhausted,
     /// The next step of progress, or the end of the body, did not arrive in
     /// time ([`UploadPace`]).
@@ -1483,8 +1467,7 @@ pub(crate) enum Accepted {
     TransportRejected,
 }
 
-/// Read an admitted write's content, COUNTING the framed bytes, charging
-/// what has landed to `charge`, and stopping at `limit`.
+/// Collects an admitted write under its byte cap and charges the buffer's capacity.
 ///
 /// **The count is of bytes that arrived, never of a length the peer
 /// declared** (§5a.2, §13.2 item 5). `Content-Length` is advisory: a
@@ -1498,21 +1481,8 @@ pub(crate) enum Accepted {
 /// from the frames themselves, so a request that sends nothing costs
 /// nothing.
 ///
-/// **The charge is taken BEFORE the bytes are kept, one granule at a
-/// time.** That order is the bound: at every await point the budget
-/// already holds at least as much as this request is retaining, so the
-/// process total can never exceed [`WRITE_BODY_BUDGET_BYTES`] however
-/// the frames are cut. A body whose charge is refused mid-stream stops
-/// being read, exactly as one past the cap does.
-///
-/// **What the charge is NOT is a bound on PEAK residency, and the
-/// difference is a factor of at least two.** The body exists as the
-/// accumulated frames and then as the owned vector handed on, and the
-/// vector's own growth reallocates — so the high water mark is a
-/// multiple of the charged size and not the charged size itself. The
-/// charge bounds how many bytes a peer may have IN FLIGHT, which is what
-/// sheds load; it does not bound the allocator. Sizing a deployment's
-/// memory from this constant alone will under-provision it.
+/// Growth reserves space for the old and new buffers together. An
+/// allocation failure or budget refusal stops collection immediately.
 ///
 /// **The clock restarts at each step of `pace`, and only there.** Bytes past
 /// the last full step count for the next one, but one large read never
@@ -1528,6 +1498,10 @@ pub(crate) enum Accepted {
 /// outcome arm, the same rule the process-wide counter below follows —
 /// so the value travels back regardless of which of the six ways this
 /// function ends.
+///
+/// # Cancellation safety
+/// Dropping the future frees its buffer. The caller owns the charge and
+/// releases it after dropping the future.
 async fn accept_body<B>(
     mut body: B,
     limit: u64,
@@ -1599,9 +1573,18 @@ where
         if let Err(refusal) = byte_rate {
             return (Accepted::RateLimited(refusal), counted);
         }
-        let owed = charge_target(counted, limit).saturating_sub(charge.held());
-        if !charge.charge(owed) {
-            return (Accepted::BudgetExhausted, counted);
+        if data.len() > content.capacity().saturating_sub(content.len()) {
+            // RawVec's amortized growth for u8 starts at eight and then doubles.
+            let doubled = (content.capacity() as u64).saturating_mul(2);
+            let target = counted.max(doubled).max(8).min(limit);
+            if !charge.grow(
+                &mut content,
+                target,
+                charge_target(target, limit),
+                Vec::try_reserve_exact,
+            ) {
+                return (Accepted::BudgetExhausted, counted);
+            }
         }
         content.extend_from_slice(data);
         toward_step = toward_step.saturating_add(arrived);
@@ -1997,6 +1980,7 @@ pub struct GrainService<R> {
     store: Arc<R>,
     /// Optional transport range reader. The seam default reads a vector.
     range_reader: Option<AdapterRangeReader<R>>,
+    upload_writer: Option<UploadWriter<R>>,
     /// The path component of the configured `{base}` (§4.1). Part I
     /// passes `""`; the plumbing exists so the configuration surface has
     /// somewhere to land.
@@ -2072,6 +2056,70 @@ type PieceRangeReader<R> = for<'a> fn(
     ReadKind,
 ) -> PieceRangeFuture<'a>;
 
+/// The key of a create-only object written with its original payload.
+enum UploadKey<'a> {
+    Bin(&'a [u8; DIGEST_LEN]),
+    Meta(&'a str, &'a granary_core::hash::GrainId),
+    Root(&'a str, u64),
+}
+
+/// Writes a create-only object whose bytes can outlive the store future.
+type UploadWriter<R> =
+    for<'a> fn(
+        &'a R,
+        UploadKey<'a>,
+        object_store::PutPayload,
+    ) -> Pin<Box<dyn Future<Output = Result<bool, RootStoreError>> + Send + 'a>>;
+
+/// Routes a native payload through the same origin metrics as a seam write.
+async fn put_upload<S: object_store::ObjectStore>(
+    store: &ObservedStore<GranaryStore<S>>,
+    key: UploadKey<'_>,
+    payload: object_store::PutPayload,
+) -> Result<bool, RootStoreError> {
+    match key {
+        UploadKey::Bin(digest) => store.put_bin_payload(digest, payload).await,
+        UploadKey::Meta(volume, id) => store.put_meta_payload(volume, id, payload).await,
+        UploadKey::Root(volume, seq) => store
+            .put_root_payload(volume, seq, payload)
+            .await
+            .map(|()| true),
+    }
+}
+
+/// Owns an upload. Field order drops the buffer before releasing its charge.
+#[derive(Debug)]
+pub(crate) struct ChargedUpload<T = Vec<u8>> {
+    content: T,
+    // Samples the charge after the upload buffer drops.
+    #[cfg(test)]
+    content_drop: Bytes,
+    charge: Option<Reservation>,
+}
+
+impl<T> ChargedUpload<T> {
+    /// Pairs the buffer with its charge before handing it off.
+    pub(crate) const fn new(content: T, charge: Option<Reservation>) -> Self {
+        Self {
+            content,
+            #[cfg(test)]
+            content_drop: Bytes::new(),
+            charge,
+        }
+    }
+
+    /// Converts the buffer while retaining its charge.
+    pub(crate) fn map<U>(self, convert: impl FnOnce(T) -> U) -> ChargedUpload<U> {
+        ChargedUpload::new(convert(self.content), self.charge)
+    }
+}
+
+impl<T: AsRef<[u8]>> AsRef<[u8]> for ChargedUpload<T> {
+    fn as_ref(&self) -> &[u8] {
+        self.content.as_ref()
+    }
+}
+
 enum AdapterRangeReader<R> {
     Single(RangeReader<R>),
     Pieces(PieceRangeReader<R>),
@@ -2118,6 +2166,18 @@ fn read_shielded<'a, B: BinStore>(
 }
 
 impl<S: object_store::ObjectStore> GrainService<ObservedStore<GranaryStore<S>>> {
+    /// Keeps charges with remote PUT payloads until the transport releases them.
+    /// Enable only for an origin that releases the payload after sending it.
+    #[must_use]
+    pub fn with_remote_uploads(mut self, remote: bool) -> Self {
+        self.upload_writer = if remote {
+            Some(|store, key, payload| Box::pin(put_upload(store, key, payload)))
+        } else {
+            None
+        };
+        self
+    }
+
     /// Collects native bin ranges under the read budget before rendering.
     #[must_use]
     pub fn with_bin_range_pieces(mut self) -> Self {
@@ -2426,6 +2486,7 @@ impl<R> GrainService<R> {
         Box::pin(respond(
             &*self.store,
             self.range_reader,
+            self.upload_writer,
             &self.base,
             self.policy,
             self.max_extent,
@@ -2528,6 +2589,7 @@ impl<R> GrainService<R> {
             debug_grants: None,
             store,
             range_reader: None,
+            upload_writer: None,
             base: Arc::from(base),
             policy: VerifyPolicy::verifying(),
             max_extent: Some(DECLARED_MAX_EXTENT),
@@ -2621,6 +2683,7 @@ impl<R> GrainService<R> {
             debug_grants: None,
             store,
             range_reader: None,
+            upload_writer: None,
             base: Arc::from(base),
             policy,
             max_extent,
@@ -2703,6 +2766,7 @@ impl<R> Clone for GrainService<R> {
             debug_grants: self.debug_grants.clone(),
             store: Arc::clone(&self.store),
             range_reader: self.range_reader,
+            upload_writer: self.upload_writer,
             base: Arc::clone(&self.base),
             policy: self.policy,
             max_extent: self.max_extent,
@@ -2755,6 +2819,7 @@ impl<R: RootStore + BinStore + 'static> Service<Request<Incoming>> for GrainServ
         let metrics = self.metrics.clone();
         let store = Arc::clone(&self.store);
         let range_reader = self.range_reader;
+        let upload_writer = self.upload_writer;
         let base = Arc::clone(&self.base);
         let policy = self.policy;
         let max_extent = self.max_extent;
@@ -2795,6 +2860,7 @@ impl<R: RootStore + BinStore + 'static> Service<Request<Incoming>> for GrainServ
             Ok(respond(
                 &*store,
                 range_reader,
+                upload_writer,
                 &base,
                 policy,
                 max_extent,
@@ -2840,9 +2906,14 @@ impl<R: RootStore + BinStore + 'static> Service<Request<Incoming>> for GrainServ
 /// `Incoming` has no constructor, so an instrumented path that only
 /// accepted one would be unreachable from a unit row and the instrumentation guarantee
 /// would be asserted rather than measured.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The store's native I/O hooks travel with its request bounds"
+)]
 async fn respond<R, B>(
     store: &R,
     range_reader: Option<AdapterRangeReader<R>>,
+    upload_writer: Option<UploadWriter<R>>,
     base: &str,
     policy: VerifyPolicy,
     max_extent: Option<u32>,
@@ -2917,6 +2988,7 @@ where
         let response = answer(
             store,
             range_reader,
+            upload_writer,
             base,
             policy,
             max_extent,
@@ -3155,6 +3227,7 @@ fn served(
 async fn answer<R, B>(
     store: &R,
     range_reader: Option<AdapterRangeReader<R>>,
+    upload_writer: Option<UploadWriter<R>>,
     base: &str,
     policy: VerifyPolicy,
     max_extent: Option<u32>,
@@ -3255,6 +3328,7 @@ where
     answer_intent_or_other(
         store,
         range_reader,
+        upload_writer,
         policy,
         bounds,
         extensions,
@@ -3280,6 +3354,7 @@ where
 async fn answer_intent_or_other<R, B>(
     store: &R,
     range_reader: Option<AdapterRangeReader<R>>,
+    upload_writer: Option<UploadWriter<R>>,
     policy: VerifyPolicy,
     mut bounds: Bounds<'_>,
     extensions: &Extensions,
@@ -3520,6 +3595,7 @@ where
             };
             accept_and_dispatch(
                 store,
+                upload_writer,
                 policy,
                 bounds,
                 write,
@@ -3641,12 +3717,7 @@ async fn shed_then_drain<T, P, B: Body + Unpin>(
 ///    IN for the count, and this does not: it refuses on it, which is
 ///    an answer the counted bound would also give, and it never
 ///    ACCEPTS on it. RFC 9110 §15.5.14 licenses exactly this.
-/// 2. An EMPTY budget claim, grown a granule at a time as content lands.
-///    The declaration is not what is charged — §5a.2 again — and neither
-///    is the endpoint's worst case: a charge sized to what this KIND
-///    might send bounds the process correctly and bills a one-kilobyte
-///    upload 256 MiB for it, which turns a budget for eight maximal bins
-///    into a budget for eight writes of any size at all.
+/// 2. An empty budget claim. Charge buffer growth as frames arrive.
 /// 3. The accept clock inside the counting read. It restarts at each step
 ///    of progress and never per frame: a per-frame bound is re-armed by
 ///    every arriving byte, so a peer trickling one frame inside each window
@@ -3667,9 +3738,9 @@ async fn shed_then_drain<T, P, B: Body + Unpin>(
 ///    seam and not the one inside it, and a store that stops answering
 ///    is exactly where a request is parked when a SIGTERM arrives.
 ///
-/// The write charge stays here through dispatch. The bin handler owns
-/// the verify permit through verification and releases it before storage.
-/// Dropping the request releases whichever guards it still holds.
+/// The write charge stays with the bytes through dispatch, including ownership
+/// by the authority worker or a remote PUT transport. The bin handler releases
+/// its verify permit before storage.
 ///
 /// **The tear-down signal is on exactly the arms that leave content
 /// UNREAD**, which is §5.5's own rule and not a per-status table: a
@@ -3686,6 +3757,7 @@ async fn shed_then_drain<T, P, B: Body + Unpin>(
 )]
 async fn accept_and_dispatch<R, B>(
     store: &R,
+    upload_writer: Option<UploadWriter<R>>,
     policy: VerifyPolicy,
     mut bounds: Bounds<'_>,
     write: AdmittedWrite<'_>,
@@ -3806,7 +3878,12 @@ where
             bounds.reply_deadline(),
             until_draining(
                 &mut bounds.draining,
-                handle.intent(volume, principal.principal, *operation, content),
+                handle.intent_with_charge(
+                    volume,
+                    principal.principal,
+                    *operation,
+                    ChargedUpload::new(content, Some(charge)),
+                ),
             ),
         )
         .await
@@ -3848,7 +3925,7 @@ where
         let deadline = bounds.reply_deadline();
         let (answer, expired) = publication_reply(
             handle,
-            submission,
+            ChargedSubmission::new(submission, Some(charge)),
             &mut bounds.draining,
             deadline,
             bounds.metrics,
@@ -3898,12 +3975,17 @@ where
         None
     };
 
-    let (outcome, expired) = dispatch_within(
-        dispatch_with_reader(store, write.admitted, content, policy, None, verify_permit),
-        bounds.dispatch_deadline,
-        &mut bounds.draining,
-    )
-    .await;
+    let upload = ChargedUpload::new(content, Some(charge));
+    let dispatch = dispatch_upload(
+        store,
+        upload_writer,
+        write.admitted,
+        upload,
+        policy,
+        verify_permit,
+    );
+    let (outcome, expired) =
+        dispatch_within(dispatch, bounds.dispatch_deadline, &mut bounds.draining).await;
     if expired {
         bounds.record_limit_refusal(Limit::StoreDispatchTime);
     }
@@ -3912,31 +3994,75 @@ where
     render(outcome.unwrap_or_else(Outcome::unavailable), Drain::Drained)
 }
 
+/// Validates one upload and hands off its charge if the transport can keep the bytes.
+///
+/// # Cancellation safety
+/// A native PUT already issued may still land and keeps the charge with its payload.
+async fn dispatch_upload<R: RootStore + BinStore>(
+    store: &R,
+    upload_writer: Option<UploadWriter<R>>,
+    admitted: Admitted<'_>,
+    upload: ChargedUpload,
+    policy: VerifyPolicy,
+    verify_permit: impl VerifyPermit,
+) -> Outcome {
+    if let Some(put) = upload_writer {
+        let put = |key, upload| put(store, key, Bytes::from_owner(upload).into());
+        match admitted.operation() {
+            Operation::PutBin { digest } => {
+                return put_bin_with(
+                    |body| put(UploadKey::Bin(digest), body),
+                    digest,
+                    upload,
+                    policy,
+                    verify_permit,
+                )
+                .await;
+            }
+            Operation::PutMeta { volume, id } => {
+                return put_meta_with(|body| put(UploadKey::Meta(volume, id), body), id, upload)
+                    .await;
+            }
+            Operation::PutRoot { volume, seq } => {
+                return put_root_with(
+                    |body| async move {
+                        put(UploadKey::Root(volume.as_str(), *seq), body)
+                            .await
+                            .map(|_| ())
+                    },
+                    upload,
+                )
+                .await;
+            }
+            _ => {}
+        }
+    }
+    let ChargedUpload {
+        charge, content, ..
+    } = upload;
+    let outcome = dispatch_with_reader(store, admitted, content, policy, None, verify_permit).await;
+    drop(charge);
+    outcome
+}
+
 /// Waits for an authority publication reply and reports whether the deadline expired.
 ///
 /// # Cancellation safety
-/// Dropping this wait records an indeterminate exchange. The worker can still commit.
+/// Dropping the future before its first poll records no exchange. Once polled,
+/// dropping it while the inbox send waits discards the unsent submission and
+/// records an indeterminate exchange if publication metrics are enabled.
+/// After handoff, dropping the wait also records an indeterminate exchange
+/// when metrics are enabled, and the worker can still commit.
 pub(crate) async fn publication_reply(
     handle: &crate::AuthorityHandle,
-    submission: Submission,
+    upload: ChargedSubmission,
     draining: &mut watch::Receiver<bool>,
     deadline: Option<Duration>,
     metrics: Option<&ServerMetrics>,
 ) -> (Option<crate::authority::Answer>, bool) {
     let mut observation = PublicationSubmission(metrics);
-    #[cfg(feature = "crash-points")]
     let mut dispatched = false;
-    #[cfg(feature = "crash-points")]
-    let observed = submission.clone();
-    // Dropping submit drops only its reply; retransmission converges on
-    // the same durable decision if the engine has already accepted it.
-    #[cfg(feature = "crash-points")]
-    let reply = handle.submit_observed(submission, || {
-        dispatched = true;
-        observed.observe_dispatch();
-    });
-    #[cfg(not(feature = "crash-points"))]
-    let reply = handle.submit(submission);
+    let reply = handle.submit_with_charge(upload, Some(&mut dispatched));
     let raced = until_draining(draining, reply);
     let (answer, expired) = if let Some(deadline) = deadline {
         match timeout(deadline, raced).await {
@@ -4081,7 +4207,7 @@ fn takes_a_read_permit(admitted: &Admitted<'_>) -> bool {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 fn request_id_field(headers: &HeaderMap) -> Option<&str> {
     let mut values = headers.get_all("granary-request-id").iter();

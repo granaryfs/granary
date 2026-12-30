@@ -35,6 +35,9 @@ pub struct Submission {
     epoch: Epoch,
     operation: Operation,
     candidate: Vec<u8>,
+    // Field order lets the test probe run after the candidate is freed.
+    #[cfg(test)]
+    pub(super) candidate_drop: hyper::body::Bytes,
 }
 
 impl Submission {
@@ -56,6 +59,8 @@ impl Submission {
             epoch,
             operation,
             candidate,
+            #[cfg(test)]
+            candidate_drop: hyper::body::Bytes::new(),
         }
     }
 

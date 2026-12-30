@@ -429,6 +429,42 @@ impl<R> Drop for Loopback<R> {
     }
 }
 
+/// Cancelling an HTTP/1.1 PUT over stalled TLS leaves its write buffer live.
+#[tokio::test]
+async fn cancelled_http1_upload_bytes_wait_for_tls_shutdown() {
+    use http_body_util::Full;
+    use hyper::Request;
+
+    let certs = mint();
+    let tls = Arc::new(server_tls_config(vec![certs.leaf], certs.key, ClientAuth::None).unwrap());
+    let (client, peer) = tokio::io::duplex(4096);
+    let acceptor = tokio_rustls::TlsAcceptor::from(tls);
+    let peer = spawn(async move { acceptor.accept(peer).await.unwrap() });
+    let client = tls_handshake(client, client_config(&certs.ca, ALPN_HTTP11)).await;
+    let peer = peer.await.unwrap();
+    let (mut sender, connection) =
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(client))
+            .await
+            .unwrap();
+    let mut connection = Box::pin(connection);
+    let bytes = Bytes::from(vec![0; 512 * 1024]);
+    let request = Request::put("/bin").body(Full::new(bytes.clone())).unwrap();
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    {
+        let mut reply = std::pin::pin!(sender.send_request(request));
+        assert!(reply.as_mut().poll(&mut cx).is_pending());
+        assert!(connection.as_mut().poll(&mut cx).is_pending());
+    }
+    assert!(connection.as_mut().poll(&mut cx).is_pending());
+    assert!(
+        !bytes.is_unique(),
+        "TLS shutdown still owns the queued bytes"
+    );
+    drop(peer);
+    drop(connection);
+    assert!(bytes.is_unique());
+}
+
 /// Counts each adapter request once across persistent HTTP/1.1 and HTTP/2.
 #[tokio::test]
 async fn request_metrics_shared_connection_counts_each_request() {

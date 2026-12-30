@@ -24,7 +24,7 @@ pub(crate) enum Work {
     Request {
         principal: PrincipalId,
         operation: IntentOperation,
-        bytes: Vec<u8>,
+        bytes: crate::adapter::ChargedUpload,
     },
     Maintain {
         principals: Vec<PrincipalId>,
@@ -267,7 +267,7 @@ impl Intents {
                 let judged = intent::transition(
                     state.principals.get(&principal),
                     operation,
-                    &bytes,
+                    bytes.as_ref(),
                     volume,
                     keys,
                     engine.clock.now(),
@@ -448,7 +448,7 @@ mod tests {
                     Work::Request {
                         principal,
                         operation: IntentOperation::Ownership,
-                        bytes,
+                        bytes: crate::adapter::ChargedUpload::new(bytes, None),
                     },
                 )
                 .await;

@@ -104,7 +104,7 @@ pub(crate) enum Request {
     },
     /// Answer a submission to the worker's volume.
     Submit {
-        submission: Box<Submission>,
+        upload: Arc<super::ChargedSubmission>,
         reply: oneshot::Sender<Answer>,
         #[cfg(test)]
         queue: tracing::Span,
@@ -568,14 +568,15 @@ impl Worker {
                 let _ = reply.send(answer);
             }
             Request::Submit {
-                submission,
+                upload,
                 reply,
                 #[cfg(test)]
                 queue,
             } => {
                 #[cfg(test)]
                 drop(queue);
-                let answer = self.admit(engine, &submission).await;
+                let answer = self.admit(engine, &upload.submission).await;
+                drop(upload);
                 send_answer(engine.shared, &self.volume, reply, answer);
             }
             Request::Report { reply, .. } => {
@@ -1300,7 +1301,7 @@ where
                 );
             }
             Request::Submit {
-                submission,
+                upload,
                 reply,
                 #[cfg(test)]
                 queue,
@@ -1313,7 +1314,7 @@ where
                     self.volume,
                     self.keys,
                     state,
-                    &submission,
+                    &upload.submission,
                     self.view,
                     self.memo,
                 )
@@ -1324,6 +1325,7 @@ where
                     // answered. Answered by rule 5 all the same.
                     Err(candidate) => rule_5(self.state, self.entry, &candidate),
                 };
+                drop(upload);
                 send_answer(shared, self.volume, reply, answer);
             }
             Request::Initialise { reply } => {
@@ -1363,7 +1365,7 @@ where
 fn intent_binding(work: &super::intent_worker::Work) -> String {
     match work {
         super::intent_worker::Work::Request { bytes, .. } => {
-            granary_core::hash::GrainId::of(bytes).to_string()
+            granary_core::hash::GrainId::of(bytes.as_ref()).to_string()
         }
         super::intent_worker::Work::Maintain { .. } => "maintenance".to_owned(),
         super::intent_worker::Work::Roots => "roots".to_owned(),
