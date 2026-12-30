@@ -7,10 +7,10 @@ use std::cmp::Ordering;
 use std::num::NonZeroU64;
 
 use crate::encoding::record::{
-    HEADER_LEN, OPERATION_FLAGS, RecordDecodeError, RecordKind, RecordOperation, TEST_VERSION,
+    HEADER_LEN, OPERATION_FLAGS, RecordDecodeError, RecordKind, RecordOperation,
     open_record_envelope, record_envelope, take_bounded_bytes, write_bytes,
 };
-use crate::encoding::{Cursor, DecodeError};
+use crate::encoding::{Cursor, DecodeError, TEST_VERSION};
 use crate::hash::{GRAIN_ID_BINARY_LEN, GrainId};
 use crate::manifest::name::{NAME_MAX, SYMLINK_TARGET_MAX};
 use crate::manifest::node::check_strictly_sorted;

@@ -13,6 +13,11 @@
 use super::*;
 
 #[test]
+fn permanent_version_is_pinned() {
+    assert_eq!(PERMANENT_VERSION, 2);
+}
+
+#[test]
 fn registry_closed() {
     // Exhaustive: adding a variant without extending ALL/from_tag
     // fails to compile here.

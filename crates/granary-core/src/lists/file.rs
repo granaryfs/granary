@@ -6,10 +6,8 @@
 //! A file part body starts with its height, byte count, piece count and row
 //! count. Each row is a tagged hash followed by two big-endian u64 fields.
 
-use crate::encoding::record::{
-    HEADER_LEN, RecordKind, TEST_VERSION, open_record_envelope, record_envelope,
-};
-use crate::encoding::{Cursor, DecodeError};
+use crate::encoding::record::{HEADER_LEN, RecordKind, open_record_envelope, record_envelope};
+use crate::encoding::{Cursor, DecodeError, TEST_VERSION};
 use crate::hash::{GRAIN_ID_BINARY_LEN, GrainId, GrainIdHasher, HashAlgorithm};
 use crate::sheaf::take_id;
 

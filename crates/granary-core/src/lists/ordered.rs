@@ -8,10 +8,10 @@ use std::iter::{Peekable, from_fn};
 use std::vec::IntoIter;
 
 use crate::encoding::record::{
-    HEADER_LEN, RecordDecodeError, RecordKind, RecordOperation, TEST_VERSION, open_record_envelope,
+    HEADER_LEN, RecordDecodeError, RecordKind, RecordOperation, open_record_envelope,
     take_bounded_bytes, write_bytes,
 };
-use crate::encoding::{Cursor, DecodeError};
+use crate::encoding::{Cursor, DecodeError, TEST_VERSION};
 use crate::hash::{GRAIN_ID_BINARY_LEN, GrainId};
 use crate::manifest::name::{NAME_MAX, Name};
 use crate::manifest::node::check_strictly_sorted;
