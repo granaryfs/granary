@@ -69,11 +69,12 @@
 //!   lanes remain the authority for what a backend actually does, and a
 //!   green sim is never evidence about one.
 //!
-//! Short transfers are a DIFFERENT class and are also absent: object
-//! atomicity is not transfer completeness. A truncated GET body is the
-//! client's problem, and it is defended in the layer this module
-//! replaces (`read_hint`'s size gate, `parse_hint_body`'s exact parse),
-//! hence out of reach from here.
+//! Read answers can be damaged on command without mutating stored state:
+//! [`StoreFault::PartialAnswer`], [`StoreFault::CorruptAnswer`] and
+//! [`StoreFault::MissingAnswer`] apply to `get_named`, `get_meta` and
+//! `get_bin_range`, while [`StoreFault::StaleAnswer`] serves an earlier
+//! stored version for `get_named`. Any other operation leaves a damage
+//! fault unfired.
 //!
 //! # Operation indices
 //!
@@ -106,7 +107,7 @@
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use granary_client::{
@@ -121,7 +122,7 @@ use granary_core::root::{Timestamp, VolumeName};
 use granary_core::rootstore::{HintRead, HintToken, RootStore, RootStoreError, filter_above};
 
 use crate::sched::yield_once;
-use crate::trace::{Address, Op, Outcome, StoreEffect, Trace, TraceError, Volume};
+use crate::trace::{Address, AnswerDamage, Op, Outcome, StoreEffect, Trace, TraceError, Volume};
 
 // --------------------------------------------------------------- faults
 
@@ -160,7 +161,7 @@ store_ops! {
     GetMeta,
     /// Read a range of a bin.
     GetBinRange,
-    /// Get the current bytes and revision at a name.
+    /// Get the bytes and revision at a name, the current ones unless a fault damages the answer.
     GetNamed,
     /// Create at an empty name or return the current revision for equal bytes.
     CreateNamed,
@@ -245,6 +246,27 @@ pub enum StoreFault {
     Collision,
     /// Refuse a write before it takes effect because the store is full.
     Full,
+    /// Truncate a `get_named`, `get_meta` or `get_bin_range` reply to `len` bytes without changing stored state.
+    /// Never fires and stays in [`SimStore::unfired_faults`] on any other operation, or when the read fails, finds nothing, or holds at most `len` bytes.
+    PartialAnswer {
+        /// Strict prefix length to deliver to the caller.
+        len: usize,
+    },
+    /// Flip one byte at `offset` in a `get_named`, `get_meta` or `get_bin_range` reply without changing stored state.
+    /// Never fires and stays in [`SimStore::unfired_faults`] on any other operation, or when the read fails, finds nothing, or `offset` is out of bounds.
+    CorruptAnswer {
+        /// Zero-based byte offset within the delivered reply to invert.
+        offset: usize,
+    },
+    /// Return an earlier stored copy for a `get_named` read without changing stored state (`versions_back == 1` is the immediately previous version).
+    /// Never fires and stays in [`SimStore::unfired_faults`] on any other operation, or when `versions_back` is zero or deeper than the object's history.
+    StaleAnswer {
+        /// How many versions behind current to deliver.
+        versions_back: u32,
+    },
+    /// Report an existing `get_named`, `get_meta` or `get_bin_range` object as absent without changing stored state.
+    /// Never fires and stays in [`SimStore::unfired_faults`] on any other operation, or when the read fails or already finds nothing.
+    MissingAnswer,
 }
 
 /// One injected failure.
@@ -308,7 +330,8 @@ pub enum Fault {
     /// ([`SimStore::crashed`] stays `false`): nothing here models a
     /// local process failure, only a remote that stops answering, so a
     /// LOCAL read this node already holds (the disk cache a degraded
-    /// read goes through) is unaffected.
+    /// read goes through) is unaffected. A fault planned for one exact
+    /// operation comes first and replaces the refusal there.
     FailFrom(u32),
     /// The node's `put_root` at index `at` is HELD: the caller is told
     /// it failed ([`INJECTED`], recorded as `failed(deferred)`), and the
@@ -352,16 +375,18 @@ pub enum Fault {
 /// Issuance counts and the faults that have yet to apply on this handle.
 #[derive(Debug, Default)]
 struct FaultProgress {
-    occurrences: BTreeMap<StoreOp, u32>,
+    occurrences: BTreeMap<StoreOp, u64>,
     remaining: Faults,
 }
 
 /// The two ways the plan can identify this request.
+///
+/// Both counts exceed the `u32` numbers of a plan instead of repeating one.
 #[derive(Debug, Clone, Copy)]
 struct Occurrence {
-    index: u32,
+    index: u64,
     op: StoreOp,
-    number: u32,
+    number: u64,
 }
 
 /// A node's fault schedule.
@@ -454,6 +479,8 @@ struct State {
     meta: BTreeMap<(String, GrainId), Vec<u8>>,
     /// Named objects and their revisions, separate from all content-addressed data.
     named: BTreeMap<String, (Vec<u8>, NamedRevision)>,
+    /// Prior `(bytes, revision)` entries per named object, oldest first, for stale reads.
+    named_history: BTreeMap<String, Vec<(Vec<u8>, NamedRevision)>>,
     /// The last revision assigned across all names in this world.
     named_revision: u64,
     /// The local object store every node reads from.
@@ -697,7 +724,7 @@ impl Sim {
                 ..FaultProgress::default()
             }),
             faults,
-            ops: AtomicU32::new(0),
+            ops: AtomicU64::new(0),
             crashed: AtomicBool::new(false),
             put_root_failed: AtomicBool::new(false),
         }
@@ -916,7 +943,7 @@ pub struct SimStore {
     node: u32,
     faults: Faults,
     progress: Mutex<FaultProgress>,
-    ops: AtomicU32,
+    ops: AtomicU64,
     crashed: AtomicBool,
     put_root_failed: AtomicBool,
 }
@@ -959,9 +986,12 @@ impl SimStore {
     /// [`Faults::none`], read this, then sweep `0..count`. Writing the
     /// range as a literal instead makes the sweep silently change
     /// meaning when the fixture changes.
+    ///
+    /// The answer stops at `u32::MAX`. A sweep over that range can leave out
+    /// operations, because the true count can be higher.
     #[must_use]
     pub fn store_ops(&self) -> u32 {
-        self.ops.load(Ordering::Relaxed)
+        u32::try_from(self.ops.load(Ordering::Relaxed)).unwrap_or(u32::MAX)
     }
 
     /// Which node this handle is.
@@ -1042,25 +1072,26 @@ impl SimStore {
 
     /// Select a planned fault and translate it into the effect at this occurrence.
     fn verdict(&self, occurrence: Occurrence) -> (Option<Fault>, Option<StoreFault>) {
-        let key = (occurrence.op, occurrence.number);
         let fault = if self.crashed() {
             None
         } else {
-            self.faults
-                .at
-                .get(&occurrence.index)
-                .copied()
+            u32::try_from(occurrence.index)
+                .ok()
+                .and_then(|index| self.faults.at.get(&index).copied())
                 .or_else(|| {
-                    self.faults.on.get(&key).map(|&effect| Fault::On {
-                        op: occurrence.op,
-                        occurrence: occurrence.number,
+                    let op = occurrence.op;
+                    let occurrence = u32::try_from(occurrence.number).ok()?;
+                    let &effect = self.faults.on.get(&(op, occurrence))?;
+                    Some(Fault::On {
+                        op,
+                        occurrence,
                         effect,
                     })
                 })
                 .or_else(|| {
                     self.faults
                         .fail_from
-                        .filter(|&from| occurrence.index >= from)
+                        .filter(|&from| occurrence.index >= u64::from(from))
                         .map(Fault::FailFrom)
                 })
                 .or_else(|| {
@@ -1184,6 +1215,40 @@ fn traced(err: &RootStoreError) -> TraceError {
 /// A successful execution carries the result, answer class and store effect.
 type Applied<T> = Result<(T, Outcome, StoreEffect), RootStoreError>;
 
+/// Apply partial or corrupt byte damage in place and return its trace classification when it fires.
+fn damage_bytes(bytes: &mut Vec<u8>, effect: StoreFault) -> Option<AnswerDamage> {
+    match effect {
+        StoreFault::PartialAnswer { len } if len < bytes.len() => {
+            bytes.truncate(len);
+            Some(AnswerDamage::Partial { len })
+        }
+        StoreFault::CorruptAnswer { offset } => {
+            let byte = bytes.get_mut(offset)?;
+            *byte ^= 0xff;
+            Some(AnswerDamage::Corrupt {
+                addr: Address::of(bytes),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Apply read damage to a required-object byte reply (`get_meta`, `get_bin_range`).
+fn damage_required_bytes(
+    _: &State,
+    effect: StoreFault,
+    result: &mut Result<Vec<u8>, RootStoreError>,
+) -> Option<AnswerDamage> {
+    let Ok(bytes) = result else {
+        return None;
+    };
+    if effect == StoreFault::MissingAnswer {
+        *result = Err(RootStoreError::NotFound);
+        return Some(AnswerDamage::Missing);
+    }
+    damage_bytes(bytes, effect)
+}
+
 impl SimStore {
     /// Queue store work without retaining the caller or its answer.
     /// The fault counts as fired once the queue owns the request.
@@ -1250,6 +1315,40 @@ impl SimStore {
     where
         F: FnOnce(&mut State) -> Applied<T> + Clone + Send + 'static,
     {
+        self.execute_inner(kind, prepare, plant_collision, |_, _, _| None)
+            .await
+    }
+
+    /// Admit and apply a store read, optionally damaging the delivered answer without changing stored state.
+    ///
+    /// # Cancellation safety
+    /// The first poll claims the fault occurrence. Admission can release held requests.
+    async fn execute_read<T: Send, F>(
+        &self,
+        kind: StoreOp,
+        damage: impl FnOnce(&State, StoreFault, &mut Result<T, RootStoreError>) -> Option<AnswerDamage>,
+        prepare: impl FnOnce() -> Result<(Op, F), RootStoreError>,
+    ) -> Result<T, RootStoreError>
+    where
+        F: FnOnce(&mut State) -> Applied<T> + Clone + Send + 'static,
+    {
+        self.execute_inner(kind, prepare, |_| false, damage).await
+    }
+
+    /// Execute a store operation with optional collision planting and read-answer damage.
+    ///
+    /// # Cancellation safety
+    /// Once the request acts, cancelling answer delivery leaves its effect in the world.
+    async fn execute_inner<T: Send, F>(
+        &self,
+        kind: StoreOp,
+        prepare: impl FnOnce() -> Result<(Op, F), RootStoreError>,
+        plant_collision: impl FnOnce(&Op) -> bool,
+        damage: impl FnOnce(&State, StoreFault, &mut Result<T, RootStoreError>) -> Option<AnswerDamage>,
+    ) -> Result<T, RootStoreError>
+    where
+        F: FnOnce(&mut State) -> Applied<T> + Clone + Send + 'static,
+    {
         let occurrence = self.next_op(kind);
         yield_once().await;
         self.pass_store_op();
@@ -1310,14 +1409,7 @@ impl SimStore {
                 {
                     self.mark_fired(fault);
                 }
-                let (result, answer, durable) = apply(&mut self.state());
-                // Preserve a store refusal. Only a successful operation can
-                // lose its successful answer.
-                if effect == Some(StoreFault::LoseAnswer) && result.is_ok() {
-                    (Err(injected()), injected_answer, durable, true)
-                } else {
-                    (result, answer, durable, false)
-                }
+                self.apply_with_answer_fault(effect, apply, damage)
             }
         };
         let polls = match effect {
@@ -1355,7 +1447,40 @@ impl SimStore {
         result
     }
 
+    /// Execute `apply` under the state lock and apply any read-answer damage or lost-answer fault.
+    fn apply_with_answer_fault<T>(
+        &self,
+        effect: Option<StoreFault>,
+        apply: impl FnOnce(&mut State) -> (Result<T, RootStoreError>, Outcome, StoreEffect),
+        damage: impl FnOnce(&State, StoreFault, &mut Result<T, RootStoreError>) -> Option<AnswerDamage>,
+    ) -> (Result<T, RootStoreError>, Outcome, StoreEffect, bool) {
+        let (result, answer, durable, damaged) = {
+            let mut state = self.state();
+            let (mut result, answer, durable) = apply(&mut state);
+            // Damage inspects `&state` atomically without modifying stored state.
+            let damaged = effect.and_then(|fault_effect| damage(&state, fault_effect, &mut result));
+            (result, answer, durable, damaged)
+        };
+        if let Some(damaged) = damaged {
+            (result, Outcome::Damaged(damaged), durable, true)
+        } else if effect == Some(StoreFault::LoseAnswer) && result.is_ok() {
+            (
+                Err(injected()),
+                Outcome::Failed(TraceError::Injected),
+                durable,
+                true,
+            )
+        } else {
+            (result, answer, durable, false)
+        }
+    }
+
     /// Get the bytes and revision currently stored at a caller-supplied name.
+    ///
+    /// When it fires, [`StoreFault::PartialAnswer`] or [`StoreFault::CorruptAnswer`]
+    /// changes the returned bytes, [`StoreFault::StaleAnswer`] returns an earlier
+    /// version with its own revision, and [`StoreFault::MissingAnswer`] returns
+    /// `None` for an object that is stored.
     ///
     /// # Errors
     /// Returns an error when the fault schedule prevents a successful answer.
@@ -1367,7 +1492,31 @@ impl SimStore {
         &self,
         name: &str,
     ) -> Result<Option<(Vec<u8>, NamedRevision)>, RootStoreError> {
-        self.execute(StoreOp::GetNamed, || {
+        let damage =
+            |state: &State,
+             effect: StoreFault,
+             result: &mut Result<Option<(Vec<u8>, NamedRevision)>, RootStoreError>| {
+                let Ok(slot) = result else {
+                    return None;
+                };
+                let (bytes, _) = slot.as_mut()?;
+                match effect {
+                    StoreFault::MissingAnswer => {
+                        *slot = None;
+                        Some(AnswerDamage::Missing)
+                    }
+                    StoreFault::StaleAnswer { versions_back } => {
+                        let history = state.named_history.get(name)?;
+                        let back = usize::try_from(versions_back).ok()?;
+                        // `back == 0` yields `history.len()`, for which `get` returns `None`.
+                        let old = history.get(history.len().checked_sub(back)?)?;
+                        *slot = Some(old.clone());
+                        Some(AnswerDamage::Stale { versions_back })
+                    }
+                    other => damage_bytes(bytes, other),
+                }
+            };
+        self.execute_read(StoreOp::GetNamed, damage, || {
             let op = Op::GetNamed {
                 name: Address::of(name.as_bytes()),
             };
@@ -1452,7 +1601,8 @@ impl SimStore {
                     return Err(RootStoreError::Precondition);
                 }
                 let revision = next_named_revision(&mut state.named_revision)?;
-                *object = (bytes, revision);
+                let previous = std::mem::replace(object, (bytes, revision));
+                state.named_history.entry(name).or_default().push(previous);
                 Ok((revision, Outcome::Ok, StoreEffect::Rewritten))
             }))
         })
@@ -1681,7 +1831,7 @@ impl BinStore for SimStore {
 
     /// Retrieve metadata by volume and grain ID, refusing an absent key.
     async fn get_meta(&self, volume: &str, id: &GrainId) -> Result<Vec<u8>, RootStoreError> {
-        self.execute(StoreOp::GetMeta, || {
+        self.execute_read(StoreOp::GetMeta, damage_required_bytes, || {
             let id = *id;
             let addr = Address::new(*id.digest());
             let volume = self.checked_volume(volume, |volume| Op::GetMeta { volume, addr })?;
@@ -1708,7 +1858,7 @@ impl BinStore for SimStore {
         offset: u64,
         len: u32,
     ) -> Result<Vec<u8>, RootStoreError> {
-        self.execute(StoreOp::GetBinRange, || {
+        self.execute_read(StoreOp::GetBinRange, damage_required_bytes, || {
             let digest = *digest;
             let op = Op::GetBinRange {
                 addr: Address::new(digest),

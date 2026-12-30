@@ -17,8 +17,9 @@
 //! `#[cfg(test)] mod tests;` — the sibling-directory form.
 
 use super::{
-    Address, Barrier, Damage, DrawRow, Fill, IoKind, LogCall, LogOp, LogPath, LogViolation, Op,
-    Outcome, Refusal, StoreEffect, Trace, TraceError, TruncationDraw, Verdict, Volume,
+    Address, AnswerDamage, Barrier, Damage, DrawRow, Fill, IoKind, LogCall, LogOp, LogPath,
+    LogViolation, Op, Outcome, Refusal, StoreEffect, Trace, TraceError, TruncationDraw, Verdict,
+    Volume,
 };
 use std::io;
 
@@ -137,7 +138,8 @@ fn every_variant() -> Trace {
     t
 }
 
-/// Add one row for each named store operation and the competing create.
+/// Add one row for each named store operation and the competing create, then
+/// the damaged reads.
 fn record_named(t: &mut Trace) {
     t.record_store(
         0,
@@ -169,6 +171,49 @@ fn record_named(t: &mut Trace) {
         Op::AdminPlantNamed { name: B, addr: C },
         StoreEffect::Created,
         Outcome::Ok,
+        None,
+    );
+    record_damaged(t);
+}
+
+/// Add one row for each damaged read outcome so the alphabet and format tests cover them.
+fn record_damaged(t: &mut Trace) {
+    t.record_store(
+        0,
+        Op::GetBinRange {
+            addr: A,
+            offset: 0,
+            len: 8,
+        },
+        StoreEffect::Read,
+        Outcome::Damaged(AnswerDamage::Partial { len: 3 }),
+        None,
+    );
+    t.record_store(
+        0,
+        Op::GetMeta {
+            volume: demo(),
+            addr: A,
+        },
+        StoreEffect::Read,
+        Outcome::Damaged(AnswerDamage::Corrupt { addr: B }),
+        None,
+    );
+    t.record_store(
+        0,
+        Op::GetNamed { name: A },
+        StoreEffect::Read,
+        Outcome::Damaged(AnswerDamage::Stale { versions_back: 1 }),
+        None,
+    );
+    t.record_store(
+        0,
+        Op::GetMeta {
+            volume: demo(),
+            addr: C,
+        },
+        StoreEffect::Read,
+        Outcome::Damaged(AnswerDamage::Missing),
         None,
     );
 }
@@ -480,6 +525,10 @@ fn render_pins_the_line_format() {
          n0 create-named name={a} addr={b} effect=unchanged -> unchanged\n\
          n0 replace-named name={a} revision=43 addr={c} effect=refused(precondition) -> failed(precondition)\n\
          n4 admin-plant-named name={b} addr={c} effect=created -> ok\n\
+         n0 get-bin-range addr={a} off=0 len=8 effect=read -> damaged(partial:len=3)\n\
+         n0 get-meta vol=demo addr={a} effect=read -> damaged(corrupt:addr={b})\n\
+         n0 get-named name={a} effect=read -> damaged(stale:versions-back=1)\n\
+         n0 get-meta vol=demo addr={c} effect=read -> damaged(missing)\n\
          n5 log-call call=read-marker -> ok\n\
          n5 log-call call=write-marker -> ok\n\
          n5 log-call call=read -> ok\n\
@@ -808,6 +857,74 @@ fn root_writing_corpus() -> Vec<(&'static str, Trace)> {
     ]
 }
 
+/// Asserts that no two named traces of `corpus` render the same bytes.
+#[track_caller]
+fn assert_distinct_renderings(corpus: &[(&str, Trace)]) {
+    for (i, (name_a, a)) in corpus.iter().enumerate() {
+        for (name_b, b) in corpus.iter().skip(i + 1) {
+            assert_ne!(
+                a.render(),
+                b.render(),
+                "{name_a:?} and {name_b:?} render identically"
+            );
+        }
+    }
+}
+
+/// Every [`AnswerDamage`] variant, with distinct parameters, renders differently
+/// from the others and from clean outcomes.
+#[test]
+fn damaged_answers_render_distinctly_from_each_other_and_clean_reads() {
+    let named = |outcome| {
+        let mut t = Trace::new();
+        t.record_store(
+            0,
+            Op::GetNamed { name: A },
+            StoreEffect::Read,
+            outcome,
+            None,
+        );
+        t
+    };
+    let corpus = [
+        ("named read, ok", named(Outcome::Ok)),
+        ("named read, absent", named(Outcome::Absent)),
+        (
+            "named read, not-found error",
+            named(Outcome::Failed(TraceError::NotFound)),
+        ),
+        (
+            "named read, partial len 2",
+            named(Outcome::Damaged(AnswerDamage::Partial { len: 2 })),
+        ),
+        (
+            "named read, partial len 3",
+            named(Outcome::Damaged(AnswerDamage::Partial { len: 3 })),
+        ),
+        (
+            "named read, corrupt A",
+            named(Outcome::Damaged(AnswerDamage::Corrupt { addr: A })),
+        ),
+        (
+            "named read, corrupt B",
+            named(Outcome::Damaged(AnswerDamage::Corrupt { addr: B })),
+        ),
+        (
+            "named read, stale 1",
+            named(Outcome::Damaged(AnswerDamage::Stale { versions_back: 1 })),
+        ),
+        (
+            "named read, stale 2",
+            named(Outcome::Damaged(AnswerDamage::Stale { versions_back: 2 })),
+        ),
+        (
+            "named read, missing",
+            named(Outcome::Damaged(AnswerDamage::Missing)),
+        ),
+    ];
+    assert_distinct_renderings(&corpus);
+}
+
 /// Rule 5, as the property and not as an anecdote: no two
 /// structurally different traces render the same bytes. Each pair
 /// isolates a difference for the node, operation, outcome, durable
@@ -905,15 +1022,7 @@ fn structurally_different_traces_never_render_identically() {
     .into_iter()
     .chain(root_writing_corpus())
     .collect();
-    for (i, (name_a, a)) in corpus.iter().enumerate() {
-        for (name_b, b) in corpus.iter().skip(i + 1) {
-            assert_ne!(
-                a.render(),
-                b.render(),
-                "{name_a:?} and {name_b:?} render identically"
-            );
-        }
-    }
+    assert_distinct_renderings(&corpus);
 }
 
 /// The two tests below are only as strong as the corpus they run
@@ -966,6 +1075,37 @@ fn every_variant_really_builds_every_op() {
     );
 }
 
+/// Ensure `every_variant` covers every [`AnswerDamage`] variant so the closed-alphabet
+/// and format tests cannot silently skip a new damage kind.
+#[test]
+fn every_variant_really_builds_every_answer_damage() {
+    const DAMAGE_KINDS: usize = 4;
+    /// Map each answer damage variant to a distinct index without a catch-all arm.
+    fn kind(damage: AnswerDamage) -> usize {
+        match damage {
+            AnswerDamage::Partial { .. } => 0,
+            AnswerDamage::Corrupt { .. } => 1,
+            AnswerDamage::Stale { .. } => 2,
+            AnswerDamage::Missing => 3,
+        }
+    }
+    let mut seen: Vec<usize> = every_variant()
+        .entries()
+        .iter()
+        .filter_map(|e| match e.outcome {
+            Outcome::Damaged(damage) => Some(kind(damage)),
+            _ => None,
+        })
+        .collect();
+    seen.sort_unstable();
+    seen.dedup();
+    assert_eq!(
+        seen,
+        (0..DAMAGE_KINDS).collect::<Vec<usize>>(),
+        "every_variant no longer builds every AnswerDamage"
+    );
+}
+
 /// Pin each named invocation's fault kind and exclude effects outside that index.
 #[test]
 fn named_trace_operations_classify_only_invocations_as_store_ops() {
@@ -996,6 +1136,7 @@ fn named_trace_operations_classify_only_invocations_as_store_ops() {
             ("named create", Some(StoreOp::CreateNamed)),
             ("named replace", Some(StoreOp::ReplaceNamed)),
             ("competing create", None),
+            ("named get", Some(StoreOp::GetNamed)),
         ]
     );
 }
