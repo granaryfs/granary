@@ -3,7 +3,8 @@
 
 //! Real log syncs and filesystem reads, with independent client timing.
 
-use super::super::super::file_log::{FileLogOn, StdFileOps};
+use super::super::super::file_log::FileLogOn;
+use super::super::super::file_ops::StdFileOps;
 use super::io::{Call, DiskStore, TimedFileOps, TimedStore, Timings};
 use super::output::{distribution, status, write};
 use super::*;

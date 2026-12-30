@@ -16,8 +16,9 @@ use granary_core::authlog::encode_envelope;
 use granary_core::decisionlog::{DecisionLog as _, IoErrorKind, LogIoError, MarkerRead};
 use granary_core::runmarker::{RunMarker, encode_marker};
 
-use super::super::{FileLog, FileLogConfigError, FileLogOn, FileOps as _, StdFileOps};
+use super::super::{FileLog, FileLogOn};
 use super::{envelope, now, scratch, state_dir, vol};
+use crate::authority::file_ops::{FileLogConfigError, FileOps as _, MARKER_READ_LIMIT, StdFileOps};
 use crate::protected_dir::{ProtectionError, RuleBroken};
 
 fn chmod(path: &Path, mode: u32) {
@@ -252,11 +253,8 @@ fn the_marker_read_is_bounded() {
     let log = adapter(&state);
     match now(log.read_marker()) {
         Ok(MarkerRead::Present(bytes)) => {
-            assert_eq!(bytes.len(), super::super::ops::MARKER_READ_LIMIT);
-            assert_eq!(
-                super::super::ops::MARKER_READ_LIMIT,
-                granary_core::runmarker::RUNNING_LEN + 1
-            );
+            assert_eq!(bytes.len(), MARKER_READ_LIMIT);
+            assert_eq!(MARKER_READ_LIMIT, granary_core::runmarker::RUNNING_LEN + 1);
         }
         other => panic!("{other:?}"),
     }

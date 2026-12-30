@@ -9,7 +9,8 @@
 //! Shared-gate persistence, restart and concurrent principal schedules.
 
 use super::{FixedClock, YieldPause, boot, rng};
-use crate::authority::file_log::{DirState, FileLogOn, FileOps, Held, Kind, StdFileOps};
+use crate::authority::file_log::FileLogOn;
+use crate::authority::file_ops::{DirState, FileOps, Held, Kind, StdFileOps};
 use crate::authority::intent::persistence::FileIntent;
 use crate::authority::intent::tests as fixture;
 use crate::authority::{self, AuthorityParts, IntentOperation, RunEnd, VolumeConfig};

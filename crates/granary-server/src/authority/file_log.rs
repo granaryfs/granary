@@ -33,20 +33,21 @@
 //!   owned by the server's uid with no group or other access, `0o700` or
 //!   stricter), refuses an absent one,
 //!   and takes an exclusive `flock` on its descriptor before the marker
-//!   is read, held for the adapter's life: a second adapter on the same
-//!   directory is refused. Every later call is an `*at` call on the held
-//!   descriptor, and every directory sync is on a held descriptor (the
-//!   state directory's or its parent's), never a path ([`ops`]).
-//! - **No symbolic link is followed** at the state directory's name, the
-//!   marker's, or any log's or temporary's. Before its I/O, every call
-//!   re-checks the configured name relative to the held parent: a link
-//!   there, another directory, or nothing refuses the call (spec §6.1).
-//!   Every open uses `O_NOFOLLOW | O_NONBLOCK` and judges the opened file
-//!   by `fstat`; files are created `0o600`.
+//!   is read. The shared file operations hold that lock, so a second
+//!   authority on the same directory is refused.
+//! - **Names are resolved relative to held directories.** The log looks
+//!   up, opens, links, renames and unlinks entries relative to the held
+//!   state directory. Each log operation first checks the configured
+//!   state name relative to the held parent. A link there, a different
+//!   directory or a missing entry refuses the call (spec §6.1).
+//!   Opens of logs, the marker and temporary files refuse symlinks and
+//!   apply the regular-file rule to the opened file ([`super::file_ops`]).
+//! - **I/O uses open descriptors.** Reads, writes, truncation and file
+//!   syncs use the opened file. Directory syncs use the held directory
+//!   descriptors, including the parent's when the marker was absent
+//!   before a write.
 //! - **No fence of its own.** The engine's fence is the one fence (the
 //!   seam's module docs); this adapter answers every call it is given.
-
-mod ops;
 
 #[cfg(test)]
 mod tests;
@@ -54,7 +55,7 @@ mod tests;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use granary_core::authlog::{Append, EncodedEnvelope};
@@ -62,9 +63,7 @@ use granary_core::decisionlog::{DecisionLog, IoErrorKind, LogIoError, MarkerRead
 use granary_core::root::VolumeName;
 use granary_core::runmarker::EncodedMarker;
 
-pub(crate) use ops::{DirState, FileOps, Held, Kind, StdFileOps};
-
-use crate::protected_dir::ProtectionError;
+use super::file_ops::{DirState, FileLogConfigError, FileOps, Held, Kind, StdFileOps};
 
 /// The run marker's name in the state directory.
 const MARKER: &str = "MARKER";
@@ -210,57 +209,6 @@ pub(crate) struct FileLogOn<O: FileOps> {
 impl<O: FileOps> std::fmt::Debug for FileLogOn<O> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FileLog").finish_non_exhaustive()
-    }
-}
-
-/// Why a [`FileLog`] could not be built.
-#[derive(Debug)]
-pub enum FileLogConfigError {
-    /// The state directory failed the protection walk: absent, a link or
-    /// not a directory at a component, an owner or mode the rule refuses,
-    /// or an unsupported filesystem type unacknowledged.
-    Directory(ProtectionError),
-    /// Another description holds the state directory's lock: a second
-    /// authority on the same directory.
-    Locked {
-        /// The configured state directory.
-        path: PathBuf,
-    },
-    /// The state directory's lock could not be taken.
-    Lock {
-        /// The configured state directory.
-        path: PathBuf,
-        /// The failure.
-        source: io::Error,
-    },
-}
-
-impl std::fmt::Display for FileLogConfigError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Directory(e) => write!(f, "the authority's state directory: {e}"),
-            Self::Locked { path } => write!(
-                f,
-                "the authority's state directory {} is locked by another process: one \
-                 authority per state directory",
-                path.display()
-            ),
-            Self::Lock { path, source } => write!(
-                f,
-                "the authority's state directory {}: cannot take its lock: {source}",
-                path.display()
-            ),
-        }
-    }
-}
-
-impl std::error::Error for FileLogConfigError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Directory(e) => Some(e),
-            Self::Lock { source, .. } => Some(source),
-            Self::Locked { .. } => None,
-        }
     }
 }
 

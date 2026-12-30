@@ -16,9 +16,10 @@
 #      every state directory owned by the user the containers run as, and
 #      each state directory provisioned 0700, as the protection walk
 #      requires):
-#      a. every `authority::file_log` test with TMPDIR on the ext4 mount,
-#         and requires a nonzero executed count and no failure; the same
-#         run takes the writable client's composed registration (a sync
+#      a. the file log, shared file operations, intent and sync-loss tests
+#         with TMPDIR on the ext4 mount; each selected module must have a
+#         passing test and the run must succeed. The same run takes the
+#         writable client's composed registration (a sync
 #         engine uploads and registers through the HTTP authority, the
 #         client store is destroyed, recovery rebuilds the registered tree)
 #         and requires each of its rows, named from the source, to pass;
@@ -320,12 +321,23 @@ TMPDIR=/venue/tmp cargo nextest run --profile ci --archive-file "'"$TARGET/$ARCH
   [ "$lifecycle_rc" -eq 0 ] || die "lifecycle ext4 tests failed (rc=$lifecycle_rc)"
   grep -qE 'Summary .* [1-9][0-9]* tests? run: [1-9][0-9]* passed' "$TARGET/venue-lifecycle-tests.out" || die "lifecycle ext4 tests executed no passing case"
 else
+# Use the same module prefixes to select the tests and check their results.
+lane_a_modules=(
+  authority::file_log
+  authority::file_ops::tests
+  authority::tests::intents
+  conformance_http::intents::sync_loss
+)
+lane_a_filter=""
+for module in "${lane_a_modules[@]}"; do
+  lane_a_filter+="test(/^$module::/) + "
+done
 LANE_A='set -uo pipefail
 [ "$(stat -f -c %T /venue)" = "ext2/ext3" ] || { echo "LANE-A: /venue is not ext4"; exit 9; }
 mkdir -p /venue/tmp
 TMPDIR=/venue/tmp timeout 1800 cargo nextest run --archive-file "'"$TARGET/$ARCHIVE_NAME"'" \
   --workspace-remap "'"$REPO_ROOT"'" --extract-to "'"$TARGET"'/venue-extract" --extract-overwrite \
-  -E "test(/^authority::file_log::/) + test(/^authority::tests::intents::/) + test(/^conformance_http::intents::sync_loss::/)" --no-fail-fast 2>&1
+  -E "'"${lane_a_filter% + }"'" --no-fail-fast 2>&1
 echo "LANE-A-RC: $?"'
 set +e
 out_a="$(in_container "$LANE_A" 2>&1)"
@@ -333,7 +345,14 @@ set -e
 printf '%s\n' "$out_a" > "$TARGET/venue-lane-a.out"
 printf '%s\n' "$out_a" | grep -E "Summary|FAIL|LANE-A|error" || true
 passed="$(printf '%s\n' "$out_a" | sed -nE 's/.*Summary .* ([0-9]+) tests? run: ([0-9]+) passed.*/\2/p' | tail -1)"
-if grep -qxF "LANE-A-RC: 0" <<<"$out_a" && [ -n "$passed" ] && [ "$passed" -gt 0 ]; then
+lane_a_ok=1
+for module in "${lane_a_modules[@]}"; do
+  if ! grep -qE "^[[:space:]]*PASS[[:space:]].* $module::" <<<"$out_a"; then
+    echo "VENUE adapter-on-ext4: missing PASS for $module"
+    lane_a_ok=0
+  fi
+done
+if [ "$lane_a_ok" -eq 1 ] && grep -qxF "LANE-A-RC: 0" <<<"$out_a" && [ -n "$passed" ] && [ "$passed" -gt 0 ]; then
   echo "VENUE adapter-on-ext4: OK ($passed passed)"
 else
   echo "VENUE adapter-on-ext4: FAILED"

@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use super::super::{DirState, FileLogConfigError, FileOps, Held, Kind, StdFileOps};
+use crate::authority::file_ops::{DirState, FileLogConfigError, FileOps, Held, Kind, StdFileOps};
 
 /// More calls than any test's workload makes: past it the adapter is
 /// looping (a write loop that never shrinks its buffer, say), and the
