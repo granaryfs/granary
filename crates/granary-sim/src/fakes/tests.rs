@@ -33,6 +33,378 @@ use std::future::Future;
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
 
+const NAMED: &str = "control/slot";
+
+/// A second node gets the current revision for equal bytes and a refusal for different bytes.
+#[test]
+fn named_create_reports_equal_bytes_from_another_node() {
+    let sim = Sim::new();
+    let writer = sim.node(0, Faults::none());
+    let other = sim.node(1, Faults::none());
+    let oracle = sim.oracle();
+    assert_eq!(pends_once(oracle.get_named(NAMED)), Ok(None));
+    let NamedCreate::Created(revision) = pends_once(writer.create_named(NAMED, vec![1])).unwrap()
+    else {
+        panic!("a free name must be created");
+    };
+    assert_eq!(
+        pends_once(other.create_named(NAMED, vec![1])),
+        Ok(NamedCreate::Unchanged(revision))
+    );
+    assert_eq!(
+        pends_once(other.create_named(NAMED, vec![2])),
+        Err(RootStoreError::AlreadyExists),
+        "different bytes conflict even at the same length"
+    );
+    assert_eq!(writer.state().named_revision, revision.0);
+    assert_eq!(
+        pends_once(oracle.get_named(NAMED)),
+        Ok(Some((vec![1], revision)))
+    );
+    let trace = sim.trace();
+    assert!(
+        matches!(trace.entries(), [_, created, unchanged, refused, _] if
+        created.node == 0 && created.effect == Some(StoreEffect::Created)
+        && unchanged.node == 1 && unchanged.effect == Some(StoreEffect::Unchanged)
+        && refused.node == 1 && refused.effect == Some(StoreEffect::Refused(TraceError::AlreadyExists)))
+    );
+}
+
+/// Check fresh revisions and the name, payload and revision recorded by live calls.
+#[test]
+fn named_replace_refuses_obsolete_revision_after_equal_bytes_return() {
+    let sim = Sim::new();
+    let writer = sim.node(0, Faults::none());
+    let oracle = sim.oracle();
+    pends_once(writer.create_named(NAMED, vec![1])).unwrap();
+    let (_, first) = pends_once(oracle.get_named(NAMED)).unwrap().unwrap();
+    let second = pends_once(writer.replace_named(NAMED, first, vec![2])).unwrap();
+    let restored = pends_once(writer.replace_named(NAMED, second, vec![1])).unwrap();
+    let current = pends_once(writer.replace_named(NAMED, restored, vec![1])).unwrap();
+    for obsolete in [first, second, restored] {
+        assert_eq!(
+            pends_once(writer.replace_named(NAMED, obsolete, vec![3])),
+            Err(RootStoreError::Precondition)
+        );
+    }
+    let other = "control/other-slot";
+    assert_eq!(
+        pends_once(writer.replace_named(other, current, vec![4])),
+        Err(RootStoreError::Precondition)
+    );
+    assert_eq!(pends_once(oracle.get_named(other)), Ok(None));
+    let NamedCreate::Created(other_revision) =
+        pends_once(writer.create_named(other, vec![4])).unwrap()
+    else {
+        panic!("a free name must be created");
+    };
+    let revisions = [first, second, restored, current, other_revision];
+    for (index, revision) in revisions.iter().enumerate() {
+        assert!(
+            !revisions[..index].contains(revision),
+            "write {index} reused revision {revision:?}"
+        );
+    }
+    assert_eq!(
+        pends_once(writer.replace_named(other, current, vec![5])),
+        Err(RootStoreError::Precondition)
+    );
+    assert_eq!(
+        pends_once(oracle.get_named(NAMED)),
+        Ok(Some((vec![1], current)))
+    );
+    let trace = sim.trace();
+    let [create, get, replace, ..] = trace.entries() else {
+        panic!("the named operations must be recorded");
+    };
+    let name = Address::of(NAMED.as_bytes());
+    assert_eq!(
+        &create.op,
+        &Op::CreateNamed {
+            name,
+            addr: Address::of(&[1])
+        }
+    );
+    assert_eq!(&get.op, &Op::GetNamed { name });
+    assert_eq!(
+        &replace.op,
+        &Op::ReplaceNamed {
+            name,
+            revision: first.0,
+            addr: Address::of(&[2])
+        }
+    );
+
+    let rows = crate::scenario::store_ops(&trace, 0);
+    assert_eq!(rows[3].effect, Some(StoreEffect::Rewritten));
+    assert_eq!(
+        rows[4].effect,
+        Some(StoreEffect::Refused(TraceError::Precondition))
+    );
+}
+
+/// Exhaustion blocks new writes and preserves the answers for occupied creates.
+#[test]
+fn exhausted_named_revisions_refuse_writes() {
+    let sim = Sim::new();
+    let writer = sim.node(0, Faults::none());
+    let oracle = sim.oracle();
+    writer.state().named_revision = u64::MAX - 1;
+    let NamedCreate::Created(revision) = pends_once(writer.create_named(NAMED, vec![1])).unwrap()
+    else {
+        panic!("the last revision must still be available");
+    };
+    assert_eq!(revision, NamedRevision(u64::MAX));
+
+    let same = pends_once(writer.create_named(NAMED, vec![1]));
+    let different = pends_once(writer.create_named(NAMED, vec![2]));
+    assert_eq!(
+        (same, different),
+        (
+            Ok(NamedCreate::Unchanged(revision)),
+            Err(RootStoreError::AlreadyExists)
+        ),
+        "an occupied name needs no new revision"
+    );
+    assert_eq!(writer.state().named_revision, u64::MAX);
+
+    let exhausted = RootStoreError::Backend("named object revisions exhausted".to_owned());
+    assert_eq!(
+        pends_once(writer.replace_named(NAMED, revision, vec![2])),
+        Err(exhausted.clone())
+    );
+    assert_eq!(writer.state().named_revision, u64::MAX);
+    assert_eq!(
+        pends_once(oracle.get_named(NAMED)),
+        Ok(Some((vec![1], revision)))
+    );
+
+    let other = "control/other-slot";
+    assert_eq!(
+        pends_once(writer.create_named(other, vec![3])),
+        Err(exhausted)
+    );
+    assert_eq!(writer.state().named_revision, u64::MAX);
+    assert_eq!(pends_once(oracle.get_named(other)), Ok(None));
+    assert_eq!(
+        pends_once(oracle.get_named(NAMED)),
+        Ok(Some((vec![1], revision)))
+    );
+}
+
+/// A create refuses a competing object's different bytes and preserves its revision.
+#[test]
+fn named_create_collision_preserves_competing_bytes() {
+    let sim = Sim::new();
+    let fault = Fault::On {
+        op: StoreOp::CreateNamed,
+        occurrence: 0,
+        effect: StoreFault::Collision,
+    };
+    let writer = sim.node(0, Faults::just(fault));
+    // Even the usual competing body can be the caller's input.
+    assert_eq!(
+        pends_once(writer.create_named(NAMED, b"foreign".to_vec())),
+        Err(RootStoreError::AlreadyExists)
+    );
+    let (bytes, revision) = pends_once(sim.oracle().get_named(NAMED)).unwrap().unwrap();
+    assert_ne!(bytes, b"foreign");
+    assert!(writer.unfired_faults().is_empty());
+
+    let other = sim.node(1, Faults::just(fault));
+    assert_eq!(
+        pends_once(other.create_named(NAMED, bytes)),
+        Ok(NamedCreate::Unchanged(revision))
+    );
+    assert_eq!(other.unfired_faults(), [fault]);
+    let trace = sim.trace();
+    assert!(matches!(trace.entries(), [plant, refusal, _, unchanged] if
+        plant.node == Sim::ADMIN_NODE && plant.effect == Some(StoreEffect::Created)
+        && refusal.effect == Some(StoreEffect::Refused(TraceError::AlreadyExists))
+        && unchanged.effect == Some(StoreEffect::Unchanged)));
+}
+
+#[test]
+fn named_create_full_and_slow_have_distinct_durable_effects() {
+    let sim = Sim::new();
+    let writer = sim.node(
+        0,
+        Faults::just(Fault::On {
+            op: StoreOp::CreateNamed,
+            occurrence: 0,
+            effect: StoreFault::Full,
+        })
+        .with(Fault::On {
+            op: StoreOp::CreateNamed,
+            occurrence: 1,
+            effect: StoreFault::DelayAnswer { polls: 2 },
+        }),
+    );
+    let oracle = sim.oracle();
+    assert_eq!(
+        pends_once(writer.create_named(NAMED, vec![1])),
+        Err(RootStoreError::Backend("store full".to_owned()))
+    );
+    assert_eq!(pends_once(oracle.get_named(NAMED)), Ok(None));
+    {
+        let mut create = pin!(writer.create_named(NAMED, vec![1]));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(create.as_mut().poll(&mut cx).is_pending());
+        assert!(create.as_mut().poll(&mut cx).is_pending());
+    }
+    let (bytes, revision) = pends_once(oracle.get_named(NAMED)).unwrap().unwrap();
+    assert_eq!(bytes, [1]);
+    assert_eq!(
+        pends_once(writer.create_named(NAMED, bytes)),
+        Ok(NamedCreate::Unchanged(revision))
+    );
+    let trace = sim.trace();
+    let rows = crate::scenario::store_ops(&trace, 0);
+    assert_eq!(
+        rows.iter()
+            .map(|row| (row.effect, row.outcome))
+            .collect::<Vec<_>>(),
+        [
+            (
+                Some(StoreEffect::Refused(TraceError::StoreFull)),
+                Outcome::Failed(TraceError::StoreFull)
+            ),
+            (Some(StoreEffect::Created), Outcome::NoAnswer),
+            (Some(StoreEffect::Unchanged), Outcome::Unchanged),
+        ]
+    );
+    assert!(writer.unfired_faults().is_empty());
+}
+
+#[test]
+fn full_named_replace_preserves_bytes_and_revision() {
+    let sim = Sim::new();
+    let writer = sim.node(
+        0,
+        Faults::just(Fault::On {
+            op: StoreOp::ReplaceNamed,
+            occurrence: 0,
+            effect: StoreFault::Full,
+        }),
+    );
+    pends_once(writer.create_named(NAMED, vec![1])).unwrap();
+    let oracle = sim.oracle();
+    let (_, revision) = pends_once(oracle.get_named(NAMED)).unwrap().unwrap();
+    assert_eq!(
+        pends_once(writer.replace_named(NAMED, revision, vec![2])),
+        Err(RootStoreError::Backend("store full".to_owned()))
+    );
+    assert_eq!(
+        pends_once(oracle.get_named(NAMED)),
+        Ok(Some((vec![1], revision)))
+    );
+    assert!(writer.unfired_faults().is_empty());
+}
+
+#[test]
+fn named_operations_share_fault_indices_with_legacy_invocations() {
+    let sim = Sim::new();
+    let writer = sim.node(
+        0,
+        Faults::just(Fault::DeferPut {
+            at: 0,
+            release_after: 0,
+        })
+        .with(Fault::On {
+            op: StoreOp::GetNamed,
+            occurrence: 0,
+            effect: StoreFault::DelayAnswer { polls: 1 },
+        })
+        .with(Fault::On {
+            op: StoreOp::CreateNamed,
+            occurrence: 0,
+            effect: StoreFault::DelayRequest { release_after: 0 },
+        })
+        .with(Fault::Fail(4)),
+    );
+    assert_eq!(
+        pends_once(writer.put_root(VOL, 1, vec![1])),
+        Err(injected())
+    );
+    let mut read = pin!(writer.get_named(NAMED));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(read.as_mut().poll(&mut cx).is_pending());
+    assert!(read.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(read.as_mut().poll(&mut cx), Poll::Ready(Ok(None)));
+    assert_eq!(
+        pends_once(writer.create_named(NAMED, vec![2])),
+        Err(injected())
+    );
+    let (_, revision) = pends_once(writer.get_named(NAMED)).unwrap().unwrap();
+    assert_eq!(
+        pends_once(writer.replace_named(NAMED, revision, vec![3])),
+        Err(injected())
+    );
+    assert_eq!(
+        pends_once(writer.get_named(NAMED)),
+        Ok(Some((vec![2], revision)))
+    );
+    assert!(writer.unfired_faults().is_empty());
+    assert_eq!(writer.store_ops(), 6);
+
+    let trace = sim.trace();
+    let rows = crate::scenario::store_ops(&trace, 0);
+    assert!(
+        matches!(rows.as_slice(), [root, first_read, create, second_read, replace, third_read]
+        if matches!(root.op, Op::PutRoot { .. })
+        && matches!(first_read.op, Op::GetNamed { .. }) && first_read.outcome == Outcome::NoAnswer
+        && matches!(create.op, Op::CreateNamed { .. }) && create.outcome == Outcome::Failed(TraceError::Deferred)
+        && matches!(second_read.op, Op::GetNamed { .. }) && second_read.outcome == Outcome::Ok
+        && matches!(replace.op, Op::ReplaceNamed { .. }) && replace.outcome == Outcome::Failed(TraceError::Injected)
+        && matches!(third_read.op, Op::GetNamed { .. }) && third_read.outcome == Outcome::Ok)
+    );
+    let entries = trace.entries();
+    assert_eq!(entries[1].release_of, Some(0));
+    assert!(matches!(entries[1].op, Op::ReleaseRoot { .. }));
+    assert!(!crate::scenario::is_store_op(&entries[1].op));
+    assert_eq!(entries[3].op, Op::DeliverAnswer { answer_of: 2 });
+    assert!(!crate::scenario::is_store_op(&entries[3].op));
+    assert_eq!(entries[5].release_of, Some(4));
+    assert_eq!(entries[5].effect, Some(StoreEffect::Created));
+    assert_eq!(entries[5].outcome, Outcome::NoAnswer);
+}
+
+#[test]
+fn delayed_named_replace_checks_revision_when_released() {
+    let sim = Sim::new();
+    let writer = sim.node(0, Faults::none());
+    let late = sim.node(
+        1,
+        Faults::just(Fault::On {
+            op: StoreOp::ReplaceNamed,
+            occurrence: 0,
+            effect: StoreFault::DelayRequest { release_after: 1 },
+        }),
+    );
+    let NamedCreate::Created(first) = pends_once(writer.create_named(NAMED, vec![1])).unwrap()
+    else {
+        panic!("a free name must be created");
+    };
+    assert_eq!(
+        pends_once(late.replace_named(NAMED, first, vec![2])),
+        Err(injected())
+    );
+    let current = pends_once(writer.replace_named(NAMED, first, vec![3])).unwrap();
+    assert_eq!(
+        pends_once(sim.oracle().get_named(NAMED)),
+        Ok(Some((vec![3], current)))
+    );
+    assert_eq!(
+        pends_once(writer.get_named(NAMED)),
+        Ok(Some((vec![3], current)))
+    );
+    let trace = sim.trace();
+    assert!(matches!(trace.entries().get(4), Some(entry) if
+        entry.node == 1 && entry.release_of == Some(1)
+        && entry.effect == Some(StoreEffect::Refused(TraceError::Precondition))
+        && entry.outcome == Outcome::NoAnswer));
+}
+
 /// Poll a seam operation by hand and assert it suspends EXACTLY once.
 ///
 /// The direct form of the property the whole harness rests on: a
@@ -60,10 +432,7 @@ fn a_bin() -> ([u8; DIGEST_LEN], Vec<u8>) {
 
 // ------------------------------------------------- the closure
 
-/// The structural closure for the accept-set divergence class: the
-/// same suite body runs against granary-core's in-crate fake, the
-/// production granary-store adapter, and this one. A rule that holds
-/// in the sim and not in production cannot pass all three.
+/// Run the shared bin and metadata cases against the fault-free fake.
 #[test]
 fn the_fake_passes_binstore_conformance_with_faults_disabled() {
     let sim = Sim::new();
@@ -78,12 +447,7 @@ fn the_fake_passes_binstore_conformance_with_faults_disabled() {
     );
 }
 
-/// The same closure for the seam every CAS scenario actually rides
-/// on. The crash sweep, the re-run convergence, the concurrent
-/// publishers and the ambiguous PUT whose probe fails are all
-/// `put_root`/`get_root`/`max_seq` properties — so a `RootStore` that
-/// diverges from the production adapter makes those scenarios prove
-/// something about this fake instead of about `GranaryFS`.
+/// Run the shared root and hint cases against the fault-free fake.
 #[test]
 fn the_fake_passes_rootstore_conformance_with_faults_disabled() {
     let sim = Sim::new();
@@ -100,66 +464,17 @@ fn the_fake_passes_rootstore_conformance_with_faults_disabled() {
 
 // ------------------------------------------------- suspension
 
-/// Which remote-seam operation an artifact entry is, or `None` for
-/// the synchronous local seam.
+/// Checks each remote operation's admission yield, fault kind and trace kind.
 ///
-/// **The match has NO wildcard arm, and that is the load-bearing
-/// part.** Every store operation must record an [`Op`] (module doc,
-/// rule 1), so a new seam method brings a new `Op` variant, and a new
-/// `Op` variant stops this function compiling until it is either
-/// mapped to a `StoreOp` — which does not exist until it is added to
-/// `store_ops!` above, which grows `ALL`, which fails the coverage
-/// assertion until the method is actually driven — or declared local
-/// in the arm below.
-fn remote_op(op: &Op) -> Option<StoreOp> {
-    match op {
-        Op::PutBin { .. } => Some(StoreOp::PutBin),
-        Op::GetBinRange { .. } => Some(StoreOp::GetBinRange),
-        Op::PutMeta { .. } => Some(StoreOp::PutMeta),
-        Op::GetMeta { .. } => Some(StoreOp::GetMeta),
-        Op::MaxSeq { .. } => Some(StoreOp::MaxSeq),
-        Op::PutRoot { .. } => Some(StoreOp::PutRoot),
-        Op::GetRoot { .. } => Some(StoreOp::GetRoot),
-        Op::WriteHint { .. } => Some(StoreOp::WriteHint),
-        Op::ReadHint { .. } => Some(StoreOp::ReadHint),
-        // The one seam with no future to suspend, by construction —
-        // and, not seam methods at all, request release, answer delivery
-        // and the out-of-band admin handle. The decision log
-        // is another seam, whose steps' suspension
-        // `crate::decision_log`'s own tests assert.
-        Op::GetGrain { .. }
-        | Op::HasGrain { .. }
-        | Op::ReleaseRoot { .. }
-        | Op::DeliverAnswer { .. }
-        | Op::AdminPlantRoot { .. }
-        | Op::AdminDeleteRoot { .. }
-        | Op::AdminListRoots { .. }
-        | Op::Log(_) => None,
-    }
-}
-
-/// The anti-vacuity proof. granary-core's own fakes are ready-shaped —
+/// granary-core's own fakes are ready-shaped —
 /// their shared harness asserts `the fake future never pends` — and a
 /// fake written that way here would make two publishers unable to
 /// interleave however the scheduler was written, so every
 /// concurrency scenario built on it would pass without a race ever
 /// happening.
 ///
-/// The list of operations below is written out BY HAND, and the
-/// coverage check at the end is what stops that hand-written list
-/// silently going stale: a seam method added without a line here
-/// would ship un-asserted, which is a real hole in a test whose
-/// whole claim is the word EVERY. What closes it is the chain
-/// through [`remote_op`] — new method → new [`Op`] variant → that
-/// match stops compiling → a new `StoreOp` in `store_ops!` → a
-/// longer `ALL` → this test fails naming the operation nobody drove.
-///
-/// **The one gap, stated rather than papered over:** the chain
-/// starts at "every operation records an `Op`". A seam method that
-/// traced nothing, or that reused an existing variant, would slip
-/// past — but it would already be violating the module doc's first
-/// rule, and an operation nothing recorded is invisible to the
-/// cross-process replay check as well.
+/// Each call must advance the fault count for its traced kind.
+/// `StoreOp::ALL` checks that the fixture drives every registered kind.
 #[test]
 fn every_store_operation_suspends_exactly_once() {
     let sim = Sim::new();
@@ -168,39 +483,75 @@ fn every_store_operation_suspends_exactly_once() {
     let meta = b"a meta object".to_vec();
     let id = GrainId::of(&meta);
 
+    let mut driven = Vec::new();
+    let mut check_kind = || {
+        let trace = sim.trace();
+        let entry = trace.entries().last().unwrap();
+        assert!(entry.release_of.is_none());
+        let kind = StoreOp::from_op(&entry.op).unwrap();
+        driven.push(kind);
+        assert_eq!(trace.entries().len(), driven.len(), "one entry per call");
+        let progress = lock(&store.progress);
+        assert_eq!(
+            progress.occurrences.get(&kind),
+            Some(&1),
+            "dispatcher did not count the traced {kind:?} exactly once"
+        );
+        assert_eq!(progress.occurrences.len(), driven.len());
+    };
+
     assert_eq!(pends_once(store.put_bin(&digest, bin)), Ok(true));
+    check_kind();
     assert_eq!(
         pends_once(store.get_bin_range(&digest, 0, 4)),
         Ok(vec![0, 1, 2, 3])
     );
+    check_kind();
     assert_eq!(pends_once(store.put_meta(VOL, &id, meta.clone())), Ok(true));
+    check_kind();
     assert_eq!(pends_once(store.get_meta(VOL, &id)), Ok(meta));
+    check_kind();
     assert_eq!(pends_once(store.max_seq(VOL)), Ok(None));
+    check_kind();
     assert_eq!(
         pends_once(store.put_root(VOL, 1, b"a root".to_vec())),
         Ok(())
     );
+    check_kind();
     assert_eq!(
         pends_once(store.get_root(VOL, 1)),
         Ok(Some(b"a root".to_vec()))
     );
+    check_kind();
     assert_eq!(pends_once(store.write_hint(VOL, 1)), Ok(()));
+    check_kind();
     assert!(matches!(
         pends_once(store.read_hint(VOL, None)),
         Ok(HintRead::Current { seq: 1, .. })
     ));
-    assert_eq!(store.store_ops(), 9, "nine store operations, nine indices");
+    check_kind();
+    let NamedCreate::Created(revision) = pends_once(store.create_named(NAMED, vec![1])).unwrap()
+    else {
+        panic!("a free name must be created");
+    };
+    check_kind();
+    assert_eq!(
+        pends_once(store.get_named(NAMED)),
+        Ok(Some((vec![1], revision)))
+    );
+    check_kind();
+    let next = pends_once(store.replace_named(NAMED, revision, vec![2])).unwrap();
+    check_kind();
+    assert_ne!(next, revision);
+    assert_eq!(
+        store.store_ops(),
+        12,
+        "twelve store operations, twelve indices"
+    );
 
     // Every remote operation the artifact's vocabulary knows about
     // was driven above — see this test's doc for why the coverage is
     // taken from the trace rather than trusted to the list.
-    let driven: Vec<StoreOp> = sim
-        .trace()
-        .entries()
-        .iter()
-        .filter(|e| e.release_of.is_none())
-        .filter_map(|e| remote_op(&e.op))
-        .collect();
     for kind in StoreOp::ALL {
         assert!(
             driven.contains(kind),
@@ -208,6 +559,23 @@ fn every_store_operation_suspends_exactly_once() {
              twice, or not at all, would ship un-asserted"
         );
     }
+    assert_eq!(
+        driven,
+        [
+            StoreOp::PutBin,
+            StoreOp::GetBinRange,
+            StoreOp::PutMeta,
+            StoreOp::GetMeta,
+            StoreOp::MaxSeq,
+            StoreOp::PutRoot,
+            StoreOp::GetRoot,
+            StoreOp::WriteHint,
+            StoreOp::ReadHint,
+            StoreOp::CreateNamed,
+            StoreOp::GetNamed,
+            StoreOp::ReplaceNamed,
+        ]
+    );
 }
 
 /// The one seam that cannot suspend, stated as a test rather than

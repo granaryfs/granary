@@ -60,7 +60,7 @@ use granary_core::manifest::{self, EntryKind};
 use granary_core::root::{Timestamp, VolumeName};
 use granary_store::crypto::SigningKey;
 
-use crate::fakes::{Fault, Faults, Sim, SimStore, oracle_head_context};
+use crate::fakes::{Fault, Faults, Sim, SimStore, StoreOp, oracle_head_context};
 use crate::sched::{Scheduler, Task};
 use crate::trace::{Entry, Op, Outcome, Trace, TraceError};
 
@@ -671,38 +671,10 @@ pub fn resolve_seq_collecting(sim: &Sim, seq: u64) -> ResolveWithObjects {
 /// The fault indices count REMOTE operations only: the local seam is
 /// synchronous and traced but not indexed (see [`crate::fakes`]).
 /// When counting entries, also exclude those with [`Entry::release_of`]
-/// because some releases use the original operation kind. The
-/// match has no wildcard arm, so a new [`Op`] variant must be classified
-/// here rather than silently joining whichever side happens to be
-/// convenient — and an operation classified wrongly shifts every
-/// discovered index by one.
+/// because some releases use the original operation kind.
 #[must_use]
 pub const fn is_store_op(op: &Op) -> bool {
-    match op {
-        Op::PutBin { .. }
-        | Op::PutMeta { .. }
-        | Op::PutRoot { .. }
-        | Op::WriteHint { .. }
-        | Op::GetBinRange { .. }
-        | Op::GetMeta { .. }
-        | Op::GetRoot { .. }
-        | Op::ReadHint { .. }
-        | Op::MaxSeq { .. } => true,
-        // A release is the store applying a write a node issued EARLIER
-        // — that `put_root` already holds the index — and the admin
-        // handle is outside the seam altogether (`crate::fakes::Admin`).
-        // The decision log counts its steps in its own index space
-        // (`crate::decision_log::SimDecisionLog::steps`), never in a
-        // store node's.
-        Op::GetGrain { .. }
-        | Op::HasGrain { .. }
-        | Op::ReleaseRoot { .. }
-        | Op::DeliverAnswer { .. }
-        | Op::AdminPlantRoot { .. }
-        | Op::AdminDeleteRoot { .. }
-        | Op::AdminListRoots { .. }
-        | Op::Log(_) => false,
-    }
+    StoreOp::from_op(op).is_some()
 }
 
 /// One node's store invocations, in trace order.
