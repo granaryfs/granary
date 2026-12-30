@@ -254,7 +254,7 @@ fn tree_path_build_name_reservation_reports_ordered_block_error() {
     let mut bytes = Vec::with_capacity(8_192);
     bytes.push(b'a');
     let name = Name::new(bytes).unwrap();
-    FAIL_FIELD_RESERVATION.set(true);
+    FAIL_FIELD_RESERVATION.set(Some(0));
     let error = TreePath::build([name], |_, _| -> Result<(), io::Error> {
         panic!("delivered a leaf after its name reservation failed");
     })

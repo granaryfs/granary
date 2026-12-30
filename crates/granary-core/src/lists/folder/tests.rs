@@ -890,7 +890,7 @@ fn file_part_reports_file_allocation_and_known_other_kind() {
 #[test]
 fn folder_part_reports_folder_allocation_errors() {
     for wire in [&LINK[..], UPPER] {
-        FAIL_FIELD_RESERVATION.set(true);
+        FAIL_FIELD_RESERVATION.set(Some(0));
         assert_eq!(
             FolderPart::decode(wire, FolderProfile::WORKING, RecordOperation::Read),
             Err(ListDecodeError::FolderAllocationFailed)

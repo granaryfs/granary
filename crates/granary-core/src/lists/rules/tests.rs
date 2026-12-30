@@ -4,14 +4,30 @@
 use std::io;
 
 use super::*;
-use crate::encoding::record::{RecordDecodeError, write_bytes};
+use crate::encoding::record::RecordDecodeError;
 use crate::lists::path::tests::build as build_path;
-use crate::lists::tests::{LEAF, Parts, block, child_rows, fetch, put};
+use crate::lists::tests::{
+    FAIL_RECORD_RESERVATION, LEAF, Parts, block, child_rows, fetch, ordered_leaf, put, sink,
+};
 use crate::manifest::Name;
 
 const ORDINARY: &[u8] = include_bytes!("../../../fuzz/corpus/list_rows_decode/ordinary-volume");
 const ROW: &[u8] = include_bytes!("../../../fuzz/corpus/list_rows_decode/root-rule");
 const SELECTED: &[u8] = include_bytes!("../../../fuzz/corpus/list_rows_decode/one-rule-volume");
+
+#[test]
+fn rule_encoders_report_record_reservation_failure() {
+    let row = RuleRow::decode(ROW).unwrap();
+    let encoders: [&dyn Fn() -> _; 2] = [&|| VolumeRules::default().encode(), &|| row.encode()];
+    for encode in encoders {
+        FAIL_RECORD_RESERVATION.set(true);
+        let encoded = encode();
+        FAIL_RECORD_RESERVATION.set(false);
+        let error = encoded.unwrap_err();
+        assert_eq!(error, ListEncodeError::OrderedBlockAllocationFailed);
+        assert_eq!(error.to_string(), "could not reserve space for list data");
+    }
+}
 
 #[test]
 fn rule_records_match_fixed_bytes() {
@@ -168,10 +184,7 @@ fn rule_builder_refuses_unrepresentable_declaration_count() {
         error,
         ListBuildError::Value(ListEncodeError::OrderedBlockAllocationFailed)
     ));
-    assert_eq!(
-        error.to_string(),
-        "could not reserve space for ordered block rows"
-    );
+    assert_eq!(error.to_string(), "could not reserve space for list data");
     assert!(parts.is_empty());
 }
 
@@ -424,15 +437,7 @@ fn volume(mode: u8, root: Option<GrainId>, count: u64, flag: u8) -> Vec<u8> {
 
 /// Frames rule row blobs without validating their bytes or order.
 fn rule_leaf(rows: impl IntoIterator<Item = Vec<u8>>) -> Vec<u8> {
-    let mut fields = Vec::new();
-    let mut count = 0;
-    for row in rows {
-        write_bytes(&row, &mut |field| fields.extend_from_slice(field));
-        count += 1;
-    }
-    let mut bytes = block(0, count, count, &fields);
-    bytes[20] = 0x1a;
-    bytes
+    ordered_leaf(0x1a, rows)
 }
 
 /// Builds rules and records the bytes delivered by the sink.
@@ -441,11 +446,7 @@ fn build(
     flag: bool,
     parts: &mut Parts,
 ) -> Result<VolumeRules, ListBuildError<io::Error>> {
-    VolumeRules::build(rows, flag, |id, bytes| {
-        assert_eq!(GrainId::of(bytes), id);
-        parts.insert(id, bytes.to_vec());
-        Ok(())
-    })
+    VolumeRules::build(rows, flag, sink(parts))
 }
 
 /// Checks the valid prefix, exact refusal and absence of further fetches.

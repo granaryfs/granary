@@ -38,7 +38,7 @@ impl TreePath {
         names: impl IntoIterator<Item = Name>,
         sink: impl FnMut(GrainId, &[u8]) -> Result<(), E>,
     ) -> Result<Self, ListBuildError<E>> {
-        let OrderedList { row_count, root } = OrderedList::build(
+        let list = OrderedList::build(
             names.into_iter(),
             |name, _| {
                 into_bounded_name(name, ListEncodeError::OrderedBlockAllocationFailed)
@@ -46,10 +46,7 @@ impl TreePath {
             },
             sink,
         )?;
-        Ok(Self {
-            component_count: row_count,
-            root,
-        })
+        Ok(Self::from_ordered_list(list))
     }
 
     /// Returns the number of path components.
@@ -67,10 +64,7 @@ impl TreePath {
     /// Encodes the component count and optional root.
     #[must_use]
     pub fn encode(self) -> Vec<u8> {
-        let list = self.to_ordered_list();
-        let mut bytes = Vec::with_capacity(list.encoded_len());
-        list.write(&mut bytes);
-        bytes
+        self.to_ordered_list().encode()
     }
 
     /// Decodes a complete path descriptor.
@@ -78,19 +72,20 @@ impl TreePath {
     /// # Errors
     /// Refuses malformed descriptors, including a root whose presence disagrees with the count.
     pub fn decode(bytes: &[u8]) -> Result<Self, ListDecodeError> {
-        let mut cursor = Cursor::new(bytes);
-        let path = Self::take(&mut cursor)?;
-        cursor.finish()?;
-        Ok(path)
+        Ok(Self::from_ordered_list(OrderedList::decode(bytes)?))
     }
 
     /// Reads one path descriptor embedded in a record.
     pub(super) fn take(cursor: &mut Cursor<'_>) -> Result<Self, ListDecodeError> {
-        let OrderedList { row_count, root } = OrderedList::take(cursor)?;
-        Ok(Self {
+        Ok(Self::from_ordered_list(OrderedList::take(cursor)?))
+    }
+
+    /// Adapts an ordered-list descriptor to a sequence of path components.
+    fn from_ordered_list(OrderedList { row_count, root }: OrderedList) -> Self {
+        Self {
             component_count: row_count,
             root,
-        })
+        }
     }
 
     /// Yields names in component order, fetching lazily and retaining only pending
@@ -101,6 +96,17 @@ impl TreePath {
         fetch: impl FnMut(GrainId, usize) -> Result<Option<B>, E>,
     ) -> impl Iterator<Item = Result<Name, ListReadError<E>>> {
         self.to_ordered_list().rows(fetch, |_, _| Ok(()))
+    }
+
+    /// Checks every name block, including any suffix skipped by comparison.
+    pub(super) fn validate<E: std::error::Error + Send + Sync + 'static, B: AsRef<[u8]>>(
+        self,
+        fetch: impl FnMut(GrainId, usize) -> Result<Option<B>, E>,
+    ) -> Result<(), ListReadError<E>> {
+        for name in self.names(fetch) {
+            name?;
+        }
+        Ok(())
     }
 
     /// Compares names lexicographically by raw bytes, stopping at the first difference.

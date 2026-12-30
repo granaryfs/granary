@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::io;
 
-use crate::encoding::record::{RecordKind, record_envelope};
+use crate::encoding::record::{RecordKind, record_envelope, write_bytes};
 use crate::hash::GrainId;
 
 pub(super) const LEAF: &[u8] =
@@ -16,8 +16,26 @@ std::thread_local! {
     /// Whether a bounded field was copied on this thread.
     pub(super) static COPIED_FIELD_BYTES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 
-    /// Makes the next bounded field reservation fail with capacity overflow.
-    pub(super) static FAIL_FIELD_RESERVATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Number of bounded field reservations to skip before injecting capacity overflow.
+    pub(super) static FAIL_FIELD_RESERVATION: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+
+    /// Makes the next record reservation fail with capacity overflow.
+    pub(super) static FAIL_RECORD_RESERVATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Returns `usize::MAX` for the selected field reservation and otherwise preserves its length.
+pub(super) fn field_reservation_capacity(len: usize) -> usize {
+    match FAIL_FIELD_RESERVATION.get() {
+        Some(0) => {
+            FAIL_FIELD_RESERVATION.set(None);
+            usize::MAX
+        }
+        Some(remaining) => {
+            FAIL_FIELD_RESERVATION.set(Some(remaining - 1));
+            len
+        }
+        None => len,
+    }
 }
 
 /// Constructs a well-framed block with independent body fields for refusal tests.
@@ -58,6 +76,8 @@ pub(super) fn fetch<'a>(
                 match (bytes[20], bytes[21]) {
                     (_, 1..) => 694,
                     (0x1a, 0) => 1_158,
+                    (0x1d, 0) => 68_038,
+                    (0xaf, 0) => 70_342,
                     _ => 4_374,
                 }
             );
@@ -71,4 +91,28 @@ pub(super) fn put(parts: &mut Parts, bytes: Vec<u8>) -> GrainId {
     let id = GrainId::of(&bytes);
     parts.insert(id, bytes);
     id
+}
+
+/// Frames ordered leaf rows without validating their bytes or order.
+pub(super) fn ordered_leaf(
+    selector: u8,
+    rows: impl IntoIterator<Item = impl AsRef<[u8]>>,
+) -> Vec<u8> {
+    let mut fields = Vec::new();
+    let mut count = 0;
+    for row in rows {
+        write_bytes(row.as_ref(), &mut |field| fields.extend_from_slice(field));
+        count += 1;
+    }
+    let mut bytes = block(0, count, count, &fields);
+    bytes[20] = selector;
+    bytes
+}
+
+/// Stores emitted blocks after checking their supplied IDs.
+pub(super) fn sink(parts: &mut Parts) -> impl FnMut(GrainId, &[u8]) -> Result<(), io::Error> {
+    |id, bytes| {
+        assert_eq!(id, put(parts, bytes.to_vec()));
+        Ok(())
+    }
 }
