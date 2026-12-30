@@ -73,6 +73,8 @@ use crate::hash::{GRAIN_ID_BINARY_LEN, GrainId};
 use crate::sheaf::{push_optional_id, push_timestamp, take_id, take_optional_id, take_timestamp};
 
 mod control_route;
+mod receipt_setup;
+
 mod volume_gate;
 
 pub use crate::sheaf::Timestamp;
@@ -80,9 +82,15 @@ pub use control_route::{
     CheckedControlLayout, ClosingForm, ControlList, ControlRoute, ControlRouteConfig,
     ControlRouteError, CopyLane, NumberedScope, RootLocation, RootLocator, RootProtocol,
 };
+pub use receipt_setup::{ReceiptMode, ReceiptPlace, ReceiptRound, ReceiptSetup};
 pub use volume_gate::{
     CheckedVolumeRoute, VolumeKind, VolumePolicy, VolumeRoute, VolumeRouteError, check_volume_route,
 };
+
+/// Builds a decode error with a static reason.
+const fn invalid(what: &'static str) -> DecodeError {
+    DecodeError::Invalid { what }
+}
 
 /// Max volume-name length: the DNS-1123 label limit.
 pub const VOLUME_NAME_MAX: usize = 63;

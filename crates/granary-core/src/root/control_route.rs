@@ -10,6 +10,8 @@ use crate::hash::{GRAIN_ID_BINARY_LEN, GrainId};
 use crate::lists::read::ListReadError;
 use crate::lists::{ListDecodeError, RecordValue};
 
+use super::invalid;
+
 const VALUE_BYTES: usize = 8 + 1 + GRAIN_ID_BINARY_LEN;
 const LOCATOR_BYTES: usize = 1 + 2 * VALUE_BYTES;
 const ROUTE_BYTES: usize = LOCATOR_BYTES + 6 * VALUE_BYTES;
@@ -316,11 +318,6 @@ fn valid_component(bytes: &[u8]) -> bool {
         && bytes
             .iter()
             .all(|&byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
-}
-
-/// Builds a decode error with a static reason.
-const fn invalid(what: &'static str) -> DecodeError {
-    DecodeError::Invalid { what }
 }
 
 /// Which of the two lists a slot or closing name belongs to.

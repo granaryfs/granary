@@ -26,7 +26,7 @@ impl AuthorityKey {
     ///
     /// # Errors
     /// Refuses a truncated declaration or an unsupported signature algorithm.
-    fn take(cursor: &mut Cursor<'_>) -> Result<Self, DecodeError> {
+    pub(crate) fn take(cursor: &mut Cursor<'_>) -> Result<Self, DecodeError> {
         let principal = PrincipalId::from_bytes(cursor.array()?);
         if cursor.u8()? != ED25519 {
             return Err(DecodeError::Invalid {
@@ -40,6 +40,14 @@ impl AuthorityKey {
             key_id,
             public,
         })
+    }
+
+    /// Appends an algorithm-tagged key declaration to a containing field.
+    pub(crate) fn write(&self, bytes: &mut Vec<u8>) {
+        bytes.extend_from_slice(self.principal.as_bytes());
+        bytes.push(ED25519);
+        bytes.extend_from_slice(&self.key_id);
+        bytes.extend_from_slice(&self.public);
     }
 }
 
