@@ -21,7 +21,7 @@ fn support_export_dispatch_uses_its_own_usage() {
     );
     err.clear();
     let (code, diagnostic) =
-        command_line_code(&[std::ffi::OsString::from("--help")], &mut out, &mut err);
+        command_line_code(&[std::ffi::OsString::from("unknown")], &mut out, &mut err);
     assert_eq!(
         (
             code,

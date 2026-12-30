@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
+use std::ffi::OsString;
 use std::future::{pending, poll_fn};
 use std::net::Ipv4Addr;
 use std::path::Path;
@@ -15,6 +16,7 @@ use granary_server::config::shield::{
     self, ENV_SHIELD, ENV_SHIELD_CEILING_BYTES, ENV_SHIELD_EXPECT_ROOT, ENV_SHIELD_MAX_WORK,
     ENV_SHIELD_PUBLISHER_KEYS, ENV_SHIELD_SEQ, ENV_SHIELD_VOLUME,
 };
+use granary_server::{COMMAND_LINE_USAGE, EXIT_IO_FAILED, EXIT_USAGE, EXIT_VERB_DONE};
 use granary_store::shield::{ShieldConfig, ShieldMode, ShieldedStore};
 use http_body_util::{BodyExt as _, Full};
 use hyper::body::Bytes;
@@ -23,8 +25,8 @@ use hyper_util::rt::TokioIo;
 use object_store::memory::InMemory;
 
 use super::{
-    BASE, GrainService, GranaryStore, OsSecureRandom, Standalone, run_unless_shutdown,
-    standalone_write_policy, wire_snapshot_env,
+    BASE, GrainService, GranaryStore, OsSecureRandom, Standalone, command_line_code,
+    run_unless_shutdown, standalone_write_policy, wire_snapshot_env,
 };
 use crate::shield_test_release as release;
 use output::CommandExt as _;
@@ -42,6 +44,99 @@ mod wire_snapshot;
 
 const READINESS: &str = "\"message\":\"listening\"";
 pub(super) const BOUND_ADDR: (Ipv4Addr, u16) = (Ipv4Addr::LOCALHOST, 9000);
+
+#[test]
+fn version_words_write_the_package_version() {
+    for word in ["--version", "-V", "version"] {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let result = command_line_code(&[OsString::from(word)], &mut out, &mut err);
+        assert_eq!(result, (EXIT_VERB_DONE, None), "{word}");
+        assert_eq!(
+            out,
+            concat!("granary-server ", env!("CARGO_PKG_VERSION"), "\n").as_bytes(),
+            "{word}"
+        );
+        assert!(err.is_empty(), "{word}: {err:?}");
+    }
+}
+
+#[test]
+fn help_words_write_the_full_usage() {
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let result = command_line_code(&[OsString::from("unknown")], &mut out, &mut err);
+    assert_eq!(result, (EXIT_USAGE, None));
+    assert!(out.is_empty());
+    let refusal = String::from_utf8(err).unwrap();
+    let (message, usage) = refusal.split_once('\n').unwrap();
+    assert!(
+        message.starts_with("unknown command `unknown`"),
+        "{message}"
+    );
+    assert!(usage.starts_with("usage: granary-server\n"), "{usage}");
+
+    for word in ["--help", "-h"] {
+        let mut err = Vec::new();
+        let result = command_line_code(&[OsString::from(word)], &mut out, &mut err);
+        assert_eq!(result, (EXIT_VERB_DONE, None), "{word}");
+        assert_eq!(out, usage.as_bytes(), "{word}");
+        assert!(err.is_empty(), "{word}: {err:?}");
+        out.clear();
+    }
+    assert!(usage.contains("       granary-server --help\n"), "{usage}");
+    assert!(
+        usage.contains("       granary-server --version\n"),
+        "{usage}"
+    );
+}
+
+#[test]
+fn information_words_refuse_an_extra_argument() {
+    for word in ["--version", "-V", "version", "--help", "-h"] {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let args = [word, "extra"].map(OsString::from);
+        let result = command_line_code(&args, &mut out, &mut err);
+        assert_eq!(result, (EXIT_USAGE, None), "{word}");
+        assert!(out.is_empty(), "{word}: {out:?}");
+        let refusal = String::from_utf8(err).unwrap();
+        let (message, usage) = refusal.split_once('\n').unwrap();
+        assert_eq!(
+            message,
+            format!("{word} takes no arguments, so run granary-server {word}")
+        );
+        assert_eq!(usage, COMMAND_LINE_USAGE);
+    }
+}
+
+#[test]
+fn information_accepts_a_closed_stdout_pipe() {
+    let (reader, mut out) = std::io::pipe().unwrap();
+    drop(reader);
+    let mut err = Vec::new();
+    let result = command_line_code(&[OsString::from("--help")], &mut out, &mut err);
+    assert_eq!(result, (EXIT_VERB_DONE, None));
+    assert!(err.is_empty(), "{err:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn information_reports_a_stdout_write_error() {
+    let read_only = || std::fs::File::open("/dev/null").unwrap();
+    // The first fails while writing, the buffered second one only on flush.
+    let outputs: [(&str, Box<dyn std::io::Write>); 2] = [
+        ("write", Box::new(read_only())),
+        ("flush", Box::new(std::io::BufWriter::new(read_only()))),
+    ];
+    for (failure, mut out) in outputs {
+        let mut err = Vec::new();
+        let result = command_line_code(&[OsString::from("--version")], &mut out, &mut err);
+        assert_eq!(result, (EXIT_IO_FAILED, None), "{failure}");
+        let message = String::from_utf8(err).unwrap();
+        assert!(
+            message.starts_with("granary-server: cannot write stdout: "),
+            "{failure}: {message}"
+        );
+    }
+}
 
 #[tokio::test]
 async fn startup_work_without_a_thread_is_an_error() {

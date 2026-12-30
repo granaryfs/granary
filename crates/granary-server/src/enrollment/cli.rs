@@ -3,9 +3,8 @@
 
 //! The verbs' command line: `granary-server enrollment <verb> …`.
 //!
-//! The binary with no arguments serves; with a first argument it runs
-//! [`run_command_line`] and exits with its code. Arguments are parsed by
-//! hand: five verbs and five flags do not earn a parser dependency.
+//! The binary calls [`run_command_line`] for enrollment and for commands
+//! without a dedicated handler. Arguments are parsed by hand.
 //!
 //! The enrollment set's format is frozen v1.
 //! Mutating verbs publish the enrollment set; `list` writes nothing.
@@ -29,8 +28,8 @@ pub const EXIT_USAGE: i32 = 64;
 /// failure stopped it before the rename that publishes a change; nothing
 /// was written. `list` also exits with this when the set is unavailable.
 pub const EXIT_REFUSED: i32 = 65;
-/// An I/O failure (`EX_IOERR`) from the rename on: the change may or may
-/// not be visible; run `list` before retrying.
+/// An I/O failure (`EX_IOERR`) writing output or publishing a change.
+/// If enrollment publication reached rename, run `list` before retrying.
 pub const EXIT_IO_FAILED: i32 = 74;
 
 const _: () = {
@@ -42,9 +41,12 @@ const _: () = {
     assert!(EXIT_IO_FAILED == 74, "74 is EX_IOERR, by contract");
 };
 
-const USAGE: &str = "\
+/// The top-level server usage for help and command-line refusals.
+pub const USAGE: &str = "\
 usage: granary-server
            serve, configured by the environment
+       granary-server --help
+       granary-server --version
        granary-server demo
        granary-server enrollment mint --tenant T --credential C --dir D
        granary-server enrollment attach --principal P --credential C --dir D

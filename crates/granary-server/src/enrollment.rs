@@ -44,6 +44,7 @@ use granary_core::enrollment::{ENCODED_MAX, EnrollmentSet, SetDecodeError, decod
 
 use crate::protected_dir::{DirOps, FileRuleBroken, Stat, is_link_refusal, judge_file};
 
+pub use cli::USAGE as COMMAND_LINE_USAGE;
 pub use cli::{EXIT_IO_FAILED, EXIT_REFUSED, EXIT_USAGE, EXIT_VERB_DONE, run_command_line};
 pub use reader::{
     EnrollmentReader, EnrollmentSnapshot, LOOKUP_DEADLINE, Lookup, ReaderStartError,

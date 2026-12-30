@@ -104,8 +104,8 @@
 //! of the enrollment set ([`EnrollmentReader`], whose lookup answers
 //! enrolled, absent or unavailable), the local verbs that write the set
 //! ([`mint`], [`attach`], [`revoke`], [`retire`], [`list`]) and their
-//! command line ([`run_command_line`], which the binary runs when it is
-//! given arguments). The protected-directory rule they share is exported
+//! command line ([`run_command_line`], which the binary also runs for
+//! arguments that no other command takes). The protected-directory rule they share is exported
 //! only as its errors and its one filesystem-type table
 //! ([`filesystem_type_verdict`]), which other state directories reuse.
 //!
@@ -229,10 +229,10 @@ pub use diagnostics::{
     host_subscriber,
 };
 pub use enrollment::{
-    CredentialError, EXIT_IO_FAILED, EXIT_REFUSED, EXIT_USAGE, EXIT_VERB_DONE, EnrollmentReader,
-    EnrollmentSnapshot, LOOKUP_DEADLINE, ListReport, Lookup, ReaderStartError, SnapshotCounters,
-    SnapshotState, UnavailableReason, VerbError, VerbOptions, VerbRefusal, attach, list, mint,
-    resolve_credential, retire, revoke, run_command_line,
+    COMMAND_LINE_USAGE, CredentialError, EXIT_IO_FAILED, EXIT_REFUSED, EXIT_USAGE, EXIT_VERB_DONE,
+    EnrollmentReader, EnrollmentSnapshot, LOOKUP_DEADLINE, ListReport, Lookup, ReaderStartError,
+    SnapshotCounters, SnapshotState, UnavailableReason, VerbError, VerbOptions, VerbRefusal,
+    attach, list, mint, resolve_credential, retire, revoke, run_command_line,
 };
 pub use handlers::dispatch;
 pub use host::boot_id::{BootIdError, Malformed, host_boot_id, parse_boot_id};

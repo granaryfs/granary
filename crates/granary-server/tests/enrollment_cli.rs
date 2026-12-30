@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! The shipped binary's command line: no arguments serves and requires
-//! configuration, an unknown argument is a usage exit, and enrollment verbs
-//! round-trip through the process.
+//! configuration, help and version answer without configuration, an unknown
+//! argument is a usage exit, and enrollment verbs round-trip through the process.
 //!
 //! Every verb passes `--accept-unsupported-filesystem`: macOS, where this
 //! runs first, has no filesystem type table, and the type check is the
@@ -23,6 +23,7 @@ use output::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use granary_server::config::authority::ENV_AUTHORITY;
 use granary_server::{EXIT_REFUSED, EXIT_STARTUP_FAILED, EXIT_USAGE, EXIT_VERB_DONE};
 
 /// A fresh enrollment directory, mode 0o700, under the canonical temporary
@@ -111,10 +112,36 @@ fn no_arguments_still_serves_and_refuses_without_its_configuration() {
 }
 
 #[test]
+fn help_and_version_answer_with_invalid_configuration() {
+    let run_with_invalid_configuration = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_granary-server"))
+            .env_clear()
+            .env(ENV_AUTHORITY, "invalid")
+            .args(args)
+            .guarded_output()
+            .unwrap()
+    };
+    let serving = run_with_invalid_configuration(&[]);
+    assert_exit(&serving, EXIT_STARTUP_FAILED);
+    assert!(text(&serving.stderr).contains(ENV_AUTHORITY));
+
+    let version = run_with_invalid_configuration(&["--version"]);
+    let help = run_with_invalid_configuration(&["--help"]);
+    assert_exit(&version, EXIT_VERB_DONE);
+    assert_eq!(
+        version.stdout,
+        concat!("granary-server ", env!("CARGO_PKG_VERSION"), "\n").as_bytes()
+    );
+    assert!(version.stderr.is_empty());
+    assert_exit(&help, EXIT_VERB_DONE);
+    assert!(help.stdout.starts_with(b"usage: granary-server\n"));
+    assert!(help.stderr.is_empty());
+}
+
+#[test]
 fn an_unknown_first_argument_is_a_usage_exit() {
     for args in [
         vec!["serve"],
-        vec!["--help"],
         vec!["enrollment"],
         vec!["enrollment", "nope"],
     ] {
