@@ -1174,6 +1174,41 @@ impl fmt::Display for LogOp {
     }
 }
 
+/// How a simulated store read answer was damaged before delivery while stored state stayed intact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnswerDamage {
+    /// A byte-returning read delivered only a proper prefix of the bytes that the
+    /// undamaged answer holds.
+    Partial {
+        /// Number of bytes delivered to the caller.
+        len: usize,
+    },
+    /// A byte-returning read delivered bytes with one byte flipped.
+    Corrupt {
+        /// Digest of the damaged bytes delivered to the caller.
+        addr: Address,
+    },
+    /// A `get_named` read delivered an earlier stored version instead of the current one.
+    Stale {
+        /// How many versions behind current the delivered copy was.
+        versions_back: u32,
+    },
+    /// A read reported an existing object as absent.
+    Missing,
+}
+
+impl fmt::Display for AnswerDamage {
+    /// Render the damage kind and parameter in the artifact's fixed vocabulary.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Partial { len } => write!(f, "partial:len={len}"),
+            Self::Corrupt { addr } => write!(f, "corrupt:addr={addr}"),
+            Self::Stale { versions_back } => write!(f, "stale:versions-back={versions_back}"),
+            Self::Missing => f.write_str("missing"),
+        }
+    }
+}
+
 /// The outcome recorded for a trace entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
@@ -1185,6 +1220,8 @@ pub enum Outcome {
     Unchanged,
     /// A read that succeeded and found nothing.
     Absent,
+    /// A read delivered a damaged answer while stored state stayed intact.
+    Damaged(AnswerDamage),
     /// Failed, from the fixed vocabulary.
     Failed(TraceError),
     /// This entry records no answer.
@@ -1198,6 +1235,7 @@ impl fmt::Display for Outcome {
             Self::Novel => f.write_str("novel"),
             Self::Unchanged => f.write_str("unchanged"),
             Self::Absent => f.write_str("absent"),
+            Self::Damaged(damage) => write!(f, "damaged({damage})"),
             Self::Failed(err) => write!(f, "failed({err})"),
             Self::NoAnswer => f.write_str("no-answer"),
         }

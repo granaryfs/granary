@@ -16,9 +16,11 @@
 //! the parent file while it keeps its path and declares
 //! `#[cfg(test)] mod tests;` — the sibling-directory form.
 
+#![cfg(test)]
+
 use super::*;
 use crate::sched::{Scheduler, Task};
-use crate::trace::Entry;
+use crate::trace::{AnswerDamage, Entry};
 // The fixture is HOISTED into the lib rather than kept private here:
 // the scenarios and the scenario-runner binary drive the same tree,
 // key, identity, clock and driver these tests do, and a second copy
@@ -2204,4 +2206,813 @@ fn delivery_lost_replace_answer_keeps_commit() {
     assert!(matches!(readback.op, Op::GetNamed { .. }));
     assert_eq!(readback.node, 1);
     assert!(writer.unfired_faults().is_empty());
+}
+
+/// Lists the scheduled faults of `(op, occurrence, effect)` triples in order.
+fn fault_list(items: &[(StoreOp, u32, StoreFault)]) -> Vec<Fault> {
+    items
+        .iter()
+        .map(|&(op, occurrence, effect)| Fault::On {
+            op,
+            occurrence,
+            effect,
+        })
+        .collect()
+}
+
+/// Build a [`Faults`] schedule from `(op, occurrence, effect)` triples.
+fn faults_on(items: &[(StoreOp, u32, StoreFault)]) -> Faults {
+    fault_list(items)
+        .into_iter()
+        .fold(Faults::none(), Faults::with)
+}
+
+/// Create the object `name` on `store` and return its initial revision.
+#[track_caller]
+fn create_named_ok(store: &SimStore, name: &str, bytes: &[u8]) -> NamedRevision {
+    let NamedCreate::Created(rev) = pends_once(store.create_named(name, bytes.to_vec())).unwrap()
+    else {
+        panic!("expected named create");
+    };
+    rev
+}
+
+/// Collect `(effect, outcome)` of the store calls of `node`, without releases of held requests.
+fn node_outcomes(sim: &Sim, node: u32) -> Vec<(Option<StoreEffect>, Outcome)> {
+    crate::scenario::store_ops(&sim.trace(), node)
+        .into_iter()
+        .map(|e| (e.effect, e.outcome))
+        .collect()
+}
+
+/// Partial and corrupt replies damage only delivered bytes (including non-zero bin range offsets) while keeping stored state intact.
+#[test]
+fn damage_partial_and_corrupt_replies_preserve_store() {
+    use StoreFault::{CorruptAnswer as Corrupt, PartialAnswer as Partial};
+    use StoreOp::{GetBinRange, GetMeta, GetNamed};
+
+    let sim = Sim::new();
+    let (payload, meta_bytes) = (b"0123456789".to_vec(), b"metadata-body".to_vec());
+    let meta_id = GrainId::of(&meta_bytes);
+    let (bin_digest, bin_bytes) = a_bin();
+    let writer = sim.node(0, Faults::none());
+    let rev = create_named_ok(&writer, NAMED, &payload);
+    assert_eq!(
+        pends_once(writer.put_meta(VOL, &meta_id, meta_bytes.clone())),
+        Ok(true)
+    );
+    assert_eq!(pends_once(writer.put_bin(&bin_digest, bin_bytes)), Ok(true));
+
+    let unfired_overhang = Fault::On {
+        op: GetBinRange,
+        occurrence: 3,
+        effect: Partial { len: 2 },
+    };
+    let reader = sim.node(
+        1,
+        faults_on(&[
+            (GetNamed, 0, Partial { len: 4 }),
+            (GetNamed, 1, Partial { len: 0 }),
+            (GetNamed, 2, Corrupt { offset: 0 }),
+            (GetNamed, 3, Corrupt { offset: 9 }),
+            (GetMeta, 0, Partial { len: 5 }),
+            (GetMeta, 1, Corrupt { offset: 1 }),
+            (GetBinRange, 0, Partial { len: 3 }),
+            (GetBinRange, 1, Partial { len: 0 }),
+            (GetBinRange, 2, Partial { len: 1 }),
+            (GetBinRange, 3, Partial { len: 2 }),
+            (GetBinRange, 4, Corrupt { offset: 2 }),
+        ]),
+    );
+
+    let (mut bad_n0, mut bad_n9, mut bad_meta) =
+        (payload.clone(), payload.clone(), meta_bytes.clone());
+    bad_n0[0] ^= 0xff;
+    bad_n9[9] ^= 0xff;
+    bad_meta[1] ^= 0xff;
+    let bad_bin = vec![10, 11, 0x0c ^ 0xff, 13];
+
+    let get_named = || pends_once(reader.get_named(NAMED));
+    let get_meta = || pends_once(reader.get_meta(VOL, &meta_id));
+    let get_range = |off, len| pends_once(reader.get_bin_range(&bin_digest, off, len));
+
+    assert_eq!(get_named(), Ok(Some((b"0123".to_vec(), rev))));
+    assert_eq!(get_named(), Ok(Some((Vec::new(), rev))));
+    assert_eq!(get_named(), Ok(Some((bad_n0.clone(), rev))));
+    assert_eq!(get_named(), Ok(Some((bad_n9.clone(), rev))));
+    assert_eq!(get_meta(), Ok(b"metad".to_vec()));
+    assert_eq!(get_meta(), Ok(bad_meta.clone()));
+    // Partial range replies truncate the requested range at offset > 0, not offset 0.
+    assert_eq!(get_range(10, 6), Ok(vec![10, 11, 12]));
+    assert_eq!(get_range(10, 6), Ok(Vec::new()));
+    // Overhang at bin end yields 2 bytes (`98..100`): len 1 fires, len 2 stays unfired.
+    assert_eq!(get_range(98, 10), Ok(vec![98]));
+    assert_eq!(get_range(98, 10), Ok(vec![98, 99]));
+    assert_eq!(get_range(10, 4), Ok(bad_bin.clone()));
+    assert_eq!(reader.unfired_faults(), [unfired_overhang]);
+
+    let oracle = sim.oracle();
+    assert_eq!(
+        pends_once(oracle.get_named(NAMED)),
+        Ok(Some((payload, rev)))
+    );
+    assert_eq!(pends_once(oracle.get_meta(VOL, &meta_id)), Ok(meta_bytes));
+    assert_eq!(
+        pends_once(oracle.get_bin_range(&bin_digest, 10, 6)),
+        Ok(vec![10, 11, 12, 13, 14, 15])
+    );
+
+    let rd = |o| (Some(StoreEffect::Read), o);
+    let partial = |len| rd(Outcome::Damaged(AnswerDamage::Partial { len }));
+    let corrupt = |b: &[u8]| {
+        rd(Outcome::Damaged(AnswerDamage::Corrupt {
+            addr: Address::of(b),
+        }))
+    };
+    assert_eq!(
+        node_outcomes(&sim, 1),
+        [
+            partial(4),
+            partial(0),
+            corrupt(&bad_n0),
+            corrupt(&bad_n9),
+            partial(5),
+            corrupt(&bad_meta),
+            partial(3),
+            partial(0),
+            partial(1),
+            rd(Outcome::Ok),
+            corrupt(&bad_bin),
+        ]
+    );
+}
+
+/// `resolve_head` returns an error when `get_meta` or `get_bin_range` delivers a partial, corrupt, or missing reply, while the oracle still resolves.
+#[test]
+fn damage_meta_and_bin_refused_by_resolve_head() {
+    for op in [StoreOp::GetMeta, StoreOp::GetBinRange] {
+        for effect in [
+            StoreFault::PartialAnswer { len: 1 },
+            StoreFault::CorruptAnswer { offset: 0 },
+            StoreFault::MissingAnswer,
+        ] {
+            let sim = Sim::new();
+            let manifest = seed_tree(&sim, ONE);
+            assert!(
+                publish_on(&sim, 0, Faults::none(), manifest, Policy::default())
+                    .outcome
+                    .is_ok()
+            );
+            let reader = sim.node(1, faults_on(&[(op, 0, effect)]));
+            let (resolved, unfired) = run(
+                crate::scenario::DRIVER_SEED,
+                Box::pin(async move {
+                    let ctx = oracle_head_context();
+                    let mut sink = |_: GrainId, _: &[u8]| Ok(());
+                    let res = resolve_head(
+                        &reader,
+                        VOL,
+                        &ctx,
+                        None,
+                        ResolveTarget::WholeTree,
+                        &mut sink,
+                    )
+                    .await;
+                    (res, reader.unfired_faults())
+                }),
+            );
+            assert!(resolved.is_err(), "{effect:?} on {op:?} must fail resolve");
+            assert!(unfired.is_empty(), "{effect:?} on {op:?} must have fired");
+            assert!(resolve(&sim).is_ok(), "oracle must still resolve");
+        }
+    }
+}
+
+/// Named history records equal-bytes replacements and ignores refused or repeated-and-refused writes, including delayed and lost-answer writes.
+#[test]
+fn damage_stale_named_history_tracks_real_replacements() {
+    use StoreFault::{DelayRequest, LoseAnswer, RepeatRequest, StaleAnswer as Stale};
+    use StoreOp::{GetNamed, ReplaceNamed};
+
+    let sim = Sim::new();
+    let writer = sim.node(
+        0,
+        faults_on(&[
+            (ReplaceNamed, 3, DelayRequest { release_after: 0 }),
+            (ReplaceNamed, 4, RepeatRequest { release_after: 0 }),
+            (ReplaceNamed, 5, LoseAnswer),
+        ]),
+    );
+    let reader = sim.node(
+        1,
+        faults_on(&[
+            (GetNamed, 0, Stale { versions_back: 1 }),
+            (GetNamed, 1, Stale { versions_back: 2 }),
+            (GetNamed, 2, Stale { versions_back: 1 }),
+            (GetNamed, 3, Stale { versions_back: 1 }),
+            (GetNamed, 4, Stale { versions_back: 1 }),
+            (GetNamed, 5, Stale { versions_back: 1 }),
+        ]),
+    );
+    let read = || pends_once(reader.get_named(NAMED));
+    let replace = |rev, b: &[u8]| pends_once(writer.replace_named(NAMED, rev, b.to_vec()));
+
+    let rev1 = create_named_ok(&writer, NAMED, b"v1");
+    let rev2 = replace(rev1, b"v2").unwrap();
+    let rev3 = replace(rev2, b"v2").unwrap(); // equal bytes, new revision
+    assert_ne!(rev2, rev3);
+
+    // Equal-bytes replace records (v2, rev2) one step back and (v1, rev1) two steps back.
+    assert_eq!(read(), Ok(Some((b"v2".to_vec(), rev2))));
+    assert_eq!(read(), Ok(Some((b"v1".to_vec(), rev1))));
+
+    // Refused replace does not enter history.
+    assert_eq!(replace(rev1, b"refused"), Err(RootStoreError::Precondition));
+    assert_eq!(read(), Ok(Some((b"v2".to_vec(), rev2))));
+
+    // Delayed replace lands on reader's next op, pushing (v2, rev3).
+    assert_eq!(replace(rev3, b"v3"), Err(injected()));
+    assert_eq!(
+        pends_once(sim.oracle().get_named(NAMED)),
+        Ok(Some((b"v2".to_vec(), rev3)))
+    );
+    assert_eq!(read(), Ok(Some((b"v2".to_vec(), rev3))));
+    let (v3, rev4) = pends_once(sim.oracle().get_named(NAMED)).unwrap().unwrap();
+    assert_eq!((v3.as_slice(), rev4 != rev3), (b"v3".as_slice(), true));
+
+    // Repeated replace commits v4 once; released copy fails precondition without duplicating history.
+    let rev5 = replace(rev4, b"v4").unwrap();
+    assert_eq!(read(), Ok(Some((b"v3".to_vec(), rev4))));
+
+    // Lost-answer replace commits v5 and pushes (v4, rev5).
+    assert_eq!(replace(rev5, b"v5"), Err(injected()));
+    assert_eq!(read(), Ok(Some((b"v4".to_vec(), rev5))));
+    let (v5, rev6) = read().unwrap().unwrap();
+    assert_eq!((v5.as_slice(), rev6 != rev5), (b"v5".as_slice(), true));
+    assert_eq!(
+        pends_once(reader.replace_named(NAMED, rev5, b"stale".to_vec())),
+        Err(RootStoreError::Precondition)
+    );
+    assert!(writer.unfired_faults().is_empty());
+    assert!(reader.unfired_faults().is_empty());
+
+    let stale = |n| {
+        (
+            Some(StoreEffect::Read),
+            Outcome::Damaged(AnswerDamage::Stale { versions_back: n }),
+        )
+    };
+    assert_eq!(
+        node_outcomes(&sim, 1),
+        [
+            stale(1),
+            stale(2),
+            stale(1),
+            stale(1),
+            stale(1),
+            stale(1),
+            (Some(StoreEffect::Read), Outcome::Ok),
+            (
+                Some(StoreEffect::Refused(TraceError::Precondition)),
+                Outcome::Failed(TraceError::Precondition)
+            ),
+        ]
+    );
+}
+
+/// Interleaved replacements of two names keep a history for each name.
+#[test]
+fn damage_stale_history_belongs_to_one_name() {
+    let stale = |occurrence, versions_back| {
+        (
+            StoreOp::GetNamed,
+            occurrence,
+            StoreFault::StaleAnswer { versions_back },
+        )
+    };
+    let sim = Sim::new();
+    let writer = sim.node(0, Faults::none());
+    let names = ["control/first", "control/second"];
+    let mut versions = [Vec::new(), Vec::new()];
+    for round in 0u8..3 {
+        for (which, name) in names.into_iter().enumerate() {
+            let bytes = vec![u8::try_from(which).unwrap(), round];
+            let revision = match versions[which].last() {
+                None => create_named_ok(&writer, name, &bytes),
+                Some(&(_, current)) => {
+                    pends_once(writer.replace_named(name, current, bytes.clone())).unwrap()
+                }
+            };
+            versions[which].push((bytes, revision));
+        }
+    }
+    let reader = sim.node(
+        1,
+        faults_on(&[stale(0, 1), stale(1, 1), stale(2, 2), stale(3, 2)]),
+    );
+    for back in 1..=2 {
+        for (which, name) in names.into_iter().enumerate() {
+            assert_eq!(
+                pends_once(reader.get_named(name)),
+                Ok(Some(versions[which][2 - back].clone())),
+                "{name}, {back} back",
+            );
+        }
+    }
+    assert!(reader.unfired_faults().is_empty());
+}
+
+/// Past the last number that a plan can name, a fault for one index or occurrence
+/// never applies again, and a standing refusal goes on.
+#[test]
+fn counts_past_the_plan_repeat_no_single_fault() {
+    let sim = Sim::new();
+    let revision = create_named_ok(&sim.node(0, Faults::none()), NAMED, b"v1");
+    let damage = [
+        (StoreOp::GetNamed, 0, StoreFault::MissingAnswer),
+        (StoreOp::GetNamed, u32::MAX, StoreFault::MissingAnswer),
+    ];
+    let reader = sim.node(
+        1,
+        faults_on(&damage)
+            .with(Fault::Fail(0))
+            .with(Fault::Fail(u32::MAX)),
+    );
+    assert_eq!(pends_once(reader.get_root(VOL, 1)), Err(injected()));
+    {
+        let mut cancelled = pin!(reader.get_named(NAMED));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(cancelled.as_mut().poll(&mut cx).is_pending());
+    }
+    assert_eq!(reader.store_ops(), 2);
+    assert_eq!(
+        lock(&reader.progress).occurrences.get(&StoreOp::GetNamed),
+        Some(&1)
+    );
+
+    // Cancelled reads would raise both counts to here without a trace entry.
+    let limit = u64::from(u32::MAX);
+    let advance = |store: &SimStore, index, occurrence| {
+        store.ops.store(index, Ordering::Relaxed);
+        lock(&store.progress)
+            .occurrences
+            .insert(StoreOp::GetNamed, occurrence);
+    };
+    advance(&reader, limit, limit - 1);
+    let present = Ok(Some((b"v1".to_vec(), revision)));
+    for expected in [Err(injected()), Ok(None), present.clone(), present] {
+        assert_eq!(pends_once(reader.get_named(NAMED)), expected);
+    }
+    assert_eq!(reader.unfired_faults(), fault_list(&damage[..1]));
+    assert_eq!(reader.store_ops(), u32::MAX);
+
+    let failing = sim.node(2, Faults::just(Fault::FailFrom(5)));
+    advance(&failing, limit + 1, limit + 1);
+    assert_eq!(pends_once(failing.get_named(NAMED)), Err(injected()));
+}
+
+/// A global index comes before a named occurrence, and that before a standing refusal.
+#[test]
+fn competing_faults_apply_in_the_documented_order() {
+    let sim = Sim::new();
+    create_named_ok(&sim.node(0, Faults::none()), NAMED, b"v1");
+    let damage = [
+        (StoreOp::GetNamed, 0, StoreFault::MissingAnswer),
+        (StoreOp::GetNamed, 1, StoreFault::MissingAnswer),
+    ];
+    let standing = Fault::FailFrom(0);
+    let reader = sim.node(1, faults_on(&damage).with(Fault::Fail(0)).with(standing));
+    let planned = fault_list(&damage);
+    for (expected, unfired) in [
+        (Err(injected()), vec![planned[0], planned[1], standing]),
+        (Ok(None), vec![planned[0], standing]),
+        (Err(injected()), vec![planned[0]]),
+    ] {
+        assert_eq!(pends_once(reader.get_named(NAMED)), expected);
+        assert_eq!(reader.unfired_faults(), unfired);
+    }
+}
+
+/// A lost answer never hides that the store refused the operation.
+#[test]
+fn a_refused_operation_keeps_its_error_under_a_planned_lost_answer() {
+    let sim = Sim::new();
+    let lost = [
+        (StoreOp::GetMeta, 0, StoreFault::LoseAnswer),
+        (StoreOp::ReplaceNamed, 0, StoreFault::LoseAnswer),
+    ];
+    let node = sim.node(0, faults_on(&lost));
+    let old = create_named_ok(&node, NAMED, b"v1");
+    let other = sim.node(1, Faults::none());
+    pends_once(other.replace_named(NAMED, old, b"v2".to_vec())).unwrap();
+    assert_eq!(
+        pends_once(node.replace_named(NAMED, old, b"v3".to_vec())),
+        Err(RootStoreError::Precondition)
+    );
+    assert_eq!(
+        pends_once(node.get_meta(VOL, &GrainId::of(b"absent"))),
+        Err(RootStoreError::NotFound)
+    );
+    let outcomes = node_outcomes(&sim, 0);
+    assert_eq!(outcomes[1].1, Outcome::Failed(TraceError::Precondition));
+    assert_eq!(outcomes[2].1, Outcome::Failed(TraceError::NotFound));
+    assert_eq!(node.unfired_faults(), fault_list(&lost));
+}
+
+/// `MissingAnswer` hides present `get_named`, `get_meta`, and `get_bin_range` objects on scheduled occurrences without altering stored state.
+#[test]
+fn damage_missing_hides_present_objects_and_preserves_store() {
+    use StoreFault::MissingAnswer as Missing;
+    use StoreOp::{GetBinRange, GetMeta, GetNamed};
+
+    let sim = Sim::new();
+    let writer = sim.node(0, Faults::none());
+    let (named_bytes, meta_bytes) = (b"present-object".to_vec(), b"present-meta".to_vec());
+    let meta_id = GrainId::of(&meta_bytes);
+    let (bin_digest, bin_bytes) = a_bin();
+    let rev = create_named_ok(&writer, NAMED, &named_bytes);
+    assert_eq!(
+        pends_once(writer.put_meta(VOL, &meta_id, meta_bytes.clone())),
+        Ok(true)
+    );
+    assert_eq!(pends_once(writer.put_bin(&bin_digest, bin_bytes)), Ok(true));
+
+    let reader = sim.node(
+        1,
+        faults_on(&[
+            (GetNamed, 0, Missing),
+            (GetNamed, 2, Missing),
+            (GetMeta, 0, Missing),
+            (GetBinRange, 0, Missing),
+        ]),
+    );
+    let get_named = || pends_once(reader.get_named(NAMED));
+    let get_meta = || pends_once(reader.get_meta(VOL, &meta_id));
+    let get_range = || pends_once(reader.get_bin_range(&bin_digest, 0, 4));
+
+    assert_eq!(get_named(), Ok(None));
+    assert_eq!(
+        pends_once(reader.create_named(NAMED, b"takeover".to_vec())),
+        Err(RootStoreError::AlreadyExists)
+    );
+    assert_eq!(get_named(), Ok(Some((named_bytes.clone(), rev))));
+    assert_eq!(get_named(), Ok(None));
+    assert_eq!(get_named(), Ok(Some((named_bytes, rev))));
+    assert_eq!(get_meta(), Err(RootStoreError::NotFound));
+    assert_eq!(get_meta(), Ok(meta_bytes));
+    assert_eq!(get_range(), Err(RootStoreError::NotFound));
+    assert_eq!(get_range(), Ok(vec![0, 1, 2, 3]));
+    assert!(reader.unfired_faults().is_empty());
+
+    let miss = (
+        Some(StoreEffect::Read),
+        Outcome::Damaged(AnswerDamage::Missing),
+    );
+    let ok = (Some(StoreEffect::Read), Outcome::Ok);
+    let exists = (
+        Some(StoreEffect::Refused(TraceError::AlreadyExists)),
+        Outcome::Failed(TraceError::AlreadyExists),
+    );
+    assert_eq!(
+        node_outcomes(&sim, 1),
+        [miss, exists, ok, miss, ok, miss, ok, miss, ok]
+    );
+}
+
+/// `MissingAnswer` on already-absent or self-failing reads leaves the reply unchanged, traces clean outcomes in order, and stays unfired.
+#[test]
+fn damage_missing_on_absent_or_failing_reads_stays_clean() {
+    use StoreFault::MissingAnswer as Missing;
+    use StoreOp::{GetBinRange, GetMeta, GetNamed};
+
+    let sim = Sim::new();
+    let (present_bin, bin_bytes) = a_bin();
+    assert_eq!(
+        pends_once(sim.node(0, Faults::none()).put_bin(&present_bin, bin_bytes)),
+        Ok(true)
+    );
+
+    let items = [
+        (GetMeta, 0, Missing),
+        (GetBinRange, 0, Missing),
+        (GetBinRange, 1, Missing),
+        (GetBinRange, 2, Missing),
+        (GetNamed, 0, Missing),
+    ];
+    let reader = sim.node(1, faults_on(&items));
+    let absent_meta = GrainId::of(b"absent-meta");
+    let absent_bin = *GrainId::of(b"absent-bin").digest();
+
+    assert_eq!(pends_once(reader.get_named("control/absent")), Ok(None));
+    assert_eq!(
+        pends_once(reader.get_meta(VOL, &absent_meta)),
+        Err(RootStoreError::NotFound)
+    );
+    assert_eq!(
+        pends_once(reader.get_bin_range(&absent_bin, 0, 4)),
+        Err(RootStoreError::NotFound)
+    );
+    assert_eq!(
+        pends_once(reader.get_bin_range(&present_bin, u64::MAX, 1)),
+        Err(RootStoreError::RangeOverflow)
+    );
+    assert_eq!(
+        pends_once(reader.get_bin_range(&present_bin, 200, 4)),
+        Err(RootStoreError::Backend("invalid range".to_owned()))
+    );
+    assert_eq!(reader.unfired_faults(), fault_list(&items));
+
+    let err = |e| (Some(StoreEffect::Refused(e)), Outcome::Failed(e));
+    assert_eq!(
+        node_outcomes(&sim, 1),
+        [
+            (Some(StoreEffect::Read), Outcome::Absent),
+            err(TraceError::NotFound),
+            err(TraceError::NotFound),
+            err(TraceError::RangeOverflow),
+            err(TraceError::Backend),
+        ]
+    );
+}
+
+/// Held and repeated writes on a name compose with damaged reads of the same name in release-before-read order.
+#[test]
+fn damage_with_delayed_and_repeated_writes_on_same_name() {
+    use StoreFault::{CorruptAnswer as Corrupt, DelayRequest, RepeatRequest, StaleAnswer as Stale};
+    use StoreOp::{GetNamed, ReplaceNamed};
+
+    let sim = Sim::new();
+    let writer = sim.node(
+        0,
+        faults_on(&[
+            (ReplaceNamed, 0, DelayRequest { release_after: 0 }),
+            (ReplaceNamed, 1, RepeatRequest { release_after: 0 }),
+        ]),
+    );
+    let reader = sim.node(
+        1,
+        faults_on(&[
+            (GetNamed, 0, Stale { versions_back: 1 }),
+            (GetNamed, 1, Corrupt { offset: 0 }),
+        ]),
+    );
+
+    let rev1 = create_named_ok(&writer, NAMED, b"v1");
+    // Delayed replace is held until reader's stale read triggers its release.
+    assert_eq!(
+        pends_once(writer.replace_named(NAMED, rev1, b"v2".to_vec())),
+        Err(injected())
+    );
+    assert_eq!(
+        pends_once(reader.get_named(NAMED)),
+        Ok(Some((b"v1".to_vec(), rev1)))
+    );
+    let (v2, rev2) = pends_once(sim.oracle().get_named(NAMED)).unwrap().unwrap();
+    assert_eq!((v2.as_slice(), rev2 != rev1), (b"v2".as_slice(), true));
+
+    // Repeated replace commits v3; its released copy is refused before reader's corrupt read runs.
+    let rev3 = pends_once(writer.replace_named(NAMED, rev2, b"v3".to_vec())).unwrap();
+    let bad_v3 = vec![b'v' ^ 0xff, b'3'];
+    assert_eq!(
+        pends_once(reader.get_named(NAMED)),
+        Ok(Some((bad_v3.clone(), rev3)))
+    );
+    assert_eq!(
+        pends_once(sim.oracle().get_named(NAMED)),
+        Ok(Some((b"v3".to_vec(), rev3)))
+    );
+    assert!(writer.unfired_faults().is_empty());
+    assert!(reader.unfired_faults().is_empty());
+
+    let summary: Vec<_> = sim
+        .trace()
+        .entries()
+        .iter()
+        .map(|e| (e.node, e.release_of, e.effect, e.outcome))
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            (0, None, Some(StoreEffect::Created), Outcome::Ok),
+            (
+                0,
+                None,
+                Some(StoreEffect::None),
+                Outcome::Failed(TraceError::Deferred)
+            ),
+            (0, Some(1), Some(StoreEffect::Rewritten), Outcome::NoAnswer),
+            (
+                1,
+                None,
+                Some(StoreEffect::Read),
+                Outcome::Damaged(AnswerDamage::Stale { versions_back: 1 })
+            ),
+            (Sim::ORACLE_NODE, None, Some(StoreEffect::Read), Outcome::Ok),
+            (0, None, Some(StoreEffect::Rewritten), Outcome::Ok),
+            (
+                0,
+                Some(5),
+                Some(StoreEffect::Refused(TraceError::Precondition)),
+                Outcome::NoAnswer
+            ),
+            (
+                1,
+                None,
+                Some(StoreEffect::Read),
+                Outcome::Damaged(AnswerDamage::Corrupt {
+                    addr: Address::of(&bad_v3)
+                })
+            ),
+            (Sim::ORACLE_NODE, None, Some(StoreEffect::Read), Outcome::Ok),
+        ]
+    );
+}
+
+/// Every damage fault hits only the chosen occurrence (first, last, or unreached) on `get_named`.
+#[test]
+fn damage_hits_exact_occurrence() {
+    use StoreFault::{
+        CorruptAnswer as Corrupt, MissingAnswer as Missing, PartialAnswer as Partial,
+        StaleAnswer as Stale,
+    };
+    use StoreOp::GetNamed;
+
+    // Each fault, its trace outcome, and the bytes that it delivers.
+    let cases = [
+        (
+            Partial { len: 2 },
+            Some(b"v2".to_vec()),
+            Outcome::Damaged(AnswerDamage::Partial { len: 2 }),
+        ),
+        (
+            Corrupt { offset: 1 },
+            Some(vec![b'v', b'2' ^ 0xff, b'-', b'o', b'k']),
+            Outcome::Damaged(AnswerDamage::Corrupt {
+                addr: Address::of(&[b'v', b'2' ^ 0xff, b'-', b'o', b'k']),
+            }),
+        ),
+        (
+            Stale { versions_back: 1 },
+            Some(b"v1-ok".to_vec()),
+            Outcome::Damaged(AnswerDamage::Stale { versions_back: 1 }),
+        ),
+        (Missing, None, Outcome::Damaged(AnswerDamage::Missing)),
+    ];
+
+    for (effect, delivered, damaged) in cases {
+        for target in [0u32, 2, 3] {
+            let sim = Sim::new();
+            let writer = sim.node(0, Faults::none());
+            let rev1 = create_named_ok(&writer, NAMED, b"v1-ok");
+            let rev2 = pends_once(writer.replace_named(NAMED, rev1, b"v2-ok".to_vec())).unwrap();
+            assert_eq!(
+                pends_once(writer.put_root(VOL, 1, b"root".to_vec())),
+                Ok(())
+            );
+
+            let fault = Fault::On {
+                op: GetNamed,
+                occurrence: target,
+                effect,
+            };
+            let reader = sim.node(1, Faults::just(fault));
+            assert_eq!(
+                pends_once(reader.get_root(VOL, 1)),
+                Ok(Some(b"root".to_vec()))
+            );
+            let r0 = pends_once(reader.get_named(NAMED));
+            assert_eq!(pends_once(reader.max_seq(VOL)), Ok(Some(1)));
+            let r1 = pends_once(reader.get_named(NAMED));
+            assert_eq!(
+                pends_once(reader.read_hint(VOL, None)),
+                Ok(HintRead::Missing)
+            );
+            let r2 = pends_once(reader.get_named(NAMED));
+
+            let clean = Ok(Some((b"v2-ok".to_vec(), rev2)));
+            for (idx, actual) in [r0, r1, r2].iter().enumerate() {
+                if u32::try_from(idx).unwrap() == target {
+                    let revision = if matches!(effect, Stale { .. }) {
+                        rev1
+                    } else {
+                        rev2
+                    };
+                    let expected = delivered.clone().map(|bytes| (bytes, revision));
+                    assert_eq!(actual, &Ok(expected));
+                } else {
+                    assert_eq!(actual, &clean);
+                }
+            }
+            assert_eq!(pends_once(sim.oracle().get_named(NAMED)), clean);
+
+            let named_outcomes: Vec<_> = crate::scenario::store_ops(&sim.trace(), 1)
+                .into_iter()
+                .filter(|e| matches!(e.op, Op::GetNamed { .. }))
+                .map(|e| e.outcome)
+                .collect();
+            let expected: Vec<_> = (0..3)
+                .map(|i| if i == target { damaged } else { Outcome::Ok })
+                .collect();
+            assert_eq!(named_outcomes, expected);
+            assert_eq!(
+                reader.unfired_faults(),
+                if target < 3 { vec![] } else { vec![fault] }
+            );
+        }
+    }
+}
+
+/// Out-of-range damage parameters and damage on unsupported ops (`get_root`, `read_hint`, `max_seq`, `max_seq_above`, writes, or `StaleAnswer` on content-addressed reads) never fire and stay in `unfired_faults`.
+#[test]
+fn damage_unapplicable_and_unsupported_stay_unfired() {
+    use StoreFault::{
+        CorruptAnswer as Corrupt, MissingAnswer as Missing, PartialAnswer as Partial,
+        StaleAnswer as Stale,
+    };
+    use StoreOp::{GetBinRange, GetMeta, GetNamed, GetRoot, MaxSeq, PutRoot, ReadHint};
+
+    let sim = Sim::new();
+    let writer = sim.node(0, Faults::none());
+    let meta_bytes = b"meta".to_vec();
+    let meta_id = GrainId::of(&meta_bytes);
+    let (bin_digest, bin_bytes) = a_bin();
+    let first = create_named_ok(&writer, NAMED, b"abcd");
+    // One earlier version exists, so the depths zero and two are both out of range.
+    let rev = pends_once(writer.replace_named(NAMED, first, b"abcd".to_vec())).unwrap();
+    let never_replaced = "control/never-replaced";
+    let only = create_named_ok(&writer, never_replaced, b"only");
+    assert_eq!(
+        pends_once(writer.put_meta(VOL, &meta_id, meta_bytes.clone())),
+        Ok(true)
+    );
+    assert_eq!(pends_once(writer.put_bin(&bin_digest, bin_bytes)), Ok(true));
+    for (seq, bytes) in [(1, b"root1"), (2, b"root2")] {
+        assert_eq!(
+            pends_once(writer.put_root(VOL, seq, bytes.to_vec())),
+            Ok(())
+        );
+        assert_eq!(pends_once(writer.write_hint(VOL, seq)), Ok(()));
+    }
+
+    let items = [
+        (PutRoot, 0, Missing),
+        (GetRoot, 0, Partial { len: 1 }),
+        (GetRoot, 1, Corrupt { offset: 0 }),
+        (GetRoot, 2, Missing),
+        (ReadHint, 0, Stale { versions_back: 1 }),
+        (ReadHint, 1, Missing),
+        (MaxSeq, 0, Stale { versions_back: 1 }),
+        (MaxSeq, 1, Missing),
+        (GetMeta, 0, Stale { versions_back: 1 }),
+        (GetBinRange, 0, Stale { versions_back: 1 }),
+        (GetNamed, 0, Partial { len: 4 }),
+        (GetNamed, 1, Corrupt { offset: 4 }),
+        (GetNamed, 2, Stale { versions_back: 0 }),
+        (GetNamed, 3, Stale { versions_back: 2 }),
+        (GetNamed, 4, Partial { len: 5 }),
+        (GetNamed, 5, Stale { versions_back: 1 }),
+    ];
+    let node = sim.node(1, faults_on(&items));
+    for _ in 0..5 {
+        assert_eq!(
+            pends_once(node.get_named(NAMED)),
+            Ok(Some((b"abcd".to_vec(), rev)))
+        );
+    }
+    assert_eq!(
+        pends_once(node.get_named(never_replaced)),
+        Ok(Some((b"only".to_vec(), only)))
+    );
+    assert_eq!(pends_once(node.get_meta(VOL, &meta_id)), Ok(meta_bytes));
+    assert_eq!(
+        pends_once(node.get_bin_range(&bin_digest, 0, 4)),
+        Ok(vec![0, 1, 2, 3])
+    );
+    for _ in 0..3 {
+        assert_eq!(
+            pends_once(node.get_root(VOL, 2)),
+            Ok(Some(b"root2".to_vec()))
+        );
+    }
+    for _ in 0..2 {
+        assert_eq!(
+            pends_once(node.read_hint(VOL, None)),
+            Ok(HintRead::Current {
+                seq: 2,
+                token: HintToken("2".to_owned())
+            })
+        );
+    }
+    assert_eq!(pends_once(node.max_seq(VOL)), Ok(Some(2)));
+    assert_eq!(pends_once(node.max_seq_above(VOL, 1)), Ok(Some(2)));
+    assert_eq!(pends_once(node.put_root(VOL, 3, b"root3".to_vec())), Ok(()));
+
+    assert_eq!(node.unfired_faults(), fault_list(&items));
+    assert_eq!(
+        node_outcomes(&sim, 1)
+            .into_iter()
+            .map(|(_, o)| o)
+            .collect::<Vec<_>>(),
+        vec![Outcome::Ok; 16]
+    );
 }
