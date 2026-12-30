@@ -110,7 +110,9 @@ fn row_width(write_row: impl FnOnce(&mut dyn FnMut(&[u8]))) -> Result<usize, Lis
 }
 
 /// Replaces backing storage with spare capacity by fallibly copying its bytes.
-fn into_bounded_entry(mut entry: FolderEntry) -> Result<FolderEntry, ListEncodeError> {
+pub(in crate::lists) fn into_bounded_entry(
+    mut entry: FolderEntry,
+) -> Result<FolderEntry, ListEncodeError> {
     entry.name = into_bounded_name(entry.name, ListEncodeError::FolderAllocationFailed)?;
     match &mut entry.kind {
         FolderEntryKind::Symlink(target) if target.capacity() > target.as_bytes().len() => {
@@ -150,7 +152,7 @@ impl UpperFormat for FolderProfile {
 }
 
 /// Emits a locally checked part and moves the first name into its reference.
-fn emit_folder<E>(
+pub(in crate::lists) fn emit_folder<E>(
     profile: FolderProfile,
     part: FolderPart,
     sink: &mut impl FnMut(GrainId, &[u8]) -> Result<(), E>,

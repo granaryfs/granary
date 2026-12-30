@@ -35,6 +35,11 @@ pub struct ValidatedFolderList {
 }
 
 impl ValidatedFolderList {
+    /// Returns the cut profile bound by this proof.
+    pub(in crate::lists) fn profile(&self) -> FolderProfile {
+        self.profile
+    }
+
     /// Returns the root bound by this proof, if the list has one.
     pub(in crate::lists) fn root(&self) -> Option<FolderRoot> {
         match self.content {

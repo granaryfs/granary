@@ -26,13 +26,6 @@ pub struct FolderEntryAt {
     pub row_index: usize,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the follow-up folder change seeks and steps between checked parts"
-    )
-)]
 impl<'a> FolderPartAt<'a> {
     /// Returns the verified reference for this part.
     pub(in crate::lists) fn root(&self) -> FolderRoot {

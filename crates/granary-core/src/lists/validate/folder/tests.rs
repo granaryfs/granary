@@ -799,11 +799,22 @@ fn folder_part_previous_checks_the_left_sibling_separator() {
         .unwrap()
         .unwrap();
     assert_eq!(right.first_name(), &rows[625].name);
-    let result = right.previous_part(&mut source);
+    let root = forged.root().unwrap();
+    let FolderPart::Upper { rows: parents, .. } =
+        FolderPart::decode(&parts[&root.id], PROFILE, Read).unwrap()
+    else {
+        panic!("expected an upper root");
+    };
+    let mut reads = Vec::new();
+    let result = right.previous_part(&mut |id, cap| {
+        reads.push(id);
+        source(id, cap)
+    });
     assert!(
         matches!(result, Err(ListReadError::SeparatorMismatch { id }) if id == expected),
         "previous part must reject the false left sibling separator: {result:?}"
     );
+    assert_eq!(reads, [root.id, parents[1].id, right.root().id, expected]);
 }
 
 /// Rehashes the last leaf of the left parent and both of its ancestors.

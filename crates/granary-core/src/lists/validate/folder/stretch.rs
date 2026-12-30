@@ -6,7 +6,7 @@
 use crate::encoding::record::RecordOperation;
 use crate::hash::{GRAIN_ID_BINARY_LEN, GrainId, GrainIdHasher, HashAlgorithm};
 use crate::lists::ListEncodeError;
-use crate::lists::folder::{FolderContent, FolderEntryKind, FolderPart, FolderProfile, invalid};
+use crate::lists::folder::{FolderContent, FolderEntryKind, FolderProfile, invalid};
 use crate::manifest::Name;
 
 use super::{FolderValidator, ListValidationError};
@@ -142,10 +142,7 @@ impl FolderStretchWalk {
             if let Some(stretch) = pending.take_if(|stretch| stretch.natural_end) {
                 complete(stretch.finish(root.height, previous)?)?;
             }
-            let count = match part {
-                FolderPart::Leaf(rows) => rows.len(),
-                FolderPart::Upper { rows, .. } => rows.len(),
-            };
+            let count = part.row_count();
             let stretch = if let Some(stretch) = pending {
                 stretch
             } else {
