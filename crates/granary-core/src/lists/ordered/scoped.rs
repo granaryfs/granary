@@ -49,12 +49,33 @@ pub enum RecordScope {
 
 impl RecordScope {
     /// Passes the mode and its canonical identity bytes to a wire operation.
-    pub(super) fn with_wire<R>(self, apply: impl FnOnce(u8, &[u8]) -> R) -> R {
+    pub(in crate::lists) fn with_wire<R>(self, apply: impl FnOnce(u8, &[u8]) -> R) -> R {
         match self {
             Self::Birth(id) => apply(0, &id.to_bytes()),
             Self::BirthNonce(id) => apply(1, &id),
             Self::Inventory(id) => apply(3, &id),
         }
+    }
+
+    /// Checks that the identity is nonzero and that its lists can hold these rows.
+    pub(in crate::lists) fn check_row_kind(self, kind: ScopedRowKind) -> Result<(), DecodeError> {
+        use ScopedRowKind::{CustodyMember, Grant, Path, ProjectionRoot, Setting};
+        match (self, kind) {
+            (Self::Birth(_), Grant | Setting | Path | ProjectionRoot)
+            | (Self::BirthNonce(_), Grant | Setting | Path)
+            | (Self::Inventory(_), CustodyMember) => {}
+            _ => {
+                return Err(DecodeError::Invalid {
+                    what: "scoped list row kind",
+                });
+            }
+        }
+        if matches!(self, Self::BirthNonce(id) | Self::Inventory(id) if id == [0; 16]) {
+            return Err(DecodeError::Invalid {
+                what: "scoped list identity",
+            });
+        }
+        Ok(())
     }
 }
 
@@ -77,23 +98,7 @@ pub enum ScopedRowKind {
 impl BlockFormat {
     /// Binds a permitted scope and row selector before any list I/O.
     fn scoped(scope: RecordScope, kind: ScopedRowKind) -> Result<Self, DecodeError> {
-        use RecordScope::{Birth, BirthNonce, Inventory};
-        use ScopedRowKind::{CustodyMember, Grant, Path, ProjectionRoot, Setting};
-        match (scope, kind) {
-            (Birth(_), Grant | Setting | Path | ProjectionRoot)
-            | (BirthNonce(_), Grant | Setting | Path)
-            | (Inventory(_), CustodyMember) => {}
-            _ => {
-                return Err(DecodeError::Invalid {
-                    what: "scoped list row kind",
-                });
-            }
-        }
-        if matches!(scope, BirthNonce(id) | Inventory(id) if id == [0; 16]) {
-            return Err(DecodeError::Invalid {
-                what: "scoped list identity",
-            });
-        }
+        scope.check_row_kind(kind)?;
         Ok(Self {
             scope: Some(scope),
             selector: kind as u8,
@@ -260,6 +265,7 @@ pub(crate) fn probe_block(data: &[u8]) -> bool {
             ScopedRowKind::Grant,
         ),
         (RecordScope::BirthNonce([0x21; 16]), ScopedRowKind::Setting),
+        (RecordScope::BirthNonce([0x21; 16]), ScopedRowKind::Path),
         (RecordScope::Inventory(id), ScopedRowKind::CustodyMember),
     ] {
         let Ok(format) = BlockFormat::scoped(scope, kind) else {

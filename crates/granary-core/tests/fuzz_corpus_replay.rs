@@ -588,6 +588,39 @@ fn verify_scoped_corpus_seeds(corpus: &Path) -> [Vec<u8>; 5] {
     ]
 }
 
+/// Checks actual acceptance of path-row seeds through the registered fuzz entry point.
+#[test]
+fn ordered_blocks_replay_reaches_path_rows() {
+    let (_, probe) = REGISTRY
+        .iter()
+        .find(|(name, _)| *name == "ordered_blocks_decode")
+        .unwrap();
+    let corpus = fuzz_dir().join("corpus/ordered_blocks_decode");
+    for name in ["one-birth-path-row", "one-nonce-path-row"] {
+        let bytes = std::fs::read(corpus.join(name)).unwrap();
+        LAST_ORDERED_BLOCKS_PROBE_OUTCOME.set(None);
+        probe(&bytes);
+        assert!(
+            LAST_ORDERED_BLOCKS_PROBE_OUTCOME.get().unwrap().path_row,
+            "{name}"
+        );
+        let mut truncated = bytes;
+        truncated.pop();
+        probe(&truncated);
+        assert!(!LAST_ORDERED_BLOCKS_PROBE_OUTCOME.get().unwrap().path_row);
+    }
+    let bytes = std::fs::read(corpus.join("one-nonce-path-leaf")).unwrap();
+    assert_eq!(bytes[36], 0x84, "row kind of the leaf");
+    LAST_ORDERED_BLOCKS_PROBE_OUTCOME.set(None);
+    probe(&bytes);
+    assert!(
+        LAST_ORDERED_BLOCKS_PROBE_OUTCOME
+            .get()
+            .unwrap()
+            .scoped_block
+    );
+}
+
 /// Checks that named corpus seeds reach the scoped block, record value block and nonempty
 /// descriptor probes through the `"ordered_blocks_decode"` entry in `REGISTRY`.
 #[test]

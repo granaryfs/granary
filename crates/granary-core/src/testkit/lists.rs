@@ -11,7 +11,7 @@ use crate::lists::dependency::{DependencyRow, FactRow, PackageFacts};
 use crate::lists::file::FilePart;
 use crate::lists::folder::{FolderPart, FolderProfile};
 use crate::lists::ordered::{NeutralRow, OrderedBlock, ValueChunk, scoped_block_decode_probe};
-use crate::lists::path::TreePath;
+use crate::lists::path::{PathRow, TreePath};
 use crate::lists::rules::{RuleRow, VolumeRules};
 use crate::manifest::Name;
 use crate::root::{
@@ -36,6 +36,8 @@ pub struct OrderedBlocksProbeOutcome {
     /// Whether the input decoded and canonically re-encoded as a scoped ordered block under one of
     /// the fixed probe scopes.
     pub scoped_block: bool,
+    /// Whether the input decoded and canonically re-encoded as a bound path row.
+    pub path_row: bool,
     /// Whether the input decoded and canonically re-encoded as a [`RootLocator`].
     pub locator: bool,
     /// Whether the input decoded and canonically re-encoded as a [`ControlRoute`].
@@ -131,10 +133,10 @@ pub fn control_names_fixture() -> &'static (NumberedScope, CopyLane) {
 }
 
 /// Exercises scoped and neutral ordered blocks, path and record value descriptors,
-/// control locators and routes, receipt setups, and storage names.
+/// bound path rows, control locators and routes, receipt setups, and storage names.
 ///
-/// Returns acceptance for value blocks, value descriptors, scoped blocks, locators, routes and setups,
-/// plus any numbers parsed by the fixed numbered scope and copy lane.
+/// Returns acceptance for value blocks, value descriptors, scoped blocks, path rows, locators,
+/// routes and setups, plus any numbers parsed by the fixed numbered scope and copy lane.
 ///
 /// # Panics
 /// Panics if the fixed control-route fixture fails to initialize or is poisoned, an accepted input
@@ -142,6 +144,12 @@ pub fn control_names_fixture() -> &'static (NumberedScope, CopyLane) {
 #[must_use]
 pub fn ordered_blocks_decode_probe(data: &[u8]) -> OrderedBlocksProbeOutcome {
     let scoped_block = scoped_block_decode_probe(data);
+    let path_row = if let Ok(row) = PathRow::decode(data) {
+        assert_eq!(row.encode().as_deref(), Ok(data));
+        true
+    } else {
+        false
+    };
     let _ = probe_ordered_block::<Name>(data);
     let _ = probe_ordered_block::<RuleRow>(data);
     let _ = probe_ordered_block::<DependencyRow>(data);
@@ -187,6 +195,7 @@ pub fn ordered_blocks_decode_probe(data: &[u8]) -> OrderedBlocksProbeOutcome {
         value_block,
         value_descriptor,
         scoped_block,
+        path_row,
         locator,
         route,
         receipt_setup,
