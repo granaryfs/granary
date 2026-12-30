@@ -40,6 +40,8 @@ use crate::{
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::configured_refusal;
 
 pub(super) const HELP: &str = "\
 gran newest <organization>/<volume> [--saved-minimum] [--json]\n\
@@ -48,7 +50,7 @@ gran newest <volume> --endpoint <url> --pin sha256/... \
 \x20        Print the newest version of a volume and its root ID. Apart from log files,\n\
 \x20        no file or folder is changed.\n\
 \x20        The first form takes the server, its TLS pins and the publisher key from the\n\
-\x20        card in /etc/granary/volumes, as gran mount does. The second form takes them\n\
+\x20        card found in the same locations as gran mount. The second form takes them\n\
 \x20        from the options. Repeat --pin and --publisher-key for several values.\n\
 \x20        Without --pin, the second form reads GRANARY_TLS_PINS.\n\
 \x20        The server names the version. The signature shows that the publisher made it,\n\
@@ -262,21 +264,31 @@ struct Files {
     slow: Duration,
 }
 
-/// Runs the command for this machine and user.
-pub(crate) fn invoke(args: &[OsString], logging: logging::Flags) -> ExitCode {
-    let credentials = process_credentials();
-    let machine = Machine {
-        files: Arc::new(Files {
-            cards: VolumeCards::system(),
-            cache: crate::attach::configured_cache_location(credentials.euid, |name| {
-                std::env::var_os(name)
-            }),
+impl Files {
+    /// Resolve the card and cache locations for this process.
+    fn for_process(
+        credentials: &ProcessCredentials,
+        lookup: impl Fn(&'static str) -> Option<OsString>,
+    ) -> Self {
+        Self {
+            cards: super::card::cards_for_user(VolumeCards::system(), credentials, &lookup),
+            cache: (set_id_refusal(credentials).is_none())
+                .then(|| crate::attach::configured_cache_location(credentials.euid, lookup))
+                .flatten(),
             euid: credentials.euid,
             #[cfg(target_os = "linux")]
             boot: (credentials.euid == 0).then(crate::attach::boot::system_folders),
             #[cfg(test)]
             slow: Duration::ZERO,
-        }),
+        }
+    }
+}
+
+/// Runs the command for this machine and user.
+pub(crate) fn invoke(args: &[OsString], logging: logging::Flags) -> ExitCode {
+    let credentials = process_credentials();
+    let machine = Machine {
+        files: Arc::new(Files::for_process(&credentials, std::env::var_os)),
         credentials: &credentials,
         limit: LIMIT,
     };
@@ -633,10 +645,19 @@ fn configured(
     tests::wait(files.slow);
     let loaded = super::card::load_configured(&files.cards, name, "gran newest", report).map_err(
         |error| {
-            let next = if matches!(error, VolumeCardError::Missing { .. }) {
+            let install = match &error {
+                VolumeCardError::UserMissing { card, .. } => {
+                    Some(super::card::escaped_card_path(card))
+                }
+                VolumeCardError::Missing { .. } => {
+                    Some(format!("/etc/granary/volumes/{name}.card"))
+                }
+                _ => None,
+            };
+            let next = if let Some(path) = install {
                 format!(
                     "Get the connection card of {name} from its publisher and install it as \
-                     /etc/granary/volumes/{name}.card. Then run:"
+                     {path}. Then run:"
                 )
             } else {
                 format!("Run `gran check cards {name}` and correct what it names. Then run:")

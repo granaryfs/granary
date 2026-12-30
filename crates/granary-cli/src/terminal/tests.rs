@@ -723,9 +723,9 @@ fn mount_help_and_guide_describe_named_mount_permissions() {
     for (label, text) in [("help", crate::attach::MOUNT_HELP), ("guide", &guide)] {
         let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
         for required in [
-            "list /etc/granary/volumes and read the card",
-            "list its root and read the volume's settings file if present",
-            "You must also be able to search (enter) the selected organization's directory under writers if it exists.",
+            "list each volumes and writers directory that exists",
+            "search (enter) the selected organization's directories",
+            "read its card and any writer settings file",
             "Unreadable files and directories of other organizations give a warning and do not stop a mount by name.",
         ] {
             assert!(

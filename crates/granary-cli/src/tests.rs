@@ -43,6 +43,7 @@ use granary_store::backend::GranaryStore;
 use granary_store::crypto::SigningKey;
 use object_store::memory::InMemory;
 use std::os::unix::ffi::OsStringExt as _;
+use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -322,7 +323,18 @@ pub(crate) fn set_access_list(path: &Path, user: u32, named: u16, others: u16) {
     assert!(status.success());
 }
 
-/// Installs a real encoded card in the test machine's card tree.
+/// Creates `path` and its missing parents with no group or other permission bits.
+#[track_caller]
+pub(crate) fn create_private_dir(path: &Path) {
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .unwrap();
+}
+
+/// Installs a real encoded card with no group or other write bits on the file
+/// or any directories created for it.
 pub(crate) fn install_mount_card(
     base: &Path,
     pair: &str,
@@ -337,8 +349,13 @@ pub(crate) fn install_mount_card(
     change(&mut card);
     let encoded = encode(&card).unwrap();
     let path = base.join("granary/volumes").join(format!("{pair}.card"));
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, format!("\n {encoded}\n\n")).unwrap();
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o755)
+        .create(path.parent().unwrap())
+        .unwrap();
+    std::fs::write(&path, format!("\n {encoded}\n\n")).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
     (
         granary_client::VolumeCards::new(base.to_owned(), process_credentials().euid),
         encoded,

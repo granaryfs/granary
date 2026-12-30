@@ -4,6 +4,8 @@
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
+#[cfg(target_vendor = "apple")]
+use granary_core::terminal_text::shell_word;
 use granary_net::connection_card::{
     ConnectionCard, encode,
     fixtures::{fixture, organization, other_key},
@@ -20,6 +22,9 @@ use crate::fsguard::testutil::{
 };
 use crate::overlay_test_support::{ScratchDir, vol};
 use crate::profile_store::record;
+
+const WRITER_SETTINGS: &str =
+    "credential-context='build'\nkey-seed='/seed'\nclient-cert='/cert'\nclient-key='/key'\n";
 
 /// A card directory of its own that holds a valid card for `example.com/tools`.
 struct Machine(ScratchDir);
@@ -192,6 +197,439 @@ fn rename(from: &Path, to: &Path) {
 
 fn configured(name: &str) -> ConfiguredVolume {
     ConfiguredVolume::parse(name.as_bytes()).unwrap()
+}
+
+#[test]
+fn named_user_card_with_only_system_writers() {
+    let system = ScratchDir::new();
+    let user = Machine::new();
+    let owner = geteuid().as_raw();
+    public_dir(&system.0.join("granary"));
+    let writers = system.0.join("granary/writers");
+    public_dir(&writers);
+    public_dir(&writers.join("example.com"));
+    write(
+        &writers.join("example.com/tools.toml"),
+        WRITER_SETTINGS.as_bytes(),
+    );
+    let cards = VolumeCards::new(system.0.clone(), owner).with_user(user.0.0.clone(), owner);
+    let name = configured("example.com/tools");
+    let loaded = cards.load(&name).unwrap();
+    assert_eq!(loaded.path, user.path("example.com/tools.card"));
+    assert!(loaded.writer_settings.is_some());
+    assert_eq!(
+        cards.list(name.organization(), 32).unwrap(),
+        (vec![name], false)
+    );
+    assert_eq!(cards.check().unwrap().card_count, 0);
+}
+
+#[test]
+fn named_user_missing_and_empty_directories() {
+    let system = Machine::new();
+    let user = ScratchDir::new();
+    let cards = system.cards().with_user(user.0.clone(), geteuid().as_raw());
+    let name = configured("example.com/tools");
+    let expected = system.path("example.com/tools.card");
+    let missing = configured("example.com/absent");
+    for dir in ["", "granary", "granary/writers", "granary/volumes"] {
+        if !dir.is_empty() {
+            public_dir(&user.0.join(dir));
+        }
+        assert_eq!(cards.load(&name).unwrap().path, expected);
+        let error = cards.load(&missing).unwrap_err();
+        if dir == "granary/volumes" {
+            assert_eq!(error.path(), user.0.join("granary/volumes/example.com"));
+        } else {
+            assert_eq!(
+                error.to_string(),
+                system.cards().load(&missing).unwrap_err().to_string()
+            );
+        }
+    }
+}
+
+/// A user base in the system tree adds no second location, whatever its owner.
+#[test]
+fn user_bases_in_the_system_tree_are_ignored() {
+    let system = Machine::new();
+    let name = configured("example.com/tools");
+    let owner = geteuid().as_raw();
+    for base in [".", "granary", "granary/volumes", "granary/writers"] {
+        for user_owner in [owner ^ 1, owner] {
+            let cards = system.cards().with_user(system.0.0.join(base), user_owner);
+            assert!(cards.user.is_none(), "{base}");
+            assert_eq!(
+                cards.load(&name).unwrap().path,
+                system.path("example.com/tools.card")
+            );
+            assert_eq!(
+                cards.list(name.organization(), 2).unwrap(),
+                (vec![name.clone()], false)
+            );
+        }
+    }
+}
+
+/// A symbolic link to a system base of the same owner is still a separate location.
+#[test]
+fn symlinked_system_base_still_refuses_duplicate_cards() {
+    let system = Machine::new();
+    let scratch = ScratchDir::new();
+    let alias = scratch.0.join("alias");
+    symlink(&system.0.0, &alias);
+    let name = configured("example.com/tools");
+    let cards = system.cards().with_user(alias.clone(), geteuid().as_raw());
+    assert!(matches!(
+        cards.load(&name),
+        Err(VolumeCardError::Duplicate { path, other })
+            if path == system.path("example.com/tools.card") && other == card_path(&alias, &name)
+    ));
+    assert_eq!(
+        cards.list(name.organization(), 32).unwrap(),
+        (Vec::new(), false)
+    );
+}
+
+/// A failed read needs presence evidence before it can establish a second entry.
+#[test]
+fn selected_unreadable_file_requires_presence_for_a_duplicate() {
+    let machine = Machine::new();
+    let directory = CardDirectory::open_granary(&machine.0.0, geteuid().as_raw())
+        .unwrap()
+        .open_volumes()
+        .unwrap()
+        .open_searched(OsStr::new("example.com"))
+        .unwrap();
+    let mut selected = Some(Ok((machine.path("first/tools.card"), ())));
+    public_dir(&directory.path_of(OsStr::new("directory.card")));
+    for leaf in ["absent.card", "directory.card", "tools.card"] {
+        let name = OsStr::new(leaf);
+        let path = directory.path_of(name);
+        let file = Err(VolumeCardError::Unreadable {
+            path: path.clone(),
+            source: io::ErrorKind::PermissionDenied.into(),
+        });
+        let error = select_file(&mut selected, file, &directory, name).unwrap_err();
+        match leaf {
+            "tools.card" => {
+                assert!(matches!(error, VolumeCardError::Duplicate { other, .. } if other == path));
+            }
+            _ => assert!(
+                matches!(&error, VolumeCardError::Unreadable { path: actual, .. } if *actual == path),
+                "{error}"
+            ),
+        }
+    }
+    let leaf = OsStr::new("directory.card");
+    let file = load_card(
+        &directory,
+        leaf,
+        configured("example.com/tools").organization(),
+        None,
+        None,
+    )
+    .map(|_| (directory.path_of(leaf), ()));
+    let error = select_file(&mut selected, file, &directory, leaf).unwrap_err();
+    assert!(matches!(error, VolumeCardError::Unsafe { .. }), "{error}");
+}
+
+/// A search refusal leaves the presence of the selected file unknown.
+#[cfg(target_os = "linux")]
+#[test]
+fn named_user_unsearchable_directory_does_not_establish_a_duplicate() {
+    if geteuid().is_root() {
+        return;
+    }
+    let system = Machine::new();
+    let user = Machine::new();
+    let name = configured("example.com/tools");
+    let cards = system
+        .cards()
+        .with_user(user.0.0.clone(), geteuid().as_raw());
+    remove_file(&user.path("example.com/tools.card"));
+    let card_error =
+        while_mode(&user.path("example.com"), 0o600, || cards.load(&name)).unwrap_err();
+
+    remove_file(&system.path("example.com/tools.card"));
+    user.install("example.com", "tools", &card("example.com", "tools"));
+    for machine in [&system, &user] {
+        let writers = machine.0.0.join("granary/writers");
+        public_dir(&writers);
+        public_dir(&writers.join("example.com"));
+    }
+    write(
+        &system.0.0.join("granary/writers/example.com/tools.toml"),
+        WRITER_SETTINGS.as_bytes(),
+    );
+    let directory = user.0.0.join("granary/writers/example.com");
+    let settings_error = while_mode(&directory, 0o600, || cards.load(&name)).unwrap_err();
+    for (error, expected) in [
+        (card_error, user.path("example.com/tools.card")),
+        (settings_error, directory.join("tools.toml")),
+    ] {
+        assert!(
+            matches!(&error, VolumeCardError::Unreadable { path, source }
+                if *path == expected && source.kind() == io::ErrorKind::PermissionDenied),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn named_user_closed_directories() {
+    if geteuid().is_root() {
+        return;
+    }
+    let system = Machine::new();
+    let user = ScratchDir::new();
+    let cards = system.cards().with_user(user.0.clone(), geteuid().as_raw());
+    let name = configured("example.com/tools");
+    for dir in ["granary", "granary/volumes", "granary/writers"] {
+        let dir = user.0.join(dir);
+        public_dir(&dir);
+        let error = while_mode(&dir, 0, || cards.load(&name)).unwrap_err();
+        assert!(error.path().starts_with(&dir), "{error}");
+    }
+}
+
+#[test]
+fn named_user_foreign_directory() {
+    let system = Machine::new();
+    let user = Machine::new();
+    let cards = system
+        .cards()
+        .with_user(user.0.0.clone(), geteuid().as_raw() ^ 1);
+    let error = cards.load(&configured("example.com/tools")).unwrap_err();
+    assert!(matches!(error, VolumeCardError::Unsafe { .. }), "{error}");
+    assert_eq!(error.path(), user.0.0.join("granary"));
+}
+
+#[test]
+fn named_user_duplicate_card() {
+    let system = Machine::new();
+    let user = Machine::new();
+    let cards = system
+        .cards()
+        .with_user(user.0.0.clone(), geteuid().as_raw());
+    let name = configured("example.com/tools");
+    let [path, other] = [&system, &user].map(|machine| machine.path("example.com/tools.card"));
+    let valid = encode(&card("example.com", "tools")).unwrap();
+    for (first, second) in [
+        (valid.as_bytes(), valid.as_bytes()),
+        (b"damaged".as_slice(), valid.as_bytes()),
+        (valid.as_bytes(), b"damaged".as_slice()),
+        (b"damaged".as_slice(), b"damaged".as_slice()),
+    ] {
+        write(&path, first);
+        write(&other, second);
+        let error = cards.load(&name).unwrap_err();
+        assert!(
+            matches!(&error, VolumeCardError::Duplicate { path: a, other: b } if *a == path && *b == other),
+            "{error}"
+        );
+        let message = error.to_string();
+        for file in [&path, &other] {
+            assert!(message.contains(file.to_str().unwrap()), "{message}");
+        }
+        assert_eq!(
+            cards.list(name.organization(), 32).unwrap(),
+            (Vec::new(), false)
+        );
+    }
+}
+
+#[test]
+fn named_user_duplicate_writer_settings() {
+    let system = Machine::new();
+    let user = ScratchDir::new();
+    public_dir(&user.0.join("granary"));
+    let paths = [&system.0.0, &user.0].map(|base| {
+        let writers = base.join("granary/writers");
+        public_dir(&writers);
+        public_dir(&writers.join("example.com"));
+        let file = writers.join("example.com/tools.toml");
+        write(&file, WRITER_SETTINGS.as_bytes());
+        file
+    });
+    let cards = system.cards().with_user(user.0.clone(), geteuid().as_raw());
+    let name = configured("example.com/tools");
+    let [path, other] = paths;
+    let valid = WRITER_SETTINGS.as_bytes();
+    let damaged = b"[".as_slice();
+    for (first, second) in [
+        (valid, valid),
+        (damaged, valid),
+        (valid, damaged),
+        (damaged, damaged),
+    ] {
+        write(&path, first);
+        write(&other, second);
+        let error = cards.load(&name).unwrap_err();
+        assert!(
+            matches!(&error, VolumeCardError::Duplicate { path: a, other: b } if *a == path && *b == other),
+            "{error}"
+        );
+        let message = error.to_string();
+        for file in [&path, &other] {
+            assert!(message.contains(file.to_str().unwrap()), "{message}");
+        }
+        assert_eq!(
+            cards.list(name.organization(), 32).unwrap(),
+            (Vec::new(), false)
+        );
+    }
+}
+
+/// A name can be discovered by listing an alias and opened through the other tree.
+#[test]
+fn lists_a_source_learned_from_an_alias_in_the_other_location() {
+    if geteuid().is_root() {
+        return;
+    }
+    let system = Machine::new();
+    let user = Machine::new();
+    rename(
+        &system.path("example.com/tools.card"),
+        &system.path("example.com/alias.card"),
+    );
+    let cards = system
+        .cards()
+        .with_user(user.0.0.clone(), geteuid().as_raw());
+    let name = configured("example.com/tools");
+    while_mode(&user.path("example.com"), 0o311, || {
+        assert_eq!(
+            cards.load(&name).unwrap().path,
+            user.path("example.com/tools.card")
+        );
+        assert_eq!(
+            cards.list(name.organization(), 4).unwrap(),
+            (Vec::new(), true)
+        );
+        assert_eq!(
+            cards.list(name.organization(), 5).unwrap(),
+            (vec![name], false)
+        );
+    });
+}
+
+/// Listing both locations uses one budget, including entries without usable cards.
+#[test]
+fn listing_budget_is_shared_by_both_locations() {
+    let system = Machine::new();
+    let user = Machine::new();
+    remove_file(&user.path("example.com/tools.card"));
+    let name = configured("example.com/tools");
+    for machine in [&system, &user] {
+        assert!(!machine.cards().list(name.organization(), 2).unwrap().1);
+    }
+    let cards = system
+        .cards()
+        .with_user(user.0.0.clone(), geteuid().as_raw());
+    assert_eq!(
+        cards.list(name.organization(), 2).unwrap(),
+        (Vec::new(), true)
+    );
+    assert_eq!(
+        cards.list(name.organization(), 4).unwrap(),
+        (vec![name], false)
+    );
+}
+
+#[test]
+fn named_user_shared_card_key() {
+    let system = Machine::new();
+    let user = ScratchDir::new();
+    let other = Machine(user);
+    public_dir(&other.0.0.join("granary"));
+    public_dir(&other.path(""));
+    let path = other.install("example.org", "tools", &card("example.org", "tools"));
+    let cards = system
+        .cards()
+        .with_user(other.0.0.clone(), geteuid().as_raw());
+    let name = configured("example.com/tools");
+    assert!(matches!(
+        cards.load(&name),
+        Err(VolumeCardError::SharedKey { others, .. }) if others == [path]
+    ));
+    assert_eq!(
+        cards.list(name.organization(), 32).unwrap(),
+        (Vec::new(), false)
+    );
+}
+
+/// The settings of a system card count from either place, and so do their keys.
+#[test]
+fn named_user_shared_added_key() {
+    let key = other_key(card("example.com", "tools")).publisher_key;
+    let name = configured("example.com/tools");
+    for personal in [false, true] {
+        let system = Machine::new();
+        let user = ScratchDir::new();
+        public_dir(&user.0.join("granary"));
+        let cards = system.cards().with_user(user.0.clone(), geteuid().as_raw());
+        let (selected, other) = if personal {
+            (&user.0, &system.0.0)
+        } else {
+            (&system.0.0, &user.0)
+        };
+        let install = |base: &Path, organization| {
+            let writers = base.join("granary/writers");
+            public_dir(&writers);
+            public_dir(&writers.join(organization));
+            let path = writers.join(organization).join("tools.toml");
+            write(
+                &path,
+                format!(
+                    "{WRITER_SETTINGS}publisher-keys=['ed25519:{}']\n",
+                    granary_core::encoding::hex(&key)
+                )
+                .as_bytes(),
+            );
+            path
+        };
+        let selected = install(selected, "example.com");
+        let loaded = cards.load(&name).unwrap();
+        assert_eq!(loaded.path, system.path("example.com/tools.card"));
+        assert_eq!(loaded.writer_settings.unwrap().publisher_keys, [key]);
+
+        let other = install(other, "example.org");
+        assert!(matches!(
+            cards.load(&name),
+            Err(VolumeCardError::SharedKey { settings: Some(settings), others, .. })
+                if settings == selected && others == [other]
+        ));
+        assert_eq!(
+            cards.list(name.organization(), 32).unwrap(),
+            (Vec::new(), false)
+        );
+    }
+}
+
+#[test]
+fn named_user_damaged_settings_refuse_or_warn() {
+    let system = Machine::new();
+    let user = ScratchDir::new();
+    let writers = user.0.join("granary/writers");
+    public_dir(&user.0.join("granary"));
+    public_dir(&writers);
+    for organization in ["example.com", "example.org"] {
+        public_dir(&writers.join(organization));
+        write(&writers.join(organization).join("tools.toml"), b"broken!");
+    }
+    let cards = system.cards().with_user(user.0.clone(), geteuid().as_raw());
+    let name = configured("example.com/tools");
+    let selected = writers.join("example.com/tools.toml");
+    assert!(matches!(
+        cards.load(&name),
+        Err(VolumeCardError::InvalidWriterSettings { path, .. }) if path == selected
+    ));
+    remove_file(&selected);
+    let loaded = cards.load(&name).unwrap();
+    assert!(matches!(
+        loaded.skipped.as_slice(),
+        [VolumeCardError::InvalidWriterSettings { path, .. }] if *path == writers.join("example.org/tools.toml")
+    ));
 }
 
 /// A card with the publisher key of the shared fixtures.
@@ -682,6 +1120,35 @@ fn refuses_a_granting_acl_at_every_level() {
     }
 }
 
+/// Both card locations preserve the shell command for an ACL refusal.
+#[cfg(target_vendor = "apple")]
+#[test]
+fn acl_card_refusals_preserve_quoted_unicode_paths() {
+    let name = configured("example.com/tools");
+    let owner = geteuid().as_raw();
+    for personal in [false, true] {
+        for (entry, remedy) in [
+            ("granary/volumes", "ls -lde"),
+            ("granary/volumes/example.com/tools.card", "chmod -N"),
+        ] {
+            let machine = Machine::new();
+            let scratch = ScratchDir::new();
+            let base = scratch.0.join("café");
+            symlink(&machine.0.0, &base);
+            let path = base.join(entry);
+            add_acl(&path, "everyone allow write");
+            let cards = if personal {
+                VolumeCards::new(scratch.0.join("system"), owner).with_user(base, owner)
+            } else {
+                VolumeCards::new(base, owner)
+            };
+            let message = cards.load(&name).unwrap_err().to_string();
+            let command = format!("{remedy} {}", shell_word(path.as_os_str()).unwrap());
+            assert!(message.ends_with(&command), "{message}");
+        }
+    }
+}
+
 /// A named load can be debugged without including its writer settings values.
 #[test]
 fn loaded_volume_card_debug_omits_writer_settings_values() {
@@ -950,6 +1417,36 @@ fn list_charges_only_for_listed_entries_in_other_organizations() {
     );
 }
 
+/// A system-only listing charges an alias lookup before opening writers.
+#[test]
+fn system_only_listing_reaches_entry_limit_before_opening_writers() {
+    let machine = Machine::new();
+    let source = configured("example.com/tools");
+    rename(
+        &machine.path("example.com/tools.card"),
+        &machine.path("example.com/alias.card"),
+    );
+    for number in 0..254 {
+        write(
+            &machine.path(&format!("example.com/entry-{number}.card")),
+            b"invalid",
+        );
+    }
+    let writers = machine.0.0.join("granary/writers");
+    write(&writers, b"invalid directory");
+    let cards = machine
+        .cards()
+        .with_user(machine.0.0.join("absent"), geteuid().as_raw());
+    assert_eq!(
+        cards.list(source.organization(), 256).unwrap(),
+        (Vec::new(), true)
+    );
+    assert_eq!(
+        cards.list(source.organization(), 257).unwrap_err().path(),
+        writers
+    );
+}
+
 /// Name and parse warnings use the listed path and stay in path order.
 #[test]
 fn comparison_warnings_are_sorted_by_listed_path() {
@@ -1096,7 +1593,7 @@ fn reports_refused_cards_of_other_organizations_and_goes_on() {
                 path: control_path.clone(),
                 reason: "a.example/T\x1b\n.card has an extended ACL".to_owned(),
             },
-            r"a.example/T\x1b\x0a.card: a.example/T\x1b\x0a.card has an extended ACL",
+            r"a.example/T\x1b\x0a.card: a.example/T\u{1b}\n.card has an extended ACL",
         ),
         (
             VolumeCardError::Unreadable {
