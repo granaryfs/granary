@@ -93,6 +93,9 @@ const REGISTRY: &[(&str, Probe)] = &[
     ("binmap_decode", granary_core::testkit::binmap_decode_probe),
     ("root_decode", granary_core::testkit::root_decode_probe),
     ("sheaf_decode", granary_core::testkit::sheaf_decode_probe),
+    ("record_decode", |bytes| {
+        let _ = granary_core::testkit::record_decode_probe(bytes);
+    }),
     (
         "cacheindex_decode",
         granary_core::testkit::cacheindex_decode_probe,
@@ -184,8 +187,11 @@ fn registry_matches_fuzz_targets_bins_and_corpus() {
     assert_eq!(registry, corpus_dirs, "registry vs fuzz/corpus/ dirs");
 }
 
+/// Checks target registration and pins the shared record target's schedule.
 #[test]
 fn fuzz_workflow_runs_every_registered_target() {
+    use granary_core::testkit::RECORD_DECODE_MAX_BYTES;
+
     let workflow = std::fs::read_to_string(
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/fuzz.yml"),
     )
@@ -234,6 +240,74 @@ fn fuzz_workflow_runs_every_registered_target() {
         ran,
         "fuzz.yml `{RUN_LINE_SCOPE}` run lines vs registry"
     );
+    let record_runs: Vec<_> = ours
+        .iter()
+        .filter_map(|line| line.split_once("cargo fuzz run record_decode "))
+        .map(|(_, args)| args)
+        .collect();
+    assert_eq!(
+        record_runs,
+        [format!(
+            "--target x86_64-unknown-linux-gnu -- -max_total_time=420 -max_len={RECORD_DECODE_MAX_BYTES}"
+        )],
+        "one scheduled record decoder with the full input and time bounds"
+    );
+}
+
+/// The shared probe accepts each independent golden through its selected reader.
+#[test]
+fn record_decode_seeds_reach_each_decoder() {
+    use granary_core::encoding::DecodeError;
+    use granary_core::encoding::record::{RecordDecodeError, RecordKind};
+    use granary_core::testkit::record_decode_probe;
+
+    let cases: [(&str, &[u8], RecordKind); 3] = [
+        (
+            "genesis-slot",
+            include_bytes!("../../granary-store/src/crypto/tests/genesis/fixtures/slot.bin"),
+            RecordKind::Slot,
+        ),
+        (
+            "genesis-birth",
+            include_bytes!("../../granary-store/src/crypto/tests/genesis/fixtures/birth.bin"),
+            RecordKind::Birth,
+        ),
+        (
+            "genesis-cover",
+            include_bytes!("../../granary-store/src/crypto/tests/genesis/fixtures/cover.bin"),
+            RecordKind::Cover,
+        ),
+    ];
+    let dir = fuzz_dir().join("corpus/record_decode");
+    let accepted = cases.map(|(name, _, _)| {
+        let seed = std::fs::read(dir.join(name)).unwrap();
+        record_decode_probe(&seed)
+    });
+    assert_eq!(accepted, cases.map(|(_, _, kind)| Some(Ok(kind))));
+
+    let mut refused = Vec::new();
+    let mut expected = Vec::new();
+    for (selector, (name, golden, kind)) in cases.into_iter().enumerate() {
+        let mut seed = std::fs::read(dir.join(name)).unwrap();
+        assert_eq!(usize::from(seed[0]), selector, "{name}");
+        assert!(
+            seed[1..] == *golden,
+            "{name} must preserve the exact golden bytes"
+        );
+        let error = if kind == RecordKind::Slot {
+            seed[1 + 77] ^= 1; // Change the slot-zero nonce while keeping the envelope valid.
+            DecodeError::Invalid {
+                what: "slot zero nonce",
+            }
+            .into()
+        } else {
+            seed.truncate(seed.len() - 64); // Remove the sole signature, leaving the envelope intact.
+            RecordDecodeError::SignerCount
+        };
+        refused.push((name, record_decode_probe(&seed)));
+        expected.push((name, Some(Err(error))));
+    }
+    assert_eq!(refused, expected);
 }
 
 #[test]

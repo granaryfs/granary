@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{KEY_ID_LEN, PUBLIC_KEY_LEN, RFC_TEST_1_SEED, SigningKey, hex, key_id, verify};
+use granary_core::encoding::control_slot::{ControlSlot, SLOT_MAX_BYTES, SlotPredecessor};
 use granary_core::encoding::{self, Cursor, DecodeError, record::*};
 use granary_core::enrollment::PrincipalId;
 use granary_core::hash::{GRAIN_ID_BINARY_LEN, GrainId};
@@ -19,6 +20,7 @@ fn genesis_matches_golden_bytes() {
     let (pins, key) = fixture_pins();
     let fixture = build_genesis(&pins, &key).unwrap();
     assert_eq!(fixture.birth, GOLDEN_BIRTH);
+    assert_eq!(fixture.slots[0], fixture.slots[1]);
     assert_eq!(fixture.slots, [GOLDEN_SLOT; 2]);
     assert_eq!(fixture.covers, [GOLDEN_COVER; 3]);
     assert_eq!(
@@ -318,6 +320,120 @@ fn genesis_preserves_cover_version_error() {
 }
 
 #[test]
+fn slot_build_requires_a_complete_signed_birth() {
+    let (pins, _) = fixture_pins();
+    let unsigned = &GOLDEN_BIRTH[..GOLDEN_BIRTH.len() - 64];
+    assert_eq!(
+        ControlSlot::from_birth(unsigned, pins.incarnation),
+        Err(RecordDecodeError::SignerCount)
+    );
+}
+
+#[test]
+fn slot_binds_exact_birth_authentication_bytes() {
+    let (pins, _) = fixture_pins();
+    let mut changed_birth = GOLDEN_BIRTH.to_vec();
+    *changed_birth.last_mut().unwrap() ^= 1;
+    let changed_slot = ControlSlot::from_birth(&changed_birth, pins.incarnation)
+        .unwrap()
+        .encode()
+        .unwrap();
+    let decoded = ControlSlot::decode(&changed_slot).unwrap();
+    assert_eq!(decoded.item(), changed_birth);
+    assert_eq!(
+        decoded.birth(),
+        hash_record(&changed_birth, BIRTH_MAX_BYTES).unwrap()
+    );
+    assert_ne!(decoded.birth(), pins.birth);
+    assert_ne!(
+        hash_record(&changed_slot, SLOT_MAX_BYTES).unwrap(),
+        hash_record(GOLDEN_SLOT, SLOT_MAX_BYTES).unwrap()
+    );
+    let mut retained_pin = GOLDEN_SLOT.to_vec();
+    *retained_pin.last_mut().unwrap() ^= 1;
+    assert_eq!(
+        ControlSlot::decode(&retained_pin).unwrap().verify_birth(
+            GOLDEN_BIRTH,
+            pins.birth,
+            pins.incarnation
+        ),
+        Err(DecodeError::Invalid { what: "birth slot" })
+    );
+}
+
+#[test]
+fn genesis_slot_refuses_foreign_binding() {
+    let (pins, _) = fixture_pins();
+    let refusals = [20, 52].map(|offset| {
+        let mut bytes = GOLDEN_SLOT.to_vec();
+        bytes[offset] ^= 1;
+        if offset == 52 {
+            bytes[77] ^= 1; // Keep the nonce equal to the foreign incarnation.
+        }
+        let slot = ControlSlot::decode(&bytes).unwrap();
+        slot.verify_birth(GOLDEN_BIRTH, pins.birth, pins.incarnation)
+    });
+    assert_eq!(
+        refusals,
+        [const { Err(DecodeError::Invalid { what: "birth slot" }) }; 2],
+        "birth hash and incarnation"
+    );
+}
+
+#[test]
+fn genesis_slot_refuses_a_different_nonzero_nonce() {
+    let mut bytes = GOLDEN_SLOT.to_vec();
+    bytes[77] ^= 1;
+    assert_eq!(
+        ControlSlot::decode(&bytes),
+        Err(DecodeError::Invalid {
+            what: "slot zero nonce"
+        }
+        .into())
+    );
+}
+
+#[test]
+fn genesis_slot_refuses_a_predecessor_at_zero() {
+    let (pins, _) = fixture_pins();
+    let mut with_predecessor = GOLDEN_SLOT.to_vec();
+    with_predecessor[76] = 1;
+    let mut predecessor = 0_u64.to_be_bytes().to_vec();
+    predecessor.extend_from_slice(&pins.birth.to_bytes());
+    push_u64s(&mut predecessor, [0, 0]);
+    with_predecessor.splice(77..77, predecessor);
+    let body_len = to_u64(with_predecessor.len() - 19);
+    with_predecessor[11..19].copy_from_slice(&body_len.to_be_bytes());
+    assert_eq!(
+        ControlSlot::decode(&with_predecessor),
+        Err(DecodeError::Invalid {
+            what: "slot predecessor"
+        }
+        .into())
+    );
+}
+
+#[test]
+fn genesis_slot_refuses_slot_one_with_matching_birth() {
+    let (pins, _) = fixture_pins();
+    let predecessor_hash = hash_record(GOLDEN_SLOT, SLOT_MAX_BYTES).unwrap();
+    let predecessor = SlotPredecessor::new(0, predecessor_hash, [0, 0]).unwrap();
+    let slot = ControlSlot::new(
+        pins.birth,
+        pins.incarnation,
+        1,
+        predecessor,
+        pins.incarnation,
+        GOLDEN_BIRTH,
+    )
+    .unwrap();
+    assert_eq!(
+        slot.verify_birth(GOLDEN_BIRTH, pins.birth, pins.incarnation),
+        Err(DecodeError::Invalid { what: "birth slot" })
+    );
+}
+
+#[test]
 fn slot_reports_zero_ids_as_slot_errors() {
     let (pins, _) = fixture_pins();
     for start in [
@@ -327,10 +443,62 @@ fn slot_reports_zero_ids_as_slot_errors() {
         let mut slot = GOLDEN_SLOT.to_vec();
         slot[start..start + 16].fill(0);
         assert_eq!(
-            ControlSlot::verify(&slot, GOLDEN_BIRTH, pins.birth, pins.incarnation),
-            Err(GenesisError::Slot)
+            verify_birth_slot(&slot, GOLDEN_BIRTH, pins.birth, pins.incarnation),
+            Err(GenesisError::Record(
+                DecodeError::Invalid {
+                    what: "slot incarnation or nonce"
+                }
+                .into()
+            ))
         );
     }
+}
+
+/// Preserves the decoder's refusal reasons and checks the narrower birth cap.
+#[test]
+fn slot_preserves_genesis_reference_and_length_errors() {
+    let (pins, _) = fixture_pins();
+    let mut bad_tag = GOLDEN_SLOT.to_vec();
+    bad_tag[19] = 0xff;
+    let mut unbounded = GOLDEN_SLOT.to_vec();
+    unbounded[93..101].copy_from_slice(&u64::MAX.to_be_bytes());
+    let mut truncated = GOLDEN_SLOT.to_vec();
+    truncated[93..101].copy_from_slice(&to_u64(BIRTH_MAX_BYTES + 1).to_be_bytes());
+    let mut trailing = GOLDEN_SLOT.to_vec();
+    trailing.push(0);
+    let body_len = to_u64(trailing.len() - 19);
+    trailing[11..19].copy_from_slice(&body_len.to_be_bytes());
+    let mut over_birth_cap = GOLDEN_SLOT.to_vec();
+    over_birth_cap.resize(101 + BIRTH_MAX_BYTES + 1, 0x62);
+    let body_len = to_u64(over_birth_cap.len() - 19);
+    over_birth_cap[11..19].copy_from_slice(&body_len.to_be_bytes());
+    over_birth_cap[93..101].copy_from_slice(&to_u64(BIRTH_MAX_BYTES + 1).to_be_bytes());
+    let errors = [&bad_tag, &unbounded, &truncated, &trailing, &over_birth_cap]
+        .map(|slot| verify_birth_slot(slot, GOLDEN_BIRTH, pins.birth, pins.incarnation));
+    assert_eq!(
+        errors,
+        [
+            Err(GenesisError::Record(
+                DecodeError::Invalid {
+                    what: "slot birth hash"
+                }
+                .into()
+            )),
+            Err(GenesisError::Record(
+                DecodeError::CapExceeded {
+                    what: "slot item length",
+                    got: u64::MAX,
+                    cap: to_u64(SLOT_MAX_BYTES - 101),
+                }
+                .into()
+            )),
+            Err(GenesisError::Record(DecodeError::Truncated.into())),
+            Err(GenesisError::Record(
+                DecodeError::TrailingBytes { remaining: 1 }.into()
+            )),
+            Err(GenesisError::Length)
+        ]
+    );
 }
 
 #[test]
@@ -347,7 +515,7 @@ fn cover_slots_require_intact_framing() {
     assert_eq!(status, Ok(()));
     assert_eq!(slots, [GOLDEN_SLOT]);
     assert_eq!(
-        ControlSlot::verify(slots[0], &fixture.birth, birth_hash, pins.incarnation),
+        verify_birth_slot(slots[0], &fixture.birth, birth_hash, pins.incarnation),
         Ok(())
     );
 
@@ -446,7 +614,7 @@ fn cover_extracts_later_slots_after_bad_envelope() {
         Err(GenesisError::Record(DecodeError::BadMagic.into()))
     );
     assert_eq!(
-        ControlSlot::verify(slots[0], GOLDEN_BIRTH, pins.birth, pins.incarnation),
+        verify_birth_slot(slots[0], GOLDEN_BIRTH, pins.birth, pins.incarnation),
         Ok(())
     );
 
@@ -698,8 +866,8 @@ fn authority_set_verifies_33_and_129_signers() {
     }
 }
 
+// The independent genesis fixture pins the signed record caps.
 const BIRTH_MAX_BYTES: usize = 49_152;
-const SLOT_MAX_BYTES: usize = 65_536;
 const COVER_MAX_BYTES: usize = 1_130_496;
 const ROW_MAX_BYTES: usize = 65_536;
 const OFFLINE: PrincipalId = PrincipalId::from_bytes([0x11; 16]);
@@ -871,9 +1039,9 @@ fn build_genesis(pins: &GenesisPins, key: &SigningKey) -> Result<Genesis, Genesi
     let mut children = Children::new();
     let body = Birth::build(pins, &mut children)?;
     let birth = push_signed(RecordKind::Birth, &body, &[(OFFLINE, key)]);
-    let birth_hash = hash_record(&birth, BIRTH_MAX_BYTES).unwrap();
-    let slot = ControlSlot::build(&birth, birth_hash, pins.incarnation);
-    let cover_body = ControlCover::build(&slot, birth_hash, pins.incarnation);
+    let birth_slot = ControlSlot::from_birth(&birth, pins.incarnation)?;
+    let slot = birth_slot.encode()?;
+    let cover_body = ControlCover::build(&slot, birth_slot.birth(), pins.incarnation);
     let cover = push_signed(RecordKind::Cover, &cover_body, &[(OFFLINE, key)]);
     Ok(Genesis {
         birth,
@@ -905,9 +1073,9 @@ fn verify_genesis(fixture: &Genesis, pins: &GenesisPins) -> Result<GrainId, Gene
     let (slots, countability) = cover_slots(cover.slots, cover.count);
     countability?;
     for slot in &slots {
-        ControlSlot::verify(slot, &fixture.birth, birth_hash, pins.incarnation)?;
+        verify_birth_slot(slot, &fixture.birth, birth_hash, pins.incarnation)?;
     }
-    ControlSlot::verify(
+    verify_birth_slot(
         &fixture.slots[0],
         &fixture.birth,
         birth_hash,
@@ -1472,40 +1640,17 @@ fn push_root(out: &mut Vec<u8>, total: u64, root: GrainId) {
     out.extend_from_slice(&root.to_bytes());
 }
 
-struct ControlSlot;
-
-impl ControlSlot {
-    /// Wraps the exact signed birth in slot zero.
-    fn build(birth: &[u8], birth_hash: GrainId, incarnation: [u8; 16]) -> Vec<u8> {
-        let mut body = birth_hash.to_bytes().to_vec();
-        body.extend_from_slice(&incarnation);
-        push_u64s(&mut body, [0]);
-        body.push(0); // No predecessor.
-        body.extend_from_slice(&incarnation); // Slot zero uses the incarnation as its nonce.
-        push_blob(&mut body, birth);
-        encode(RecordKind::Slot, &body, SLOT_MAX_BYTES)
-    }
-
-    /// Checks slot zero against the already verified exact birth and incarnation.
-    fn verify(
-        slot: &[u8],
-        birth: &[u8],
-        birth_hash: GrainId,
-        incarnation: [u8; 16],
-    ) -> Result<(), GenesisError> {
-        let mut body =
-            Cursor::new(open_record_envelope(slot, RecordKind::Slot, 3, 1, SLOT_MAX_BYTES)?.body());
-        require(
-            take_ref(&mut body)? == birth_hash
-                && take_id(&mut body, GenesisError::Slot)? == incarnation
-                && body.u64()? == 0
-                && body.u8()? == 0
-                && take_id(&mut body, GenesisError::Slot)? == incarnation
-                && take_blob(&mut body, BIRTH_MAX_BYTES)? == birth,
-            GenesisError::Slot,
-        )?;
-        Ok(body.finish()?)
-    }
+/// Checks the slot against the verified birth, passing through decoder errors intact.
+fn verify_birth_slot(
+    bytes: &[u8],
+    birth: &[u8],
+    birth_hash: GrainId,
+    incarnation: [u8; 16],
+) -> Result<(), GenesisError> {
+    let slot = ControlSlot::decode(bytes)?;
+    require(slot.item().len() <= BIRTH_MAX_BYTES, GenesisError::Length)?;
+    slot.verify_birth(birth, birth_hash, incarnation)
+        .map_err(|_| GenesisError::Slot)
 }
 
 struct ControlCover<'a> {
