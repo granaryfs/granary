@@ -4,6 +4,7 @@
 
 """Check memory baseline accounting and fixture data without mounting."""
 
+import hashlib
 import io
 import json
 import os
@@ -21,7 +22,7 @@ from itertools import groupby
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 BENCH = runpy.run_path(Path(__file__).with_name("measure-memory.py"))
 WRITE_EXECUTABLE = runpy.run_path(Path(__file__).with_name("executable-test-support.py"))["write_executable"]
@@ -114,20 +115,24 @@ class MemoryTest(unittest.TestCase):
         self.assertEqual(row["smaps_rollup_Rss"], 80)
 
     def test_exited_process_refuses_sampling(self):
-        """Report the log tail of a child that has already exited."""
+        """Report the log tail of an exited child before reading memory or budget counters."""
         with (TemporaryDirectory() as directory,
               patch.dict(GLOBALS, page_cache_sample=lambda groups: {})):
             log = Path(directory) / "child.log"
             observation = BENCH["Observation"]([])
             with BENCH["LAB"]["process"](FAILING_COMMAND, log) as child:
                 child.wait(timeout=5)
-                with self.assertRaises(RuntimeError) as refused:
-                    observation.sample([(child, log)])
-        message = str(refused.exception)
-        self.assertIn(f"sample measured process: {Path(sys.executable).name} exited with status 7", message)
-        self.assertIn("final detail", message)
-        self.assertNotIn("-I", message)
-        self.assertLessEqual(len(message.splitlines()), 11)
+                for budgets in (None, Mock(side_effect=ConnectionRefusedError)):
+                    with self.subTest(scrape=budgets is not None):
+                        observation.body_budgets = budgets
+                        with self.assertRaises(RuntimeError) as refused:
+                            observation.sample([(child, log)])
+                        message = str(refused.exception)
+                        self.assertIn(f"sample measured process: {Path(sys.executable).name} exited with status 7",
+                                      message)
+                        self.assertIn("final detail", message)
+                        self.assertNotIn("-I", message)
+                        self.assertLessEqual(len(message.splitlines()), 11)
 
     def test_disk_and_memory_preflight_refuse_independently(self):
         check = BENCH["check_resources"]
@@ -857,8 +862,448 @@ class KernelNamesTest(unittest.TestCase):
 
 
 class ServerLoadTest(unittest.TestCase):
+    def test_minio_scope_and_case_defaults(self):
+        """Keep the external store on HTTP cases and verify the effective CLI defaults."""
+        with redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit) as failed:
+            BENCH["main"](["cache-start", "--store", "minio"])
+        self.assertEqual(failed.exception.code, 2)
+        self.assertIn("--store applies to HTTP cases", stderr.getvalue())
+        for case in ("large-answer", "upload-growth", "half-answer"):
+            with self.subTest(case=case), redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit):
+                BENCH["main"]([case, "--store", "memory"])
+            self.assertIn(f"{case} requires MinIO", stderr.getvalue())
+        for case, expected in (("uploads", None), ("slow-clients", None), ("large-answer", "minio"),
+                               ("upload-growth", "minio"), ("half-answer", "minio")):
+            capture = Mock(return_value=b"curl 8.3.0 (test)\nFeatures: HTTP2\n")
+            with self.subTest(case=case), self.http_main_fixture(capture, run := Mock()):
+                BENCH["main"]([case])
+                self.assertEqual(run.call_args.args[0].store, expected)
+
+    def test_refusals_are_counted_by_status_even_without_receipts(self):
+        """Count each refused transfer once using the headers or the receipt."""
+        with TemporaryDirectory() as directory:
+            work = Path(directory)
+            headers, log = work / "headers", work / "receipt"
+            headers.write_bytes(b"HTTP/2 503\r\n\r\n")
+            log.write_bytes(b"receipt 429 0 0 0.400000 2 0\n")
+            transfers = [(None, headers, log), (None, work / "missing", log),
+                         (None, work / "missing", work / "unknown")]
+            self.assertEqual(BENCH.get("curl_refusals", lambda *_: None)(transfers), {429: 1, 503: 1})
+
+    def test_body_sample_and_process_peak_share_a_sweep(self):
+        """Keep the budget values from the highest observed RSS and refuse a dead store."""
+        with TemporaryDirectory() as directory, patch.dict(GLOBALS, page_cache_sample=lambda _: {}):
+            log = Path(directory) / "log"
+            log.touch()
+            child = Mock(pid=7, args=["server"], **{"poll.return_value": None})
+            store = Mock(pid=8, args=["store"], **{"poll.return_value": None})
+            sizes = [{"VmRSS": 90, "RssAnon": 80, "VmHWM": 100},
+                     {"VmRSS": 60, "RssAnon": 50, "VmHWM": 110},
+                     {"VmRSS": 40, "RssAnon": 30, "VmHWM": 110}]
+            loaded = {"counted_upload_bytes": 65_536, "counted_answer_bytes": 8_192}
+            idle = {"counted_upload_bytes": 0, "counted_answer_bytes": 0}
+            events = []
+            charges = iter([loaded, idle, idle, idle])
+
+            def scrape():
+                """Record each scrape in order and return its budget observations."""
+                events.append("scrape")
+                return next(charges)
+
+            def sample(_):
+                """Record each process memory read in the same event sequence."""
+                events.append("memory")
+                return sizes.pop(0)
+
+            observation = BENCH["Observation"](())
+            observation.body_budgets = scrape
+            observation.store = (store, 9)
+            with patch.dict(GLOBALS, sample_process=sample,
+                            PROC_STAT_FIELDS=Mock(return_value=["S", "8"])):
+                for _ in range(2):
+                    observation.sample([(child, log)])
+                self.assertEqual(events, ["scrape", "memory", "scrape"] * 2)
+                peak = observation.peaks.processes[7]
+                self.assertEqual(peak["VmHWM"], 110)
+                self.assertEqual(peak["sampled_at_peak_rss_kib"]["body_budget_bytes_before_memory"], loaded)
+                self.assertEqual(peak["sampled_at_peak_rss_kib"]["body_budget_bytes_after_memory"], idle)
+                self.assertEqual(observation.after["RssAnon"], 50)
+                self.assertEqual(set(observation.peaks.processes), {7})
+                GLOBALS["PROC_STAT_FIELDS"].return_value = ["Z", "8"]
+                with self.assertRaisesRegex(RuntimeError, "MinIO exited"):
+                    observation.sample([(child, log)])
+
+    def test_store_exit_between_open_and_read_has_the_store_diagnostic(self):
+        """Report a vanished proc entry consistently whether open or read failed."""
+        store = (Mock(pid=8, **{"poll.return_value": None}), 9)
+        for error in (FileNotFoundError, ProcessLookupError):
+            with (self.subTest(error=error), patch.dict(GLOBALS, PROC_STAT_FIELDS=Mock(side_effect=error)),
+                  self.assertRaisesRegex(RuntimeError, "MinIO exited during the server measurement")):
+                BENCH["check_measured_store"](store)
+
+    def test_server_exit_mid_scrape_reports_status_and_log(self):
+        """Prefer the server's exit diagnostic when a scrape loses its response."""
+        with TemporaryDirectory() as directory, patch.dict(GLOBALS, page_cache_sample=lambda _: {}):
+            log = Path(directory) / "server.log"
+            log.write_text("server stopped during scrape")
+            child = Mock(pid=7, args=["server"], **{"poll.side_effect": [None, 7]})
+            observation = BENCH["Observation"](())
+            observation.body_budgets = Mock(side_effect=RuntimeError("malformed metrics response"))
+            with self.assertRaisesRegex(RuntimeError, "(?s)exited with status 7.*server stopped during scrape"):
+                observation.sample_memory(child, log)
+            child.wait.assert_called_once_with(timeout=1)
+
+    def test_budget_scrape_rejects_missing_duplicate_and_invalid_samples(self):
+        """Accept only one in-range decimal value per series."""
+        with TemporaryDirectory() as directory:
+            work = Path(directory)
+            pem = work / "fixture.pem"
+            pem.touch()
+            conn = MagicMock()
+            scrape = conn.getresponse.return_value.__enter__.return_value
+            scrape.status = 200
+            scrape.headers.get.return_value = None
+            upload = b"granary_server_counted_upload_bytes "
+            answer = b"granary_server_counted_answer_bytes "
+            with (patch.dict(BENCH["LAB"], local_port=lambda: 20000),
+                  patch.object(GLOBALS["ssl"], "create_default_context"),
+                  patch.object(GLOBALS["http"].client, "HTTPSConnection", return_value=conn)):
+                _, read = BENCH["body_budget_reader"](work, {}, pem, pem)
+                valid = upload + b"65536\n" + answer + b"8192\n"
+                scrape.headers.get_all.return_value = [str(len(valid))]
+                scrape.read.return_value = valid
+                self.assertEqual(read(), {"counted_upload_bytes": 65_536, "counted_answer_bytes": 8_192})
+                for invalid in (b"", upload + b"65536\n" + upload + b"-1\n",
+                                upload + b"18446744073709551616\n"):
+                    with self.subTest(invalid=invalid), self.assertRaisesRegex(RuntimeError, "counted_upload_bytes"):
+                        scrape.read.return_value = invalid + answer + b"8192\n"
+                        scrape.headers.get_all.return_value = [str(len(scrape.read.return_value))]
+                        read()
+                body = upload + b"65536\n" + answer + b"78479383\n"
+                raw = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body) + body[:-5]
+                http = GLOBALS["http"].client
+                response = http.HTTPResponse(Mock(makefile=Mock(return_value=io.BytesIO(raw))))
+                response.begin()
+                conn.getresponse.return_value = response
+                with self.assertRaisesRegex(RuntimeError, "incomplete"):
+                    read()
+
+    def test_large_answer_requires_body_evidence_and_full_framing(self):
+        """Exercise the answer result path with literal receipts, including short reads."""
+        measure = BENCH.get("measure_large_answer")
+        self.assertIsNotNone(measure, "missing large answer case")
+        with TemporaryDirectory() as directory:
+            work = Path(directory)
+            child = Mock(**{"poll.return_value": 0})
+            header, receipt = work / "header", work / "receipt"
+            header.write_bytes(b"HTTP/2 206\r\ncontent-range: bytes 0-78479382/*\r\n"
+                               b"content-length: 78479383\r\n\r\n")
+            observation = Mock()
+            start = Mock(return_value=(child, header, receipt))
+            observation.wait.side_effect = lambda children, ready: 2 if ready() else None
+            receipt.write_bytes(b"receipt 206 0 78479383 0.400000 2 0\n")
+            end, row = measure("large-answer", observation, None, start, None, "url", work, {})
+            self.assertEqual((end, row["range_bytes"]), (2, 78_479_383))
+            self.assertAlmostEqual(row["work_count"], 74.8437719)
+            child.poll.return_value = -signal.SIGKILL
+            with self.assertRaisesRegex(RuntimeError, "did not complete"):
+                measure("large-answer", observation, None, start, None, "url", work, {})
+            child.poll.return_value = 0
+            receipt.write_bytes(b"receipt 206 0 1 0.400000 2 0\n")
+            with self.assertRaisesRegex(RuntimeError, "did not complete"):
+                measure("large-answer", observation, None, start, None, "url", work, {})
+
+    def test_half_answer_reads_exactly_half_from_a_live_pipe(self):
+        """Drive the actual pipe reader against a writer that can run ahead of halfway."""
+        extent = 2 * (1 << 20) + 1
+        for failure in (None, "short", "stalled", "interrupted", "final-exit", "last-exit", "final-wire"):
+            with self.subTest(failure=failure), TemporaryDirectory() as directory:
+                work = Path(directory)
+                curl = work / "curl"
+                WRITE_EXECUTABLE(curl, f"#!{sys.executable} -I\n" + f"""
+import sys
+import time
+from pathlib import Path
+
+args = sys.argv
+Path(args[args.index("--dump-header") + 1]).write_bytes(
+    b"HTTP/2 206\\r\\ncontent-range: bytes 0-{extent - 1}/*\\r\\n"
+    b"content-length: {extent}\\r\\n\\r\\n")
+output = args[args.index("--output") + 1]
+if {failure!r} == "stalled":
+    time.sleep(30)
+elif output == "-":
+    sys.stdout.buffer.write(b"x" * (100 if {failure!r} == "short" else {extent}))
+    sys.stdout.buffer.flush()
+else:
+    Path(output).write_bytes(b"x" * {extent})
+""", 0o755)
+                observation = Mock()
+                children = []
+                consumed = 0
+                saw_half = None
+                wire = Mock(side_effect=RuntimeError("invalid final TCP delivery") if failure == "final-wire" else None)
+                clock = GLOBALS["monotonic"]
+                raw_read = os.read
+
+                def read(fd, size):
+                    """Count bytes actually consumed from the writer's pipe."""
+                    nonlocal consumed, saw_half
+                    data = raw_read(fd, size)
+                    if children and children[0].stdout is not None and fd == children[0].stdout.fileno():
+                        consumed += len(data)
+                        if consumed == extent // 2 and saw_half is None:
+                            saw_half = clock()
+                    return data
+
+                def start(label, url, *options, **kwargs):
+                    """Run the writer through the normal transfer entry point."""
+                    transfer = BENCH["curl_transfer"](processes, work, label, {}, curl, "cert", url,
+                                                     *options, **kwargs)
+                    children.append(transfer[0])
+                    if failure == "last-exit":
+                        # Something else kills the reader between the last check and its planned end.
+                        transfer[0].terminate = lambda: (transfer[0].kill(), transfer[0].wait(timeout=2))
+                    return transfer
+
+                def sample(*_):
+                    """Interrupt before the cutoff or make the writer die in the final sweep."""
+                    if failure == "interrupted":
+                        raise KeyboardInterrupt
+                    if failure == "final-exit" and saw_half is not None and clock() - saw_half >= hold:
+                        children[0].kill()
+                        children[0].wait(timeout=2)
+
+                hold = 3 if failure is None else 0.05
+                observation.start = clock()
+                observation.wait.side_effect = BENCH["Observation"].wait.__get__(observation)
+                observation.sample.side_effect = sample
+                expected = {"short": "before halfway", "stalled": "did not reach readiness",
+                            "final-exit": "reader exited", "last-exit": "reader exited", "final-wire": "invalid final TCP delivery"}
+                with (BENCH["ExitStack"]() as processes,
+                      patch.dict(GLOBALS, LARGE_ANSWER_BYTES=extent, HALF_HOLD_SECONDS=hold,
+                                 READY_TIMEOUT=0.35 if failure == "stalled" else 6,
+                                 slow_wire_bytes=wire),
+                      patch.object(os, "read", side_effect=read)):
+                    measure = BENCH["measure_large_answer"]
+                    args = ("half-answer", observation, None, start, "address", "url", work, {})
+                    if failure is None:
+                        _, row = measure(*args)
+                        self.assertEqual((row["downloaded_bytes"], consumed), (extent // 2,) * 2)
+                        self.assertGreaterEqual(clock() - saw_half, 3)
+                        self.assertEqual((row["hold_seconds"], row["completed_answers"]), (3, 0))
+                        self.assertGreater(row["first_body_byte_sweep_upper_bound_p95_ms"], 0)
+                        wire.assert_called_once_with("address", {children[0].pid}, {}, extent=extent)
+                        self.assertEqual(children[0].wait(timeout=2), -signal.SIGTERM)
+                    elif failure == "interrupted":
+                        with self.assertRaises(KeyboardInterrupt):
+                            measure(*args)
+                        # Its process context ends the reader, so a wait cannot replace the interrupt.
+                        self.assertIsNone(children[0].poll())
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, expected[failure]):
+                            measure(*args)
+                    if failure == "stalled":
+                        self.assertLess(clock() - observation.start, 2)
+                self.assertIsNotNone(children[0].poll())
+                self.assertNotIn("--limit-rate", children[0].args)
+                self.assertFalse((work / "answer.body").exists())
+                receipt = children[0].args[children[0].args.index("--write-out") + 1]
+                self.assertTrue(receipt.startswith("%{stderr}"))
+
+    def test_upload_growth_counts_exact_body_and_reports_send_time(self):
+        """Count a created 64 MiB plus 64 KiB PUT and reject a short or refused receipt."""
+        with TemporaryDirectory() as directory:
+            work = Path(directory)
+            child = Mock(args=["curl"], **{"poll.return_value": 0})
+            headers, log = work / "headers", work / "log"
+            observation = Mock()
+            observation.wait.side_effect = lambda children, ready: 2 if ready() else None
+            for status, size in ((201, 67_174_400), (201, 67_108_864), (503, 67_174_400)):
+                log.write_text("12:00:00.000000 > PUT /bin/test HTTP/2\n"
+                               "12:00:00.300000 * upload completely sent off\n"
+                               f"receipt {status} {size} 0 0.400000 2 0\n")
+                kwargs = dict(bin_bytes=67_174_400, measured=True)
+                measure = BENCH["measure_uploads"]
+                if status == 201 and size == 67_174_400:
+                    end, data = measure(observation, None, [(child, headers, log)], log, **kwargs)
+                    self.assertEqual((end, data["work_count"]), (2, 64.0625))
+                    self.assertEqual((data["upload_send_p95_ms"], data["upload_complete_p95_ms"]), (300, 400))
+                else:
+                    with self.assertRaises(RuntimeError):
+                        measure(observation, None, [(child, headers, log)], log, **kwargs)
+                    refusals = BENCH["curl_refusals"]([(child, headers, log)])
+                    self.assertEqual(refusals, {503: 1} if status == 503 else {})
+
+    def test_minio_supervisor_closes_on_failure_and_interrupt(self):
+        """Use the fixture child context even when readiness or the server case fails."""
+        start = BENCH.get("measured_store")
+        self.assertIsNotNone(start, "missing MinIO supervisor")
+        for failure in (RuntimeError, KeyboardInterrupt, None):
+            with self.subTest(failure=failure), TemporaryDirectory() as directory:
+                alive = []
+
+                @contextmanager
+                def process(command, log, env, *, wait_group):
+                    """Record the child context's lifetime."""
+                    alive.append(command[1])
+                    log.write_text("minio ready on 127.0.0.1:20000 (pid 9)\n")
+                    try:
+                        yield Mock(pid=8, **{"poll.return_value": None})
+                    finally:
+                        alive.pop()
+
+                mapping = Mock(return_value={"GRANARY_STORE_ENDPOINT": "http://127.0.0.1:20000"})
+                with (patch.dict(BENCH["LAB"], process=process, local_port=lambda: 20000, s3_environment=mapping),
+                      patch.dict(BENCH["LAB"]["listening"].__globals__, wait_for=Mock(side_effect=failure)),
+                      patch.dict(GLOBALS, PROC_STAT_FIELDS=Mock(return_value=["S", "8"])),
+                      BENCH["ExitStack"]() as stack):
+                    if failure is None:
+                        env, _ = start(stack, Path(directory), {})
+                        self.assertEqual(env["GRANARY_STORE_ENDPOINT"], "http://127.0.0.1:20000")
+                        self.assertEqual(alive, ["serve-offline"])
+                        mapping.assert_called_once()
+                    else:
+                        with self.assertRaises(failure):
+                            start(stack, Path(directory), {})
+            self.assertEqual(alive, [])
+
+    def test_a_signal_during_cleanup_still_ends_the_child(self):
+        """Interrupt the TERM call or the wait after it, and expect a child that ignores TERM killed and reaped."""
+        killpg = os.killpg
+        for moment in ("send", "wait"):
+            with self.subTest(moment=moment), TemporaryDirectory() as directory:
+                log = Path(directory) / "child.log"
+                ready = Path(directory) / "ready"
+                script = f"trap '' TERM; touch {shlex.quote(str(ready))}; while :; do sleep 0.02; done"
+                child = None
+
+                def send(group, signum):
+                    """Send the signal, and interrupt after the TERM in the send case."""
+                    killpg(group, signum)
+                    if signum == signal.SIGTERM and moment == "send":
+                        raise KeyboardInterrupt
+
+                def interrupt(timeout):
+                    """Interrupt the first wait only."""
+                    del child.wait
+                    raise KeyboardInterrupt
+
+                try:
+                    with (patch.object(os, "killpg", send), self.assertRaises(KeyboardInterrupt),
+                          BENCH["LAB"]["process"](["sh", "-c", script], log) as child):
+                        BENCH["LAB"]["wait_for"](child, ready.exists, log)
+                        if moment == "wait":
+                            child.wait = interrupt
+                    self.assertIsNotNone(child)
+                    self.assertEqual(child.returncode, -signal.SIGKILL)
+                finally:
+                    if child is not None and child.returncode is None:
+                        # The instance may still hold the interrupting wait.
+                        child.__dict__.pop("wait", None)
+                        child.kill()
+                        child.wait(timeout=2)
+
+    def test_offline_harness_owns_cleanup_and_keeps_the_minio_log_private(self):
+        """Run the shell supervisor against a pinned stand-in without any network probes."""
+        for mode in ("term", "stalled-probe", "double-term", "offline", "timeout", "existing", "start"):
+            with self.subTest(mode=mode), TemporaryDirectory() as directory:
+                work = Path(directory)
+                scripts = work / "scripts"
+                scripts.mkdir()
+                source = (BENCH["SCRIPTS"] / "minio-harness.sh").read_text()
+                harness = scripts / "minio-harness.sh"
+                WRITE_EXECUTABLE(harness, source, 0o755)
+                WRITE_EXECUTABLE(work / "uname", '#!/bin/sh\ncase "$1" in -s) echo Linux;; *) echo x86_64;; esac\n', 0o755)
+                path = f"{work}:{os.environ.get('PATH', os.defpath)}"
+                binary = work / subprocess.check_output([harness, "path"], timeout=5,
+                    env={"PATH": path}).decode().strip()
+                binary.parent.mkdir(parents=True)
+                term_modes = ("term", "stalled-probe", "double-term")
+                sleeping = work / "sleeping"
+                stopping = work / "stopping"
+                action = "exit 7"
+                if mode in term_modes:
+                    action = f"touch {shlex.quote(str(sleeping))}\nexec sleep 30"
+                if mode == "double-term":
+                    action = (f"trap 'touch \"$STOPPING\"; sleep 0.5; exit 0' TERM\n"
+                              f"touch {shlex.quote(str(sleeping))}\nwhile :; do sleep 0.02; done")
+                WRITE_EXECUTABLE(binary, f'#!/bin/sh\nprintf "%s\\n" "$MINIO_ROOT_PASSWORD"\n{action}\n', 0o755)
+                pin = hashlib.sha256(binary.read_bytes()).hexdigest()
+                if mode == "timeout":
+                    self.assertEqual(source.count("SECONDS + 30"), 1)
+                    source = source.replace("SECONDS + 30", "SECONDS + 2")
+                source = re.sub(r'^SHA_LINUX_AMD64="[0-9a-f]+"$', f'SHA_LINUX_AMD64="{pin}"', source, flags=re.M)
+                WRITE_EXECUTABLE(harness, source, 0o755)
+                data = work / "data 'fixture'"
+                env = {"PATH": path, "MINIO_ROOT_USER": "fixture",
+                       "MINIO_ROOT_PASSWORD": "synthetic-log-sentinel", "STOPPING": str(stopping)}
+                # The first probe finds a free port. Later probes force the dead-child branch.
+                probe = ("exit 1" if mode in ("term", "timeout")
+                         else f"test -e {shlex.quote(str(data / 'minio.pid'))}")
+                if mode in term_modes:
+                    probing = work / "probing"
+                    probe = (f'test -s {shlex.quote(str(data / "minio.pid"))} || exit 1\n'
+                             f'touch {shlex.quote(str(probing))}\n')
+                    if mode == "stalled-probe":
+                        probe += ('while [ "$#" -gt 0 ] && [ "$1" != "--max-time" ]; do shift; done\n'
+                                  'sleep "${2:-30}"\n')
+                    probe += "exit 1"
+                WRITE_EXECUTABLE(work / "curl", f"#!/bin/sh\n{probe}\n", 0o755)
+                WRITE_EXECUTABLE(work / "ps", '#!/bin/sh\nkill -0 "$4" 2>/dev/null && echo S\n', 0o755)
+                if mode == "term":
+                    resolved_sleep = work / "resolved-sleep"
+                    WRITE_EXECUTABLE(work / "sleep", f'#!/bin/sh\n'
+                        f'if [ "$1" = 30 ]; then touch {shlex.quote(str(resolved_sleep))}; fi\n'
+                        f'exec {shlex.quote(shutil.which("sleep"))} "$@"\n', 0o755)
+                if mode == "existing":
+                    data.mkdir()
+                    (data / "keep").touch()
+                command = [harness, "start" if mode == "start" else "serve-offline", data, "20000"]
+                if mode in term_modes:
+                    log = work / "supervisor.log"
+                    read_fd, write_fd = os.pipe()
+                    with log.open("wb") as stream, subprocess.Popen(
+                            command, env=env, stdout=stream, stderr=stream,
+                            start_new_session=True, pass_fds=(write_fd,)) as child:
+                        os.close(write_fd)
+                        try:
+                            pidfile = data / "minio.pid"
+                            BENCH["LAB"]["wait_for"](child, lambda: pidfile.exists() and pidfile.stat().st_size, log)
+                            BENCH["LAB"]["wait_for"](child, sleeping.exists, log)
+                            BENCH["LAB"]["wait_for"](child, probing.exists, log)
+                            child.terminate()
+                            if mode == "double-term":
+                                BENCH["LAB"]["wait_for"](child, stopping.exists, log)
+                                child.terminate()
+                            self.assertEqual(child.wait(timeout=3), 143)
+                            self.assertTrue(select.select([read_fd], [], [], 0)[0], "MinIO still holds the pipe")
+                            self.assertFalse(data.exists())
+                            if mode == "term":
+                                self.assertTrue(resolved_sleep.exists(), "MinIO stand-in bypassed PATH for sleep")
+                        finally:
+                            os.close(read_fd)
+                            with suppress(ProcessLookupError):
+                                os.killpg(child.pid, signal.SIGKILL)
+                else:
+                    result = subprocess.run(command, env=env, capture_output=True, timeout=5)
+                    self.assertEqual(result.returncode, 1)
+                    if mode == "existing":
+                        self.assertTrue((data / "keep").exists())
+                    elif mode == "start":
+                        self.assertIn(b"granary-test-secret", result.stderr)
+                        self.assertTrue(data.is_dir())
+                    else:
+                        if mode == "timeout":
+                            retry = result.stderr.decode().strip().split("retry with ")[-1]
+                            self.assertEqual(shlex.split(retry), list(map(str, command)))
+                        else:
+                            self.assertIn(b"not alive", result.stderr)
+                        self.assertNotIn(b"synthetic-log-sentinel", result.stdout + result.stderr)
+                        self.assertFalse(data.exists())
+
     def test_help_and_missing_bin_name_the_complete_build_command(self):
-        """Show the codec build in help and in the missing-fixture refusal."""
+        """Show the implicit stores and codec build in help, and the build in the fixture refusal."""
         with redirect_stdout(io.StringIO()) as output, self.assertRaises(SystemExit) as helped:
             BENCH["main"](["--help"])
         self.assertEqual(helped.exception.code, 0)
@@ -869,6 +1314,8 @@ class ServerLoadTest(unittest.TestCase):
         self.assertEqual(refused.exception.code, 1)
         self.assertTrue(diagnostic.getvalue().rstrip().endswith(BENCH["BUILD_BIN"]))
         self.assertIn(BENCH["BUILD_BIN"], " ".join(output.getvalue().split()))
+        self.assertIn("MinIO is implicit for large-answer, upload-growth, and half-answer",
+                      " ".join(output.getvalue().split()))
         self.assertIn("need curl 8.3 or later with HTTP/2 support", output.getvalue())
 
     def test_planned_concurrency_and_venue(self):
@@ -908,6 +1355,29 @@ class ServerLoadTest(unittest.TestCase):
         self.assertIn(failure, diagnostic.getvalue())
         self.assertTrue(diagnostic.getvalue().rstrip().endswith(
             "python3 -I scripts/measure-memory.py slow-clients --size large --repetitions 3"))
+
+    def test_full_tcp_counter_names_curl_and_the_pipe_held_case(self):
+        """Explain a refused TCP counter without claiming the entire payload arrived."""
+        args = ["slow-clients", "--store", "minio", "--size", "large"]
+
+        def capture(command, **kwargs):
+            """Return the installed build and an over-threshold receive counter."""
+            if command[0] == "ss":
+                return b'users:(("curl",pid=20,fd=5)) bytes_received:8500000'
+            return b"curl 8.5.0 (test)\nFeatures: HTTP2\n"
+
+        def run(*args):
+            """Pass the actual TCP refusal through the CLI's error path."""
+            BENCH["slow_wire_bytes"]("address", {20}, {})
+
+        with self.http_main_fixture(capture, run) as diagnostic, self.assertRaises(SystemExit) as refused:
+            BENCH["main"](args)
+        self.assertEqual(refused.exception.code, 1)
+        self.assertIn("8500000 TCP bytes", diagnostic.getvalue())
+        self.assertIn("TLS and HTTP/2 framing", diagnostic.getvalue())
+        self.assertIn("curl 8.5.0 may receive ahead of its slow output", diagnostic.getvalue())
+        self.assertTrue(diagnostic.getvalue().rstrip().endswith(
+            "python3 -I scripts/measure-memory.py half-answer"))
 
     def test_http_cases_check_curl_once_before_repetitions(self):
         """Require a curl with HTTP/2 and the needed output for every HTTP case."""
@@ -1014,6 +1484,12 @@ class ServerLoadTest(unittest.TestCase):
                 ("uploads", "broken-and-overload", "1 overload refusal"),
                 ("uploads", "broken-and-header-overload", "1 overload refusal"),
                 ("slow-clients", None, ""),
+                ("slow-clients", "minio", ""),
+                ("slow-clients", "minio-probe-overload", "HTTP refusals by status: {503: 1}"),
+                ("slow-clients", "minio-exits-on-shutdown", "MinIO exited during the server measurement"),
+                ("slow-clients", "minio-server-exits", "exited with status 7"),
+                ("large-answer", "minio-large-answer", ""),
+                ("large-answer", "minio-seed-timeout", "load the large-answer fixture bin"),
                 ("slow-clients", "seed-failure", "completed 0 of 1 uploads"),
                 ("slow-clients", "staggered", "held window"),
                 ("slow-clients", "staggered-success", ""),
@@ -1021,6 +1497,7 @@ class ServerLoadTest(unittest.TestCase):
                 ("slow-clients", "no-first-answer", "< HTTP/"),
                 ("slow-clients", "stalled", "completed 0 of 8"),
                 ("slow-clients", "failed-probe", "fast probe did not complete"),
+                ("slow-clients", "killed-probe", "fast probe did not complete"),
                 ("slow-clients", "probe-overload", "1 overload refusal"),
                 ("slow-clients", "missing-baseline", "could not sample RssAnon with the bin loaded and no readers"),
                 ("uploads", "server", "server stopped unexpectedly"),
@@ -1029,7 +1506,7 @@ class ServerLoadTest(unittest.TestCase):
                 ("slow-clients", "wire", "could not verify TCP delivery")):
             with (self.subTest(case=case, failure=failure),
                   TemporaryDirectory() as directory, patch.dict(os.environ),
-                  redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO())):
+                  redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as summary):
                 scratch = Path(directory)
                 tick = 0
                 idle_sampled = False
@@ -1055,15 +1532,16 @@ class ServerLoadTest(unittest.TestCase):
                         return b"curl 8.3.0 (test) libcurl/8.3.0\nFeatures: HTTP2\n"
                     if command[0] == "git":
                         return b"commit"
-                    _, work, count = command
+                    _, work, count, *_ = command
                     digests = [f"{index:064x}" for index in range(int(count))]
                     for digest in digests:
                         with (work / digest).open("wb") as stream:
-                            stream.truncate(100 if failure == "fixture" else 64 << 20)
+                            stream.truncate(100 if failure == "fixture" else
+                                            78_479_383 if case == "large-answer" else 64 << 20)
                     return "\n".join(digests).encode()
 
                 @contextmanager
-                def transfer(command, log, env, *, cwd=None):
+                def transfer(command, log, env, *, cwd=None, pipe_stdout=False):
                     """Write the curl wire evidence for creation, held responses and the probe."""
                     self.assertEqual(command[0], curl)
                     headers = Path(command[command.index("--dump-header") + 1])
@@ -1135,7 +1613,8 @@ class ServerLoadTest(unittest.TestCase):
                             outputs[log] = "curl: earlier diagnostic\n" * 200 + "curl: seed diagnostic\n"
                         else:
                             outputs[headers] = "HTTP/2 201\r\n\r\n"
-                            outputs[log] = "\nreceipt 201 67108864 0 0.400000 2 0\n"
+                            extent = 78_479_383 if case == "large-answer" else 64 << 20
+                            outputs[log] = f"\nreceipt 201 {extent} 0 0.400000 2 0\n"
                         code = {"failed-transfer": 28, "seed-failure": 35}.get(failure, 0)
                         done_at = int(case == "uploads" and failure != "early-success")
                     elif "--limit-rate" in command:
@@ -1148,7 +1627,7 @@ class ServerLoadTest(unittest.TestCase):
                         if body != Path(os.devnull):
                             bodies.append(body)
                             with body.open("wb") as stream:
-                                stream.truncate(512)
+                                stream.truncate(0 if failure == "minio" else 512)
                         start = f"12:00:{len(readers):02d}.000000"
                         answer = f"12:00:{len(readers):02d}.100000"
                         if len(readers) == 1:
@@ -1162,14 +1641,24 @@ class ServerLoadTest(unittest.TestCase):
                             with log.open("ab") as stream:
                                 stream.write(response_line)
                         code, done_at = 28, 3 if failure == "staggered" else 6
+                    elif case == "large-answer":
+                        body = Path(command[command.index("--output") + 1])
+                        with body.open("wb") as stream:
+                            stream.truncate(78_479_383)
+                        outputs[log] = "\nreceipt 206 0 78479383 0.400000 2 0\n"
+                        outputs[headers] = ("HTTP/2 206\r\ncontent-range: bytes 0-78479382/*\r\n"
+                                            "content-length: 78479383\r\n\r\n")
+                        code, done_at = 0, 1
                     else:
-                        status = {"probe-overload": 503, "failed-probe": 0}.get(failure, 206)
+                        status = {"probe-overload": 503, "minio-probe-overload": 503,
+                                  "failed-probe": 0}.get(failure, 206)
                         exitcode = 7 if failure == "failed-probe" else 0
                         outputs[log] = f"\nreceipt {status:03d} 0 4096 0.300000 2 {exitcode}\n"
                         if status and failure != "probe":
                             outputs[headers] = (f"HTTP/2 {status}\r\ncontent-range: bytes 0-4095/*\r\n"
                                                 "content-length: 4096\r\n\r\n")
-                        code, done_at = exitcode, 6 if failure == "probe" else tick
+                        code = -signal.SIGKILL if failure == "killed-probe" else exitcode
+                        done_at = 6 if failure == "probe" else tick
                     child = SimpleNamespace(pid=100 + len(list(log.parent.glob("*.log"))),
                                             args=command)
 
@@ -1185,6 +1674,8 @@ class ServerLoadTest(unittest.TestCase):
 
                     def wait(timeout):
                         """Reject waiting for a slow reader's timer after the cutoff."""
+                        if failure == "minio-seed-timeout":
+                            raise subprocess.TimeoutExpired(command, timeout)
                         self.assertFalse("--limit-rate" in command, "waited for the slow reader's receipt")
                         return poll()
 
@@ -1235,6 +1726,20 @@ class ServerLoadTest(unittest.TestCase):
                                         "missing-receipt", "unreadable-receipt", "failed-transfer",
                                         "broken-and-overload", "broken-and-header-overload")
                                        else "small", repetitions=1, curl=curl)
+                minio = bool(failure and failure.startswith("minio"))
+                if minio:
+                    args.store = "minio"
+                store_stat = Mock(return_value=["S", "8"])
+                if failure == "minio-exits-on-shutdown":
+                    server.terminate.side_effect = lambda: setattr(store_stat, "return_value", ["Z", "8"])
+
+                def budgets():
+                    """Answer one scrape, or lose it with the server."""
+                    if failure == "minio-server-exits":
+                        server.poll.side_effect = lambda: 7
+                        raise ConnectionRefusedError
+                    return {"counted_upload_bytes": 0, "counted_answer_bytes": 8 << 20}
+
                 fails = bool(expected)
                 with (patch.dict(BENCH["LAB"], writable_server_process=serve, process=transfer,
                                  tls_keys=lambda work: (None, None, "pin")),
@@ -1243,6 +1748,11 @@ class ServerLoadTest(unittest.TestCase):
                           | ({} if failure == "missing-baseline" else {"RssAnon": "14 kB"})),
                                  available_ram_bytes=lambda *args: 8 << 30,
                                  page_cache_sample=lambda groups: {}, sample_process=sample,
+                                 measured_store=lambda stack, work, env: (
+                                     env, (Mock(pid=8, **{"poll.return_value": None}), 9)),
+                                 PROC_STAT_FIELDS=store_stat,
+                                 body_budget_reader=lambda work, env, *args: (env, budgets),
+                                 RESET_PEAK_MEMORY=lambda _: None,
                                  slow_wire_bytes=wire, monotonic=clock,
                                  sleep=lambda seconds: None)):
                     if fails:
@@ -1272,8 +1782,21 @@ class ServerLoadTest(unittest.TestCase):
                         self.assertEqual(row["case"], case)
                         self.assertEqual(row["throughput_unit"], "MiB/s")
                         self.assertEqual(row["process_kernel_peak_rss_kib"], 120)
+                        if minio:
+                            self.assertEqual(row["first_body_byte_sweep_upper_bound_p95_ms"],
+                                             4000 if case == "slow-clients" else 0)
+                            self.assertEqual(row["sample_sleep_ms"], 50)
+                            self.assertEqual(row["http_refusals_by_status"], {})
+                            self.assertEqual(row["server_memory_at_end"]["body_budget_bytes_before_memory"]
+                                             ["counted_answer_bytes"], 8 << 20)
+                            self.assertEqual(row["server_memory_after_clients"]["RssAnon"], 30)
+                        if minio:
+                            self.assertIn("before and after the sampled peak RSS, phase-end and post-client "
+                                          "memory readings", summary.getvalue())
+                        if case == "large-answer":
+                            self.assertEqual(row["waiting_ms"], 60_000)
                         if case == "slow-clients":
-                            expected_wire = {"staggered-success": [4, 64], "slow-launch": [8, 68]}
+                            expected_wire = {"minio": [4, 64], "staggered-success": [4, 64], "slow-launch": [8, 68]}
                             self.assertEqual(wire_times, expected_wire.get(failure, [0, 60]))
                             self.assertEqual(row["max_tcp_received_bytes_at_60_seconds"], 2000000)
                             self.assertEqual(row["work_count"], 7.5)
@@ -1304,7 +1827,7 @@ class ServerLoadTest(unittest.TestCase):
                 check("127.0.0.1:12345", {20, 22}, {})
         with patch.dict(GLOBALS, CAPTURE=lambda *args, **kwargs:
                         socket_rows.replace(b"2000000", b"8388608")):
-            with self.assertRaisesRegex(RuntimeError, "reached the full range size"):
+            with self.assertRaisesRegex(RuntimeError, "received 8388608 TCP bytes"):
                 check("127.0.0.1:12345", {20, 21}, {})
 
     def test_curl_range_receipt_refuses_a_short_declared_body(self):

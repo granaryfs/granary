@@ -33,6 +33,8 @@ pub(crate) fn sources() -> MetricsSources<'static> {
         connections: 0,
         connection_limit: 0,
         shield: None,
+        #[cfg(feature = "measure-bodies")]
+        counted_body_bytes: None,
     }
 }
 
@@ -187,11 +189,21 @@ fn metrics_maximum_values_fit_exposition_bounds() {
                 connections: u64::MAX,
                 connection_limit: u64::MAX,
                 shield: Some(&shield),
+                #[cfg(feature = "measure-bodies")]
+                counted_body_bytes: Some((u64::MAX, u64::MAX)),
             })
             .render_prometheus()
             .unwrap();
         let mut sample_count = 0;
         let mut metadata_count = 0;
+        #[cfg(feature = "measure-bodies")]
+        for kind in ["upload", "answer"] {
+            let sample = format!("granary_server_counted_{kind}_bytes {}", u64::MAX);
+            assert!(
+                output.lines().any(|line| line == sample),
+                "missing {sample}"
+            );
+        }
         for line in output.lines() {
             if line.starts_with('#') {
                 metadata_count += 1;
@@ -201,10 +213,12 @@ fn metrics_maximum_values_fit_exposition_bounds() {
                 assert!(line.len() < 128, "{line}");
             }
         }
-        assert_eq!(sample_count, expected);
-        assert!(METRICS_MAX_SERIES - sample_count >= 72);
-        assert!(metadata_count <= 2 * 33);
-        assert_eq!(output.len(), max_bytes);
+        let measuring = usize::from(cfg!(feature = "measure-bodies"));
+        let body_series = 2 * measuring;
+        assert_eq!(sample_count, expected + body_series);
+        assert!(METRICS_MAX_SERIES - sample_count >= 72 - body_series);
+        assert!(metadata_count <= 2 * (33 + body_series));
+        assert_eq!(output.len(), max_bytes + 390 * measuring);
         assert!(output.len() < 65_536 && output.ends_with('\n'));
     }
 }

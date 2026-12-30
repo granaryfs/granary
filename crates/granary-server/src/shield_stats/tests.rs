@@ -141,6 +141,8 @@ fn sources(shield: &ShieldMetrics) -> MetricsSources<'_> {
         connections: 0,
         connection_limit: 0,
         shield: Some(shield),
+        #[cfg(feature = "measure-bodies")]
+        counted_body_bytes: None,
     }
 }
 

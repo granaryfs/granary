@@ -42,6 +42,8 @@ pub struct MetricsSnapshot {
     connection_limit: u64,
     publication: Option<PublicationSnapshot>,
     shield: Option<ShieldSample>,
+    #[cfg(feature = "measure-bodies")]
+    counted_body_bytes: Option<(u64, u64)>,
 }
 
 impl MetricsSnapshot {
@@ -71,6 +73,8 @@ impl MetricsSnapshot {
                     decisions: load_cells(&counters.decisions),
                 }),
             shield: sources.shield.and_then(|shield| shield.sample),
+            #[cfg(feature = "measure-bodies")]
+            counted_body_bytes: sources.counted_body_bytes,
         }
     }
 
@@ -82,6 +86,11 @@ impl MetricsSnapshot {
     pub fn render_prometheus(&self) -> Result<String, OutputLimit> {
         let mut text = Text::new(MAX_BYTES, MAX_LINE, METRICS_MAX_SERIES);
         self.write_common(&mut text)?;
+        #[cfg(feature = "measure-bodies")]
+        if let Some((upload, answer)) = self.counted_body_bytes {
+            COUNTED_UPLOAD_BYTES.gauge(&mut text, upload)?;
+            COUNTED_ANSWER_BYTES.gauge(&mut text, answer)?;
+        }
         if let Some(publication) = self.publication {
             publication.write(&mut text)?;
         }
@@ -374,6 +383,12 @@ macro_rules! families {
             kind: $kind,
         };)+
     };
+}
+
+#[cfg(feature = "measure-bodies")]
+families! {
+    COUNTED_UPLOAD_BYTES: "counted_upload_bytes", "gauge", "Bytes charged to the live upload-body budget.";
+    COUNTED_ANSWER_BYTES: "counted_answer_bytes", "gauge", "Bytes charged to the live answer-body budget.";
 }
 
 families! {

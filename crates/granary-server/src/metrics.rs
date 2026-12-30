@@ -61,6 +61,9 @@ pub struct MetricsSources<'a> {
     pub connection_limit: u64,
     /// Shield scrape state, retained across scrapes to preserve invalidity.
     pub shield: Option<&'a ShieldMetrics>,
+    /// Bytes charged to the upload and answer budgets, respectively.
+    #[cfg(feature = "measure-bodies")]
+    pub counted_body_bytes: Option<(u64, u64)>,
 }
 
 /// One shield's scrape-ordered counters and latest occupancy.
