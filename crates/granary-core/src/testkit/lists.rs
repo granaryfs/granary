@@ -15,8 +15,8 @@ use crate::lists::path::TreePath;
 use crate::lists::rules::{RuleRow, VolumeRules};
 use crate::manifest::Name;
 use crate::root::{
-    ControlRoute, ControlRouteConfig, CopyLane, NumberedScope, RootLocation, RootLocator,
-    RootProtocol,
+    ControlRoute, ControlRouteConfig, CopyLane, NumberedScope, ReceiptSetup, RootLocation,
+    RootLocator, RootProtocol,
 };
 
 mod walk;
@@ -40,6 +40,8 @@ pub struct OrderedBlocksProbeOutcome {
     pub locator: bool,
     /// Whether the input decoded and canonically re-encoded as a [`ControlRoute`].
     pub route: bool,
+    /// Whether the input decoded and canonically re-encoded as a [`ReceiptSetup`].
+    pub receipt_setup: bool,
     /// Record number parsed by the fixed [`NumberedScope`] fixture, if any.
     pub numbered: Option<u64>,
     /// Copy number parsed by the fixed [`CopyLane`] fixture, if any.
@@ -129,9 +131,9 @@ pub fn control_names_fixture() -> &'static (NumberedScope, CopyLane) {
 }
 
 /// Exercises scoped and neutral ordered blocks, path and record value descriptors,
-/// control locators and routes, and storage names.
+/// control locators and routes, receipt setups, and storage names.
 ///
-/// Returns acceptance for value blocks, value descriptors, scoped blocks, locators and routes,
+/// Returns acceptance for value blocks, value descriptors, scoped blocks, locators, routes and setups,
 /// plus any numbers parsed by the fixed numbered scope and copy lane.
 ///
 /// # Panics
@@ -166,6 +168,12 @@ pub fn ordered_blocks_decode_probe(data: &[u8]) -> OrderedBlocksProbeOutcome {
     } else {
         false
     };
+    let receipt_setup = if let Ok(setup) = ReceiptSetup::decode(data) {
+        assert_eq!(setup.encode(), data);
+        true
+    } else {
+        false
+    };
     let (scope, lane) = control_names_fixture();
     let numbered = scope.parse_number(data);
     if let Some(number) = numbered {
@@ -181,6 +189,7 @@ pub fn ordered_blocks_decode_probe(data: &[u8]) -> OrderedBlocksProbeOutcome {
         scoped_block,
         locator,
         route,
+        receipt_setup,
         numbered,
         copy,
     }

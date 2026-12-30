@@ -872,3 +872,31 @@ fn replay_immutable_format_vectors() {
         probe(&std::fs::read(vectors.join(file)).unwrap());
     }
 }
+
+/// Checks that the receipt setup from the independent birth fixture reaches its decoder.
+#[test]
+fn receipt_setup_corpus_reaches_the_registered_decoder() {
+    let birth = include_bytes!("../../granary-store/src/crypto/tests/genesis/fixtures/birth.bin");
+    let mut seed =
+        std::fs::read(fuzz_dir().join("corpus/ordered_blocks_decode/lab-receipt-setup")).unwrap();
+    assert_eq!(seed, birth[647..844]);
+    let (_, probe) = REGISTRY
+        .iter()
+        .find(|(name, _)| *name == "ordered_blocks_decode")
+        .unwrap();
+    LAST_ORDERED_BLOCKS_PROBE_OUTCOME.set(None);
+    probe(&seed);
+    assert_eq!(
+        LAST_ORDERED_BLOCKS_PROBE_OUTCOME.take(),
+        Some(OrderedBlocksProbeOutcome {
+            receipt_setup: true,
+            ..OrderedBlocksProbeOutcome::default()
+        }),
+    );
+    seed[0] = 0;
+    probe(&seed);
+    assert_eq!(
+        LAST_ORDERED_BLOCKS_PROBE_OUTCOME.take(),
+        Some(OrderedBlocksProbeOutcome::default()),
+    );
+}
