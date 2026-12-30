@@ -125,7 +125,7 @@ impl PartLimits {
 }
 
 /// One part's rows and the history of that entire height.
-struct Level<R> {
+pub(super) struct Level<R> {
     rows: Vec<R>,
     bytes: usize,
     ends: NaturalEnds,
@@ -140,21 +140,47 @@ impl<R> Level<R> {
 
     /// Starts a level under the selected look-back window.
     fn with_look_back(look_back: u8) -> Self {
+        Self::with_ends(NaturalEnds::new(look_back))
+    }
+
+    /// Starts a part with empty occupancy and the supplied cut history.
+    pub(super) fn with_ends(ends: NaturalEnds) -> Self {
         Self {
             rows: Vec::new(),
             bytes: 0,
-            ends: NaturalEnds::new(look_back),
+            ends,
             natural_end: false,
         }
     }
 
+    /// Returns the number of rows buffered in this part.
+    pub(super) fn row_count(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// Returns the quiet length since the last raw end, capped at the window size.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the follow-up folder change compares old and new cut histories"
+        )
+    )]
+    pub(super) fn quiet_run_len(&self) -> u8 {
+        self.ends.quiet_run_len()
+    }
+
     /// Reports whether the next row starts a new part.
-    fn cut_before(&self, width: usize, limits: &PartLimits) -> Result<bool, ListEncodeError> {
-        limits.cut_before(self.rows.len(), self.bytes, self.natural_end, width)
+    pub(super) fn cut_before(
+        &self,
+        width: usize,
+        limits: &PartLimits,
+    ) -> Result<bool, ListEncodeError> {
+        limits.cut_before(self.row_count(), self.bytes, self.natural_end, width)
     }
 
     /// Adds a fitting row, updating its byte count and cut history after reservation.
-    fn push(
+    pub(super) fn push(
         &mut self,
         row: R,
         width: usize,
@@ -175,7 +201,7 @@ impl<R> Level<R> {
     }
 
     /// Takes the completed part while retaining its height's raw-end history.
-    fn take(&mut self) -> Vec<R> {
+    pub(super) fn take(&mut self) -> Vec<R> {
         self.bytes = 0;
         self.natural_end = false;
         mem::take(&mut self.rows)

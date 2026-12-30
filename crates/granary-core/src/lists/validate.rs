@@ -6,6 +6,8 @@
 use std::{collections::BTreeMap, fmt};
 
 mod folder;
+#[cfg(test)]
+pub(super) use folder::tests as folder_tests;
 pub use folder::{FolderStretch, FolderStretchWalk, ValidatedFolderList, validate_folder};
 
 mod tree;
@@ -37,6 +39,7 @@ pub enum ListValidationError<E> {
 }
 
 impl<E: fmt::Display> fmt::Display for ListValidationError<E> {
+    /// Formats the list proof failure.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidValue(error) => error.fmt(f),
@@ -50,7 +53,7 @@ impl<E: fmt::Display> fmt::Display for ListValidationError<E> {
             Self::RedundantRoot => f.write_str("file list has a redundant unary root"),
             Self::FolderRedundantRoot => f.write_str("folder list has a redundant unary root"),
             Self::SeparatorMismatch { id } => {
-                write!(f, "folder part {id} has the wrong first name")
+                ListReadError::<E>::SeparatorMismatch { id: *id }.fmt(f)
             }
             Self::UnexpectedCut { height } => {
                 write!(f, "unexpected file list cut at height {height}")

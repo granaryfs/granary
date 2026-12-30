@@ -257,6 +257,11 @@ impl FolderPart {
         }
     }
 
+    /// Checks the first immediate name against the parent separator.
+    pub(super) fn matches_separator(&self, separator: &Name) -> bool {
+        self.first_name() == Some(separator)
+    }
+
     /// Encodes a locally valid folder part under the selected test profile.
     ///
     /// # Errors

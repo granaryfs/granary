@@ -53,9 +53,14 @@ pub(super) struct NaturalEnds {
 impl NaturalEnds {
     /// Starts with the virtual raw end immediately before row zero.
     pub(super) fn new(window: u8) -> Self {
+        Self::from_quiet_run_len(window, 0)
+    }
+
+    /// Restores the history from a trailing quiet length, capped at the window.
+    pub(super) fn from_quiet_run_len(window: u8, quiet_run_len: u8) -> Self {
         Self {
             window,
-            remaining: window,
+            remaining: window.saturating_sub(quiet_run_len),
         }
     }
 

@@ -4,6 +4,7 @@
 //! Byte-offset lookup in validated file lists and named lookup and listing in validated folder lists.
 
 use crate::hash::GrainId;
+use crate::manifest::Name;
 
 mod folder;
 pub use folder::{FolderEntryAt, entries_from, lookup};
@@ -12,7 +13,24 @@ use super::ListDecodeError;
 pub use super::fetch::ListReadError;
 use super::fetch::fetch_file_part;
 use super::file::{FileChild, FileContent, FilePart, FileRoot};
-use super::validate::ValidatedFileList;
+use super::folder::FolderRoot;
+use super::validate::{ValidatedFileList, ValidatedFolderList};
+
+/// A part coordinate and its right border in one checked folder list.
+#[derive(Debug)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the follow-up folder change stores checked part coordinates"
+    )
+)]
+pub(super) struct FolderPartAt<'a> {
+    folder: &'a ValidatedFolderList,
+    root: FolderRoot,
+    first_name: Name,
+    next_name: Option<Name>,
+}
 
 /// The piece occurrence covering a byte offset and the offset within that piece.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -3,6 +3,15 @@
 
 use super::*;
 
+/// A quiet run longer than the window still permits the next raw end to cut.
+#[test]
+fn natural_ends_cap_restored_quiet_runs() {
+    let mut ends = NaturalEnds::from_quiet_run_len(24, 25);
+    assert_eq!(ends.quiet_run_len(), 24);
+    assert!(ends.push(true));
+    assert!(!ends.push(true));
+}
+
 /// Pins the virtual start and the effect of suppressed raw ends.
 #[test]
 fn natural_ends_include_start_and_suppressed_rows() {

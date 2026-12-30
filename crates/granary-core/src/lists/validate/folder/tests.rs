@@ -10,7 +10,7 @@ use crate::encoding::record::RecordOperation::{Decide, Delete, Read};
 use crate::lists::build::build_folder;
 use crate::lists::build::folder::tests::{entry, name, raw};
 use crate::lists::folder::{FolderChild, FolderEntry, FolderEntryKind, FolderPart, FolderTotals};
-use crate::lists::read::{entries_from, lookup};
+use crate::lists::read::{FolderPartAt, entries_from, lookup};
 use crate::lists::{ListDecodeError, ListEncodeError, MAX_HEIGHT};
 use crate::manifest::Name;
 
@@ -41,7 +41,7 @@ pub(in crate::lists::validate) fn put(
 }
 
 /// Builds a real list and collects all its emitted parts.
-pub(in crate::lists::validate) fn build(
+pub(in crate::lists) fn build(
     profile: FolderProfile,
     rows: impl IntoIterator<Item = FolderEntry>,
 ) -> (FolderContent, Parts) {
@@ -55,7 +55,7 @@ pub(in crate::lists::validate) fn build(
 }
 
 /// Supplies bounded bytes from the fixture map.
-fn fetch<'a>(
+pub(in crate::lists) fn fetch<'a>(
     profile: FolderProfile,
     parts: &'a Parts,
 ) -> impl Fn(GrainId, usize) -> Result<Option<&'a [u8]>, io::Error> {
@@ -83,7 +83,7 @@ pub(in crate::lists::validate) fn upper(
 }
 
 /// Places natural cuts every 25 rows at each controlled height.
-pub(in crate::lists::validate) fn natural_rows(
+pub(in crate::lists) fn natural_rows(
     count: usize,
     height: u8,
 ) -> impl Iterator<Item = FolderEntry> {
@@ -710,28 +710,99 @@ fn folder_validation_checks_next_separator_width_for_a_byte_cut() {
     validate_folder(content, PROFILE, Read, fetch(PROFILE, &parts)).unwrap();
 }
 
-#[test]
-fn folder_validation_checks_a_separator_above_an_upper_child() {
-    let (content, mut parts) = build(PROFILE, natural_rows(627, 2));
+/// Rehashes a two-child root with one false separator and returns its child's ID.
+fn forge_root_separator(
+    content: FolderContent,
+    parts: &mut Parts,
+    index: usize,
+    separator: Name,
+) -> (FolderContent, GrainId) {
     let FolderContent::List(root) = content else {
         panic!("expected list");
     };
-    let FolderPart::Upper {
-        height: 2,
-        mut rows,
-    } = FolderPart::decode(&parts[&root.id], PROFILE, Read).unwrap()
+    let FolderPart::Upper { height, mut rows } =
+        FolderPart::decode(&parts[&root.id], PROFILE, Read).unwrap()
     else {
-        panic!("expected an upper root over height-one parts");
+        panic!("expected an upper root");
     };
     assert_eq!(rows.len(), 2);
-    let child = &mut rows[1];
+    let child = &mut rows[index];
     let expected = child.id;
-    child.first_name = name(1251, 17, |n| !raw(2, n, PROFILE.divisor()));
-    let bad = upper(PROFILE, &mut parts, 2, rows);
+    child.first_name = separator;
+    (upper(PROFILE, parts, height, rows), expected)
+}
+
+/// Refuses a forged upper separator before the checked seek reads any leaf.
+#[test]
+fn folder_validation_checks_a_separator_above_an_upper_child() {
+    let (content, mut parts) = build(PROFILE, natural_rows(627, 2));
+    let separator = name(1251, 17, |n| !raw(2, n, PROFILE.divisor()));
+    let (bad, expected) = forge_root_separator(content, &mut parts, 1, separator.clone());
+    assert!(matches!(bad, FolderContent::List(root) if root.height == 2));
     let result = validate_folder(bad, PROFILE, Read, fetch(PROFILE, &parts));
     assert!(
         matches!(result, Err(ListValidationError::SeparatorMismatch { id }) if id == expected),
         "false separator above a height-one child must be refused: {result:?}"
+    );
+    // Inject the forged reference after the validation boundary to exercise
+    // the navigator's own checked descent.
+    let forged = ValidatedFolderList {
+        content: bad,
+        profile: PROFILE,
+        operation: Read,
+    };
+    let mut reads = Vec::new();
+    let result = FolderPartAt::seek(&forged, 0, Some(&separator), &mut |id, cap| {
+        reads.push(id);
+        fetch(PROFILE, &parts)(id, cap)
+    });
+    assert!(
+        matches!(result, Err(ListReadError::SeparatorMismatch { id }) if id == expected),
+        "navigator must reject the false separator above an upper child: {result:?}"
+    );
+    assert_eq!(reads, [forged.root().unwrap().id, expected]);
+}
+
+/// Refuses a forged separator on the final edge of a seek to a leaf.
+#[test]
+fn folder_part_seek_checks_a_separator_above_a_leaf() {
+    let (content, mut parts) = build(PROFILE, natural_rows(27, 1));
+    let separator = name(51, 17, |_| true);
+    let (content, expected) = forge_root_separator(content, &mut parts, 1, separator.clone());
+    assert!(matches!(content, FolderContent::List(root) if root.height == 1));
+    let forged = ValidatedFolderList {
+        content,
+        profile: PROFILE,
+        operation: Read,
+    };
+    let result = FolderPartAt::seek(&forged, 0, Some(&separator), &mut fetch(PROFILE, &parts));
+    assert!(
+        matches!(result, Err(ListReadError::SeparatorMismatch { id }) if id == expected),
+        "seek must reject the false leaf separator: {result:?}"
+    );
+}
+
+/// Refuses a forged separator only encountered on the predecessor's second path.
+#[test]
+fn folder_part_previous_checks_the_left_sibling_separator() {
+    let rows: Vec<_> = natural_rows(627, 2).collect();
+    let (content, mut parts) = build(PROFILE, rows.iter().cloned());
+    let (content, expected) = forge_root_separator(content, &mut parts, 0, name(1, 17, |_| true));
+    assert!(matches!(content, FolderContent::List(root) if root.height == 2));
+    let forged = ValidatedFolderList {
+        content,
+        profile: PROFILE,
+        operation: Read,
+    };
+    let mut source = fetch(PROFILE, &parts);
+    let (right, _) = FolderPartAt::seek(&forged, 0, Some(&rows[625].name), &mut source)
+        .unwrap()
+        .unwrap();
+    assert_eq!(right.first_name(), &rows[625].name);
+    let result = right.previous_part(&mut source);
+    assert!(
+        matches!(result, Err(ListReadError::SeparatorMismatch { id }) if id == expected),
+        "previous part must reject the false left sibling separator: {result:?}"
     );
 }
 
