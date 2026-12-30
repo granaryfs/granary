@@ -260,8 +260,9 @@ META_MAX_BYTES = 16 * 1024**2  # granary-store/src/bounds.rs META_MAX_BYTES
 SEQ_KEY_DIGITS = 20  # granary-core/src/rootstore.rs SEQ_KEY_DIGITS
 SEAM_TRANSFER_BYTES = {"meta": META_MAX_BYTES, "root": ROOT_MAX_BYTES,
                        "max_seq": 0, "hint": SEQ_KEY_DIGITS}
-# granary-server/src/adapter.rs READ_TRANSIENT_PEAK_BYTES
-READ_TRANSIENT_PEAK_BYTES = 3 * DECLARED_MAX_EXTENT
+# Shipped bin ranges charge each piece while collecting it. Metadata sets
+# the largest uncharged vector estimate per permit (see adapter.rs READ_PERMITS).
+READ_VECTOR_TRANSIENT_PEAK_BYTES = 3 * META_MAX_BYTES
 STORE_DISPATCH_DEADLINE_S = 30  # granary-server/src/config.rs STORE_DISPATCH_DEADLINE
 # Order of events at one timestamp. Fill publication comes first so a
 # same-instant arrival sees the retained range. Releases run before
@@ -1217,7 +1218,7 @@ class Fleet:
                 "connection_limit_per_process": MAX_CONNECTIONS,
                 "connections_over_limit": connections_over_limit,
                 "peak_response_bytes_in_flight": self.peak_resp_bytes,
-                "permitted_transient_ceiling_bytes": capacity * READ_TRANSIENT_PEAK_BYTES,
+                "permitted_transient_ceiling_bytes": capacity * READ_VECTOR_TRANSIENT_PEAK_BYTES,
                 "nominal_head_polls_per_s_installed": polls,
             },
             "backend": {

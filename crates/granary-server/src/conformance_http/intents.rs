@@ -14,6 +14,7 @@ mod publish_race;
 mod sync_loss;
 
 use crate::authority::intent::tests as wire_fixture;
+use crate::fake::ReadCountingStore;
 use crate::{
     AuthorityParts, ControlsConfig, EnrollmentReader, FileLog, GrainService, PrincipalControls,
     RunEnd, VerbOptions, VolumeConfig,
@@ -34,10 +35,7 @@ use granary_sim::secure_random::SeededSecureRandom;
 use granary_store::backend::GranaryStore;
 use granary_store::crypto::SigningKey;
 use object_store::path::Path as ObjectPath;
-use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult,
-};
+use object_store::{ObjectStore as _, PutMode};
 use rcgen::PublicKeyData as _;
 #[cfg(feature = "crash-points")]
 use rustls::pki_types::{CertificateDer, pem::PemObject as _};
@@ -45,7 +43,6 @@ use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use std::net::SocketAddr;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::PathBuf;
-use std::pin::Pin;
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -87,125 +84,6 @@ impl crate::Pause for Pause {
     }
 }
 
-type StoreFuture<'a, T> = Pin<Box<dyn Future<Output = object_store::Result<T>> + Send + 'a>>;
-type StoreStream<T> =
-    Pin<Box<dyn futures_core::Stream<Item = object_store::Result<T>> + Send + 'static>>;
-
-/// Counts requests at the backend shared by the HTTP service and authority.
-/// Can insert a competing write just before a configured put.
-#[derive(Debug, Default)]
-struct ReadCountingStore {
-    inner: object_store::memory::InMemory,
-    reads: AtomicU64,
-    /// One object another writer stores just before the next put of its path.
-    overtaken: std::sync::Mutex<Option<(ObjectPath, PutPayload)>>,
-}
-
-impl ReadCountingStore {
-    fn read_count(&self) -> u64 {
-        self.reads.load(Ordering::Relaxed)
-    }
-}
-
-impl std::fmt::Display for ReadCountingStore {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("read-counting test store")
-    }
-}
-
-impl ObjectStore for ReadCountingStore {
-    /// Inserts the configured rival with a create-only write before forwarding the put.
-    fn put_opts<'a, 'b, 'f>(
-        &'a self,
-        location: &'b ObjectPath,
-        payload: PutPayload,
-        options: PutOptions,
-    ) -> StoreFuture<'f, PutResult>
-    where
-        'a: 'f,
-        'b: 'f,
-        Self: 'f,
-    {
-        let rival = self
-            .overtaken
-            .lock()
-            .unwrap()
-            .take_if(|(path, _)| path == location);
-        Box::pin(async move {
-            if let Some((path, bytes)) = rival {
-                self.inner
-                    .put_opts(&path, bytes, PutMode::Create.into())
-                    .await?;
-            }
-            self.inner.put_opts(location, payload, options).await
-        })
-    }
-
-    fn put_multipart_opts<'a, 'b, 'f>(
-        &'a self,
-        location: &'b ObjectPath,
-        options: PutMultipartOptions,
-    ) -> StoreFuture<'f, Box<dyn MultipartUpload>>
-    where
-        'a: 'f,
-        'b: 'f,
-        Self: 'f,
-    {
-        self.inner.put_multipart_opts(location, options)
-    }
-
-    fn get_opts<'a, 'b, 'f>(
-        &'a self,
-        location: &'b ObjectPath,
-        options: GetOptions,
-    ) -> StoreFuture<'f, GetResult>
-    where
-        'a: 'f,
-        'b: 'f,
-        Self: 'f,
-    {
-        self.reads.fetch_add(1, Ordering::Relaxed);
-        self.inner.get_opts(location, options)
-    }
-
-    fn delete_stream(&self, locations: StoreStream<ObjectPath>) -> StoreStream<ObjectPath> {
-        self.inner.delete_stream(locations)
-    }
-
-    fn list(&self, prefix: Option<&ObjectPath>) -> StoreStream<ObjectMeta> {
-        self.reads.fetch_add(1, Ordering::Relaxed);
-        self.inner.list(prefix)
-    }
-
-    fn list_with_delimiter<'a, 'b, 'f>(
-        &'a self,
-        prefix: Option<&'b ObjectPath>,
-    ) -> StoreFuture<'f, ListResult>
-    where
-        'a: 'f,
-        'b: 'f,
-        Self: 'f,
-    {
-        self.reads.fetch_add(1, Ordering::Relaxed);
-        self.inner.list_with_delimiter(prefix)
-    }
-
-    fn copy_opts<'a, 'b, 'c, 'f>(
-        &'a self,
-        from: &'b ObjectPath,
-        to: &'c ObjectPath,
-        options: CopyOptions,
-    ) -> StoreFuture<'f, ()>
-    where
-        'a: 'f,
-        'b: 'f,
-        'c: 'f,
-        Self: 'f,
-    {
-        self.inner.copy_opts(from, to, options)
-    }
-}
-
 /// The rival fault point preserves an object already occupying the slot.
 #[tokio::test]
 async fn a_rival_write_preserves_an_occupied_slot() {
@@ -217,7 +95,7 @@ async fn a_rival_write_preserves_an_occupied_slot() {
         .put_opts(&slot, "original".into(), PutMode::Create.into())
         .await
         .unwrap();
-    *store.overtaken.lock().unwrap() = Some((slot.clone(), "rival".into()));
+    store.overtake_next_put(slot.clone(), "rival".into());
 
     let result = store
         .put_opts(&slot, "ours".into(), PutMode::Create.into())

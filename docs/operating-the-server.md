@@ -193,7 +193,7 @@ moments.
 | `delivery_cap_fallback_copies` | counter | Shared responses copied because pinning them would exceed the delivery pin cap. Zero while delivery pins are disabled |
 | `delivery_pinned_bytes` | current | Ceiling bytes held by live delivery pins, counted once per shared frame. Zero while delivery pins are disabled |
 | `peak_delivery_pinned_bytes` | peak | Largest simultaneous charge against the delivery pin cap. Zero while delivery pins are disabled |
-| `native_bytes` | counter | Bytes returned straight from origin responses: bypasses, ineligible ranges, fills that did not share their frame, such as rejected ones, and waiting requests that read the origin themselves |
+| `native_bytes` | counter | Bytes returned straight from origin responses: bypasses, ineligible ranges, fills that did not share their frame, such as rejected ones, and waiting requests that read the origin themselves. A piecewise bypass stopped by the read budget adds zero bytes |
 
 Origin reads count calls from the shield, not storage HTTP attempts, which may
 differ because the S3 client has its own retry policy.
@@ -329,6 +329,9 @@ draining response bodies. The classic histogram exports `_bucket` (with
 | `granary_server_shield_resident_bytes` | gauge | bytes | — | Payload bytes currently retained in the shield. |
 | `granary_server_shield_charged_bytes` | gauge | bytes | — | Bytes currently charged against the shield memory ceiling. |
 | `granary_server_shield_delivery_pinned_bytes` | gauge | bytes | — | Shield bytes currently charged to the delivery pin cap. |
+
+In `granary_server_storage_calls_total`, a piecewise origin range stopped by
+the read budget counts as `get_bin_range` with result `cancelled`.
 
 Authority mode adds the publication families and the principal, intent and
 publish limit cells. The `pending` counter counts submission replies that

@@ -55,9 +55,12 @@
 //! policy, resolves a configured write principal, applies its controls,
 //! bounds the request content, and transcribes the [`Outcome`]. For the
 //! requests [`dispatch`] serves, it calls the router behind [`dispatch`],
-//! passing the verify permit for bin uploads and an optional range reader.
-//! A service built with `with_shielded_delivery` reads admitted bin ranges
-//! through the store's pin-issuing reader instead of `BinStore::get_bin_range`.
+//! passing the verify permit for bin uploads. The default bin range reader
+//! collects vectors. `with_bin_range_pieces()` enables collection of native
+//! ranges in validated pieces under the read budget. With a shield, that
+//! option applies to bypasses. Shared ranges use the shield's pin-issuing
+//! reader, which is also available with contiguous bypasses through
+//! `with_shielded_delivery()`.
 //! Authority operations never reach [`dispatch`]; the service answers
 //! them through its configured authority. No hyper type reaches [`admit`]
 //! or the handlers through it.

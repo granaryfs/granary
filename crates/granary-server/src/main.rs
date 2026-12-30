@@ -504,6 +504,7 @@ fn main() {
             runtime.block_on(run_unless_shutdown(worker, signalled.as_mut(), move || {
                 let reader = EnrollmentReader::open(&directory, accept_unsupported)?;
                 let service = GrainService::with_deadline(Arc::new(store), BASE, workers, deadline)
+                    .with_bin_range_pieces()
                     .with_debug_grants(&grant_host, &directory, accept_unsupported, capture)?;
                 Ok::<_, granary_server::ReaderStartError>((reader, service))
             }))
@@ -763,12 +764,14 @@ fn standalone_write_policy<R>(
     }
 }
 
+type OriginStore<S> = ObservedStore<GranaryStore<S>>;
+
 impl Standalone {
     /// Verifies the configured shield, then serves through the selected store.
-    fn run<L: granary_net::accept::Listener, B: BinStore + RootStore + 'static>(
+    fn run<L: granary_net::accept::Listener, S: object_store::ObjectStore>(
         self,
         shield: Option<Shield>,
-        origin: B,
+        origin: OriginStore<S>,
         deadline: Option<Duration>,
         workers: usize,
         signalled: impl std::future::Future<Output = ()> + Send,
@@ -786,11 +789,17 @@ impl Standalone {
             };
             let store = Arc::new(store);
             let service = GrainService::with_deadline(store.clone(), BASE, workers, deadline)
-                .with_shielded_delivery();
+                .with_bin_range_pieces();
             self.serve(service, signalled, Some(store), bind);
         }
-        let service = GrainService::with_deadline(Arc::new(origin), BASE, workers, deadline);
-        self.serve(service, signalled, None::<Arc<ShieldedStore<B>>>, bind);
+        let service = GrainService::with_deadline(Arc::new(origin), BASE, workers, deadline)
+            .with_bin_range_pieces();
+        self.serve(
+            service,
+            signalled,
+            None::<Arc<ShieldedStore<OriginStore<S>>>>,
+            bind,
+        );
     }
 
     /// Serves a standalone store and retains the shield for shutdown reporting.

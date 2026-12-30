@@ -693,16 +693,26 @@ pub(crate) async fn get_bin_range<R: RootStore + BinStore>(
             .await
             .map(ResponseBody::Owned),
     };
+    bin_range_outcome(
+        offset,
+        len,
+        result.map(|body| (u64::try_from(body.as_ref().len()).unwrap_or(u64::MAX), body)),
+        |body| Outcome::bin_range_body(offset, body),
+    )
+}
+
+/// Checks the result against the seam's read bound and builds its wire outcome.
+pub(crate) fn bin_range_outcome<T>(
+    offset: u64,
+    len: u32,
+    result: Result<(u64, T), RootStoreError>,
+    build: impl FnOnce(T) -> Option<Outcome>,
+) -> Outcome {
     match result {
-        // An OVER-read, refused. A short read is a success (§7.2) and
-        // falls through to the arm below, where the extent narrows to
-        // match it.
-        Ok(bytes) if !within_cap(bytes.as_ref(), seam_read_bound(offset, len)) => {
+        Ok((width, _)) if width > seam_read_bound(offset, len) => {
             contract_violation(SeamContract::OverRead)
         }
-        // The SAME offset that was given to the seam.
-        Ok(bytes) => Outcome::bin_range_body(offset, bytes)
-            .unwrap_or_else(|| contract_violation(SeamContract::Extent)),
+        Ok((_, body)) => build(body).unwrap_or_else(|| contract_violation(SeamContract::Extent)),
         Err(RootStoreError::NotFound) => Outcome::not_found(),
         Err(error) => seam_failure(&error),
     }

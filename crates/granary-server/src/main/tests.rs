@@ -294,7 +294,7 @@ fn serve_at_readiness(case: Readiness) -> Result<(), Box<dyn std::error::Error>>
     }
     .run(
         shield,
-        GranaryStore::new(origin),
+        granary_server::metrics::ObservedStore::new(GranaryStore::new(origin), None),
         None,
         2,
         signalled,

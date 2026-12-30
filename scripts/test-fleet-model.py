@@ -372,6 +372,10 @@ class OneClient(unittest.TestCase):
                      meta_bytes=16_777_216, range_bytes=8_421_385)
         self.assertEqual(result["clients"]["successful"], 1)
 
+    def test_transient_ceiling_uses_the_shipped_vector_reads(self):
+        result = run(installed_clients=1, data_reads_per_client=1)
+        self.assertEqual(result["granary"]["permitted_transient_ceiling_bytes"], 384 * 1024**2)
+
     def test_slow_dispatch_warns_about_s3_deadline(self):
         for key in ("backend_latency_s", "backend_list_latency_s"):
             with self.subTest(key=key), self.assertWarnsRegex(UserWarning, "S3.*30"):

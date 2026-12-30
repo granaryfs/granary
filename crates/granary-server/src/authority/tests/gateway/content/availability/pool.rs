@@ -130,12 +130,20 @@ async fn third_volume_publishing_beside_two_open_entries_keeps_its_proof() {
 
 #[tokio::test]
 async fn wedged_entry_releases_its_pending_proof() {
-    stuck_entry_releases_its_pending_proof(ReadFault::OverCap, StuckState::Wedged).await;
+    Box::pin(stuck_entry_releases_its_pending_proof(
+        ReadFault::OverCap,
+        StuckState::Wedged,
+    ))
+    .await;
 }
 
 #[tokio::test]
 async fn unresolved_entry_releases_its_pending_proof() {
-    stuck_entry_releases_its_pending_proof(ReadFault::Transport, StuckState::Unresolved).await;
+    Box::pin(stuck_entry_releases_its_pending_proof(
+        ReadFault::Transport,
+        StuckState::Unresolved,
+    ))
+    .await;
 }
 
 async fn stuck_entry_releases_its_pending_proof(fault: ReadFault, state: StuckState) {
