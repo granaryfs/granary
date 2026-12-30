@@ -402,8 +402,11 @@ fn daemon_linux_boot_looks_again_before_the_attachment() {
     }
 
     // The mount appears after the walk through the directories.
+    let mut waiting = machine.command("mount", "example.com-docs");
+    waiting.env("GRANARY_TEST_BOOT_OPTIONS", "--wait-for-server");
     for (target, mut command) in [
         (&at_boot, machine.command("mount", "example.com-docs")),
+        (&at_boot, waiting),
         (&by_hand, configured_mount_command(&machine.0.0, "docs", 1)),
     ] {
         command.env(LATE_MOUNT, target);
@@ -665,7 +668,7 @@ fn daemon_linux_boot_accepts_what_prepare_mount_accepts() {
     let organization = machine.path("caches/example.com");
     crate::tests::set_access_list(&organization, 0, 7, 5);
     let location = (machine.path("caches"), PathBuf::from("example.com/docs"));
-    assert!(configured_cache(Some(&location), 0, &|_| ()).is_err());
+    assert!(configured_cache(Some(&location), None, 0, &|_| ()).is_err());
     machine.prepare("example.com-docs");
     let mut mounted = machine.start("example.com-docs", "example.com/docs");
     assert_eq!(
@@ -812,4 +815,877 @@ fn daemon_linux_boot_looks_before_the_support_service_opens_the_path() {
     let expected = format!("gran mount: {}: already a mount point", target.display());
     assert!(message.contains(&expected), "{message}");
     silent.unwrap().unmount().unwrap();
+}
+
+/// A waiting start keeps the loaded card and selects the head anew, or
+/// requests the exact sequence again. An occupied target ends the retry.
+#[test]
+fn daemon_linux_boot_wait_reopens_with_the_startup_card() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    if !require_root("daemon_linux_boot_wait_reopens_with_the_startup_card") {
+        return;
+    }
+    for (options, occupied, seq) in [
+        ("--wait-for-server", false, None),
+        ("--wait-for-server --seq 1", false, Some(1)),
+        ("--wait-for-server", true, None),
+        ("", false, None),
+    ] {
+        let first_route = seq.map_or_else(
+            || "/volume/docs/max-seq".to_owned(),
+            |seq| {
+                format!(
+                    "/volume/docs/root/{}",
+                    granary_core::rootstore::format_hint_body(seq)
+                )
+            },
+        );
+        let machine = Machine::new();
+        let runtime = http_fixture::loopback_runtime();
+        let unavailable = Arc::new(AtomicBool::new(true));
+        let paths = Arc::new(Mutex::new(Vec::new()));
+        let server = configured_mount_peer_with_status(
+            &runtime,
+            &machine.0.0,
+            Arc::new(AtomicBool::new(false)),
+            {
+                let unavailable = Arc::clone(&unavailable);
+                let paths = Arc::clone(&paths);
+                move |path| {
+                    paths.lock().unwrap().push(path.to_owned());
+                    unavailable.load(Ordering::SeqCst).then_some(503)
+                }
+            },
+        );
+        machine.prepare("example.com-docs");
+        let mut command = machine.command("mount", "example.com-docs");
+        let barrier = machine.path("paused");
+        command
+            .env("GRANARY_TEST_BOOT_OPTIONS", options)
+            .env("GRANARY_TEST_STARTUP_PAUSE", &barrier);
+        if options.is_empty() {
+            let message = machine.refusal_of(command, || ());
+            assert!(message.contains("503"), "{message}");
+            let paths = paths.lock().unwrap();
+            assert_eq!(paths.len(), 1, "{paths:?}");
+            assert!(paths[0] == first_route, "{paths:?}");
+            continue;
+        }
+        let target = machine.path("gran/example.com/docs");
+        let mut child = MountedChild {
+            child: Some(OwnedChild(command.spawn().unwrap())),
+            target: target.clone(),
+        };
+        wait_owner_ready(child.child.as_mut().unwrap(), &barrier);
+        assert!(rows_at(&target).is_empty());
+        assert_eq!(paths.lock().unwrap().len(), 1);
+        assert!(server.accepts() > 0);
+        // Any retry that reloads the card would refuse to parse it.
+        std::fs::write(
+            machine.path("granary/volumes/example.com/docs.card"),
+            b"bad card",
+        )
+        .unwrap();
+        if occupied {
+            mount_tmpfs("other", &target);
+        }
+        unavailable.store(false, Ordering::SeqCst);
+        std::fs::write(barrier.with_extension("go"), b"").unwrap();
+        if occupied {
+            assert!(!child.child.as_mut().unwrap().wait().success());
+            assert_eq!(paths.lock().unwrap().len(), 1);
+            assert_eq!(rows_at(&target).len(), 1);
+            run_mount_tool("umount", &[target.as_os_str()]);
+        } else {
+            wait_configured_mount_ready(&mut child, 0);
+            let requests = paths.lock().unwrap();
+            assert!(requests.len() > 2);
+            assert!(
+                requests[..2].iter().all(|path| path == &first_route),
+                "{requests:?}"
+            );
+            drop(requests);
+            assert_eq!(std::fs::read(target.join("release")).unwrap(), b"manual");
+            assert_eq!(cmd_umount(&target, &mut std::io::sink()), ExitCode::SUCCESS);
+            assert!(child.child.as_mut().unwrap().wait().success());
+        }
+    }
+}
+
+/// Both late checks refuse a replaced final component.
+#[test]
+fn daemon_linux_manual_wait_refuses_replaced_mountpoint() {
+    assert_manual_wait_mountpoint(
+        "daemon_linux_manual_wait_refuses_replaced_mountpoint",
+        MountpointChange::FinalComponent,
+    );
+}
+
+/// Both late checks keep the selected path when the supplied parent link moves.
+#[test]
+fn daemon_linux_manual_wait_keeps_the_selected_mountpoint() {
+    assert_manual_wait_mountpoint(
+        "daemon_linux_manual_wait_keeps_the_selected_mountpoint",
+        MountpointChange::SuppliedParent,
+    );
+}
+
+/// Both late checks refuse when the selected parent is replaced by a symlink.
+#[test]
+fn daemon_linux_manual_wait_refuses_replaced_selected_parent() {
+    assert_manual_wait_mountpoint(
+        "daemon_linux_manual_wait_refuses_replaced_selected_parent",
+        MountpointChange::SelectedParent,
+    );
+}
+
+/// A selected parent replaced during the request is refused before control starts.
+#[test]
+fn daemon_linux_manual_wait_checks_mountpoint_before_control() {
+    if !require_root("daemon_linux_manual_wait_checks_mountpoint_before_control") {
+        return;
+    }
+    let machine = Machine::new();
+    let runtime = http_fixture::loopback_runtime();
+    let server = configured_mount_peer(&runtime, &machine.0.0, Arc::default());
+    let peer = HeldPeer::start(&server.endpoint);
+    install_mount_card(&machine.0.0, "example.com/docs", |card| {
+        card.endpoint.clone_from(&peer.endpoint);
+        card.pins = vec![server.pin];
+        let key = granary_store::crypto::SigningKey::from_seed(&[7; 32]).unwrap();
+        card.publisher_key = *key.public_key();
+    });
+    let parent = machine.path("selected");
+    let target = parent.join("docs");
+    let other = machine.path("other");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::create_dir_all(other.join("docs")).unwrap();
+    let target = std::fs::canonicalize(target).unwrap();
+    let lock = control_file(&target, 0, mount_table::mount_namespace().unwrap(), "lock");
+    let mut command = configured_mount_command(&machine.0.0, "docs", 1);
+    command
+        .env("GRANARY_TEST_CONFIGURED_TARGET", &target)
+        .env("GRANARY_TEST_CONFIGURED_WAIT_FOR_SERVER", "1");
+    let message = machine.refusal_of(command, || {
+        peer.connected.recv_timeout(HANG).unwrap();
+        std::fs::remove_dir(&target).unwrap();
+        std::fs::remove_dir(&parent).unwrap();
+        std::os::unix::fs::symlink(&other, &parent).unwrap();
+        peer.release.wait();
+    });
+    let expected = format!("{}: the mountpoint now leads elsewhere", target.display());
+    assert!(message.contains(&expected), "{message}");
+    assert_eq!(
+        std::fs::symlink_metadata(lock).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+}
+
+/// The saved minimum rejects an older publication after an outage: one that was there
+/// before the start, and one that was saved after `--reset-floor` had cleared the first.
+#[test]
+fn daemon_linux_boot_wait_refuses_older_recovery() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    if !require_root("daemon_linux_boot_wait_refuses_older_recovery") {
+        return;
+    }
+    for reset in [false, true] {
+        let machine = Machine::new();
+        let runtime = http_fixture::loopback_runtime();
+        let unavailable = Arc::new(AtomicBool::new(true));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let _peer = configured_mount_peer_with_status(
+            &runtime,
+            &machine.0.0,
+            Arc::new(AtomicBool::new(true)),
+            {
+                let (unavailable, requests) = (Arc::clone(&unavailable), Arc::clone(&requests));
+                move |path| {
+                    assert_eq!(path, "/volume/tools/max-seq");
+                    requests.fetch_add(1, Ordering::SeqCst);
+                    unavailable.load(Ordering::SeqCst).then_some(503)
+                }
+            },
+        );
+        machine.prepare("example.com-tools");
+        let name = granary_client::ConfiguredVolume::parse(b"example.com/tools").unwrap();
+        let cards = granary_client::VolumeCards::new(machine.0.0.clone(), 0);
+        let loaded = cards.load(&name).unwrap();
+        let card = loaded.card.card();
+        let origin = cache_origin(&card.endpoint, &card.pins, Some(&card.publisher_key));
+        let save_minimum = |minimum| {
+            let mut cache = Cache::open(
+                &machine.path("caches/example.com/tools"),
+                CacheSize::default().bytes(),
+                &origin,
+            )
+            .unwrap();
+            cache.raise_mount_anchor(name.volume(), minimum).unwrap();
+            cache.close().unwrap();
+        };
+        save_minimum(if reset { 3 } else { 2 });
+
+        let barrier = machine.path("paused");
+        let mut command = machine.command("mount", "example.com-tools");
+        command
+            .env(
+                "GRANARY_TEST_BOOT_OPTIONS",
+                if reset {
+                    "--wait-for-server --reset-floor"
+                } else {
+                    "--wait-for-server"
+                },
+            )
+            .env("GRANARY_TEST_STARTUP_PAUSE", &barrier);
+        let log = machine.path("stderr");
+        command.stderr(std::fs::File::create(&log).unwrap());
+        let target = machine.path("gran/example.com/tools");
+        let mut child = MountedChild {
+            child: Some(OwnedChild(command.spawn().unwrap())),
+            target: target.clone(),
+        };
+        let process = child.child.as_mut().unwrap();
+        wait_owner_ready(process, &barrier);
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        if reset {
+            // The first request came after the reset, so 2 replaces no higher minimum.
+            save_minimum(2);
+        }
+        unavailable.store(false, Ordering::SeqCst);
+        std::fs::write(barrier.with_extension("go"), b"").unwrap();
+        assert!(!process.wait_with_timeout(HANG).success());
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        let message = std::fs::read_to_string(log).unwrap();
+        assert!(message.contains("saved minimum of 2"), "{message}");
+        assert!(rows_at(&target).is_empty());
+    }
+}
+
+/// The retry and last attachment check keep newly arrived files visible.
+#[test]
+fn daemon_linux_manual_wait_refuses_new_mountpoint_contents() {
+    assert_manual_wait_mountpoint(
+        "daemon_linux_manual_wait_refuses_new_mountpoint_contents",
+        MountpointChange::Contents,
+    );
+}
+
+/// A manual retry refuses a default cache made public during the pause.
+#[test]
+fn daemon_linux_manual_wait_rechecks_default_cache_permissions() {
+    if require_root("daemon_linux_manual_wait_rechecks_default_cache_permissions") {
+        assert_wait_rechecks_cache_permissions(false);
+    }
+}
+
+/// A boot retry refuses its prepared cache if it becomes public during the pause.
+#[test]
+fn daemon_linux_boot_wait_rechecks_cache_permissions() {
+    if require_root("daemon_linux_boot_wait_rechecks_cache_permissions") {
+        assert_wait_rechecks_cache_permissions(true);
+    }
+}
+
+/// Widens the cache mode after a 503 and requires refusal before a second request.
+#[track_caller]
+fn assert_wait_rechecks_cache_permissions(at_boot: bool) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let machine = Machine::new();
+    let runtime = http_fixture::loopback_runtime();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let _peer = configured_mount_peer_with_status(&runtime, &machine.0.0, Arc::default(), {
+        let requests = Arc::clone(&requests);
+        move |_| {
+            let count = requests.fetch_add(1, Ordering::SeqCst);
+            Some(if count == 0 { 503 } else { 403 })
+        }
+    });
+    let (mut command, target, cache, barrier, refusal) = if at_boot {
+        machine.prepare("example.com-docs");
+        let mut command = machine.command("mount", "example.com-docs");
+        command.env("GRANARY_TEST_BOOT_OPTIONS", "--wait-for-server");
+        (
+            command,
+            machine.path("gran/example.com/docs"),
+            machine.path("caches/example.com/docs"),
+            machine.path("paused"),
+            "other users have access to it",
+        )
+    } else {
+        const OWNER: u32 = 1;
+        let target = machine.path("docs");
+        let home = machine.path("home");
+        for path in [&target, &home] {
+            std::fs::create_dir(path).unwrap();
+            std::os::unix::fs::chown(path, Some(OWNER), Some(OWNER)).unwrap();
+        }
+        let mut command = configured_mount_command(&machine.0.0, "docs", 1);
+        command
+            .uid(OWNER)
+            .gid(OWNER)
+            .env("GRANARY_TEST_CONFIGURED_HOME", &home)
+            .env("GRANARY_TEST_CONFIGURED_WAIT_FOR_SERVER", "1");
+        (
+            command,
+            target,
+            home.join(".cache/granary/example.com/docs"),
+            home.join("paused"),
+            "permissions 755 grant unsafe access",
+        )
+    };
+    let log = machine.path("stderr");
+    command
+        .env("GRANARY_TEST_STARTUP_PAUSE", &barrier)
+        .stderr(std::fs::File::create(&log).unwrap());
+    let mut child = OwnedChild(command.spawn().unwrap());
+    wait_owner_ready(&mut child, &barrier);
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+    assert_eq!(std::fs::metadata(&cache).unwrap().mode() & 0o777, 0o700);
+    set_mode(&cache, 0o755);
+    std::fs::write(barrier.with_extension("go"), b"").unwrap();
+    assert!(!child.wait_with_timeout(HANG).success());
+    let message = std::fs::read_to_string(log).unwrap();
+    assert!(message.contains(refusal), "{message}");
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+    assert!(rows_at(&target).is_empty());
+}
+
+/// A retry uses the selected cache and refuses a redirect at that path.
+#[test]
+fn daemon_linux_manual_wait_refuses_redirected_cache() {
+    assert_manual_wait_mountpoint(
+        "daemon_linux_manual_wait_refuses_redirected_cache",
+        MountpointChange::Cache,
+    );
+}
+
+/// A retry still uses the selected cache after the supplied link is redirected.
+#[test]
+fn daemon_linux_manual_wait_keeps_the_selected_cache() {
+    assert_manual_wait_mountpoint(
+        "daemon_linux_manual_wait_keeps_the_selected_cache",
+        MountpointChange::SuppliedCache,
+    );
+}
+
+/// An on-disk change made while startup waits at a barrier.
+#[derive(Clone, Copy)]
+enum MountpointChange {
+    FinalComponent,
+    SuppliedParent,
+    SelectedParent,
+    Contents,
+    Cache,
+    SuppliedCache,
+}
+
+impl MountpointChange {
+    /// Makes the change and returns the mount it needs, if any, and the expected refusal.
+    fn apply(
+        self,
+        machine: &Machine,
+        child: &mut MountedChild,
+        replacement: &Path,
+        cache: &Path,
+    ) -> (
+        Option<fuser::Session<impl fuser::Filesystem>>,
+        Option<String>,
+    ) {
+        let (parent, other_parent) = (machine.path("original"), machine.path("other"));
+        let (link, selected_cache) = (machine.path("link"), machine.path("selected-cache"));
+        let target = child.target.clone();
+        let mut silent = None;
+        let refusal = match self {
+            MountpointChange::Contents => {
+                std::fs::write(target.join("notes"), b"keep visible").unwrap();
+                Some(MountPreflightError::NotEmpty(target.clone()).to_string())
+            }
+            MountpointChange::Cache => {
+                let selected = std::fs::canonicalize(&selected_cache).unwrap();
+                std::fs::rename(&selected_cache, machine.path("saved-cache")).unwrap();
+                std::os::unix::fs::symlink(replacement, &selected_cache).unwrap();
+                Some(format!(
+                    "{}: the cache directory now leads elsewhere",
+                    selected.display()
+                ))
+            }
+            MountpointChange::SuppliedCache => {
+                std::fs::remove_file(cache).unwrap();
+                std::os::unix::fs::symlink(replacement, cache).unwrap();
+                None
+            }
+            MountpointChange::SuppliedParent => {
+                silent = Some(silent_mount(replacement));
+                std::fs::remove_file(&link).unwrap();
+                std::os::unix::fs::symlink(&other_parent, &link).unwrap();
+                None
+            }
+            MountpointChange::FinalComponent => {
+                std::fs::remove_dir(&target).unwrap();
+                std::os::unix::fs::symlink(replacement, &target).unwrap();
+                Some(MountPreflightError::Symlink(target.clone()).to_string())
+            }
+            MountpointChange::SelectedParent => {
+                std::fs::remove_dir(&target).unwrap();
+                std::fs::remove_dir(&parent).unwrap();
+                std::os::unix::fs::symlink(&other_parent, &parent).unwrap();
+                // If the guard fails, cleanup must unmount the other directory.
+                replacement.clone_into(&mut child.target);
+                Some(format!(
+                    "{}: the mountpoint now leads elsewhere",
+                    target.display()
+                ))
+            }
+        };
+        (silent, refusal)
+    }
+}
+
+/// Exercises a changed path at the retry and attachment barriers.
+#[track_caller]
+fn assert_manual_wait_mountpoint(test: &str, change: MountpointChange) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    if !require_root(test) {
+        return;
+    }
+    let cache_change = matches!(
+        change,
+        MountpointChange::Cache | MountpointChange::SuppliedCache
+    );
+    for (barrier_env, paused) in [
+        ("GRANARY_TEST_STARTUP_PAUSE", true),
+        ("GRANARY_TEST_STARTUP_LAST_LOOK", false),
+    ] {
+        if !paused && cache_change {
+            continue;
+        }
+        let machine = Machine::new();
+        let runtime = http_fixture::loopback_runtime();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let _peer = configured_mount_peer_with_status(&runtime, &machine.0.0, Arc::default(), {
+            let requests = Arc::clone(&requests);
+            move |_| {
+                let count = requests.fetch_add(1, Ordering::SeqCst);
+                (paused && count == 0).then_some(503)
+            }
+        });
+        let parent = machine.path("original");
+        let other_parent = machine.path("other");
+        let link = machine.path("link");
+        let requested = link.join("docs");
+        let target = parent.join("docs");
+        let replacement = other_parent.join("docs");
+        for path in [&target, &replacement] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        std::os::unix::fs::symlink(&parent, &link).unwrap();
+        let cache = machine.path("cache/example.com/docs");
+        let selected_cache = machine.path("selected-cache");
+        if cache_change {
+            std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+            std::fs::create_dir(&selected_cache).unwrap();
+            std::os::unix::fs::symlink(&selected_cache, &cache).unwrap();
+        }
+        let barrier = machine.path("ready");
+        let log = machine.path("stderr");
+        let mut command = configured_mount_command(&machine.0.0, "docs", 1);
+        command
+            .env("GRANARY_TEST_CONFIGURED_TARGET", &requested)
+            .env("GRANARY_TEST_CONFIGURED_WAIT_FOR_SERVER", "1")
+            .env(barrier_env, &barrier)
+            .stderr(std::fs::File::create(&log).unwrap());
+        let mut child = MountedChild {
+            child: Some(OwnedChild(command.spawn().unwrap())),
+            target: target.clone(),
+        };
+        wait_owner_ready(child.child.as_mut().unwrap(), &barrier);
+        let before = requests.load(Ordering::SeqCst);
+        if paused {
+            assert_eq!(before, 1);
+        }
+        let (silent, refusal) = change.apply(&machine, &mut child, &replacement, &cache);
+        let original_rows = rows_at(&replacement);
+        assert_eq!(original_rows.len(), usize::from(silent.is_some()));
+        std::fs::write(barrier.with_extension("go"), b"").unwrap();
+        if let Some(expected) = refusal {
+            let status = child
+                .child
+                .as_mut()
+                .unwrap()
+                .wait_with_timeout(std::time::Duration::from_secs(5));
+            assert!(!status.success());
+            let message = std::fs::read_to_string(log).unwrap();
+            assert!(message.contains(&expected), "{message}");
+            assert_eq!(requests.load(Ordering::SeqCst), before);
+        } else {
+            wait_configured_mount_ready(&mut child, 0);
+            assert_eq!(std::fs::read(target.join("release")).unwrap(), b"manual");
+            if matches!(change, MountpointChange::SuppliedCache) {
+                assert!(
+                    std::fs::symlink_metadata(selected_cache.join("guard"))
+                        .unwrap()
+                        .is_file()
+                );
+                assert!(std::fs::read_dir(&replacement).unwrap().next().is_none());
+            }
+            assert_eq!(cmd_umount(&target, &mut std::io::sink()), ExitCode::SUCCESS);
+            assert!(child.child.as_mut().unwrap().wait().success());
+        }
+        assert!(rows_at(&target).is_empty());
+        assert_eq!(rows_at(&replacement), original_rows);
+        if let Some(mut silent) = silent {
+            silent.unmount().unwrap();
+        }
+    }
+}
+
+/// Busy-cache advice leaves an unresponsive mountpoint untouched.
+#[test]
+fn daemon_linux_manual_wait_busy_cache_advice_skips_mountpoint() {
+    if !require_root("daemon_linux_manual_wait_busy_cache_advice_skips_mountpoint") {
+        return;
+    }
+    let machine = Machine::new();
+    let (cards, _) = install_mount_card(&machine.0.0, "example.com/docs", |_| {});
+    let target = machine.path("used.2");
+    std::fs::create_dir(&target).unwrap();
+    let target = std::fs::canonicalize(&target).unwrap();
+    let args = parse_mount(&[
+        osstr("example.com/docs"),
+        target.clone().into(),
+        osstr("--wait-for-server"),
+        osstr("--force"),
+        osstr("--seq"),
+        osstr("1"),
+    ])
+    .unwrap();
+    let (_, connection) = configured_mount(
+        OsStr::new("example.com/docs"),
+        Some(&target),
+        0,
+        &cards,
+        &|message| panic!("{message}"),
+    )
+    .unwrap();
+    let mut silent = silent_mount(&target);
+    let rows = rows_at(&target);
+    assert_eq!(rows.len(), 1);
+    let replacement = target.with_file_name("used.3");
+    let cache = target.with_file_name("used");
+    let expected = format!(
+        "when the mountpoint is ready, run `gran mount 'example.com/docs' {} --wait-for-server --cache-dir {} --seq 1`. It leaves out --force. Add it again if you still want it.",
+        shell_word(target.as_os_str()).unwrap(),
+        shell_word(replacement.as_os_str()).unwrap(),
+    );
+    let advice = crate::tests::within_deadline("busy-cache advice", move || {
+        let messages = RefCell::new(Vec::new());
+        report_read_only_mount_open_error(
+            &MountError::DegradedCacheRefused,
+            &args,
+            &connection,
+            &cache,
+            true,
+            &|message| messages.borrow_mut().push(message.to_string()),
+        );
+        messages.into_inner().join("\n")
+    });
+    assert!(advice.contains(&expected), "{advice}");
+    assert_eq!(rows_at(&target), rows);
+    silent.unmount().unwrap();
+}
+
+/// Local refusals in wait mode never dial even an available peer.
+#[test]
+fn daemon_linux_boot_wait_refuses_before_its_first_connection() {
+    if !require_root("daemon_linux_boot_wait_refuses_before_its_first_connection") {
+        return;
+    }
+    let machine = Machine::new();
+    let runtime = http_fixture::loopback_runtime();
+    let peer = configured_mount_peer(&runtime, &machine.0.0, Arc::default());
+    let name = "example.com-docs";
+    machine.prepare(name);
+    let command = || {
+        let mut command = machine.command("mount", name);
+        command.env("GRANARY_TEST_BOOT_OPTIONS", "--wait-for-server");
+        command
+    };
+    let target = machine.path("gran/example.com/docs");
+    let mut silent = silent_mount(&target);
+    let message = machine.refusal_of(command(), || ());
+    assert!(message.contains("already a mount point"), "{message}");
+    assert_eq!(peer.accepts(), 0);
+    silent.unmount().unwrap();
+
+    let cache = machine.path("caches/example.com/docs");
+    let key = granary_store::crypto::SigningKey::from_seed(&[7; 32]).unwrap();
+    let origin = cache_origin(&peer.endpoint, &[peer.pin], Some(key.public_key()));
+    let held = Cache::open_existing(&cache, CacheSize::default().bytes(), &origin).unwrap();
+    assert!(
+        machine
+            .refusal_of(command(), || ())
+            .contains("another process is using this cache")
+    );
+    Cache::close(held).unwrap();
+    assert_eq!(peer.accepts(), 0);
+
+    std::fs::write(
+        machine.path("granary/volumes/example.com/docs.card"),
+        b"bad card",
+    )
+    .unwrap();
+    assert!(machine.refusal_of(command(), || ()).contains("docs.card"));
+    assert_eq!(peer.accepts(), 0);
+}
+
+/// Sends the real stop signal and checks the mount table and the cache after exit.
+#[track_caller]
+fn stop_waiting_child(child: &mut OwnedChild, machine: &Machine) {
+    use granary_client::SyncRuntime as _;
+    let clock = granary_client::TokioSyncRuntime;
+    let started = clock.now();
+    send_signal("TERM", child.0.id());
+    let status = child.wait();
+    assert!(clock.now().saturating_duration_since(started) < std::time::Duration::from_secs(5));
+    assert_eq!(status.signal(), Some(libc::SIGTERM));
+    assert!(rows_at(&machine.path("gran/example.com/docs")).is_empty());
+    let cards = granary_client::VolumeCards::new(machine.0.0.clone(), 0);
+    let name = granary_client::ConfiguredVolume::parse(b"example.com/docs").unwrap();
+    let loaded = cards.load(&name).unwrap();
+    let card = loaded.card.card();
+    let origin = cache_origin(&card.endpoint, &card.pins, Some(&card.publisher_key));
+    let cache = Cache::open_existing(
+        &machine.path("caches/example.com/docs"),
+        CacheSize::default().bytes(),
+        &origin,
+    )
+    .unwrap();
+    assert!(!cache.is_read_only_degraded());
+    cache.close().unwrap();
+}
+
+/// Tests the starting route during the pause and the serving route as attachment starts.
+#[test]
+fn daemon_linux_boot_wait_signals_at_pause_and_attachment() {
+    if !require_root("daemon_linux_boot_wait_signals_at_pause_and_attachment") {
+        return;
+    }
+    for (barrier_env, status, clean) in [
+        ("GRANARY_TEST_STARTUP_PAUSE", Some(503), false),
+        ("GRANARY_TEST_STARTUP_LAST_LOOK", None, false),
+        ("GRANARY_TEST_STARTUP_ATTACHMENT", None, true),
+    ] {
+        let machine = Machine::new();
+        let runtime = http_fixture::loopback_runtime();
+        let _peer =
+            configured_mount_peer_with_status(&runtime, &machine.0.0, Arc::default(), move |_| {
+                status
+            });
+        machine.prepare("example.com-docs");
+        let barrier = machine.path("ready");
+        let mut command = machine.command_from(
+            signal_state_command(["SIGHUP", "default", "blocked", "none"]),
+            "mount",
+            "example.com-docs",
+        );
+        command
+            .env("GRANARY_TEST_BOOT_OPTIONS", "--wait-for-server")
+            .env(barrier_env, &barrier);
+        let mut child = MountedChild {
+            child: Some(OwnedChild(command.spawn().unwrap())),
+            target: machine.path("gran/example.com/docs"),
+        };
+        let child = child.child.as_mut().unwrap();
+        wait_owner_ready(child, &barrier);
+        if clean {
+            // Keep attachment parked until the signal thread queues the stop.
+            send_signal("TERM", child.0.id());
+            wait_owner_ready(child, &barrier.with_extension("stop"));
+            std::fs::write(barrier.with_extension("go"), b"").unwrap();
+            assert!(child.wait().success());
+            assert!(rows_at(&machine.path("gran/example.com/docs")).is_empty());
+        } else {
+            stop_waiting_child(child, &machine);
+        }
+    }
+}
+
+/// Inherited INT and TERM ignores end a waiting start, while a HUP ignore persists.
+#[test]
+fn daemon_linux_boot_wait_honors_inherited_signal_dispositions() {
+    if !require_root("daemon_linux_boot_wait_honors_inherited_signal_dispositions") {
+        return;
+    }
+    for (signal, number) in [
+        ("SIGINT", libc::SIGINT),
+        ("SIGTERM", libc::SIGTERM),
+        ("SIGHUP", libc::SIGHUP),
+    ] {
+        let machine = Machine::new();
+        let runtime = http_fixture::loopback_runtime();
+        let _peer =
+            configured_mount_peer_with_status(&runtime, &machine.0.0, Arc::default(), |_| {
+                Some(503)
+            });
+        machine.prepare("example.com-docs");
+        let barrier = machine.path("ready");
+        // The harness's main thread inherits the block that `watch` gives the real one:
+        // the kernel drops an ignored signal that the first thread does not block.
+        let mut command = machine.command_from(
+            signal_state_command([signal, "ignored", "blocked", "none"]),
+            "mount",
+            "example.com-docs",
+        );
+        command
+            .env("GRANARY_TEST_BOOT_OPTIONS", "--wait-for-server")
+            .env("GRANARY_TEST_STARTUP_PAUSE", &barrier);
+        let mut child = OwnedChild(command.spawn().unwrap());
+        wait_owner_ready(&mut child, &barrier);
+        send_signal(signal.trim_start_matches("SIG"), child.0.id());
+        if number == libc::SIGHUP {
+            stop_waiting_child(&mut child, &machine);
+        } else {
+            assert_eq!(child.wait_with_timeout(HANG).code(), Some(128 + number));
+            assert!(rows_at(&machine.path("gran/example.com/docs")).is_empty());
+        }
+    }
+}
+
+/// The child exits promptly with a TLS handshake or an HTTP answer outstanding.
+#[test]
+fn daemon_linux_boot_wait_signals_during_tls_and_response() {
+    if !require_root("daemon_linux_boot_wait_signals_during_tls_and_response") {
+        return;
+    }
+    for handshake in [true, false] {
+        let machine = Machine::new();
+        let runtime = http_fixture::loopback_runtime();
+        let (started, request) = std::sync::mpsc::channel();
+        let peer = http_fixture::LoopbackTls::start(&runtime, move || {
+            let started = started.clone();
+            move |_| {
+                started.send(()).unwrap();
+                std::future::pending::<
+                    Result<
+                        hyper::Response<http_body_util::Full<hyper::body::Bytes>>,
+                        std::io::Error,
+                    >,
+                >()
+            }
+        });
+        // Hold the first TCP connection before forwarding any TLS bytes.
+        let held = handshake.then(|| HeldPeer::start(&peer.endpoint));
+        let endpoint = held.as_ref().map_or(&peer.endpoint, |peer| &peer.endpoint);
+        install_mount_card(&machine.0.0, "example.com/docs", |card| {
+            card.endpoint.clone_from(endpoint);
+            card.pins = vec![peer.pin];
+        });
+        machine.prepare("example.com-docs");
+        let mut command = machine.command_from(
+            signal_state_command(["SIGHUP", "default", "blocked", "none"]),
+            "mount",
+            "example.com-docs",
+        );
+        command.env("GRANARY_TEST_BOOT_OPTIONS", "--wait-for-server");
+        let mut child = OwnedChild(command.spawn().unwrap());
+        if let Some(peer) = &held {
+            peer.connected.recv_timeout(HANG).unwrap();
+        } else {
+            request.recv_timeout(HANG).unwrap();
+        }
+        stop_waiting_child(&mut child, &machine);
+        if let Some(peer) = held {
+            peer.release.wait();
+        }
+    }
+}
+
+/// Stops a child with an unanswered loopback DNS query. Only the child's
+/// mount namespace sees the test resolver and hosts lookup policy.
+#[test]
+fn daemon_linux_boot_wait_signals_during_name_lookup() {
+    if !require_root("daemon_linux_boot_wait_signals_during_name_lookup") {
+        return;
+    }
+    let machine = Machine::new();
+    let resolver = std::net::UdpSocket::bind("127.0.0.99:53").unwrap();
+    resolver
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let resolv = machine.path("resolv.conf");
+    let nsswitch = machine.path("nsswitch.conf");
+    std::fs::write(
+        &resolv,
+        "nameserver 127.0.0.99\noptions timeout:15 attempts:2\n",
+    )
+    .unwrap();
+    std::fs::write(&nsswitch, "hosts: dns\n").unwrap();
+    let endpoint = "https://never-answered.test";
+    install_mount_card(&machine.0.0, "example.com/docs", |card| {
+        card.endpoint = endpoint.into();
+    });
+    machine.prepare("example.com-docs");
+    let launcher = signal_state_command(["SIGHUP", "default", "blocked", "none"]);
+    let mut command = std::process::Command::new("unshare");
+    command.args(["--mount", "--propagation", "private", "sh", "-ec",
+        "mount --bind \"$1\" /etc/resolv.conf; mount --bind \"$2\" /etc/nsswitch.conf; shift 2; exec \"$@\"",
+        "boot-dns"])
+        .arg(resolv).arg(nsswitch)
+        .arg(launcher.get_program()).args(launcher.get_args())
+        .stdin(std::fs::File::open("/proc/self/exe").unwrap());
+    let mut command = machine.command_from(command, "mount", "example.com-docs");
+    command.env("GRANARY_TEST_BOOT_OPTIONS", "--wait-for-server");
+    let mut child = OwnedChild(command.spawn().unwrap());
+    let (received, source) = resolver.recv_from(&mut [0; 512]).unwrap();
+    assert!(received > 12 && source.ip().is_loopback());
+    stop_waiting_child(&mut child, &machine);
+}
+
+/// Fills a loopback listener's accept queue and observes the next connect
+/// in `SYN_SENT` before stopping the child.
+#[test]
+fn daemon_linux_boot_wait_signals_during_connect() {
+    if !require_root("daemon_linux_boot_wait_signals_during_connect") {
+        return;
+    }
+    let machine = Machine::new();
+    let runtime = http_fixture::loopback_runtime();
+    let listener = runtime.block_on(async {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        socket.listen(1).unwrap()
+    });
+    let addr = listener.local_addr().unwrap();
+    let _full_queue = [(); 2].map(|()| {
+        std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(2)).unwrap()
+    });
+    let endpoint = format!("https://{addr}");
+    install_mount_card(&machine.0.0, "example.com/docs", |card| {
+        card.endpoint.clone_from(&endpoint);
+    });
+    machine.prepare("example.com-docs");
+    let mut command = machine.command_from(
+        signal_state_command(["SIGHUP", "default", "blocked", "none"]),
+        "mount",
+        "example.com-docs",
+    );
+    command.env("GRANARY_TEST_BOOT_OPTIONS", "--wait-for-server");
+    let mut child = OwnedChild(command.spawn().unwrap());
+    let remote = format!("0100007F:{:04X}", addr.port());
+    for _ in 0..500 {
+        let table = std::fs::read_to_string("/proc/net/tcp").unwrap();
+        if table.lines().any(|line| {
+            let mut columns = line.split_whitespace().skip(2);
+            columns.next() == Some(remote.as_str()) && columns.next() == Some("02")
+        }) {
+            stop_waiting_child(&mut child, &machine);
+            return;
+        }
+        assert!(child.0.try_wait().unwrap().is_none());
+        pause(std::time::Duration::from_millis(10));
+    }
+    panic!("the mount did not enter SYN_SENT on the full loopback listener");
 }

@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
-// @file-disposition-lines: 111
+// @file-disposition-lines: 135
 
 #![cfg(test)]
 
-use super::{CAT_OPTIONS, MOUNT_HELP, OsString, Value};
+use super::{CAT_OPTIONS, COMMANDS, MOUNT_HELP, OsString, Value};
 
 #[test]
 fn profile_cat_refuses_every_trust_option_in_the_catalog() {
@@ -30,6 +30,30 @@ fn profile_cat_refuses_every_trust_option_in_the_catalog() {
                 error.contains(&format!("conflicts with {flag};")),
                 "{args:?}: {error}"
             );
+        }
+    }
+}
+
+/// Each option in a mount usage line is reachable through completion.
+#[test]
+fn mount_usage_options_have_completion() {
+    let mount = COMMANDS
+        .iter()
+        .find(|command| command.name == "mount")
+        .unwrap();
+    for usage in mount
+        .help
+        .lines()
+        .filter(|line| line.starts_with("gran mount "))
+    {
+        for word in usage.split_ascii_whitespace() {
+            let option = word.trim_matches(['[', ']', '(', ')']);
+            if option.starts_with("--") && option.len() > 2 {
+                assert!(
+                    mount.options.iter().any(|(name, _)| *name == option),
+                    "{option}"
+                );
+            }
         }
     }
 }

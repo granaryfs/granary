@@ -256,14 +256,34 @@ pub(crate) struct OwnedChild(pub(crate) std::process::Child);
 
 #[cfg(target_os = "linux")]
 impl OwnedChild {
+    /// Reaps the child within the fixture's default timeout.
     pub(crate) fn wait(&mut self) -> std::process::ExitStatus {
-        for _ in 0..3000 {
+        self.wait_with_timeout(std::time::Duration::from_secs(30))
+    }
+
+    /// Reaps the child, panicking if one last look after `timeout` still finds it running.
+    pub(crate) fn wait_with_timeout(
+        &mut self,
+        timeout: std::time::Duration,
+    ) -> std::process::ExitStatus {
+        use granary_client::{SyncRuntime as _, TokioSyncRuntime};
+
+        let started = TokioSyncRuntime.now().into_std();
+        loop {
             if let Some(status) = self.0.try_wait().unwrap() {
                 return status;
             }
-            pause(std::time::Duration::from_millis(10));
+            let left = timeout.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                return self.0.try_wait().unwrap().unwrap_or_else(|| {
+                    panic!(
+                        "owned child {} did not exit within {timeout:?}",
+                        self.0.id()
+                    )
+                });
+            }
+            pause(std::time::Duration::from_millis(10).min(left));
         }
-        panic!("owned child {} did not exit within 30 s", self.0.id());
     }
 }
 
@@ -3298,9 +3318,9 @@ fn the_mount_call_site_passes_the_process_sink() {
     );
     let call = ATTACH.find("MountSession::open(").expect("checked above");
     let after = &ATTACH[call..];
-    let close = after.find("\n    );").expect("the open call closes");
+    let close = after.find("\n        )").expect("the open call closes");
     assert!(
-        after[..close].contains("\n        log,"),
+        after[..close].contains("\n            log,"),
         "`MountSession::open` must be passed the threaded destination"
     );
     for (head, tail) in [("std::io::", "stderr()"), ("std::io::", "stdout()")] {

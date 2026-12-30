@@ -461,9 +461,37 @@ organizations can each have a volume `tools`. Each one has its own service, cach
 The volume is read-only, `nosuid` and `nodev`. Every local user can read it and run its
 programs. Without the mount, the directory is empty and only root can open it.
 
-**The service does not wait for the network and does not start again by itself.** If the
-server cannot be reached, the start fails and the machine goes on with its boot. Start the
-service again by hand, or let it wait for the network with the drop-in `network.conf`.
+The service passes `--wait-for-server`. The machine can finish booting while the
+service waits. When the server returns, the same process verifies the publication
+and mounts the volume. The random pause between attempts is at most 300 seconds,
+with request time in addition. Trust and data refusals still end startup, and
+systemd keeps automatic restarts off.
+
+For a manual read-only mount from a card, root can run
+`gran mount example.com/tools --wait-for-server`. The wait uses the card as loaded
+at startup. To apply new settings:
+
+1. End this command and check that the mount is gone.
+2. Follow steps 2 and 3 of [Change a card](#change-a-card). They move the old cache away,
+   so the new one has no saved minimum yet.
+3. Run `gran mount example.com/tools --wait-for-server --seq N` once, where `N` is the
+   version you chose in step 2 there.
+4. When `sudo gran newest example.com/tools --saved-minimum` prints `N`, end the command
+   and run it again without `--seq`.
+
+An active service can still be waiting. Find its waiting reason or recovery in
+the journal and check the exact mountpoint and a known file before using the volume:
+
+```sh
+sudo journalctl -u "$unit" -n 30 --no-pager
+findmnt -rn -o SOURCE,FSTYPE --mountpoint /gran/example.com/tools
+timeout -k 5 30 cat /gran/example.com/tools/README
+```
+
+While waiting there is no mount row, and an ordinary user gets `Permission denied`
+on the underlying directory. A readable volume has source `example.com/tools`,
+type `fuse`, and a successful timed read. A disconnected mount can still have the
+row and fail the read.
 
 ### Settings of one volume
 
@@ -1637,9 +1665,10 @@ one. The same holds if the mount was started with these signals blocked.
 A mount that was started with `SIGHUP` ignored, for example with `nohup`, keeps
 ignoring it and stays mounted. An ignored `SIGINT` or `SIGTERM` does not end the
 preparation, but stops the mount later all the same: a script that starts
-`gran mount … &` has `SIGINT` ignored, and `kill -INT` must still reach it. A
-mount that cannot find out which signals are ignored, or cannot take the three
-over, refuses to start.
+`gran mount … &` has `SIGINT` ignored, and `kill -INT` must still reach it. With
+`--wait-for-server` both also end the preparation from its first pause on, with
+status 130 for `SIGINT` and 143 for `SIGTERM`. A mount that cannot find out which
+signals are ignored, or cannot take the three over, refuses to start.
 
 Ctrl-C and a closed terminal signal the helper program `fusermount3` too, which
 mounts and unmounts for a user who is not root. It inherits the blocked signals,
@@ -2071,8 +2100,10 @@ write. It ends with the session and cannot support offline startup.
 
 ## Manifest prefetch
 
-Read-only mounts prefetch manifest nodes during startup by default. For the
-next mount open, use any of these temporary opt-outs.
+Read-only mounts prefetch manifest nodes during startup by default.
+Mounts with `--wait-for-server` skip manifest prefetch, including those started
+by the boot service. For other read-only mounts, use any of these temporary
+opt-outs for the next mount open.
 
 - `gran mount --no-manifest-prefetch` ([#246]).
 - For a direct `mount.gran` invocation, include `no_manifest_prefetch` alongside

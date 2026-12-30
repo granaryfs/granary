@@ -19,6 +19,31 @@ pub(crate) fn capture(format: LogFormat, filter: &str, body: impl FnOnce()) -> V
 }
 
 #[test]
+fn retryable_startup_quiets_routine_diagnostics_but_preserves_cache_warnings() {
+    let emit = || {
+        OperatorDiagnostic::seam_attempt_failed_retrying_once(
+            HttpSeam::MaxSeq,
+            WireRetryClass::Unsent,
+            FailureClass::Unavailable,
+        )
+        .emit();
+        OperatorDiagnostic::structure_walk(1, WalkOutcome::Need, 1, 0, 0, 0, 0).emit();
+        OperatorDiagnostic::cache_guard_present_at_open_the_previous_writer_did().emit();
+    };
+    let ordinary = capture(LogFormat::Json, "trace", emit);
+    let waiting = capture(LogFormat::Json, "trace", || {
+        QUIET_MOUNT_OPEN.sync_scope((), emit);
+    });
+    assert_eq!(ordinary.len(), 3, "{ordinary:?}");
+    assert_eq!(waiting.len(), 1, "{waiting:?}");
+    assert!(
+        waiting[0].contains("client.cache.unclean_close"),
+        "{waiting:?}"
+    );
+    assert_eq!(capture(LogFormat::Json, "trace", emit).len(), 3);
+}
+
+#[test]
 fn recovery_selection_tokens_admit_only_the_closed_refusal_vocabulary() {
     let mut cases = 0;
     for (token, admitted) in [

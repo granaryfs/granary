@@ -5,7 +5,7 @@
 //! session can send, SIGINT and SIGTERM. Once the mount is about to
 //! exist each of them asks for the same shutdown; a SIGINT or SIGTERM can also
 //! cut one short, a SIGHUP never does. Before that they end the process, as
-//! they do without a handler.
+//! they do without a handler, subject to inherited ignores until the first wait.
 //!
 //! They stay BLOCKED in every thread, and one thread takes them. So none is
 //! lost while a handler changes, and the helpers that mount and unmount
@@ -95,6 +95,14 @@ pub(crate) fn watch() -> io::Result<()> {
         })?;
     *route = Route::Starting(ignored);
     Ok(())
+}
+
+/// Honors INT and TERM during startup from the first retry pause onward.
+pub(super) fn accept_startup_stops() {
+    if let Route::Starting(ignored) = &mut *lock_route() {
+        // An inherited ignored SIGHUP was left out of the watched set.
+        *ignored = 0;
+    }
 }
 
 /// From now on a stop signal asks the coordinator behind `tx` to stop. Call it
@@ -221,7 +229,12 @@ fn act(signal: libc::c_int, route: &Route) {
                 end(signal);
             }
             // Without a coordinator the process is already on its way out.
-            let _ = serving.coordinator.send(exit);
+            let queued = serving.coordinator.send(exit);
+            #[cfg(test)]
+            if signal == libc::SIGTERM && queued.is_ok() {
+                super::tests::note_startup_stop_queued();
+            }
+            let _ = queued;
         }
         Route::Starting(ignored) if holds(*ignored, signal) => {}
         _ => end(signal),

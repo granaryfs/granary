@@ -29,6 +29,7 @@ fn manifest_prefetch_is_local_to_one_mount_open() {
             sharing: MountOptions::default(),
             manifest_prefetch: false,
             existing_cache_only: false,
+            retryable_startup: false,
         },
         MountOptions::default().into(),
     ] {
@@ -45,6 +46,45 @@ fn manifest_prefetch_is_local_to_one_mount_open() {
         observations.push(walk);
     }
     assert_eq!(observations, [(2, 65_536), (3, 0), (2, 65_536)]);
+}
+
+/// Retryable opens demand every node so a speculative failure cannot disappear.
+#[test]
+fn retryable_startup_walks_without_speculative_reads() {
+    use super::volume;
+    use crate::resolve::structure::four_subdir_mount_store;
+
+    let cache = ScratchDir::new();
+    let (remote, _) = Recorder::new(four_subdir_mount_store());
+    let (session, walk) = observe_manifest_walk(|| {
+        MountSession::open(
+            remote,
+            volume(),
+            None,
+            None,
+            true,
+            Some(1),
+            &cache.0,
+            256 * 1024 * 1024,
+            &crate::overlay_test_support::origin(),
+            MountOpenOptions {
+                retryable_startup: true,
+                ..MountOpenOptions::default()
+            },
+            &mut std::io::sink(),
+        )
+        .unwrap_or_else(|e| panic!("{e}"))
+    });
+    assert_eq!(session.structure_node_count(), 5);
+    assert_eq!(
+        (
+            walk.walks,
+            walk.frontier_walks,
+            walk.last_rounds,
+            walk.peak_reserved
+        ),
+        (1, 0, 6, 0)
+    );
 }
 
 /// A fresh mount over a warm disk cache asks the store for the same
@@ -67,6 +107,7 @@ fn warm_remount_does_the_same_store_work_with_manifest_prefetch_on_and_off() {
             sharing: MountOptions::default(),
             manifest_prefetch,
             existing_cache_only: false,
+            retryable_startup: false,
         };
         let cache = ScratchDir::new();
         let (_, cold_walk) = open_read_only(&tree, &cache, options(), "cold");
@@ -121,7 +162,10 @@ fn open_read_only(
     });
     assert_eq!(
         (walk.walks, walk.frontier_walks),
-        (1, u64::from(options.manifest_prefetch))
+        (
+            1,
+            u64::from(options.manifest_prefetch && !options.retryable_startup)
+        )
     );
     let calls = lock(&log).clone();
     (calls, (walk.last_rounds, walk.peak_reserved))

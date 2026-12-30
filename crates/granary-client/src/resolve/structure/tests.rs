@@ -386,6 +386,25 @@ fn four_subdirs(salt: u64) -> (GrainId, Subdirs, Vec<u8>) {
     (root_id, [n1, n2, n3, n4], root_bytes)
 }
 
+/// Seeds the four-subdirectory fixture for a structure-only mount open.
+pub(in crate::resolve) fn four_subdir_mount_store() -> FakeSeam {
+    use super::super::tests::{seed_binmap, seed_head};
+
+    let (root_id, subdirs, root_bytes) = four_subdirs(7);
+    let mut codec = GrainCodec::new().unwrap_or_else(|e| panic!("{e}"));
+    let mut tree = SeededTree::new();
+    tree.seed_all(&mut codec, &subdirs);
+    tree.seed(&mut codec, &root_bytes);
+    let mut entries: Vec<_> = tree.entries.into_values().collect();
+    for (_, bytes) in &subdirs {
+        let refs = grain_refs(bytes).unwrap_or_else(|e| panic!("{e}"));
+        entries.extend(refs.into_iter().map(|r| unfetchable_entry(r.id)));
+    }
+    let index = seed_binmap(&tree.seam, 0, tree.bins[0], vec![entries]);
+    seed_head(&tree.seam, root_id, index);
+    tree.seam
+}
+
 /// THE ID SEARCH. The walk promotes `n2, n3, n4`; the mutant that
 /// iterates `visited` (a `BTreeSet`) promotes them in `GrainId`
 /// order. The two orders are only distinguishable when the hash

@@ -13,6 +13,7 @@
 #   attach.rs: parsing, admission, preflight, session, daemon and shutdown;
 #   attach/boot.rs: the directories and the checks of a mount at boot;
 #   attach/dead_mount.rs: removal of a mount by name whose process has ended;
+#   attach/startup.rs: a read-only mount's waits for an unavailable server;
 #   attach/status.rs: what gran status can know about the mounts, read only;
 #   attach/control/support.rs: bounded support-producer lifecycle and framing;
 #   attach/mount_table.rs: mount preflight and shutdown verification;
@@ -89,7 +90,8 @@ PRODUCTION = {
     "attach/control/service.rs",
     "attach/control/support.rs",
     "attach/control/transport.rs",
-    "attach/dead_mount.rs", "attach/metrics_export.rs", "attach/status.rs", "attach/stop_signals.rs",
+    "attach/dead_mount.rs", "attach/metrics_export.rs", "attach/startup.rs", "attach/status.rs",
+    "attach/stop_signals.rs",
     "command.rs", "command/addon.rs", "command/completion.rs", "command/explore.rs",
     "command/explore/details.rs", "command/explore/revision.rs",
     "command/explore/revision/preview.rs", "command/explore/revision/reader.rs",
@@ -127,7 +129,8 @@ TESTS = {
     "attach/control/service/tests.rs",
     "attach/control/support/tests.rs",
     "attach/control/transport/tests.rs",
-    "attach/boot/tests.rs", "attach/dead_mount/tests.rs", "attach/metrics_export/tests.rs", "attach/status/tests.rs",
+    "attach/boot/tests.rs", "attach/dead_mount/tests.rs", "attach/metrics_export/tests.rs", "attach/startup/tests.rs",
+    "attach/status/tests.rs",
     "attach/stop_signals/tests.rs", "attach/stop_signals/tests/process.rs",
 
     "tests.rs", "attach/tests.rs", "support_bundle/tests.rs",

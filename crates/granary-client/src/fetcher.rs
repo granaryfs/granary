@@ -950,6 +950,8 @@ pub(crate) struct FetchState {
     counters: ReadPathCounters,
     metrics: Option<crate::ClientMetrics>,
     phase: crate::CachePhase,
+    /// Startup must surface failures from the nodes it reads.
+    pub(crate) demand_only: bool,
 }
 
 impl FetchState {
@@ -960,6 +962,7 @@ impl FetchState {
             counters: ReadPathCounters::default(),
             metrics: None,
             phase: crate::CachePhase::Startup,
+            demand_only: false,
         })
     }
 
@@ -1100,6 +1103,11 @@ impl<'r, R: BinStore> Fetcher<'r, R> {
             pair_deadline: self.pair_deadline,
             cache_wide_hints: true,
         }
+    }
+
+    /// Whether the structure walk may fetch speculative nodes.
+    pub(crate) const fn allows_structure_hints(&self) -> bool {
+        !self.state.demand_only
     }
 
     pub(crate) fn mount_facts(&self) -> Option<&crate::MountFacts> {

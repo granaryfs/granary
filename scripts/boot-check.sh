@@ -607,14 +607,28 @@ ok "it is enabled" systemctl enable "$consumer"
 : > hold
 : > events
 systemctl kill -s STOP boot-check-server-0.service
-systemctl start "$(unit "$one")"
+mark
+boot_unit=$(unit "$one")
+ok "the waiting service starts without the server" timeout 10 systemctl start "$boot_unit"
+check "the boot unit uses a simple start and no restart" \
+  "$(prop "$boot_unit" Type), $(prop "$boot_unit" Restart)" "simple, no"
+check "the boot unit uses the manager's start and stop timeouts" \
+  "$(sed -n '/^Timeout/p' "$file")" ""
 until_true 10 is "$consumer" active
-sleep 3
-check "while the server is late, both are active and the work waits" \
-  "$(state "$(unit "$one")"), $(state "$consumer"), $(cat events)" "active, active, "
+waiting_pid=$(prop "$boot_unit" MainPID)
+[[ $waiting_pid =~ ^[1-9][0-9]*$ ]] || fail "the waiting service keeps a main process" "$waiting_pid"
+until_true 90 logged "$boot_unit" "$one: waiting for the server" ||
+  fail "the outage outlasts the initial request" "$(log "$boot_unit")"
+check "multi-user and both services are active while the work waits" \
+  "$(state multi-user.target), $(state "$boot_unit"), $(state "$consumer"), $(cat events)" "active, active, active, "
+check "the waiting service has no mount row" "$(row "$one")" ""
+holds "the unmounted directory promptly refuses another user" \
+  "$(timeout 5 runuser -u nobody -- ls "/gran/$one" 2>&1)" "Permission denied"
 systemctl kill -s CONT boot-check-server-0.service
-until_true 30 begun
-check "the work starts when the volume is there" "$(cat events)" "the work starts"
+until_true 90 begun || fail "the work starts when the volume is there" "$(cat events)"
+check "the original process serves the readable volume" \
+  "$(prop "$boot_unit" MainPID), $(row "$one"), $(readme "$one")" "$waiting_pid, $one fuse, one, version 3"
+says "the wait ends in the journal" "$boot_unit" "$one: server answered"
 # stops_well <what>: checks the consumer can still read on stop and the mount ends cleanly.
 stops_well() {
   : > events
@@ -636,6 +650,8 @@ holds "the service is ordered after the unit that systemd makes for the mount" \
 kill_main "$(unit "$one")"
 until_true 60 ended "$consumer"
 must_end "the work ends when gran is killed" "$consumer"
+check "the disconnected volume still has its mount row" "$(row "$one")" "$one fuse"
+holds "a timed read diagnoses the disconnected volume" "$(readme "$one")" "Transport endpoint is not connected"
 
 say "a dead mount, with the steps of the guide"
 refused "$(unit "$one")"
@@ -806,8 +822,19 @@ fi
 # ---------------------------------------------------------------------------
 say "a start by hand without the server"
 stop "$one"
-end server-0
-refused "$(unit "$one")"
-check "the service has failed" "$(row "$one")$(state "$(unit "$one")")" failed
-sleep 2
-check "and does not start again" "$(state "$(unit "$one")")" failed
+# Pause the in-memory server so recovery sees the same publications.
+ok "the server is stopped" systemctl kill -s STOP boot-check-server-0.service
+mark
+boot_unit=$(unit "$one")
+ok "the service starts with the server stopped" timeout 10 systemctl start "$boot_unit"
+waiting_pid=$(prop "$boot_unit" MainPID)
+[[ $waiting_pid =~ ^[1-9][0-9]*$ ]] || fail "the service has a main process" "$waiting_pid"
+until_true 90 logged "$boot_unit" "$one: waiting for the server" ||
+  fail "the service waits for the server" "$(log "$boot_unit")"
+check "the same process is active without a mount row" \
+  "$(state "$boot_unit"), $(prop "$boot_unit" MainPID), $(row "$one")" "active, $waiting_pid, "
+ok "the server resumes" systemctl kill -s CONT boot-check-server-0.service
+until_true 90 readable "$one" || fail "the volume becomes readable" "$(log "$boot_unit")"
+check_output "the recovered volume serves the expected file" "one, version 3" readme "$one"
+check "the same process serves the volume" \
+  "$(state "$boot_unit"), $(prop "$boot_unit" MainPID), $(row "$one")" "active, $waiting_pid, $one fuse"

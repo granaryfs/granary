@@ -859,11 +859,8 @@ fn seed_shard(seam: &FakeSeam, mut entries: Vec<ShardEntry>) -> GrainId {
     id
 }
 
-/// Build and seed a whole binmap (index + table + shards) naming one
-/// bin digest, and return `(binmap_index_id, entries_map)` — the
-/// entries map is what a real resolve would build too, handed back
-/// so a test can assert against it directly.
-fn seed_binmap(
+/// Seeds a binmap (index, table and shards) for one bin digest and returns its index ID.
+pub(super) fn seed_binmap(
     seam: &FakeSeam,
     prefix_bits: u8,
     bin_digest: [u8; DIGEST_LEN],
@@ -885,7 +882,7 @@ fn seed_binmap(
 /// Seed a root + sheaf at seq 1 naming `manifest_root`/`binmap_index`,
 /// unsigned (garbage sig slot — every test here resolves through the
 /// UNVERIFIED entry points, which carry the slot through unread).
-fn seed_head(seam: &FakeSeam, manifest_root: GrainId, binmap_index: GrainId) {
+pub(super) fn seed_head(seam: &FakeSeam, manifest_root: GrainId, binmap_index: GrainId) {
     let sheaf_bytes = sheaf::encode_sheaf(&SheafDoc {
         parent: None,
         manifest_root,

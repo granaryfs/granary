@@ -28,6 +28,7 @@ use granary_core::rootstore::{RootStoreError, filter_above};
 use granary_store::backend::GranaryStore;
 use granary_store::crypto::SigningKey;
 use object_store::memory::InMemory;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -133,6 +134,9 @@ pub(crate) struct CountingRemote<'a, R> {
     // Drive the real HTTP read up to local volume validation, then use the
     // fixture tree for the answer. No socket, retry or HTTP server is needed.
     facade: Option<crate::HttpStore>,
+    discovery_error: Option<RootStoreError>,
+    range_error: Option<RootStoreError>,
+    sabotage_close: Option<PathBuf>,
 }
 
 impl<'a, R> CountingRemote<'a, R> {
@@ -148,6 +152,9 @@ impl<'a, R> CountingRemote<'a, R> {
                 metrics: None,
                 admitted_probe: None,
                 facade: None,
+                discovery_error: None,
+                range_error: None,
+                sabotage_close: None,
             },
             counts,
         )
@@ -208,6 +215,14 @@ impl<R: RootStore> RootStore for CountingRemote<'_, R> {
 
     async fn max_seq(&self, volume: &str) -> Result<Option<u64>, RootStoreError> {
         self.counts.max_seq.fetch_add(1, Ordering::SeqCst);
+        if let Some(cache) = &self.sabotage_close {
+            let guard = cache.join("guard");
+            std::fs::remove_file(&guard).unwrap();
+            std::fs::create_dir(guard).unwrap();
+        }
+        if let Some(error) = &self.discovery_error {
+            return Err(error.clone());
+        }
         if let Some(facade) = &self.facade {
             assert!(matches!(
                 facade.max_seq("-invalid").await,
@@ -265,6 +280,9 @@ impl<R: BinStore> BinStore for CountingRemote<'_, R> {
         len: u32,
     ) -> Result<Vec<u8>, RootStoreError> {
         self.counts.bin.fetch_add(1, Ordering::SeqCst);
+        if let Some(error) = &self.range_error {
+            return Err(error.clone());
+        }
         self.counts
             .range_cutoffs
             .lock()
@@ -386,6 +404,250 @@ fn existing_cache_only_refuses_a_missing_cache() {
         "{err}"
     );
     assert!(std::fs::symlink_metadata(&cache).is_err());
+}
+
+#[test]
+fn retryable_startup_propagates_typed_discovery_and_tree_errors() {
+    use granary_core::rootstore::TransportCause;
+    let tree = PublishedTree::publish("retry-startup");
+    let transport = [
+        TransportCause::NameLookup,
+        TransportCause::Unreachable,
+        TransportCause::ConnectionRefused,
+        TransportCause::ConnectionReset,
+        TransportCause::TimedOut,
+        TransportCause::CutOff,
+    ]
+    .map(|cause| RootStoreError::Transport {
+        cause,
+        message: "peer detail".into(),
+    });
+    let statuses = [429, 500, 502, 503, 504].map(|status| {
+        if matches!(status, 429 | 503) {
+            RootStoreError::Unavailable {
+                status,
+                operation: "test read",
+            }
+        } else {
+            RootStoreError::UnexpectedStatus {
+                status,
+                operation: "test read",
+                token: None,
+            }
+        }
+    });
+    let other = [
+        RootStoreError::Elapsed {
+            operation: "test read",
+            after: Duration::from_secs(1),
+        },
+        RootStoreError::PeerRefused("pin refused".into()),
+        RootStoreError::Backend("unknown".into()),
+        RootStoreError::RefusedResponse {
+            reason: "wrong extent".into(),
+            kind: granary_core::rootstore::RefusalKind::Extent,
+        },
+    ];
+    for wanted in transport.into_iter().chain(statuses).chain(other) {
+        for discovery in [true, false] {
+            let dir = scratch_cache_dir();
+            let (mut remote, counts) = CountingRemote::new(&tree.remote);
+            if discovery {
+                remote.discovery_error = Some(wanted.clone());
+            } else {
+                remote.range_error = Some(wanted.clone());
+            }
+            let result = MountSession::open(
+                remote,
+                tree.volume.clone(),
+                Some(Box::new(*tree.key.public_key())),
+                None,
+                false,
+                None,
+                &dir.0,
+                1_000_000,
+                &origin(),
+                MountOpenOptions {
+                    retryable_startup: true,
+                    ..MountOpenOptions::default()
+                },
+                &mut Vec::new(),
+            );
+            assert!(
+                matches!(result, Err(MountError::Resolve(ResolveError::Remote(ref actual))) if *actual == wanted),
+                "{wanted:?}, discovery={discovery}: {result:?}"
+            );
+            assert_eq!(counts.discovery(), 1);
+            assert_eq!(
+                counts.last_root_seq.load(Ordering::SeqCst),
+                u64::from(!discovery)
+            );
+            assert_eq!(counts.bin.load(Ordering::SeqCst) == 0, discovery);
+            assert!(!dir.0.join("guard").exists());
+            let cache = Cache::open_existing(&dir.0, 1_000_000, &origin()).unwrap();
+            assert!(!cache.is_read_only_degraded());
+            cache.close().unwrap();
+        }
+    }
+}
+
+/// A waiting open suppresses routine walk events, while an ordinary open emits them.
+#[test]
+fn retryable_startup_quiets_session_open() {
+    let tree = PublishedTree::publish("retry-startup-quiet");
+    for retryable_startup in [false, true, false] {
+        let dir = scratch_cache_dir();
+        Cache::open(&dir.0, 1_000_000, &origin())
+            .unwrap()
+            .close()
+            .unwrap();
+        std::fs::write(dir.0.join("guard"), b"").unwrap();
+        let (remote, _) = CountingRemote::new(&tree.remote);
+        let events =
+            crate::observe::tests::capture(crate::observe::LogFormat::Json, "trace", || {
+                MountSession::open(
+                    remote,
+                    tree.volume.clone(),
+                    Some(Box::new(*tree.key.public_key())),
+                    None,
+                    false,
+                    None,
+                    &dir.0,
+                    1_000_000,
+                    &origin(),
+                    MountOpenOptions {
+                        retryable_startup,
+                        manifest_prefetch: false,
+                        ..MountOpenOptions::default()
+                    },
+                    &mut Vec::new(),
+                )
+                .unwrap();
+            });
+        assert!(
+            events
+                .iter()
+                .any(|line| line.contains("client.cache.unclean_close")),
+            "{events:?}"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .any(|line| line.contains("client.structure.walk")),
+            !retryable_startup,
+            "{events:?}"
+        );
+    }
+}
+
+#[test]
+fn retryable_startup_stops_when_cache_cleanup_fails() {
+    let tree = PublishedTree::publish("retry-startup-close");
+    for retryable_startup in [false, true] {
+        let dir = scratch_cache_dir();
+        let (mut remote, _) = CountingRemote::new(&tree.remote);
+        remote.sabotage_close = Some(dir.0.clone());
+        remote.discovery_error = Some(RootStoreError::Unavailable {
+            operation: "max seq",
+            status: 503,
+        });
+        let mut log = Vec::new();
+        let error = MountSession::open(
+            remote,
+            tree.volume.clone(),
+            Some(Box::new(*tree.key.public_key())),
+            None,
+            false,
+            None,
+            &dir.0,
+            1_000_000,
+            &origin(),
+            MountOpenOptions {
+                retryable_startup,
+                ..MountOpenOptions::default()
+            },
+            &mut log,
+        )
+        .unwrap_err();
+        if retryable_startup {
+            assert!(
+                matches!(error, MountError::Cache(CacheError::Io { ref context, .. }) if context == "remove guard"),
+                "{error}"
+            );
+        } else {
+            assert!(
+                matches!(
+                    error,
+                    MountError::Resolve(ResolveError::Remote(RootStoreError::Unavailable {
+                        status: 503,
+                        ..
+                    }))
+                ),
+                "{error}"
+            );
+        }
+        assert!(
+            String::from_utf8(log)
+                .unwrap()
+                .contains("closing the cache after a refused mount failed")
+        );
+    }
+}
+
+#[test]
+fn retryable_startup_checks_each_floor_and_exact_selection_preserves_it() {
+    let tree = PublishedTree::publish("retry-startup-floors");
+    for kind in [FloorKind::MountPrivate, FloorKind::Shared] {
+        let dir = scratch_cache_dir();
+        let mut cache = Cache::open(&dir.0, 1_000_000, &origin()).unwrap();
+        if kind == FloorKind::MountPrivate {
+            cache.raise_mount_anchor(&tree.volume, 9).unwrap();
+        } else {
+            cache.raise_anchor(&tree.volume, Some(9), crate::cache::HintUpdate::Unchanged);
+        }
+        let minimums = cache.saved_minimums(&tree.volume).unwrap();
+        cache.close().unwrap();
+
+        let open = |seq| {
+            let (remote, counts) = CountingRemote::new(&tree.remote);
+            (
+                MountSession::open(
+                    remote,
+                    tree.volume.clone(),
+                    Some(Box::new(*tree.key.public_key())),
+                    None,
+                    false,
+                    seq,
+                    &dir.0,
+                    1_000_000,
+                    &origin(),
+                    MountOpenOptions {
+                        retryable_startup: true,
+                        ..MountOpenOptions::default()
+                    },
+                    &mut Vec::new(),
+                ),
+                counts,
+            )
+        };
+        let (found, counts) = open(None);
+        assert!(
+            matches!(found, Err(MountError::StaleHead { candidate: 1, kind: actual, .. }) if actual == kind)
+        );
+        assert_eq!(counts.discovery(), 1);
+        assert_eq!(counts.total(), 0);
+        let (found, counts) = open(Some(1));
+        let session = found.unwrap();
+        assert_eq!(session.startup_sequence(), 1);
+        assert_eq!(counts.discovery(), 0);
+        assert_eq!(counts.last_root_seq.load(Ordering::SeqCst), 1);
+        drop(session);
+        let cache = Cache::open_existing(&dir.0, 1_000_000, &origin()).unwrap();
+        let after = cache.saved_minimums(&tree.volume).unwrap();
+        assert!(after.mount >= minimums.mount && after.shared >= minimums.shared);
+        assert_eq!(after.lowest_accepted(), Some(9));
+        cache.close().unwrap();
+    }
 }
 
 // ------------------------------------------------ row 3: conflicting trust modes are refused
@@ -856,6 +1118,7 @@ pub(crate) fn prime_preamble_cache(tree: &PublishedTree, cache_dir: &ScratchDir)
         &mut cache,
         &mut Vec::new(),
         None,
+        false,
         false,
     )
     .unwrap_or_else(|e| panic!("prime the fixture cache: {e}"));
@@ -2487,7 +2750,9 @@ fn a_floor_that_cannot_be_persisted_refuses_the_mount() {
 #[test]
 fn anchor_read_failure_refuses_mount_discovery() {
     let tree = PublishedTree::publish("floor-read-failure");
-    for mount_private in [true, false] {
+    for (mount_private, retryable_startup) in
+        [(true, false), (true, true), (false, false), (false, true)]
+    {
         let dir = scratch_cache_dir();
         let mut cache = crate::cache::tests::open(&dir.0, 1_000_000);
         if mount_private {
@@ -2496,8 +2761,9 @@ fn anchor_read_failure_refuses_mount_discovery() {
             cache.raise_anchor(&tree.volume, Some(9), crate::cache::HintUpdate::Unchanged);
         }
         let fired = cache.fail_anchor_read(&tree.volume, mount_private);
+        let (remote, counts) = CountingRemote::new(&tree.remote);
         let result = open_with_cache(
-            &tree.remote,
+            &remote,
             &tree.volume,
             &TrustMode::TrustServer,
             &RootVerifier::unverified(),
@@ -2506,8 +2772,14 @@ fn anchor_read_failure_refuses_mount_discovery() {
             &mut Vec::new(),
             None,
             false,
+            retryable_startup,
         );
         assert!(fired());
+        assert_eq!(
+            counts.discovery(),
+            u64::from(!retryable_startup),
+            "mount_private={mount_private}, retryable_startup={retryable_startup}"
+        );
         assert!(
             matches!(&result, Err(MountError::Cache(CacheError::Io { source, .. })) if source.raw_os_error() == Some(libc::EIO)),
             "expected cache I/O refusal, mount_private={mount_private}"
@@ -2537,6 +2809,7 @@ fn a_floor_sync_failure_refuses_mount_startup_even_on_retry() {
                 &mut cache,
                 &mut Vec::new(),
                 None,
+                false,
                 false,
             );
             assert!(
@@ -5410,6 +5683,7 @@ pub(crate) fn check_touching_http_opt_in(http: crate::HttpStore) {
         &mut cache,
         &mut Vec::new(),
         None,
+        false,
         false,
     )
     .unwrap();

@@ -111,6 +111,11 @@ pub struct MountOpenOptions {
     pub manifest_prefetch: bool,
     /// Refuse a missing cache directory instead of creating it.
     pub existing_cache_only: bool,
+    /// Prepares a single open for a caller that may retry it. Discovery reads
+    /// the saved minimums before contacting the server, the walk loads only
+    /// demanded nodes, a failed cache close takes precedence, and routine
+    /// request-resend and structure-walk diagnostics are suppressed.
+    pub retryable_startup: bool,
 }
 
 impl Default for MountOpenOptions {
@@ -138,6 +143,7 @@ impl From<MountOptions> for MountOpenOptions {
             sharing,
             manifest_prefetch: true,
             existing_cache_only: false,
+            retryable_startup: false,
         }
     }
 }
@@ -1250,9 +1256,9 @@ impl<R> Drop for MountSession<R> {
             // would otherwise measure the read phase and tell nobody.
             // A close failure is never silently discarded here
             // (`let _ = ...`). In `open`'s error path, the corresponding
-            // cleanup failure is reported on `sink` while the caller
-            // still receives the original mount error. A daemon that never
-            // calls `shutdown` cannot provide that sink to THIS backstop,
+            // cleanup failure is reported on `sink`. It takes precedence on a
+            // retryable open so the caller stops before opening the cache again.
+            // A daemon that never calls `shutdown` cannot provide that sink to this backstop,
             // so `Drop` reports genuine close failures (ENOSPC, EACCES)
             // through `tracing`; otherwise the guard could remain with no
             // diagnostic anywhere.
@@ -1338,32 +1344,15 @@ fn report_startup_instrument(
     .emit();
 }
 
-/// The degraded-cache check through the floor raise —
-/// every fallible step that runs with the cache already open,
-/// pulled out of `open` for exactly one reason: it lets `open` close
-/// `cache` on ANY of their error paths through ONE boundary instead of
-/// nine. `Cache` has no `Drop` impl. The writer creates `guard` on open
-/// and removes it on a CLEAN close only, so a `cache` that is merely dropped on one of
-/// these paths — each of which would otherwise have to close it itself —
-/// leaves the crash guard in place, and the NEXT open reports "the
-/// previous writer did not close cleanly" about a writer that never
-/// crashed at all.
-///
-/// Order and logic are UNCHANGED from `open`'s own historical body —
-/// this is a relocation, not a rewrite, and the comments below name
-/// each operation in that same order. `cache` is
-/// taken as `&mut Cache`, never consumed: this function only ever
-/// borrows it, so the caller — never this function — decides its fate.
+/// Selects and verifies the startup publication while borrowing the open cache.
+/// The caller can close the cache and remove its crash guard on every error.
 #[expect(
     clippy::too_many_lines,
-    reason = "The degraded-cache check through the floor raise form one auditable, ORDERED flow (every \
-              local refusal before anything that needs a server) — splitting it further would \
-              scatter the security-sensitive order across functions, exactly \
-              the reasoning `open` itself already carries for the same lint"
+    reason = "cache admission, head selection, verification and the floor raise have one required order"
 )]
 #[expect(
     clippy::too_many_arguments,
-    reason = "the per-session observation handle is independent of the trust, head, cache and destination inputs"
+    reason = "fetch policy and observation are independent of the trust, head, cache and destination inputs"
 )]
 fn open_with_cache<R: RootStore + BinStore>(
     remote: &R,
@@ -1375,6 +1364,7 @@ fn open_with_cache<R: RootStore + BinStore>(
     sink: &mut dyn crate::LocalReporter,
     metrics: Option<crate::ClientMetrics>,
     manifest_prefetch: bool,
+    retryable_startup: bool,
 ) -> Result<OpenResult, MountError> {
     // The response to a degraded open is per
     // mode — only the two modes that keep a floor
@@ -1391,6 +1381,9 @@ fn open_with_cache<R: RootStore + BinStore>(
         }
     }
 
+    // Dropping the runtime waits for a running blocking name lookup. Its
+    // resolver deadline can delay the outage notice and the next attempt.
+    // On Linux the CLI's startup signal watcher can end the process meanwhile.
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1411,6 +1404,12 @@ fn open_with_cache<R: RootStore + BinStore>(
     // `--reset-floor` as the only route out of an attack any
     // stranger can mount.
     let discovered = seq.is_none();
+    let early_saved =
+        if retryable_startup && discovered && !matches!(trust, TrustMode::ManifestRoot(_)) {
+            Some(cache.saved_minimums(volume)?)
+        } else {
+            None
+        };
     let candidate_seq = match seq {
         Some(n) => n,
         None => runtime
@@ -1439,7 +1438,7 @@ fn open_with_cache<R: RootStore + BinStore>(
             TrustMode::RootKey(_) | TrustMode::TrustServer => {
                 // R3 as narrowed: the effective lower bound is
                 // max(shared_floor, mount_private_floor).
-                let saved = cache.saved_minimums(volume)?;
+                let saved = early_saved.map_or_else(|| cache.saved_minimums(volume), Ok)?;
                 let mount_floor = saved.mount.unwrap_or(0);
                 let shared_floor = saved.shared.unwrap_or(0);
                 if Some(candidate_seq) < saved.lowest_accepted() {
@@ -1510,6 +1509,7 @@ fn open_with_cache<R: RootStore + BinStore>(
         message: e.to_string(),
     })?;
     fetch_state.set_metrics(metrics);
+    fetch_state.demand_only = retryable_startup;
     let mut budget = MetadataBudget::default();
     let pre = runtime.block_on(async {
         let mut fetcher = Fetcher::new(remote, &mut fetch_state);
@@ -1525,7 +1525,9 @@ fn open_with_cache<R: RootStore + BinStore>(
         .await
     })?;
 
-    // The same-seq comparison and the floor raise, shared with a re-pin.
+    // The same-seq comparison and the floor raise follow a successful
+    // preamble fetch. After an outage the next open follows the same order
+    // as if the operator ran the command again.
     let equivocation_finding = accept_into_cache(
         cache,
         volume,
@@ -1657,7 +1659,8 @@ impl<R: RootStore + BinStore> MountSession<R> {
     /// which would raise the SHARED anchor unconditionally).
     ///
     /// In a mode that keeps a floor, only discovery compares the candidate
-    /// with both saved minimums. Even an explicit `--seq` must be able to
+    /// with both saved minimums. A retryable open reads them before asking
+    /// the server for a candidate. Even an explicit `--seq` must be able to
     /// read and raise the mount-private floor, keeping any higher value.
     /// See `open_with_cache` for why `--seq` offers a way past a poisoned floor.
     ///
@@ -1702,6 +1705,7 @@ impl<R: RootStore + BinStore> MountSession<R> {
         )
     }
 
+    /// Opens and verifies a session, closing the cache on failure before returning.
     #[expect(
         clippy::too_many_arguments,
         reason = "the same inputs as open plus the monotonic clock for the preamble"
@@ -1797,17 +1801,25 @@ impl<R: RootStore + BinStore> MountSession<R> {
         // below, rather than each dropping it in place. `cache` is only
         // ever BORROWED by this call; ownership stays here so this
         // match — and only this match — decides its fate.
-        let opened = open_with_cache(
-            &remote,
-            &volume,
-            &trust,
-            &verifier,
-            seq,
-            &mut cache,
-            sink,
-            remote.client_metrics().cloned(),
-            open_options.manifest_prefetch,
-        );
+        let mut open = || {
+            open_with_cache(
+                &remote,
+                &volume,
+                &trust,
+                &verifier,
+                seq,
+                &mut cache,
+                sink,
+                remote.client_metrics().cloned(),
+                open_options.manifest_prefetch,
+                open_options.retryable_startup,
+            )
+        };
+        let opened = if open_options.retryable_startup {
+            crate::observe::QUIET_MOUNT_OPEN.sync_scope((), open)
+        } else {
+            open()
+        };
         let OpenResult {
             fetch_state,
             runtime,
@@ -1817,25 +1829,16 @@ impl<R: RootStore + BinStore> MountSession<R> {
         } = match opened {
             Ok(v) => v,
             Err(e) => {
-                // The ORIGINAL error `e` is always what is returned,
-                // whether or not the close itself succeeds — that part
-                // is not negotiable. `Cache` has no `Drop` impl, so a
-                // cache merely dropped here — rather than closed
-                // below — leaves the crash guard
-                // file in place, which the NEXT open reports as an
-                // unclean exit that never happened.
-                //
-                // A close failure is never silently discarded:
-                // `let _ = Cache::close(cache);` would hide
-                // a genuine flush, compaction, or guard-removal failure
-                // behind an unrelated mount refusal, with no diagnostic
-                // that cleanup itself also failed. Report it on `sink`
-                // — the caller still gets `e`, never this one.
+                // A clean close removes the crash guard. Report a cleanup error
+                // in either mode and make it terminal for a retryable open.
                 if let Err(close_err) = Cache::close(cache) {
                     sink.report(&crate::LocalReport::cache_close_warning(
                         crate::CloseStage::RefusedMount,
                         &close_err,
                     ));
+                    if open_options.retryable_startup {
+                        return Err(MountError::Cache(close_err));
+                    }
                 }
                 return Err(e);
             }

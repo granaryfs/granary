@@ -244,6 +244,14 @@ class PackageDescriptionTests(unittest.TestCase):
                 unit = path.read_text(encoding="utf-8")
                 self.assertEqual(unit_descriptions(unit), [description])
 
+    def test_boot_unit_waits_in_its_main_process(self):
+        unit = (PACKAGING / "gran-boot@.service").read_text().splitlines()
+        self.assertIn("Type=simple", unit)
+        self.assertIn("Restart=no", unit)
+        self.assertFalse(any(line.startswith("Timeout") for line in unit))
+        [start] = [line for line in unit if line.startswith("ExecStart=")]
+        self.assertIn("--wait-for-server", start.split())
+
     def test_systemd_description_in_wrong_section_is_ignored(self):
         for line in ("", "# Comment\u2028[Unit]\n", "\u00a0[Unit]\n"):
             with self.subTest(line=line):

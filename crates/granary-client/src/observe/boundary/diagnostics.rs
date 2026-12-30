@@ -743,6 +743,13 @@ impl OperatorDiagnostic {
 
     /// Emit only this diagnostic's approved scalars.
     pub fn emit(self) {
+        if matches!(
+            self.inner,
+            Diagnostic::SeamAttemptFailedRetryingOnce { .. } | Diagnostic::StructureWalk { .. }
+        ) && crate::observe::QUIET_MOUNT_OPEN.try_with(|()| ()).is_ok()
+        {
+            return;
+        }
         ClientEvent {
             payload: Payload::Diagnostic(self.inner),
         }

@@ -372,6 +372,7 @@ const COMMANDS: &[Command] = &[
             ("--reset-floor", Switch),
             ("--force", Switch),
             ("--no-manifest-prefetch", Switch),
+            ("--wait-for-server", Switch),
             ("--systemd-instance", Switch),
             ("--metrics-listen", Word),
             ("--metrics-token-file", Path),
