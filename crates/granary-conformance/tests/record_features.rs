@@ -240,7 +240,7 @@ proptest! {
 
     #[test]
     fn arbitrary_record_field_decode_is_total(
-        selector in 4..=12_u8,
+        selector in 4..=14_u8,
         bytes in proptest::collection::vec(any::<u8>(), 0..8192),
     ) {
         let mut input = vec![selector];

@@ -256,6 +256,31 @@ impl<'a> Cursor<'a> {
     }
 }
 
+/// Takes a field with a canonical zero or one presence tag.
+pub(crate) fn take_optional<T, E: From<DecodeError>>(
+    cursor: &mut Cursor<'_>,
+    what: &'static str,
+    take: impl FnOnce(&mut Cursor<'_>) -> Result<T, E>,
+) -> Result<Option<T>, E> {
+    match cursor.u8()? {
+        0 => Ok(None),
+        1 => take(cursor).map(Some),
+        _ => Err(DecodeError::Invalid { what }.into()),
+    }
+}
+
+/// Appends a presence tag and the field when present.
+pub(crate) fn write_optional<T>(
+    out: &mut Vec<u8>,
+    value: Option<T>,
+    write: impl FnOnce(&mut Vec<u8>, T),
+) {
+    out.push(u8::from(value.is_some()));
+    if let Some(value) = value {
+        write(out, value);
+    }
+}
+
 /// Encode-side helper: the envelope prefix for an object body.
 #[must_use]
 pub fn envelope(object_type: ObjectType) -> Vec<u8> {

@@ -8,7 +8,7 @@ use super::{
     MAX_BODY, Message, Mode, MountKey, PublicationStatus, ReadFailure, ReadFailureCode, Reject,
     Report, ReportKind, Residue, ResultKind, Status, VERSION, invalid,
 };
-use crate::encoding::{Cursor, DecodeError};
+use crate::encoding::{Cursor, DecodeError, take_optional, write_optional};
 
 /// Validate a frame prefix before allocating its body.
 ///
@@ -100,15 +100,12 @@ fn report(c: &mut Cursor<'_>) -> Result<Option<Report>, Error> {
     }))
 }
 
+/// Takes an optional mount control field with the status presence diagnostic.
 fn optional<T>(
     c: &mut Cursor<'_>,
     value: impl FnOnce(&mut Cursor<'_>) -> Result<T, Error>,
 ) -> Result<Option<T>, Error> {
-    match c.u8()? {
-        0 => Ok(None),
-        1 => value(c).map(Some),
-        _ => Err(invalid("mount control presence")),
-    }
+    take_optional(c, "mount control presence", value)
 }
 fn number(c: &mut Cursor<'_>) -> Result<u64, Error> {
     Ok(c.u64()?)
@@ -317,12 +314,6 @@ fn put_report(out: &mut Vec<u8>, report: Option<Report>) {
     }
 }
 
-fn put_optional<T>(out: &mut Vec<u8>, value: Option<T>, put: impl FnOnce(&mut Vec<u8>, T)) {
-    out.push(u8::from(value.is_some()));
-    if let Some(value) = value {
-        put(out, value);
-    }
-}
 fn put_number(out: &mut Vec<u8>, number: u64) {
     out.extend_from_slice(&number.to_be_bytes());
 }
@@ -343,24 +334,24 @@ fn put_status(out: &mut Vec<u8>, status: &Status) {
     out.extend_from_slice(&status.instance);
     put_time(out, status.started);
     put_bytes(out, status.volume.as_bytes());
-    put_optional(out, status.server.as_deref(), |out, server| {
+    write_optional(out, status.server.as_deref(), |out, server| {
         put_bytes(out, server.as_bytes());
     });
     out.push(u8::try_from(status.pins.len()).unwrap_or(u8::MAX));
     for pin in &status.pins {
         out.extend_from_slice(pin);
     }
-    put_optional(out, status.publisher_key, |out, key| {
+    write_optional(out, status.publisher_key, |out, key| {
         out.extend_from_slice(&key);
     });
-    put_optional(out, status.version, put_number);
-    put_optional(out, status.cache.as_ref(), |out, cache| {
+    write_optional(out, status.version, put_number);
+    write_optional(out, status.cache.as_ref(), |out, cache| {
         put_bytes(out, &cache.path);
         put_number(out, cache.limit_bytes);
-        put_optional(out, cache.used_bytes, put_number);
+        write_optional(out, cache.used_bytes, put_number);
     });
-    put_optional(out, status.unreachable_since, put_time);
-    put_optional(out, status.read_failure, put_read_failure);
+    write_optional(out, status.unreachable_since, put_time);
+    write_optional(out, status.read_failure, put_read_failure);
     if let Some(publication) = status.publication {
         out.push(
             u8::from(publication.unpublished_changes)
@@ -369,9 +360,9 @@ fn put_status(out: &mut Vec<u8>, status: &Status) {
         );
         put_number(out, publication.unpublished_files);
         put_number(out, publication.unpublished_bytes);
-        put_optional(out, publication.stalled_since, put_time);
+        write_optional(out, publication.stalled_since, put_time);
         out.push(publication.stopped.map_or(0, |reason| reason as u8));
-        put_optional(out, publication.last_failure, |out, failure| {
+        write_optional(out, publication.last_failure, |out, failure| {
             out.extend_from_slice(&failure.code.to_be_bytes());
             put_time(out, failure.at);
         });

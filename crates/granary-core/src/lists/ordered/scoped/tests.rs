@@ -812,3 +812,17 @@ fn scoped_paths_keep_long_repeated_components_and_verify_the_suffix() {
         assert!(rows.next().is_none());
     }
 }
+
+/// Checks the standalone decoder consumes the entire descriptor.
+#[test]
+fn scoped_descriptor_rejects_trailing_bytes() {
+    let scope = RecordScope::BirthNonce(NONCE);
+    let refusals =
+        [vec![0; 9], ordered_descriptor(1, GrainId::of(b"path root"))].map(|mut descriptor| {
+            assert!(ScopedList::decode(&descriptor, scope, ScopedRowKind::Path).is_ok());
+            descriptor.push(0);
+            ScopedList::decode(&descriptor, scope, ScopedRowKind::Path).map(|_| ())
+        });
+    let trailing = ListDecodeError::Decode(DecodeError::TrailingBytes { remaining: 1 });
+    assert_eq!(refusals, [Err(trailing.clone()), Err(trailing)]);
+}

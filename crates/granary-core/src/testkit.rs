@@ -494,18 +494,20 @@ pub const RECORD_DECODE_MAX_BYTES: usize = crate::encoding::control_cover::COVER
 /// feature set, birth extension sequence, or folder extension (kind byte then
 /// grammar, flags, length, and payload), respectively. Selectors 9–12 check
 /// `Line`, `Position`, `End` and `PositionEvidence`, respectively,
-/// returning `Setting` as a probe marker for these bare fields. Field probes
-/// require no trailing bytes. Returns `None` for empty or unknown selectors.
+/// returning `Setting` as a probe marker for these bare fields. Selectors 13
+/// and 14 check the bound grant record and bare grant identifier, returning
+/// `Grant` and `Setting`, respectively. Field
+/// probes require no trailing bytes. Returns `None` for empty or unknown selectors.
 ///
 /// # Errors
-/// Returns decode errors or allocation failure during slot re-encoding.
+/// Returns decode errors or allocation failure during slot or grant re-encoding.
 /// Unmapped folder extension errors are reported as
 /// [`DecodeError::Invalid`](crate::encoding::DecodeError::Invalid) for
 /// `"folder extension"`.
 ///
 /// # Panics
-/// Panics if re-encoding an accepted slot fails for a reason other than
-/// allocation failure, if an accepted slot or common field re-encodes to
+/// Panics if re-encoding an accepted slot or grant fails for a reason other than
+/// allocation failure, if an accepted slot, grant or bare field re-encodes to
 /// different bytes, or if custody slices differ from the received bytes.
 #[must_use]
 pub fn record_decode_probe(data: &[u8]) -> Option<Result<RecordKind, RecordDecodeError>> {
@@ -517,6 +519,7 @@ pub fn record_decode_probe(data: &[u8]) -> Option<Result<RecordKind, RecordDecod
         AuthoritySet, BIRTH_MAX_BYTES, CUSTODY_CHECKSUM_LEN, RecordOperation, open_custody_record,
         open_record_for_operation,
     };
+    use crate::root::{Grant, GrantId};
 
     let (&selector, bytes) = data.split_first()?;
     Some(match selector {
@@ -563,6 +566,27 @@ pub fn record_decode_probe(data: &[u8]) -> Option<Result<RecordKind, RecordDecod
         }),
         6..=8 => record_feature_decode_probe(selector, bytes),
         9..=12 => record_position_decode_probe(selector, bytes),
+        13 => Grant::decode(bytes).and_then(|grant| {
+            let encoded = match grant.encode() {
+                Ok(encoded) => encoded,
+                Err(error @ RecordDecodeError::AllocationFailed) => return Err(error),
+                Err(error) => panic!("decoded grant cannot be re-encoded: {error}"),
+            };
+            assert_eq!(encoded, bytes, "canonical-form violation (grant)");
+            Ok(RecordKind::Grant)
+        }),
+        14 => {
+            let mut cursor = Cursor::new(bytes);
+            GrantId::take(&mut cursor)
+                .and_then(|grant| {
+                    cursor.finish()?;
+                    let mut canonical = Vec::new();
+                    grant.write(&mut canonical);
+                    assert_eq!(canonical, bytes, "canonical-form violation (grant id)");
+                    Ok(RecordKind::Setting)
+                })
+                .map_err(Into::into)
+        }
         _ => return None,
     })
 }
