@@ -44,14 +44,14 @@ fn record_header_and_hash_are_pinned() {
 
 #[test]
 fn signed_prefix_and_cap_are_exact() {
-    for (kind, bytes, end) in [
+    for (kind, bytes, signature_start) in [
         (RecordKind::Birth, BIRTH, 1167),
         (RecordKind::Cover, COVER, 1557),
     ] {
         let envelope = open_record_envelope(bytes, kind, 3, 2, bytes.len()).unwrap();
         let record = open_signed_record(envelope).unwrap();
-        assert_eq!(record.signed_prefix(), &bytes[..end]);
-        assert_eq!(record.signatures()[0], bytes[end..]);
+        assert_eq!(record.signed_prefix(), &bytes[..signature_start]);
+        assert_eq!(record.signatures()[0], bytes[signature_start..]);
         assert_eq!(record.descriptors()[0].principal.as_bytes(), &[0x11; 16]);
         assert_eq!(
             open_record_envelope(bytes, kind, 3, 2, bytes.len() - 1).unwrap_err(),
@@ -80,6 +80,117 @@ fn signed_prefix_and_cap_are_exact() {
         open_signed_record(bound).unwrap_err(),
         RecordDecodeError::UnsignedKind
     );
+}
+
+#[test]
+fn signed_record_uses_the_complete_kind_byte_cap() {
+    for (kind, golden, cap) in [
+        (RecordKind::Birth, BIRTH, 49_152_usize),
+        (RecordKind::Cover, COVER, 1_130_496_usize),
+    ] {
+        let mut bytes = golden.to_vec();
+        let additional = cap - bytes.len();
+        bytes.splice(19..19, vec![0; additional]);
+        let body_len = cap - 19 - (8 + 51 + 64);
+        bytes[11..19].copy_from_slice(&(body_len as u64).to_be_bytes());
+        let configured_cap = match kind {
+            RecordKind::Birth => BIRTH_MAX_BYTES,
+            RecordKind::Cover => COVER_MAX_BYTES,
+            _ => unreachable!(),
+        };
+        let envelope = open_record_envelope(&bytes, kind, 3, 1, configured_cap).unwrap();
+        assert_eq!(
+            open_signed_record(envelope).unwrap().signed_prefix(),
+            &bytes[..cap - 64]
+        );
+        bytes.push(0);
+        assert_eq!(
+            open_record_envelope(&bytes, kind, 3, 1, configured_cap).unwrap_err(),
+            RecordDecodeError::TooLarge
+        );
+    }
+}
+
+#[test]
+fn authority_set_checks_count_threshold_algorithm_and_exact_width() {
+    let golden = &BIRTH[474..571];
+    for offset in 0..golden.len() {
+        assert!(
+            AuthoritySet::take(&mut Cursor::new(&golden[..offset])).is_err(),
+            "cut at {offset}"
+        );
+    }
+    for (offset, value, what) in [
+        (7, 0, "authority threshold"),
+        (7, 2, "authority threshold"),
+        (15, 2, "authority key count"),
+        (32, 2, "authority key algorithm"),
+    ] {
+        let mut bytes = golden.to_vec();
+        bytes[offset] = value;
+        assert_eq!(
+            AuthoritySet::take(&mut Cursor::new(&bytes)).unwrap_err(),
+            DecodeError::Invalid { what }.into()
+        );
+    }
+    let mut bytes = golden.to_vec();
+    bytes.push(7);
+    let mut cursor = Cursor::new(&bytes);
+    let set = AuthoritySet::take(&mut cursor).unwrap();
+    assert_eq!(cursor.u8(), Ok(7));
+    assert_eq!(set.threshold(), 1);
+    assert_eq!(set.keys()[0].principal.as_bytes(), &[0x11; 16]);
+    assert_eq!(
+        hex(&set.keys()[0].public),
+        "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+    );
+}
+
+#[test]
+fn authority_set_refuses_bad_threshold_before_entries() {
+    let mut entry = BIRTH[490..571].to_vec();
+    entry[16] = 0; // Invalid algorithm, which must not mask the threshold error.
+    for threshold in [0_u64, 2] {
+        let mut bytes = [threshold.to_be_bytes(), 1_u64.to_be_bytes()].concat();
+        bytes.extend_from_slice(&entry);
+        let mut cursor = Cursor::new(&bytes);
+        assert_eq!(
+            AuthoritySet::take(&mut cursor).unwrap_err(),
+            DecodeError::Invalid {
+                what: "authority threshold",
+            }
+            .into()
+        );
+        assert_eq!(cursor.remaining(), entry.len());
+    }
+}
+
+#[test]
+fn authority_set_refuses_unsorted_or_repeated_key_ids() {
+    let first = &BIRTH[490..571];
+    let mut second = first.to_vec();
+    second[0] ^= 1; // A different principal cannot make the same ID distinct.
+    let mut bytes = [1_u64.to_be_bytes(), 2_u64.to_be_bytes()].concat();
+    bytes.extend_from_slice(first);
+    bytes.extend_from_slice(&second);
+    let error = DecodeError::Invalid {
+        what: "authority key order",
+    }
+    .into();
+    assert_eq!(
+        AuthoritySet::take(&mut Cursor::new(&bytes)).unwrap_err(),
+        error
+    );
+
+    bytes[33..65].fill(0xff);
+    bytes[114..146].fill(0);
+    assert_eq!(
+        AuthoritySet::take(&mut Cursor::new(&bytes)).unwrap_err(),
+        error
+    );
+    bytes[33..65].fill(0);
+    bytes[114..146].fill(0xff);
+    assert!(AuthoritySet::take(&mut Cursor::new(&bytes)).is_ok());
 }
 
 #[test]

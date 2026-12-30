@@ -200,6 +200,12 @@ pub fn verify(
         .map_err(|_| VerifyError)
 }
 
+/// Checks if an Ed25519 public key can be admitted as a trusted signing key.
+fn is_trusted_public_key(public: &[u8; PUBLIC_KEY_LEN]) -> bool {
+    *public != [0; PUBLIC_KEY_LEN]
+}
+
+pub mod record;
 mod root_check;
 #[cfg(test)]
 pub(crate) use root_check::draft;

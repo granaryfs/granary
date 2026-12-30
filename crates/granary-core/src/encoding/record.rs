@@ -8,6 +8,9 @@ use crate::enrollment::{PRINCIPAL_ID_LEN, PrincipalId};
 use crate::hash::{DIGEST_LEN, GrainId, GrainIdHasher, HashAlgorithm};
 use crate::sheaf::take_id;
 
+mod authority_set;
+pub use authority_set::{AuthorityKey, AuthoritySet};
+
 pub(crate) const HEADER_LEN: usize = MAGIC.len() + 3 + size_of::<u64>();
 pub(crate) const OPERATION_FLAGS: u8 = 7;
 /// Maximum size of a complete test-format birth record.
@@ -15,6 +18,7 @@ pub(crate) const BIRTH_MAX_BYTES: usize = 49_152;
 /// Maximum size of a complete test-format cover record.
 pub(crate) const COVER_MAX_BYTES: usize = 1_130_496;
 const SIGNATURE_LEN: usize = 64;
+const ED25519: u8 = 1;
 const MIN_DESCRIPTOR_LEN: usize = 1 + PRINCIPAL_ID_LEN + 1 + DIGEST_LEN + 1;
 
 /// Kind tags for the test-environment record grammar.
@@ -397,13 +401,8 @@ fn take_signer_descriptor<'a>(
     kind: RecordKind,
 ) -> Result<SignerDescriptor<'a>, RecordDecodeError> {
     let purpose = cursor.u8()?;
-    let principal = PrincipalId::from_bytes(
-        cursor
-            .take(PRINCIPAL_ID_LEN)?
-            .try_into()
-            .map_err(|_| DecodeError::Truncated)?,
-    );
-    if cursor.u8()? != 1 {
+    let principal = PrincipalId::from_bytes(cursor.array()?);
+    if cursor.u8()? != ED25519 {
         return Err(RecordDecodeError::InvalidSigner);
     }
     let key_id = cursor
