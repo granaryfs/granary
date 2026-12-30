@@ -1,6 +1,6 @@
 # Build packages
 
-## Build the client packages
+## Build the client and server packages
 
 Use native x86_64 or arm64 GNU/Linux, the Rust toolchain pinned in
 `rust-toolchain.toml` with `rust-src`, a C compiler, musl tools, CMake,
@@ -15,19 +15,26 @@ target for the build machine.
 Run the build from the repository root.
 
 ```sh
-sh packaging/build-client-packages.sh
+sh packaging/build-packages.sh
 ```
 
-The command writes `granary-client.deb` and `granary-client.rpm` in the
-directory where you ran it. On x86_64 it also writes
+The command compiles once and writes `granary-client.deb`, `granary-client.rpm`,
+`granary-server.deb` and `granary-server.rpm` in the directory where you ran it.
+Use `sh packaging/build-client-packages.sh` for only the client or
+`sh packaging/build-packages.sh server` for only the server.
+On x86_64 a client build also writes
 `granary-client-rhel7.rpm`, with release `0.el7` and the systemd 219
 drop-in. After upgrading the system from RHEL 7.9 to RHEL 8 or later, install
 the ordinary RPM with `sudo dnf install ./granary-client.rpm`. Until then,
 the RHEL 7 RPM keeps its drop-in in place and mounts continue to use it.
 The ordinary RPM has release `1` and conflicts with systemd before 235.
-All packages use the same static `gran` built by that invocation.
-The package version comes from `gran --version`. See the mount guide for
-[installation and upgrades](../docs/operating-a-mount.md#install-the-client-package).
+Each program is static and has its own third-party notices from its
+linker output. The client version comes from `gran --version`. The server
+version comes from Cargo's compiler-artifact record for `granary-server`.
+The server RPM and DEB conflict with installed systemd versions
+before 235, the release that added `StateDirectory=` and
+`StateDirectoryMode=`. See the [client installation guide](../docs/operating-a-mount.md#install-the-client-package)
+and the [server installation guide](../docs/operating-the-server.md#install-the-server-package).
 
 The build downloads nFPM 2.49.2 on demand and caches its release archive
 under `target/nfpm/`, or under `nfpm/` in `CARGO_TARGET_DIR` if you set that. It checks the pinned SHA-256 of the archive and of the
@@ -46,9 +53,11 @@ configuration for byte-for-byte rebuilds. Use Linux with `ar`, `bsdtar`,
 `rpm`, `readelf` and `strings` installed for the two-build check.
 
 ```sh
-sh packaging/check-reproducible-client-packages.sh
+sh packaging/check-reproducible-packages.sh
 ```
 
+Pass `server` to check the server alone. The existing
+`sh packaging/check-reproducible-client-packages.sh` checks the client alone.
 The check builds the committed `HEAD` in two fresh worktrees with separate
 target directories. It compares every package's bytes, reads every payload,
 checks the installed program's ELF architecture and linkage, and scans the
@@ -64,68 +73,9 @@ python3 -I packaging/test-client-packages.py -v
 ```
 
 The tests use nFPM and read real package files. A stand-in supplies the
-build output, including the link command and completion output. This lets
+build output, including the two link commands and client completion output. This lets
 the tests run on macOS arm64 as well as Linux. Package-manager installation,
 systemd and FUSE require Linux.
-
-## Build a local Debian package
-
-Use a native Debian build environment and the Rust toolchain pinned in
-`rust-toolchain.toml`. Install `build-essential`, `cmake`, `pkg-config` and `dpkg-dev` in the build environment. The commands below use Debian 13 arm64. The build script also
-recognizes the native amd64 toolchain.
-
-From the repository root, run:
-
-```sh
-sh packaging/build-deb.sh 0.0.1~trial
-```
-
-Supply the Debian version you want in the package metadata. The build uses
-the locked release dependencies and writes `granary.deb` in the directory
-where you ran it, replacing a previous output after a successful build.
-It derives shared-library dependencies from the two staged executables.
-
-The build is reproducible: building the same commit with the same toolchain
-and build dependencies gives a byte-identical `granary.deb`. This needs:
-
-- a clean checkout, because the build includes uncommitted changes
-- no Cargo configuration file or environment variable that changes the build
-  profile, the linker or the compiler wrapper
-
-The package is dated at the commit time, or at `SOURCE_DATE_EPOCH` if you set
-it, and the build maps its source, target and Cargo directories to fixed names
-in the binaries. It sets its own compiler flags. It refuses to run with
-`RUSTFLAGS` or `CARGO_ENCODED_RUSTFLAGS` set, and Cargo ignores compiler flags
-from a Cargo configuration file or from `CARGO_BUILD_RUSTFLAGS`.
-
-To check this, commit your changes and run:
-
-```sh
-sh packaging/check-reproducible-deb.sh 0.0.1~trial
-```
-
-It builds the committed `HEAD` twice, each time in a new worktree and target
-directory, and fails if the two packages differ, or if the package names the
-directories of either build, the Cargo home or the rustup home.
-
-On a compatible Linux machine, with `granary.deb` and its runtime
-dependencies available, run:
-
-```sh
-sudo apt install ./granary.deb
-gran --version
-```
-
-The package installs `gran` and `granary-server` under `/usr/bin` and the
-Apache-2.0 and AGPL-3.0 licence texts under `/usr/share/doc/granary`. It also
-installs `gran-boot@.service`, which mounts a volume from its card, and makes
-`/gran` and `/var/cache/granary` if nothing has that name.
-Installation starts and enables nothing. Starting the server, creating a trusted
-connection profile and [enabling a volume at boot](../docs/operating-a-mount.md#mount-at-boot)
-are separate user actions. Removing or purging the package leaves mounts, cards,
-caches and enabled services in place.
-
-For the optional systemd 219 mount drop-in, see [RHEL 7 (systemd 219)](../docs/operating-a-mount.md#rhel-7-systemd-219).
 
 ## Build the static client archive
 
@@ -156,7 +106,7 @@ fails if a file is missing, extra, repeated or different from its source, if an
 entry has another order, owner, mode or time, if the packed `gran` is not a
 static x86-64 program, or if the notices do not match it.
 
-The archive is reproducible under the same conditions as the Debian package. To
+The archive is reproducible under the same conditions as the packages. To
 check this, commit your changes and run:
 
 ```sh

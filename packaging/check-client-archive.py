@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 # SPDX-License-Identifier: Apache-2.0
-"""Check a static client archive against its build, or check a standalone gran.
+"""Check a static client archive or a standalone client or server executable.
 
   SOURCE_DATE_EPOCH=SECONDS python3 -I packaging/check-client-archive.py ARCHIVE BUILD_OUTPUT
-  python3 -I packaging/check-client-archive.py --check-program x86_64|aarch64 GRAN [BUILD_OUTPUT]
+  python3 -I packaging/check-client-archive.py --check-program x86_64|aarch64 PROGRAM [BUILD_OUTPUT]
 
 The archive must hold exactly the entries in FILES, in name order, with fixed
 owner, mode and time, and with the bytes of the build and of this checkout. The
@@ -13,8 +13,9 @@ BUILD_OUTPUT is the output that third-party-notices.py reads. It names the
 built gran and what that gran links. The checksum file is read next to the
 archive. Every difference is reported, and any difference fails the check.
 
---check-program checks a standalone gran for the named processor. If given
-BUILD_OUTPUT, it also checks that the notices cover the crates named in gran.
+--check-program checks a standalone gran or granary-server for the named
+processor. If given BUILD_OUTPUT, it also checks that the notices cover the
+crates named in the executable.
 """
 
 import gzip
@@ -80,7 +81,7 @@ def read_archive(tar):
     return entries, contents
 
 
-def program_problems(program, processor="x86_64"):
+def program_problems(program, processor="x86_64", binary="gran"):
     """Return the reasons why the program is not a static ELF64 for the given processor."""
     machine, label = {"x86_64": ("Advanced Micro Devices X86-64", "x86-64"),
                       "aarch64": ("AArch64", "AArch64")}[processor]
@@ -92,15 +93,18 @@ def program_problems(program, processor="x86_64"):
     # readelf can exit with 0 after an error, so look for each fact it prints.
     found = []
     if result.returncode != 0 or not re.search(r"^  Class: +ELF64$", result.stdout, re.MULTILINE):
-        return [f"gran is not a readable 64-bit ELF program: {result.stderr.strip()}"]
+        return [f"{binary} is not a readable 64-bit ELF program: {result.stderr.strip()}"]
+    if (not re.search(r"^  Type: +(EXEC|DYN)\b", result.stdout, re.MULTILINE)
+            or not re.search(r"^  Entry point address: +0x0*[1-9a-fA-F][0-9a-fA-F]*$", result.stdout, re.MULTILINE)):
+        found.append(f"{binary} is not an executable ELF program")
     if not re.search(rf"^  Machine: +{machine}$", result.stdout, re.MULTILINE):
-        found.append(f"gran is not an {label} program")
+        found.append(f"{binary} is not an {label} program")
     if not re.search(r"^  LOAD ", result.stdout, re.MULTILINE):
-        found.append("gran has no program to load")
+        found.append(f"{binary} has no program to load")
     if re.search(r"^  INTERP ", result.stdout, re.MULTILINE):
-        found.append("gran needs a dynamic loader")
+        found.append(f"{binary} needs a dynamic loader")
     if "(NEEDED)" in result.stdout:
-        found.append("gran needs shared libraries")
+        found.append(f"{binary} needs shared libraries")
     return found
 
 
@@ -109,14 +113,14 @@ def describe(entry):
     return f"{name}: {kind}, mode {mode:04o}, owner {owner}:{group} ({uid}:{gid}), time {mtime}"
 
 
-def notice_problems(program, packages):
-    """Compare the crate names in gran's source paths with the packages in its notices."""
+def notice_problems(program, packages, binary="gran"):
+    """Compare the crate names in the program's source paths with the packages in its notices."""
     # The names in panic paths and the linker's inputs are independent evidence.
     listed = {(package.name, package.version) for package in packages}
     named = {(name.decode(), version.decode()) for name, version in CRATE_PATH.findall(program)}
     if not named:
-        return ["gran names no crate, so its notices could not be compared with it"]
-    return [f"gran contains {name} {version}, which has no notice" for name, version in sorted(named - listed)]
+        return [f"{binary} names no crate, so its notices could not be compared with it"]
+    return [f"{binary} contains {name} {version}, which has no notice" for name, version in sorted(named - listed)]
 
 
 def problems(archive, build_output, epoch):
@@ -163,18 +167,20 @@ def main(arguments):
         _, processor, program, *build_outputs = arguments
         try:
             contents = Path(program).read_bytes()
-            found = program_problems(contents, processor)
+            binary = "granary-server" if Path(program).name == "granary-server" else "gran"
+            found = program_problems(contents, processor, binary)
             if build_outputs:
-                packages = NOTICES["linked_packages"](Path(build_outputs[0]), f"{processor}-unknown-linux-musl")
-                found.extend(notice_problems(contents, packages))
+                packages = NOTICES["linked_packages"](Path(build_outputs[0]), f"{processor}-unknown-linux-musl", binary)
+                found.extend(notice_problems(contents, packages, binary))
         except (OSError, ValueError, KeyError) as error:
             found = [f"could not finish: {error}"]
         for problem in found:
             print(f"{program}: {problem}", file=sys.stderr)
         return int(bool(found))
-    if len(arguments) != 2 or not re.fullmatch(r"[0-9]+", os.environ.get("SOURCE_DATE_EPOCH", "")):
+    if (len(arguments) != 2 or arguments[0] == "--check-program"
+            or not re.fullmatch(r"[0-9]+", os.environ.get("SOURCE_DATE_EPOCH", ""))):
         print(f"Usage: SOURCE_DATE_EPOCH=SECONDS python3 -I {Path(__file__).name} ARCHIVE BUILD_OUTPUT", file=sys.stderr)
-        print(f"       python3 -I {Path(__file__).name} --check-program x86_64|aarch64 GRAN [BUILD_OUTPUT]", file=sys.stderr)
+        print(f"       python3 -I {Path(__file__).name} --check-program x86_64|aarch64 PROGRAM [BUILD_OUTPUT]", file=sys.stderr)
         return 2
     archive, build_output = map(Path, arguments)
     try:

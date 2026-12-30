@@ -21,6 +21,75 @@ within that, loses the line but not the exit code) · **3** the drain or authori
 authority fenced. An observed fence takes precedence over deadline expiry and clean drain.
 Shield startup cancellation skips the connection drain and wire snapshot.
 
+## Install the server package
+
+Use the DEB or RPM built for the machine's processor. The packaged service
+requires systemd 235 or later. The server RPM is for RHEL 8 or later and
+compatible RPM-based systems.
+
+| System | Install |
+| --- | --- |
+| Debian or Ubuntu | `sudo apt install ./granary-server.deb` |
+| RHEL 8 or later, Fedora or Amazon Linux 2023 | `sudo dnf install ./granary-server.rpm` |
+| openSUSE Leap | `sudo zypper install ./granary-server.rpm` |
+
+The server package includes `/usr/bin/granary-server`, the service and the
+guides under `/usr/share/doc/granary-server`. For other guides linked from
+this copy, see the [GranaryFS documentation](https://github.com/granaryfs/granary/tree/main/docs).
+Install the [client package](https://github.com/granaryfs/granary/blob/main/docs/operating-a-mount.md#install-the-client-package)
+if this machine also needs to mount or publish a volume.
+
+### Replace the old Debian package
+
+If this machine needs both programs, install both in one transaction.
+
+```sh
+sudo apt install ./granary-client.deb ./granary-server.deb
+```
+
+This replaces the old `granary` package below `0.1.0~`. The published
+trial installed the two binaries and licence texts. The older local
+builder also installed `gran-boot@.service` and its maintainer scripts.
+The replacement keeps mount cards, enabled instances, drop-ins, caches
+and server data. An existing client process keeps running with the binary
+it opened. Follow [the service setup](#a-systemd-unit) to carry the server's
+settings forward and switch to the packaged unit.
+
+### Upgrade or remove the server package
+
+| System | Upgrade | Remove |
+| --- | --- | --- |
+| Debian or Ubuntu | `sudo apt install ./granary-server.deb` | `sudo apt remove granary-server` |
+| RHEL 8 or later, Fedora or Amazon Linux 2023 | `sudo dnf upgrade ./granary-server.rpm` | `sudo dnf remove granary-server` |
+| openSUSE Leap | `sudo zypper install ./granary-server.rpm` | `sudo zypper remove granary-server` |
+
+After an upgrade, stop the server and read its exit status.
+
+```sh
+sudo systemctl stop granary-server
+systemctl show granary-server -p ExecMainStatus --value
+```
+
+Status `4` means the server is fenced: go to
+[Recover the service after a fence](#recover-the-service-after-a-fence). With
+any other status, start it.
+
+```sh
+sudo systemctl start granary-server
+```
+
+The server gives accepted HTTP/2 streams up to ten seconds to finish and may
+end unfinished streams at the deadline. Read-only mounts can stay mounted.
+New requests may fail or retry while the listener is down. A publisher
+that loses the answer can send the same publication again. See
+[the authority shutdown rules](#the-publication-authority) for an
+interrupted publication.
+
+To retire a running server, run `sudo systemctl disable --now granary-server`
+before removing the package. Removal and Debian purge keep the service account,
+server configuration, authority state and client cards. To purge the Debian
+package record, run `sudo apt purge granary-server`.
+
 ## The boot variables
 
 | variable | required | what it holds |
@@ -859,38 +928,104 @@ enrollment set, not the certificate's extensions, decides who may write.
 
 ### A systemd unit
 
-Keep the variables in one file the unit reads with `EnvironmentFile=`. The
-`GRANARY_AUTHORITY*` lines show the authority configuration's shape. The
-environment alone activates an authority: scrub inherited
-`GRANARY_AUTHORITY*` variables from unit files and environments that should
-not run one.
+The package installs `granary-server.service` in
+`/usr/lib/systemd/system`. Run `systemctl cat granary-server` to see the
+unit and any local overrides. The install script creates the `granary`
+system user and group when absent. It uses any existing account as it is.
 
-```ini
-# /etc/granary/server.env
-GRANARY_LISTEN=0.0.0.0:8443
-GRANARY_TLS_CERT=/etc/granary/tls/chain.pem
-GRANARY_TLS_KEY=/etc/granary/tls/key.pem
-GRANARY_STORE=s3:
-GRANARY_STORE_BUCKET=granary
-GRANARY_STORE_ENDPOINT=https://s3.example.net
-GRANARY_STORE_REGION=us-east-1
+On a fresh host, make the configuration directory and copy the example.
 
-GRANARY_AUTHORITY=single-process
-GRANARY_AUTHORITY_STATE_DIR=/var/lib/granary/authority
-GRANARY_AUTHORITY_ENROLLMENT_DIR=/etc/granary/enrollment
-GRANARY_AUTHORITY_CLIENT_CA=/etc/granary/client-ca.pem
-GRANARY_AUTHORITY_VOLUMES=software,my-vol-2
-GRANARY_AUTHORITY_VOLUME_SOFTWARE_PUBLISHER_KEYS=ed25519:<64 hex>
-GRANARY_AUTHORITY_VOLUME_MY_VOL_2_PUBLISHER_KEYS=ed25519:<64 hex>,ed25519:<64 hex>
+```sh
+sudo install -d -o root -g root -m 0755 /etc/granary
+sudo install -o root -g root -m 0600 /usr/share/doc/granary-server/server.env.example /etc/granary/server.env
+sudoedit /etc/granary/server.env
 ```
 
-```ini
-# /etc/systemd/system/granary-server.service (excerpt)
-[Service]
-EnvironmentFile=/etc/granary/server.env
-ExecStart=/usr/local/bin/granary-server
-RestartPreventExitStatus=4
+Reuse an existing `server.env`. Keep `/etc/granary` owned by root with mode
+`0755` so the client can read its guarded volume cards on the same host.
+Keep the environment file root-only, especially if it contains store
+credentials. Set the listen address, existing storage bucket and endpoint,
+and the TLS paths. The unit runs as `granary` and uses the example's
+unprivileged port. Grant that account access to the certificate chain and
+private key, and search access to their parent directories. If you run an
+authority, grant it access to the client CA and enrollment files as well.
+Keep secrets private and use the ownership and modes required by each
+credential reader.
+
+Authority settings are optional. Set the state directory to
+`/var/lib/granary/authority` to use the directory managed by the unit.
+To initialise a volume before the first service start, provision the
+directories and follow [the authority lifecycle guide](operating-the-authority-lifecycle.md).
+
+At service start, systemd creates a missing `/var/lib/granary` as root with
+mode `0755`. An existing parent keeps its ownership and mode, and client
+stores alongside `authority` keep theirs. Systemd manages only
+`/var/lib/granary/authority`, setting mode `0700` and owner and group
+`granary`. If its ownership differs, systemd changes it recursively,
+including when taking over a root-owned authority directory. It can skip
+the recursive change if the directory already has the correct ownership.
+Check the owner and group of the state directory, its contents and any
+separately configured paths. Coordinate
+ownership changes with the lifecycle guide before attempting to unfence.
+Changing ownership or mode can invalidate the timestamp checks until the
+next host reboot.
+
+When moving from a manually installed server, stop it using your normal stop
+procedure and note its exit status. Then run `systemctl cat granary-server`
+to see which unit systemd loads. If it shows a full unit at
+`/etc/systemd/system/granary-server.service`, that unit takes precedence over
+the package's unit. Move it aside and reload systemd.
+
+```sh
+sudo mv -i /etc/systemd/system/granary-server.service /etc/systemd/system/granary-server.service.manual
+sudo systemctl daemon-reload
+systemctl cat granary-server
 ```
 
-Publisher keys are public keys, not secrets. The store credentials are secrets:
-keep them out of this file, or give the file mode `0600`.
+Confirm the full unit now comes from `/usr/lib/systemd/system`. The local
+`granary-server.service.d` drop-in directory can stay. Check that its overrides
+still apply to the packaged service. If the exit status of the old server was
+`4`, it is fenced: go to
+[Recover the service after a fence](#recover-the-service-after-a-fence), whose
+last step starts the packaged service.
+
+Start the service after configuring it.
+
+```sh
+sudo systemctl enable --now granary-server
+sudo journalctl -u granary-server "_SYSTEMD_INVOCATION_ID=$(systemctl show -p InvocationID --value granary-server)" --no-pager
+```
+
+Look for the `listening` event. systemd can report the process as started
+while the server is checking its settings and storage, so repeat the second
+command until the event is there. A `RUST_LOG` of `warn` or `error` hides it.
+Missing configuration
+or a refused start is retried every 30 seconds until you correct the cause.
+The unit has no start-rate cutoff. With `s3:` storage and no origin shield,
+the server starts without checking the bucket, so `listening` does not show
+that the storage can be reached.
+
+`sudo systemctl stop granary-server` sends SIGTERM. The unit gives the server
+15 seconds to stop, including the server's ten-second drain budget.
+A deadline exit with code 3 can trigger a restart. If authority shutdown left the run marker
+in this boot, the new process refuses to start until a host reboot. Follow
+[the authority lifecycle guide](operating-the-authority-lifecycle.md) before
+trying again.
+
+### Recover the service after a fence
+
+A fenced server exits with code 4 and the unit does not restart it. Recovery
+needs a reboot with the server stopped, so turn off its start at boot first.
+
+```sh
+sudo systemctl disable --now granary-server
+```
+
+Reboot the host and unfence the state directory as the
+[authority lifecycle guide](operating-the-authority-lifecycle.md) describes.
+Use `/usr/bin/granary-server unfence` there: a manually installed
+`granary-server` can come first in `PATH`. Then turn the service on again.
+
+```sh
+sudo systemctl enable --now granary-server
+```

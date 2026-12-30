@@ -1,0 +1,29 @@
+# SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
+# SPDX-License-Identifier: Apache-2.0
+
+[Unit]
+Description=GranaryFS server
+Documentation=file:///usr/share/doc/granary-server/operating-the-server.md
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=granary
+Group=granary
+EnvironmentFile=/etc/granary/server.env
+ExecStart=/usr/bin/granary-server
+StateDirectory=granary/authority
+StateDirectoryMode=0700
+KillSignal=SIGTERM
+# granary_net::accept::SHUTDOWN_DEADLINE allows ten seconds to drain.
+TimeoutStopSec=15s
+Restart=on-failure
+RestartSec=30s
+RestartPreventExitStatus=4
+NoNewPrivileges=yes
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

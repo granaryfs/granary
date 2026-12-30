@@ -17,7 +17,12 @@ if [ -e "$output" ] || [ -L "$output" ]; then
     exit 2
 fi
 
-CDPATH='' cd -- "$(dirname -- "$0")/../.."
+caller_dir=$(pwd -P)
+source_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd -P)
+# shellcheck source=packaging/reproducible.sh
+. "$source_dir/packaging/reproducible.sh"
+resolve_build_tmpdir "$caller_dir"
+cd "$source_dir"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
 # Name the native target so a configured build target cannot redirect the
 # build while stale binaries are copied from the default directory.

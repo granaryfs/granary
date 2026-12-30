@@ -77,7 +77,8 @@ else
         cached_copy=$(mktemp "$cache/.nfpm.XXXXXX")
         # Copy beside the destination before the rename, even with a separate TMPDIR.
         cp -- "$scratch/$archive" "$cached_copy"
-        mv -f -- "$cached_copy" "$cache/$archive"
+        # Publish to the exact cache path and let os.replace refuse a directory.
+        python3 -I -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$cached_copy" "$cache/$archive"
         cached_copy=
     fi
     # tar and gzip read default options from these.

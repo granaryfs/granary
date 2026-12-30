@@ -817,7 +817,7 @@ concern here. Pinned by VERSION (a git-sha pin, the norm for a GitHub
 Action, does not apply to a tool a pinned action *installs*).
 
 - **nFPM 2.49.2** (`packaging/nfpm.sh`), licence MIT. It assembles the
-  GranaryFS client DEB and RPM files. The wrapper pins the release archive
+  GranaryFS client and server DEB and RPM files. The wrapper pins the release archive
   and the executable by SHA-256 for each supported build host and verifies
   the copies it extracts or runs. Neither the tool nor its dependencies
   ship in the packages.

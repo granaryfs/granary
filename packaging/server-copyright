@@ -1,0 +1,13 @@
+SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
+SPDX-License-Identifier: Apache-2.0
+
+GranaryFS
+Source: https://github.com/granaryfs/granary
+
+The granary-server executable is licensed under the GNU Affero General
+Public License, Version 3 or any later version. The shared GranaryFS
+crates are licensed under the Apache License, Version 2.0.
+
+The licence texts are installed in LICENSE-AGPL and LICENSE-APACHE
+alongside this file. THIRD-PARTY-NOTICES lists the licences from the
+other linked packages.
