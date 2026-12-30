@@ -1028,3 +1028,28 @@ fn grant_seeds_reach_each_decoder() {
         );
     }
 }
+
+/// Checks that the setting seed reaches its own decoder and requires an exact frame.
+#[test]
+fn setting_seed_reaches_the_registered_decoder() {
+    use granary_core::encoding::DecodeError;
+    use granary_core::encoding::record::RecordKind;
+    use granary_core::testkit::record_decode_probe;
+
+    let mut seed = std::fs::read(fuzz_dir().join("corpus/record_decode/genesis-setting")).unwrap();
+    assert_eq!((seed[0], seed.len()), (15, 54));
+    assert_eq!(record_decode_probe(&seed), Some(Ok(RecordKind::Setting)));
+    for selector in 0..15 {
+        seed[0] = selector;
+        assert!(
+            !matches!(record_decode_probe(&seed), Some(Ok(_))),
+            "{selector}"
+        );
+    }
+    seed[0] = 15;
+    seed.push(0);
+    assert_eq!(
+        record_decode_probe(&seed),
+        Some(Err(DecodeError::TrailingBytes { remaining: 1 }.into()))
+    );
+}

@@ -75,6 +75,7 @@ use crate::sheaf::{push_optional_id, push_timestamp, take_id, take_optional_id, 
 mod control_route;
 mod grant;
 mod receipt_setup;
+mod setting;
 
 mod volume_gate;
 
@@ -85,6 +86,7 @@ pub use control_route::{
 };
 pub use grant::{Grant, GrantId, GrantScope, Role};
 pub use receipt_setup::{ReceiptMode, ReceiptPlace, ReceiptRound, ReceiptSetup};
+pub use setting::VolumeSetting;
 pub use volume_gate::{
     CheckedVolumeRoute, VolumeKind, VolumePolicy, VolumeRoute, VolumeRouteError, check_volume_route,
 };
