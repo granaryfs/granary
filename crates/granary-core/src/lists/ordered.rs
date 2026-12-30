@@ -23,6 +23,10 @@ use super::{
     ListDecodeError, ListEncodeError, MAX_HEIGHT, decode_name, take_rows, write_record_header,
 };
 
+mod value;
+pub use value::RecordValue;
+pub(crate) use value::ValueChunk;
+
 pub(super) const BLOCK_FANOUT: usize = 16;
 const NEUTRAL_SCOPE: u8 = 0x02;
 const NAME_SELECTOR: u8 = 0xfc;
@@ -453,34 +457,32 @@ where
 }
 
 pub(super) struct OrderedWalk<T> {
+    root: Option<(u8, OrderedChild)>,
     pending: Vec<(u8, OrderedChild)>,
     rows: IntoIter<T>,
 }
 
 impl<T: OrderedRow> OrderedWalk<T> {
-    /// Starts at the smallest height that can hold the descriptor's row count.
+    /// Keeps the root inline at the smallest height that fits the descriptor's row count.
     pub(super) fn new(list: OrderedList) -> Self {
-        let pending = list
-            .root
-            .into_iter()
-            .map(|id| {
-                let component_count = list.row_count;
-                let height = component_count
-                    .saturating_sub(1)
-                    .checked_ilog(BLOCK_FANOUT as u64)
-                    .and_then(|height| u8::try_from(height).ok())
-                    .unwrap_or_default();
-                (
-                    height,
-                    OrderedChild {
-                        id,
-                        component_count,
-                    },
-                )
-            })
-            .collect();
+        let root = list.root.map(|id| {
+            let component_count = list.row_count;
+            let height = component_count
+                .saturating_sub(1)
+                .checked_ilog(BLOCK_FANOUT as u64)
+                .and_then(|height| u8::try_from(height).ok())
+                .unwrap_or_default();
+            (
+                height,
+                OrderedChild {
+                    id,
+                    component_count,
+                },
+            )
+        });
         Self {
-            pending,
+            root,
+            pending: Vec::new(),
             rows: IntoIter::default(),
         }
     }
@@ -494,7 +496,7 @@ impl<T: OrderedRow> OrderedWalk<T> {
             if let Some(row) = self.rows.next() {
                 return Ok(Some(row));
             }
-            let Some((height, child)) = self.pending.pop() else {
+            let Some((height, child)) = self.root.take().or_else(|| self.pending.pop()) else {
                 return Ok(None);
             };
             let cap = block_cap::<T>(height);
