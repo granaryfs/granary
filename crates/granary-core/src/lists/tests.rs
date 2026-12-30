@@ -70,10 +70,10 @@ pub(super) fn child_rows(children: &[(u64, GrainId)]) -> Vec<u8> {
     rows
 }
 
-pub(super) type Parts = BTreeMap<GrainId, Vec<u8>>;
+pub(crate) type Parts = BTreeMap<GrainId, Vec<u8>>;
 
 /// Returns the stored bytes and checks the expected complete cap on each fetch.
-pub(super) fn fetch<'a>(
+pub(crate) fn fetch<'a>(
     parts: &'a Parts,
 ) -> impl Fn(GrainId, usize) -> Result<Option<&'a [u8]>, io::Error> {
     move |id, cap| {
@@ -104,7 +104,7 @@ pub(super) fn put(parts: &mut Parts, bytes: Vec<u8>) -> GrainId {
 }
 
 /// Frames ordered leaf rows without validating their bytes or order.
-pub(super) fn ordered_leaf(
+pub(crate) fn ordered_leaf(
     selector: u8,
     rows: impl IntoIterator<Item = impl AsRef<[u8]>>,
 ) -> Vec<u8> {
@@ -120,7 +120,7 @@ pub(super) fn ordered_leaf(
 }
 
 /// Stores emitted blocks after checking their supplied IDs.
-pub(super) fn sink(parts: &mut Parts) -> impl FnMut(GrainId, &[u8]) -> Result<(), io::Error> {
+pub(crate) fn sink(parts: &mut Parts) -> impl FnMut(GrainId, &[u8]) -> Result<(), io::Error> {
     |id, bytes| {
         assert_eq!(id, put(parts, bytes.to_vec()));
         Ok(())
