@@ -17,15 +17,15 @@ use crate::hash::{GrainId, HashAlgorithm};
 use crate::lists::file::MAX_ROWS as FILE_MAX_ROWS;
 use crate::lists::folder::{EMPTY_FOLDER_TAG, FolderProfile};
 use crate::lists::{
-    FILE_DIVISOR, FILE_LOOK_BACK, ListDecodeError, MAX_HEIGHT, RecordScope, SCOPED_ROW_MAX_BYTES,
-    ScopedList, ScopedRowKind,
+    FILE_DIVISOR, FILE_LOOK_BACK, MAX_HEIGHT, RecordScope, SCOPED_ROW_MAX_BYTES, ScopedList,
+    ScopedRowKind,
 };
 use crate::manifest::{GRAIN_UNPACKED_MAX, node::check_strictly_sorted};
 use crate::sheaf::take_id;
 use crate::thresh::CHUNKER_SPEC;
 
 use super::grant::take_index;
-use super::{ControlRoute, ReceiptSetup, VolumeName, invalid};
+use super::{ControlRoute, ReceiptSetup, VolumeName, invalid, list_field_error};
 
 /// The structural declarations in a volume birth. A decoded birth carries no authority.
 #[derive(Debug)]
@@ -223,7 +223,8 @@ impl<'a> Birth<'a> {
             return Err(invalid("birth line generation").into());
         }
         let incarnation = take_nonzero_id(&mut cursor, "birth control incarnation")?;
-        let route = ControlRoute::take(&mut cursor).map_err(list_field_error)?;
+        let route = ControlRoute::take(&mut cursor)
+            .map_err(|error| list_field_error(error, "birth list field"))?;
         let rules = take_id(&mut cursor, "birth rules id")?;
         if cursor.u8()? != EMPTY_FOLDER_TAG {
             return Err(invalid("birth empty folder").into());
@@ -251,7 +252,8 @@ impl<'a> Birth<'a> {
         let scope = RecordScope::BirthNonce(nonce);
         let grants = ScopedList::take(&mut cursor, scope, ScopedRowKind::Grant)?;
         let number_ranges = take_number_ranges(&mut cursor)?;
-        let receipt_setup = ReceiptSetup::take(&mut cursor).map_err(list_field_error)?;
+        let receipt_setup = ReceiptSetup::take(&mut cursor)
+            .map_err(|error| list_field_error(error, "birth list field"))?;
         let receipt_round = take_nonzero_id(&mut cursor, "birth receipt round")?;
         let copy_ids = take_copy_ids(&mut cursor)?;
         let settings = ScopedList::take(&mut cursor, scope, ScopedRowKind::Setting)?;
@@ -402,15 +404,6 @@ fn take_nonzero_id(cursor: &mut Cursor<'_>, what: &'static str) -> Result<[u8; 1
         return Err(invalid(what));
     }
     Ok(id)
-}
-
-/// Preserves the decode error from an embedded route or receipt setup.
-/// Neither field holds a complete record or list block, so other errors do not occur.
-fn list_field_error(error: ListDecodeError) -> RecordDecodeError {
-    match error {
-        ListDecodeError::Decode(error) => error.into(),
-        _ => invalid("birth list field").into(),
-    }
 }
 
 #[cfg(test)]

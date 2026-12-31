@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-use std::num::NonZeroU64;
+use std::{convert::Infallible, num::NonZeroU64};
 
 use granary_core::encoding::record::{
     AuthoritySet, Extensions, FeatureId, Line, Position, RecordDecodeError, RecordKind,
@@ -9,12 +9,16 @@ use granary_core::encoding::record::{
     record_envelope, take_required_feature_ids,
 };
 use granary_core::encoding::{Cursor, DecodeError};
-use granary_core::enrollment::PRINCIPAL_ID_LEN;
+use granary_core::enrollment::{PRINCIPAL_ID_LEN, PrincipalId};
 use granary_core::hash::{DIGEST_LEN, GrainId, HashAlgorithm};
 use granary_core::lists::folder::{FolderEntry, FolderEntryKind, FolderPart, FolderProfile};
-use granary_core::lists::{ListDecodeError, RecordScope, ScopedList, ScopedRowKind};
+use granary_core::lists::{ListDecodeError, RecordScope, RecordValue, ScopedList, ScopedRowKind};
 use granary_core::manifest::Name;
-use granary_core::root::{Birth, BirthProfiles, CoApproverChoice, RecoveryChoice, VolumeSetting};
+use granary_core::root::{
+    Birth, BirthProfiles, CoApproverChoice, NamespaceIdentity, NamespaceUse, RecoveryChoice,
+    RootLocator, RootProtocol, VolumeName, VolumeSetting,
+};
+use granary_core::testkit::record_decode_probe;
 use proptest::prelude::*;
 
 const OPERATIONS: [(RecordOperation, u8); 3] = [
@@ -320,13 +324,66 @@ proptest! {
         prop_assert_eq!(decoded.encode(read).unwrap(), prefix);
     }
 
+    /// Checks typed claims and exact signed bytes for every namespace use.
+    #[test]
+    fn namespace_identities_round_trip(
+        birth in any::<[u8; DIGEST_LEN]>(),
+        label in "[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?",
+        ids in prop::array::uniform3(
+            any::<[u8; 16]>().prop_filter("nonzero instance or namespace ID", |id| *id != [0; 16]),
+        ),
+        protocol in prop::sample::select(vec![
+            RootProtocol::S3, RootProtocol::PinnedTls, RootProtocol::ProtectedLocal,
+        ]),
+        location in any::<[[u8; 16]; 2]>(),
+        principal in any::<[u8; PRINCIPAL_ID_LEN]>(),
+        key_id in any::<[u8; DIGEST_LEN]>(),
+        signature in any::<[u8; SIGNATURE_LEN]>(),
+        (operation, _) in prop::sample::select(OPERATIONS.to_vec()),
+    ) {
+        let [instance, namespace, source] = ids;
+        let [location_namespace, root] = location.map(|bytes| {
+            RecordValue::build(&bytes, |_, _| Ok::<_, Infallible>(())).unwrap()
+        });
+        let locator = RootLocator::new(protocol, location_namespace, root).unwrap();
+        let label = VolumeName::new(label).unwrap();
+        for (namespace_use, source_instance) in [
+            (NamespaceUse::Active, None),
+            (NamespaceUse::Backup, Some(source)),
+            (NamespaceUse::Regional, Some(source)),
+            (NamespaceUse::Scratch, None),
+        ] {
+            let identity = NamespaceIdentity {
+                birth: GrainId::from_parts(HashAlgorithm::Blake3, birth),
+                label: label.clone(),
+                instance,
+                namespace,
+                namespace_use,
+                locator,
+                source_instance,
+                provisioner: PrincipalId::from_bytes(principal),
+                provisioner_key_id: key_id,
+            };
+            let prefix = identity.encode_signed_prefix().unwrap();
+            let bytes = [prefix.as_slice(), &signature].concat();
+            let (decoded, signed) = NamespaceIdentity::decode(&bytes, operation).unwrap();
+            prop_assert_eq!(&decoded, &identity);
+            prop_assert_eq!(signed.signed_prefix(), prefix.as_slice());
+            prop_assert_eq!(signed.signatures(), &[signature]);
+            prop_assert_eq!(decoded.encode_signed_prefix().unwrap(), prefix);
+        }
+    }
+
+    /// Runs every record-field probe for each generated payload.
     #[test]
     fn arbitrary_record_field_decode_is_total(
-        selector in 4..=16_u8,
         bytes in proptest::collection::vec(any::<u8>(), 0..8192),
     ) {
-        let mut input = vec![selector];
+        let mut input = vec![0];
         input.extend(bytes);
-        let _ = granary_core::testkit::record_decode_probe(&input);
+        for selector in 4..=20 {
+            input[0] = selector;
+            prop_assert!(record_decode_probe(&input).is_some(), "missing selector {}", selector);
+        }
     }
 }

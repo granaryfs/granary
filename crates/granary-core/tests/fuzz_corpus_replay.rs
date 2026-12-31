@@ -1187,3 +1187,26 @@ fn custody_namespace_seed_reaches_the_signed_frame() {
         );
     }
 }
+
+/// Replays a complete namespace seed and checks that an invalid body reaches the decoder.
+#[test]
+fn namespace_body_seed_reaches_the_structural_decoder() {
+    use granary_core::encoding::{DecodeError, record::RecordKind};
+    use granary_core::testkit::record_decode_probe;
+
+    let seed = include_bytes!("../fuzz/corpus/record_decode/lab-namespace-test-key-2");
+    assert_eq!(seed[0], 20);
+    assert_eq!(
+        record_decode_probe(seed),
+        Some(Ok(RecordKind::NamespaceIdentity))
+    );
+    let mut wire = *seed;
+    wire[96] = 255;
+    assert_eq!(
+        record_decode_probe(&wire),
+        Some(Err(DecodeError::Invalid {
+            what: "namespace use"
+        }
+        .into()))
+    );
+}

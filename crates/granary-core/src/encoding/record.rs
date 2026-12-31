@@ -498,6 +498,30 @@ pub(crate) fn encode_record(
     Ok(bytes)
 }
 
+/// Encodes the namespace frame through its sole provisioner descriptor.
+pub(crate) fn encode_provisioner_signed_prefix(
+    principal: PrincipalId,
+    key_id: &[u8; DIGEST_LEN],
+    cap: usize,
+    write_body: impl FnOnce(&mut Vec<u8>),
+) -> Result<Vec<u8>, RecordDecodeError> {
+    let mut bytes = encode_record(RecordKind::NamespaceIdentity, cap, |bytes| {
+        write_body(bytes);
+        Ok(())
+    })?;
+    // The reserved capacity must fit the descriptor and the caller's signature.
+    if bytes.len() > cap.saturating_sub(size_of::<u64>() + MIN_DESCRIPTOR_LEN + SIGNATURE_LEN) {
+        return Err(RecordDecodeError::TooLarge);
+    }
+    bytes.extend_from_slice(&1_u64.to_be_bytes());
+    bytes.push(PROVISIONER_PURPOSE);
+    bytes.extend_from_slice(principal.as_bytes());
+    bytes.push(ED25519);
+    bytes.extend_from_slice(key_id);
+    bytes.push(0); // Absent grant.
+    Ok(bytes)
+}
+
 /// Opens a bounded frame for one expected kind and raw operation tag (`1`, `2`, `4`).
 ///
 /// # Errors

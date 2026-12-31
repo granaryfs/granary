@@ -77,6 +77,7 @@ mod birth;
 mod control_route;
 mod custody;
 mod grant;
+mod namespace;
 mod receipt_setup;
 mod setting;
 
@@ -92,6 +93,7 @@ pub use custody::{
     AuthorityInventory, CustodyBinding, CustodyMarker, CustodyMember, DirectoryUse, verify_custody,
 };
 pub use grant::{Grant, GrantId, GrantScope, Role};
+pub use namespace::{NAMESPACE_IDENTITY_MAX_BYTES, NamespaceIdentity, NamespaceUse};
 pub use receipt_setup::{ReceiptMode, ReceiptPlace, ReceiptRound, ReceiptSetup};
 pub use setting::VolumeSetting;
 pub use volume_gate::{
@@ -101,6 +103,17 @@ pub use volume_gate::{
 /// Builds a decode error with a static reason.
 const fn invalid(what: &'static str) -> DecodeError {
     DecodeError::Invalid { what }
+}
+
+/// Preserves field decode errors from embedded locators, routes and receipt setup.
+fn list_field_error(
+    error: crate::lists::ListDecodeError,
+    field: &'static str,
+) -> crate::encoding::record::RecordDecodeError {
+    match error {
+        crate::lists::ListDecodeError::Decode(error) => error.into(),
+        _ => invalid(field).into(),
+    }
 }
 
 /// Max volume-name length: the DNS-1123 label limit.

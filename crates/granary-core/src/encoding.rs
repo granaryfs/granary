@@ -257,10 +257,10 @@ impl<'a> Cursor<'a> {
 }
 
 /// Takes a field with a canonical zero or one presence tag.
-pub(crate) fn take_optional<T, E: From<DecodeError>>(
-    cursor: &mut Cursor<'_>,
+pub(crate) fn take_optional<'a, T, E: From<DecodeError>>(
+    cursor: &mut Cursor<'a>,
     what: &'static str,
-    take: impl FnOnce(&mut Cursor<'_>) -> Result<T, E>,
+    take: impl FnOnce(&mut Cursor<'a>) -> Result<T, E>,
 ) -> Result<Option<T>, E> {
     match cursor.u8()? {
         0 => Ok(None),
