@@ -497,7 +497,9 @@ pub const RECORD_DECODE_MAX_BYTES: usize = crate::encoding::control_cover::COVER
 /// and 14 check the bound grant record and bare grant identifier, returning
 /// `Grant` and `Setting`, respectively. Selector 15 checks the bound setting
 /// record and returns `Setting`. Selector 16 checks the complete birth and
-/// re-encodes its header and body on success. Field probes require no trailing bytes.
+/// re-encodes its header and body on success. Selectors 17–19 check and re-encode
+/// the complete custody marker, inventory descriptor, and inline inventory member
+/// (reported as `AuthorityInventory`), respectively. Field probes require no trailing bytes.
 /// Returns `None` for empty or unknown selectors.
 ///
 /// # Errors
@@ -520,7 +522,9 @@ pub fn record_decode_probe(data: &[u8]) -> Option<Result<RecordKind, RecordDecod
         AuthoritySet, BIRTH_MAX_BYTES, CUSTODY_CHECKSUM_LEN, HEADER_LEN, RecordOperation,
         open_custody_record, open_record_for_operation,
     };
-    use crate::root::{Birth, Grant, GrantId, VolumeSetting};
+    use crate::root::{
+        AuthorityInventory, Birth, CustodyMarker, CustodyMember, Grant, GrantId, VolumeSetting,
+    };
 
     let (&selector, bytes) = data.split_first()?;
     Some(match selector {
@@ -591,6 +595,17 @@ pub fn record_decode_probe(data: &[u8]) -> Option<Result<RecordKind, RecordDecod
                 birth.encode(RecordOperation::Read),
             )
         }),
+        17 => CustodyMarker::decode(bytes, RecordOperation::Read).and_then(|marker| {
+            check_record_reencoding(bytes, RecordKind::CustodyMarker, marker.encode())
+        }),
+        18 => AuthorityInventory::decode(bytes, RecordOperation::Read).and_then(|inventory| {
+            check_record_reencoding(bytes, RecordKind::AuthorityInventory, inventory.encode())
+        }),
+        19 => CustodyMember::decode(bytes)
+            .map_err(|error| record_probe_error(error, "custody inventory member"))
+            .and_then(|member| {
+                check_record_reencoding(bytes, RecordKind::AuthorityInventory, member.encode())
+            }),
         _ => return None,
     })
 }
@@ -618,8 +633,7 @@ fn record_feature_decode_probe(
     use crate::encoding::record::{
         Extension, Extensions, RecordOperation, take_required_feature_ids,
     };
-    use crate::encoding::{Cursor, DecodeError, TEST_VERSION};
-    use crate::lists::ListDecodeError;
+    use crate::encoding::{Cursor, TEST_VERSION};
 
     let mut cursor = Cursor::new(bytes);
     let operation = RecordOperation::from_tag(cursor.u8()?)?;
@@ -634,21 +648,28 @@ fn record_feature_decode_probe(
         }
         _ => {
             let tag = cursor.u8()?;
-            Extension::take_folder_entry(&mut cursor, tag, operation).map_err(
-                |error| match error {
-                    ListDecodeError::Record(error) => error,
-                    ListDecodeError::Decode(error) => error.into(),
-                    _ => DecodeError::Invalid {
-                        what: "folder extension",
-                    }
-                    .into(),
-                },
-            )?;
+            Extension::take_folder_entry(&mut cursor, tag, operation)
+                .map_err(|error| record_probe_error(error, "folder extension"))?;
             RecordKind::FolderPart
         }
     };
     cursor.finish()?;
     Ok(kind)
+}
+
+/// Preserves record and field errors from list-backed probe decoders.
+fn record_probe_error(
+    error: crate::lists::ListDecodeError,
+    field: &'static str,
+) -> RecordDecodeError {
+    use crate::encoding::DecodeError;
+    use crate::lists::ListDecodeError;
+
+    match error {
+        ListDecodeError::Record(error) => error,
+        ListDecodeError::Decode(error) => error.into(),
+        _ => DecodeError::Invalid { what: field }.into(),
+    }
 }
 
 /// Decodes one bare common field and checks complete input and canonical bytes.

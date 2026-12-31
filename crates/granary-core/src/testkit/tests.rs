@@ -92,3 +92,24 @@ fn record_reencoding_failure_panics() {
         Err(RecordDecodeError::TooLarge),
     );
 }
+
+/// Preserves concrete record and field errors and labels an unmapped list error.
+#[test]
+fn record_probe_error_preserves_decode_failures() {
+    use crate::encoding::DecodeError;
+    use crate::lists::ListDecodeError;
+
+    let field = "custody inventory member";
+    assert_eq!(
+        record_probe_error(ListDecodeError::Record(RecordDecodeError::TooLarge), field),
+        RecordDecodeError::TooLarge,
+    );
+    assert_eq!(
+        record_probe_error(ListDecodeError::Decode(DecodeError::Truncated), field),
+        DecodeError::Truncated.into(),
+    );
+    assert_eq!(
+        record_probe_error(ListDecodeError::TotalsMismatch, field),
+        DecodeError::Invalid { what: field }.into(),
+    );
+}

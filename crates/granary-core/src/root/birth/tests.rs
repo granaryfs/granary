@@ -8,7 +8,9 @@ use crate::enrollment::PrincipalId;
 use crate::lists::RecordValue;
 use crate::root::{ReceiptMode, ReceiptPlace, RootLocator, RootProtocol};
 
-const ORDINARY: &[u8] = include_bytes!("../../../fuzz/corpus/record_decode/genesis-birth");
+/// Ordinary signed birth fixture prefixed by its record probe selector.
+pub(in crate::root) const ORDINARY: &[u8] =
+    include_bytes!("../../../fuzz/corpus/record_decode/genesis-birth");
 const WORKING: &[u8] = include_bytes!("../../../fuzz/corpus/record_decode/working-birth");
 const READ: RecordOperation = RecordOperation::Read;
 

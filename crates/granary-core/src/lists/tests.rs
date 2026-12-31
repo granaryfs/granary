@@ -26,10 +26,10 @@ std::thread_local! {
     pub(super) static COPIED_FIELD_BYTES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 
     /// Number of bounded field reservations to skip before injecting capacity overflow.
-    pub(super) static FAIL_FIELD_RESERVATION: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    pub(crate) static FAIL_FIELD_RESERVATION: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 
     /// Makes the next row vector reservation fail with capacity overflow.
-    pub(super) static FAIL_ROW_RESERVATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static FAIL_ROW_RESERVATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 
     /// Makes the next record reservation fail with capacity overflow.
     pub(super) static FAIL_RECORD_RESERVATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
