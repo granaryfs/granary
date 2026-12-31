@@ -298,7 +298,12 @@ fn the_committed_corpus_replays_clean() {
         let dir = corpus_root().join(name);
         let files = names_in(&dir, Path::is_file);
         if *name == "connection_card_decode" {
-            for seed in ["demo-v1", "expiry-v1-uppercase", "organization-v1"] {
+            for seed in [
+                "demo-v1",
+                "expiry-v1-uppercase",
+                "organization-v1",
+                "organization-v2",
+            ] {
                 assert!(files.contains(seed), "missing connection card seed {seed}");
             }
         }
@@ -317,6 +322,18 @@ fn the_committed_corpus_replays_clean() {
                         .map(OrganizationName::as_str),
                     Some("example.com")
                 );
+            }
+            if *name == "connection_card_decode" && file == "organization-v2" {
+                let decoded = granary_net::connection_card::v2::decode(&bytes).unwrap();
+                assert_eq!(
+                    decoded
+                        .card()
+                        .organization
+                        .as_ref()
+                        .map(OrganizationName::as_str),
+                    Some("a.b")
+                );
+                assert_eq!(decoded.card().publisher_fingerprints.len(), 2);
             }
         }
         assert!(

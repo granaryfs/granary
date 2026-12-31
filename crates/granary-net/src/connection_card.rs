@@ -16,6 +16,8 @@ use crate::config::SIGNING_KEY_LEN;
 use crate::endpoint::{self, EndpointError};
 use crate::pin::{self, PIN_LEN, SpkiPin};
 
+pub mod v2;
+
 const HRP: &str = "grancard-v1";
 const VERSION_PREFIX: &str = "grancard-v";
 const SHA256_DOMAIN: &[u8] = b"granary.connection-card\0";
@@ -33,6 +35,13 @@ const GENERATORS: [u32; 5] = [
     0x2a14_62b3,
 ];
 const BECH32M_RESIDUE: u32 = 0x2bc8_30a3;
+
+/// Wire versions supported by the card decoder.
+#[derive(Clone, Copy)]
+enum CardVersion {
+    V1 = 1,
+    V2 = 2,
+}
 
 /// Maximum bytes in the encoded line after trimming.
 pub const CARD_TEXT_MAX: usize = HRP.len() + 1 + (PAYLOAD_MAX * 8).div_ceil(5) + CHECK_SYMBOLS;
@@ -131,7 +140,7 @@ pub enum CardError {
     Sha256Checksum,
     /// A checksummed card names an unsupported version.
     UnsupportedVersion(u16),
-    /// The v1 reader does not support this critical tag.
+    /// The reader does not support this critical tag.
     UnsupportedCriticalField(u8),
     /// The TLV body contains no publisher key.
     MissingPublisherKey,
@@ -141,7 +150,7 @@ pub enum CardError {
     ZeroPin,
     /// The pins are not strictly increasing in wire order.
     UnorderedPins,
-    /// The framing, TLV body or a field value violated a v1 rule.
+    /// The framing, TLV body or a field value violated a card format rule.
     Malformed(&'static str),
 }
 
@@ -180,6 +189,20 @@ impl std::error::Error for CardError {}
 /// Returns [`CardError`] for excess length, framing, checksum, version or field
 /// errors.
 pub fn decode(raw: &[u8]) -> Result<DecodedCard, CardError> {
+    let (canonical_text, body) = decode_envelope(raw, CardVersion::V1, PAYLOAD_MIN)?;
+    let card = decode_body(&body)?;
+    Ok(DecodedCard {
+        card,
+        canonical_text,
+    })
+}
+
+/// Check the shared envelope and return the normalized line and TLV body.
+fn decode_envelope(
+    raw: &[u8],
+    expected_version: CardVersion,
+    payload_min: usize,
+) -> Result<(String, Vec<u8>), CardError> {
     if raw.len() > CARD_RAW_MAX {
         return Err(CardError::RawTooLong);
     }
@@ -190,8 +213,8 @@ pub fn decode(raw: &[u8]) -> Result<DecodedCard, CardError> {
     let canonical_text = ascii_lowercase_line(text)?;
     let (hrp, data) = split_bech32m(&canonical_text)?;
     let version = parse_version(hrp)?;
-    let payload = decode_payload(&checked_symbols(hrp, data)?)?;
-    if payload.len() < PAYLOAD_MIN {
+    let mut payload = decode_payload(&checked_symbols(hrp, data)?)?;
+    if payload.len() < payload_min {
         return Err(CardError::Malformed("card is too short"));
     }
     let Some((body, trailer)) = payload.split_at_checked(payload.len().saturating_sub(SHA256_LEN))
@@ -201,14 +224,11 @@ pub fn decode(raw: &[u8]) -> Result<DecodedCard, CardError> {
     if body_digest(hrp, body).as_ref() != trailer {
         return Err(CardError::Sha256Checksum);
     }
-    if version != 1 {
+    if version != expected_version as u16 {
         return Err(CardError::UnsupportedVersion(version));
     }
-    let card = decode_body(body)?;
-    Ok(DecodedCard {
-        card,
-        canonical_text,
-    })
+    payload.truncate(body.len());
+    Ok((canonical_text, payload))
 }
 
 /// Encode the settings as a lowercase, unsigned v1 card.
@@ -231,25 +251,43 @@ pub fn encode(card: &ConnectionCard) -> Result<String, CardError> {
 pub fn encode_with_sorted_pins(card: &ConnectionCard) -> Result<(String, Vec<SpkiPin>), CardError> {
     check_instance_id(&card.instance_id)?;
     check_endpoint(card.endpoint.as_bytes())?;
-    check_pin_count(card.pins.len())?;
-    let mut pins = card.pins.clone();
-    pins.sort_unstable();
-    check_pins(&pins)?;
+    let pins = sorted_pins(&card.pins)?;
     check_publisher_key(&card.publisher_key)?;
 
-    let mut pin_field = vec![u8::try_from(pins.len()).map_err(|_| CardError::InvalidPinCount)?];
-    for pin in &pins {
-        pin_field.extend_from_slice(pin);
+    let pin_field = encode_counted(&pins, CardError::InvalidPinCount)?;
+    let body = encode_fields(
+        [
+            card.suggested_profile.as_str().as_bytes(),
+            &card.instance_id,
+            card.endpoint.as_bytes(),
+            &pin_field,
+            card.volume.as_str().as_bytes(),
+            &card.publisher_key,
+        ],
+        card.organization.as_ref(),
+    )?;
+    if card.organization.is_some() && body.len() > PAYLOAD_MAX - SHA256_LEN {
+        return Err(CardError::Malformed(
+            "card has no room for the organization",
+        ));
     }
-    let mut fields: Vec<(u8, &[u8])> = vec![
-        (0x81, card.suggested_profile.as_str().as_bytes()),
-        (0x82, &card.instance_id),
-        (0x83, card.endpoint.as_bytes()),
-        (0x84, &pin_field),
-        (0x85, card.volume.as_str().as_bytes()),
-        (0x86, &card.publisher_key),
+    frame_body(HRP, body).map(|text| (text, pins))
+}
+
+/// Emit the six common tags and the optional organization in field-ID order.
+fn encode_fields(
+    [profile, instance, endpoint, pins, volume, publisher]: [&[u8]; 6],
+    organization: Option<&OrganizationName>,
+) -> Result<Vec<u8>, CardError> {
+    let mut fields = vec![
+        (0x81, profile),
+        (0x82, instance),
+        (0x83, endpoint),
+        (0x84, pins),
+        (0x85, volume),
+        (0x86, publisher),
     ];
-    if let Some(organization) = &card.organization {
+    if let Some(organization) = organization {
         fields.push((0x0b, organization.as_str().as_bytes()));
     }
     let mut body =
@@ -261,12 +299,7 @@ pub fn encode_with_sorted_pins(card: &ConnectionCard) -> Result<(String, Vec<Spk
         body.extend_from_slice(&len.to_be_bytes());
         body.extend_from_slice(value);
     }
-    if card.organization.is_some() && body.len() > PAYLOAD_MAX - SHA256_LEN {
-        return Err(CardError::Malformed(
-            "card has no room for the organization",
-        ));
-    }
-    frame_body(body).map(|text| (text, pins))
+    Ok(body)
 }
 
 fn is_card_whitespace(byte: u8) -> bool {
@@ -395,13 +428,14 @@ fn body_digest(hrp: &str, body: &[u8]) -> digest::Digest {
     context.finish()
 }
 
-fn frame_body(mut body: Vec<u8>) -> Result<String, CardError> {
+/// Append the versioned trailer and encode the complete Bech32m line.
+fn frame_body(hrp: &str, mut body: Vec<u8>) -> Result<String, CardError> {
     if body.len() > PAYLOAD_MAX - SHA256_LEN {
         return Err(CardError::DecodedTooLong);
     }
-    let trailer = body_digest(HRP, &body);
+    let trailer = body_digest(hrp, &body);
     body.extend_from_slice(trailer.as_ref());
-    frame_bech32m(HRP, &encode_symbols(&body))
+    frame_bech32m(hrp, &encode_symbols(&body))
 }
 
 fn encode_symbols(payload: &[u8]) -> Vec<u8> {
@@ -453,7 +487,41 @@ fn frame_bech32m(hrp: &str, symbols: &[u8]) -> Result<String, CardError> {
     Ok(text)
 }
 
+/// Decode a v1 body, checking its publisher key before its organization.
 fn decode_body(body: &[u8]) -> Result<ConnectionCard, CardError> {
+    let fields = decode_fields(body, CardVersion::V1, CardError::MissingPublisherKey)?;
+    let publisher_key = fields
+        .publisher
+        .try_into()
+        .map_err(|_| CardError::Malformed("invalid publisher key length"))?;
+    check_publisher_key(&publisher_key)?;
+    Ok(ConnectionCard {
+        suggested_profile: fields.suggested_profile,
+        instance_id: fields.instance_id,
+        endpoint: fields.endpoint,
+        pins: fields.pins,
+        volume: fields.volume,
+        publisher_key,
+        organization: decode_organization(fields.organization)?,
+    })
+}
+
+struct CardFields<'a> {
+    suggested_profile: ProfileName,
+    instance_id: [u8; 16],
+    endpoint: String,
+    pins: Vec<SpkiPin>,
+    volume: VolumeName,
+    publisher: &'a [u8],
+    organization: Option<&'a [u8]>,
+}
+
+/// Walk the TLVs and decode the fields that precede the version-specific publisher.
+fn decode_fields(
+    body: &[u8],
+    version: CardVersion,
+    missing_publisher: CardError,
+) -> Result<CardFields<'_>, CardError> {
     let Some((&count, mut rest)) = body.split_first() else {
         return Err(CardError::Malformed("card is missing the field count"));
     };
@@ -482,21 +550,24 @@ fn decode_body(body: &[u8]) -> Result<ConnectionCard, CardError> {
         }
         previous_id = id;
         rest = next;
-        match tag {
-            0x81..=0x86 => {
+        match (version, tag) {
+            (_, 0x81..=0x86) => {
                 let slot = required
                     .get_mut(usize::from(id).saturating_sub(1))
                     .ok_or(CardError::Malformed("invalid required card field ID"))?;
                 *slot = Some(value);
             }
-            0x01..=0x06 | 0x87 | 0x08..=0x0a | 0x8b => {
+            (CardVersion::V2, 0x08..=0x0a | 0x88..=0x8a) => {
+                return Err(CardError::Malformed("card contains a reserved field ID"));
+            }
+            (_, 0x01..=0x06 | 0x8b) | (CardVersion::V1, 0x87 | 0x08..=0x0a) => {
                 return Err(CardError::Malformed(
                     "card field has the wrong critical bit",
                 ));
             }
-            0x80..=0xff => return Err(CardError::UnsupportedCriticalField(tag)),
-            0x0b => organization = Some(value),
-            _ => {}
+            (_, 0x80..=0xff) => return Err(CardError::UnsupportedCriticalField(tag)),
+            (_, 0x0b) => organization = Some(value),
+            (CardVersion::V1 | CardVersion::V2, _) => {}
         }
     }
     if !rest.is_empty() {
@@ -510,7 +581,7 @@ fn decode_body(body: &[u8]) -> Result<ConnectionCard, CardError> {
     let endpoint = endpoint.ok_or(CardError::Malformed("card is missing the endpoint"))?;
     let pins = pins.ok_or(CardError::Malformed("card is missing the server pins"))?;
     let volume = volume.ok_or(CardError::Malformed("card is missing the volume"))?;
-    let key = key.ok_or(CardError::MissingPublisherKey)?;
+    let publisher = key.ok_or(missing_publisher)?;
 
     let suggested_profile = ProfileName::parse(profile)?;
     let instance_id = instance
@@ -521,23 +592,22 @@ fn decode_body(body: &[u8]) -> Result<ConnectionCard, CardError> {
     let pins = decode_pins(pins)?;
     let volume = VolumeName::from_bytes(volume)
         .map_err(|_| CardError::Malformed("invalid card volume name"))?;
-    let publisher_key = key
-        .try_into()
-        .map_err(|_| CardError::Malformed("invalid publisher key length"))?;
-    check_publisher_key(&publisher_key)?;
-    let organization = organization
-        .map(OrganizationName::from_bytes)
-        .transpose()
-        .map_err(|_| CardError::Malformed("invalid card organization name"))?;
-    Ok(ConnectionCard {
+    Ok(CardFields {
         suggested_profile,
         instance_id,
         endpoint,
         pins,
         volume,
-        publisher_key,
+        publisher,
         organization,
     })
+}
+
+/// Decode an optional organization after the publisher field is validated.
+fn decode_organization(raw: Option<&[u8]>) -> Result<Option<OrganizationName>, CardError> {
+    raw.map(OrganizationName::from_bytes)
+        .transpose()
+        .map_err(|_| CardError::Malformed("invalid card organization name"))
 }
 
 /// Check that a deployment identifier is not all zero.
@@ -578,18 +648,51 @@ fn check_pin_count(count: usize) -> Result<(), CardError> {
     pin::check_pin_count(count).map_err(|_| CardError::InvalidPinCount)
 }
 
-fn decode_pins(raw: &[u8]) -> Result<Vec<SpkiPin>, CardError> {
-    let Some((&count, raw_pins)) = raw.split_first() else {
-        return Err(CardError::Malformed("card is missing the server pin count"));
-    };
+/// Validate a pin set and return a copy in wire order.
+fn sorted_pins(pins: &[SpkiPin]) -> Result<Vec<SpkiPin>, CardError> {
+    check_pin_count(pins.len())?;
+    let mut pins = pins.to_vec();
+    pins.sort_unstable();
+    check_pins(&pins)?;
+    Ok(pins)
+}
+
+/// Write the one-byte count and fixed-width entries of a validated list.
+fn encode_counted<const N: usize>(
+    entries: &[[u8; N]],
+    count_error: CardError,
+) -> Result<Vec<u8>, CardError> {
+    let mut field = vec![u8::try_from(entries.len()).map_err(|_| count_error)?];
+    field.extend_from_slice(entries.as_flattened());
+    Ok(field)
+}
+
+/// Read a counted list and require the count to describe its entire value.
+fn decode_counted<'a, const N: usize>(
+    raw: &'a [u8],
+    check_count: fn(usize) -> Result<(), CardError>,
+    missing_count: &'static str,
+    wrong_length: &'static str,
+) -> Result<&'a [[u8; N]], CardError> {
+    let (&count, raw_entries) = raw
+        .split_first()
+        .ok_or(CardError::Malformed(missing_count))?;
     let count = usize::from(count);
-    check_pin_count(count)?;
-    let (pins, remainder) = raw_pins.as_chunks::<PIN_LEN>();
-    if pins.len() != count || !remainder.is_empty() {
-        return Err(CardError::Malformed(
-            "card server pin count and length disagree",
-        ));
+    check_count(count)?;
+    let (entries, remainder) = raw_entries.as_chunks::<N>();
+    if entries.len() != count || !remainder.is_empty() {
+        return Err(CardError::Malformed(wrong_length));
     }
+    Ok(entries)
+}
+
+fn decode_pins(raw: &[u8]) -> Result<Vec<SpkiPin>, CardError> {
+    let pins = decode_counted::<PIN_LEN>(
+        raw,
+        check_pin_count,
+        "card is missing the server pin count",
+        "card server pin count and length disagree",
+    )?;
     check_pins(pins)?;
     Ok(pins.to_vec())
 }
@@ -628,7 +731,7 @@ pub fn check_publisher_key(key: &[u8; SIGNING_KEY_LEN]) -> Result<(), CardError>
     Ok(())
 }
 
-/// Exercise the public decoder and reframe bounded fuzz bytes as a TLV body
+/// Exercise both public decoders and reframe bounded fuzz bytes as TLV bodies
 /// so mutations reach the field walk beyond both checksums.
 ///
 /// # Panics
@@ -636,9 +739,44 @@ pub fn check_publisher_key(key: &[u8; SIGNING_KEY_LEN]) -> Result<(), CardError>
 /// round-trip assertion fails.
 #[doc(hidden)]
 pub fn connection_card_decode_probe(raw: &[u8]) {
+    probe_version(
+        raw,
+        HRP,
+        |raw| decode(raw).map(|d| (d.card, d.canonical_text)),
+        encode,
+    );
+    probe_version(
+        raw,
+        v2::HRP,
+        |raw| v2::decode(raw).map(|d| (d.card, d.canonical_text)),
+        v2::encode,
+    );
+}
+
+/// Exercise direct inputs and reframed bodies for one version.
+fn probe_version<C: fmt::Debug + PartialEq, E: fmt::Debug + PartialEq>(
+    raw: &[u8],
+    hrp: &str,
+    decode: impl Fn(&[u8]) -> Result<(C, String), E>,
+    encode: impl Fn(&C) -> Result<String, E>,
+) {
+    let probe_decode = |raw: &[u8]| -> Result<_, E> {
+        let (card, text) = decode(raw)?;
+        let normalized = trim_card_whitespace(raw).to_ascii_lowercase();
+        assert_eq!(normalized.as_slice(), text.as_bytes());
+        assert_eq!(
+            decode(text.as_bytes())
+                .as_ref()
+                .map(|(card, text)| (card, text)),
+            Ok((&card, &text))
+        );
+        let reencoded = encode(&card).and_then(|text| decode(text.as_bytes()));
+        assert_eq!(reencoded.as_ref().map(|(card, _)| card), Ok(&card));
+        Ok((card, text))
+    };
     let _ = probe_decode(raw);
     let body = raw.iter().copied().take(PAYLOAD_MAX - SHA256_LEN).collect();
-    let Ok(lower) = frame_body(body) else {
+    let Ok(lower) = frame_body(hrp, body) else {
         panic!("bounded fuzz body could not be framed");
     };
     let upper = lower.to_ascii_uppercase();
@@ -646,22 +784,6 @@ pub fn connection_card_decode_probe(raw: &[u8]) {
         probe_decode(lower.as_bytes()),
         probe_decode(upper.as_bytes())
     );
-}
-
-fn probe_decode(raw: &[u8]) -> Result<DecodedCard, CardError> {
-    let decoded = decode(raw)?;
-    let normalized = trim_card_whitespace(raw).to_ascii_lowercase();
-    assert_eq!(normalized.as_slice(), decoded.canonical_text().as_bytes());
-    assert_eq!(
-        decode(decoded.canonical_text().as_bytes()).as_ref(),
-        Ok(&decoded)
-    );
-    let reencoded = encode(decoded.card()).and_then(|text| decode(text.as_bytes()));
-    assert_eq!(
-        reencoded.as_ref().map(DecodedCard::card),
-        Ok(decoded.card())
-    );
-    Ok(decoded)
 }
 
 #[cfg(any(test, feature = "connection-card-fixtures"))]
