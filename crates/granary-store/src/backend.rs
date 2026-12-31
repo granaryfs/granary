@@ -143,6 +143,16 @@ struct CreateRequest {
     reply: OnceLock<Result<StatusCode, ()>>,
 }
 
+/// Retains the conditional PUT status even when the transport cannot read its diagnostic body.
+pub(super) fn create_reply_observer(request: &HttpRequest) -> impl FnOnce(StatusCode) + use<> {
+    let create = request.extensions().get::<Arc<CreateRequest>>().cloned();
+    move |status| {
+        if let Some(create) = create {
+            let _ = create.reply.set(Ok(status));
+        }
+    }
+}
+
 #[derive(Debug)]
 struct CreateHttpService(HttpClient);
 
@@ -1040,9 +1050,7 @@ async fn yield_once() {
     .await;
 }
 
-/// The `Vec::with_capacity` hint for a bounded walk: the caller's
-/// proposed size, CLAMPED to the cap, so nothing can name an allocation
-/// the walk would not accept anyway.
+/// Clamps an allocation hint to the cap, returning zero if it does not fit in `usize`.
 ///
 /// The hint is a SEPARATE argument from the cap rather than derived from
 /// it, because a caller may want to reserve LESS than it is willing to
@@ -1052,7 +1060,7 @@ async fn yield_once() {
 ///
 /// A pure named function, not an inline expression, because the clamp is
 /// UNOBSERVABLE through any read this type offers — see the unit test.
-fn alloc_hint(advertised: u64, cap: u64) -> usize {
+pub(super) fn alloc_hint(advertised: u64, cap: u64) -> usize {
     usize::try_from(advertised.min(cap)).unwrap_or(0)
 }
 
