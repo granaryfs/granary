@@ -1178,7 +1178,7 @@ fn run_plan_with(
 /// Decision-log entries in trace order, optionally limited to one node.
 fn log_ops(trace: &Trace, node: Option<u32>) -> impl Iterator<Item = (&LogOp, Outcome)> {
     trace.entries().iter().filter_map(move |e| match &e.op {
-        Op::Log(op) if node.is_none_or(|node| e.node == node) => Some((op, e.outcome)),
+        Op::Log(op) if node.is_none_or(|node| e.node == node) => Some((op, e.outcome.clone())),
         _ => None,
     })
 }

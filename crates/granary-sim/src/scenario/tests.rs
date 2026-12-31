@@ -106,7 +106,7 @@ fn every_deferred_replay_seed_records_the_fate_of_its_held_write() {
                 matches!(e.op, Op::PutRoot { .. })
                     && e.outcome == Outcome::Failed(TraceError::Deferred)
             })
-            .map(|e| (e.node, e.outcome))
+            .map(|e| (e.node, e.outcome.clone()))
             .collect();
         let released: Vec<(u32, Option<StoreEffect>)> = trace
             .entries()

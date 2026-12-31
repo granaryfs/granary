@@ -51,13 +51,14 @@
 //!    can reach at all.
 //! 3. **No absolute paths and no ambient ids** — no pids, no fds, no
 //!    temp paths. Note the scope: a content address is not ambient, and
-//!    rule 1 requires it. There are exactly two ways ambient text could
-//!    reach the artifact, and both are closed by type: the free-text
+//!    rule 1 requires it. Types constrain both the free-text
 //!    half of a backend error, so [`TraceError::Backend`] carries none;
 //!    and the volume name, so it is a [`Volume`] and not a `String` —
 //!    an unconstrained volume puts a temp path in `vol=…` with nothing
-//!    to stop it. Named object and local write keys are recorded by their
-//!    digests, so raw caller-supplied keys cannot introduce paths or separators.
+//!    to stop it. Named object and local write keys use digests.
+//!    Listing requests and replies retain caller-supplied names and bounds.
+//!    Hexadecimal renders those bytes without introducing separators.
+//!    Replay needs the same listing inputs.
 //! 4. **[`Trace::is_empty`] exists so the meta-test can refuse a vacuous
 //!    artifact.** Two empty renderings compare equal; a comparison that
 //!    does not first assert the artifact recorded something is a check
@@ -107,9 +108,23 @@
 
 use std::fmt;
 use std::io;
+use std::sync::Arc;
 
 use granary_core::hash::GrainId;
 use granary_core::root::VolumeName;
+
+use crate::fakes::NamedPage;
+
+/// Stream lowercase hexadecimal bytes, using a dash for an absent field.
+fn write_hex(f: &mut fmt::Formatter<'_>, bytes: Option<&[u8]>) -> fmt::Result {
+    let Some(bytes) = bytes else {
+        return f.write_str("-");
+    };
+    for byte in bytes {
+        write!(f, "{byte:02x}")?;
+    }
+    Ok(())
+}
 
 /// A content address — the 32-byte digest of the object an operation
 /// read or wrote.
@@ -147,10 +162,7 @@ impl fmt::Display for Address {
     /// two distinct objects identically for any collision an
     /// implementation bug produced in the ignored half.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for byte in self.0 {
-            write!(f, "{byte:02x}")?;
-        }
-        Ok(())
+        write_hex(f, Some(&self.0))
     }
 }
 
@@ -405,6 +417,15 @@ pub enum Op {
         /// Digest of the requested name.
         name: Address,
     },
+    /// `SimStore::list_prefix_page`.
+    ListPrefixPage {
+        /// Exact requested prefix.
+        prefix: String,
+        /// Maximum requested number of objects.
+        max_keys: usize,
+        /// Full name used as the exclusive starting bound.
+        after: Option<String>,
+    },
     /// `SimStore::create_named`.
     CreateNamed {
         /// Digest of the requested name.
@@ -559,6 +580,16 @@ impl fmt::Display for Op {
                 write!(f, "put-root vol={volume} seq={seq} addr={addr}")
             }
             Self::GetNamed { name } => write!(f, "get-named name={name}"),
+            Self::ListPrefixPage {
+                prefix,
+                max_keys,
+                after,
+            } => {
+                f.write_str("list-prefix-page prefix=")?;
+                write_hex(f, Some(prefix.as_bytes()))?;
+                write!(f, " max-keys={max_keys} after=")?;
+                write_hex(f, after.as_deref().map(str::as_bytes))
+            }
             Self::CreateNamed { name, addr } => write!(f, "create-named name={name} addr={addr}"),
             Self::ReplaceNamed {
                 name,
@@ -1280,10 +1311,9 @@ impl fmt::Display for RollbackDomain {
 /// How a simulated store read answer was damaged before delivery while stored state stayed intact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AnswerDamage {
-    /// A byte-returning read delivered only a proper prefix of the bytes that the
-    /// undamaged answer holds.
+    /// Only a proper prefix of the undamaged bytes or named page was delivered.
     Partial {
-        /// Number of bytes delivered to the caller.
+        /// Number of bytes or page entries delivered to the caller.
         len: usize,
     },
     /// A byte-returning read delivered bytes with one byte flipped.
@@ -1291,13 +1321,15 @@ pub enum AnswerDamage {
         /// Digest of the damaged bytes delivered to the caller.
         addr: Address,
     },
-    /// A `get_named` read delivered an earlier stored version instead of the current one.
+    /// A named read delivered an earlier object or page version.
     Stale {
         /// How many versions behind current the delivered copy was.
         versions_back: u32,
     },
-    /// A read reported an existing object as absent.
+    /// A read reported an existing object as absent or omitted it from a page.
     Missing,
+    /// A resumed listing returned an earlier page that supplied this request's cursor.
+    RepeatedPage,
 }
 
 impl fmt::Display for AnswerDamage {
@@ -1308,12 +1340,13 @@ impl fmt::Display for AnswerDamage {
             Self::Corrupt { addr } => write!(f, "corrupt:addr={addr}"),
             Self::Stale { versions_back } => write!(f, "stale:versions-back={versions_back}"),
             Self::Missing => f.write_str("missing"),
+            Self::RepeatedPage => f.write_str("repeated-page"),
         }
     }
 }
 
 /// The outcome recorded for a trace entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     /// Succeeded.
     Ok,
@@ -1325,6 +1358,13 @@ pub enum Outcome {
     Absent,
     /// A read delivered a damaged answer while stored state stayed intact.
     Damaged(AnswerDamage),
+    /// The full delivered named page and any fault that changed it.
+    NamedPage {
+        /// Names, metadata and continuation as delivered.
+        page: Arc<NamedPage>,
+        /// Damage applied to this answer, if any.
+        damage: Option<AnswerDamage>,
+    },
     /// Failed, from the fixed vocabulary.
     Failed(TraceError),
     /// This entry records no answer.
@@ -1339,6 +1379,25 @@ impl fmt::Display for Outcome {
             Self::Unchanged => f.write_str("unchanged"),
             Self::Absent => f.write_str("absent"),
             Self::Damaged(damage) => write!(f, "damaged({damage})"),
+            Self::NamedPage { page, damage } => {
+                f.write_str("page(")?;
+                if let Some(damage) = damage {
+                    write!(f, "damage={damage} ")?;
+                }
+                f.write_str("next=")?;
+                write_hex(f, page.next_cursor.as_deref().map(str::as_bytes))?;
+                for object in &page.objects {
+                    f.write_str(" name=")?;
+                    write_hex(f, Some(object.name.as_bytes()))?;
+                    write!(
+                        f,
+                        " size={} revision={}",
+                        object.size,
+                        object.revision.number()
+                    )?;
+                }
+                f.write_str(")")
+            }
             Self::Failed(err) => write!(f, "failed({err})"),
             Self::NoAnswer => f.write_str("no-answer"),
         }

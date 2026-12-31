@@ -1840,7 +1840,7 @@ fn deferred_put_released_before_any_reissue_lands_without_an_overwrite() {
     let probe = probe_entry(&trace, 0, cas_at);
     assert!(
         matches!(
-            (&first.outcome, probe.outcome),
+            (&first.outcome, &probe.outcome),
             (
                 Err(PublishError::Unresolved {
                     put_error: RootStoreError::Backend(m)

@@ -26,8 +26,8 @@
 //!
 //! `checked_volume` enforces the DNS-1123 `VolumeName` contract for
 //! `RootStore` root and hint operations and `BinStore` metadata operations.
-//! Named get, create and replace operations use the caller's string as
-//! the object key. Bins and local grains use content addresses.
+//! Named operations use the caller's strings as object keys or listing
+//! prefixes. Bins and local grains use content addresses.
 //!
 //! [`GrainSource`] reads and the local memory and cache operations are
 //! synchronous. They have no admission yield.
@@ -72,8 +72,8 @@
 //! [`StoreFault::PartialAnswer`], [`StoreFault::CorruptAnswer`] and
 //! [`StoreFault::MissingAnswer`] apply to `get_named`, `get_meta` and
 //! `get_bin_range`, while [`StoreFault::StaleAnswer`] serves an earlier
-//! stored version for `get_named`. Any other operation leaves a damage
-//! fault unfired.
+//! stored version for `get_named`. Named pages support partial, missing,
+//! stale and repeated page answers.
 //!
 //! # Operation indices
 //!
@@ -108,6 +108,7 @@
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -167,6 +168,8 @@ store_ops! {
     GetBinRange,
     /// Get the bytes and revision at a name, the current ones unless a fault damages the answer.
     GetNamed,
+    /// List one page of named objects below a literal prefix.
+    ListPrefixPage,
     /// Create at an empty name or return the current revision for equal bytes.
     CreateNamed,
     /// Replace the object only at its current revision.
@@ -190,6 +193,7 @@ impl StoreOp {
             Op::WriteHint { .. } => Some(Self::WriteHint),
             Op::ReadHint { .. } => Some(Self::ReadHint),
             Op::GetNamed { .. } => Some(Self::GetNamed),
+            Op::ListPrefixPage { .. } => Some(Self::ListPrefixPage),
             Op::CreateNamed { .. } => Some(Self::CreateNamed),
             Op::ReplaceNamed { .. } => Some(Self::ReplaceNamed),
             // Local operations, delivery, administration and the decision log
@@ -254,10 +258,10 @@ pub enum StoreFault {
     Collision,
     /// Refuse a write before it takes effect because the store is full.
     Full,
-    /// Truncate a `get_named`, `get_meta` or `get_bin_range` reply to `len` bytes without changing stored state.
-    /// Never fires and stays in [`SimStore::unfired_faults`] on any other operation, or when the read fails, finds nothing, or holds at most `len` bytes.
+    /// Truncate a byte reply to `len` bytes or a named page to `len` entries, dropping its cursor.
+    /// Stays unfired when the reply cannot be shortened.
     PartialAnswer {
-        /// Strict prefix length to deliver to the caller.
+        /// Strict prefix length in bytes or page entries.
         len: usize,
     },
     /// Flip one byte at `offset` in a `get_named`, `get_meta` or `get_bin_range` reply without changing stored state.
@@ -266,15 +270,18 @@ pub enum StoreFault {
         /// Zero-based byte offset within the delivered reply to invert.
         offset: usize,
     },
-    /// Return an earlier stored copy for a `get_named` read without changing stored state (`versions_back == 1` is the immediately previous version).
-    /// Never fires and stays in [`SimStore::unfired_faults`] on any other operation, or when `versions_back` is zero or deeper than the object's history.
+    /// Return an earlier named object version or a previous distinct page observed for the same request.
+    /// Stays unfired at zero, with insufficient history, or when the selected page equals the current page.
     StaleAnswer {
         /// How many versions behind current to deliver.
         versions_back: u32,
     },
-    /// Report an existing `get_named`, `get_meta` or `get_bin_range` object as absent without changing stored state.
-    /// Never fires and stays in [`SimStore::unfired_faults`] on any other operation, or when the read fails or already finds nothing.
+    /// Report an existing object as absent, or omit the first entry of a named page.
+    /// Stays unfired when there is no supported object or page entry to omit.
     MissingAnswer,
+    /// Return the latest earlier page for this prefix and limit whose continuation matches this request.
+    /// Stays unfired when no such page was observed.
+    RepeatPage,
     /// Turn back the named store domain to a captured [`StoreSnapshot`] before this operation executes.
     /// Never fires and stays in [`SimStore::unfired_faults`] when `snapshot` does not exist in this world.
     Rollback {
@@ -459,6 +466,33 @@ impl Faults {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NamedRevision(u64);
 
+impl NamedRevision {
+    /// Return the world-local number for the trace.
+    pub(crate) const fn number(self) -> u64 {
+        self.0
+    }
+}
+
+/// Metadata for one stored name in a listing reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedObject {
+    /// Full object name.
+    pub name: String,
+    /// Size of the stored object in bytes.
+    pub size: usize,
+    /// Revision of the stored object.
+    pub revision: NamedRevision,
+}
+
+/// A named listing reply, which faults can make incomplete or stale.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedPage {
+    /// Objects in the reply in delivered order.
+    pub objects: Vec<NamedObject>,
+    /// Exclusive starting bound for the next request, when supplied.
+    pub next_cursor: Option<String>,
+}
+
 /// An opaque handle to a captured state of the simulated store in one [`Sim`] world.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct StoreSnapshot {
@@ -518,6 +552,8 @@ pub enum NamedCreate {
     Unchanged(NamedRevision),
 }
 
+type PageRequest = (String, usize, Option<String>);
+
 /// The simulated persistent state. `BTreeMap` throughout: iteration
 /// order is part of what a replay reproduces.
 #[derive(Debug, Default)]
@@ -538,6 +574,10 @@ struct State {
     named: BTreeMap<String, (Vec<u8>, NamedRevision)>,
     /// Prior `(bytes, revision)` entries per named object, oldest first, for stale reads.
     named_history: BTreeMap<String, Vec<(Vec<u8>, NamedRevision)>>,
+    /// Distinct consecutive live pages per request, surviving rollback and excluding oracle reads.
+    page_history: BTreeMap<PageRequest, Vec<Arc<NamedPage>>>,
+    /// Latest page for each (prefix, limit, outgoing continuation).
+    page_predecessors: BTreeMap<PageRequest, Arc<NamedPage>>,
     /// The last revision assigned across all names in this world.
     named_revision: u64,
     /// The local object store every node reads from.
@@ -553,6 +593,56 @@ struct State {
 }
 
 impl State {
+    /// Read the current page with at most one lookahead inside the live prefix range.
+    fn list_prefix_page(&self, prefix: &str, max_keys: usize, after: Option<&str>) -> NamedPage {
+        let start = match after {
+            Some(key) if key >= prefix => Excluded(key),
+            _ => Included(prefix),
+        };
+        let mut matches = self
+            .named
+            .range::<str, _>((start, Unbounded))
+            .take_while(|(name, _)| name.starts_with(prefix));
+        let objects: Vec<_> = matches
+            .by_ref()
+            .take(max_keys)
+            .map(|(name, (bytes, revision))| NamedObject {
+                name: name.clone(),
+                size: bytes.len(),
+                revision: *revision,
+            })
+            .collect();
+        let next_cursor = if matches.next().is_some() {
+            objects.last().map(|object| object.name.clone())
+        } else {
+            None
+        };
+        NamedPage {
+            objects,
+            next_cursor,
+        }
+    }
+
+    /// Record an executed page for both stale and resumed requests.
+    fn observe_page(&mut self, request: &PageRequest, page: NamedPage) -> Arc<NamedPage> {
+        let versions = self.page_history.entry(request.clone()).or_default();
+        let recorded = if let Some(old) = versions.last().filter(|old| old.as_ref() == &page) {
+            Arc::clone(old)
+        } else {
+            let recorded = Arc::new(page);
+            versions.push(Arc::clone(&recorded));
+            recorded
+        };
+        if let Some(cursor) = &recorded.next_cursor {
+            let (prefix, max_keys, _) = request;
+            self.page_predecessors.insert(
+                (prefix.clone(), *max_keys, Some(cursor.clone())),
+                Arc::clone(&recorded),
+            );
+        }
+        recorded
+    }
+
     /// Create at an empty name or return the current revision for equal bytes.
     fn create_named(&mut self, name: String, bytes: Vec<u8>) -> Applied<NamedCreate> {
         match self.named.entry(name) {
@@ -1555,15 +1645,55 @@ fn damage_required_bytes(
     _: &State,
     effect: StoreFault,
     result: &mut Result<Vec<u8>, RootStoreError>,
-) -> Option<AnswerDamage> {
+) -> Option<Outcome> {
     let Ok(bytes) = result else {
         return None;
     };
     if effect == StoreFault::MissingAnswer {
         *result = Err(RootStoreError::NotFound);
-        return Some(AnswerDamage::Missing);
+        return Some(Outcome::Damaged(AnswerDamage::Missing));
     }
-    damage_bytes(bytes, effect)
+    damage_bytes(bytes, effect).map(Outcome::Damaged)
+}
+
+/// Damage a copy of the current page using the undamaged pages seen by the store.
+fn damage_named_page(
+    state: &State,
+    request: &PageRequest,
+    effect: StoreFault,
+    result: &mut Result<Arc<NamedPage>, RootStoreError>,
+) -> Option<Outcome> {
+    let page = result.as_mut().ok()?;
+    let damage = match effect {
+        StoreFault::PartialAnswer { len } if len < page.objects.len() => {
+            let page = Arc::make_mut(page);
+            page.objects.truncate(len);
+            page.next_cursor = None;
+            AnswerDamage::Partial { len }
+        }
+        StoreFault::MissingAnswer if !page.objects.is_empty() => {
+            Arc::make_mut(page).objects.remove(0);
+            AnswerDamage::Missing
+        }
+        StoreFault::StaleAnswer { versions_back } => {
+            let back = usize::try_from(versions_back).ok()?;
+            let old = state.page_history.get(request)?.iter().rev().nth(back)?;
+            if old == page {
+                return None;
+            }
+            *page = Arc::clone(old);
+            AnswerDamage::Stale { versions_back }
+        }
+        StoreFault::RepeatPage => {
+            *page = Arc::clone(state.page_predecessors.get(request)?);
+            AnswerDamage::RepeatedPage
+        }
+        _ => return None,
+    };
+    Some(Outcome::NamedPage {
+        page: Arc::clone(page),
+        damage: Some(damage),
+    })
 }
 
 impl SimStore {
@@ -1643,7 +1773,7 @@ impl SimStore {
     async fn execute_read<T: Send, F>(
         &self,
         kind: StoreOp,
-        damage: impl FnOnce(&State, StoreFault, &mut Result<T, RootStoreError>) -> Option<AnswerDamage>,
+        damage: impl FnOnce(&State, StoreFault, &mut Result<T, RootStoreError>) -> Option<Outcome>,
         prepare: impl FnOnce() -> Result<(Op, F), RootStoreError>,
     ) -> Result<T, RootStoreError>
     where
@@ -1686,7 +1816,7 @@ impl SimStore {
         kind: StoreOp,
         prepare: impl FnOnce() -> Result<(Op, F), RootStoreError>,
         plant_collision: impl FnOnce(&Op) -> bool,
-        damage: impl FnOnce(&State, StoreFault, &mut Result<T, RootStoreError>) -> Option<AnswerDamage>,
+        damage: impl FnOnce(&State, StoreFault, &mut Result<T, RootStoreError>) -> Option<Outcome>,
     ) -> Result<T, RootStoreError>
     where
         F: FnOnce(&mut State) -> Applied<T> + Clone + Send + 'static,
@@ -1775,7 +1905,7 @@ impl SimStore {
         let outcome = if polls != 0 || repeat_answer {
             Outcome::NoAnswer
         } else {
-            answer
+            answer.clone()
         };
         let index = self.record_store(op, durable, outcome);
         if let Some((op, release_after, apply)) = repeat {
@@ -1783,10 +1913,9 @@ impl SimStore {
         }
         if repeat_answer {
             let mut trace = lock(&self.world.trace);
+            trace.record_answer(index, answer.clone());
             trace.record_answer(index, answer);
-            trace.record_answer(index, answer);
-        }
-        if polls != 0 {
+        } else if polls != 0 {
             self.delay_answer(index, answer, polls, arm_probe).await?;
         }
         result
@@ -1797,7 +1926,7 @@ impl SimStore {
         &self,
         effect: Option<StoreFault>,
         apply: impl FnOnce(&mut State) -> (Result<T, RootStoreError>, Outcome, StoreEffect),
-        damage: impl FnOnce(&State, StoreFault, &mut Result<T, RootStoreError>) -> Option<AnswerDamage>,
+        damage: impl FnOnce(&State, StoreFault, &mut Result<T, RootStoreError>) -> Option<Outcome>,
     ) -> (Result<T, RootStoreError>, Outcome, StoreEffect, bool) {
         let (result, answer, durable, damaged) = {
             let mut state = self.state();
@@ -1807,7 +1936,7 @@ impl SimStore {
             (result, answer, durable, damaged)
         };
         if let Some(damaged) = damaged {
-            (result, Outcome::Damaged(damaged), durable, true)
+            (result, damaged, durable, true)
         } else if effect == Some(StoreFault::LoseAnswer) && result.is_ok() {
             (
                 Err(injected()),
@@ -1845,7 +1974,7 @@ impl SimStore {
                     return None;
                 };
                 let (bytes, _) = slot.as_mut()?;
-                match effect {
+                let damage = match effect {
                     StoreFault::MissingAnswer => {
                         *slot = None;
                         Some(AnswerDamage::Missing)
@@ -1859,7 +1988,8 @@ impl SimStore {
                         Some(AnswerDamage::Stale { versions_back })
                     }
                     other => damage_bytes(bytes, other),
-                }
+                };
+                damage.map(Outcome::Damaged)
             };
         self.execute_read(StoreOp::GetNamed, damage, || {
             let op = Op::GetNamed {
@@ -1877,6 +2007,57 @@ impl SimStore {
             }))
         })
         .await
+    }
+
+    /// List named objects in ascending byte order below a literal prefix.
+    ///
+    /// Pass the previous page's cursor as `after` to resume strictly after that
+    /// name, even if it has since disappeared. A zero limit yields an empty
+    /// terminal page. Reply faults can change the delivered page.
+    ///
+    /// Page history has no eviction because the trace keeps full delivered answers and dropping a page could silently disable a fault.
+    ///
+    /// # Errors
+    /// Returns an error when the fault schedule prevents a successful answer.
+    ///
+    /// # Cancellation safety
+    /// The first poll claims the fault occurrence. Admission can release held requests.
+    pub async fn list_prefix_page(
+        &self,
+        prefix: &str,
+        max_keys: usize,
+        after: Option<&str>,
+    ) -> Result<NamedPage, RootStoreError> {
+        let request = (prefix.to_owned(), max_keys, after.map(str::to_owned));
+        self.execute_read(
+            StoreOp::ListPrefixPage,
+            |state, fault, result| damage_named_page(state, &request, fault, result),
+            || {
+                let request = request.clone();
+                let op = Op::ListPrefixPage {
+                    prefix: request.0.clone(),
+                    max_keys,
+                    after: request.2.clone(),
+                };
+                let observe = self.node != Sim::ORACLE_NODE;
+                Ok((op, move |state: &mut State| {
+                    let (prefix, max_keys, after) = &request;
+                    let page = state.list_prefix_page(prefix, *max_keys, after.as_deref());
+                    let page = if observe {
+                        state.observe_page(&request, page)
+                    } else {
+                        Arc::new(page)
+                    };
+                    Ok((
+                        Arc::clone(&page),
+                        Outcome::NamedPage { page, damage: None },
+                        StoreEffect::Read,
+                    ))
+                }))
+            },
+        )
+        .await
+        .map(Arc::unwrap_or_clone)
     }
 
     /// Create an object at an empty name or return the current revision for equal bytes.
@@ -1933,7 +2114,7 @@ impl SimStore {
         self.execute(StoreOp::ReplaceNamed, || {
             let op = Op::ReplaceNamed {
                 name: Address::of(name.as_bytes()),
-                revision: expected.0,
+                revision: expected.number(),
                 addr: Address::of(&bytes),
             };
             let name = name.to_owned();

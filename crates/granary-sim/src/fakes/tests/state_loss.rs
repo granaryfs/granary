@@ -284,7 +284,7 @@ fn state_loss_does_not_move_the_release_of_a_queued_request() {
         let [entry] = released[..] else {
             panic!("one release, got {released:?}");
         };
-        assert_eq!((entry.node, entry.outcome), (0, Outcome::NoAnswer));
+        assert_eq!((entry.node, &entry.outcome), (0, &Outcome::NoAnswer));
         assert_eq!(entry.effect, Some(StoreEffect::Rewritten));
         assert!(matches!(entry.op, Op::WriteHint { seq: 3, .. }));
         // The release names the call that left the request waiting.
@@ -376,7 +376,7 @@ fn rollback_entries(sim: &Sim) -> Vec<(RollbackDomain, Outcome)> {
         .entries()
         .iter()
         .filter_map(|entry| match entry.op {
-            Op::RollbackStore { domain, .. } => Some((domain, entry.outcome)),
+            Op::RollbackStore { domain, .. } => Some((domain, entry.outcome.clone())),
             _ => None,
         })
         .collect()
@@ -718,7 +718,7 @@ fn planned_crash_refuses_local_writes() {
     for (entry, area, byte, outcome) in [
         (stored_memory, LocalArea::Memory, 1, Outcome::Ok),
         (stored_cache, LocalArea::Cache, 3, Outcome::Ok),
-        (refused_memory, LocalArea::Memory, 2, refused),
+        (refused_memory, LocalArea::Memory, 2, refused.clone()),
         (refused_cache, LocalArea::Cache, 2, refused),
     ] {
         assert_eq!(
@@ -1390,6 +1390,29 @@ fn crashed_node_leaves_later_state_faults_unfired() {
         sim.oracle().node_snapshot(0).cache,
         BTreeMap::from([("c".to_owned(), b"keep".to_vec())])
     );
+}
+
+/// A named listing can end its process like any other request, without touching the store.
+#[test]
+fn named_page_process_death_ends_the_node() {
+    let sim = Sim::new();
+    let writer = sim.node(1, Faults::none());
+    create_named_ok(&writer, NAMED, b"v1");
+    let node0 = sim.node(
+        0,
+        faults_on(&[(StoreOp::ListPrefixPage, 0, StoreFault::ProcessDeath)]),
+    );
+    assert!(node0.put_memory("k", b"v".to_vec()));
+
+    assert_eq!(
+        block_on(node0.list_prefix_page("", 1, None)),
+        Err(injected())
+    );
+    assert_eq!(block_on(node0.get_named(NAMED)), Err(injected()));
+    assert!(node0.unfired_faults().is_empty());
+    assert!(sim.oracle().node_snapshot(0).memory.is_empty());
+    let page = pends_once(sim.oracle().list_prefix_page("", 1, None)).unwrap();
+    assert_eq!(page.objects[0].name, NAMED);
 }
 
 /// A named object created again after a control rollback receives a fresh
