@@ -202,3 +202,23 @@ fn parse_hex_reports_width_then_the_first_bad_byte() {
         assert_eq!(error.to_string(), message);
     }
 }
+
+#[test]
+fn parse_hex_into_leaves_partial_output_with_the_caller() {
+    let mut destination = [0xff; 2];
+    assert_eq!(
+        parse_hex_into("12xy", &mut destination),
+        Err(ParseHexError::InvalidDigit { byte: b'x' })
+    );
+    assert_eq!(destination, [0x12, 0xff]);
+    assert_eq!(
+        parse_hex_into("123", &mut destination),
+        Err(ParseHexError::WrongLength {
+            expected: 4,
+            len: 3
+        })
+    );
+    assert_eq!(destination, [0x12, 0xff]);
+    parse_hex_into("abcd", &mut destination).unwrap();
+    assert_eq!(destination, [0xab, 0xcd]);
+}

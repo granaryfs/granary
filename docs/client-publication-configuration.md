@@ -121,6 +121,45 @@ that cannot install it safely without replacing an existing file.
 In the latter case, create the key on a local file system and copy the seed
 to the chosen path with mode 0600, or choose another path.
 
+### Versioned signing key files
+
+These files are available to library callers. No `gran` command uses them yet.
+The private file starts with `granaryfs-signing-key-v1` and a line feed.
+In order, the remaining lines are `suite=<exact name>`, `algorithm=<exact
+name>`, `seed=<64 lowercase hex digits>`, and, for `mldsa87-p384` only,
+`p384-scalar=<96 lowercase hex digits>`. The scalar is big-endian.
+The exact suite and algorithm pair is either `mldsa87` with `mldsa87` or
+`mldsa87-p384` with `mldsa87-p384`. Both key components of a hybrid
+key are generated independently.
+
+The last line is `checksum=<64 lowercase hex digits>`, the SHA-256 of
+every preceding byte including the final line feed before `checksum=`.
+Every private line ends with a line feed and the file ends there. The
+adjacent `.pub` file contains only the canonical signing key fingerprint
+(`<algorithm>:<64 lowercase hex digits>`), without a line feed. The limits
+are 320 bytes for the private file and 77 bytes for the public file.
+The checksum detects file damage. A replacement pair with a valid checksum
+and a matching fingerprint passes local validation. To establish trust,
+compare the loaded fingerprint with an independently trusted expected
+fingerprint.
+
+Creation installs and syncs the private file first, with mode 0600
+or stricter under the umask. If the process is killed during private staging
+before installation, a `.gran-*.tmp` file (or `_gran-*.tmp` for a name
+starting with a dot) can remain with that private mode and contain key
+material. After private installation, creation installs and syncs the
+public file with mode 0666 less the umask. An umask of 000 allows writes
+by any local user who can reach the file. An umask of 002 allows writes
+by its group. Such a write can make loading refuse the pair.
+An occupied path refuses creation.
+Loading checks private-file custody and requires a public
+fingerprint that matches the key derived from the private file. A missing
+public file leaves the pair unusable. Keep both files together and keep
+any incomplete pair for inspection. Use another path for fresh creation.
+If both files were installed under an umask that stripped owner read
+permission, restore mode 0600 on the private file and 0644 on the public
+file before loading again.
+
 ## Using publisher keys during rotation
 
 On the authority route, `gran publish` and `gran recover` trust only the

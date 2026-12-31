@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
-// @file-disposition-lines: 2986
+// @file-disposition-lines: 2982
 // @file-disposition: SPLIT — cache.rs owns the writer and reader state machines.
 // Its children handle paths, free space, writes, markers, anchors, the saved
 // minimums and index loading. This file is under the 3,000-line trigger.
@@ -1819,13 +1819,9 @@ impl std::fmt::Debug for Cache {
     }
 }
 
-/// Checks whether a directory entry is present without following its final component.
+/// Checks for an entry and attaches the cache operation to any stat failure.
 fn entry_present(path: &Path, context: &'static str) -> Result<bool, CacheError> {
-    match fs::symlink_metadata(path) {
-        Ok(_) => Ok(true),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(io_err(context)(e)),
-    }
+    fsguard::entry_present(path).map_err(io_err(context))
 }
 
 /// Prepares the cache folder and loads the writer index, under the exclusive lock.

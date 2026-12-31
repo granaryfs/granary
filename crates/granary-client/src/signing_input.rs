@@ -6,6 +6,7 @@
 use crate::{FileIdentity, open_private_key, open_regular_read, refuse_granting_acl_at_path};
 use granary_store::crypto::{SEED_LEN, SigningKey};
 use std::fs::File;
+use std::io;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 
@@ -24,6 +25,15 @@ impl SigningSeedPaths {
     #[must_use]
     pub fn public(&self) -> &Path {
         &self.public
+    }
+    /// Returns the effective uid used to check the paths' ancestors.
+    pub(crate) fn euid(&self) -> u32 {
+        self.euid
+    }
+    /// Substitutes the uid for descriptor checks after the real ancestor walk.
+    #[cfg(test)]
+    pub(crate) fn set_euid_for_test(&mut self, euid: u32) {
+        self.euid = euid;
     }
     /// Load through checked descriptors without repeating the ancestor walk.
     /// This runs no durability barrier. A caller signing with the loaded key
@@ -213,24 +223,35 @@ pub fn signing_seed_paths(path: &Path, euid: u32) -> Result<SigningSeedPaths, St
     Ok(SigningSeedPaths { seed, public, euid })
 }
 
+/// Opens the Ed25519 sidecar without following symlinks and names it on failure.
+fn open_public_key_sidecar(path: &Path) -> io::Result<File> {
+    open_regular_read(path).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            return error;
+        }
+        let reason = if error.raw_os_error() == Some(libc::ELOOP) {
+            format!(
+                "{} is a symlink; the public key sidecar is refused rather than followed",
+                path.display()
+            )
+        } else {
+            format!(
+                "{}: {error} (the public key beside the seed)",
+                path.display()
+            )
+        };
+        io::Error::new(error.kind(), reason)
+    })
+}
+
+/// Reads the optional raw Ed25519 public key from a guarded sidecar.
 fn read_public_key_sidecar(path: &Path) -> Result<Option<[u8; 32]>, String> {
     use std::io::Read as _;
 
-    let pub_file = match open_regular_read(path) {
+    let pub_file = match open_public_key_sidecar(path) {
         Ok(file) => file,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
-            return Err(format!(
-                "{} is a symlink; the public key sidecar is refused rather than followed",
-                path.display()
-            ));
-        }
-        Err(e) => {
-            return Err(format!(
-                "{}: {e} (the public key beside the seed)",
-                path.display()
-            ));
-        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.to_string()),
     };
     let mut pub_bytes = Vec::new();
     pub_file
@@ -266,7 +287,7 @@ fn load_key_from_paths(
 ) -> Result<LoadedSigningKey, String> {
     use std::io::Read as _;
 
-    let seed_file = open_private_key(&paths.seed, paths.euid, "seed")?;
+    let seed_file = open_private_key(&paths.seed, paths.euid(), "seed")?;
     before_use(&seed_file)?;
     let seed_identity = FileIdentity::from_file(&seed_file)
         .map_err(|e| format!("{}: {e}", paths.seed.display()))?;

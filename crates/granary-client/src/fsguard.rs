@@ -73,6 +73,16 @@ pub(crate) fn file_identity(file: &File) -> io::Result<(u64, u64)> {
     Ok((meta.dev(), meta.ino()))
 }
 
+/// Checks whether an entry is present without following a final symlink on a
+/// path without a trailing slash. Only `NotFound` means absence.
+pub(crate) fn entry_present(path: &Path) -> io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 fn check_owner(uid: u32, owner: u32) -> io::Result<()> {
     if uid == owner {
         Ok(())

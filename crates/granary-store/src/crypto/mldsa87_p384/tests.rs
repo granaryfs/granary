@@ -392,6 +392,18 @@ fn accepts_p384_signature_at_the_half_order() {
     );
 }
 
+/// Returns the canonical hexadecimal form of the P-384 group order.
+pub(in crate::crypto) fn p384_order_hex() -> String {
+    granary_core::encoding::hex(&p384::ORDER)
+}
+
+/// Replaces a valid hybrid signature's low S with the corresponding high S.
+pub(in crate::crypto) fn with_high_s(signature: &[u8; SIG_LEN]) -> Vec<u8> {
+    let (prefix, s) = signature.split_at(signature.len() - p384::SCALAR_LEN);
+    let high_s = p384::subtract_from_order(s.try_into().unwrap());
+    [prefix, &high_s].concat()
+}
+
 #[test]
 fn refuses_out_of_range_scalars_and_high_s() {
     let (key, message, signature) = signed_message();
@@ -417,17 +429,11 @@ fn refuses_out_of_range_scalars_and_high_s() {
         true,
         false,
     );
-    let high_s = p384::subtract_from_order(s.try_into().unwrap());
-    let high = [r, &high_s].concat();
-    parsed.verify_sig(&message, &high).unwrap();
-    assert_half_checks(
-        pin,
-        key.public_key(),
-        &message,
-        &[ml, &high].concat(),
-        true,
-        false,
-    );
+    let high = with_high_s(&signature);
+    parsed
+        .verify_sig(&message, &high[mldsa87::SIG_LEN..])
+        .unwrap();
+    assert_half_checks(pin, key.public_key(), &message, &high, true, false);
 }
 
 #[test]
