@@ -8,7 +8,7 @@
 
 use libfuzzer_sys::fuzz_target;
 
-// Exercise the bounded writer TOML decoder used by the card loader.
+// Exercise the bounded writer settings and signing key file decoders.
 fuzz_target!(|data: &[u8]| {
     granary_client::fuzz_probe::writer_settings_decode_probe(data);
 });

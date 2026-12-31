@@ -350,3 +350,25 @@ fn adversarial_shapes_never_panic() {
         granary_client::fuzz_probe::anchor_decode_probe(case);
     }
 }
+
+/// Pins the signing key corpus outcomes independently of the parser.
+#[test]
+fn signing_key_corpus_accepts_only_canonical_inputs() {
+    let corpus = corpus_root().join("writer_settings_decode");
+    for (file, accepted) in [
+        ("signing-key-standard", true),
+        ("signing-key-hybrid", true),
+        ("signing-key-public", true),
+        ("signing-key-bad-checksum", false),
+        ("signing-key-legacy", false),
+        ("signing-key-truncated", false),
+        ("signing-key-public-trailing", false),
+    ] {
+        let bytes = std::fs::read(corpus.join(file)).unwrap();
+        assert_eq!(
+            granary_store::crypto::signing_key_file::decode_probe(&bytes),
+            accepted,
+            "{file}"
+        );
+    }
+}

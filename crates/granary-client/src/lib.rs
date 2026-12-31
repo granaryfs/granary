@@ -73,6 +73,8 @@ pub mod test_child;
 
 pub(crate) mod intent_transport;
 pub use intent_transport::{IntentReply, IntentTransportError};
+mod signing_key_files;
+pub use signing_key_files::{LoadedSigner, create_signing_key, load_signing_key};
 mod signing_input;
 pub use signing_input::{
     LoadedSigningKey, SigningSeedPaths, load_existing_signing_key,

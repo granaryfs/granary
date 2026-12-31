@@ -38,6 +38,44 @@ pub enum SignatureAlgorithm {
     Rfc10073Mldsa87P384 = 0x06,
 }
 
+/// Registered signing suites. Discriminants are suite wire IDs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum SignatureSuite {
+    /// Pure ML-DSA-87.
+    Mldsa87 = 0x01,
+    /// ML-DSA-87 combined with ECDSA P-384.
+    Mldsa87P384 = 0x02,
+}
+
+impl SignatureSuite {
+    /// The exact stored name of this suite.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Mldsa87 => "mldsa87",
+            Self::Mldsa87P384 => "mldsa87-p384",
+        }
+    }
+
+    /// Resolves an exact stored suite name.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        [Self::Mldsa87, Self::Mldsa87P384]
+            .into_iter()
+            .find(|suite| suite.name() == name)
+    }
+
+    /// The everyday signing algorithm for this suite.
+    #[must_use]
+    pub const fn algorithm(self) -> SignatureAlgorithm {
+        match self {
+            Self::Mldsa87 => SignatureAlgorithm::Mldsa87,
+            Self::Mldsa87P384 => SignatureAlgorithm::Mldsa87P384,
+        }
+    }
+}
+
 /// Signing mode associated with a registered algorithm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignatureMode {

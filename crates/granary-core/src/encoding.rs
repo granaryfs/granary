@@ -361,18 +361,28 @@ const fn lower_hex_val(b: u8) -> Result<u8, ParseHexError> {
 /// # Errors
 /// Checks the byte length before reporting the first invalid digit.
 pub fn parse_hex<const N: usize>(text: &str) -> Result<[u8; N], ParseHexError> {
+    let mut out = [0; N];
+    parse_hex_into(text, &mut out)?;
+    Ok(out)
+}
+
+/// Decodes unprefixed lowercase hexadecimal into caller-owned storage.
+///
+/// # Errors
+/// Checks the byte length before reporting the first invalid digit. An
+/// invalid digit may leave a decoded prefix in the destination.
+pub fn parse_hex_into(text: &str, out: &mut [u8]) -> Result<(), ParseHexError> {
     let (pairs, remainder) = text.as_bytes().as_chunks::<2>();
-    if pairs.len() != N || !remainder.is_empty() {
+    if pairs.len() != out.len() || !remainder.is_empty() {
         return Err(ParseHexError::WrongLength {
-            expected: N.saturating_mul(2),
+            expected: out.len().saturating_mul(2),
             len: text.len(),
         });
     }
-    let mut out = [0; N];
     for (slot, &[hi, lo]) in out.iter_mut().zip(pairs) {
         *slot = (lower_hex_val(hi)? << 4) | lower_hex_val(lo)?;
     }
-    Ok(out)
+    Ok(())
 }
 
 #[cfg(test)]

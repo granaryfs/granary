@@ -203,3 +203,36 @@ fn fingerprint_from_parts_refuses_ed25519_and_reserved_algorithms() {
         );
     }
 }
+
+#[test]
+fn signing_suites_have_exact_names_ids_and_algorithms() {
+    for (suite, tag, name, algorithm) in [
+        (
+            SignatureSuite::Mldsa87,
+            1,
+            "mldsa87",
+            SignatureAlgorithm::Mldsa87,
+        ),
+        (
+            SignatureSuite::Mldsa87P384,
+            2,
+            "mldsa87-p384",
+            SignatureAlgorithm::Mldsa87P384,
+        ),
+    ] {
+        assert_eq!(suite as u8, tag);
+        assert_eq!(suite.algorithm(), algorithm);
+        assert_eq!(suite.name(), name);
+        assert_eq!(SignatureSuite::from_name(name), Some(suite));
+    }
+    for name in [
+        "standard",
+        "hybrid",
+        "MLDSA87",
+        "mldsa87 ",
+        "ed25519",
+        "slh-dsa-sha2-256s",
+    ] {
+        assert_eq!(SignatureSuite::from_name(name), None);
+    }
+}

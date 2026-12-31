@@ -270,6 +270,8 @@ fn assert_settings_redacted(error: &granary_net::settings::SettingsError, marker
 }
 
 /// Parse arbitrary writer TOML bytes through the same parser as the card loader.
+/// The same input also exercises the versioned signing key and fingerprint parsers.
 pub fn writer_settings_decode_probe(data: &[u8]) {
     let _ = crate::writer_settings::WriterSettings::parse(data, "writer.toml");
+    let _ = granary_store::crypto::signing_key_file::decode_probe(data);
 }

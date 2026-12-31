@@ -248,3 +248,6 @@ pub use root_check::{HeadError, TrustedKeys, TrustedKeysError, check_head, check
 
 #[cfg(test)]
 mod tests;
+
+pub mod signer;
+pub mod signing_key_file;

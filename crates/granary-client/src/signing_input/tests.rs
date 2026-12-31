@@ -5,6 +5,44 @@ use super::*;
 use crate::{fsguard::create_regular_exclusive, open_directory, overlay_test_support::Paths};
 use std::{io::Write as _, os::unix::fs::MetadataExt as _};
 
+#[test]
+fn ed25519_sidecar_open_errors_keep_their_wording() {
+    use crate::fsguard::testutil::{create_dir, remove_file, set_mode, symlink, write};
+
+    let fixture = Paths::new();
+    let public = public_key_path(&fixture.seed);
+    let path = public.display();
+    symlink(&fixture.seed, &public);
+    let error = read_public_key_sidecar(&public).unwrap_err();
+    assert_eq!(
+        error,
+        format!("{path} is a symlink; the public key sidecar is refused rather than followed")
+    );
+
+    remove_file(&public);
+    create_dir(&public);
+    let error = read_public_key_sidecar(&public).unwrap_err();
+    assert_eq!(
+        error,
+        format!("{path}: {path} is not a regular file (the public key beside the seed)")
+    );
+
+    if nix::unistd::geteuid().as_raw() != 0 {
+        let denied = public.with_extension("denied");
+        write(&denied, b"");
+        set_mode(&denied, 0);
+        let cause = io::Error::from_raw_os_error(libc::EACCES);
+        let error = read_public_key_sidecar(&denied).unwrap_err();
+        assert_eq!(
+            error,
+            format!(
+                "{}: {cause} (the public key beside the seed)",
+                denied.display()
+            )
+        );
+    }
+}
+
 /// A failed open and either failed sync must identify the operation that stopped publication.
 #[test]
 fn publish_syncs_seed_then_parent_and_refuses_either_failure() {
