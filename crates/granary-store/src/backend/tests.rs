@@ -412,14 +412,14 @@ fn listed_root_seq_accepts_only_a_canonical_name_one_level_below_the_prefix() {
 
 /// In-memory scripted paginated list backend that records every request.
 #[derive(Debug)]
-struct ScriptedListStore {
-    calls: Mutex<Vec<(Option<String>, PaginatedListOptions)>>,
+pub(super) struct ScriptedListStore {
+    pub(super) calls: Mutex<Vec<(Option<String>, PaginatedListOptions)>>,
     responses: Mutex<VecDeque<object_store::Result<PaginatedListResult>>>,
 }
 
 impl ScriptedListStore {
     /// Creates a store that answers `list_paginated` calls from `responses` in FIFO order.
-    fn new(responses: Vec<object_store::Result<PaginatedListResult>>) -> Self {
+    pub(super) fn new(responses: Vec<object_store::Result<PaginatedListResult>>) -> Self {
         Self {
             calls: Mutex::new(Vec::new()),
             responses: Mutex::new(responses.into()),
@@ -427,7 +427,7 @@ impl ScriptedListStore {
     }
 
     /// Returns the number of `list_paginated` calls made so far.
-    fn call_count(&self) -> usize {
+    pub(super) fn call_count(&self) -> usize {
         self.calls.lock().unwrap().len()
     }
 }
@@ -477,7 +477,7 @@ fn meta(location: impl Into<StorePath>) -> ObjectMeta {
 }
 
 /// Builds a [`PaginatedListResult`] from object keys, common prefixes, and an optional token.
-fn page(keys: &[&str], common: &[&str], token: Option<&str>) -> PaginatedListResult {
+pub(super) fn page(keys: &[&str], common: &[&str], token: Option<&str>) -> PaginatedListResult {
     PaginatedListResult {
         result: ListResult {
             common_prefixes: common.iter().map(|p| StorePath::from(*p)).collect(),
@@ -875,7 +875,7 @@ impl HttpService for XmlListService {
 }
 
 /// Renders one raw S3 `<ListBucketResult>` XML document without normalizing keys.
-fn s3_list_xml(
+pub(super) fn s3_list_xml(
     keys: &[&str],
     common_prefixes: &[&str],
     is_truncated: bool,

@@ -21,8 +21,9 @@ use object_store::{
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
 use super::{
-    CreateClient, CreateOutcome, LIST_PAGE_MAX_KEYS, MAX_S3_KEY_BYTES, collect_bounded,
-    connection_unopened, create_once, has_empty_path_segment, http_error, put_revision,
+    CreateClient, CreateOutcome, LIST_PAGE_MAX_KEYS, ListCursor, ListPage, ListPageError,
+    MAX_S3_KEY_BYTES, PaginatedListStore, collect_bounded, connection_unopened, create_once,
+    has_empty_path_segment, http_error, list_prefix_page, put_revision,
 };
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -32,6 +33,7 @@ const MAX_NUMBERED_CHECK_TIMEOUT: Duration = Duration::from_hours(24);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(15);
 const CLEANUP_WIDTH: usize = 32;
 const READ_CAP: u64 = 128;
+const CONFIRM_CREATE: &str = "confirm create outcome";
 
 // Share the check deadline with requests only while polling the check.
 tokio::task_local! {
@@ -279,6 +281,14 @@ impl fmt::Display for ConditionError {
                 "{condition} at {path}, so check that the store enforces conditional writes and provides consistent reads"
             ),
             Self::Store {
+                operation: CONFIRM_CREATE,
+                path,
+                ..
+            } => write!(
+                f,
+                "create outcome could not be confirmed at {path}, so check scratch permissions and store availability"
+            ),
+            Self::Store {
                 operation: operation @ ("read" | "read after delete"),
                 path,
                 ..
@@ -429,7 +439,7 @@ pub struct ProbeLimits {
     pub max_read_bytes: u64,
     /// Maximum scratch keys per page.
     pub page_size: usize,
-    /// Maximum pages available for the seed and racing keys.
+    /// Maximum pages in each destination's scan. The two newest-key lookups are additional.
     pub max_pages: usize,
     /// Positive time budget for each request, at most `check_timeout`.
     pub request_timeout: Duration,
@@ -456,11 +466,16 @@ pub struct NumberedProbeTarget<'a> {
 /// Both handles returned the winning bytes and the same revision for each key.
 /// The create and read revisions agree on the fields both answers carry,
 /// with at least one field in common.
+///
+/// With [`check_numbered_listing`], each destination also returned the expected
+/// newest full path twice, the exact newest and predecessor bodies with a
+/// matching link, and the ordered list of retained keys within the page budget.
 #[derive(Debug)]
 pub struct NumberedProbeReport {
     scratch_prefixes: Vec<Path>,
     retained: BTreeSet<Path>,
     limits: ProbeLimits,
+    listed: bool,
 }
 
 impl NumberedProbeReport {
@@ -474,6 +489,13 @@ impl NumberedProbeReport {
     #[must_use]
     pub fn retained(&self) -> &BTreeSet<Path> {
         &self.retained
+    }
+
+    /// Retained keys observed in order within each destination's page budget.
+    /// Returns `None` when listing was skipped.
+    #[must_use]
+    pub fn listed_keys(&self) -> Option<&BTreeSet<Path>> {
+        self.listed.then_some(&self.retained)
     }
 
     /// Limits used for these observations.
@@ -520,6 +542,52 @@ pub async fn check_numbered_storage(
     .await
 }
 
+/// Checks numbered creates, newest-record reads and ordered listings of retained scratch keys.
+///
+/// The second handle on each destination supplies the listings and exact reads.
+/// The caller must supply handles that address the stated scratch destination.
+/// Each destination's scan has its own `max_pages` budget and two separate newest-key lookups.
+/// A page without a continuation token can be cut off. An incomplete scan
+/// establishes no absence, and a normalized key cannot prove its raw spelling.
+/// This check compares the adapter's responses with the keys created in this run.
+/// The S3 transport does not recognise a partial response to a full read.
+///
+/// # Errors
+///
+/// Returns the same failures as [`check_numbered_storage`] and refuses listing
+/// or exact-read observations that disagree with the retained scratch records.
+///
+/// # Panics
+///
+/// Requires a Tokio runtime with time enabled.
+///
+/// # Cancellation safety
+///
+/// Keep `pending` after dropping the future because a create can arrive later.
+/// Each possible effect is added before its create can be sent.
+pub async fn check_numbered_listing(
+    first: NumberedProbeTarget<'_>,
+    second: Option<NumberedProbeTarget<'_>>,
+    limits: ProbeLimits,
+    pending: &mut BTreeSet<Path>,
+) -> Result<NumberedProbeReport, ConditionError> {
+    let listings: [Option<&dyn PaginatedListStore>; 2] = [
+        Some(&first.second.0),
+        second
+            .as_ref()
+            .map(|target| &target.second.0 as &dyn PaginatedListStore),
+    ];
+    check_numbered_targets_with_listing(
+        (first.first, first.second, first.prefix),
+        second.map(|target| (target.first, target.second, target.prefix)),
+        limits,
+        pending,
+        &scratch_run_name(),
+        listings,
+    )
+    .await
+}
+
 type NumberedTarget<'a, C> = (&'a C, &'a C, &'a Path);
 
 /// Dispatches checked creates and supplies the reader on the same handle.
@@ -552,7 +620,7 @@ fn scratch_prefixes_overlap(first: &Path, second: &Path) -> bool {
     first.prefix_matches(second) || second.prefix_matches(first)
 }
 
-/// Validates all targets and budgets before checking either destination.
+/// Runs the create-only observations without a listing handle.
 async fn check_numbered_targets<C: NumberedClient>(
     first: NumberedTarget<'_, C>,
     second: Option<NumberedTarget<'_, C>>,
@@ -560,8 +628,24 @@ async fn check_numbered_targets<C: NumberedClient>(
     pending: &mut BTreeSet<Path>,
     run: &str,
 ) -> Result<NumberedProbeReport, ConditionError> {
+    check_numbered_targets_with_listing(first, second, limits, pending, run, [None; 2]).await
+}
+
+/// Validates all targets and budgets before observing either destination.
+#[expect(
+    clippy::too_many_lines,
+    reason = "keeps preflight before the shared deadline scope"
+)]
+async fn check_numbered_targets_with_listing<C: NumberedClient>(
+    first: NumberedTarget<'_, C>,
+    second: Option<NumberedTarget<'_, C>>,
+    limits: ProbeLimits,
+    pending: &mut BTreeSet<Path>,
+    run: &str,
+    listings: [Option<&dyn PaginatedListStore>; 2],
+) -> Result<NumberedProbeReport, ConditionError> {
     let key_count = u64::from(limits.rounds) + 1;
-    // Both creates use a run nonce, a sixteen-digit name and a contender suffix.
+    // Both scratch body formats add nineteen bytes to the run nonce.
     let body_len = run.len().saturating_add("/0000000000000000-a".len());
     let invalid = if limits.rounds == 0 {
         Some("rounds must be at least 1")
@@ -626,29 +710,65 @@ async fn check_numbered_targets<C: NumberedClient>(
         .scope(
             deadline,
             NUMBERED_REQUEST_TIMEOUT.scope(limits.request_timeout, async {
-                for ((target, scratch), suffixes) in targets
+                for (((target, scratch), suffixes), listing) in targets
                     .into_iter()
                     .flatten()
                     .zip(&scratch_prefixes)
                     .zip([('a', 'b'), ('c', 'd')])
+                    .zip(listings)
                 {
+                    let mut keys = BTreeSet::new();
+                    let mut newest = None;
+                    let mut predecessor = None;
                     for number in 1..=key_count {
                         tokio::task::consume_budget().await;
                         // NumberedScope::name includes a control prefix. Scratch uses the caller's prefix.
                         let name = format!("{:016x}", !number);
-                        let path = scratch.clone().join(name);
-                        check_numbered_create(
+                        let path = scratch.clone().join(name.as_str());
+                        let body_prefix = if listing.is_some() {
+                            // Two eight-digit zero-based numbers leave room for the
+                            // predecessor link within the existing body cap.
+                            let index = number - 1;
+                            let previous = index.saturating_sub(1);
+                            format!("{run}/{index:08x}/{previous:08x}")
+                        } else {
+                            format!("{run}/{name}-")
+                        };
+                        let body = check_numbered_create(
                             target,
                             &path,
-                            run,
+                            &body_prefix,
                             suffixes,
                             number != 1,
                             limits.max_read_bytes,
                             pending,
                         )
                         .await?;
-                        retained.insert(path);
+                        if listing.is_some() {
+                            predecessor = newest.replace((path.clone(), body));
+                        }
+                        keys.insert(path);
                     }
+                    if let Some(store) = listing {
+                        let (Some((tip, tip_body)), Some((previous, previous_body))) =
+                            (newest, predecessor)
+                        else {
+                            return Err(failed(
+                                "numbered listing requires two retained records",
+                                scratch,
+                            ));
+                        };
+                        verify_numbered_tip(
+                            store,
+                            target.1.reader(),
+                            scratch,
+                            [(&tip, &tip_body), (&previous, &previous_body)],
+                            limits.max_read_bytes,
+                        )
+                        .await?;
+                        check_numbered_pages(store, scratch, &keys, limits).await?;
+                    }
+                    retained.append(&mut keys);
                 }
                 if now() >= deadline {
                     return Err(timed_out("numbered scratch checks", first.2));
@@ -657,26 +777,31 @@ async fn check_numbered_targets<C: NumberedClient>(
             }),
         )
         .await?;
+    let listed = listings
+        .iter()
+        .take(scratch_prefixes.len())
+        .all(Option::is_some);
+
     Ok(NumberedProbeReport {
         scratch_prefixes,
         retained,
         limits,
+        listed,
     })
 }
 
-/// Checks one seed create or racing pair without replaying any outcome.
+/// Returns the acknowledged body after checking a seed create or racing pair without replay.
 async fn check_numbered_create<C: NumberedClient>(
     (first, second, _): NumberedTarget<'_, C>,
     path: &Path,
-    run: &str,
+    body_prefix: &str,
     (left_suffix, right_suffix): (char, char),
     race: bool,
     cap: u64,
     pending: &mut BTreeSet<Path>,
-) -> Result<(), ConditionError> {
-    let name = path.filename().unwrap_or_default();
-    let left = format!("{run}/{name}-{left_suffix}");
-    let right = format!("{run}/{name}-{right_suffix}");
+) -> Result<String, ConditionError> {
+    let left = format!("{body_prefix}{left_suffix}");
+    let right = format!("{body_prefix}{right_suffix}");
     let inserted = pending.insert(path.clone());
     let (left_answer, right_answer, overlapped) = if race {
         let (left, right, overlapped) = poll_pair(
@@ -712,8 +837,8 @@ async fn check_numbered_create<C: NumberedClient>(
         (Some(revision), None) if !race => (left, revision),
         (Some(revision), Some(None)) => (left, revision),
         (None, Some(Some(revision))) => (right, revision),
-        (Some(_), Some(Some(_))) => return Err(failed("both racing creates succeeded", path)),
-        (None, Some(None)) => return Err(failed("neither racing create won", path)),
+        (Some(_), Some(Some(_))) => return Err(failed("both creates were acknowledged", path)),
+        (None, Some(None)) => return Err(failed("both creates reported occupancy", path)),
         _ => return Err(failed("numbered seed create was refused", path)),
     };
     if race && !overlapped {
@@ -732,7 +857,112 @@ async fn check_numbered_create<C: NumberedClient>(
     {
         return Err(failed("numbered create read-back differs", path));
     }
+    Ok(body)
+}
+
+/// Lists a page within the same request and total deadlines as the creates.
+async fn list_numbered_page(
+    store: &dyn PaginatedListStore,
+    prefix: &Path,
+    page_size: usize,
+    cursor: Option<&ListCursor>,
+) -> Result<ListPage, ConditionError> {
+    request("list", prefix, RequestAttempts::Once, || async {
+        list_prefix_page(store, prefix, page_size, cursor)
+            .await
+            .map_err(|error| match error {
+                ListPageError::Store(source) => store_error("list", prefix, source),
+                ListPageError::Invalid(reason) | ListPageError::Refused(reason) => {
+                    failed(reason, prefix)
+                }
+            })
+    })
+    .await
+    .map_err(RequestError::into_error)
+}
+
+/// Checks both newest listings before reading the two known keys and verifying their link.
+async fn verify_numbered_tip(
+    store: &dyn PaginatedListStore,
+    reader: &dyn ObjectStore,
+    prefix: &Path,
+    [(tip, tip_body), (previous, previous_body)]: [(&Path, &str); 2],
+    cap: u64,
+) -> Result<(), ConditionError> {
+    for _ in 0..2 {
+        let page = list_numbered_page(store, prefix, 1, None).await?;
+        if page.objects().first().map(|meta| &meta.location) != Some(tip) {
+            return Err(failed("numbered newest listing differs", prefix));
+        }
+        if page.next_cursor().is_none() {
+            return Err(failed(
+                "numbered newest listing has no continuation",
+                prefix,
+            ));
+        }
+    }
+    let (tip_bytes, _) = read_bounded(reader, tip, cap)
+        .await?
+        .ok_or_else(|| failed("numbered newest record is missing", tip))?;
+    let (previous_bytes, _) = read_bounded(reader, previous, cap)
+        .await?
+        .ok_or_else(|| failed("numbered predecessor is missing", previous))?;
+    if tip_bytes != tip_body.as_bytes() {
+        return Err(failed("numbered newest bytes differ", tip));
+    }
+    if previous_bytes != previous_body.as_bytes() {
+        return Err(failed("numbered predecessor bytes differ", previous));
+    }
+    // Compare the link in the newest body with the number in the predecessor body.
+    let link = tip_bytes
+        .rsplit(|&byte| byte == b'/')
+        .next()
+        .and_then(|field| field.get(..8));
+    let number = previous_bytes.rsplit(|&byte| byte == b'/').nth(1);
+    if link.is_none() || link != number {
+        return Err(failed("numbered predecessor link differs", tip));
+    }
     Ok(())
+}
+
+/// Compares the ordered listing against the retained keys under one scratch prefix.
+async fn check_numbered_pages(
+    store: &dyn PaginatedListStore,
+    prefix: &Path,
+    keys: &BTreeSet<Path>,
+    limits: ProbeLimits,
+) -> Result<(), ConditionError> {
+    let mut expected = keys.iter().peekable();
+    let mut cursor = None;
+    for _ in 0..limits.max_pages {
+        let page = list_numbered_page(store, prefix, limits.page_size, cursor.as_ref()).await?;
+        let (objects, next) = page.into_parts();
+        for meta in objects {
+            if expected.next() != Some(&meta.location) {
+                return Err(failed(
+                    "numbered listing differs from retained keys",
+                    prefix,
+                ));
+            }
+        }
+        match (expected.peek(), next) {
+            (None, None) => return Ok(()),
+            (None, Some(_)) => {
+                return Err(failed(
+                    "numbered listing continues past retained keys",
+                    prefix,
+                ));
+            }
+            (Some(_), None) => {
+                return Err(failed(
+                    "numbered listing stopped before all retained keys",
+                    prefix,
+                ));
+            }
+            (Some(_), Some(next)) => cursor = Some(next),
+        }
+    }
+    Err(failed("numbered listing exceeded page limit", prefix))
 }
 
 /// Wraps one classified create in the shared request deadline.
@@ -762,13 +992,18 @@ fn numbered_create_answer(
             attempt_count: 1,
             source,
         }),
-        CreateOutcome::Conflict(source)
-        | CreateOutcome::Unknown(source)
-        | CreateOutcome::Failed(source) => Err(ConditionError::Store {
-            operation: "create",
+        CreateOutcome::Unknown(source) => Err(ConditionError::Store {
+            operation: CONFIRM_CREATE,
             path: path.clone(),
             source,
         }),
+        CreateOutcome::Conflict(source) | CreateOutcome::Failed(source) => {
+            Err(ConditionError::Store {
+                operation: "create",
+                path: path.clone(),
+                source,
+            })
+        }
     }
 }
 
