@@ -1604,6 +1604,11 @@ fn check_direct_child(prefix: &StorePath, location: &StorePath) -> Result<(), Li
     Ok(())
 }
 
+/// Checks for empty path segments, which `StorePath::join` can leave in a key.
+fn has_empty_path_segment(path: &StorePath) -> bool {
+    path.as_ref().split('/').any(str::is_empty)
+}
+
 /// Lists one bounded page of direct children below `prefix/` with no delimiter.
 ///
 /// Checks caller bounds and the cursor's prefix and `max_keys` before I/O, sends the exact
@@ -1639,8 +1644,7 @@ pub async fn list_prefix_page(
     max_keys: usize,
     cursor: Option<&ListCursor>,
 ) -> Result<ListPage, ListPageError> {
-    // `StorePath::join` can leave empty segments, which would address another folder.
-    if prefix.as_ref().split('/').any(str::is_empty) {
+    if has_empty_path_segment(prefix) {
         return Err(ListPageError::Invalid("prefix has an empty segment"));
     }
     if !(1..=LIST_PAGE_MAX_KEYS).contains(&max_keys) {
