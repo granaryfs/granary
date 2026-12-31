@@ -134,6 +134,21 @@ def read_native_library(name, rustlib, target, binary="gran"):
     raise ValueError(f"{binary} links the native library {name}, which has no notice")
 
 
+def executable_version(executable, build_output, binary, package):
+    """Return the Cargo version of the compiler artifact for the exact executable."""
+    _, artifacts = read_build_output(build_output, binary)
+    identities = [row["package_id"] for row in artifacts
+                  if row["executable"] == str(executable) and row["target"]["name"] == binary
+                  and row["target"]["kind"] == ["bin"]]
+    if len(identities) != 1:
+        raise ValueError(f"expected one compiler artifact for {executable}, found {len(identities)}")
+    match = re.fullmatch(rf"path\+file://[^#]+#(?:{re.escape(package)}@)?"
+                         r"([0-9]+\.[0-9]+\.[0-9]+(?:-[a-z0-9]+\.[0-9]+)?)", identities[0])
+    if match is None:
+        raise ValueError(f"unsupported package ID {identities[0]!r}")
+    return match[1]
+
+
 def rust_version(rustlib):
     """Return the version of the toolchain that owns a lib/rustlib directory."""
     output = subprocess.run([rustlib.parents[1] / "bin/rustc", "--version"], check=True, capture_output=True, text=True)

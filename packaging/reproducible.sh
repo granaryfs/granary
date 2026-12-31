@@ -109,6 +109,75 @@ prepare_reproducible_build() {
     export CARGO_ENCODED_RUSTFLAGS
 }
 
+# Reads the optional keep destination relative to the caller and refuses an occupied name.
+resolve_keep_directory() {
+    keep_dir=
+    selection_usage=$1
+    shift
+    case "$#:${1:-}:${2:+set}" in
+        0::) return ;;
+        2:--keep:set) ;;
+        *)
+            printf 'Usage: %s%s [--keep DIRECTORY]\n' "$0" "$selection_usage" >&2
+            exit 2
+            ;;
+    esac
+    case "$2" in
+        /*) keep_dir=$2 ;;
+        *) keep_dir="$(pwd -P)/$2" ;;
+    esac
+    while [ "$keep_dir" != / ] && [ "${keep_dir%/}" != "$keep_dir" ]; do
+        keep_dir=${keep_dir%/}
+    done
+    check_keep_directory || exit 2
+    keep_parent=${keep_dir%/*}
+    keep_parent=${keep_parent:-/}
+    if [ ! -d "$keep_parent" ] || [ ! -w "$keep_parent" ] || [ ! -x "$keep_parent" ]; then
+        printf '%s is not a writable directory. Choose another parent for --keep.\n' "$keep_parent" >&2
+        exit 1
+    fi
+}
+
+# Refuses an occupied destination, including a dangling symlink.
+check_keep_directory() {
+    if [ -e "$keep_dir" ] || [ -L "$keep_dir" ]; then
+        printf '%s already exists. Choose a new directory for --keep.\n' "$keep_dir" >&2
+        return 1
+    fi
+}
+
+# Stages the verified files beside the destination and publishes them together.
+# The argument holds the names to keep, in the order of built_files. No name
+# contains whitespace.
+keep_verified_files() {
+    keep_names="$1 "
+    keep_stage=$(mktemp -d "$keep_parent/.granary-keep.XXXXXX")
+    for file in $built_files; do
+        kept=${keep_names%%[[:space:]]*}
+        keep_names=${keep_names#*[[:space:]]}
+        { cp -- "$scratch/first/$file" "$keep_stage/$kept" && chmod 0644 "$keep_stage/$kept"; } || {
+            copy_status=$?
+            printf 'Could not stage %s. Check that the destination parent is writable and has free space.\n' "$file" >&2
+            return "$copy_status"
+        }
+    done
+    keep_names="$1 "
+    for file in $built_files; do
+        kept=${keep_names%%[[:space:]]*}
+        keep_names=${keep_names#*[[:space:]]}
+        # The second build also shows a first file that changed after the comparison.
+        cmp -s -- "$scratch/second/$file" "$keep_stage/$kept" || {
+            printf 'The copy of %s differs from the verified file. Rerun the check.\n' "$file" >&2
+            return 1
+        }
+    done
+    chmod 00755 "$keep_stage"
+    check_keep_directory
+    mv -- "$keep_stage" "$keep_dir"
+    keep_stage=
+    printf 'Kept verified files in %s\n' "$keep_dir"
+}
+
 # Removes what check_two_builds made, as its exit trap. Runs every cleanup step
 # even if one fails, and keeps the script's exit status,
 # or the first failing step's status if the script succeeded. A worktree that
@@ -116,6 +185,14 @@ prepare_reproducible_build() {
 # named, so that only this checker's worktrees are ever touched.
 remove_two_builds() {
     exit_status=$?
+    # Neither another signal nor a closed output may end the cleanup halfway.
+    trap '' HUP INT PIPE TERM
+    if [ -n "$keep_stage" ]; then
+        rm -rf -- "$keep_stage" || {
+            step_status=$?
+            if [ "$exit_status" -eq 0 ]; then exit_status=$step_status; fi
+        }
+    fi
     if [ -n "$scratch" ]; then
         worktree_left=
         for build in first second; do
@@ -123,8 +200,8 @@ remove_two_builds() {
                 git -C "$source_dir" worktree remove --force "$scratch/$build/source" || {
                     step_status=$?
                     if [ "$exit_status" -eq 0 ]; then exit_status=$step_status; fi
-                    printf 'Could not remove the worktree %s.\n' "$scratch/$build/source" >&2
                     worktree_left=yes
+                    printf 'Could not remove the worktree %s.\n' "$scratch/$build/source" >&2 || :
                 }
             fi
         done
@@ -143,33 +220,36 @@ remove_two_builds() {
 # of either build, the Cargo home and the rustup home. It does not look for any
 # other path of the build machine.
 #
-# Arguments: SOURCE_DIR, the names of the files that the build script writes,
-# the script under packaging/, and the script's arguments. The file names are
-# one argument, separated by spaces: first the package, then any file that must
-# also exist in both builds and be the same. Each build runs from its own fresh
+# Arguments: SOURCE_DIR, the build script under packaging/, and the script's
+# arguments. Each build runs from its own fresh
 # worktree with its own empty target directory, at a different path, so a
 # timestamp, file order or host path that reaches the package shows up as a
 # difference. Uncommitted changes are not part of either build.
 #
-# The caller defines two functions. extract_package FILE DIRECTORY creates the
-# directory and unpacks everything in the package there. list_package FILE
+# The caller defines built_file_names DIRECTORY LABEL to print the output names,
+# space-separated with the file to extract first, and release_names DIRECTORY
+# NAMES to print the names to keep in that order. extract_package FILE DIRECTORY
+# creates the directory and unpacks the package there. list_package FILE
 # DIRECTORY prints the metadata of the entries and unpacks the files to install
-# there. Call check_two_builds only once and last: it sets the EXIT, INT and
-# TERM traps of the calling script, and its EXIT trap removes the two builds.
+# there. Call check_two_builds only once and last: it sets the EXIT, HUP, INT,
+# PIPE and TERM traps of the calling script, and its EXIT trap removes the two
+# builds.
 check_two_builds() {
     source_dir=$1
-    built_files=$2
-    package=${built_files%% *}
-    build_script=$3
-    shift 3
+    build_script=$2
+    shift 2
 
     # Build the commit that HEAD names now, even if HEAD moves during the builds.
     commit=$(git -C "$source_dir" rev-parse --verify 'HEAD^{commit}')
 
     scratch=
+    keep_stage=
     trap remove_two_builds EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
+    trap 'exit 129' HUP
+    # A shell that dies of a closed output skips its EXIT trap.
+    trap 'exit 141' PIPE
     scratch=$(mktemp -d "${TMPDIR:-/tmp}/granary-reproducible.XXXXXX")
     # The build script and the compiler use physical paths, so use them here
     # too. This also keeps a relative TMPDIR from naming a different directory
@@ -185,6 +265,15 @@ check_two_builds() {
             TMPDIR="$scratch/$build" CARGO_TARGET_DIR="$scratch/$build/target" sh "source/packaging/$build_script" "$@"
         )
     done
+
+    built_files=$(built_file_names "$scratch/first" first)
+    second_files=$(built_file_names "$scratch/second" second)
+    package=${built_files%% *}
+    if [ "$built_files" != "$second_files" ]; then
+        printf 'Not reproducible: the two builds of %s differ (%s and %s).\n' \
+            "$commit" "$package" "${second_files%% *}" >&2
+        return 1
+    fi
 
     # Diagnose missing outputs before an extractor opens them.
     same_builds=yes
@@ -242,5 +331,9 @@ check_two_builds() {
         diff -u -- "$scratch/first/listing" "$scratch/second/listing" >&2 || :
         status=1
     fi
-    return "$status"
+    [ "$status" -eq 0 ] || return "$status"
+    if [ -n "${keep_dir:-}" ]; then
+        kept_names=$(release_names "$scratch/first" "$built_files")
+        keep_verified_files "$kept_names"
+    fi
 }

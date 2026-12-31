@@ -6,10 +6,9 @@
 set -eu
 umask 022
 
-case "$#:${1:-}" in
-    0:) selection=both ;;
-    1:client | 1:server) selection=$1 ;;
-    *) printf 'Usage: %s [client|server]\n' "$0" >&2; exit 2 ;;
+case "${1:-}" in
+    client | server) selection=$1; shift ;;
+    *) selection=both ;;
 esac
 
 caller_dir=$(pwd -P)
@@ -19,6 +18,7 @@ source_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
 resolve_nfpm_inputs "$caller_dir"
 # shellcheck source=packaging/reproducible.sh
 . "$source_dir/packaging/reproducible.sh"
+resolve_keep_directory ' [client|server]' "$@"
 resolve_build_tmpdir "$caller_dir"
 cd "$source_dir"
 . ./packaging/build-static-client.sh
@@ -35,6 +35,11 @@ fi
 if [ "$selection" != client ]; then
     packages="${packages:+$packages }granary-server.deb granary-server.rpm"
 fi
+
+# Prints the fixed output names for the selected packages.
+built_file_names() {
+    printf '%s\n' "$packages"
+}
 
 # Reads each selected package and its scripts into the build-path scan directory.
 # check_two_builds passes the first artifact, so locate its siblings beside it.
@@ -88,5 +93,47 @@ list_package() {
     done
 }
 
+# Maps each verified package's own version to its download name, in build order.
+release_names() {
+    python3 -I - "$1" "$processor" "$2" <<'PY'
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+directory = Path(sys.argv[1])
+processor = sys.argv[2]
+deb_arch = {"x86_64": "amd64", "aarch64": "arm64"}[processor]
+first = None
+for name in sys.argv[3].split():
+    product, extension = name.split(".")
+    if extension == "deb":
+        control = (directory / "data" / name / "control").read_text(encoding="utf-8")
+        fields = re.findall(r"^Version: (.*)-1$", control, flags=re.MULTILINE)
+        raw = fields[0] if len(fields) == 1 else ""
+        platform = f"linux-{deb_arch}"
+    else:
+        try:
+            raw = subprocess.check_output(["rpm", "--dbpath", directory / "data.rpmdb", "-qp",
+                                           "--qf", "%{VERSION}", directory / name], text=True)
+        except subprocess.CalledProcessError:
+            sys.exit(f"Could not read the version of {name}.")
+        if product == "granary-client-rhel7":
+            product, platform = "granary-client", "el7-x86_64"
+        else:
+            platform = f"linux-{processor}"
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:~[a-z0-9]+\.[0-9]+)?", raw):
+        sys.exit(f"{name} has unexpected version {raw!r}.")
+    version = raw.replace("~", "-")
+    if first is None:
+        first = name, version
+    other, previous = first
+    if version != previous:
+        sys.exit(f"{name} has version {version} and {other} has version {previous}.")
+    # An underscore-delimited version such as _0.1.0-alpha.1_ reads as Debian revision alpha.1.
+    print(f"{product}-{version}-{platform}.{extension}")
+PY
+}
+
 if [ "$selection" = both ]; then set --; else set -- "$selection"; fi
-check_two_builds "$source_dir" "$packages" build-packages.sh "$@"
+check_two_builds "$source_dir" build-packages.sh "$@"

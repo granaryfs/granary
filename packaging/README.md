@@ -65,6 +65,33 @@ extracted files and maintainer scripts for the known build paths. Relative
 `GRANARY_NFPM_ARCHIVE` and `GRANARY_NFPM_BINARY` paths are relative to the
 directory where you run the command.
 
+Add `--keep DIRECTORY` to keep the verified files. Choose a new directory
+under an existing parent. A relative path starts at the directory where you
+run the check. For example:
+
+```sh
+sh packaging/check-reproducible-packages.sh --keep release-packages
+sh packaging/check-reproducible-packages.sh server --keep release-server
+sh packaging/check-reproducible-client-packages.sh --keep release-client
+```
+
+The last line names the directory. It appears in one step after verification,
+with mode `0755`, and contains only the checked files, with mode `0644`.
+Without `--keep`, the checker discards both builds.
+
+| Package | x86_64 download | arm64 download |
+| --- | --- | --- |
+| Client DEB | `granary-client-VERSION-linux-amd64.deb` | `granary-client-VERSION-linux-arm64.deb` |
+| Client RPM | `granary-client-VERSION-linux-x86_64.rpm` | `granary-client-VERSION-linux-aarch64.rpm` |
+| Client RHEL 7 RPM | `granary-client-VERSION-el7-x86_64.rpm` | |
+| Server DEB | `granary-server-VERSION-linux-amd64.deb` | `granary-server-VERSION-linux-arm64.deb` |
+| Server RPM | `granary-server-VERSION-linux-x86_64.rpm` | `granary-server-VERSION-linux-aarch64.rpm` |
+
+`VERSION` uses the Cargo form, for example `0.1.0-alpha.1`. The checker reads
+each verified package's version metadata and requires all packages in the
+run to agree. The package builders still write their fixed names for local
+installation.
+
 The package-format tests need `ar`, `bsdtar`, `rpm` and `sha256sum`. Version-order tests
 report a skip when their comparison tool (`dpkg` or `rpm`) is missing.
 
@@ -79,7 +106,7 @@ systemd and FUSE require Linux.
 
 ## Build the static client archive
 
-`granary-client-x86_64-linux.tar.gz` holds a static `gran`, the two systemd units
+`granary-client-VERSION-linux-x86_64.tar.gz` holds a static `gran`, the two systemd units
 and a drop-in for systemd 219, the mount guide, the Apache-2.0 license and the
 third-party notices. The
 [mount guide](../docs/operating-a-mount.md#install-the-static-client-archive) says
@@ -99,8 +126,9 @@ From the repository root, run:
 sh packaging/build-client-archive.sh
 ```
 
-It writes the archive and `granary-client-x86_64-linux.tar.gz.sha256` in the
-directory where you ran it. CI's `lint` job runs the same script.
+It writes the archive and its `.sha256` file in the directory where you ran it.
+The top-level folder is `granary-client-VERSION-linux-x86_64`. CI's `lint` job
+runs the same script.
 Before the files appear, `check-client-archive.py` reads the archive back. It
 fails if a file is missing, extra, repeated or different from its source, if an
 entry has another order, owner, mode or time, if the packed `gran` is not a
@@ -116,6 +144,12 @@ sh packaging/check-reproducible-client-archive.sh
 It builds the committed `HEAD` twice and fails if the two archives or their
 checksum files differ, or if the archive names the directories of either build,
 the Cargo home or the rustup home.
+
+To keep the verified archive and checksum together, run:
+
+```sh
+sh packaging/check-reproducible-client-archive.sh --keep release-archive
+```
 
 `third-party-notices.py` lists the packages named in the linker command of
 `gran`. The license texts come from the sources of those packages.

@@ -2612,7 +2612,7 @@ also leaves your mounts, enabled instances, cards, drop-ins, caches and data in 
 
 ## Install the static client archive
 
-`granary-client-x86_64-linux.tar.gz` holds a static `gran` for x86_64 Linux. It
+`granary-client-VERSION-linux-x86_64.tar.gz` holds a static `gran` for x86_64 Linux. It
 needs no C library or other shared library from the system, so it also starts
 where the Debian package cannot be installed. There is no published archive
 yet. [`packaging/README.md`](../packaging/README.md#build-the-static-client-archive)
@@ -2680,17 +2680,20 @@ Use one installation method on a machine. Remove the package before installing
 the archive so that the executable and service templates come from the same
 installation.
 
-1. Check the download. **Stop here if the check does not print `OK`.**
+1. Set the version from the download name and check the download.
+   **Stop here if the check does not print `OK`.**
 
    ```sh
-   sha256sum -c granary-client-x86_64-linux.tar.gz.sha256
+   version=0.0.1
+   archive="granary-client-${version}-linux-x86_64"
+   sha256sum -c "$archive.tar.gz.sha256"
    ```
 
 2. Unpack it.
 
    ```sh
-   tar -xzf granary-client-x86_64-linux.tar.gz
-   cd granary-client-x86_64-linux
+   tar -xzf "$archive.tar.gz"
+   cd "$archive"
    ```
 
 3. Install the program and the documents, and check that the installed program

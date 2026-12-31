@@ -103,7 +103,7 @@ def package_contents(description):
         yield fields["dst"], fields
 
 
-class PackageVersionTests(unittest.TestCase):
+class PackageVersionTests(ARCHIVE["ScratchTest"]):
     def test_server_version_usage_requires_two_arguments(self):
         script = PACKAGING / "server-package-version.py"
         for arguments in ((), ("granary-server",), ("granary-server", "build-output", "extra")):
@@ -116,18 +116,18 @@ class PackageVersionTests(unittest.TestCase):
 
     def test_server_version_comes_from_the_exact_executable(self):
         main = run_path(str(PACKAGING / "server-package-version.py"))["main"]
-        row = {"executable": "/target/granary-server", "target": {"name": "granary-server", "kind": ["bin"]},
-               "package_id": "path+file:///granary/crates/granary-server#2.3.4"}
-        with mock.patch.dict(main.__globals__, read_build_output=lambda *_: (None, [row])):
-            for executable, status, printed, diagnostic in (
-                ("/target/granary-server", 0, "2.3.4\n", ""),
-                ("/other/granary-server", 1, "", "expected one compiler artifact for /other/granary-server, found 0"),
-            ):
-                with (self.subTest(executable=executable), redirect_stdout(io.StringIO()) as output,
-                      redirect_stderr(io.StringIO()) as errors):
-                    self.assertEqual(main(executable, Path("build-output")), status)
-                    self.assertEqual(output.getvalue(), printed)
-                    self.assertIn(diagnostic, errors.getvalue())
+        build = ARCHIVE["Build"](self.scratch())
+        build.server_package_id = "path+file:///granary/crates/granary-server#2.3.4"
+        build_output = build.write_output()
+        for executable, status, printed, diagnostic in (
+            (str(build.server), 0, "2.3.4\n", ""),
+            ("/other/granary-server", 1, "", "expected one compiler artifact for /other/granary-server, found 0"),
+        ):
+            with (self.subTest(executable=executable), redirect_stdout(io.StringIO()) as output,
+                  redirect_stderr(io.StringIO()) as errors):
+                self.assertEqual(main(executable, build_output), status)
+                self.assertEqual(output.getvalue(), printed)
+                self.assertIn(diagnostic, errors.getvalue())
 
     @unittest.skipUnless(shutil.which("dpkg"), "dpkg unavailable for Debian version comparisons")
     def test_dpkg_version_order(self):
@@ -831,7 +831,9 @@ class ServerPackageTests(PackageArtifactTest):
         _, output = self.build_server("aarch64", selection=(), scratch=scratch)
         for suffix in ("deb", "rpm"):
             self.check_server_package(output, suffix, "arm64", "aarch64")
-        self.assertEqual({stat.S_IMODE(path.stat().st_mode) for path in output.iterdir()}, {0o644})
+        # Reading the RPM above can leave its database directory here.
+        modes = {path.name: stat.S_IMODE(path.stat().st_mode) for path in output.iterdir() if path.name != ".rpmdb"}
+        self.assertEqual(set(modes.values()), {0o644}, modes)
 
     def test_server_forces_a_relink_without_removing_its_library(self):
         def earlier_build(build):
@@ -868,6 +870,212 @@ class ServerPackageTests(PackageArtifactTest):
                 self.assertIn("are byte-identical" if checker else "Built ", result.stdout)
                 for prefix in ("granary-reproducible", "granary-nfpm"):
                     self.assertFalse(list(temp.glob(f"{prefix}.*")))
+                if checker:
+                    self.assertEqual(list((scratch / "work").iterdir()), [])
+
+    def test_checker_keeps_selected_packages_under_release_names(self):
+        source = self.scratch()
+        self.copy_package_inputs(source)
+        ARCHIVE["DEBIAN"]["commit_all"](source)
+        write(source / "packaging/build-packages.sh", "exit 7\n")
+        client = "granary-client-1.2.3-trial.2"
+        server = "granary-server-1.2.3-trial.2"
+
+        def matching_server(build):
+            """Match the fixture versions and give the copied files a mode to correct."""
+            self.install_query_tools(build)
+            build.server_package_id = "path+file:///granary/crates/granary-server#1.2.3-trial.2"
+            write(build.scratch / "bin/cp", '#!/bin/sh\n/bin/cp "$@" || exit\n'
+                  'for last do :; done\n'
+                  'case "$last" in */.granary-keep.*/*) chmod 0755 "$last" ;; esac\n').chmod(0o755)
+            moves = shlex.quote(str(build.scratch / "moves"))
+            write(build.scratch / "bin/mv", '#!/bin/sh\n'
+                  f'case "$2" in */.granary-keep.*) echo $(ls "$2" | wc -l) "$3" >> {moves} ;; esac\n'
+                  'exec /bin/mv "$@"\n').chmod(0o755)
+
+        for processor, deb in (("x86_64", "amd64"), ("aarch64", "arm64")):
+            for selection in ("client", "server", "both"):
+                with self.subTest(processor=processor, selection=selection):
+                    options = () if selection == "both" else (selection,)
+                    script = "check-reproducible-packages.sh"
+                    if selection == "client":
+                        script, options = "check-reproducible-client-packages.sh", ()
+                    build, _, result = self.build_packages(
+                        processor, source=source, script=script, arguments=(*options, "--keep", "release files/"),
+                        prepare=matching_server, server=SERVER_PROGRAM,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    work = build.scratch / "work"
+                    release = work / "release files"
+                    self.assertEqual(result.stdout.splitlines()[-1], f"Kept verified files in {release}")
+                    self.assertEqual(list(work.iterdir()), [release])
+                    self.assertEqual(stat.S_IMODE(release.stat().st_mode), 0o755)
+                    self.assertFalse(list(build.scratch.glob("granary-reproducible.*")))
+                    names = {}
+                    if selection != "server":
+                        names.update({DEB: f"{client}-linux-{deb}.deb", RPM: f"{client}-linux-{processor}.rpm"})
+                        if processor == "x86_64":
+                            names[EL7] = f"{client}-el7-x86_64.rpm"
+                    if selection != "client":
+                        names.update({"granary-server.deb": f"{server}-linux-{deb}.deb",
+                                      "granary-server.rpm": f"{server}-linux-{processor}.rpm"})
+                    expected, _, built = self.build_packages(
+                        processor, script="build-packages.sh", arguments=() if selection == "both" else (selection,),
+                        prepare=matching_server, server=SERVER_PROGRAM,
+                    )
+                    self.assertEqual(built.returncode, 0, built.stderr)
+                    self.assertCountEqual((file.name for file in release.iterdir()), names.values())
+                    # One rename made the whole set visible.
+                    self.assertEqual((build.scratch / "moves").read_text(encoding="utf-8"), f"{len(names)} {release}\n")
+                    for fixed, kept in names.items():
+                        path = release / kept
+                        self.assertEqual(path.read_bytes(), (expected.scratch / "work" / fixed).read_bytes())
+                        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o644)
+
+    def test_checker_refuses_existing_keep_directory_before_building(self):
+        for dangling in (False, True):
+            with self.subTest(dangling=dangling):
+                scratch = self.scratch()
+                destination = scratch / "work/release files"
+                destination.parent.mkdir()
+                if dangling:
+                    destination.symlink_to("missing")
+                else:
+                    write(destination / "original", "untouched")
+                _, _, result = self.build_packages(scratch=scratch, script="check-reproducible-packages.sh",
+                                                    arguments=("--keep", "release files"))
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(len(result.stderr.splitlines()), 1)
+                self.assertEqual(result.stderr, f"{destination} already exists. Choose a new directory for --keep.\n")
+                self.assertTrue(destination.is_symlink() if dangling else (destination / "original").is_file())
+                self.assertFalse((scratch / "cargo-arguments").exists())
+
+    def test_checker_requires_a_keep_parent_directory_before_building(self):
+        for kind in ("missing", "file", "read-only", "not searchable"):
+            with self.subTest(kind=kind):
+                if kind in ("read-only", "not searchable") and os.geteuid() == 0:
+                    self.skipTest("root can use every directory")
+                scratch = self.scratch()
+                parent = scratch / "work/parent"
+                if kind == "file":
+                    write(parent, "untouched")
+                elif kind != "missing":
+                    parent.mkdir(parents=True)
+                    parent.chmod(0o555 if kind == "read-only" else 0o600)
+                _, _, result = self.build_packages(scratch=scratch, script="check-reproducible-packages.sh",
+                                                  arguments=("--keep", "parent/release"))
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertEqual(result.stderr, f"{parent} is not a writable directory. "
+                                               "Choose another parent for --keep.\n")
+                self.assertFalse((scratch / "cargo-arguments").exists())
+
+    def test_client_checker_names_itself_when_the_keep_directory_is_empty(self):
+        _, _, result = self.build_packages(script="check-reproducible-client-packages.sh", arguments=("--keep", ""))
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertRegex(result.stderr, r"^Usage: .*check-reproducible-client-packages\.sh \[--keep DIRECTORY\]\n$")
+
+    def test_checker_refuses_different_client_and_server_versions(self):
+        source = self.scratch()
+        self.copy_package_inputs(source)
+        ARCHIVE["DEBIAN"]["commit_all"](source)
+        build, _, result = self.build_packages(
+            source=source, script="check-reproducible-packages.sh", arguments=("--keep", "release"),
+            prepare=self.install_query_tools, server=SERVER_PROGRAM,
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(result.stderr, "granary-server.deb has version 2.3.4-beta.1 and "
+                                       "granary-client.deb has version 1.2.3-trial.2.\n")
+        self.assertEqual(list((build.scratch / "work").iterdir()), [])
+
+    def test_checker_reads_the_version_of_each_rpm(self):
+        any_format = '        run_nfpm "$1" "$format" "$1.$format"\n'
+        only = "        if [ \"$1.$format\" = {} ]; then GRANARY_PACKAGE_VERSION=1.2.4; fi\n"
+        for name, selection, needle, change in (
+            (RPM, "client", any_format, only.format(RPM)),
+            (EL7, "client", f"        run_nfpm granary-client rpm {EL7}\n", "        GRANARY_PACKAGE_VERSION=1.2.4\n"),
+            ("granary-server.rpm", "server", any_format, only.format("granary-server.rpm")),
+        ):
+            with self.subTest(name=name):
+                source = self.scratch()
+                self.copy_package_inputs(source)
+                builder = source / "packaging/build-packages.sh"
+                text = builder.read_text(encoding="utf-8")
+                self.assertIn(needle, text)
+                write(builder, text.replace(needle, change + needle))
+                ARCHIVE["DEBIAN"]["commit_all"](source)
+                build, _, result = self.build_packages(
+                    source=source, script="check-reproducible-packages.sh", server=SERVER_PROGRAM,
+                    arguments=(selection, "--keep", "release"), prepare=self.install_query_tools,
+                )
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertRegex(result.stderr, rf"^{re.escape(name)} has version 1\.2\.4 and "
+                                                rf"granary-{selection}\.deb has version \S+\.\n$")
+                self.assertEqual(list((build.scratch / "work").iterdir()), [])
+
+    def test_checker_refuses_a_verified_file_that_changes_before_the_copy(self):
+        source = self.scratch()
+        self.copy_package_inputs(source)
+        ARCHIVE["DEBIAN"]["commit_all"](source)
+
+        def prepare(build):
+            """Damage each verified file just before the checker copies it."""
+            self.install_query_tools(build)
+            write(build.scratch / "bin/cp", '#!/bin/sh\nfor last do :; done\n'
+                  'case "$last" in */.granary-keep.*/*) echo damaged > "$2" ;; esac\n'
+                  'exec /bin/cp "$@"\n').chmod(0o755)
+
+        build, _, result = self.build_packages(
+            source=source, script="check-reproducible-client-packages.sh", arguments=("--keep", "release"),
+            prepare=prepare,
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(result.stderr, "The copy of granary-client.deb differs from the verified file. "
+                                       "Rerun the check.\n")
+        self.assertEqual(list((build.scratch / "work").iterdir()), [])
+
+    def test_checker_refuses_an_unexpected_package_version(self):
+        source = self.scratch()
+        self.copy_package_inputs(source)
+        builder = source / "packaging/build-packages.sh"
+        builder.write_text(builder.read_text().replace("    package_formats granary-client",
+                                                       "    GRANARY_PACKAGE_VERSION=1.2.3-unexpected\n"
+                                                       "    package_formats granary-client"))
+        ARCHIVE["DEBIAN"]["commit_all"](source)
+        build, _, result = self.build_packages(
+            source=source, script="check-reproducible-client-packages.sh", arguments=("--keep", "release"),
+            prepare=self.install_query_tools,
+        )
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(result.stderr, "granary-client.deb has unexpected version '1.2.3~unexpected'.\n")
+        self.assertEqual(list((build.scratch / "work").iterdir()), [])
+
+    def test_checker_cleans_up_if_copy_fails_or_is_interrupted(self):
+        source = self.scratch()
+        self.copy_package_inputs(source)
+        ARCHIVE["DEBIAN"]["commit_all"](source)
+        for action, status in (("exit 7", 7), ('kill -TERM "$PPID"', 143),
+                               ('echo changed >> "${last%/*}/granary-client-1.2.3-trial.2-linux-amd64.deb"', 1),
+                               ('mkdir "${last%/*}/../release"', 1)):
+            with self.subTest(action=action):
+                def prepare(build):
+                    """Inject a fault after the second staged copy."""
+                    self.install_query_tools(build)
+                    write(build.scratch / "bin/cp", '#!/bin/sh\n/bin/cp "$@" || exit\n'
+                          'for last do :; done\n'
+                          'case "$last" in */.granary-keep.*/*linux-*.rpm) '
+                          f'{action} ;; esac\n').chmod(0o755)
+
+                build, _, result = self.build_packages(
+                    source=source, script="check-reproducible-client-packages.sh",
+                    arguments=("--keep", "release"), prepare=prepare,
+                )
+                self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+                expected = ["release"] if action.startswith("mkdir") else []
+                self.assertEqual([entry.name for entry in (build.scratch / "work").iterdir()], expected)
+                if expected:
+                    self.assertEqual(list((build.scratch / "work/release").iterdir()), [])
+                self.assertFalse(list(build.scratch.glob("granary-reproducible.*")))
 
     def test_checker_reads_the_server_rpm_and_its_program(self):
         """Check that the two-build verifier reports faults in the server RPM or its payload."""
@@ -910,11 +1118,12 @@ class ServerPackageTests(PackageArtifactTest):
                     link = paths / "link"
                     link.symlink_to("physical")
                     environment[path_variable] = str(link)
-                _, _, result = self.build_packages(source=source, script="check-reproducible-packages.sh",
-                                                  arguments=("server",), prepare=prepare, server=SERVER_PROGRAM,
-                                                  environment=environment)
+                build, _, result = self.build_packages(source=source, script="check-reproducible-packages.sh",
+                                                      arguments=("server", "--keep", "release"), prepare=prepare,
+                                                      server=SERVER_PROGRAM, environment=environment)
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertIn(message, result.stderr)
+                self.assertEqual(list((build.scratch / "work").iterdir()), [])
                 if path_variable:
                     self.assertIn(str(paths / "physical"), result.stderr)
                 if message == "the two builds":
