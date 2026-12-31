@@ -44,6 +44,7 @@ def application_sbom(program, name, version, target=TARGET):
     """Make a small CycloneDX fixture bound to the supplied executable bytes."""
     return {
         "bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1,
+        "serialNumber": "urn:uuid:00000000-0000-5000-8000-000000000000",
         "metadata": {"component": {
             "type": "application", "name": name, "version": version,
             "properties": [{"name": "granaryfs:target", "value": target}],

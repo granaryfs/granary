@@ -212,6 +212,11 @@ Assembly checks that the SHA-256 of `gran` in the static archive matches the
 client SBOM, which also covers the client DEB, RPM and RHEL 7 RPM. Both SBOMs
 are release downloads and appear in `SHA256SUMS`.
 
+For a GranaryFS package or static client archive, run
+`gh attestation verify FILE --repo granaryfs/granary --predicate-type https://cyclonedx.org/bom`
+with the downloaded filename. A successful check shows that this repository's
+workflow bound the SBOM to that file.
+
 For a rehearsal, reject the deployment once every other job has passed, so that
 no old run waits for approval. The workflow can use the
 `Unreleased` notes to reach approval. Publication requires notes headed by the
