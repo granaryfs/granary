@@ -215,10 +215,12 @@ remove_two_builds() {
     exit "$exit_status"
 }
 
-# Builds a package twice from the committed HEAD. Fails if the two packages
-# differ, or if a package names one of the directories this check knows: those
-# of either build, the Cargo home and the rustup home. It does not look for any
-# other path of the build machine.
+# Builds the selected outputs twice from the committed HEAD. Fails if the two
+# builds differ, or if an output names one of the directories this check knows:
+# those of either build, the Cargo home and the rustup home. It does not look
+# for any other path of the build machine, and it finds only paths of plain
+# ASCII characters without a quote or a backslash. A very short home path,
+# such as /static, can also match other text, and the check then fails.
 #
 # Arguments: SOURCE_DIR, the build script under packaging/, and the script's
 # arguments. Each build runs from its own fresh
@@ -228,7 +230,8 @@ remove_two_builds() {
 #
 # The caller defines built_file_names DIRECTORY LABEL to print the output names,
 # space-separated with the file to extract first, and release_names DIRECTORY
-# NAMES to print the names to keep in that order. extract_package FILE DIRECTORY
+# NAMES to validate the verified files and print the names to keep in that
+# order, even when they will be discarded. extract_package FILE DIRECTORY
 # creates the directory and unpacks the package there. list_package FILE
 # DIRECTORY prints the metadata of the entries and unpacks the files to install
 # there. Call check_two_builds only once and last: it sets the EXIT, HUP, INT,
@@ -308,7 +311,7 @@ check_two_builds() {
     leaks=$(grep -F -f "$scratch/build-paths" -- "$scratch/strings") || [ "$?" -eq 1 ]
     if [ -n "$leaks" ]; then
         printf '%s\n' "$leaks" | LC_ALL=C sort -u > "$scratch/leaks"
-        printf 'Not reproducible: the package names %s build-machine paths, such as:\n' \
+        printf 'Not reproducible: the built files have build-machine paths in %s different lines, such as:\n' \
             "$(wc -l < "$scratch/leaks")" >&2
         sed 5q "$scratch/leaks" >&2
         status=1
@@ -332,8 +335,8 @@ check_two_builds() {
         status=1
     fi
     [ "$status" -eq 0 ] || return "$status"
+    kept_names=$(release_names "$scratch/first" "$built_files")
     if [ -n "${keep_dir:-}" ]; then
-        kept_names=$(release_names "$scratch/first" "$built_files")
         keep_verified_files "$kept_names"
     fi
 }

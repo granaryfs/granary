@@ -11,7 +11,7 @@ if [ "$#" -ne 1 ]; then
 fi
 
 # Validate the entire directory before starting any containers. The checker
-# accepts exactly the five names below and prints their version.
+# checks the package and SBOM names and prints their common release version.
 package_dir=$1
 script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
 version=$(python3 -I "$script_dir/assemble-release.py" check-packages "$package_dir")

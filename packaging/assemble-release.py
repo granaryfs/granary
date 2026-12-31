@@ -8,10 +8,13 @@ from hashlib import file_digest, sha256
 import os
 from pathlib import Path
 import re
+from runpy import run_path
 from shutil import copyfile
 import sys
+import tarfile
 import tomllib
 from urllib.parse import urljoin
+import zlib
 
 ROOT = Path(__file__).absolute().parent.parent
 REPOSITORY = "https://github.com/granaryfs/granary"
@@ -45,6 +48,8 @@ PACKAGE_SYSTEMS = {
     "server-{version}-linux-x86_64.rpm": "server for Rocky Linux, Fedora, Amazon Linux and openSUSE",
     "client-{version}-el7-x86_64.rpm": "client for CentOS 7 and RHEL 7",
 }
+SBOM_DOWNLOAD = "granary-{product}-{version}-linux-x86_64.cdx.json"
+SBOM_BINARIES = {"client": "gran", "server": "granary-server"}
 
 
 def release_version():
@@ -86,13 +91,32 @@ def checksum_line(path, *, relative_to=None):
 
 
 def build_files(bundle, packages, archive):
-    """Return the seven build paths in checksum order after checking the directory layout."""
+    """Return the build paths in checksum order after checking the directory layout."""
     check_directory(bundle, ("release-packages", "release-archive"), directories=True)
     package_dir = bundle / "release-packages"
     archive_dir = bundle / "release-archive"
     check_directory(package_dir, packages)
     check_directory(archive_dir, (archive, f"{archive}.sha256"))
     return sorted((*package_dir.iterdir(), *archive_dir.iterdir()))
+
+
+def verify_archive_program(path, expected):
+    """Check the SHA-256 of the one regular gran member at the expected tar path."""
+    name = f"{path.name.removesuffix('.tar.gz')}/gran"
+    try:
+        with tarfile.open(path, "r:gz") as archive:
+            members = [member for member in archive if member.name == name]
+            if len(members) != 1:
+                raise ValueError(f"{path.name} must hold exactly one {name}")
+            member = members[0]
+            if not member.isfile():
+                raise ValueError(f"{name} in {path.name} must be a regular file")
+            with archive.extractfile(member) as program:
+                actual = file_digest(program, "sha256").hexdigest()
+    except (OSError, EOFError, tarfile.TarError, zlib.error):
+        raise ValueError(f"could not read {path.name}") from None
+    if actual != expected:
+        raise ValueError(f"SHA-256 of gran in {path.name} differs from the client SBOM")
 
 
 def release_notes(version, packages, archive):
@@ -156,6 +180,12 @@ def assemble_release(bundle, output, version, packages, archive):
     checksums = {path.name: checksum_line(path) for path in sorted(files.iterdir(), key=lambda p: os.fsencode(p.name))}
     if (files / sidecar).read_bytes() != checksums[archive].encode("ascii"):
         raise ValueError(f"{sidecar} does not match the archive")
+    read_application = run_path(str(Path(__file__).resolve().with_name("sbom.py")))["read_application"]
+    hashes = {}
+    for product, binary in SBOM_BINARIES.items():
+        sbom = files / SBOM_DOWNLOAD.format(product=product, version=version)
+        hashes[binary] = read_application(sbom, name=binary, version=version, target="x86_64-unknown-linux-musl")
+    verify_archive_program(files / archive, hashes["gran"])
     sums = "".join(checksums.values()).encode("ascii")
     notes = notes.encode("utf-8")
     (files / "SHA256SUMS").write_bytes(sums)
@@ -195,6 +225,8 @@ def main():
     try:
         version = release_version()
         packages = {f"granary-{name.format(version=version)}": system for name, system in PACKAGE_SYSTEMS.items()}
+        packages.update({SBOM_DOWNLOAD.format(product=product, version=version): f"CycloneDX SBOM for the {product} binary"
+                         for product in SBOM_BINARIES})
         archive = f"granary-client-{version}-linux-x86_64.tar.gz"
         if args.command == "check-packages":
             check_directory(args.directory, packages)
@@ -208,7 +240,7 @@ def main():
             else:
                 expected = os.environ.get("BUILD_SUMS", "").removesuffix("\n").split("\n")
                 if len(expected) != len(files):
-                    raise ValueError("expected SHA-256 records for all seven build files")
+                    raise ValueError(f"expected SHA-256 records for all {len(files)} build files")
                 for path, record in zip(files, expected):
                     if checksum_line(path, relative_to=args.bundle).removesuffix("\n") != record:
                         raise ValueError(f"checksum differs for {path.relative_to(args.bundle)}")

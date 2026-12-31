@@ -4,6 +4,7 @@
 """Offline controls for assembling, installing and publishing release files."""
 
 import hashlib
+import io
 from itertools import chain, takewhile
 import json
 import os
@@ -13,6 +14,7 @@ import runpy
 import subprocess
 import sys
 import shutil
+import tarfile
 import tomllib
 import unittest
 from unittest.mock import patch
@@ -36,7 +38,12 @@ import json, os, sys
 with open(os.environ["LOG"], "a") as log:
     print(json.dumps(sys.argv[1:]), file=log)
 """
-ARCHIVE_DIGEST = hashlib.sha256(b"archive\n").hexdigest()
+SBOMS = ("granary-client-0.1.0-alpha.1-linux-x86_64.cdx.json",
+         "granary-server-0.1.0-alpha.1-linux-x86_64.cdx.json")
+GRAN = b"a small gran program\n"
+GRAN_DIGEST = hashlib.sha256(GRAN).hexdigest()
+GRAN_MEMBER = f"{ARCHIVE.removesuffix('.tar.gz')}/gran"
+APPLICATION_SBOM = runpy.run_path(str(PACKAGING / "test-sbom.py"))["application_sbom"]
 IMAGES = (
     "docker.io/library/debian:12", "docker.io/library/debian:13", "docker.io/library/ubuntu:22.04",
     "docker.io/library/ubuntu:24.04", "docker.io/library/ubuntu:26.04", "quay.io/rockylinux/rockylinux:8",
@@ -47,7 +54,7 @@ IMAGES = (
 
 class ReleaseTest(ScratchTest):
     def setUp(self):
-        """Make a standalone checkout fixture and its seven build outputs."""
+        """Make a standalone checkout fixture and its build outputs."""
         self.directory = self.scratch()
         self.source = self.directory / "source"
         (self.source / "packaging").mkdir(parents=True)
@@ -68,9 +75,9 @@ class ReleaseTest(ScratchTest):
             directory.mkdir(parents=True)
         for name in (EL7, *DEBS, *RPMS):
             (self.packages / name).write_text(name)
-        (self.archive / ARCHIVE).write_bytes(b"archive\n")
-        (self.archive / f"{ARCHIVE}.sha256").write_text(
-            f"{ARCHIVE_DIGEST}  {ARCHIVE}\n")
+        for name, binary, program in zip(SBOMS, ("gran", "granary-server"), (GRAN, b"server\n")):
+            (self.packages / name).write_text(json.dumps(APPLICATION_SBOM(program, binary, VERSION)))
+        self.write_archive([(GRAN_MEMBER, GRAN)])
         self.output = self.directory / "final"
         self.outputs = self.directory / "outputs"
         self.artifacts = self.scratch()
@@ -92,6 +99,22 @@ class ReleaseTest(ScratchTest):
         """Put sections below the licence comment and title of the release notes."""
         self.notes.write_text(f"<!-- A licence comment. -->\n\n# Release notes\n\n{sections}")
 
+    def write_archive(self, entries):
+        """Write a tar.gz and a matching sidecar, using a symlink for an entry with no bytes."""
+        path = self.archive / ARCHIVE
+        with tarfile.open(path, "w:gz", format=tarfile.USTAR_FORMAT) as archive:
+            for name, data in entries:
+                member = tarfile.TarInfo(name)
+                if data is None:
+                    member.type = tarfile.SYMTYPE
+                    member.linkname = "other"
+                    archive.addfile(member)
+                else:
+                    member.size = len(data)
+                    archive.addfile(member, io.BytesIO(data))
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        (self.archive / f"{ARCHIVE}.sha256").write_text(f"{digest}  {ARCHIVE}\n")
+
     def assemble(self, error=None):
         """Assemble the fixture or assert that assembly refuses it."""
         script = self.source / "packaging/assemble-release.py"
@@ -100,7 +123,10 @@ class ReleaseTest(ScratchTest):
         if error:
             self.assertNotEqual(result.returncode, 0, result.stdout)
             self.assertIn(error, result.stderr)
+            self.assertEqual(len(result.stderr.splitlines()), 1, result.stderr)
             self.assertFalse(self.outputs.exists())
+            if self.output.exists():
+                shutil.rmtree(self.output)
         else:
             self.assertEqual(result.returncode, 0, result.stderr)
             return (self.output / "release-notes.md").read_text()
@@ -112,6 +138,118 @@ class ReleaseTest(ScratchTest):
     def test_extra_file_is_refused(self):
         (self.archive / ".extra").touch()
         self.assemble(".extra")
+
+    def test_missing_sbom_is_refused(self):
+        (self.packages / SBOMS[0]).unlink()
+        self.assemble(f"missing entries ['{SBOMS[0]}']")
+
+    def test_extra_sbom_is_refused(self):
+        (self.packages / "extra.cdx.json").write_bytes((self.packages / SBOMS[0]).read_bytes())
+        self.assemble("unexpected entries ['extra.cdx.json']")
+
+    def test_swapped_sboms_are_refused(self):
+        client, server = (self.packages / name for name in SBOMS)
+        client_bytes, server_bytes = client.read_bytes(), server.read_bytes()
+        client.write_bytes(server_bytes)
+        server.write_bytes(client_bytes)
+        self.assemble("expected application name gran")
+
+    def test_sbom_version_and_target_must_match_for_each_binary(self):
+        for name, binary, program in zip(SBOMS, ("gran", "granary-server"), (GRAN, b"server\n")):
+            path = self.packages / name
+            original = path.read_bytes()
+            for version, target, error in (
+                ("0.2.0", "x86_64-unknown-linux-musl", f"expected application version {VERSION}"),
+                (VERSION, "aarch64-unknown-linux-musl", "expected application target x86_64-unknown-linux-musl"),
+            ):
+                with self.subTest(binary=binary, error=error):
+                    path.write_text(json.dumps(APPLICATION_SBOM(program, binary, version, target)))
+                    self.assemble(error)
+            path.write_bytes(original)
+
+    def test_malformed_sbom_is_refused(self):
+        for name, document in (("truncated", b"{ truncated\n"), ("not UTF-8", b'"\xff"'),
+                               ("nested too deeply", b"[" * 1_000_000)):
+            with self.subTest(name):
+                (self.packages / SBOMS[0]).write_bytes(document)
+                self.assemble(f"{SBOMS[0]!r} has an invalid SBOM (invalid CycloneDX JSON)")
+
+    def test_sbom_application_fields_must_be_present_unique_and_well_formed(self):
+        path = self.packages / SBOMS[0]
+        target_error = "expected application target x86_64-unknown-linux-musl"
+        hash_error = "expected one application SHA-256 with 64 lowercase hexadecimal digits"
+        malformed_properties = "expected application properties with one"
+        malformed_hashes = "expected application hashes with one"
+        for field, value, diagnostic in (
+            ("bomFormat", "SPDX", "expected CycloneDX 1.6"),
+            ("specVersion", "1.5", "expected CycloneDX 1.6"),
+            ("type", "library", "expected application type"),
+            ("name", None, "expected application name"),
+            ("name", ["gran"], "expected application name"),
+            ("version", None, "expected application version"),
+            ("version", 1, "expected application version"),
+            ("properties", None, malformed_properties),
+            ("properties", {"name": "granaryfs:target"}, malformed_properties),
+            ("properties", [], target_error),
+            ("properties", [None], malformed_properties),
+            ("properties", [{"name": "granaryfs:target", "value": "x86_64-unknown-linux-musl"}] * 2, target_error),
+            ("hashes", None, malformed_hashes),
+            ("hashes", {"alg": "SHA-256"}, malformed_hashes),
+            ("hashes", [], hash_error),
+            ("hashes", [None], malformed_hashes),
+            ("hashes", [{"alg": "SHA-256", "content": GRAN_DIGEST}] * 2, hash_error),
+            *(("hashes", [{"alg": algorithm, "content": content}], hash_error) for algorithm, content in (
+                ("SHA-512", GRAN_DIGEST), ("SHA-256", GRAN_DIGEST.upper()), ("SHA-256", GRAN_DIGEST[1:]),
+                ("SHA-256", GRAN_DIGEST + "0"), ("SHA-256", "x" * 64))),
+            ("hashes", [{"alg": "SHA-256", "content": 42}], hash_error),
+        ):
+            with self.subTest(field=field, value=value):
+                bom = APPLICATION_SBOM(GRAN, "gran", VERSION)
+                fields = bom if field in ("bomFormat", "specVersion") else bom["metadata"]["component"]
+                if value is None:
+                    del fields[field]
+                else:
+                    fields[field] = value
+                path.write_text(json.dumps(bom))
+                self.assemble(diagnostic)
+        original = json.dumps(APPLICATION_SBOM(GRAN, "gran", VERSION))
+        for field in ('"metadata":', '"component":', '"name": "gran",', '"alg": "SHA-256",'):
+            with self.subTest(duplicate=field):
+                start = original.index(field)
+                if field.endswith(":"):
+                    duplicate = f"{field} {{}}, "
+                else:
+                    duplicate = f"{field} "
+                path.write_text(original[:start] + duplicate + original[start:])
+                self.assemble("duplicate JSON field")
+        for document in (b"[]", b'{"bomFormat": "CycloneDX", "specVersion": "1.6", "metadata": []}',
+                         b'{"bomFormat": "CycloneDX", "specVersion": "1.6", "metadata": {"component": []}}'):
+            with self.subTest(document=document):
+                path.write_bytes(document)
+                self.assemble("CycloneDX")
+        path.write_text(original.replace('"version": 1', '"version": NaN', 1))
+        self.assemble("invalid CycloneDX JSON")
+
+    def test_archive_gran_must_match_the_client_sbom(self):
+        self.write_archive([(GRAN_MEMBER, b"a different gran program\n")])
+        self.assemble("differs from the client SBOM")
+
+    def test_archive_gran_must_be_one_regular_file_at_the_expected_path(self):
+        other = GRAN_MEMBER.removesuffix("gran") + "other"
+        for entries, diagnostic in (
+            ([(other, GRAN), ("other/gran", GRAN)], "must hold exactly one"),
+            ([(GRAN_MEMBER, GRAN), (GRAN_MEMBER, GRAN)], "must hold exactly one"),
+            ([(other, GRAN), (GRAN_MEMBER, None)], "must be a regular file"),
+        ):
+            with self.subTest(entries=entries):
+                self.write_archive(entries)
+                self.assemble(diagnostic)
+
+    def test_archive_with_valid_sidecar_must_be_readable(self):
+        data = b"not a tar.gz\n"
+        (self.archive / ARCHIVE).write_bytes(data)
+        (self.archive / f"{ARCHIVE}.sha256").write_text(f"{hashlib.sha256(data).hexdigest()}  {ARCHIVE}\n")
+        self.assemble("could not read")
 
     def test_extra_folder_is_refused(self):
         (self.bundle / "extra-folder").mkdir()
@@ -138,7 +276,7 @@ class ReleaseTest(ScratchTest):
         def damaged_copy(source, copy):
             copy.write_bytes(source.read_bytes() + b"x")
 
-        packages = dict.fromkeys((EL7, *DEBS, *RPMS), "a system")
+        packages = dict.fromkeys((EL7, *DEBS, *RPMS, *SBOMS), "a download")
         with patch.dict(RELEASE["assemble_release"].__globals__, ROOT=self.source, copyfile=damaged_copy):
             with self.assertRaisesRegex(ValueError, "differs from the built file"):
                 RELEASE["assemble_release"](self.bundle, self.output, VERSION, packages, ARCHIVE)
@@ -149,7 +287,7 @@ class ReleaseTest(ScratchTest):
 
     def test_files_keep_their_bytes_and_sums_are_in_byte_order(self):
         self.assemble()
-        names = (EL7, DEBS[0], RPMS[0], ARCHIVE, f"{ARCHIVE}.sha256", DEBS[1], RPMS[1])
+        names = (EL7, DEBS[0], SBOMS[0], RPMS[0], ARCHIVE, f"{ARCHIVE}.sha256", DEBS[1], SBOMS[1], RPMS[1])
         built = {path.name: path.read_bytes() for folder in (self.packages, self.archive) for path in folder.iterdir()}
         self.assertEqual({name: (self.output / "files" / name).read_bytes() for name in names}, built)
         expected = "".join(f"{hashlib.sha256(built[name]).hexdigest()}  {name}\n" for name in names)
@@ -161,6 +299,8 @@ class ReleaseTest(ScratchTest):
             notes.write("## 0.0.1\n\nOlder release.\n")
         body = self.assemble()
         for line in ("early version", "A release.", *(f"- `{name}` – " for name in (*DEBS, *RPMS, EL7, ARCHIVE)),
+                     f"- `{SBOMS[0]}` – CycloneDX SBOM for the client binary.",
+                     f"- `{SBOMS[1]}` – CycloneDX SBOM for the server binary.",
                      f"- `{ARCHIVE}.sha256` – ", "- `SHA256SUMS` – ",
                      "sha256sum --check --ignore-missing SHA256SUMS",
                      "gh attestation verify FILE --repo granaryfs/granary"):
@@ -296,6 +436,10 @@ class ReleaseTest(ScratchTest):
 
     def test_jobs_hand_the_built_files_to_the_release(self):
         """Run every job in order. A failed publish job runs again without the jobs before it."""
+        self.env["GITHUB_REF"] = "refs/heads/main"
+        result, _ = self.replay("check-ref")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.context["needs.check-ref.outputs.group"], "release")
         self.publish_tools()
         self.build()
         self.stand_in("docker", LOG_CALL)
@@ -326,6 +470,7 @@ class ReleaseTest(ScratchTest):
         for job in ("install-packages", "assemble"):
             for damage, diagnostic in (
                 ("changed", "checksum differs for release-packages/" + RPMS[0]),
+                ("changed SBOM", "checksum differs for release-packages/" + SBOMS[0]),
                 ("missing", "missing entries"), ("extra", "unexpected entries"),
             ):
                 with self.subTest(job=job, damage=damage):
@@ -333,6 +478,8 @@ class ReleaseTest(ScratchTest):
                     target = bundle / "release-packages" / RPMS[0]
                     if damage == "changed":
                         target.write_text("changed")
+                    elif damage == "changed SBOM":
+                        (bundle / "release-packages" / SBOMS[0]).write_text("changed")
                     elif damage == "missing":
                         target.unlink()
                     else:
@@ -669,7 +816,7 @@ match args:
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         commands = [call for call in calls if call[0] == "release"]
         self.assertEqual([call[1] for call in commands], ["create", "download", "edit"])
-        files = sorted((EL7, *DEBS, *RPMS, ARCHIVE, f"{ARCHIVE}.sha256", "SHA256SUMS"))
+        files = sorted((EL7, *DEBS, *RPMS, *SBOMS, ARCHIVE, f"{ARCHIVE}.sha256", "SHA256SUMS"))
         self.assertLess(calls.index(["attest", *files]), calls.index(commands[0]))
         self.assertIn(f"GranaryFS {VERSION}", commands[0])
         bundle = self.artifacts / self.context["needs.assemble.outputs.bundle"]

@@ -106,7 +106,7 @@ def read_version_defines(header, macros, literal):
     return ".".join(values)
 
 
-def verify_native_libraries(origin, package, messages, searched, inspect):
+def verify_native_libraries(origin, package, messages, searched):
     """Check each build-script message and yield its accepted native search directory."""
     name = package.name
     allowed = {
@@ -116,14 +116,13 @@ def verify_native_libraries(origin, package, messages, searched, inspect):
     # A build script can run for the host too, so the linker must search the directory of the bundled library.
     if allowed and (not messages or name in BUNDLED_LIBRARIES
                     and not any(row["linked_libs"] and row["out_dir"] in searched for row in messages)):
-        raise ValueError(f"{name} lacks build-script evidence for a native library, so inspect it with {inspect}")
+        raise ValueError(f"{name} lacks build-script evidence for a native library")
     for row in messages:
         out, libraries, paths = row["out_dir"], row["linked_libs"], row["linked_paths"]
         if unexpected := set(libraries) - allowed:
-            raise ValueError(f"{name} names unexpected native libraries {sorted(unexpected)!r}, "
-                             f"so inspect them with {inspect}")
+            raise ValueError(f"{name} names unexpected native libraries {sorted(unexpected)!r}")
         if set(paths) != ({f"native={out}"} if libraries else set()):
-            raise ValueError(f"{name} has unexpected native search paths {paths!r}, so inspect them with {inspect}")
+            raise ValueError(f"{name} has unexpected native search paths {paths!r}")
         for library in libraries:
             archive = Path(out) / f"lib{library.removeprefix('static=')}.a"
             if archive.is_symlink() or not archive.is_file():
@@ -133,13 +132,12 @@ def verify_native_libraries(origin, package, messages, searched, inspect):
             yield Path(out)
 
 
-def read_bundled_components(linked_artifacts, build_scripts, searched, build_output, spdx_ids):
+def read_bundled_components(linked_artifacts, build_scripts, searched, spdx_ids):
     """Return the bundled components and their allowed native search directories."""
     bundled, out_dirs = {}, set()
     for origin, package, artifact in linked_artifacts:
         package_id = artifact["package_id"]
-        inspect = shlex.join(["grep", "-F", "--", package_id, os.path.abspath(build_output)])
-        out_dirs.update(verify_native_libraries(origin, package, build_scripts.get(package_id, ()), searched, inspect))
+        out_dirs.update(verify_native_libraries(origin, package, build_scripts.get(package_id, ()), searched))
         if origin != "crates.io" or package.name not in BUNDLED_LIBRARIES:
             continue
         name, header, macros, literal, expression = BUNDLED_LIBRARIES[package.name]
@@ -151,23 +149,22 @@ def read_bundled_components(linked_artifacts, build_scripts, searched, build_out
         if expression is not None:
             component["licenses"] = licenses(expression, "concluded", name, spdx_ids)
         if bundled.setdefault((origin, package.name, package.version), component) != component:
-            raise ValueError(f"{package.name} has conflicting bundled versions, so inspect them with {inspect}")
+            raise ValueError(f"{package.name} has conflicting bundled versions")
     return bundled, out_dirs
 
 
-def verify_link_arguments(arguments, toolchain, target, out_dirs, build_output):
+def verify_link_arguments(arguments, toolchain, target, out_dirs):
     """Allow only the observed linker flags, file types and directories, and require the toolchain's own libraries."""
     output = arguments[arguments.index("-o") + 1]
     deps, startup = Path(output).parent, toolchain / "self-contained"
     search_dirs = out_dirs | {toolchain, startup}
     flags = LINK_FLAGS | ({"-m64", "-static-pie"} if target == NOTICES["TARGET"] else {"-static", "-no-pie"})
     start = "rcrt1.o" if target == NOTICES["TARGET"] else "crt1.o"
-    inspect = shlex.join(["grep", "-F", "--", output, os.path.abspath(build_output)])
     assignment = re.compile(r"[A-Za-z_][A-Za-z_0-9]*=").match
     directories = []
     args = dropwhile(assignment, arguments)
     if (linker := next(args)) != "cc":
-        raise ValueError(f"unexpected linker {linker!r}, so inspect the command with {inspect}")
+        raise ValueError(f"unexpected linker {linker!r}")
     for argument in args:
         if argument in flags:
             continue
@@ -184,12 +181,12 @@ def verify_link_arguments(arguments, toolchain, target, out_dirs, build_output):
                                               and (path.is_relative_to(startup) or path.is_relative_to(deps)))
         if not allowed or ".." in path.parts:
             argument_name = value.partition("=")[0] if assignment(value) else value
-            raise ValueError(f"unexpected linker argument {argument_name!r}, so check with {inspect} and add it to the list "
-                             "if it links nothing")
+            raise ValueError(f"unexpected linker argument {argument_name!r}, "
+                             "so add it to the list in packaging/sbom.py if it links nothing")
     # Without these, -lc and -lunwind name libraries of the build machine.
     for path in (startup, startup / start):
         if str(path) not in arguments:
-            raise ValueError(f"the linker command does not use the toolchain's {path}, so inspect it with {inspect}")
+            raise ValueError(f"the linker command does not use the toolchain's {path}")
     if not (startup / "libunwind.a").is_file():
         raise ValueError(f"the toolchain has no libunwind.a, so inspect it with ls -l -- {shlex.quote(str(startup))}")
     for directory in directories:
@@ -236,8 +233,8 @@ def build_sbom(executable, build_output, target, binary, timestamp):
     inputs = [arg for arg in arguments if arg in TOOLCHAIN_LIBRARIES or arg.startswith("/") and arg.endswith(".rlib")]
     packages, linked_artifacts, rustlib = NOTICES["linked_parts"](inputs, artifacts, target, binary)
     searched = {value for flag, value in zip(arguments, arguments[1:]) if flag == "-L"}
-    bundled, out_dirs = read_bundled_components(linked_artifacts, build_scripts, searched, build_output, spdx_ids)
-    verify_link_arguments(arguments, rustlib / target / "lib", target, out_dirs, build_output)
+    bundled, out_dirs = read_bundled_components(linked_artifacts, build_scripts, searched, spdx_ids)
+    verify_link_arguments(arguments, rustlib / target / "lib", target, out_dirs)
     components = {}
     for record in NOTICES["linked_records"](packages):
         properties = [{"name": "granaryfs:origin", "value": record.origin}]
@@ -283,6 +280,51 @@ def build_sbom(executable, build_output, target, binary, timestamp):
     return bom
 
 
+def read_application(path, *, name, version, target):
+    """Read the SHA-256 for the expected application in a GranaryFS CycloneDX SBOM."""
+    def unique_fields(pairs):
+        """Reject JSON objects that repeat a field."""
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("duplicate JSON field")
+        return fields
+
+    def invalid_constant(_):
+        """Reject non-JSON numeric constants."""
+        raise ValueError("invalid CycloneDX JSON")
+
+    try:
+        try:
+            document = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_fields,
+                                  parse_constant=invalid_constant)
+        except (json.JSONDecodeError, UnicodeError, RecursionError):
+            raise ValueError("invalid CycloneDX JSON") from None
+        if not isinstance(document, dict) or (
+            document.get("bomFormat"), document.get("specVersion")
+        ) != ("CycloneDX", "1.6"):
+            raise ValueError("expected CycloneDX 1.6")
+        metadata = document.get("metadata")
+        application = metadata.get("component") if isinstance(metadata, dict) else None
+        if not isinstance(application, dict):
+            raise ValueError("expected a CycloneDX metadata.component object")
+        for field, expected in (("type", "application"), ("name", name), ("version", version)):
+            if application.get(field) != expected:
+                raise ValueError(f"expected application {field} {expected}")
+        for field, expected in (("properties", "granaryfs:target"), ("hashes", "SHA-256")):
+            entries = application.get(field)
+            if not isinstance(entries, list) or any(not isinstance(entry, dict) for entry in entries):
+                raise ValueError(f"expected application {field} with one {expected} entry")
+        targets = [row.get("value") for row in application["properties"] if row.get("name") == "granaryfs:target"]
+        if targets != [target]:
+            raise ValueError(f"expected application target {target}")
+        hashes = [row.get("content") for row in application["hashes"] if row.get("alg") == "SHA-256"]
+        if len(hashes) != 1 or not isinstance(hashes[0], str) or not re.fullmatch(r"[0-9a-f]{64}", hashes[0]):
+            raise ValueError("expected one application SHA-256 with 64 lowercase hexadecimal digits")
+        return hashes[0]
+    except (OSError, ValueError) as error:
+        raise ValueError(f"{path.name!r} has an invalid SBOM ({error})") from None
+
+
 def main(arguments):
     """Write the SBOM for one Linux musl binary."""
     parser = argparse.ArgumentParser(description=main.__doc__)
@@ -298,10 +340,9 @@ def main(arguments):
         time = datetime(1970, 1, 1, tzinfo=UTC) + timedelta(seconds=int(epoch))
         timestamp = time.isoformat().removesuffix("+00:00") + "Z"
     except (ValueError, OverflowError):
-        command = shlex.join(["python3", "-I", str(PACKAGING / "sbom.py"), *arguments])
         print("SOURCE_DATE_EPOCH must be decimal UTC seconds from 1970 through 9999, "
-              f"so use SOURCE_DATE_EPOCH=$(git -C {shlex.quote(str(PACKAGING.parent))} show -s --format=%ct HEAD) "
-              f"{command}", file=sys.stderr)
+              "so run export SOURCE_DATE_EPOCH=\"$(git show -s --format=%ct HEAD)\" in your checkout and try again",
+              file=sys.stderr)
         return 2
     try:
         # The build gives Cargo the target directory without symbolic links.

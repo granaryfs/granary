@@ -9,6 +9,8 @@ from contextlib import redirect_stderr, redirect_stdout
 import gzip
 import hashlib
 import io
+from itertools import product
+import json
 import os
 from pathlib import Path
 import platform
@@ -32,6 +34,8 @@ write = ARCHIVE["write"]
 DEB = "granary-client.deb"
 RPM = "granary-client.rpm"
 EL7 = "granary-client-rhel7.rpm"
+CLIENT_SBOM = "granary-client.cdx.json"
+SERVER_SBOM = "granary-server.cdx.json"
 DOCS = "usr/share/doc/granary-client"
 UNITS = "usr/lib/systemd/system"
 DROPIN = f"{UNITS}/gran-mount@.service.d"
@@ -293,18 +297,32 @@ class PackageBuildTest(ARCHIVE["StaticClientBuildTest"]):
                        arguments=(), server=None):
         """Run the packaging command with a stand-in for the compiler and its ELF output."""
         machine = {"x86_64": "Advanced Micro Devices X86-64", "aarch64": "AArch64"}[processor]
+        target = f"{processor}-unknown-linux-musl"
+        if source is None and not script.startswith("check-"):
+            source = self.scratch()
+            self.copy_package_inputs(source)
 
         def prepare_build(build):
+            """Supply ELF evidence and Cargo artifacts that the real SBOM writer can read."""
             # Version and completions come from a script, so supply readelf's evidence separately.
             write(build.scratch / "bin/readelf", "#!/bin/sh\nprintf '%s\\n' "
                   f"'  Class: ELF64' '  Machine: {machine}' '  Type: {elf_type}' "
                   f"'  Entry point address: 0x1000' {shlex.quote(headers)}\n").chmod(0o755)
             if prepare:
                 prepare(build)
+            client_version = "1.2.3" if b"'gran 1.2.3'" in program else "1.2.3-trial.2"
+            server_version = build.server_package_id.rpartition("#")[2]
+            for binary, crate, version in (("client", "granary-cli", client_version),
+                                           ("server", "granary-server", server_version)):
+                # The Cargo stand-in replaces this prefix with the build's checkout.
+                directory = f"/granary-fixture/crates/{crate}/{version}"
+                setattr(build, f"{binary}_package_id", f"path+file://{directory}#{version}")
+                setattr(build, f"{binary}_manifest", f"{directory}/Cargo.toml")
+            build.add_musl_linker_inputs(target)
 
         return self.build(environment={**self.nfpm_environment, **(environment or {})}, program=program,
                           gran=":", source=source, scratch=scratch, script=script, prepare=prepare_build,
-                          host=f"{processor}-unknown-linux-gnu", target=f"{processor}-unknown-linux-musl",
+                          host=f"{processor}-unknown-linux-gnu", target=target,
                           arguments=arguments, server=server)
 
     def copy_package_inputs(self, source):
@@ -317,6 +335,19 @@ class PackageBuildTest(ARCHIVE["StaticClientBuildTest"]):
                      PACKAGING.parent / "docs/operating-a-mount.md"):
             if path.is_file():
                 write(source / path.relative_to(PACKAGING.parent), path.read_bytes())
+        shutil.copytree(PACKAGING / "cyclonedx", source / "packaging/cyclonedx")
+        for crate, license_id, versions in (
+            ("granary-cli", "Apache-2.0", ("1.2.3-trial.2", "1.2.3")),
+            ("granary-server", "AGPL-3.0-or-later", ("2.3.4-beta.1", "2.3.4", "1.2.3-trial.2")),
+        ):
+            for version in versions:
+                write(source / f"crates/{crate}/{version}/Cargo.toml",
+                      f'[package]\nname = "{crate}"\nversion = "{version}"\nlicense = "{license_id}"\n')
+        write(source / "Cargo.lock", "\n".join(
+            f'[[package]]\nname = "{name}"\nversion = "{version}"\nsource = "{ARCHIVE["CRATES_IO"]}"\n'
+            f'checksum = "{index:064x}"\n'
+            for index, (name, version) in enumerate((("demo-crate", "1.2.3"), ("unused", "4.0.0")), start=1)
+        ))
 
 
 class PackageArtifactTest(PackageBuildTest):
@@ -367,7 +398,9 @@ class ClientPackageTests(PackageArtifactTest):
         """Return the toolchain fixture and directory of a successful package build."""
         build, archive, result = self.build_packages(processor)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        names = {DEB, RPM, EL7} if processor == "x86_64" else {DEB, RPM}
+        names = {DEB, RPM, CLIENT_SBOM}
+        if processor == "x86_64":
+            names.add(EL7)
         self.assertEqual({path.name for path in archive.parent.iterdir()}, names)
         calls = (build.scratch / "cargo-arguments").read_text().split()
         self.assertEqual(calls.count("build"), 1)
@@ -439,7 +472,7 @@ class ClientPackageTests(PackageArtifactTest):
                 writer = ARCHIVE["NOTICES"]
                 notices = writer["format_notices"](
                     writer["linked_packages"](build.write_output(), f"{processor}-unknown-linux-musl")).encode()
-                for package in sorted(output.iterdir()):
+                for package in sorted(path for path in output.iterdir() if path.name != CLIENT_SBOM):
                     with self.subTest(package=package.name):
                         self.check_payload(package, notices)
                 deb = output / DEB
@@ -505,7 +538,7 @@ class ClientPackageTests(PackageArtifactTest):
         _, _, result = self.build_packages(source=source, script="check-reproducible-client-packages.sh",
                                           prepare=self.install_query_tools)
         self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertRegex(result.stderr, r"names\s+1 build-machine paths")
+        self.assertRegex(result.stderr, r"build-machine paths in\s+1 different lines")
         self.assertIn("are byte-identical", result.stdout)
 
     def test_final_release_version_has_no_suffix(self):
@@ -703,7 +736,7 @@ class ServerPackageTests(PackageArtifactTest):
             with self.subTest(processor=processor):
                 build, output = self.build_server(processor, selection=())
                 self.assertEqual({path.name for path in output.iterdir()},
-                                 {DEB, RPM, "granary-server.deb", "granary-server.rpm"} |
+                                 {DEB, RPM, CLIENT_SBOM, "granary-server.deb", "granary-server.rpm", SERVER_SBOM} |
                                  ({EL7} if processor == "x86_64" else set()))
                 calls = (build.scratch / "cargo-arguments").read_text().split()
                 self.assertEqual(calls.count("build"), 1, calls)
@@ -720,8 +753,61 @@ class ServerPackageTests(PackageArtifactTest):
         )
         build, output = self.build_server(selection=(), program=program)
         self.assertEqual(build.server.read_bytes(), SERVER_PROGRAM + b"changed\n")
+        component = json.loads((output / SERVER_SBOM).read_bytes())["metadata"]["component"]
+        self.assertEqual(component["hashes"], [{"alg": "SHA-256", "content": hashlib.sha256(SERVER_PROGRAM).hexdigest()}])
         with tarfile.open(fileobj=io.BytesIO(read_member(output / "granary-server.deb", "data.tar.gz"))) as payload:
             self.assertEqual(payload.extractfile("./usr/bin/granary-server").read(), SERVER_PROGRAM)
+
+    def test_each_selection_writes_only_its_own_sboms_and_packages(self):
+        for selection, names in (
+            (("client",), {DEB, RPM, EL7, CLIENT_SBOM}),
+            (("server",), {"granary-server.deb", "granary-server.rpm", SERVER_SBOM}),
+            ((), {DEB, RPM, EL7, CLIENT_SBOM, "granary-server.deb", "granary-server.rpm", SERVER_SBOM}),
+        ):
+            with self.subTest(selection=selection):
+                _, output = self.build_server(selection=selection)
+                self.assertEqual({path.name for path in output.iterdir()}, names)
+                for name, binary, program, version in (
+                    (CLIENT_SBOM, "gran", PROGRAM, "1.2.3-trial.2"),
+                    (SERVER_SBOM, "granary-server", SERVER_PROGRAM, "2.3.4-beta.1"),
+                ):
+                    if name in names:
+                        component = json.loads((output / name).read_bytes())["metadata"]["component"]
+                        self.assertEqual((component["name"], component["version"]), (binary, version))
+                        self.assertIn({"name": "granaryfs:target", "value": "x86_64-unknown-linux-musl"},
+                                      component["properties"])
+                        self.assertEqual(component["hashes"],
+                                         [{"alg": "SHA-256", "content": hashlib.sha256(program).hexdigest()}])
+
+    def test_failed_sbom_writer_leaves_output_unchanged(self):
+        source = self.scratch()
+        self.copy_package_inputs(source)
+        writer = source / "packaging/sbom.py"
+        writer.write_text('import sys\nif "granary-server" in sys.argv: sys.exit("writer failed")\n' +
+                          writer.read_text(encoding="utf-8"))
+        scratch = self.scratch()
+        output = scratch / "work"
+        write(output / DEB, b"existing package")
+        write(output / SERVER_SBOM, b"existing SBOM")
+        before = snapshot_tree(output)
+        _, _, result = self.build_packages(source=source, scratch=scratch, script="build-packages.sh",
+                                          server=SERVER_PROGRAM)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("writer failed", result.stderr)
+        self.assertEqual(snapshot_tree(output), before)
+
+    def test_executable_replaced_while_it_is_staged_is_refused(self):
+        for binary in ("gran", "granary-server"):
+            with self.subTest(binary=binary):
+                source = self.scratch()
+                self.copy_package_inputs(source)
+                writer = source / "packaging/sbom.py"
+                writer.write_text(f'import sys\nif "{binary}" in sys.argv:\n    open(sys.argv[-2], "a").write("# replaced\\n")\n' +
+                                  writer.read_text(encoding="utf-8"))
+                build, _, result = self.build_packages(source=source, script="build-packages.sh", server=SERVER_PROGRAM)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertRegex(result.stderr, rf"cmp: EOF on .*/{binary}\b|/{binary} .*/{binary} differ")
+                self.assertEqual(list((build.scratch / "work").iterdir()), [])
 
     def check_server_package(self, output, suffix, deb_arch, processor, epoch=EPOCH):
         """Read each format and compare server contents and metadata independently."""
@@ -832,13 +918,16 @@ class ServerPackageTests(PackageArtifactTest):
                     self.assertNotIn(os.fsencode(directory), unpacked)
 
     def test_server_dates_follow_commit_and_explicit_epoch(self):
+        source = self.scratch()
+        self.copy_package_inputs(source)
+        ARCHIVE["DEBIAN"]["commit_all"](source)
         commit_epoch = int(subprocess.check_output(
-            ["git", "-C", PACKAGING.parent, "log", "-1", "--format=%ct"], text=True, timeout=30))
+            ["git", "-C", source, "log", "-1", "--format=%ct"], text=True, timeout=30))
         for value, epoch in (("", commit_epoch), ("4000000000", 4000000000)):
             with self.subTest(epoch=epoch):
                 scratch = self.scratch()
                 scratch.chmod(0o2700)
-                _, output = self.build_server("aarch64", selection=(), scratch=scratch,
+                _, output = self.build_server("aarch64", selection=(), scratch=scratch, source=source,
                                               environment={"SOURCE_DATE_EPOCH": value})
                 self.assertEqual({stat.S_IMODE(path.stat().st_mode) for path in output.iterdir()}, {0o644})
                 for suffix in ("deb", "rpm"):
@@ -936,12 +1025,14 @@ class ServerPackageTests(PackageArtifactTest):
                     self.assertFalse(list(build.scratch.glob("granary-reproducible.*")))
                     names = {}
                     if selection != "server":
-                        names.update({DEB: f"{client}-linux-{deb}.deb", RPM: f"{client}-linux-{processor}.rpm"})
+                        names.update({DEB: f"{client}-linux-{deb}.deb", RPM: f"{client}-linux-{processor}.rpm",
+                                      CLIENT_SBOM: f"{client}-linux-{processor}.cdx.json"})
                         if processor == "x86_64":
                             names[EL7] = f"{client}-el7-x86_64.rpm"
                     if selection != "client":
                         names.update({"granary-server.deb": f"{server}-linux-{deb}.deb",
-                                      "granary-server.rpm": f"{server}-linux-{processor}.rpm"})
+                                      "granary-server.rpm": f"{server}-linux-{processor}.rpm",
+                                      SERVER_SBOM: f"{server}-linux-{processor}.cdx.json"})
                     expected, _, built = self.build_packages(
                         processor, script="build-packages.sh", arguments=() if selection == "both" else (selection,),
                         prepare=matching_server, server=SERVER_PROGRAM,
@@ -954,6 +1045,80 @@ class ServerPackageTests(PackageArtifactTest):
                         path = release / kept
                         self.assertEqual(path.read_bytes(), (expected.scratch / "work" / fixed).read_bytes())
                         self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o644)
+
+    def test_checker_refuses_missing_different_or_path_leaking_sboms(self):
+        add_path = """from pathlib import Path
+import json, sys
+path = Path(sys.argv[1])
+document = json.loads(path.read_bytes())
+document["metadata"]["component"]["properties"].append({"name": "fixture", "value": sys.argv[2]})
+path.write_text(json.dumps(document, indent=2))"""
+        for name, (mutation, diagnostic) in product((CLIENT_SBOM, SERVER_SBOM), (
+            ('rm -f -- "$output_dir/{name}"', "The first build wrote no"),
+            ('case "$output_dir" in */second) echo " " >> "$output_dir/{name}" ;; esac', "the two builds"),
+            (f'python3 -I -c {shlex.quote(add_path)} "$output_dir/{{name}}" "$CARGO_HOME"', "build-machine paths"),
+        )):
+            with self.subTest(name=name, diagnostic=diagnostic):
+                source = self.scratch()
+                self.copy_package_inputs(source)
+                with (source / "packaging/build-packages.sh").open("a") as builder:
+                    builder.write("\n" + mutation.replace("{name}", name) + "\n")
+                ARCHIVE["DEBIAN"]["commit_all"](source)
+
+                build, _, result = self.build_packages(
+                    source=source, script="check-reproducible-packages.sh", server=SERVER_PROGRAM,
+                    arguments=("--keep", "release"), prepare=self.install_query_tools)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(diagnostic, result.stderr)
+                self.assertIn(name if diagnostic != "build-machine paths" else str(build.scratch / "cargo-home"),
+                              result.stderr)
+                self.assertEqual(list((build.scratch / "work").iterdir()), [])
+
+    def test_checker_compares_the_installed_binary_of_every_package_to_its_sbom(self):
+        def matching_server(build):
+            """Give the server the client's version, as the reproducibility check of both products requires."""
+            self.install_query_tools(build)
+            build.server_package_id = "path+file:///granary/crates/granary-server#1.2.3-trial.2"
+
+        for name, binary in ((DEB, "gran"), (RPM, "gran"), (EL7, "gran"),
+                             ("granary-server.deb", "granary-server"), ("granary-server.rpm", "granary-server")):
+            with self.subTest(package=name):
+                source = self.scratch()
+                self.copy_package_inputs(source)
+                builder = source / "packaging/build-packages.sh"
+                call = f"run_nfpm granary-client rpm {EL7}" if name == EL7 else 'run_nfpm "$1" "$format" "$1.$format"'
+                condition = "true" if name == EL7 else f'[ "$1.$format" = {name} ]'
+                original = builder.read_text()
+                self.assertIn(call, original)
+                before = f'if {condition}; then cp {binary} original; echo changed >> {binary}; fi'
+                after = f'if {condition}; then mv original {binary}; fi'
+                write(builder, original.replace(call, f"{before}; {call}; {after}"))
+                ARCHIVE["DEBIAN"]["commit_all"](source)
+                build, _, result = self.build_packages(
+                    source=source, script="check-reproducible-packages.sh",
+                    prepare=matching_server, server=SERVER_PROGRAM)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(f"SHA-256 of {binary} in {name} differs", result.stderr)
+                self.assertEqual(list((build.scratch / "work").iterdir()), [])
+
+    def test_checker_requires_the_sbom_application_version_name_and_target(self):
+        for old, new, diagnostic in (
+            ("1.2.3-trial.2", "1.2.4", "expected application version 1.2.3-trial.2"),
+            ('"gran"', '"granary-server"', "expected application name gran"),
+            ("x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl",
+             "expected application target x86_64-unknown-linux-musl"),
+        ):
+            with self.subTest(field=diagnostic):
+                source = self.scratch()
+                self.copy_package_inputs(source)
+                with (source / "packaging/build-packages.sh").open("a") as builder:
+                    builder.write(f'\nsed {shlex.quote(f"s/{old}/{new}/g")} "$output_dir/{CLIENT_SBOM}" > "$scratch/changed"\n'
+                                  f'mv "$scratch/changed" "$output_dir/{CLIENT_SBOM}"\n')
+                ARCHIVE["DEBIAN"]["commit_all"](source)
+                _, _, result = self.build_packages(
+                    source=source, script="check-reproducible-client-packages.sh", prepare=self.install_query_tools)
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn(diagnostic, result.stderr)
 
     def test_checker_refuses_existing_keep_directory_before_building(self):
         for dangling in (False, True):
