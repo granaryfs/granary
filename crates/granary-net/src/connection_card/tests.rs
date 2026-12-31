@@ -491,6 +491,7 @@ fn connection_card_extension_and_limits() {
     }
 }
 
+/// Check the exact refusals for reserved v1 tags and retention of advisory text.
 #[test]
 fn connection_card_rotation_reservations() {
     let key = parse_signing_key(KEY_TEXT).unwrap();
@@ -516,10 +517,13 @@ fn connection_card_rotation_reservations() {
     for tag in [0x87, 0x08, 0x09, 0x0a] {
         let mut extended = fields.to_vec();
         extended.push((tag, b""));
-        assert!(matches!(
+        assert_eq!(
             decode_fields(&extended),
-            Err(CardError::Malformed(_))
-        ));
+            Err(CardError::Malformed(
+                "card field has the wrong critical bit"
+            )),
+            "tag {tag:#04x}"
+        );
     }
     let text = encode(demo.card()).unwrap();
     let (hrp, data) = split_bech32m(&text).unwrap();
