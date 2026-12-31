@@ -250,6 +250,9 @@ a signed sample, and reads it back over TLS. It does not mount a filesystem.
 The [container quickstart](docs/trying-a-container.md) shows how to use your
 own files and [demo a GranaryFS filesystem mount](docs/trying-a-container.md#demo-a-granary-filesystem-mount).
 
+With the current [client and server packages](docs/operating-the-server.md#install-the-server-package),
+use `gran server demo` to start the demo.
+
 ### Native Linux trial
 
 On Ubuntu 24.04 amd64, download `granary.deb` and `SHA256SUMS` from the

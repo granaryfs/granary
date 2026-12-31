@@ -27,6 +27,9 @@
 | Understand the licence split | [Licensing rationale](licensing-rationale.md) |
 | See which GranaryFS interfaces are versioned and why | [Versioned interfaces](versioned-interfaces.md) |
 
+With the current [client and server packages](operating-the-server.md#install-the-server-package),
+use `gran server demo` to start the demo.
+
 ## Native Linux trial
 
 On Ubuntu 24.04 amd64, download `granary.deb` and `SHA256SUMS` from the

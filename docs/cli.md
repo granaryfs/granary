@@ -59,16 +59,29 @@ file names to Bash's own file name completion, so a file name is
 completed and quoted as it is for any other command. Bash 4 and later
 offer no file names where gran expects a value such as `--color`; Bash
 3.2 cannot turn that fallback off, so an unmatched value there may be
-completed to a file name. In every shell, a word that starts with `-` is
-completed as an option, and gran offers no file name for it even as the
-value of an option that takes a file (Bash 3.2's own fallback still may):
-complete a file whose name starts with `-` as `./-name`, or after `--` for
-`gran thresh`, `harvest` and `verify`. Bash completion ignores a
+completed to a file name. After `server`, the shell can complete file names
+starting with `-` too. For other commands, gran completes words starting with
+`-` as options, even where it expects a file name (Bash 3.2 can still fall back
+to file names). Complete a file whose name starts with `-` as `./-name`, or
+after `--` for `gran thresh`, `harvest` and `verify`. Bash completion ignores a
 redirection such as `2>/dev/null` that starts a word.
 
 For automatic loading, save the Zsh script as `_gran` in an `fpath`
 directory before running `compinit`, or save the Fish script as
 `~/.config/fish/completions/gran.fish`.
+
+## Running server commands
+
+`gran server` and `gran server --help` list the installed server's commands.
+Use `gran help server` for the client summary, `gran server --version` for the
+server version, or `gran server serve` to serve in the foreground.
+
+Install the server package alongside the client package to use these commands.
+`gran server` passes all arguments after `server` directly to the server.
+Client global options before `server` are refused. Shell completion offers
+file names after `server`.
+
+See [Installing the server package](operating-the-server.md#install-the-server-package).
 
 ## Publisher public keys
 

@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-//! The signal calls that the shell of `gran explore` and a mount share: the
-//! calling thread's signal mask, waiting for a blocked signal, and sending
-//! one.
+//! The signal calls that the shell of `gran explore`, a mount and the start of
+//! an installed sibling program share: the calling thread's signal mask, waiting
+//! for a blocked signal, and sending one.
 
 use std::io;
 

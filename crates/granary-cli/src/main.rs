@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
-// @file-disposition-lines: 2535
-// @file-disposition: SPLIT — The crate root keeps argument parsing, ordinary command dispatch and the subjects not cut out as children. src/command.rs owns the command catalog and information requests. src/keys.rs holds private-key custody: the Ed25519 signing seed `gran publish` signs roots with, and its public sidecar. src/attach.rs holds the mount/umount attachment lifecycle, and its child src/attach/mount_table.rs holds the reading of the kernel's mount table. src/path_separation.rs holds the filesystem-separation refusals, which run before the store, cache or seed file they protect is created. src/admission.rs holds execution admission and the process-identity snapshot, and reaches no sibling. src/sink.rs holds the stderr sink with nonblocking admission and bounded confirmation for cat receipts, src/logging.rs the selection of log format, destination and filter and the destination the sink drains, and src/terminal.rs the direct terminal diagnostics. src/signals.rs holds the thread's signal mask, the wait for a blocked signal and the sending of one, for `gran explore` and a mount. src/support_bundle.rs owns live and offline bundle parsing, bounded assembly, live owner collection and private archive publication. The crate root's unit tests are out of line in src/tests.rs. An item several children share belongs to the subject whose invariant it implements, never to the count of its consumers. src/publication.rs owns publication selection, routing and coordinator dispatch; src/publication_report.rs owns typed publication results and their human/JSON rendering. src/recover.rs owns explicit writer recovery flags and its credential and key custody boundary. src/overlay_discard.rs owns discard selection and output; its reconcile child owns reconciliation routing. SIX subjects are still held in this file, each a candidate child at its own measured seam — origin, wire_snapshot, cat, thresh, harvest, verify; re-measure before deriving one, because every landing moves the spans. check-file-dispositions.sh reads this directive at every size, and the `@file-disposition-lines` assertion above is the half it can check; the subject sentences are maintained by hand. check-fsguard-sites.sh points maintainers at this directive for the remaining subjects, which is why it must move with the code.
+// @file-disposition-lines: 2561
+// @file-disposition: SPLIT — The crate root keeps argument parsing, ordinary command dispatch and the subjects not cut out as children. src/command.rs owns the command catalog and information requests. src/keys.rs holds private-key custody: the Ed25519 signing seed `gran publish` signs roots with, and its public sidecar. src/attach.rs holds the mount/umount attachment lifecycle, and its child src/attach/mount_table.rs holds the reading of the kernel's mount table. src/path_separation.rs holds the filesystem-separation refusals, which run before the store, cache or seed file they protect is created. src/admission.rs holds execution admission and the process-identity snapshot, and reaches no sibling. src/sink.rs holds the stderr sink with nonblocking admission and bounded confirmation for cat receipts, src/logging.rs the selection of log format, destination and filter and the destination the sink drains, and src/terminal.rs the direct terminal diagnostics. src/signals.rs holds the thread's signal mask, the wait for a blocked signal and the sending of one, for `gran explore`, a mount and the start of an installed sibling program. src/support_bundle.rs owns live and offline bundle parsing, bounded assembly, live owner collection and private archive publication. The crate root's unit tests are out of line in src/tests.rs. An item several children share belongs to the subject whose invariant it implements, never to the count of its consumers. src/publication.rs owns publication selection, routing and coordinator dispatch; src/publication_report.rs owns typed publication results and their human/JSON rendering. src/recover.rs owns explicit writer recovery flags and its credential and key custody boundary. src/overlay_discard.rs owns discard selection and output; its reconcile child owns reconciliation routing. SIX subjects are still held in this file, each a candidate child at its own measured seam — origin, wire_snapshot, cat, thresh, harvest, verify; re-measure before deriving one, because every landing moves the spans. check-file-dispositions.sh reads this directive at every size, and the `@file-disposition-lines` assertion above is the half it can check; the subject sentences are maintained by hand. check-fsguard-sites.sh points maintainers at this directive for the remaining subjects, which is why it must move with the code.
 
 //! `gran` — the `GranaryFS` CLI. `gran thresh <file>` prints the grain
 //! table (offset, length, grain id) and the pinned chunker algorithm, version and parameters.
@@ -427,11 +427,14 @@ fn main() -> ExitCode {
 
 /// The answer for arguments early dispatch could not take because their
 /// logging options did not split, after a set-ID run stripped those options
-/// unread: an information request is refused with the logging problem, and
-/// so are the offline verbs that [`early_command`] handles. Anything else
-/// runs on. Without a logging refusal there is nothing to answer here.
+/// unread. The server refuses all global options. Information requests and
+/// offline verbs report the logging problem. Without a logging refusal there
+/// is nothing to answer here.
 fn after_stripped_logging(args: &[OsString], logging_refusal: Option<&str>) -> Option<ExitCode> {
     let refusal = logging_refusal?;
+    if args.first().is_some_and(|verb| verb == "server") {
+        return Some(refuse_server_globals());
+    }
     let early_verb = args
         .first()
         .and_then(|first| first.to_str())
@@ -465,15 +468,30 @@ fn status_operands(args: &[OsString]) -> Option<&[OsString]> {
     }
 }
 
-/// Handle information requests and offline commands before logging setup.
+/// Handle information requests, offline commands and server exec before logging setup.
 fn early_command(args: &[OsString]) -> Option<ExitCode> {
+    let original = args;
     let (flags, args) = match logging::Flags::split(args.iter().cloned()) {
         Ok(split) => split,
         Err(error) => {
-            return status_operands(logging::Flags::rest_after(args))
+            let rest = logging::Flags::rest_after(args);
+            if rest.first().is_some_and(|verb| verb == "server") {
+                return Some(refuse_server_globals());
+            }
+            return status_operands(rest)
                 .map(|operands| command::status::invoke(operands, Some(&error)));
         }
     };
+    // The server owns every argument after its verb, including help.
+    if let [verb, operands @ ..] = args.as_slice()
+        && verb == "server"
+    {
+        return Some(if original.first() == Some(verb) {
+            command::invoke_server(operands)
+        } else {
+            refuse_server_globals()
+        });
+    }
     // It must answer while a mount hangs, and a log file or its configuration
     // can be on that mount. So it comes before everything that opens one, also
     // for its help, and gives its refusals in its own form.
@@ -548,6 +566,14 @@ fn early_command(args: &[OsString]) -> Option<ExitCode> {
         return Some(profile::invoke(operands));
     }
     None
+}
+
+/// Refuses client globals before the server command without preparing logging.
+fn refuse_server_globals() -> ExitCode {
+    usage(
+        format_args!("gran server: global options are not accepted"),
+        "gran help server",
+    )
 }
 
 /// The color choice for an answer given before logging starts. A set-ID run

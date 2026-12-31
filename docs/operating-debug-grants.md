@@ -54,8 +54,11 @@ explicit diagnostic levels are not accepted.
 
 ## Issue
 
+On a machine with only the server package, use `granary-server` instead of
+`gran server` in the commands of this guide.
+
 ```text
-granary-server debug-grant issue --dir D --incarnation I --expected-revision R \
+gran server debug-grant issue --dir D --incarnation I --expected-revision R \
   --principal P --volume V --duration-secs N --lines L --bytes B --owner O --reason Q
 ```
 
@@ -85,7 +88,7 @@ incarnation changes. Checked counter overflow refuses publication.
 ## Narrow
 
 ```text
-granary-server debug-grant narrow --dir D --incarnation I --expected-revision R \
+gran server debug-grant narrow --dir D --incarnation I --expected-revision R \
   --generation G --principal P --volume V --expires-at T --lines L --bytes B
 ```
 
@@ -114,8 +117,8 @@ published ceilings, never live remaining allowances.
 ## Revoke and show
 
 ```text
-granary-server debug-grant revoke --dir D --incarnation I --expected-revision R --generation G
-granary-server debug-grant show --dir D
+gran server debug-grant revoke --dir D --incarnation I --expected-revision R --generation G
+gran server debug-grant show --dir D
 ```
 
 Revoke writes a tombstone: it increments the revision, sets the action to

@@ -20,6 +20,7 @@ mod completion;
 mod explore;
 pub(crate) mod newest;
 pub(crate) mod profile;
+mod sibling;
 pub(crate) mod status;
 
 use completion::Value::{self, Choices, Path, Switch, TrustWord, Word};
@@ -302,6 +303,13 @@ const COMMANDS: &[Command] = &[
             &[],
         )
     },
+    Command::new(
+        "server",
+        "gran server [arguments]\n\nRun the server installed beside gran. With no arguments, show its help. Use 'gran server serve' to serve.\nGran's own options are not accepted before 'server'.",
+        "Run the installed GranaryFS server",
+        &[],
+        &[],
+    ),
     Command {
         children: Some(CARD_COMMANDS),
         ..Command::new(
@@ -469,6 +477,45 @@ const ADDON_COMMANDS: &[Command] = &[Command::new(
 
 pub(super) fn invoke_addon(operands: &[OsString]) -> ExitCode {
     addon::invoke(operands)
+}
+
+const SERVER_EXECUTABLE: &str = "granary-server";
+
+/// Replaces gran with the installed server, defaulting to the server's help.
+pub(super) fn invoke_server(operands: &[OsString]) -> ExitCode {
+    use sibling::{ExecError, ExecPolicy, exec_sibling};
+
+    let help = [OsString::from("--help")];
+    let operands = if operands.is_empty() { &help } else { operands };
+    match exec_sibling(
+        SERVER_EXECUTABLE,
+        operands,
+        &crate::admission::process_credentials(),
+        ExecPolicy::CheckSelfLink,
+    ) {
+        ExecError::SetId(error) => {
+            terminal::write_line(format_args!("gran server: {error}"));
+            ExitCode::FAILURE
+        }
+        ExecError::Locate(error) => {
+            terminal::write_line(format_args!(
+                "gran server: cannot locate the gran executable: {error}"
+            ));
+            ExitCode::from(126)
+        }
+        ExecError::Missing => {
+            terminal::write_line(format_args!(
+                "gran server: granary-server is not installed beside gran. Install the granary-server package: https://granaryfs.com/docs/install/server"
+            ));
+            ExitCode::from(127)
+        }
+        ExecError::Execute(error) => {
+            terminal::write_line(format_args!(
+                "gran server: cannot execute {SERVER_EXECUTABLE}: {error}"
+            ));
+            ExitCode::from(126)
+        }
+    }
 }
 
 const CARD_COMMANDS: &[Command] = &[Command::new(

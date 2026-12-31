@@ -9,7 +9,7 @@
 # Inventory derived from the CLI dispatch and its local callees:
 #   main.rs: dispatch, pins/origin/wire arguments, clock, snapshot exit;
 #   command.rs and command/completion.rs: help, version and completion;
-#   command/addon.rs: the add-on dispatch, which execs only an installed sibling;
+#   command/addon.rs and command/sibling.rs: add-on dispatch and installed sibling exec;
 #   attach.rs: parsing, admission, preflight, session, daemon and shutdown;
 #   attach/boot.rs: the directories and the checks of a mount at boot;
 #   attach/dead_mount.rs: removal of a mount by name whose process has ended;
@@ -18,7 +18,7 @@
 #   attach/control/support.rs: bounded support-producer lifecycle and framing;
 #   attach/mount_table.rs: mount preflight and shutdown verification;
 #   attach/stop_signals.rs: what a stop signal does before and during a mount;
-#   signals.rs: signal mask, taking and sending, shared with the explore console;
+#   signals.rs: signal mask, taking and sending, shared with the explore console and the sibling exec;
 #   admission.rs: process credentials and set-ID refusal;
 #   sink.rs: the protected writer and its destination worker;
 #   logging.rs: output selection, the rotated file and the destination the
@@ -93,6 +93,7 @@ PRODUCTION = {
     "attach/dead_mount.rs", "attach/metrics_export.rs", "attach/startup.rs", "attach/status.rs",
     "attach/stop_signals.rs",
     "command.rs", "command/addon.rs", "command/completion.rs", "command/explore.rs",
+    "command/sibling.rs",
     "command/explore/details.rs", "command/explore/revision.rs",
     "command/explore/revision/preview.rs", "command/explore/revision/reader.rs",
     "command/explore/status.rs", "command/explore/tty.rs",
@@ -151,7 +152,7 @@ TESTS = {
     "command/explore/picker/tests.rs", "command/explore/picker/presentation/tests.rs",
     "command/explore/verify/tests.rs",
     "command/addon/tests.rs", "command/card/tests.rs", "command/newest/tests.rs", "command/status/tests.rs",
-    "command/profile/tests.rs",
+    "command/profile/tests.rs", "command/sibling/tests.rs",
 }
 # These are item identities, never spans. Their bodies belong to other verbs.
 OUTSIDE = {
@@ -178,6 +179,7 @@ REQUIRED = {
     "attach/metrics_export.rs": {"Options::prepare", "read_configuration", "start_with", "start", "record_event"},
     "command.rs": {"request", "answer", "invalid_top_level", "help_for", "write_information"},
     "command/addon.rs": {"executable", "invoke"},
+    "command/sibling.rs": {"exec_sibling"},
     "command/completion.rs": {"candidates", "invoke"},
     "command/explore.rs": {"invoke"},
     "main.rs": {"main", "usage", "cmd_mount_gran", "env_filter_from",

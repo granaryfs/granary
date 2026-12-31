@@ -312,7 +312,7 @@ fn startup_log_filter(value: Option<&OsStr>) -> Result<EnvFilter, &'static str> 
 )]
 fn main() {
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-    if !args.is_empty() {
+    if !args.is_empty() && !matches!(args.as_slice(), [word] if word == "serve") {
         command_line(&args);
     }
 
@@ -1028,6 +1028,13 @@ fn command_line_code(
         return (write_information(information, out, err), None);
     }
     match args.first().and_then(|arg| arg.to_str()) {
+        Some("serve") => {
+            let _reported = write!(
+                err,
+                "serve takes no arguments, so run granary-server serve\n{COMMAND_LINE_USAGE}"
+            );
+            (EXIT_USAGE, None)
+        }
         Some("support-export") => {
             let mut diagnostic = Vec::new();
             let code =

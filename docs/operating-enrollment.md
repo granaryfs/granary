@@ -8,7 +8,7 @@ certificate's public key is **enrolled**: recorded in the server's enrollment
 set. Each entry binds the public key digest to a principal and that
 principal's tenant. The set is one file,
 `ENROLLMENT`, in a directory on the server's host. Only the local
-`granary-server enrollment` verbs write it; nothing on the wire does. This page
+`gran server enrollment` verbs write it; nothing on the wire does. This page
 is for whoever keeps that directory: how to provision it, who runs the verbs,
 what each one does, and what the server answers when the file is not
 readable. Use the enrollment commands below to create and update the file.
@@ -103,12 +103,15 @@ writes nothing.
 ## The verbs
 
 ```
-granary-server enrollment mint    --tenant T --credential C --dir D
-granary-server enrollment attach  --principal P --credential C --dir D
-granary-server enrollment revoke  --credential C --dir D
-granary-server enrollment retire  --principal P --dir D
-granary-server enrollment list    --dir D
+gran server enrollment mint    --tenant T --credential C --dir D
+gran server enrollment attach  --principal P --credential C --dir D
+gran server enrollment revoke  --credential C --dir D
+gran server enrollment retire  --principal P --dir D
+gran server enrollment list    --dir D
 ```
+
+On a machine with only the server package, use `granary-server` instead of
+`gran server` in these commands.
 
 Every verb also takes `--accept-unsupported-filesystem`. `D` is the
 directory's absolute path. `C` is a credential: either its written digest,
@@ -153,7 +156,7 @@ and on a set the server would not use, one line, `unavailable <reason>:
 | 65 | refused, **nothing written**: the set refused the change, the directory or a file failed its check, an I/O failure stopped the verb before the rename that publishes a change (locking the directory, removing a leftover `ENROLLMENT.tmp`, reading the set, or creating, writing or syncing the temporary; the message says nothing was changed); for `list`, the set is unavailable |
 | 74 | I/O failure from the rename on: the change **may or may not** be visible. Run `list` before retrying |
 
-Run `granary-server` with no arguments to serve. A server without an authority
+Run `gran server serve` to serve in the foreground. A server without an authority
 defaults to read-only. An authority server admits writes according to its
 enrollment set. See [publishing through the client](operating-the-server.md#publishing-through-the-client)
 for the legacy publishing upgrade.

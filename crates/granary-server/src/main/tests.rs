@@ -82,6 +82,7 @@ fn help_words_write_the_full_usage() {
         assert!(err.is_empty(), "{word}: {err:?}");
         out.clear();
     }
+    assert!(usage.contains("       granary-server serve\n"), "{usage}");
     assert!(usage.contains("       granary-server --help\n"), "{usage}");
     assert!(
         usage.contains("       granary-server --version\n"),
@@ -89,9 +90,10 @@ fn help_words_write_the_full_usage() {
     );
 }
 
+/// Information commands and `serve` report usage when given an extra argument.
 #[test]
 fn information_words_refuse_an_extra_argument() {
-    for word in ["--version", "-V", "version", "--help", "-h"] {
+    for word in ["--version", "-V", "version", "--help", "-h", "serve"] {
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let args = [word, "extra"].map(OsString::from);
         let result = command_line_code(&args, &mut out, &mut err);

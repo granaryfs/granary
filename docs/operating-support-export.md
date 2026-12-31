@@ -30,8 +30,11 @@ files refuse the whole export, including before the first snapshot tick.
 
 ## Command and archive contents
 
+On a machine with only the server package, use `granary-server` instead of
+`gran server` in this command.
+
 ```text
-granary-server support-export --support-dir S --state-dir D --out A \
+gran server support-export --support-dir S --state-dir D --out A \
   [--incarnation incarnation:<32 lowercase hex>] \
   [--accept-unsupported-filesystem]
 ```

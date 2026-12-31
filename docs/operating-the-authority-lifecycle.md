@@ -7,11 +7,14 @@ Run these local commands as the state directory's owner or as root, with the
 server stopped. They require no server configuration, publisher keys or store
 access. They are not wire operations.
 
+On a machine with only the server package, use `granary-server` instead of
+`gran server` in the commands of this guide.
+
 Provision the state directory before using either command:
 
 ```sh
 install -d -o granary -g granary -m 0700 /var/lib/granary/authority
-sudo -u granary granary-server initialise \
+sudo -u granary gran server initialise \
   --state-dir /var/lib/granary/authority --volume software
 ```
 
@@ -63,7 +66,7 @@ restart retaining that kernel, remount or successful re-sync does not clear it.
 After reboot, while the server remains stopped:
 
 ```sh
-sudo -u granary granary-server unfence --state-dir /var/lib/granary/authority
+sudo -u granary gran server unfence --state-dir /var/lib/granary/authority
 ```
 
 Unfence refuses a marker that says running in this boot or an intact marker of
@@ -157,7 +160,7 @@ for the warning about a root without a trusted signature. Without that warning, 
 [manual restoration](#manual-restoration).
 
 Configuration does not initialise a volume. Before intent availability, stop the
-server and run explicit `granary-server initialise` under the directory lock and
+server and run explicit `gran server initialise` under the directory lock and
 marker rules above. Creation installs and syncs the intent snapshot before
 publishing the log; an existing snapshot is validated and rebound while preserving
 all allocator, row, exact root and saved-grant state. Startup and minute maintenance
