@@ -199,7 +199,15 @@ fn take_rows<T>(
         return Err(DecodeError::Truncated.into());
     }
     let mut rows = Vec::new();
-    rows.try_reserve_exact(count)
+    #[cfg(test)]
+    let reservation = if tests::FAIL_ROW_RESERVATION.replace(false) {
+        usize::MAX
+    } else {
+        count
+    };
+    #[cfg(not(test))]
+    let reservation = count;
+    rows.try_reserve_exact(reservation)
         .map_err(|_| allocation_error)?;
     for _ in 0..count {
         rows.push(take(cursor)?);

@@ -3,7 +3,9 @@
 
 use super::super::{OrderedBlock, RecordDecodeError, tests::ordered_descriptor};
 use super::*;
-use crate::lists::tests::{LEAF, Parts, block, child_rows, ordered_leaf, put, sink};
+use crate::lists::tests::{
+    FAIL_ROW_RESERVATION, LEAF, Parts, block, child_rows, ordered_leaf, put, sink,
+};
 use crate::manifest::Name;
 use std::io;
 
@@ -825,4 +827,93 @@ fn scoped_descriptor_rejects_trailing_bytes() {
         });
     let trailing = ListDecodeError::Decode(DecodeError::TrailingBytes { remaining: 1 });
     assert_eq!(refusals, [Err(trailing.clone()), Err(trailing)]);
+}
+
+/// Enforces the tighter leaf cap even if a fetch supplies more bytes.
+#[test]
+fn scoped_rows_bounded_checks_returned_block_size() {
+    let [_, _, fixture] = scope_fixtures();
+    let leaf = scoped_block(
+        ordered_leaf(fixture.selector, (0..16).map(|n| [n])),
+        &fixture.wire,
+        fixture.selector,
+    );
+    let cap = leaf.len();
+    let mut oversized = leaf.clone();
+    oversized.push(0);
+    for bytes in [leaf, oversized] {
+        let id = GrainId::of(&bytes);
+        let list =
+            ScopedList::decode(&ordered_descriptor(16, id), fixture.scope, fixture.kind).unwrap();
+        let result = list
+            .rows_bounded(
+                16,
+                RecordOperation::Read,
+                Some((1, 1)),
+                |seen, limit| {
+                    assert_eq!((seen, limit), (id, cap));
+                    Ok::<_, io::Error>(Some(bytes.as_slice()))
+                },
+                key,
+                |a, b, _| Ok(a.cmp(b)),
+            )
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>();
+        if bytes.len() == cap {
+            assert_eq!(result.unwrap(), (0..16).collect::<Vec<_>>());
+        } else {
+            assert!(matches!(
+                result,
+                Err(ListReadError::Decode(ListDecodeError::Record(
+                    RecordDecodeError::TooLarge
+                )))
+            ));
+        }
+    }
+}
+
+#[test]
+fn scoped_rows_bounded_checks_the_complete_leaf_before_reserving_rows() {
+    let [_, fixture, _] = scope_fixtures();
+    let mut trailing = ordered_leaf(fixture.selector, [[1], [2]]);
+    trailing.push(0);
+    let oversized = vec![0; SCOPED_ROW_MAX_BYTES + 1];
+    for (leaf, max, expected) in [
+        (
+            trailing,
+            1,
+            ListDecodeError::Decode(DecodeError::TrailingBytes { remaining: 1 }),
+        ),
+        (
+            ordered_leaf(fixture.selector, [&oversized, &oversized]),
+            oversized.len(),
+            ListDecodeError::Record(RecordDecodeError::TooLarge),
+        ),
+    ] {
+        let leaf = scoped_block(leaf, &fixture.wire, fixture.selector);
+        let list = ScopedList::decode(
+            &ordered_descriptor(2, GrainId::of(&leaf)),
+            fixture.scope,
+            fixture.kind,
+        )
+        .unwrap();
+        let mut rows = list
+            .rows_bounded(
+                2,
+                RecordOperation::Read,
+                Some((1, max)),
+                |_, _| Ok::<_, io::Error>(Some(leaf.as_slice())),
+                key,
+                |a, b, _| Ok(a.cmp(b)),
+            )
+            .unwrap();
+        FAIL_ROW_RESERVATION.set(true);
+        let result = rows.next().unwrap();
+        let pending = FAIL_ROW_RESERVATION.replace(false);
+        assert!(
+            matches!(&result, Err(ListReadError::Decode(error)) if *error == expected),
+            "expected {expected:?}, got {result:?}"
+        );
+        assert!(pending);
+    }
 }

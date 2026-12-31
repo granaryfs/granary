@@ -8,7 +8,7 @@ use std::iter::{Peekable, from_fn};
 use std::vec::IntoIter;
 
 use crate::encoding::record::{
-    HEADER_LEN, RecordDecodeError, RecordKind, RecordOperation, open_record_envelope,
+    HEADER_LEN, RecordDecodeError, RecordKind, RecordOperation, open_record_for_operation,
     take_bounded_bytes, write_bytes,
 };
 use crate::encoding::{Cursor, DecodeError, TEST_VERSION};
@@ -110,6 +110,8 @@ fn take_row_bytes(
 struct BlockFormat {
     scope: Option<RecordScope>,
     selector: u8,
+    operation: RecordOperation,
+    leaf_row_bounds: Option<(usize, usize)>,
 }
 
 impl BlockFormat {
@@ -118,7 +120,15 @@ impl BlockFormat {
         Self {
             scope: None,
             selector: T::SELECTOR,
+            operation: RecordOperation::Read,
+            leaf_row_bounds: None,
         }
+    }
+
+    /// Limits caller-supplied leaf row widths to the row codec's maximum.
+    fn leaf_row_bounds<T: OrderedRow>(self) -> Option<(usize, usize)> {
+        self.leaf_row_bounds
+            .map(|(min, max)| (min, max.min(T::MAX_BYTES)))
     }
 
     /// Counts the header bytes added by the scope after its mode.
@@ -160,9 +170,12 @@ impl BlockFormat {
 }
 
 /// Returns the complete byte cap for the selected rows and scope at this height.
-const fn block_cap<T: OrderedRow>(format: BlockFormat, height: u8) -> usize {
+fn block_cap<T: OrderedRow>(format: BlockFormat, height: u8) -> usize {
     let row_bytes = if height == 0 {
-        COUNT_BYTES + T::MAX_BYTES
+        let max = format
+            .leaf_row_bounds::<T>()
+            .map_or(T::MAX_BYTES, |(_, max)| max);
+        COUNT_BYTES + max
     } else {
         CHILD_BYTES
     };
@@ -268,12 +281,12 @@ impl<T: OrderedRow> OrderedBlock<T> {
         bytes: &[u8],
         format: BlockFormat,
     ) -> Result<(Self, u8, u64), ListDecodeError> {
-        let envelope = open_record_envelope(
+        let envelope = open_record_for_operation(
             bytes,
             RecordKind::OrderedBlock,
             TEST_VERSION,
-            RecordOperation::Read as u8,
-            block_cap::<T>(format, 0),
+            format.operation,
+            block_cap::<T>(format, 0).max(block_cap::<T>(format, 1)),
         )
         .map_err(ListDecodeError::Record)?;
         let mut cursor = Cursor::new(envelope.body());
@@ -295,6 +308,31 @@ impl<T: OrderedRow> OrderedBlock<T> {
         let count = usize::try_from(count).map_err(|_| DecodeError::Truncated)?;
         let allocation = ListDecodeError::OrderedBlockAllocationFailed;
         let part = if height == 0 {
+            if let Some((min, max)) = format.leaf_row_bounds::<T>() {
+                let fields = cursor.remaining_bytes();
+                if count > fields.len() / COUNT_BYTES.saturating_add(min) {
+                    return Err(DecodeError::Truncated.into());
+                }
+                // Check widths and exhaustion before reserving the row vector or copying a row.
+                let mut widths = Cursor::new(fields);
+                for _ in 0..count {
+                    let row = take_bounded_bytes(&mut widths, max, "scoped row length").map_err(
+                        |error| match error {
+                            DecodeError::CapExceeded { .. } => {
+                                ListDecodeError::Record(RecordDecodeError::TooLarge)
+                            }
+                            other => other.into(),
+                        },
+                    )?;
+                    if row.len() < min {
+                        return Err(DecodeError::Invalid {
+                            what: "scoped row length",
+                        }
+                        .into());
+                    }
+                }
+                widths.finish()?;
+            }
             Self::Leaf(take_rows(
                 &mut cursor,
                 count,
