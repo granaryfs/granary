@@ -27,7 +27,7 @@
 use std::cmp::Ordering;
 use std::error::Error;
 
-use crate::encoding::record::RecordKind;
+use crate::encoding::record::{RecordKind, RecordOperation};
 use crate::encoding::{Cursor, DecodeError};
 use crate::hash::{GrainId, HashAlgorithm};
 use crate::sheaf::take_id;
@@ -119,6 +119,8 @@ impl BlockFormat {
         Ok(Self {
             scope: Some(scope),
             selector: kind as u8,
+            operation: RecordOperation::Read,
+            leaf_row_bounds: None,
         })
     }
 }
@@ -239,6 +241,29 @@ impl ScopedList {
         self,
         max_rows: u64,
         fetch: F,
+        decode_row: impl FnMut(&[u8], &mut F) -> Result<(T, K), ListReadError<E>>,
+        compare: impl FnMut(&K, &K, &mut F) -> Result<Ordering, ListReadError<E>>,
+    ) -> Result<impl Iterator<Item = Result<T, ListReadError<E>>>, ListReadError<E>>
+    where
+        F: FnMut(GrainId, usize) -> Result<Option<B>, E>,
+    {
+        self.rows_bounded(
+            max_rows,
+            RecordOperation::Read,
+            None,
+            fetch,
+            decode_row,
+            compare,
+        )
+    }
+
+    /// Walks scoped rows with the caller's operation and optional inclusive leaf row byte bounds.
+    pub(crate) fn rows_bounded<T, K, E: Error + Send + Sync + 'static, B: AsRef<[u8]>, F>(
+        self,
+        max_rows: u64,
+        operation: RecordOperation,
+        leaf_row_bounds: Option<(usize, usize)>,
+        fetch: F,
         mut decode_row: impl FnMut(&[u8], &mut F) -> Result<(T, K), ListReadError<E>>,
         mut compare: impl FnMut(&K, &K, &mut F) -> Result<Ordering, ListReadError<E>>,
     ) -> Result<impl Iterator<Item = Result<T, ListReadError<E>>>, ListReadError<E>>
@@ -252,9 +277,14 @@ impl ScopedList {
             });
         }
         let mut previous = None;
-        Ok(self
-            .list
-            .rows_with_format(self.format, fetch, move |row: ScopedRow, fetch| {
+        Ok(self.list.rows_with_format(
+            BlockFormat {
+                operation,
+                leaf_row_bounds,
+                ..self.format
+            },
+            fetch,
+            move |row: ScopedRow, fetch| {
                 let (row, key) = decode_row(&row.0, fetch)?;
                 if let Some(prior) = &previous {
                     check_order(
@@ -272,7 +302,8 @@ impl ScopedList {
                 }
                 previous = Some(key);
                 Ok(row)
-            }))
+            },
+        ))
     }
 }
 
