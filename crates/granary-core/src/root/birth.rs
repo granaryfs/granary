@@ -10,8 +10,7 @@ use crate::encoding::control_slot::SLOT_MAX_BYTES;
 use crate::encoding::record::{
     AuthoritySet, BIRTH_MAX_BYTES, ED25519, Extensions, HEADER_LEN, Line, RecordDecodeError,
     RecordKind, RecordOperation, SignedRecord, encode_record, hash_record,
-    open_record_for_operation, open_signed_record, take_bounded_bytes, take_required_feature_ids,
-    write_bytes,
+    open_record_for_operation, open_signed_record, take_required_feature_ids,
 };
 use crate::encoding::{Cursor, DecodeError, TEST_VERSION, take_optional, write_optional};
 use crate::hash::{GrainId, HashAlgorithm};
@@ -26,7 +25,7 @@ use crate::sheaf::take_id;
 use crate::thresh::CHUNKER_SPEC;
 
 use super::grant::take_index;
-use super::{ControlRoute, ReceiptSetup, VOLUME_NAME_MAX, VolumeName, invalid};
+use super::{ControlRoute, ReceiptSetup, VolumeName, invalid};
 
 /// The structural declarations in a volume birth. A decoded birth carries no authority.
 #[derive(Debug)]
@@ -216,12 +215,7 @@ impl<'a> Birth<'a> {
     /// Takes the complete body, sharing field validation between encode and decode.
     fn take_body(bytes: &'a [u8], operation: RecordOperation) -> Result<Self, RecordDecodeError> {
         let mut cursor = Cursor::new(bytes);
-        let label = VolumeName::from_bytes(take_bounded_bytes(
-            &mut cursor,
-            VOLUME_NAME_MAX,
-            "birth label",
-        )?)
-        .map_err(|_| invalid("birth label"))?;
+        let label = VolumeName::take(&mut cursor, "birth label")?;
         let nonce = take_nonzero_id(&mut cursor, "birth nonce")?;
         let instance = take_nonzero_id(&mut cursor, "birth instance")?;
         let line = Line::take(&mut cursor)?;
@@ -313,9 +307,7 @@ impl<'a> Birth<'a> {
         if variable_len > BIRTH_MAX_BYTES {
             return Err(RecordDecodeError::TooLarge);
         }
-        write_bytes(self.label.as_str().as_bytes(), &mut |field| {
-            bytes.extend_from_slice(field);
-        });
+        self.label.write(bytes);
         bytes.extend_from_slice(&self.nonce);
         bytes.extend_from_slice(&self.instance);
         bytes.extend_from_slice(&self.line.to_bytes());
@@ -422,4 +414,4 @@ fn list_field_error(error: ListDecodeError) -> RecordDecodeError {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

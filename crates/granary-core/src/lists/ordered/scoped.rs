@@ -227,6 +227,11 @@ impl ScopedList {
         Ok(())
     }
 
+    /// Returns the descriptor's total row count without fetching blocks.
+    pub(crate) const fn row_count(self) -> u64 {
+        self.list.row_count
+    }
+
     /// Yields decoded rows in strict order, stopping at the first error.
     ///
     /// The fetch callback must honor the supplied complete block cap. The
@@ -351,6 +356,10 @@ pub(crate) fn probe_block(data: &[u8]) -> bool {
         (RecordScope::BirthNonce([0x21; 16]), ScopedRowKind::Setting),
         (RecordScope::BirthNonce([0x21; 16]), ScopedRowKind::Path),
         (RecordScope::Inventory(id), ScopedRowKind::CustodyMember),
+        (
+            RecordScope::Inventory([0x32; 16]),
+            ScopedRowKind::CustodyMember,
+        ),
     ] {
         let Ok(format) = BlockFormat::scoped(scope, kind) else {
             continue;

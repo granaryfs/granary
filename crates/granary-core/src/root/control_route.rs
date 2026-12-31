@@ -63,7 +63,7 @@ impl RootLocator {
     }
 
     /// Appends the locator without an envelope.
-    fn write(self, bytes: &mut Vec<u8>) {
+    pub(super) fn write(self, bytes: &mut Vec<u8>) {
         bytes.push(self.protocol as u8);
         self.namespace.write(bytes);
         self.root.write(bytes);

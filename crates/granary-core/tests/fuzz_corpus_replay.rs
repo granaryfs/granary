@@ -716,6 +716,11 @@ fn ordered_blocks_replay_reaches_scoped_block_and_value_probes() {
             "one-scoped-custody-leaf seed must be accepted as a scoped block",
         ),
         (
+            read_seed("lab-custody-block"),
+            scoped_ok,
+            "lab-custody-block seed must be accepted as a scoped block",
+        ),
+        (
             foreign_custody_leaf,
             rejected,
             "one-foreign-scoped-custody-leaf seed must be refused because its inventory identity differs from the probe scope",
@@ -1107,5 +1112,74 @@ fn birth_body_refuses_noncanonical_fields() {
                 "offset {offset}, tag {reserved}",
             );
         }
+    }
+}
+
+/// Replays the custody, inventory and inline member through the payload decoders.
+#[test]
+fn custody_seeds_reach_their_own_codecs() {
+    use granary_core::encoding::DecodeError;
+    use granary_core::encoding::record::{RecordDecodeError, RecordKind};
+    use granary_core::testkit::record_decode_probe;
+
+    for (seed, selector, kind, trailing) in [
+        (
+            include_bytes!("../fuzz/corpus/record_decode/lab-directory-custody").as_slice(),
+            17,
+            RecordKind::CustodyMarker,
+            DecodeError::TrailingBytes { remaining: 1 }.into(),
+        ),
+        (
+            include_bytes!("../fuzz/corpus/record_decode/lab-authority-inventory").as_slice(),
+            18,
+            RecordKind::AuthorityInventory,
+            RecordDecodeError::TooLarge,
+        ),
+        (
+            include_bytes!("../fuzz/corpus/record_decode/lab-custody-member").as_slice(),
+            19,
+            RecordKind::AuthorityInventory,
+            DecodeError::TrailingBytes { remaining: 1 }.into(),
+        ),
+    ] {
+        assert_eq!(seed[0], selector);
+        assert_eq!(
+            record_decode_probe(seed),
+            Some(Ok(kind)),
+            "selector {selector}"
+        );
+        let mut bytes = seed.to_vec();
+        bytes.push(0);
+        assert_eq!(record_decode_probe(&bytes), Some(Err(trailing)));
+        for cut in 1..seed.len() {
+            assert_eq!(
+                record_decode_probe(&seed[..cut]),
+                Some(Err(DecodeError::Truncated.into())),
+                "selector {selector}, cut {cut}"
+            );
+        }
+    }
+}
+
+/// Replays the corrected provisioner fixture through the signed-frame selector.
+#[test]
+fn custody_namespace_seed_reaches_the_signed_frame() {
+    use granary_core::encoding::record::{RecordDecodeError, RecordKind};
+    use granary_core::testkit::record_decode_probe;
+
+    let seed = include_bytes!("../fuzz/corpus/record_decode/lab-provisioned-namespace");
+    assert_eq!(seed.len(), 306);
+    assert_eq!(seed[0], 4);
+    assert_eq!(
+        record_decode_probe(seed),
+        Some(Ok(RecordKind::NamespaceIdentity))
+    );
+    for algorithm in (0..=255).filter(|&tag| tag != 1) {
+        let mut bad = *seed;
+        bad[208] = algorithm;
+        assert_eq!(
+            record_decode_probe(&bad),
+            Some(Err(RecordDecodeError::InvalidSigner))
+        );
     }
 }

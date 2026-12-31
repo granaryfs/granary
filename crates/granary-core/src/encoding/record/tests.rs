@@ -1128,7 +1128,7 @@ fn extensions_validate_all_frames_before_refusing_required() {
 }
 
 /// Enumerates the independent genesis children, including nonce-scoped leaf rows.
-fn genesis_child_records() -> Vec<(RecordKind, &'static [u8])> {
+pub(crate) fn genesis_child_records() -> Vec<(RecordKind, &'static [u8])> {
     let mut examples = Vec::new();
     let mut children = CHILDREN;
     while !children.is_empty() {

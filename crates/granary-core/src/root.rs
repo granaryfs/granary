@@ -68,12 +68,14 @@
 //! future tuple must still DECODE (so a reader can say what it found),
 //! and the decision to refuse it belongs to the mount path.
 
+use crate::encoding::record::{take_bounded_bytes, write_bytes};
 use crate::encoding::{self, Cursor, DecodeError, ObjectType};
 use crate::hash::{GRAIN_ID_BINARY_LEN, GrainId};
 use crate::sheaf::{push_optional_id, push_timestamp, take_id, take_optional_id, take_timestamp};
 
 mod birth;
 mod control_route;
+mod custody;
 mod grant;
 mod receipt_setup;
 mod setting;
@@ -85,6 +87,9 @@ pub use birth::{Birth, BirthProfiles, CoApproverChoice, RecoveryChoice};
 pub use control_route::{
     CheckedControlLayout, ClosingForm, ControlList, ControlRoute, ControlRouteConfig,
     ControlRouteError, CopyLane, NumberedScope, RootLocation, RootLocator, RootProtocol,
+};
+pub use custody::{
+    AuthorityInventory, CustodyBinding, CustodyMarker, CustodyMember, DirectoryUse, verify_custody,
 };
 pub use grant::{Grant, GrantId, GrantScope, Role};
 pub use receipt_setup::{ReceiptMode, ReceiptPlace, ReceiptRound, ReceiptSetup};
@@ -310,6 +315,19 @@ impl std::fmt::Display for VolumeNameError {
 impl std::error::Error for VolumeNameError {}
 
 impl VolumeName {
+    /// Takes a volume label with a u64 length prefix and the caller's field name.
+    fn take(cursor: &mut Cursor<'_>, what: &'static str) -> Result<Self, DecodeError> {
+        Self::from_bytes(take_bounded_bytes(cursor, VOLUME_NAME_MAX, what)?)
+            .map_err(|_| invalid(what))
+    }
+
+    /// Appends a volume label with a u64 length prefix.
+    fn write(&self, bytes: &mut Vec<u8>) {
+        write_bytes(self.as_str().as_bytes(), &mut |field| {
+            bytes.extend_from_slice(field);
+        });
+    }
+
     /// The label rules, stated ONCE — both constructors and therefore
     /// the decoder share them, so a name the decoder accepts is exactly
     /// a name the writer could have built.

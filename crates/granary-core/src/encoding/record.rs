@@ -773,3 +773,5 @@ pub fn hash_record(bytes: &[u8], cap: usize) -> Result<GrainId, RecordDecodeErro
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::genesis_child_records;
