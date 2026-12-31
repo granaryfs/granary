@@ -216,6 +216,22 @@ jobs:
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         with:
           subject-path: bundle/files/*
+      - name: Attest the client SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          sbom-path: bundle/files/granary-client-${{ needs.assemble.outputs.version }}-linux-x86_64.cdx.json
+          subject-path: |
+            bundle/files/granary-client-${{ needs.assemble.outputs.version }}-linux-amd64.deb
+            bundle/files/granary-client-${{ needs.assemble.outputs.version }}-linux-x86_64.rpm
+            bundle/files/granary-client-${{ needs.assemble.outputs.version }}-el7-x86_64.rpm
+            bundle/files/granary-client-${{ needs.assemble.outputs.version }}-linux-x86_64.tar.gz
+      - name: Attest the server SBOM
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          sbom-path: bundle/files/granary-server-${{ needs.assemble.outputs.version }}-linux-x86_64.cdx.json
+          subject-path: |
+            bundle/files/granary-server-${{ needs.assemble.outputs.version }}-linux-amd64.deb
+            bundle/files/granary-server-${{ needs.assemble.outputs.version }}-linux-x86_64.rpm
       - name: Draft, upload, verify and publish the prerelease
         run: |
           set -euo pipefail

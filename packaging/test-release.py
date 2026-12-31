@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Offline controls for assembling, installing and publishing release files."""
 
+import csv
 import hashlib
 import io
 from itertools import chain, takewhile
@@ -40,6 +41,8 @@ with open(os.environ["LOG"], "a") as log:
 """
 SBOMS = ("granary-client-0.1.0-alpha.1-linux-x86_64.cdx.json",
          "granary-server-0.1.0-alpha.1-linux-x86_64.cdx.json")
+SBOM_VERIFY = "gh attestation verify FILE --repo granaryfs/granary --predicate-type https://cyclonedx.org/bom"
+ATTEST_ACTION = "actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6"
 GRAN = b"a small gran program\n"
 GRAN_DIGEST = hashlib.sha256(GRAN).hexdigest()
 GRAN_MEMBER = f"{ARCHIVE.removesuffix('.tar.gz')}/gran"
@@ -303,10 +306,17 @@ class ReleaseTest(ScratchTest):
                      f"- `{SBOMS[1]}` – CycloneDX SBOM for the server binary.",
                      f"- `{ARCHIVE}.sha256` – ", "- `SHA256SUMS` – ",
                      "sha256sum --check --ignore-missing SHA256SUMS",
-                     "gh attestation verify FILE --repo granaryfs/granary"):
+                     "`gh attestation verify FILE --repo granaryfs/granary`"):
             self.assertIn(line, body)
         self.assertNotIn("Older release.", body)
         self.assertIn("has-release-notes=true", self.outputs.read_text())
+
+    def test_sbom_verification_instructions(self):
+        for source, text in (("release notes", self.assemble()),
+                             ("packaging README", (PACKAGING / "README.md").read_text())):
+            with self.subTest(source=source):
+                self.assertIn(f"`{SBOM_VERIFY}`", text)
+                self.assertIn("this repository's workflow bound the SBOM to that file", " ".join(text.split()))
 
     def test_summary_supplies_the_signed_tag_command_for_the_built_commit(self):
         sha = "a" * 40
@@ -405,9 +415,29 @@ class ReleaseTest(ScratchTest):
             elif action == "actions/download-artifact":
                 shutil.copytree(self.artifacts / settings["name"], directory / settings["path"], symlinks=True)
             elif action == "actions/attest":
-                attested = sorted(path.name for path in directory.glob(settings["subject-path"]))
+                call = ["attest"]
+                sbom = settings.get("sbom-path")
+                if sbom:
+                    self.assertEqual(step["uses"], ATTEST_ACTION, "SBOM attestation action pin")
+                    self.assertTrue((directory / sbom).is_file(), f"SBOM not found: {sbom}")
+                    # The action takes a file for CycloneDX only if it has these fields.
+                    document = json.loads((directory / sbom).read_bytes())
+                    for field in ("bomFormat", "serialNumber", "specVersion"):
+                        self.assertTrue(document.get(field), f"SBOM without {field}")
+                    call = ["attest-sbom", Path(sbom).name]
+                # The guard preserves the literal block marker and indentation.
+                records = csv.reader(settings["subject-path"].removeprefix("|\n").splitlines(), skipinitialspace=True)
+                patterns = [field.strip() for row in records for field in row if field.strip()]
+                self.assertTrue(patterns, "attestation needs a subject path")
+                attested = []
+                for pattern in patterns:
+                    if sbom:
+                        self.assertNotRegex(pattern, r"^!|[*?\[\]]", "SBOM subject must be a literal path")
+                    matches = [path.name for path in directory.glob(pattern) if path.is_file()]
+                    self.assertTrue(matches, f"subject not found: {pattern}")
+                    attested.extend(matches)
                 with self.log.open("a") as log:
-                    print(json.dumps(["attest", *attested]), file=log)
+                    print(json.dumps([*call, *sorted(attested)]), file=log)
             else:
                 self.assertEqual(action, "")
                 output = temporary / "step-output"
@@ -822,6 +852,74 @@ match args:
         bundle = self.artifacts / self.context["needs.assemble.outputs.bundle"]
         self.assertEqual((uploaded / "notes").read_bytes(), (bundle / "release-notes.md").read_bytes())
         self.assertEqual(calls[-1], ["api", f"repos/granaryfs/granary/releases/tags/v{VERSION}"])
+
+    def assert_sbom_attestations(self):
+        """Check both SBOM bindings and their position in the replayed publish job."""
+        result, calls, _ = self.publish()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        sboms = [["attest-sbom", SBOMS[0], *sorted((DEBS[0], RPMS[0], EL7, ARCHIVE))],
+                 ["attest-sbom", SBOMS[1], *sorted((DEBS[1], RPMS[1]))]]
+        self.assertCountEqual([call for call in calls if call[0] == "attest-sbom"], sboms,
+                              "incorrect SBOM bindings")
+        provenance, = (index for index, call in enumerate(calls) if call[0] == "attest")
+        draft, = (index for index, call in enumerate(calls) if call[:2] == ["release", "create"])
+        for attestation in sboms:
+            self.assertLess(provenance, calls.index(attestation), "SBOM attested before provenance")
+            self.assertLess(calls.index(attestation), draft, "SBOM attested after draft creation")
+
+    def test_publish_attests_each_sbom_to_its_downloads(self):
+        """Check the publish job's SBOM bindings using the assembled fixture version."""
+        self.assert_sbom_attestations()
+
+    def test_publish_sbom_attestation_controls(self):
+        """Plant one workflow fault at a time and require the replay check to catch it."""
+        text = WORKFLOW.read_text()
+        version = "${{ needs.assemble.outputs.version }}"
+        client_sbom, server_sbom = (name.replace(VERSION, version) for name in SBOMS)
+        client_deb = DEBS[0].replace(VERSION, version)
+        steps = re.split(r"(?=^      - )", text, flags=re.MULTILINE)
+        self.assertEqual(sum("sbom-path:" in step for step in steps), 2, "expected both SBOM steps")
+        provenance, = (step for step in steps if "subject-path: bundle/files/*" in step)
+        client, = (step for step in steps if f"sbom-path: bundle/files/{client_sbom}" in step)
+        server, = (step for step in steps if f"sbom-path: bundle/files/{server_sbom}" in step)
+        draft, = (step for step in steps if 'gh release create "$TAG"' in step)
+        for step, names in ((client, (DEBS[0], RPMS[0], EL7, ARCHIVE)), (server, (DEBS[1], RPMS[1]))):
+            for name in names:
+                self.assertIn(f"bundle/files/{name.replace(VERSION, version)}\n", step)
+        fixture = self.directory / WORKFLOW.name
+        for fault, changed, diagnostic in (
+            ("swapped SBOMs", text.replace(client, client.replace(client_sbom, server_sbom)).replace(
+                server, server.replace(server_sbom, client_sbom)), "incorrect SBOM bindings"),
+            ("omitted subject", text.replace(f"            bundle/files/{client_deb}\n", ""), "incorrect SBOM bindings"),
+            ("extra subject", text.replace(client, client + "            bundle/files/SHA256SUMS\n"),
+             "incorrect SBOM bindings"),
+            ("glob", text.replace(client_deb, "[g]" + client_deb[1:]), "SBOM subject must be a literal path"),
+            ("missing step", text.replace(server, ""), "incorrect SBOM bindings"),
+            ("wrong action pin", text.replace(client, client.replace(ATTEST_ACTION, "actions/attest@" + "0" * 40)),
+             "SBOM attestation action pin"),
+            ("before provenance", text.replace(provenance + client, client + provenance), "before provenance"),
+            ("after draft", text.replace(server + draft, draft + server), "after draft creation"),
+        ):
+            with self.subTest(fault=fault):
+                self.assertNotEqual(changed, text)
+                fixture.write_text(changed)
+                with patch.dict(globals(), WORKFLOW=fixture), self.assertRaisesRegex(AssertionError, diagnostic):
+                    self.assert_sbom_attestations()
+
+    def test_replay_refuses_missing_attestation_inputs(self):
+        """Reject an absent named input even when another subject is present."""
+        text = WORKFLOW.read_text()
+        fixture = self.directory / WORKFLOW.name
+        for subjects, sbom, diagnostic in (
+            (f"{DEBS[0]}, bundle/files/{DEBS[0]}.missing", SBOMS[0], f"subject not found: bundle/files/{DEBS[0]}.missing"),
+            (DEBS[0], f"{SBOMS[0]}.missing", f"SBOM not found: bundle/files/{SBOMS[0]}.missing"),
+        ):
+            with self.subTest(diagnostic=diagnostic):
+                fixture.write_text(text.replace("subject-path: bundle/files/*",
+                                                f"sbom-path: bundle/files/{sbom}\n"
+                                                f"          subject-path: bundle/files/{subjects}", 1))
+                with patch.dict(globals(), WORKFLOW=fixture), self.assertRaisesRegex(AssertionError, re.escape(diagnostic)):
+                    self.publish()
 
     def test_publish_reports_a_release_of_another_kind(self):
         for failure in ("mutable", "full", "still-draft", "other-tag"):

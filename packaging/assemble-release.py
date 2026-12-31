@@ -161,6 +161,10 @@ def release_notes(version, packages, archive):
             "Run `sha256sum --check --ignore-missing SHA256SUMS` to check that your downloads "
             "match the release checksums. Run `gh attestation verify FILE --repo granaryfs/granary` "
             "with the downloaded filename to verify its build provenance from this repository.\n\n"
+            "For a GranaryFS package or static client archive, run "
+            "`gh attestation verify FILE --repo granaryfs/granary --predicate-type https://cyclonedx.org/bom` "
+            "with the downloaded filename. A successful check shows that this repository's workflow bound "
+            "the SBOM to that file.\n\n"
             f"{body}\n"), versioned
 
 
