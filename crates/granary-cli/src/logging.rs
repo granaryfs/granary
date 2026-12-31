@@ -237,6 +237,12 @@ impl Flags {
             || self.config.is_some()
     }
 
+    /// Whether either explicit option names a log file or configuration file.
+    #[cfg(any(test, target_os = "linux"))]
+    pub(super) fn has_log_file_options(&self) -> bool {
+        self.file.is_some() || self.config.is_some()
+    }
+
     /// Copies the explicit globals with `--log-paths full`.
     pub(crate) fn with_full_paths(&self) -> Self {
         Self {

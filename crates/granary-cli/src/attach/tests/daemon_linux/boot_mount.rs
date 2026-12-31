@@ -82,6 +82,17 @@ impl Machine {
         )
     }
 
+    /// Reads the published file with the credentials of a second local user.
+    fn read_docs_as_other_user(&self) -> std::process::Output {
+        std::process::Command::new("timeout")
+            .args(["10", "/bin/cat"])
+            .arg(self.path("gran/example.com/docs/release"))
+            .uid(65534)
+            .gid(65534)
+            .output()
+            .unwrap()
+    }
+
     /// Path, inode, owner, group, mode and times of everything in both trees.
     fn listing(&self) -> Vec<(PathBuf, [u64; 4], [i64; 4])> {
         let mut open = vec![self.path("gran"), self.path("caches")];
@@ -138,7 +149,7 @@ fn set_mode(path: &Path, mode: u32) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
 }
 
-/// Runs one of the two commands with the arguments of the service.
+/// Runs preparation, a service mount or a manual mount below the fixture root.
 #[test]
 #[ignore = "child of the tests for a mount at boot"]
 fn daemon_linux_boot_child() {
@@ -146,7 +157,8 @@ fn daemon_linux_boot_child() {
     let instance = std::env::var_os("GRANARY_TEST_BOOT_INSTANCE").unwrap();
     let cards = granary_client::VolumeCards::new(base.clone(), 0);
     let places = boot::Places::below(&base);
-    if std::env::var_os("GRANARY_TEST_BOOT").unwrap() == "prepare" {
+    let kind = std::env::var_os("GRANARY_TEST_BOOT").unwrap();
+    if kind == "prepare" {
         let args = [osstr("--systemd-instance"), osstr("--"), instance];
         let code = boot::run(
             &args,
@@ -158,14 +170,26 @@ fn daemon_linux_boot_child() {
         assert_eq!(code, ExitCode::SUCCESS);
         return;
     }
-    stop_signals::watch().unwrap();
     let more = std::env::var("GRANARY_TEST_BOOT_OPTIONS").unwrap_or_default();
-    let args = ["--systemd-instance", "--foreground", "--allow-other"]
-        .into_iter()
-        .chain(more.split_whitespace())
-        .map(OsString::from)
-        .chain([osstr("--"), instance])
-        .collect::<Vec<_>>();
+    let mut args = if kind == "manual" {
+        let mut args = vec![osstr("--foreground")];
+        if std::env::var_os("GRANARY_TEST_MANUAL_DEFAULT_CACHE").is_none() {
+            let cache = std::env::var_os("GRANARY_TEST_MANUAL_CACHE")
+                .unwrap_or_else(|| base.join("manual-cache").into());
+            args.extend([osstr("--cache-dir"), cache]);
+        }
+        args
+    } else {
+        ["--systemd-instance", "--foreground", "--allow-other"]
+            .map(osstr)
+            .to_vec()
+    };
+    args.extend(more.split_whitespace().map(OsString::from));
+    args.extend([osstr("--"), instance]);
+    if let Some(target) = std::env::var_os("GRANARY_TEST_MANUAL_TARGET") {
+        args.push(target);
+    }
+    stop_signals::watch().unwrap();
     let mut args = parse_mount(&args).unwrap_or_else(|error| panic!("{error}"));
     // `main` arms it for `--support-bundle`.
     args.support_context = Some(SupportContext {
@@ -191,6 +215,569 @@ fn daemon_linux_boot_child() {
     assert_eq!(outcome.unwrap(), MountOutcome::Clean);
 }
 
+/// A manual mount creates the default directories before contacting the peer and can reuse them.
+#[test]
+fn daemon_linux_manual_mount_prepares_only_its_default_mountpoint() {
+    if !require_root("daemon_linux_manual_mount_prepares_only_its_default_mountpoint") {
+        return;
+    }
+    let machine = Machine::new();
+    let runtime = http_fixture::loopback_runtime();
+    let parent = machine.path("gran/example.com");
+    let target = parent.join("docs");
+    let requested = target.clone();
+    // A request before the directories exist gets another status.
+    let _peer =
+        configured_mount_peer_with_status(&runtime, &machine.0.0, Arc::default(), move |_| {
+            Some(if requested.is_dir() { 503 } else { 500 })
+        });
+    std::fs::remove_dir(machine.path("caches")).unwrap();
+    let message = machine.refusal("manual", "example.com/docs");
+    assert!(message.contains("503"), "{message}");
+    for (path, mode) in [(&parent, 0o755), (&target, 0o500)] {
+        let meta = std::fs::symlink_metadata(path).unwrap();
+        assert_eq!((meta.uid(), meta.mode() & 0o7777), (0, mode));
+    }
+    assert!(!machine.path("caches").exists());
+    let before = std::fs::symlink_metadata(&target).unwrap();
+    let message = machine.refusal("manual", "example.com/docs");
+    assert!(message.contains("503"), "{message}");
+    let after = std::fs::symlink_metadata(&target).unwrap();
+    assert_eq!((after.ino(), after.mode()), (before.ino(), before.mode()));
+}
+
+/// Manual mount directories have fixed modes across creation and a normal restart.
+#[test]
+fn daemon_linux_manual_mount_attaches_with_restrictive_umask() {
+    if !require_root("daemon_linux_manual_mount_attaches_with_restrictive_umask") {
+        return;
+    }
+    let runtime = http_fixture::loopback_runtime();
+    let name = "example.com/docs";
+    for initial_mask in ["0077", "0000"] {
+        let machine = Machine::new();
+        let peer = configured_mount_peer(&runtime, &machine.0.0, Arc::default());
+        let cache = machine.path("manual-cache");
+        let key = granary_store::crypto::SigningKey::from_seed(&[7; 32]).unwrap();
+        let origin = cache_origin(&peer.endpoint, &[peer.pin], Some(key.public_key()));
+        Cache::close(Cache::open(&cache, CacheSize::default().bytes(), &origin).unwrap()).unwrap();
+        let organization = machine.path("gran/example.com");
+        let target = organization.join("docs");
+        for mask in [initial_mask, "0022"] {
+            let mut shell = std::process::Command::new("sh");
+            shell
+                .args([
+                    "-ec",
+                    "umask \"$1\"; shift; exec \"$@\"",
+                    "mount-mask",
+                    mask,
+                ])
+                .arg(std::env::current_exe().unwrap());
+            let command = machine.command_from(shell, "manual", name);
+            let mut mounted = spawn_configured_mount(command, target.clone(), 0);
+            assert_eq!(std::fs::read(target.join("release")).unwrap(), b"manual");
+            assert_eq!(cmd_umount(&target, &mut std::io::sink()), ExitCode::SUCCESS);
+            assert!(mounted.child.as_mut().unwrap().wait().success());
+            for (path, mode) in [(&organization, 0o755), (&target, 0o500)] {
+                let meta = std::fs::symlink_metadata(path).unwrap();
+                assert_eq!(
+                    (meta.uid(), meta.mode() & 0o7777),
+                    (0, mode),
+                    "umask {mask}, {path:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Missing bases, cache overlap and explicit paths are refused before any server request.
+#[test]
+fn daemon_linux_manual_mount_checks_before_preparing_its_mountpoint() {
+    if !require_root("daemon_linux_manual_mount_checks_before_preparing_its_mountpoint") {
+        return;
+    }
+    let machine = Machine::new();
+    let runtime = http_fixture::loopback_runtime();
+    let peer = configured_mount_peer(&runtime, &machine.0.0, Arc::default());
+    let name = "example.com/docs";
+    let target = machine.path("gran/example.com/docs");
+    std::fs::remove_dir(machine.path("gran")).unwrap();
+    let message = machine.refusal("manual", name);
+    assert!(
+        message
+            .contains("is missing. If its filesystem is mounted, create it with sudo mkdir -m 755"),
+        "{message}"
+    );
+    assert!(!machine.path("gran").exists());
+    std::fs::create_dir(machine.path("gran")).unwrap();
+    set_mode(&machine.path("gran"), 0o755);
+
+    for (variable, value, expected) in [
+        (
+            "GRANARY_TEST_MANUAL_CACHE",
+            target.join("cache"),
+            "overlaps mountpoint",
+        ),
+        (
+            "GRANARY_TEST_MANUAL_TARGET",
+            target.clone(),
+            "no such directory",
+        ),
+    ] {
+        let mut command = machine.command("manual", name);
+        command.env(variable, value);
+        let message = machine.refusal_of(command, || ());
+        assert!(message.contains(expected), "{message}");
+        assert!(!target.parent().unwrap().exists());
+    }
+    let mut bad_option = machine.command("manual", name);
+    bad_option.env("GRANARY_TEST_BOOT_OPTIONS", "--wait-for-server=yes");
+    let message = machine.refusal_of(bad_option, || ());
+    assert!(
+        message.contains("--wait-for-server takes no value"),
+        "{message}"
+    );
+    std::fs::write(
+        machine.path("granary/volumes/example.com/docs.card"),
+        b"bad card",
+    )
+    .unwrap();
+    assert!(machine.refusal("manual", name).contains("docs.card"));
+    assert!(!target.parent().unwrap().exists());
+    assert_eq!(peer.accepts(), 0);
+}
+
+/// A refused default cache leaves both default mount directories absent.
+#[test]
+fn daemon_linux_manual_mount_checks_default_cache_before_mkdir() {
+    if !require_root("daemon_linux_manual_mount_checks_default_cache_before_mkdir") {
+        return;
+    }
+    let machine = Machine::new();
+    let runtime = http_fixture::loopback_runtime();
+    let peer = configured_mount_peer(&runtime, &machine.0.0, Arc::default());
+    let cache = machine.path("caches/granary");
+    std::fs::create_dir(&cache).unwrap();
+    set_mode(&cache, 0o777);
+    let mut launcher = std::process::Command::new("unshare");
+    launcher
+        .args([
+            "--mount",
+            "--propagation",
+            "private",
+            "sh",
+            "-ec",
+            "mount --bind \"$1\" /var/cache; shift; exec \"$@\"",
+            "default-cache",
+        ])
+        .arg(machine.path("caches"))
+        .arg(std::env::current_exe().unwrap());
+    let mut command = machine.command_from(launcher, "manual", "example.com/docs");
+    command.env("GRANARY_TEST_MANUAL_DEFAULT_CACHE", "1");
+    let message = machine.refusal_of(command, || ());
+    assert!(
+        message.contains("the default cache /var/cache/granary/example.com/docs cannot be used"),
+        "{message}"
+    );
+    assert!(!machine.path("gran/example.com").exists());
+    assert_eq!(peer.accepts(), 0);
+}
+
+/// A foreign owner anywhere in the default path, or another writer on the leaf,
+/// prevents a manual mount even with force.
+#[test]
+fn daemon_linux_manual_mount_refuses_unsafe_default_directories() {
+    if !require_root("daemon_linux_manual_mount_refuses_unsafe_default_directories") {
+        return;
+    }
+    let machine = Machine::new();
+    let runtime = http_fixture::loopback_runtime();
+    let peer = configured_mount_peer(&runtime, &machine.0.0, Arc::default());
+    let target = machine.path("gran/example.com/docs");
+    std::fs::create_dir_all(&target).unwrap();
+    for path in ["gran", "gran/example.com", "gran/example.com/docs"] {
+        let path = machine.path(path);
+        set_mode(&path, 0o755);
+        std::os::unix::fs::chown(&path, Some(65534), None).unwrap();
+        for options in ["", "--force"] {
+            let mut command = machine.command("manual", "example.com/docs");
+            command.env("GRANARY_TEST_BOOT_OPTIONS", options);
+            let message = machine.refusal_of(command, || ());
+            assert!(
+                message.contains(&format!("{}: entry is owned by uid 65534", path.display())),
+                "{message}"
+            );
+            if path == target {
+                assert!(message.contains("use an explicit mountpoint"), "{message}");
+            }
+        }
+        std::os::unix::fs::chown(&path, Some(0), None).unwrap();
+    }
+    for mode in [0o775, 0o757] {
+        set_mode(&target, mode);
+        for options in ["", "--force"] {
+            let mut command = machine.command("manual", "example.com/docs");
+            command.env("GRANARY_TEST_BOOT_OPTIONS", options);
+            let message = machine.refusal_of(command, || ());
+            assert!(message.contains("other users can write to it"), "{message}");
+            assert!(message.contains("use an explicit mountpoint"), "{message}");
+        }
+        assert_eq!(
+            std::fs::symlink_metadata(&target).unwrap().mode() & 0o7777,
+            mode
+        );
+    }
+    assert_eq!(peer.accepts(), 0);
+}
+
+/// Existing manual directories keep their inode and mode, and only `--force` bypasses emptiness.
+#[test]
+fn daemon_linux_manual_mount_keeps_existing_default_directories() {
+    if !require_root("daemon_linux_manual_mount_keeps_existing_default_directories") {
+        return;
+    }
+    let machine = Machine::new();
+    let runtime = http_fixture::loopback_runtime();
+    let peer =
+        configured_mount_peer_with_status(&runtime, &machine.0.0, Arc::default(), |_| Some(503));
+    let name = "example.com/docs";
+    let target = machine.path("gran/example.com/docs");
+    std::fs::create_dir_all(&target).unwrap();
+    set_mode(target.parent().unwrap(), 0o755);
+    for mode in [0o755, 0o700] {
+        set_mode(&target, mode);
+        let before = std::fs::symlink_metadata(&target).unwrap();
+        let message = machine.refusal("manual", name);
+        assert!(message.contains("503"), "{message}");
+        let after = std::fs::symlink_metadata(&target).unwrap();
+        assert_eq!((after.ino(), after.mode()), (before.ino(), before.mode()));
+    }
+    assert!(!machine.path("run/granary-prepare").exists());
+
+    let item = target.join("keep");
+    std::fs::write(&item, b"contents").unwrap();
+    let before = peer.accepts();
+    let message = machine.refusal("manual", name);
+    assert!(message.contains("not empty"), "{message}");
+    assert_eq!(peer.accepts(), before);
+    let mut command = machine.command("manual", name);
+    command.env("GRANARY_TEST_BOOT_OPTIONS", "--force");
+    let message = machine.refusal_of(command, || ());
+    assert!(message.contains("503"), "{message}");
+    assert_eq!(std::fs::read(&item).unwrap(), b"contents");
+    std::fs::remove_file(item).unwrap();
+
+    let parent = target.parent().unwrap();
+    run_mount_tool(
+        "mount",
+        &[OsStr::new("--bind"), parent.as_os_str(), parent.as_os_str()],
+    );
+    let _read_only = MountedChild {
+        child: None,
+        target: parent.to_owned(),
+    };
+    run_mount_tool(
+        "mount",
+        &[
+            OsStr::new("-o"),
+            OsStr::new("remount,bind,ro"),
+            parent.as_os_str(),
+        ],
+    );
+    let message = machine.refusal("manual", name);
+    assert!(message.contains("503"), "{message}");
+    let before = peer.accepts();
+    let message = machine.refusal("manual", "example.com/tools");
+    assert!(message.contains("Read-only file system"), "{message}");
+    assert!(!parent.join("tools").exists());
+    assert_eq!(peer.accepts(), before);
+}
+
+/// A manual start refuses an unresponsive mount without opening its path.
+#[test]
+fn daemon_linux_manual_mount_refuses_an_unresponsive_default_mountpoint() {
+    if !require_root("daemon_linux_manual_mount_refuses_an_unresponsive_default_mountpoint") {
+        return;
+    }
+    let machine = Machine::new();
+    let runtime = http_fixture::loopback_runtime();
+    let peer = configured_mount_peer(&runtime, &machine.0.0, Arc::default());
+    machine.prepare("example.com-docs");
+    let target = machine.path("gran/example.com/docs");
+    let mut silent = silent_mount(&target);
+    let log = machine.path("stderr");
+    let mut command = machine.command("manual", "example.com/docs");
+    command
+        .env("GRANARY_TEST_BOOT_OPTIONS", "--force")
+        .stderr(std::fs::File::create(&log).unwrap());
+    let mut child = OwnedChild(command.spawn().unwrap());
+    let status = child.wait_with_timeout(std::time::Duration::from_secs(5));
+    assert!(!status.success());
+    let message = std::fs::read_to_string(log).unwrap();
+    assert!(message.contains("already a mount point"), "{message}");
+    assert_eq!(peer.accepts(), 0);
+    silent.unmount().unwrap();
+}
+
+/// Manual preparation waits on the boot lock and checks the mount table again after the wait.
+#[test]
+fn daemon_linux_manual_mount_rechecks_under_the_preparation_lock() {
+    if !require_root("daemon_linux_manual_mount_rechecks_under_the_preparation_lock") {
+        return;
+    }
+    let machine = Machine::new();
+    let runtime = http_fixture::loopback_runtime();
+    let peer = configured_mount_peer(&runtime, &machine.0.0, Arc::default());
+    let held = control::lock_preparation(&machine.path("run"), 0, Duration::from_secs(1))
+        .unwrap()
+        .unwrap();
+    let target = machine.path("gran/example.com/docs");
+    let log = machine.path("stderr");
+    let mut command = machine.command("manual", "example.com/docs");
+    command.stderr(std::fs::File::create(&log).unwrap());
+    let mut child = OwnedChild(command.spawn().unwrap());
+    wait_until_opened(child.0.id(), &machine.path("run/granary-prepare/lock"));
+    assert!(!target.parent().unwrap().exists());
+    std::fs::create_dir_all(&target).unwrap();
+    let mut silent = silent_mount(&target);
+    drop(held);
+    assert!(!child.wait_with_timeout(Duration::from_secs(5)).success());
+    let message = std::fs::read_to_string(log).unwrap();
+    assert!(message.contains("already a mount point"), "{message}");
+    assert_eq!(peer.accepts(), 0);
+    silent.unmount().unwrap();
+}
+
+/// Simultaneous manual and boot preparations agree on the resulting directories.
+#[test]
+fn daemon_linux_manual_mount_prepares_concurrently_with_other_starts() {
+    if !require_root("daemon_linux_manual_mount_prepares_concurrently_with_other_starts") {
+        return;
+    }
+    for boot_also_prepares in [false, true] {
+        let machine = Machine::new();
+        let runtime = http_fixture::loopback_runtime();
+        let _peer =
+            configured_mount_peer_with_status(&runtime, &machine.0.0, Arc::default(), |_| {
+                Some(503)
+            });
+        let name = "example.com/docs";
+        let manual = |id| {
+            let log = machine.path(&format!("stderr-{id}"));
+            let mut command = machine.command("manual", name);
+            command
+                .env(
+                    "GRANARY_TEST_MANUAL_CACHE",
+                    machine.path(&format!("cache-{id}")),
+                )
+                .stderr(std::fs::File::create(&log).unwrap());
+            (OwnedChild(command.spawn().unwrap()), log)
+        };
+        let children = [manual(1), manual(2)];
+        if boot_also_prepares {
+            machine.prepare("example.com-docs");
+        }
+        for (mut child, log) in children {
+            assert!(!child.wait_with_timeout(HANG).success());
+            let message = std::fs::read_to_string(log).unwrap();
+            assert!(message.contains("503"), "{message}");
+        }
+        if boot_also_prepares {
+            assert_eq!(machine.directories(name), MODES);
+        } else {
+            let meta = std::fs::symlink_metadata(machine.path("gran/example.com/docs")).unwrap();
+            assert_eq!((meta.uid(), meta.mode() & 0o7777), (0, 0o500));
+            assert!(!machine.path("caches/example.com").exists());
+        }
+    }
+}
+
+/// A waiting manual mount never recreates a directory removed after admission.
+#[test]
+fn daemon_linux_manual_wait_does_not_recreate_its_default_mountpoint() {
+    if !require_root("daemon_linux_manual_wait_does_not_recreate_its_default_mountpoint") {
+        return;
+    }
+    let machine = Machine::new();
+    let runtime = http_fixture::loopback_runtime();
+    let peer =
+        configured_mount_peer_with_status(&runtime, &machine.0.0, Arc::default(), |_| Some(503));
+    let target = machine.path("gran/example.com/docs");
+    let barrier = machine.path("paused");
+    let mut command = machine.command("manual", "example.com/docs");
+    command
+        .env("GRANARY_TEST_BOOT_OPTIONS", "--wait-for-server")
+        .env("GRANARY_TEST_STARTUP_PAUSE", &barrier);
+    let mut child = OwnedChild(command.spawn().unwrap());
+    wait_owner_ready(&mut child, &barrier);
+    let before = peer.accepts();
+    assert!(before > 0);
+    std::fs::remove_dir(&target).unwrap();
+    std::fs::write(barrier.with_extension("go"), b"").unwrap();
+    assert!(
+        !child
+            .wait_with_timeout(std::time::Duration::from_secs(5))
+            .success()
+    );
+    assert!(!target.exists());
+    assert_eq!(peer.accepts(), before);
+}
+
+/// Refused TLS and a refused kernel attachment both leave a prepared mountpoint.
+#[test]
+fn daemon_linux_manual_mount_keeps_prepared_directories_after_startup_failure() {
+    if !require_root("daemon_linux_manual_mount_keeps_prepared_directories_after_startup_failure") {
+        return;
+    }
+    for matching_pin in [false, true] {
+        let machine = Machine::new();
+        let runtime = http_fixture::loopback_runtime();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let peer = configured_mount_peer_with_status(&runtime, &machine.0.0, Arc::default(), {
+            let requests = Arc::clone(&requests);
+            move |_| {
+                requests.fetch_add(1, Ordering::SeqCst);
+                None
+            }
+        });
+        let name = "example.com/docs";
+        let message = if matching_pin {
+            let mut child = std::process::Command::new("setpriv");
+            child
+                .args([
+                    "--ambient-caps",
+                    "-all",
+                    "--inh-caps",
+                    "-all",
+                    "--bounding-set",
+                    "-sys_admin",
+                    "--no-new-privs",
+                    "--",
+                ])
+                .arg(std::env::current_exe().unwrap())
+                .env("LC_ALL", "C");
+            machine.refusal_of(machine.command_from(child, "manual", name), || ())
+        } else {
+            let mut wrong_pin = peer.pin;
+            *wrong_pin.first_mut().unwrap() ^= 1;
+            install_mount_card(&machine.0.0, name, |card| {
+                card.endpoint.clone_from(&peer.endpoint);
+                card.pins = vec![wrong_pin];
+            });
+            machine.refusal("manual", name)
+        };
+        if matching_pin {
+            assert!(requests.load(Ordering::SeqCst) > 0, "{message}");
+            assert!(
+                message.contains("fusermount") && message.contains("Operation not permitted"),
+                "{message}"
+            );
+        } else {
+            assert_eq!(requests.load(Ordering::SeqCst), 0, "{message}");
+            assert!(message.to_ascii_lowercase().contains("pin"), "{message}");
+        }
+        assert!(
+            !message.contains("Only root can read this mount."),
+            "{message}"
+        );
+        let target = machine.path("gran/example.com/docs");
+        assert!(rows_at(&target).is_empty());
+        let meta = std::fs::symlink_metadata(target).unwrap();
+        assert_eq!((meta.uid(), meta.mode() & 0o7777), (0, 0o500));
+    }
+}
+
+/// Clean unmount and crash recovery leave the directory that the manual mount created.
+#[test]
+fn daemon_linux_manual_mount_keeps_its_default_mountpoint_after_unmount() {
+    if !require_root("daemon_linux_manual_mount_keeps_its_default_mountpoint_after_unmount") {
+        return;
+    }
+    let machine = Machine::new();
+    let runtime = http_fixture::loopback_runtime();
+    let _peer = configured_mount_peer(&runtime, &machine.0.0, Arc::default());
+    let name = "example.com/docs";
+    let target = machine.path("gran/example.com/docs");
+    let mut before = None;
+    for crash in [false, true] {
+        let mut mounted =
+            spawn_configured_mount(machine.command("manual", name), target.clone(), 0);
+        assert_eq!(std::fs::read(target.join("release")).unwrap(), b"manual");
+        let message = machine.refusal("manual", name);
+        assert!(message.contains("already a mount point"), "{message}");
+        if crash {
+            kill_server(&mut mounted);
+            assert_eq!(cmd_umount(&target, &mut std::io::sink()), ExitCode::FAILURE);
+        } else {
+            assert_eq!(cmd_umount(&target, &mut std::io::sink()), ExitCode::SUCCESS);
+            assert!(mounted.child.as_mut().unwrap().wait().success());
+        }
+        assert!(rows_at(&target).is_empty());
+        let meta = std::fs::symlink_metadata(&target).unwrap();
+        assert_eq!((meta.uid(), meta.mode() & 0o7777), (0, 0o500));
+        if let Some(inode) = before.replace(meta.ino()) {
+            assert_eq!(meta.ino(), inode);
+        }
+    }
+}
+
+/// A real manual mount serves root alone by default, and serves a second user on request.
+#[test]
+fn daemon_linux_manual_mount_sharing_notice_and_access() {
+    if !require_root("daemon_linux_manual_mount_sharing_notice_and_access") {
+        return;
+    }
+    let machine = Machine::new();
+    let runtime = http_fixture::loopback_runtime();
+    let _peer = configured_mount_peer(&runtime, &machine.0.0, Arc::default());
+    let name = "example.com/docs";
+    let target = machine.path("gran/example.com/docs");
+    let log = machine.path("stderr");
+    for (options, explicit, shared, expected_notices) in [
+        ("", false, false, 1),
+        ("--allow-other", false, true, 0),
+        ("", true, false, 0),
+    ] {
+        let mut command = machine.command("manual", name);
+        command
+            .stderr(std::fs::File::create(&log).unwrap())
+            .env("GRANARY_TEST_BOOT_OPTIONS", options);
+        if explicit {
+            command.env("GRANARY_TEST_MANUAL_TARGET", &target);
+        }
+        let mut mounted = spawn_configured_mount(command, target.clone(), 0);
+        assert_eq!(std::fs::read(target.join("release")).unwrap(), b"manual");
+        let read = machine.read_docs_as_other_user();
+        if shared {
+            assert!(read.status.success(), "{read:?}");
+            assert_eq!(read.stdout, b"manual");
+        } else {
+            assert_eq!(read.status.code(), Some(1), "{read:?}");
+            assert!(String::from_utf8_lossy(&read.stderr).contains("Permission denied"));
+        }
+        let startup = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            startup.matches("Only root can read this mount.").count(),
+            expected_notices,
+            "{startup}"
+        );
+        assert_eq!(cmd_umount(&target, &mut std::io::sink()), ExitCode::SUCCESS);
+        assert!(mounted.child.as_mut().unwrap().wait().success());
+        let stderr = std::fs::read_to_string(&log).unwrap();
+        let notices: Vec<_> = stderr
+            .lines()
+            .filter(|line| line.starts_with("Only root can read this mount."))
+            .collect();
+        assert_eq!(notices.len(), expected_notices, "{stderr}");
+        if let [notice] = notices.as_slice() {
+            assert!(
+                notice.ends_with("use `--allow-other` on your next mount."),
+                "{notice}"
+            );
+        }
+    }
+}
+
 /// The whole life of a mount at boot: prepared, read by another user, refused
 /// a second time while it is live and while it is dead, and started again.
 #[test]
@@ -202,15 +789,6 @@ fn daemon_linux_boot_mount_from_its_card() {
     let runtime = http_fixture::loopback_runtime();
     let replay = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let _server = configured_mount_peer(&runtime, &machine.0.0, replay);
-    let read = || {
-        std::process::Command::new("timeout")
-            .args(["10", "/bin/cat"])
-            .arg(machine.path("gran/example.com/docs/release"))
-            .uid(65534)
-            .gid(65534)
-            .output()
-            .unwrap()
-    };
     let (docs, name) = ("example.com-docs", "example.com/docs");
 
     let message = machine.refusal("mount", docs);
@@ -224,12 +802,12 @@ fn daemon_linux_boot_mount_from_its_card() {
     );
     machine.prepare(docs);
     assert_eq!(machine.directories(name), MODES);
-    let denied = read();
+    let denied = machine.read_docs_as_other_user();
     assert!(!denied.status.success());
     assert!(String::from_utf8_lossy(&denied.stderr).contains("Permission denied"));
 
     let mut mounted = machine.start(docs, name);
-    let release = read();
+    let release = machine.read_docs_as_other_user();
     assert_eq!(release.stdout, b"manual", "{release:?}");
     let table = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
     let target = mounted.target.clone();
@@ -644,7 +1222,7 @@ fn daemon_linux_boot_accepts_what_prepare_mount_accepts() {
     let organization = machine.path("caches/example.com");
     crate::tests::set_access_list(&organization, 0, 7, 5);
     let location = (machine.path("caches"), PathBuf::from("example.com/docs"));
-    assert!(configured_cache(Some(&location), None, 0, &|_| ()).is_err());
+    assert!(configured_cache(Some(&location), None, 0, true, &|_| ()).is_err());
     machine.prepare("example.com-docs");
     let mut mounted = machine.start("example.com-docs", "example.com/docs");
     assert_eq!(
@@ -1362,6 +1940,7 @@ fn daemon_linux_manual_wait_busy_cache_advice_skips_mountpoint() {
             &MountError::DegradedCacheRefused,
             &args,
             &connection,
+            None,
             &cache,
             true,
             &|message| messages.borrow_mut().push(message.to_string()),

@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
-// @file-disposition-lines: 2561
+// @file-disposition-lines: 2567
 // @file-disposition: SPLIT — The crate root keeps argument parsing, ordinary command dispatch and the subjects not cut out as children. src/command.rs owns the command catalog and information requests. src/keys.rs holds private-key custody: the Ed25519 signing seed `gran publish` signs roots with, and its public sidecar. src/attach.rs holds the mount/umount attachment lifecycle, and its child src/attach/mount_table.rs holds the reading of the kernel's mount table. src/path_separation.rs holds the filesystem-separation refusals, which run before the store, cache or seed file they protect is created. src/admission.rs holds execution admission and the process-identity snapshot, and reaches no sibling. src/sink.rs holds the stderr sink with nonblocking admission and bounded confirmation for cat receipts, src/logging.rs the selection of log format, destination and filter and the destination the sink drains, and src/terminal.rs the direct terminal diagnostics. src/signals.rs holds the thread's signal mask, the action for a signal, the wait for a blocked signal and the sending of one, for `gran explore`, a mount and the start of an installed sibling program. src/support_bundle.rs owns live and offline bundle parsing, bounded assembly, live owner collection and private archive publication. The crate root's unit tests are out of line in src/tests.rs. An item several children share belongs to the subject whose invariant it implements, never to the count of its consumers. src/publication.rs owns publication selection, routing and coordinator dispatch; src/publication_report.rs owns typed publication results and their human/JSON rendering. src/recover.rs owns explicit writer recovery flags and its credential and key custody boundary. src/overlay_discard.rs owns discard selection and output; its reconcile child owns reconciliation routing. SIX subjects are still held in this file, each a candidate child at its own measured seam — origin, wire_snapshot, cat, thresh, harvest, verify; re-measure before deriving one, because every landing moves the spans. check-file-dispositions.sh reads this directive at every size, and the `@file-disposition-lines` assertion above is the half it can check; the subject sentences are maintained by hand. check-fsguard-sites.sh points maintainers at this directive for the remaining subjects, which is why it must move with the code.
 
 //! `gran` — the `GranaryFS` CLI. `gran thresh <file>` prints the grain
@@ -2084,27 +2084,32 @@ async fn cat_resolve<R: RootStore + BinStore>(
     }
 }
 
-/// Render a resolve failure for `gran cat`, distinguishing the ONE
-/// variant whose meaning depends on how the seq was chosen.
-///
-/// Both entry points answer `NoHead`, and on the default path its text
-/// is already right: `max_seq` found nothing, so the volume has no head.
-/// Under `--seq` the same variant means something much narrower — this
-/// one key is empty — and rendering it the same way would report a
-/// volume with a perfectly good head one seq below as unpublished, which
-/// is exactly the confusion an operator reaching for this flag is trying
-/// to get out of. The other variants render identically on both paths:
-/// most describe a volume broken in a way the seq did not choose, and
-/// the two that describe no damage at all — a target the tree does not
-/// contain, and a tree wider than one resolve may expand — do not depend
-/// on the seq either.
-fn cat_resolve_message(seq: Option<u64>, err: &ResolveError) -> String {
-    match (seq, err) {
-        (Some(at), ResolveError::NoHead) => format!(
-            "no root at seq {at} — that key holds nothing. --seq reads exactly the seq \
-             given and never falls back, so this says nothing about the volume: without \
-             --seq, gran cat reads whatever seq max_seq answers"
+/// Names a requested version the server did not return and gives the next step.
+fn unavailable_version_message(
+    volume: &VolumeName,
+    name: Option<&granary_client::ConfiguredVolume>,
+    seq: u64,
+) -> String {
+    // A checked configured name contains only shell-safe characters.
+    let (volume, advice) = match name {
+        Some(name) => (
+            std::borrow::Cow::Owned(name.to_string()),
+            std::borrow::Cow::Owned(format!(
+                "To check the newest version, run `gran newest {name}`"
+            )),
         ),
+        None => (
+            std::borrow::Cow::Borrowed(volume.as_str()),
+            std::borrow::Cow::Borrowed("Omit --seq to request the newest version"),
+        ),
+    };
+    format!("{volume} version {seq} was not returned by the server. {advice}")
+}
+
+/// Renders a resolve failure with advice for an exact version miss.
+fn cat_resolve_message(volume: &VolumeName, seq: Option<u64>, err: &ResolveError) -> String {
+    match (seq, err) {
+        (Some(at), ResolveError::NoHead) => unavailable_version_message(volume, None, at),
         _ => err.to_string(),
     }
 }
@@ -2314,7 +2319,8 @@ fn cmd_cat_with_credentials(
         {
             return cat_profile_failure(&message, report);
         }
-        return cat_failure(using_profile, &cat_resolve_message(args.seq, &e), report);
+        let message = cat_resolve_message(&args.volume, args.seq, &e);
+        return cat_failure(using_profile, &message, report);
     }
     if let Err(e) = out.flush() {
         return cat_failure(using_profile, &format_args!("stdout: {e}"), report);

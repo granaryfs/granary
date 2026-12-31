@@ -139,6 +139,72 @@ impl Fixture {
 const NEW_MODES: [u32; 6] = [0o755, 0o755, 0o500, 0o755, 0o755, 0o700];
 const NONE: u32 = u32::MAX;
 
+/// Manual preparation uses the same directory modes and checks without visiting the cache.
+#[test]
+fn manual_preparation_creates_only_guarded_mountpoint_directories() {
+    let fixture = Fixture::without_bases();
+    let prepare = || fixture.folders.prepare_mountpoint(&fixture.volume);
+    let check = || fixture.folders.check_mountpoint(&fixture.volume);
+    let base = fixture.path("gran");
+    let organization = fixture.path("gran/my-org.com");
+    let target = fixture.path("gran/my-org.com/tools");
+    assert!(matches!(check(), Err(BootFolderError::MissingBase { .. })));
+    assert!(matches!(
+        prepare(),
+        Err(BootFolderError::MissingBase { .. })
+    ));
+    assert!(!fixture.exists("gran"));
+
+    let other = fixture.path("other");
+    create_dir(&other);
+    symlink(&other, &base);
+    assert!(matches!(check(), Err(BootFolderError::Unsafe { .. })));
+    assert!(matches!(prepare(), Err(BootFolderError::Unsafe { .. })));
+    remove_file(&base);
+    create_dir(&base);
+    set_mode(&base, 0o777);
+    assert!(matches!(check(), Err(BootFolderError::Unsafe { .. })));
+    assert!(matches!(prepare(), Err(BootFolderError::Unsafe { .. })));
+    assert!(!fixture.exists("gran/my-org.com"));
+    set_mode(&base, 0o755);
+
+    symlink(&other, &organization);
+    assert!(matches!(check(), Err(BootFolderError::Unsafe { .. })));
+    assert!(matches!(prepare(), Err(BootFolderError::Unsafe { .. })));
+    remove_file(&organization);
+    write(&organization, b"not a directory");
+    assert!(matches!(prepare(), Err(BootFolderError::Unsafe { .. })));
+    remove_file(&organization);
+    assert!(!check().unwrap());
+    prepare().unwrap();
+    assert!(check().unwrap());
+    assert_eq!(
+        fixture.open("gran/my-org.com").metadata().unwrap().mode() & 0o7777,
+        0o755
+    );
+    assert_eq!(
+        fixture
+            .open("gran/my-org.com/tools")
+            .metadata()
+            .unwrap()
+            .mode()
+            & 0o7777,
+        0o500
+    );
+    assert!(!fixture.exists("granary"));
+
+    unlinkat(
+        fixture.open("gran/my-org.com"),
+        "tools",
+        UnlinkatFlags::RemoveDir,
+    )
+    .unwrap();
+    symlink(&other, &target);
+    assert!(matches!(check(), Err(BootFolderError::Unsafe { .. })));
+    assert!(matches!(prepare(), Err(BootFolderError::Unsafe { .. })));
+    assert_eq!(at::entry_names(&fixture.open("other")).unwrap().count(), 0);
+}
+
 #[test]
 fn missing_directories_get_their_modes_and_existing_ones_stay() {
     let fixture = Fixture::new();
@@ -294,6 +360,7 @@ fn every_directory_is_checked_by_its_mode() {
                     (0o704, ACCESS),
                 ],
             ),
+            Rule::ManualMountpoint => unreachable!("fixture lists only boot rules"),
         };
         let original = std::fs::symlink_metadata(fixture.path(name))
             .unwrap()
@@ -331,6 +398,37 @@ fn opens_as_cache(root: &Path) -> bool {
         Err(error) => {
             assert!(error.to_string().contains("writable by group"), "{error}");
             false
+        }
+    }
+}
+
+/// Existing manual leaves can give other users read and search access.
+#[test]
+fn manual_mountpoint_checks_effective_acl_write_access() {
+    let fixture = Fixture::prepared();
+    let target = "gran/my-org.com/tools";
+    let other = fixture.folders.owner ^ 1;
+    for (permissions, mask, accepted) in [(7, 7, false), (7, 5, true), (5, 7, true)] {
+        fixture.set_acl(
+            target,
+            ACCESS_ACL,
+            &acl(&[
+                (0x01, 7, NONE),
+                (0x02, permissions, other),
+                (0x04, 5, NONE),
+                (0x10, mask, NONE),
+                (0x20, 5, NONE),
+            ]),
+        );
+        let result = fixture.folders.check_mountpoint(&fixture.volume);
+        if accepted {
+            assert!(result.unwrap());
+        } else {
+            let error = result.unwrap_err();
+            assert!(
+                error.to_string().contains("other users can write to it"),
+                "{error}"
+            );
         }
     }
 }

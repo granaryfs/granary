@@ -118,6 +118,8 @@ enum Rule {
     CacheParent,
     /// Only root has access, and there are no entries.
     Mountpoint,
+    /// Only root writes. The caller applies the manual emptiness policy.
+    ManualMountpoint,
     /// Only root has access.
     Cache,
 }
@@ -126,7 +128,7 @@ impl Rule {
     const fn new_mode(self) -> Mode {
         match self {
             Self::MountParent | Self::CacheParent => Mode::from_bits_truncate(0o755),
-            Self::Mountpoint => Mode::from_bits_truncate(0o500),
+            Self::Mountpoint | Self::ManualMountpoint => Mode::from_bits_truncate(0o500),
             Self::Cache => Mode::from_bits_truncate(0o700),
         }
     }
@@ -217,16 +219,50 @@ impl BootFolders {
         self.visit_cache(volume, &mut Missing::Refuse(volume))
     }
 
+    /// Checks the mountpoint path for manual startup. Returns `false` if the
+    /// organization or volume directory is missing.
+    ///
+    /// # Errors
+    /// The base is missing or a directory cannot be safely opened or checked.
+    pub fn check_mountpoint(&self, volume: &ConfiguredVolume) -> Result<bool, BootFolderError> {
+        self.visit_mountpoint(volume, Rule::ManualMountpoint, &mut Missing::Stop)
+    }
+
+    /// Creates the missing directories for a manual mount. The caller holds the
+    /// preparation lock and checks whether an existing mountpoint must be empty.
+    ///
+    /// # Errors
+    /// The first directory that is refused or cannot be created.
+    pub fn prepare_mountpoint(&self, volume: &ConfiguredVolume) -> Result<(), BootFolderError> {
+        self.visit_mountpoint(
+            volume,
+            Rule::ManualMountpoint,
+            &mut Missing::Create(&mut |_, _| Ok(())),
+        )
+        .map(drop)
+    }
+
+    /// Visits the mountpoint and then the cache.
     fn visit(
         &self,
         volume: &ConfiguredVolume,
         missing: &mut Missing<'_, '_>,
     ) -> Result<(), BootFolderError> {
-        let rules = [Rule::MountParent, Rule::Mountpoint];
-        self.visit_below(&self.mounts, volume, rules, missing)?;
+        self.visit_mountpoint(volume, Rule::Mountpoint, missing)?;
         self.visit_cache(volume, missing)
     }
 
+    /// Visits only the mountpoint path, using the supplied admission rule for the leaf.
+    fn visit_mountpoint(
+        &self,
+        volume: &ConfiguredVolume,
+        leaf: Rule,
+        missing: &mut Missing<'_, '_>,
+    ) -> Result<bool, BootFolderError> {
+        self.visit_below(&self.mounts, volume, [Rule::MountParent, leaf], missing)
+    }
+
+    /// Visits only the cache path.
     fn visit_cache(
         &self,
         volume: &ConfiguredVolume,
@@ -234,15 +270,17 @@ impl BootFolders {
     ) -> Result<(), BootFolderError> {
         let rules = [Rule::CacheParent, Rule::Cache];
         self.visit_below(&self.caches, volume, rules, missing)
+            .map(drop)
     }
 
+    /// Visits the organization and volume directories. Returns `false` if a read-only walk stops at a missing directory.
     fn visit_below(
         &self,
         base: &Path,
         volume: &ConfiguredVolume,
         [parent, leaf]: [Rule; 2],
         missing: &mut Missing<'_, '_>,
-    ) -> Result<(), BootFolderError> {
+    ) -> Result<bool, BootFolderError> {
         let mut folder = self.base(base, parent)?;
         for (name, rule) in [
             (volume.organization().as_str(), parent),
@@ -250,10 +288,10 @@ impl BootFolders {
         ] {
             match self.child(&folder, OsStr::new(name), rule, missing)? {
                 Some(child) => folder = child,
-                None => break,
+                None => return Ok(false),
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Check each directory from the configured root through the base. None of them
@@ -389,11 +427,16 @@ impl BootFolders {
         on_step(Step::AclsRemoved, &temporary_path).map_err(failed)?;
         fchmod(&file, rule.new_mode()).map_err(|error| failed(error.into()))?;
         on_step(Step::ModeSet, &temporary_path).map_err(failed)?;
-        let folder = self.checked(file, temporary_path.clone(), rule)?;
+        let new_rule = if rule == Rule::ManualMountpoint {
+            Rule::Mountpoint
+        } else {
+            rule
+        };
+        let folder = self.checked(file, temporary_path.clone(), new_rule)?;
         let renamed = rename_new(&folder.file, &parent.file, &temporary, name)
             .map_err(|error| io_error(&path, error))?;
         if !renamed {
-            // A mount by hand makes cache directories without the lock.
+            // A directory can be installed by a caller that does not take the lock.
             self.remove_leftover(parent, &temporary, &temporary_path)?;
             let file =
                 at::directory(&parent.file, name).map_err(|error| open_error(&path, error))?;
@@ -435,7 +478,7 @@ impl BootFolders {
     }
 
     /// Accept an open directory only if its owner, mode and access list fit
-    /// `rule`. A mountpoint must also be empty.
+    /// `rule`. A boot mountpoint or staged mountpoint must also be empty.
     fn checked(&self, file: File, path: PathBuf, rule: Rule) -> Result<Folder, BootFolderError> {
         let metadata = metadata_of(&file, &path)?;
         // `Access` judges the mode, whose group bits can be the mask of an ACL.
@@ -443,7 +486,9 @@ impl BootFolders {
         let access =
             access::Access::of(&file, &metadata).map_err(|error| io_error(&path, error))?;
         let reason = match rule {
-            Rule::MountParent | Rule::CacheParent if access.others_can_write() => {
+            Rule::MountParent | Rule::CacheParent | Rule::ManualMountpoint
+                if access.others_can_write() =>
+            {
                 Some("other users can write to it")
             }
             Rule::MountParent if !access.everyone_can_search() => {
@@ -452,7 +497,7 @@ impl BootFolders {
             Rule::Mountpoint | Rule::Cache if access.others_have_access() => {
                 Some("other users have access to it")
             }
-            Rule::MountParent | Rule::CacheParent | Rule::Mountpoint | Rule::Cache => None,
+            _ => None,
         };
         if let Some(reason) = reason {
             return Err(unsafe_entry(&path, reason.to_owned()));
