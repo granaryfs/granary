@@ -1,7 +1,13 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-//! Shared fixtures for grain frames and signed roots.
+//! Shared fixtures for storage, grain frames and signed roots.
+
+/// The numbered scratch probe boundary for cross-crate tests.
+#[cfg(feature = "test-numbered-checks")]
+pub mod numbered {
+    pub use crate::backend::conditions::testkit::{NumberedClient, check_numbered};
+}
 
 #[cfg(feature = "crypto")]
 use granary_core::root::{self, RootDoc, RootSig};

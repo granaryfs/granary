@@ -28,6 +28,11 @@ granary-store = { path = "../granary-store" }
 tokio = { workspace = true, features = ["sync", "time"] }
 
 [dev-dependencies]
+granary-store = { path = "../granary-store", features = ["test-numbered-checks"] }
+# The numbered probe adapter uses only the workspace's pinned store and stream types.
+futures-util = { version = "=0.3.34", default-features = false, features = ["alloc"] }
+object_store = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 

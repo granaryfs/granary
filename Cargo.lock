@@ -921,9 +921,11 @@ dependencies = [
 name = "granary-sim"
 version = "0.0.1"
 dependencies = [
+ "futures-util",
  "granary-client",
  "granary-core",
  "granary-store",
+ "object_store",
  "tokio",
  "tracing",
  "tracing-subscriber",
