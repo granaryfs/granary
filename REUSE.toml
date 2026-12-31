@@ -116,3 +116,11 @@ path = ["crates/granary-store/tests/vectors/mldsa87-p384/wycheproof-*.bin"]
 precedence = "override"
 SPDX-FileCopyrightText = "Project Wycheproof contributors"
 SPDX-License-Identifier = "Apache-2.0"
+
+# CycloneDX specification tag 1.6.2 (e833d732337dd33aceb45ff1991f896796f1e5e7).
+[[annotations]]
+path = ["packaging/cyclonedx/bom-1.6.schema.json", "packaging/cyclonedx/spdx.schema.json",
+        "packaging/cyclonedx/jsf-0.82.schema.json"]
+precedence = "override"
+SPDX-FileCopyrightText = "OWASP Foundation"
+SPDX-License-Identifier = "Apache-2.0"

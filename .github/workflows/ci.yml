@@ -767,6 +767,12 @@ jobs:
       - run: python3 -I packaging/test-client-archive.py -v
       - run: python3 -I packaging/test-client-packages.py -v
       - run: python3 -I packaging/test-release.py -v
+      - name: Install pinned SBOM schema validator
+        run: |
+          set -euo pipefail
+          python3 -I -m venv "$RUNNER_TEMP/sbom-venv"
+          "$RUNNER_TEMP/sbom-venv/bin/python" -I -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r packaging/sbom-test-requirements.txt
+      - run: '"$RUNNER_TEMP/sbom-venv/bin/python" -I packaging/test-sbom.py -v'
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with: { tool: "cargo-deny@0.20.2,cargo-shear@1.13.3" }
       - run: cargo deny check
