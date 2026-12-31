@@ -590,14 +590,30 @@ pub async fn check_numbered_listing(
 
 type NumberedTarget<'a, C> = (&'a C, &'a C, &'a Path);
 
-/// Dispatches checked creates and supplies the reader on the same handle.
-trait NumberedClient: Sync {
-    fn reader(&self) -> &dyn ObjectStore;
-    fn create(
-        &self,
-        path: &Path,
-        payload: PutPayload,
-    ) -> impl Future<Output = CreateOutcome> + Send;
+use numbered_client::NumberedClient;
+
+#[cfg(feature = "test-numbered-checks")]
+pub(crate) mod testkit;
+
+mod numbered_client {
+    use super::{CreateOutcome, Future, ObjectStore, Path, PutPayload};
+
+    /// Dispatches checked creates and supplies the reader on the same handle.
+    #[cfg_attr(
+        not(feature = "test-numbered-checks"),
+        expect(unreachable_pub, reason = "exported only through the opt-in testkit")
+    )]
+    pub trait NumberedClient: Sync {
+        /// Returns the reader that observes this handle's store.
+        fn reader(&self) -> &dyn ObjectStore;
+
+        /// Attempts one create and returns the observed outcome.
+        fn create(
+            &self,
+            path: &Path,
+            payload: PutPayload,
+        ) -> impl Future<Output = CreateOutcome> + Send;
+    }
 }
 
 impl NumberedClient for CreateClient {

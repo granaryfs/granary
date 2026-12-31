@@ -22,6 +22,8 @@ backend = ["dep:object_store", "dep:reqwest", "dep:tokio"]  # bins + RootStore C
 # Build-works lane only: GranaryFS makes no FIPS claim about signatures in
 # Phase 1 (the 1.18.0 fips module is submitted, not certified).
 fips = ["crypto", "aws-lc-rs/fips"]
+# Exposes the numbered scratch probe seam to cross-crate tests.
+test-numbered-checks = ["backend"]
 
 [dependencies]
 granary-core = { path = "../granary-core" }

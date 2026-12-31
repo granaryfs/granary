@@ -7,6 +7,7 @@
 //!
 #![cfg(test)]
 
+mod numbered_checks;
 mod state_loss;
 
 use super::*;
