@@ -33,8 +33,11 @@ import shlex
 import subprocess
 import sys
 import tomllib
+from urllib.parse import unquote
 
 PACKAGING = Path(__file__).resolve().parent
+REPOSITORY = PACKAGING.parent
+CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
 TARGET = "x86_64-unknown-linux-musl"
 TARGETS = (TARGET, "aarch64-unknown-linux-musl")
 # The musl release that the pinned toolchain links.
@@ -56,12 +59,28 @@ RUST_CRATES = {
 
 @dataclass(frozen=True, order=True)
 class Package:
-    """A linked third-party package with its license expression and license texts."""
+    """A linked package with its license expression and any texts used in notices."""
 
     name: str
     version: str
     license: str
     texts: tuple[str, ...]
+
+
+@dataclass(frozen=True, order=True)
+class LinkedRecord:
+    """Metadata for a linked part, independent of the checkout and toolchain paths.
+
+    The rust-stdlib and toolchain-native license expressions are maintained here.
+    The crates.io, repository and rust-vendored expressions come from manifests.
+    Only crates.io records have a Cargo.lock checksum.
+    """
+
+    name: str
+    version: str
+    license: str
+    origin: str
+    checksum: str | None = None
 
 
 def read_text(directory, file, name):
@@ -91,13 +110,43 @@ def find_texts(directory, name, skip=()):
     return tuple(dict.fromkeys(texts))
 
 
-def read_package(directory):
-    """Read a package from the directory of its published sources."""
+def read_package(directory, *, repository=False):
+    """Read a package manifest and collect texts for third-party notices."""
     package = tomllib.loads((directory / "Cargo.toml").read_text(encoding="utf-8"))["package"]
     name = package["name"]
     if "license" not in package:
         raise ValueError(f"{name}: its manifest names no license")
-    return Package(name, package["version"], package["license"], find_texts(directory, name))
+    if not repository:
+        return Package(name, package["version"], package["license"], find_texts(directory, name))
+    inherited = [field for field in ("version", "license") if package[field] == {"workspace": True}]
+    if inherited:
+        workspace = tomllib.loads((REPOSITORY / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]
+        for field in inherited:
+            package[field] = workspace[field]
+    return Package(name, package["version"], package["license"], ())
+
+
+def read_cargo_package(message):
+    """Read the package and identify its origin using the Cargo artifact ID."""
+    source, _, identity = message["package_id"].partition("#")
+    manifest = Path(message["manifest_path"])
+    if source == CRATES_IO:
+        package = read_package(manifest.parent)
+        origin = "crates.io"
+    elif (source.startswith("path+file:///")
+          and Path(unquote(source.removeprefix("path+file://"))) == manifest.parent
+          and manifest.resolve().is_relative_to(REPOSITORY)):
+        package = read_package(manifest.parent, repository=True)
+        origin = "repository"
+    else:
+        # A package ID may hold only the version, and a library can be named differently from its package.
+        raise ValueError(f"{message['package_id']} has an unsupported Cargo source, so inspect it with "
+                         f"cargo tree --offline --locked -i {shlex.quote(message['package_id'])}")
+    expected = f"{package.name}@{package.version}"
+    if identity != expected and not (origin == "repository" and identity == package.version):
+        raise ValueError(f"{package.name} has a Cargo package ID that disagrees with its manifest, so inspect it with "
+                         f"cat {shlex.quote(str(manifest))}")
+    return origin, package
 
 
 def read_build_output(path, binary="gran"):
@@ -156,23 +205,23 @@ def rust_version(rustlib):
 
 
 def read_library_crate(name, rustlib):
-    """Read the package behind a crate of the standard library for the target."""
+    """Read a toolchain crate's origin and package from the standard library sources."""
     library = rustlib / "src/rust/library"
     if name in RUST_CRATES:
         # The Unicode tables in core have their own license, which rust-src lacks.
         package = "Rust standard library"
         unicode = read_text(rustlib.parents[1] / "share/doc/rust/licenses", "Unicode-3.0.txt", package)
-        return Package(package, rust_version(rustlib), "(Apache-2.0 OR MIT) AND Unicode-3.0",
-                       (*find_texts(library, package, skip=("vendor",)), unicode))
+        return "rust-stdlib", Package(package, rust_version(rustlib), "(Apache-2.0 OR MIT) AND Unicode-3.0",
+                                      (*find_texts(library, package, skip=("vendor",)), unicode))
     found = [path for path in (library / "vendor").iterdir()
              if re.fullmatch(re.escape(name).replace("_", "[-_]") + r"-[0-9].*", path.name)]
     if len(found) != 1:
         raise ValueError(f"{name}: found {len(found)} sources in {library / 'vendor'}, expected one")
-    return read_package(found[0])
+    return "rust-vendored", read_package(found[0])
 
 
-def linked_packages(build_output, target=TARGET, binary="gran"):
-    """Return the third-party packages that the linker command for the named binary names, sorted."""
+def read_linked_parts(build_output, target, binary):
+    """Collect the packages named by the linker, keeping their origins distinct."""
     if target not in TARGETS:
         raise ValueError(f"unsupported Linux musl target: {target}")
     arguments, artifacts = read_build_output(build_output, binary)
@@ -195,15 +244,45 @@ def linked_packages(build_output, target=TARGET, binary="gran"):
         message = built.get(str(crate)) or built.get(str(crate.parents[1] / f"lib{name[1]}.rlib"))
         if message is None:
             raise ValueError(f"{crate}: cargo reported no package for this crate")
-        # The only path dependencies are the crates of this repository.
-        if not message["package_id"].startswith("path+file://"):
-            packages.add(read_package(Path(message["manifest_path"]).parent))
+        packages.add(read_cargo_package(message))
     for argument in arguments:
         if argument.startswith("-l"):
-            packages.add(read_native_library(argument.removeprefix("-l"), rustlib, target, binary))
+            packages.add(("toolchain-native", read_native_library(argument.removeprefix("-l"), rustlib, target, binary)))
         elif argument.endswith((".a", ".so")):
             raise ValueError(f"{binary} links {argument}, which has no notice")
-    return sorted(packages)
+    return packages
+
+
+def linked_packages(build_output, target=TARGET, binary="gran"):
+    """Return sorted third-party notice entries, deduplicated by package and texts."""
+    return sorted({package for origin, package in read_linked_parts(build_output, target, binary)
+                   if origin != "repository"})
+
+
+def find_lock_checksum(package, lock_packages):
+    """Return the SHA-256 checksum from the unique crates.io lock entry for a package."""
+    matches = [row for row in lock_packages
+               if (row.get("name"), row.get("version"), row.get("source")) == (package.name, package.version, CRATES_IO)]
+    if len(matches) != 1:
+        raise ValueError(f"{package.name} {package.version}: found {len(matches)} crates.io entries in Cargo.lock, "
+                         "expected one")
+    checksum = matches[0].get("checksum")
+    if not isinstance(checksum, str) or not re.fullmatch(r"[0-9a-f]{64}", checksum):
+        raise ValueError(f"{package.name} {package.version}: no valid SHA-256 checksum in Cargo.lock")
+    return checksum
+
+
+def linked_records(build_output, target=TARGET, binary="gran"):
+    """Return sorted metadata for the linked parts, including crates of this repository."""
+    packages = read_linked_parts(build_output, target, binary)
+    lock_packages = []
+    if any(origin == "crates.io" for origin, _ in packages):
+        lock_packages = tomllib.loads((REPOSITORY / "Cargo.lock").read_text(encoding="utf-8")).get("package", [])
+    return sorted({
+        LinkedRecord(package.name, package.version, package.license, origin,
+                     find_lock_checksum(package, lock_packages) if origin == "crates.io" else None)
+        for origin, package in sorted(packages)
+    })
 
 
 def format_notices(packages, binary="gran"):
