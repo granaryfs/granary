@@ -95,6 +95,10 @@ const REGISTRY: &[(&str, Probe)] = &[
         granary_core::testkit::grainid_decode_probe,
     ),
     (
+        "key_fingerprint_decode",
+        granary_core::testkit::key_fingerprint_decode_probe,
+    ),
+    (
         "manifest_decode",
         granary_core::testkit::manifest_decode_probe,
     ),

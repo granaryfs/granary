@@ -12,9 +12,10 @@ concurrency:
 jobs:
   fuzz:
     runs-on: ubuntu-24.04
-    # 18 targets at 420 seconds, 18 at 120 and seven at 60 require
-    # 10,140 seconds of fuzzing. The store corpus-replay suite checks the
-    # sum plus a 20-minute build reserve: 10,140 + 1,200 = 11,340 < 11,400.
+    # 18 targets at 420 seconds, 18 at 120, seven at 60 and
+    # key_fingerprint_decode at 30 require 10,170 seconds of fuzzing.
+    # Store corpus replay checks the sum with the build reserve:
+    # 10,170 + 1,200 = 11,370 < 11,400.
     timeout-minutes: 190
     permissions: { contents: read }
     env:
@@ -48,6 +49,7 @@ jobs:
       # x86_64 default).
       - run: cd crates/granary-core && cargo fuzz run thresh_chunk --target x86_64-unknown-linux-gnu -- -max_total_time=420 -max_len=20000000
       - run: cd crates/granary-core && cargo fuzz run grainid_decode --target x86_64-unknown-linux-gnu -- -max_total_time=420 -max_len=4096
+      - run: cd crates/granary-core && cargo fuzz run key_fingerprint_decode --target x86_64-unknown-linux-gnu -- -max_total_time=30 -max_len=4096
       - run: cd crates/granary-core && cargo fuzz run manifest_decode --target x86_64-unknown-linux-gnu -- -max_total_time=420 -max_len=20000000
       - run: cd crates/granary-core && cargo fuzz run bin_decode --target x86_64-unknown-linux-gnu -- -max_total_time=420 -max_len=20000000
       - run: cd crates/granary-core && cargo fuzz run binmap_decode --target x86_64-unknown-linux-gnu -- -max_total_time=420 -max_len=9000000

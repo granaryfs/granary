@@ -7,7 +7,7 @@ use super::{Cursor, DecodeError, ED25519, RecordDecodeError};
 use crate::enrollment::{PRINCIPAL_ID_LEN, PrincipalId};
 use crate::hash::DIGEST_LEN;
 
-const PUBLIC_KEY_LEN: usize = 32;
+const PUBLIC_KEY_LEN: usize = crate::signature::ED25519_PUBLIC_KEY_LEN;
 const ENTRY_LEN: usize = PRINCIPAL_ID_LEN + 1 + DIGEST_LEN + PUBLIC_KEY_LEN;
 
 /// A declared Ed25519 key and principal. The declaration carries no trust.

@@ -39,6 +39,7 @@ pub mod rootstore;
 pub mod runmarker;
 pub mod secure_random;
 pub mod sheaf;
+pub mod signature;
 pub mod support;
 pub mod support_trigger;
 pub mod terminal_text;

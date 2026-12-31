@@ -113,9 +113,9 @@ pub const KEY_ID_LEN: usize = 32;
 pub const WRITER_UUID_LEN: usize = 16;
 /// The only signature algorithm v1 writes or accepts.
 /// Registry tags are never reused or renumbered.
-pub const ALG_ED25519: u8 = 0x01;
+pub const ALG_ED25519: u8 = crate::signature::SignatureAlgorithm::Ed25519 as u8;
 /// Ed25519 signature length — REQUIRED when `alg == 0x01`.
-pub const ED25519_SIG_LEN: usize = 64;
+pub const ED25519_SIG_LEN: usize = crate::signature::ED25519_SIG_LEN;
 /// Frozen decode cap on one signature's bytes. Sized for the
 /// post-quantum switch-on, not for Ed25519.
 pub const SIG_MAX_LEN: usize = 8192;

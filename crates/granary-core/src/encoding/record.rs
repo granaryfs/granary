@@ -43,8 +43,8 @@ pub const CUSTODY_CHECKSUM_CONTEXT: &str = "granary storage custody marker";
 const RESERVED_RECORD_KINDS: [u8; 2] = [0x0d, 0x0e];
 /// Byte length of the trailing custody checksum.
 pub(crate) const CUSTODY_CHECKSUM_LEN: usize = DIGEST_LEN;
-const SIGNATURE_LEN: usize = 64;
-pub(crate) const ED25519: u8 = 1;
+const SIGNATURE_LEN: usize = crate::signature::ED25519_SIG_LEN;
+pub(crate) const ED25519: u8 = crate::signature::SignatureAlgorithm::Ed25519 as u8;
 const PROVISIONER_PURPOSE: u8 = 0x0f;
 const MIN_DESCRIPTOR_LEN: usize = 1 + PRINCIPAL_ID_LEN + 1 + DIGEST_LEN + 1;
 
