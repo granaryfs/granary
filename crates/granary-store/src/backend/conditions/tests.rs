@@ -4,6 +4,7 @@
 #![cfg(test)]
 
 use super::*;
+use crate::backend::tests::{ScriptedListStore, page, s3_list_xml};
 use crate::backend::{CreateOutcome, build_create_client, classify_create, create_once};
 use object_store::aws::{AmazonS3Builder, Checksum, S3ConditionalPut};
 use object_store::client::{
@@ -39,6 +40,7 @@ enum Fault {
     NumberedRead(ReplaceSetup),
     OversizeNumberedRead,
     WrongNumberedSize,
+    ShortNumberedSize,
     HoldNumberedRead,
     LateNumberedRead,
     ExhaustNumberedDeadline,
@@ -363,9 +365,41 @@ impl HttpService for ConflictResponse {
     }
 }
 
-/// Serves numbered creates and reads through the in-memory fixture.
+/// Serves numbered scratch requests through the in-memory and XML fixtures.
 #[derive(Clone, Debug)]
-struct NumberedHttpService(Arc<FaultStore>);
+struct NumberedHttpService {
+    store: Arc<FaultStore>,
+    list_prefix: Option<Path>,
+    requests: RecordedRequests,
+}
+
+impl NumberedHttpService {
+    /// Answers the two newest lookups and the one-page scan for a three-key destination.
+    fn list(&self, request: &HttpRequest) -> HttpResponse {
+        let target = self.list_prefix.as_ref().expect("LIST on the first handle");
+        assert_eq!(request.method(), reqwest::Method::GET);
+        let url = reqwest::Url::parse(&request.uri().to_string()).unwrap();
+        let query: BTreeMap<_, _> = url.query_pairs().collect();
+        assert_eq!(query["list-type"], "2");
+        assert!(!query.contains_key("continuation-token"));
+        assert!(!query.contains_key("delimiter"));
+        let scratch = Path::parse(query["prefix"].strip_suffix('/').unwrap()).unwrap();
+        assert_eq!(scratch.parent().as_ref(), Some(target));
+        self.requests
+            .lock()
+            .unwrap()
+            .push((scratch.clone(), "list"));
+        let keys =
+            [NUMBERED_LAST, NUMBERED_RACE, NUMBERED_SEED].map(|name| scratch.clone().join(name));
+        let keys = keys.each_ref().map(Path::as_ref);
+        let xml = match query["max-keys"].as_ref() {
+            "1" => s3_list_xml(&keys[..1], &[], true, Some("next")),
+            "3" => s3_list_xml(&keys, &[], false, None),
+            size => panic!("unexpected listing size {size}"),
+        };
+        HttpResponse::new(xml.into_bytes().into())
+    }
+}
 
 impl HttpConnector for NumberedHttpService {
     fn connect(&self, _: &ClientOptions) -> object_store::Result<HttpClient> {
@@ -374,7 +408,7 @@ impl HttpConnector for NumberedHttpService {
 }
 
 impl HttpService for NumberedHttpService {
-    /// Translates whole-object S3 calls into fixture requests without opening a socket.
+    /// Translates S3 calls into fixture requests without opening a socket.
     fn call<'a, 'f>(
         &'a self,
         request: HttpRequest,
@@ -384,15 +418,19 @@ impl HttpService for NumberedHttpService {
         Self: 'f,
     {
         Box::pin(async move {
+            if request.uri().path() == "/scratch" {
+                return Ok(self.list(&request));
+            }
             let path = Path::from_url_path(request.uri().path().strip_prefix("/scratch/").unwrap())
                 .unwrap();
             let mut response = HttpResponse::new(Vec::new().into());
             match *request.method() {
                 reqwest::Method::PUT => {
+                    self.requests.lock().unwrap().push((path.clone(), "create"));
                     assert_eq!(request.headers()["if-none-match"], "*");
                     let body = HttpResponseBody::new(request.into_body()).bytes().await?;
                     match self
-                        .0
+                        .store
                         .put_opts(&path, body.into(), PutMode::Create.into())
                         .await
                     {
@@ -408,8 +446,9 @@ impl HttpService for NumberedHttpService {
                     }
                 }
                 reqwest::Method::GET => {
+                    self.requests.lock().unwrap().push((path.clone(), "read"));
                     assert!(!request.headers().contains_key("range"));
-                    let result = self.0.get(&path).await.unwrap();
+                    let result = self.store.get(&path).await.unwrap();
                     let headers = response.headers_mut();
                     headers.insert("etag", result.meta.e_tag.as_ref().unwrap().parse().unwrap());
                     headers.insert("content-length", result.meta.size.into());
@@ -1021,6 +1060,7 @@ impl ObjectStore for FaultStore {
                         result.payload = changed.payload;
                     }
                     Fault::WrongNumberedSize => result.meta.size += 1,
+                    Fault::ShortNumberedSize => result.meta.size -= 1,
                     Fault::ExhaustNumberedDeadline => {
                         // Allow this answer's deadline guard, then expire before the next send.
                         EXPIRE_AFTER_CONFLICT.with(|reads| reads.set(Some(1)));
@@ -3784,6 +3824,11 @@ fn matches_only_shared_revision_fields() {
     };
     assert!(revision_matches(&both, &tag));
     assert!(revision_matches(&version, &both));
+    let wrong_version = UpdateVersion {
+        e_tag: both.e_tag.clone(),
+        version: Some("other version".into()),
+    };
+    assert!(!revision_matches(&both, &wrong_version));
     assert!(!revision_matches(&tag, &version));
     assert!(!revision_matches(
         &UpdateVersion {
@@ -4239,13 +4284,20 @@ impl ScopedStores {
         (&self.first, &self.second, &self.prefix)
     }
 
-    /// Checks the exact wire-order keys and operations recorded by the fixture.
+    /// Checks the exact request order, using an empty name for the scratch prefix.
     #[track_caller]
     fn assert_numbered_requests(&self, expected: &[(&str, &str)]) {
         let prefix = self.prefix.clone().join(NUMBERED_RUN);
         let expected: Vec<_> = expected
             .iter()
-            .map(|&(name, op)| (prefix.clone().join(name), op))
+            .map(|&(name, op)| {
+                let path = if name.is_empty() {
+                    prefix.clone()
+                } else {
+                    prefix.clone().join(name)
+                };
+                (path, op)
+            })
             .collect();
         assert_eq!(*self.first.requests.lock().unwrap(), expected);
     }
@@ -4707,7 +4759,7 @@ async fn numbered_refuses_missing_create_revisions() {
         let result = stores.check_numbered(&mut pending).await;
         let seed = stores.prefix.clone().join(NUMBERED_RUN).join(NUMBERED_SEED);
         assert!(
-            matches!(result, Err(ConditionError::Store { operation: "create", ref path, .. })
+            matches!(result, Err(ConditionError::Store { operation: CONFIRM_CREATE, ref path, .. })
                 if path == &seed),
             "{fault:?}: {result:?}"
         );
@@ -4749,7 +4801,7 @@ async fn numbered_refuses_two_winners() {
     assert_numbered_race_refusal(
         Fault::BothCreate,
         Fault::BothCreate,
-        "both racing creates succeeded",
+        "both creates were acknowledged",
         false,
     )
     .await;
@@ -4760,7 +4812,7 @@ async fn numbered_refuses_no_winner() {
     assert_numbered_race_refusal(
         Fault::NeitherCreate,
         Fault::NeitherCreate,
-        "neither racing create won",
+        "both creates reported occupancy",
         false,
     )
     .await;
@@ -4804,7 +4856,7 @@ async fn numbered_refuses_lost_reply() {
     assert_numbered_race_refusal(
         Fault::LostRaceWinner,
         Fault::LostRaceWinner,
-        "create failed",
+        "create outcome could not be confirmed",
         false,
     )
     .await;
@@ -4836,7 +4888,7 @@ async fn numbered_deadline_before_send() {
             check_numbered_create(
                 stores.numbered_target(),
                 &path,
-                NUMBERED_RUN,
+                &format!("{NUMBERED_RUN}/{NUMBERED_RACE}-"),
                 ('a', 'b'),
                 true,
                 NUMBERED_LIMITS.max_read_bytes,
@@ -4929,7 +4981,12 @@ async fn numbered_held_delivery_after_cleanup_stays_pending() {
             ScopedStores::numbered("tests", Fault::CommitAfterDelete, Fault::NeitherCreate);
         let mut pending = BTreeSet::new();
         let error = stores.check_numbered(&mut pending).await.unwrap_err();
-        assert!(error.to_string().contains("create failed"), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("create outcome could not be confirmed"),
+            "{error}"
+        );
         stores.assert_numbered_requests(&[SEED_REQUESTS, RACE_CREATES].concat());
         let prefix = stores.prefix.clone().join(NUMBERED_RUN);
         let seed = prefix.clone().join(NUMBERED_SEED);
@@ -4968,7 +5025,7 @@ async fn numbered_stops_before_the_second_destination_after_a_refusal() {
         result
             .unwrap_err()
             .to_string()
-            .contains("neither racing create won")
+            .contains("both creates reported occupancy")
     );
     let prefix = first.prefix.clone().join(NUMBERED_RUN);
     assert_eq!(
@@ -5010,13 +5067,19 @@ async fn numbered_public_entry_uses_the_controlled_client() {
         .await
         .unwrap_err();
         let ConditionError::Store {
-            operation: "create",
+            operation,
             path,
             source,
         } = error
         else {
             panic!("{status}: {error:?}");
         };
+        match status {
+            reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::CONFLICT => {
+                assert_eq!(operation, "create");
+            }
+            _ => assert_eq!(operation, CONFIRM_CREATE),
+        }
         if status == reqwest::StatusCode::FORBIDDEN {
             assert!(matches!(source, StoreError::PermissionDenied { .. }));
         }
@@ -5032,7 +5095,11 @@ async fn numbered_public_entry_uses_the_controlled_client() {
 /// The public entry observes a seed and a race through the controlled S3 clients.
 #[tokio::test(start_paused = true)]
 async fn numbered_public_entry_reports_success() {
-    let service = NumberedHttpService(Arc::new(FaultStore::new(Fault::Healthy)));
+    let service = NumberedHttpService {
+        store: Arc::new(FaultStore::new(Fault::Healthy)),
+        list_prefix: None,
+        requests: Arc::default(),
+    };
     let builder = ConflictResponse::status(reqwest::StatusCode::OK).builder();
     let first = build_create_client(builder.clone(), service.clone()).unwrap();
     let second = build_create_client(builder, service.clone()).unwrap();
@@ -5066,8 +5133,98 @@ async fn numbered_public_entry_reports_success() {
         ])
     );
     assert_eq!(report.retained(), &pending);
-    assert_eq!(service.0.put_count.load(Ordering::Relaxed), 3);
-    assert_eq!(service.0.read_count.load(Ordering::Relaxed), 4);
+    assert_eq!(report.listed_keys(), None);
+    assert_eq!(service.store.put_count.load(Ordering::Relaxed), 3);
+    assert_eq!(service.store.read_count.load(Ordering::Relaxed), 4);
+}
+
+const NUMBERED_LAST: &str = "fffffffffffffffc";
+
+/// Each destination's second handle supplies both newest lookups, exact reads and its scan.
+#[tokio::test(start_paused = true)]
+async fn numbered_listing_public_entry_checks_both_destinations() {
+    let prefixes = [Path::from("tests/data"), Path::from("tests/control")];
+    let builder = ConflictResponse::status(reqwest::StatusCode::OK).builder();
+    let destinations = prefixes.each_ref().map(|prefix| {
+        let store = Arc::new(FaultStore::new(Fault::Healthy));
+        [None, Some(prefix.clone())].map(|list_prefix| {
+            let service = NumberedHttpService {
+                store: store.clone(),
+                list_prefix,
+                requests: Arc::default(),
+            };
+            let client = build_create_client(builder.clone(), service.clone()).unwrap();
+            (client, service.requests)
+        })
+    });
+    let mut targets = destinations
+        .iter()
+        .zip(&prefixes)
+        .map(|([first, second], prefix)| NumberedProbeTarget {
+            first: &first.0,
+            second: &second.0,
+            prefix,
+        });
+    let limits = ProbeLimits {
+        rounds: 2,
+        page_size: 3,
+        max_pages: 1,
+        ..NUMBERED_LIMITS
+    };
+    let mut pending = BTreeSet::new();
+    let report = check_numbered_listing(
+        targets.next().unwrap(),
+        targets.next(),
+        limits,
+        &mut pending,
+    )
+    .await
+    .unwrap();
+    let [data, control] = report.scratch_prefixes() else {
+        panic!(
+            "expected two scratch prefixes, got {:?}",
+            report.scratch_prefixes()
+        );
+    };
+    let mut retained = BTreeSet::new();
+    for ((scratch, parent), [(_, first), (_, second)]) in
+        [data, control].into_iter().zip(prefixes).zip(destinations)
+    {
+        assert_eq!(scratch.parent().as_ref(), Some(&parent));
+        let [seed, race, last] =
+            [NUMBERED_SEED, NUMBERED_RACE, NUMBERED_LAST].map(|name| scratch.clone().join(name));
+        assert_eq!(
+            *first.lock().unwrap(),
+            [
+                (seed.clone(), "create"),
+                (seed.clone(), "read"),
+                (race.clone(), "create"),
+                (race.clone(), "read"),
+                (last.clone(), "create"),
+                (last.clone(), "read"),
+            ]
+        );
+        assert_eq!(
+            *second.lock().unwrap(),
+            [
+                (seed.clone(), "read"),
+                (race.clone(), "create"),
+                (race.clone(), "read"),
+                (last.clone(), "create"),
+                (last.clone(), "read"),
+                (scratch.clone(), "list"),
+                (scratch.clone(), "list"),
+                (last.clone(), "read"),
+                (race.clone(), "read"),
+                (scratch.clone(), "list"),
+            ]
+        );
+        retained.extend([seed, race, last]);
+    }
+    assert_eq!(report.limits(), &limits);
+    assert_eq!(report.retained(), &retained);
+    assert_eq!(report.listed_keys(), Some(&retained));
+    assert_eq!(pending, retained);
 }
 
 /// A seed collision stays named and the existing bytes survive.
@@ -5200,6 +5357,11 @@ async fn numbered_refuses_missing_or_inconsistent_reads() {
         (
             Fault::Healthy,
             Fault::WrongNumberedSize,
+            "numbered read size differs",
+        ),
+        (
+            Fault::Healthy,
+            Fault::ShortNumberedSize,
             "numbered read size differs",
         ),
     ] {
@@ -5341,4 +5503,574 @@ async fn numbered_deadline_expires_before_report() {
             prefix.join(NUMBERED_RACE)
         ])
     );
+}
+
+const LIST_SCRATCH: &str = "tests/conditions-0123456789abcdef";
+const LIST_NEWEST: &str = "tests/conditions-0123456789abcdef/fffffffffffffffd";
+const LIST_PREDECESSOR: &str = "tests/conditions-0123456789abcdef/fffffffffffffffe";
+const LIST_NESTED: &str = "tests/conditions-0123456789abcdef/nested/fffffffffffffffd";
+const LIST_SEED_BODY: &str = "conditions-0123456789abcdef/00000000/00000000a";
+const LIST_NEWEST_BODY: &str = "conditions-0123456789abcdef/00000001/00000000a";
+
+/// Adds LIST calls to the same trace as exact GETs and creates.
+#[derive(Debug)]
+struct TracedList {
+    script: ScriptedListStore,
+    trace: RecordedRequests,
+    timing: ListTiming,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ListTiming {
+    Ready,
+    Pending,
+    Yield,
+}
+
+impl PaginatedListStore for TracedList {
+    /// Records the LIST in the shared trace before dispatching its scripted reply.
+    fn list_paginated<'a, 'b, 'f>(
+        &'a self,
+        prefix: Option<&'b str>,
+        opts: object_store::list::PaginatedListOptions,
+    ) -> BoxFut<'f, object_store::list::PaginatedListResult>
+    where
+        'a: 'f,
+        'b: 'f,
+        Self: 'f,
+    {
+        self.trace
+            .lock()
+            .unwrap()
+            .push((Path::parse(prefix.unwrap()).unwrap(), "list"));
+        Box::pin(async move {
+            match self.timing {
+                ListTiming::Ready => {}
+                ListTiming::Pending => return std::future::pending().await,
+                ListTiming::Yield => tokio::task::yield_now().await,
+            }
+            self.script.list_paginated(prefix, opts).await
+        })
+    }
+}
+
+const TIP_REQUESTS: &[(&str, &str)] = &[
+    ("", "list"),
+    ("", "list"),
+    (NUMBERED_RACE, "read"),
+    (NUMBERED_SEED, "read"),
+];
+
+impl ScopedStores {
+    /// Runs the full check with two correct newest replies followed by the given scan pages.
+    async fn check_numbered_listing(
+        &self,
+        scan: impl IntoIterator<Item = object_store::list::PaginatedListResult>,
+        pending: &mut BTreeSet<Path>,
+    ) -> (
+        Result<NumberedProbeReport, ConditionError>,
+        ScriptedListStore,
+    ) {
+        let listing = TracedList {
+            script: ScriptedListStore::new(
+                [
+                    Ok(page(&[LIST_NEWEST], &[], Some("newest-1"))),
+                    Ok(page(&[LIST_NEWEST], &[], Some("newest-2"))),
+                ]
+                .into_iter()
+                .chain(scan.into_iter().map(Ok))
+                .collect(),
+            ),
+            trace: self.first.requests.clone(),
+            timing: ListTiming::Ready,
+        };
+        let result = check_numbered_targets_with_listing(
+            self.numbered_target(),
+            None,
+            NUMBERED_LIMITS,
+            pending,
+            NUMBERED_RUN,
+            [Some(&listing), None],
+        )
+        .await;
+        (result, listing.script)
+    }
+}
+
+/// The known newest is listed twice before exact reads, then both keys are paged.
+#[tokio::test]
+async fn numbered_listing_observes_both_keys_in_request_order() {
+    let stores = ScopedStores::numbered("tests", Fault::Healthy, Fault::Healthy);
+    let mut pending = BTreeSet::new();
+    let (result, script) = stores
+        .check_numbered_listing(
+            [
+                page(&[LIST_NEWEST], &[], Some("scan")),
+                page(&[LIST_PREDECESSOR], &[], None),
+            ],
+            &mut pending,
+        )
+        .await;
+    let report = result.unwrap();
+    assert_eq!(report.retained(), &pending);
+    assert_eq!(report.listed_keys(), Some(&pending));
+    assert_eq!(
+        pending,
+        [Path::from(LIST_NEWEST), Path::from(LIST_PREDECESSOR)].into()
+    );
+    stores.assert_numbered_requests(
+        &[
+            SEED_REQUESTS,
+            RACE_REQUESTS,
+            TIP_REQUESTS,
+            &[("", "list"), ("", "list")],
+        ]
+        .concat(),
+    );
+    let calls = script.calls.lock().unwrap();
+    assert_eq!(calls.len(), 4);
+    for ((prefix, options), token) in calls.iter().zip([None, None, None, Some("scan")]) {
+        assert_eq!(
+            prefix.as_deref(),
+            Some("tests/conditions-0123456789abcdef/")
+        );
+        assert_eq!(options.max_keys, Some(1));
+        assert_eq!(options.delimiter, None);
+        assert_eq!(options.page_token.as_deref(), token);
+    }
+}
+
+/// A correct newest lookup cannot establish that the earlier keys were listed.
+#[tokio::test]
+async fn numbered_listing_retains_keys_when_an_older_key_is_hidden() {
+    let stores = ScopedStores::numbered("tests", Fault::Healthy, Fault::Healthy);
+    let mut pending = BTreeSet::new();
+    let (result, _) = stores
+        .check_numbered_listing([page(&[LIST_NEWEST], &[], None)], &mut pending)
+        .await;
+    let error = result.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("numbered listing stopped before all retained keys"),
+        "{error}"
+    );
+    assert_eq!(
+        pending,
+        [Path::from(LIST_NEWEST), Path::from(LIST_PREDECESSOR)].into()
+    );
+    stores.assert_numbered_requests(
+        &[SEED_REQUESTS, RACE_REQUESTS, TIP_REQUESTS, &[("", "list")]].concat(),
+    );
+}
+
+/// LIST uses both deadlines, and dropping a stalled LIST preserves the caller's ledger.
+#[tokio::test(start_paused = true)]
+async fn numbered_listing_deadlines_and_cancellation() {
+    let shared = Duration::from_millis(1100);
+    let request = NUMBERED_LIMITS.request_timeout;
+    let caller_key = Path::from("previous/run/key");
+    let retained = BTreeSet::from([
+        caller_key.clone(),
+        Path::from(LIST_NEWEST),
+        Path::from(LIST_PREDECESSOR),
+    ]);
+    for (timing, fault, check_timeout, expires_at) in [
+        (
+            ListTiming::Pending,
+            Fault::Healthy,
+            NUMBERED_LIMITS.check_timeout,
+            None,
+        ),
+        (
+            ListTiming::Pending,
+            Fault::Healthy,
+            NUMBERED_LIMITS.check_timeout,
+            Some(request),
+        ),
+        (
+            ListTiming::Pending,
+            Fault::SlowRequests(Duration::from_millis(200)),
+            shared,
+            Some(shared),
+        ),
+        (
+            ListTiming::Yield,
+            Fault::Healthy,
+            NUMBERED_LIMITS.check_timeout,
+            Some(request),
+        ),
+    ] {
+        let stores = ScopedStores::numbered("tests", fault, fault);
+        let listing = TracedList {
+            script: ScriptedListStore::new(vec![
+                Ok(page(&[LIST_NEWEST], &[], Some("newest"))),
+                Ok(page(&[LIST_NEWEST], &[], Some("newest"))),
+                Ok(page(&[LIST_NEWEST], &[], Some("scan"))),
+                Ok(page(&[LIST_PREDECESSOR], &[], None)),
+            ]),
+            trace: stores.first.requests.clone(),
+            timing,
+        };
+        let start = now();
+        let mut pending = BTreeSet::from([caller_key.clone()]);
+        {
+            let mut check = pin!(check_numbered_targets_with_listing(
+                stores.numbered_target(),
+                None,
+                ProbeLimits {
+                    check_timeout,
+                    ..NUMBERED_LIMITS
+                },
+                &mut pending,
+                NUMBERED_RUN,
+                [Some(&listing), None],
+            ));
+            if timing == ListTiming::Yield || expires_at.is_none() {
+                poll_fn(|cx| {
+                    assert!(check.as_mut().poll(cx).is_pending());
+                    let trace = listing.trace.lock().unwrap();
+                    if matches!(trace.last(), Some((_, "list"))) {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                })
+                .await;
+            }
+            if timing == ListTiming::Yield {
+                assert_eq!(start.elapsed(), Duration::ZERO);
+                tokio::time::advance(request).await;
+            }
+            if let Some(expires_at) = expires_at {
+                let result = timeout(Duration::from_secs(2), check)
+                    .await
+                    .expect("the probe must enforce its own listing deadline");
+                assert!(
+                    matches!(result, Err(ConditionError::Timeout { operation: "list", ref path }) if path.as_ref() == LIST_SCRATCH),
+                    "{timing:?}, {fault:?}: {result:?}"
+                );
+                assert_eq!(start.elapsed(), expires_at, "{timing:?}, {fault:?}");
+            }
+        }
+        assert_eq!(
+            listing.script.call_count(),
+            usize::from(timing == ListTiming::Yield)
+        );
+        stores.assert_numbered_requests(&[SEED_REQUESTS, RACE_REQUESTS, &[("", "list")]].concat());
+        assert_eq!(
+            pending, retained,
+            "{timing:?}, {fault:?}, deadline {expires_at:?}"
+        );
+    }
+}
+
+/// A listing store error keeps the operation, prefix and original source.
+#[tokio::test]
+async fn numbered_listing_preserves_store_error() {
+    let script = ScriptedListStore::new(vec![Err(StoreError::Generic {
+        store: "fixture",
+        source: "listing failed in fixture".into(),
+    })]);
+    let prefix = Path::from(LIST_SCRATCH);
+    let error = list_numbered_page(&script, &prefix, 1, None)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        ConditionError::Store { operation: "list", path, source: StoreError::Generic { store: "fixture", source } }
+            if path == prefix && source.to_string() == "listing failed in fixture"
+    ));
+    assert_eq!(script.call_count(), 1);
+}
+
+/// A bad observation cannot be replaced by a later correct one.
+#[tokio::test]
+async fn numbered_listing_refuses_either_incorrect_newest_answer() {
+    for (keys, tokens, diagnostic, call_count) in [
+        (
+            [Some(LIST_NESTED), Some(LIST_NEWEST)],
+            [Some("more"); 2],
+            "nested key below prefix",
+            1,
+        ),
+        (
+            [Some(LIST_NEWEST), Some(LIST_PREDECESSOR)],
+            [Some("more"); 2],
+            "numbered newest listing differs",
+            2,
+        ),
+        (
+            [
+                Some("tests/conditions-0123456789abcdef/wrong-fffffffffffffffd"),
+                Some(LIST_NEWEST),
+            ],
+            [Some("more"); 2],
+            "numbered newest listing differs",
+            1,
+        ),
+        (
+            [None, None],
+            [None; 2],
+            "numbered newest listing differs",
+            1,
+        ),
+        (
+            [Some(LIST_NEWEST); 2],
+            [None, Some("more")],
+            "numbered newest listing has no continuation",
+            1,
+        ),
+        (
+            [Some(LIST_NEWEST); 2],
+            [Some("more"), None],
+            "numbered newest listing has no continuation",
+            2,
+        ),
+    ] {
+        let store = FaultStore::new(Fault::Healthy);
+        let script = ScriptedListStore::new(
+            keys.into_iter()
+                .zip(tokens)
+                .map(|(key, token)| Ok(page(key.as_slice(), &[], token)))
+                .collect(),
+        );
+        let scratch = Path::from(LIST_SCRATCH);
+        let tip = Path::from(LIST_NEWEST);
+        let predecessor = Path::from(LIST_PREDECESSOR);
+        let error = verify_numbered_tip(
+            &script,
+            &store,
+            &scratch,
+            [(&tip, LIST_NEWEST_BODY), (&predecessor, LIST_SEED_BODY)],
+            NUMBERED_LIMITS.max_read_bytes,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains(diagnostic), "{error}");
+        assert_eq!(script.call_count(), call_count);
+        assert!(store.requests.lock().unwrap().is_empty());
+    }
+}
+
+/// A wrong link cannot pass even if the whole returned bodies match the submitted fixture.
+#[tokio::test]
+async fn numbered_listing_checks_the_edge_independently_of_expected_bytes() {
+    let store = FaultStore::new(Fault::Healthy);
+    let tip = Path::from(LIST_NEWEST);
+    let predecessor = Path::from(LIST_PREDECESSOR);
+    let wrong_edge = "conditions-0123456789abcdef/00000001/00000002a";
+    store.inner.put(&tip, wrong_edge.into()).await.unwrap();
+    store
+        .inner
+        .put(&predecessor, LIST_SEED_BODY.into())
+        .await
+        .unwrap();
+    let script = ScriptedListStore::new(vec![
+        Ok(page(&[LIST_NEWEST], &[], Some("first"))),
+        Ok(page(&[LIST_NEWEST], &[], Some("second"))),
+    ]);
+    let error = verify_numbered_tip(
+        &script,
+        &store,
+        &Path::from(LIST_SCRATCH),
+        [(&tip, wrong_edge), (&predecessor, LIST_SEED_BODY)],
+        NUMBERED_LIMITS.max_read_bytes,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("numbered predecessor link differs"),
+        "{error}"
+    );
+    assert_eq!(
+        *store.requests.lock().unwrap(),
+        [(tip, "read"), (predecessor, "read")]
+    );
+}
+
+/// Exact reads require the entire predecessor and stop at the request deadline.
+#[tokio::test(start_paused = true)]
+async fn numbered_listing_refuses_missing_cut_or_stalled_records() {
+    for (fault, tip_body, previous, diagnostic, expected_reads) in [
+        (
+            Fault::Healthy,
+            None,
+            Some(LIST_SEED_BODY),
+            "numbered newest record is missing",
+            1,
+        ),
+        (
+            Fault::Healthy,
+            Some(LIST_NEWEST_BODY),
+            None,
+            "numbered predecessor is missing",
+            2,
+        ),
+        (
+            Fault::Healthy,
+            Some(LIST_NEWEST_BODY),
+            Some("conditions-0123456789abcdef/00000000/00000000b"),
+            "numbered predecessor bytes differ",
+            2,
+        ),
+        (
+            Fault::Healthy,
+            Some(LIST_NEWEST_BODY),
+            Some("conditions-0123456789abcdef/00000000"),
+            "numbered predecessor bytes differ",
+            2,
+        ),
+        (
+            Fault::HoldNumberedRead,
+            Some(LIST_NEWEST_BODY),
+            Some(LIST_SEED_BODY),
+            "read timed out",
+            1,
+        ),
+        (
+            Fault::Healthy,
+            Some("different run              /00000001/00000000a"),
+            Some(LIST_SEED_BODY),
+            "numbered newest bytes differ",
+            2,
+        ),
+    ] {
+        let store = FaultStore::new(fault);
+        let tip = Path::from(LIST_NEWEST);
+        let predecessor = Path::from(LIST_PREDECESSOR);
+        if let Some(tip_body) = tip_body {
+            store.inner.put(&tip, tip_body.into()).await.unwrap();
+        }
+        if let Some(previous) = previous {
+            store
+                .inner
+                .put(&predecessor, previous.into())
+                .await
+                .unwrap();
+        }
+        let listing = TracedList {
+            script: ScriptedListStore::new(vec![
+                Ok(page(&[LIST_NEWEST], &[], Some("first"))),
+                Ok(page(&[LIST_NEWEST], &[], Some("second"))),
+            ]),
+            trace: store.requests.clone(),
+            timing: ListTiming::Ready,
+        };
+        let scratch = Path::from(LIST_SCRATCH);
+        let error = timeout(
+            Duration::from_secs(2),
+            NUMBERED_REQUEST_TIMEOUT.scope(
+                NUMBERED_LIMITS.request_timeout,
+                verify_numbered_tip(
+                    &listing,
+                    &store,
+                    &scratch,
+                    [(&tip, LIST_NEWEST_BODY), (&predecessor, LIST_SEED_BODY)],
+                    NUMBERED_LIMITS.max_read_bytes,
+                ),
+            ),
+        )
+        .await
+        .expect("the probe must enforce its own request deadline")
+        .unwrap_err();
+        assert!(error.to_string().contains(diagnostic), "{error}");
+        let mut expected = vec![(scratch.clone(), "list"), (scratch, "list"), (tip, "read")];
+        if expected_reads == 2 {
+            expected.push((predecessor, "read"));
+        }
+        assert_eq!(*store.requests.lock().unwrap(), expected);
+    }
+}
+
+/// Missing keys, unexpected keys and incomplete scans cannot pass as complete.
+#[tokio::test]
+async fn numbered_listing_refuses_incomplete_pages() {
+    const THIRD: &str = "tests/conditions-0123456789abcdef/fffffffffffffffc";
+    const EXTRA: &str = "tests/conditions-0123456789abcdef/ffffffffffffffff";
+    for (responses, diagnostic, pages, page_size, max_pages) in [
+        (
+            vec![page(&[], &[], None)],
+            "numbered listing stopped before all retained keys",
+            1,
+            1,
+            3,
+        ),
+        (
+            vec![page(&[THIRD], &[], None)],
+            "numbered listing stopped before all retained keys",
+            1,
+            1,
+            3,
+        ),
+        (
+            vec![
+                page(&[THIRD], &[], Some("next")),
+                page(&[LIST_PREDECESSOR], &[], None),
+            ],
+            "numbered listing differs from retained keys",
+            2,
+            1,
+            3,
+        ),
+        (
+            vec![page(&[THIRD], &[], Some("next")), page(&[THIRD], &[], None)],
+            "keys out of lexical order",
+            2,
+            1,
+            3,
+        ),
+        (
+            vec![
+                page(&[THIRD], &[], Some("next")),
+                page(&[LIST_NEWEST], &[], Some("last")),
+                page(&[LIST_PREDECESSOR], &[], None),
+            ],
+            "numbered listing exceeded page limit",
+            2,
+            2,
+            2,
+        ),
+        (
+            vec![
+                page(&[THIRD, LIST_NEWEST], &[], Some("next")),
+                page(&[LIST_PREDECESSOR, EXTRA], &[], None),
+            ],
+            "numbered listing differs from retained keys",
+            2,
+            2,
+            2,
+        ),
+        (
+            vec![
+                page(&[THIRD, LIST_NEWEST], &[], Some("next")),
+                page(&[LIST_PREDECESSOR], &[], Some("extra")),
+            ],
+            "numbered listing continues past retained keys",
+            2,
+            2,
+            2,
+        ),
+    ] {
+        let script = ScriptedListStore::new(responses.into_iter().map(Ok).collect());
+        let expected = [THIRD, LIST_NEWEST, LIST_PREDECESSOR]
+            .map(Path::from)
+            .into();
+        let error = check_numbered_pages(
+            &script,
+            &Path::from(LIST_SCRATCH),
+            &expected,
+            ProbeLimits {
+                page_size,
+                max_pages,
+                ..NUMBERED_LIMITS
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains(diagnostic), "{error}");
+        assert_eq!(script.call_count(), pages);
+    }
 }
