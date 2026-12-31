@@ -722,8 +722,8 @@ class ServerPackageTests(PackageArtifactTest):
                     self.assertEqual(fields.get(key), value)
             self.assertEqual(ARCHIVE["DEBIAN"]["debian_descriptions"](control),
                              ["GranaryFS server\n Serves GranaryFS volumes and can run their publication authority."])
-            for key in ("Pre-Depends", "Recommends"):
-                self.assertNotIn(key, fields)
+            self.assertNotIn("Pre-Depends", fields)
+            self.assertEqual(fields.get("Recommends"), "granary-client")
         else:
             directories = {SERVER_DOCS}
             data = subprocess.check_output(["bsdtar", "-cf", "-", f"@{package}"], timeout=30)
@@ -733,7 +733,7 @@ class ServerPackageTests(PackageArtifactTest):
                              f"granary-server 2.3.4~beta.1 1 {processor} AGPL-3.0-or-later {epoch} localhost gzip\n")
             self.assertEqual(read_rpm(package, "--conflicts"), "systemd < 235\n")
             self.assertEqual(read_rpm(package, "--obsoletes"), "")
-            self.assertEqual(read_rpm(package, "--qf", "[%{RECOMMENDNAME}\n]"), "")
+            self.assertEqual(read_rpm(package, "--recommends"), "granary-client\n")
             requirements = {line for line in read_rpm(package, "--requires").splitlines()
                             if not line.startswith("rpmlib(")}
             self.assertEqual(requirements - {"/bin/sh"},

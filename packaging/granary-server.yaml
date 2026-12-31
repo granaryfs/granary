@@ -30,11 +30,13 @@ rpm:
 overrides:
   deb:
     depends: [passwd]
+    recommends: [granary-client]
     conflicts: ["systemd (<< 235)"]
     replaces: ["granary (<< 0.1.0~)"]
   rpm:
     # The package that holds the account tools has another name on openSUSE.
     depends: [/usr/bin/getent, /usr/sbin/groupadd, /usr/sbin/useradd]
+    recommends: [granary-client]
     conflicts: ["systemd < 235"]
 
 contents:

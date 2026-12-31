@@ -2,14 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::ffi::{OsStr, OsString};
-use std::io::ErrorKind;
-use std::os::unix::process::CommandExt as _;
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 
-use crate::{
-    admission::{process_credentials, set_id_refusal},
-    terminal, usage,
-};
+use crate::{admission::process_credentials, terminal, usage};
+
+use super::sibling::{ExecError, ExecPolicy, exec_sibling};
 
 #[cfg(test)]
 mod tests;
@@ -23,6 +20,7 @@ fn executable(name: &OsStr) -> Option<&'static str> {
     }
 }
 
+/// Dispatches the named add-on to its installed executable.
 pub(super) fn invoke(args: &[OsString]) -> ExitCode {
     let [name, operands @ ..] = args else {
         return usage(
@@ -36,35 +34,33 @@ pub(super) fn invoke(args: &[OsString]) -> ExitCode {
             "gran addon --help",
         );
     };
-    if let Some(error) = set_id_refusal(&process_credentials()) {
-        terminal::write_line(format_args!("gran addon: {error}"));
-        return ExitCode::FAILURE;
-    }
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "resolve only gran's own executable to find its trusted installation directory"
-    )]
-    let gran = match std::env::current_exe().and_then(|path| path.canonicalize()) {
-        Ok(path) => path,
-        Err(error) => {
+    match exec_sibling(
+        executable,
+        operands,
+        &process_credentials(),
+        ExecPolicy::ExecOnly,
+    ) {
+        ExecError::SetId(error) => {
+            terminal::write_line(format_args!("gran addon: {error}"));
+            ExitCode::FAILURE
+        }
+        ExecError::Locate(error) => {
             terminal::write_line(format_args!(
                 "gran addon: cannot locate the gran executable: {error}"
             ));
-            return ExitCode::from(126);
+            ExitCode::from(126)
         }
-    };
-    let error = Command::new(gran.with_file_name(executable))
-        .args(operands)
-        .exec();
-    if error.kind() == ErrorKind::NotFound {
-        terminal::write_line(format_args!(
-            "gran addon artifact: cannot start {executable}; install the artifact add-on beside gran"
-        ));
-        ExitCode::from(127)
-    } else {
-        terminal::write_line(format_args!(
-            "gran addon artifact: cannot execute {executable}: {error}"
-        ));
-        ExitCode::from(126)
+        ExecError::Missing => {
+            terminal::write_line(format_args!(
+                "gran addon artifact: cannot start {executable}; install the artifact add-on beside gran"
+            ));
+            ExitCode::from(127)
+        }
+        ExecError::Execute(error) => {
+            terminal::write_line(format_args!(
+                "gran addon artifact: cannot execute {executable}: {error}"
+            ));
+            ExitCode::from(126)
+        }
     }
 }

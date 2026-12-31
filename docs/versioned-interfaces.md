@@ -322,8 +322,10 @@ No filed need on `main` or in an open milestone asks for more than Decided
 directions 1 to 4: every extension need is, or is decided to be, served by
 an in-tree adapter, a configuration-selected adapter, or that boundary. The
 out-of-process pattern is exercised today only by first-party components —
-the `gran addon` dispatch, a hard-coded one-entry name match (`executable`
-in [`addon.rs`][addon-rs]), the publish-time receipt seam (member 1), and
+the `gran addon` dispatch, whose hard-coded name match (`executable`
+in [`addon.rs`][addon-rs]) selects the optional artifact program,
+`gran server`, which starts the installed server through the same
+sibling-executable launcher, the publish-time receipt seam (member 1), and
 the Caddy `forward_auth` callout to the gateway
 ([`Caddyfile.release`][caddyfile]), where GranaryFS is the callee of the
 operator's edge. In the maintainer's judgment, an in-process host would add

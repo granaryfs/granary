@@ -105,7 +105,13 @@ const TLS_BURST: usize = 2048;
 
 #[test]
 fn sigterm_drains_the_shipped_binary() {
-    drains_on("TERM");
+    drains_on("TERM", &[]);
+}
+
+/// The explicit serving verb reaches readiness and the normal signal drain.
+#[test]
+fn sigterm_drains_the_explicit_serve_command() {
+    drains_on("TERM", &["serve"]);
 }
 
 /// Stop the shipped server while a read-only mount session's runtime is parked.
@@ -185,7 +191,7 @@ fn sigterm_drains_with_an_idle_read_only_mount_session() {
 
 #[test]
 fn sigint_drains_the_shipped_binary() {
-    drains_on("INT");
+    drains_on("INT", &[]);
 }
 
 #[test]
@@ -677,8 +683,9 @@ async fn require_upload_response(
 }
 
 /// Wait for readiness and a live child before delivering the signal.
-fn drains_on(signal: &str) {
+fn drains_on(signal: &str, args: &[&str]) {
     let (_dir, mut command) = signal_fixture(&format!("binary-signals-{signal}"));
+    command.args(args);
     let mut child = spawn_with_stderr(&mut command, Stdio::piped());
     let log = Arc::new(Mutex::new(String::new()));
     let (_, finished) = read_readiness(&mut child, &log);

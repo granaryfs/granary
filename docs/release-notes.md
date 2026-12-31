@@ -5,6 +5,11 @@
 
 ## Unreleased
 
+`gran server` opens the installed server's help. Use `gran server serve`
+to start serving or `gran server --version` to check its version.
+The server package recommends the client package. See
+[Installing the server package](operating-the-server.md#install-the-server-package) ([#669]).
+
 `granary-server --version` prints the installed server version, and
 `granary-server --help` lists the server commands.
 
@@ -137,3 +142,5 @@ See [When the answer to a file sync was lost](operating-disk-loss-recovery.md#wh
 
 [#246]: https://github.com/granaryfs/granary/issues/246
 [#247]: https://github.com/granaryfs/granary/issues/247
+
+[#669]: https://github.com/granaryfs/granary/issues/669

@@ -73,6 +73,12 @@ pub(super) fn invoke(args: &[OsString]) -> ExitCode {
 /// the marker `:files:<option>=`, telling the shell to complete file names
 /// after that text.
 fn candidates(prefix: &OsString, previous: &[OsString]) -> Vec<String> {
+    if crate::logging::Flags::rest_after(previous)
+        .first()
+        .is_some_and(|word| word == "server")
+    {
+        return vec![":files".into()];
+    }
     let prefix = prefix.to_str().unwrap_or_default();
     let Some(walk) = Walk::over(previous) else {
         return Vec::new();
@@ -100,7 +106,8 @@ struct Walk {
     positional: usize,
     /// The kind of value the next word is, after a separate value option.
     value: Option<Value>,
-    /// Whether the current command has had any word after its name.
+    /// Whether the current command has had any word after its name, or
+    /// the root has had a global option.
     started: bool,
     /// Offline commands that refuse logging options are hidden after one.
     logging: bool,
@@ -237,12 +244,11 @@ impl Walk {
             }
             if let Some(commands) = scope.children() {
                 let root = matches!(scope, Scope::Root);
-                results.extend(
-                    commands
-                        .iter()
-                        .map(|command| command.name)
-                        .filter(|name| !(root && self.logging && REFUSES_LOGGING.contains(name))),
-                );
+                results.extend(commands.iter().map(|command| command.name).filter(|name| {
+                    !(root
+                        && ((self.logging && REFUSES_LOGGING.contains(name))
+                            || (self.started && *name == "server")))
+                }));
             } else if let Scope::Command(command) = scope
                 && (self.mode == ArgumentMode::OperandsOnly || !prefix.starts_with('-'))
                 && let Some(kind) = command.positionals.get(self.positional)

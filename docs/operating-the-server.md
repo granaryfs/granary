@@ -3,7 +3,7 @@
 
 # Operating the GranaryFS server
 
-Run `granary-server` without arguments to serve. For local administration use
+Run `gran server serve` to serve in the foreground. For local administration use
 [`enrollment`](operating-enrollment.md) to manage client credentials,
 [`debug-grant`](operating-debug-grants.md) to manage diagnostic grants,
 [`support-export`](operating-support-export.md) to collect a support archive,
@@ -27,19 +27,33 @@ Use the DEB or RPM built for the machine's processor. The packaged service
 requires systemd 235 or later. The server RPM is for RHEL 8 or later and
 compatible RPM-based systems.
 
-| System | Install |
+| System | Install both packages | Install only the local server package |
+| --- | --- | --- |
+| Debian or Ubuntu | `sudo apt install ./granary-client.deb ./granary-server.deb` | `sudo apt install --no-install-recommends ./granary-server.deb` |
+| RHEL 8 or later, Fedora or Amazon Linux 2023 | `sudo dnf install ./granary-client.rpm ./granary-server.rpm` | `sudo dnf install --setopt=install_weak_deps=False ./granary-server.rpm` |
+| openSUSE Leap | `sudo zypper install ./granary-client.rpm ./granary-server.rpm` | `sudo zypper install --no-recommends ./granary-server.rpm` |
+
+The server package recommends the client package. When installing only
+the server from a repository, run the command for your system:
+
+| System | Install only the server from a repository |
 | --- | --- |
-| Debian or Ubuntu | `sudo apt install ./granary-server.deb` |
-| RHEL 8 or later, Fedora or Amazon Linux 2023 | `sudo dnf install ./granary-server.rpm` |
-| openSUSE Leap | `sudo zypper install ./granary-server.rpm` |
+| Debian or Ubuntu | `sudo apt install --no-install-recommends granary-server` |
+| RHEL 8 or later, Fedora or Amazon Linux 2023 | `sudo dnf install --setopt=install_weak_deps=False granary-server` |
+| openSUSE Leap | `sudo zypper install --no-recommends granary-server` |
+
+This is useful on hosts that restrict FUSE. The client package recommends
+`fuse3`, which brings the privileged helper `fusermount3`.
 
 The server package includes `/usr/bin/granary-server`, the service and the
 guides under `/usr/share/doc/granary-server`. For other guides linked from
 this copy, see the [GranaryFS documentation](https://github.com/granaryfs/granary/tree/main/docs).
-Run `granary-server --version` to check the installed server version and
-`granary-server --help` to list the server commands.
-Install the [client package](https://github.com/granaryfs/granary/blob/main/docs/operating-a-mount.md#install-the-client-package)
-if this machine also needs to mount or publish a volume.
+Run `gran server --version` to check the installed server version and
+`gran server` to list the server commands. On a machine with only the server
+package, run `granary-server --version` to check the version and
+`granary-server --help` to list the server commands. Running `granary-server`
+without arguments starts serving. Every other `gran server <command>` in these
+guides works there as `granary-server <command>`.
 
 ### Replace the old Debian package
 
@@ -59,11 +73,15 @@ settings forward and switch to the packaged unit.
 
 ### Upgrade or remove the server package
 
-| System | Upgrade | Remove |
-| --- | --- | --- |
-| Debian or Ubuntu | `sudo apt install ./granary-server.deb` | `sudo apt remove granary-server` |
-| RHEL 8 or later, Fedora or Amazon Linux 2023 | `sudo dnf upgrade ./granary-server.rpm` | `sudo dnf remove granary-server` |
-| openSUSE Leap | `sudo zypper install ./granary-server.rpm` | `sudo zypper remove granary-server` |
+The recommendation has no version constraint. If both packages are installed,
+upgrade both so that `gran server` and the installed server are current. Use
+the install commands above with the new packages.
+
+| System | Remove |
+| --- | --- |
+| Debian or Ubuntu | `sudo apt remove granary-server` |
+| RHEL 8 or later, Fedora or Amazon Linux 2023 | `sudo dnf remove granary-server` |
+| openSUSE Leap | `sudo zypper remove granary-server` |
 
 After an upgrade, stop the server and read its exit status.
 
@@ -93,6 +111,12 @@ To retire a running server, run `sudo systemctl disable --now granary-server`
 before removing the package. Removal and Debian purge keep the service account,
 server configuration, authority state and client cards. To purge the Debian
 package record, run `sudo apt purge granary-server`.
+
+If the client was installed as a recommendation, `sudo apt autoremove` can
+remove it after the server is removed, and `sudo dnf remove granary-server`
+can remove it in the same transaction. To keep the client, run
+`sudo apt-mark manual granary-client` or `sudo dnf mark install granary-client`,
+respectively, before removing the server.
 
 ## The boot variables
 
@@ -444,12 +468,12 @@ For curl, the counts describe curl itself.
 
 | Task | Before (options / typed values) | After (options / typed values) |
 |---|---|---|
-| Start with the default | `granary-server` (0 / 0) | `granary-server` (0 / 0) |
-| Enable with provisioned files | No exporter | `GRANARY_METRICS_LISTEN=on granary-server` (0 / 1) |
-| Start a second exporter on its own port | No exporter | `GRANARY_METRICS_LISTEN=127.0.0.1:9844 granary-server` (0 / 1) |
-| Select a separately provisioned directory | No exporter | `GRANARY_METRICS_LISTEN=on GRANARY_METRICS_CREDENTIALS_DIR=/etc/granary-metrics granary-server` (0 / 2) |
+| Start with the default | `gran server serve` (0 / 0) | `gran server serve` (0 / 0) |
+| Enable with provisioned files | No exporter | `GRANARY_METRICS_LISTEN=on gran server serve` (0 / 1) |
+| Start a second exporter on its own port | No exporter | `GRANARY_METRICS_LISTEN=127.0.0.1:9844 gran server serve` (0 / 1) |
+| Select a separately provisioned directory | No exporter | `GRANARY_METRICS_LISTEN=on GRANARY_METRICS_CREDENTIALS_DIR=/etc/granary-metrics gran server serve` (0 / 2) |
 | Check a scrape | No scrape target | `sudo -u prometheus curl --fail --silent --show-error --cacert /etc/prometheus/granary/tls.crt --variable bearer@/etc/prometheus/granary/token --expand-header 'Authorization: Bearer {{bearer:trim}}' https://127.0.0.1:9843/metrics` (6 / 4) |
-| Disable for a foreground start | `granary-server` (0 / 0) | `GRANARY_METRICS_LISTEN=off granary-server` (0 / 1) |
+| Disable for a foreground start | `gran server serve` (0 / 0) | `GRANARY_METRICS_LISTEN=off gran server serve` (0 / 1) |
 | Apply a service settings change | `sudo systemctl restart granary-server` (0 / 1) | `sudo systemctl restart granary-server` (0 / 1) |
 
 The fleet role provisions the same three files and renders the scrape job
@@ -579,7 +603,7 @@ client's id, so it joins logs but proves nothing about who sent them.
 The host installs one immutable `RUST_LOG` ceiling above all observers. Its
 in-process `CaptureHandle` starts empty and supports only authenticated writes
 and intent readback at DEBUG. In authority mode,
-[`granary-server debug-grant`](operating-debug-grants.md) issues a grant, and
+[`gran server debug-grant`](operating-debug-grants.md) issues a grant, and
 capture starts when the running server reads and accepts it. For that, the
 server's `RUST_LOG` must enable DEBUG for `granary_server::scoped_capture`, for
 example `RUST_LOG=info,granary_server::scoped_capture=debug`; changing the
@@ -1027,8 +1051,19 @@ sudo systemctl disable --now granary-server
 
 Reboot the host and unfence the state directory as the
 [authority lifecycle guide](operating-the-authority-lifecycle.md) describes.
-Use `/usr/bin/granary-server unfence` there: a manually installed
-`granary-server` can come first in `PATH`. Then turn the service on again.
+Use the packaged executable so the command reaches the installed server.
+
+```sh
+sudo -u granary /usr/bin/gran server unfence --state-dir /var/lib/granary/authority
+```
+
+On a machine with only the server package, run:
+
+```sh
+sudo -u granary /usr/bin/granary-server unfence --state-dir /var/lib/granary/authority
+```
+
+Then turn the service on again.
 
 ```sh
 sudo systemctl enable --now granary-server

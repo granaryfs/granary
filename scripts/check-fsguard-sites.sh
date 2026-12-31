@@ -963,7 +963,7 @@ EXPECTED_LICENSED_SITES=237
 # browsed fixture directory: 60 + 1 = 61.
 # Each production site states its custody rule; test licences cover only their
 # owned fixtures.
-# command/addon.rs resolves the running executable once, after set-ID
+# command/sibling.rs resolves the running executable once, after set-ID
 # admission, to locate a fixed sibling in its trusted installation directory.
 # The resolver takes no path from command operands or the environment: 61 + 1.
 # The load-only seed fixture in keys/tests.rs reuses `SeedScratchDir`, so its
@@ -985,7 +985,8 @@ EXPECTED_LICENSED_SITES=237
 # one for a delayed answer, one for a slow disk or a blocked stderr, and one for
 # measuring the time limit: 69 + 4 = 73.
 # The all-card check fixture installs writer settings in its scratch tree.
-EXPECTED_CLI_LICENSED_SITES=74
+# The server sibling check stats both fixed paths to detect aliases of gran.
+EXPECTED_CLI_LICENSED_SITES=75
 
 # THE LICENSED-SITE SCAN, AS A TABLE — one row per crate, `|`-separated:
 #

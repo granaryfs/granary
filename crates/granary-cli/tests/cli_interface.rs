@@ -1000,6 +1000,7 @@ fn mount_helper_usage_diagnostics_name_the_helper_once() {
         ),
         // A device may carry a verb's name: mount.gran has no verbs.
         (&["overlay", "target", "-o"], "-o needs a value"),
+        (&["server", "target", "-o"], "-o needs a value"),
         (
             &["support-bundle"],
             "expected 2 positional arguments (device, dir), got 1",
@@ -1923,6 +1924,19 @@ fn support_bundle_output_named_help_is_not_a_help_request() {
     );
 }
 
+/// Writes a stand-in shell script and makes it executable.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "writes an executable stand-in inside a test-owned directory"
+)]
+fn write_script(path: &std::path::Path, script: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    std::fs::write(path, script)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+}
+
+/// Checks sibling lookup, launch errors and operand and status forwarding for the add-on.
 #[test]
 #[expect(
     clippy::disallowed_methods,
@@ -1931,7 +1945,7 @@ fn support_bundle_output_named_help_is_not_a_help_request() {
 fn artifact_addon_dispatches_only_to_its_installed_sibling() -> std::io::Result<()> {
     use std::fs;
     use std::io::Write as _;
-    use std::os::unix::{fs::PermissionsExt as _, process::ExitStatusExt as _};
+    use std::os::unix::process::ExitStatusExt as _;
 
     let home = support::Home::new();
     let cli = home.0.join("gran");
@@ -1939,11 +1953,7 @@ fn artifact_addon_dispatches_only_to_its_installed_sibling() -> std::io::Result<
     fs::create_dir(&alternate)?;
     fs::copy(env!("CARGO_BIN_EXE_gran"), &cli)?;
     let helper_name = "granary-artifact-admin";
-    let write_executable = |path: &std::path::Path, contents| -> std::io::Result<()> {
-        fs::write(path, contents)?;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755))
-    };
-    write_executable(&alternate.join(helper_name), "#!/bin/sh\nexit 98\n")?;
+    write_script(&alternate.join(helper_name), "#!/bin/sh\nexit 98\n")?;
     let command = || {
         let mut cmd = Command::new(&cli);
         home.environment(&mut cmd);
@@ -1960,8 +1970,38 @@ fn artifact_addon_dispatches_only_to_its_installed_sibling() -> std::io::Result<
     let output = command()
         .args(["addon", "artifact", "--version"])
         .output()?;
+    let missing = "gran addon artifact: cannot start granary-artifact-admin; install the artifact add-on beside gran";
+    assert_refusal(&output, 127, missing);
+    let (reader, writer) = std::io::pipe()?;
+    drop(reader);
+    let output = command()
+        .args(["addon", "artifact", "--version"])
+        .stderr(Stdio::from(writer))
+        .output()?;
     assert_eq!(output.status.code(), Some(127), "{output:?}");
-    assert!(String::from_utf8_lossy(&output.stderr).contains("install"));
+
+    fs::write(home.0.join(helper_name), b"not executable")?;
+    let output = command()
+        .args(["addon", "artifact", "--version"])
+        .output()?;
+    assert_eq!(output.status.code(), Some(126), "{output:?}");
+    assert!(
+        output
+            .stderr
+            .starts_with(b"gran addon artifact: cannot execute granary-artifact-admin: ")
+    );
+
+    write_script(
+        &home.0.join(helper_name),
+        "#!/nonexistent/granary-test-interpreter\n",
+    )?;
+    assert_refusal(
+        &command()
+            .args(["addon", "artifact", "--version"])
+            .output()?,
+        127,
+        missing,
+    );
 
     let help = command().args(["addon", "artifact", "--help"]).output()?;
     assert!(help.status.success(), "{help:?}");
@@ -1974,7 +2014,7 @@ fn artifact_addon_dispatches_only_to_its_installed_sibling() -> std::io::Result<
         b"artifact\n"
     );
 
-    write_executable(
+    write_script(
         &home.0.join(helper_name),
         "#!/bin/sh\nif [ \"$1\" = signal ]; then kill -TERM $$; fi\nread -r line\nprintf '%s\\n' \"$@\" \"$line\"\nexit 23\n",
     )?;
@@ -2003,4 +2043,194 @@ fn artifact_addon_dispatches_only_to_its_installed_sibling() -> std::io::Result<
         assert_eq!(result.status.code(), Some(2), "{result:?}");
     }
     Ok(())
+}
+
+const SERVER_MISSING: &str = "gran server: granary-server is not installed beside gran. Install the granary-server package: https://granaryfs.com/docs/install/server";
+
+/// Checks server lookup, launch errors and in-place replacement with the original operands.
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "installs gran and stand-ins inside a test-owned directory"
+)]
+fn server_execs_only_its_installed_sibling() -> std::io::Result<()> {
+    use std::ffi::OsStr;
+    use std::fs;
+    use std::os::unix::{ffi::OsStrExt as _, fs::symlink, process::ExitStatusExt as _};
+
+    let home = Home::new();
+    let cli = home.0.join("gran");
+    let sibling = home.0.join("granary-server");
+    let alternate = home.0.join("alternate-bin");
+    fs::create_dir(&alternate)?;
+    fs::copy(env!("CARGO_BIN_EXE_gran"), &cli)?;
+    let alias = alternate.join("gran");
+    symlink(&cli, &alias)?;
+    write_script(&alternate.join("granary-server"), "#!/bin/sh\nexit 98\n")?;
+    let command = || {
+        let mut cmd = Command::new(&alias);
+        home.environment(&mut cmd);
+        cmd.env("PATH", &alternate);
+        cmd
+    };
+    assert_refusal(&command().arg("server").output()?, 127, SERVER_MISSING);
+    fs::write(&sibling, b"not executable")?;
+    let not_executable = command().arg("server").output()?;
+    let (reader, writer) = std::io::pipe()?;
+    drop(reader);
+    let result = command()
+        .arg("server")
+        .stderr(Stdio::from(writer))
+        .output()?;
+    assert_eq!(result.status.code(), Some(126), "{result:?}");
+    write_script(&sibling, "#!/nonexistent/granary-test-interpreter\n")?;
+    for result in [not_executable, command().arg("server").output()?] {
+        assert_eq!(result.status.code(), Some(126), "{result:?}");
+        assert!(
+            result
+                .stderr
+                .starts_with(b"gran server: cannot execute granary-server: ")
+        );
+    }
+    fs::remove_file(&sibling)?;
+
+    for link in [symlink::<&std::path::Path, &std::path::Path>, fs::hard_link] {
+        link(cli.as_path(), sibling.as_path())?;
+        // If gran execs itself, only --help is left, so this fails without looping.
+        let result = command().args(["server", "--help"]).output()?;
+        assert_eq!(result.status.code(), Some(126), "{result:?}");
+        assert!(result.stderr.starts_with(b"gran server: "));
+        fs::remove_file(&sibling)?;
+    }
+
+    write_script(
+        &sibling,
+        "#!/bin/sh\ncase \"$1\" in\n  2|64|65|74) exit \"$1\";;\n  serve) echo 'unknown command serve' >&2; exit 64;;\n  signal) kill -TERM $$;;\n  pipe) printf data;;\n  --help) if [ \"$#\" -gt 1 ]; then printf '%s\\000' \"$$\"; fi;;\nesac\nfor arg do printf '%s\\000' \"$arg\"; done\n",
+    )?;
+    let operands = [
+        OsStr::new("--help"),
+        OsStr::new("--"),
+        OsStr::new(""),
+        OsStr::from_bytes(b"\xff"),
+    ];
+    // The stand-in prefixes its PID when help is followed by other operands.
+    let child = command()
+        .arg("server")
+        .args(operands)
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let pid = child.id();
+    let result = child.wait_with_output()?;
+    assert!(result.status.success(), "{result:?}");
+    let expected = [format!("{pid}\0").as_bytes(), b"--help\0--\0\0\xff\0"].concat();
+    assert_eq!(result.stdout, expected);
+    for (args, expected) in [
+        (&["server"][..], &b"--help\0"[..]),
+        (&["server", "--help"][..], &b"--help\0"[..]),
+        (&["server", "-h"][..], &b"-h\0"[..]),
+    ] {
+        let result = command().args(args).output()?;
+        assert!(result.status.success(), "{result:?}");
+        assert_eq!(result.stdout, expected, "{args:?}");
+    }
+    for code in [2, 64, 65, 74] {
+        let result = command().args(["server", &code.to_string()]).output()?;
+        assert_eq!(result.status.code(), Some(code), "{result:?}");
+    }
+    assert_refusal(
+        &command().args(["server", "serve"]).output()?,
+        64,
+        "unknown command serve",
+    );
+    let result = command().args(["server", "signal"]).output()?;
+    assert_eq!(result.status.signal(), Some(libc::SIGTERM), "{result:?}");
+
+    let (reader, writer) = std::io::pipe()?;
+    drop(reader);
+    let result = command()
+        .args(["server", "pipe"])
+        .stdout(Stdio::from(writer))
+        .output()?;
+    assert_eq!(result.status.signal(), Some(libc::SIGPIPE), "{result:?}");
+
+    let result = Command::new("/bin/sh")
+        .args(["-c", "exec \"$1\" server 65 0<&- 1>&- 2>&-", "sh"])
+        .arg(&cli)
+        .status()?;
+    assert_eq!(result.code(), Some(65));
+    Ok(())
+}
+
+/// Global options precede the proxy boundary and cannot set up client logging.
+#[test]
+fn server_refuses_global_options_before_help() {
+    let summary = stdout(run(&["help", "server"]));
+    assert!(summary.contains("gran server [arguments]"), "{summary}");
+    assert!(
+        summary.contains("Gran's own options are not accepted before 'server'."),
+        "{summary}"
+    );
+    let home = Home::new();
+    let log = home.0.join("unopened.log");
+    let log = log.to_str().unwrap();
+    for options in [
+        &["-q"][..],
+        &["--quiet"],
+        &["--color", "never"],
+        &["--color=never"],
+        &["--log-format=json"],
+        &["--log-file", log],
+        &["--log-filter=info"],
+        &["--log-config=/missing"],
+        &["--log-paths=full"],
+        &["--log-unknown"],
+    ] {
+        let mut args = options.to_vec();
+        args.extend(["server", "--help"]);
+        assert_refusal(
+            &run(&args),
+            2,
+            "gran server: global options are not accepted; run 'gran help server' for usage.",
+        );
+    }
+    assert_eq!(
+        std::fs::symlink_metadata(log).unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+    assert_eq!(
+        stdout(run(&["--log-file", "server", "--help"])),
+        stdout(run(&["--help"]))
+    );
+}
+
+/// Completion offers the verb only without globals and delegates its operands to the shell.
+#[test]
+fn server_completion_offers_only_files_after_the_verb() {
+    assert_eq!(
+        stdout(run(&["completion", "--candidates", "serv"])),
+        "server\n"
+    );
+    for args in [
+        &["completion", "--candidates", "serv", "-q"][..],
+        &["completion", "--candidates", "serv", "--color=never"],
+        &["completion", "--candidates", "serv", "--log-file", "server"],
+    ] {
+        assert_eq!(stdout(run(args)), "", "{args:?}");
+    }
+    for args in [
+        &["completion", "--candidates", "", "server"][..],
+        &["completion", "--candidates", "", "server", "--state-dir"],
+        &["completion", "--candidates", "-", "-q", "server", "--"],
+        &[
+            "completion",
+            "--candidates",
+            "",
+            "--log-file",
+            "server",
+            "server",
+        ],
+        &["completion", "--candidates", "", "--log-unknown", "server"],
+    ] {
+        assert_eq!(stdout(run(args)), ":files\n", "{args:?}");
+    }
 }

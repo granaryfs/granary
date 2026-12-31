@@ -4020,3 +4020,24 @@ fn offline_commands_refuse_logging_options_after_stripping() {
         );
     }
 }
+
+/// The late server refusal names the server help even when logging options are malformed.
+#[test]
+fn server_reached_after_stripped_logging_is_a_usage_error() {
+    let (success, stderr) = test_probe_stderr("tests::stripped_server_refusal_probe");
+    assert!(success, "{stderr}");
+    assert_eq!(
+        stderr,
+        "gran server: global options are not accepted; run 'gran help server' for usage.\n"
+    );
+}
+
+/// Exercises the stripped-argument fallback with real stderr and no set-ID process.
+#[test]
+fn stripped_server_refusal_probe() {
+    let args = ["server", "serve"].map(OsString::from);
+    assert_eq!(
+        after_stripped_logging_either(&[], &args, Some("bad logging option")),
+        Some(ExitCode::from(2))
+    );
+}

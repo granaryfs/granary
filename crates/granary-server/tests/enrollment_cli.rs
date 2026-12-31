@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! The shipped binary's command line: no arguments serves and requires
+//! The shipped binary's command line: no arguments and `serve` both require
 //! configuration, help and version answer without configuration, an unknown
 //! argument is a usage exit, and enrollment verbs round-trip through the process.
 //!
@@ -111,6 +111,7 @@ fn no_arguments_still_serves_and_refuses_without_its_configuration() {
     );
 }
 
+/// Information and malformed serving requests answer before configuration reads.
 #[test]
 fn help_and_version_answer_with_invalid_configuration() {
     let run_with_invalid_configuration = |args: &[&str]| {
@@ -124,6 +125,21 @@ fn help_and_version_answer_with_invalid_configuration() {
     let serving = run_with_invalid_configuration(&[]);
     assert_exit(&serving, EXIT_STARTUP_FAILED);
     assert!(text(&serving.stderr).contains(ENV_AUTHORITY));
+    let explicit = run_with_invalid_configuration(&["serve"]);
+    assert_exit(&explicit, EXIT_STARTUP_FAILED);
+    assert_eq!(explicit.stdout, serving.stdout);
+    assert_eq!(explicit.stderr, serving.stderr);
+
+    let extra = run_with_invalid_configuration(&["serve", "extra"]);
+    assert_exit(&extra, EXIT_USAGE);
+    assert!(extra.stdout.is_empty());
+    assert_eq!(
+        text(&extra.stderr),
+        format!(
+            "serve takes no arguments, so run granary-server serve\n{}",
+            granary_server::COMMAND_LINE_USAGE
+        )
+    );
 
     let version = run_with_invalid_configuration(&["--version"]);
     let help = run_with_invalid_configuration(&["--help"]);
@@ -141,7 +157,7 @@ fn help_and_version_answer_with_invalid_configuration() {
 #[test]
 fn an_unknown_first_argument_is_a_usage_exit() {
     for args in [
-        vec!["serve"],
+        vec!["unknown"],
         vec!["enrollment"],
         vec!["enrollment", "nope"],
     ] {
@@ -153,7 +169,7 @@ fn an_unknown_first_argument_is_a_usage_exit() {
         assert!(err.contains("granary-server debug-grant"), "{args:?}");
         if args.first().is_some_and(|command| *command != "enrollment") {
             assert!(
-                err.contains("the commands are `demo`, `enrollment`, `debug-grant`, `support-export`, `initialise` (or its aliases `init` and `initialize`) and `unfence`"),
+                err.contains("the commands are `serve`, `demo`, `enrollment`, `debug-grant`, `support-export`, `initialise` (or its aliases `init` and `initialize`) and `unfence`"),
                 "{args:?}"
             );
         }

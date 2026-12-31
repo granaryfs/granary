@@ -45,6 +45,7 @@ const _: () = {
 pub const USAGE: &str = "\
 usage: granary-server
            serve, configured by the environment
+       granary-server serve
        granary-server --help
        granary-server --version
        granary-server demo
@@ -198,7 +199,7 @@ fn parse(args: &[OsString]) -> Result<Args, String> {
         Some(first) if first == "enrollment" => {}
         Some(first) => {
             return Err(format!(
-                "unknown command `{}`; the commands are `demo`, `enrollment`, `debug-grant`, `support-export`, `initialise` (or its aliases `init` and `initialize`) and `unfence`",
+                "unknown command `{}`; the commands are `serve`, `demo`, `enrollment`, `debug-grant`, `support-export`, `initialise` (or its aliases `init` and `initialize`) and `unfence`",
                 first.display()
             ));
         }
