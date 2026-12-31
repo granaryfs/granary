@@ -33,6 +33,7 @@ TARGET = NOTICES["TARGET"]
 TOP = "granary-client-0.0.1-alpha.1-linux-x86_64"
 ARCHIVE = f"{TOP}.tar.gz"
 HASH = "0123456789abcdef"
+CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
 EPOCH = 1700000000
 GNU_TOOLS = all(DEBIAN["is_gnu"](tool) for tool in ("tar", "mv"))
 NEEDS_GNU_TOOLS = "build-client-archive.sh needs GNU mv and tar, which this host does not have"
@@ -90,9 +91,7 @@ class Build:
         self.add_crate("demo-crate", "1.2.3", "demo text\r\n")
         self.add_crate("unused", "4.0.0", "unused text\n", linked=False)
         # Cargo names a package from its command line without the hash.
-        self.add_artifact("granary_client", "path+file:///granary/crates/granary-client#0.0.1", "/granary/Cargo.toml",
-                          self.deps.parent / "libgranary_client.rlib")
-        self.linked.append(self.deps / f"libgranary_client-{HASH}.rlib")
+        self.artifacts[0]["filenames"] = [str(self.deps.parent / "libdemo_crate.rlib")]
 
     def add_sources(self, directory, name, version, text):
         write(directory / "Cargo.toml", f'[package]\nname = "{name}"\nversion = "{version}"\nlicense = "MIT"\n')
@@ -109,7 +108,7 @@ class Build:
         directory = self.scratch / "cargo-home/registry/src/index" / f"{name}-{version}"
         self.add_sources(directory, name, version, text)
         crate = self.deps / f"lib{name.replace('-', '_')}-{HASH}.rlib"
-        self.add_artifact(name.replace("-", "_"), f"registry+index#{name}@{version}", directory / "Cargo.toml", crate)
+        self.add_artifact(name.replace("-", "_"), f"{CRATES_IO}#{name}@{version}", directory / "Cargo.toml", crate)
         if linked:
             self.linked.append(crate)
 
@@ -186,6 +185,120 @@ class ClientProgramTests(ScratchTest):
 class ThirdPartyNoticesTests(ScratchTest):
     def packages(self, build):
         return {(package.name, package.version) for package in NOTICES["linked_packages"](build.write_output())}
+
+    def records(self, build, lock_rows, binary="gran"):
+        """Read records with a fixture lock file beside the fixture workspace manifest."""
+        write(build.scratch / "Cargo.lock", 'version = 4\n' + ''.join(
+            '\n[[package]]\n' + ''.join(f'{key} = {json.dumps(value)}\n' for key, value in row.items())
+            for row in lock_rows))
+        records = NOTICES["linked_records"]
+        with mock.patch.dict(records.__globals__, REPOSITORY=build.scratch):
+            return records(build.write_output(), binary=binary)
+
+    def test_records_keep_each_origin_and_both_demangle_crates(self):
+        build = Build(self.scratch())
+        build.add_crate("rustc-demangle", "0.1.27", "demangle text\n")
+        write(build.scratch / "Cargo.toml",
+              '[workspace.package]\nversion = "0.0.1"\nlicense = "Apache-2.0"\n')
+        for name, version, fields in (
+            ("granary-client", "0.0.1", "version.workspace = true\nlicense.workspace = true\n"),
+            ("granary-core", "1.0.0", 'version = "1.0.0"\nlicense.workspace = true\n'),
+            ("granary-server", "2.3.4-beta.1", 'version = "2.3.4-beta.1"\nlicense = "AGPL-3.0-or-later"\n'),
+        ):
+            directory = build.scratch / "our crates" / name
+            manifest = write(directory / "Cargo.toml", f'[package]\nname = "{name}"\n' + fields)
+            crate = build.deps / f"lib{name.replace('-', '_')}-{HASH}.rlib"
+            fragment = version if name != "granary-server" else f"{name}@{version}"
+            build.add_artifact(name, f"path+{directory.as_uri()}#{fragment}", manifest, crate)
+            build.linked.append(crate)
+        rows = [
+            {"name": "unused", "version": "4.0.0", "source": CRATES_IO, "checksum": "a" * 64},
+            {"name": "rustc-demangle", "version": "0.1.26", "source": CRATES_IO, "checksum": "b" * 64},
+            {"name": "rustc-demangle", "version": "0.1.27", "source": "registry+https://other.invalid/index",
+             "checksum": "c" * 64},
+            {"name": "rustc-demangle", "version": "0.1.27", "source": CRATES_IO, "checksum": "d" * 64},
+            {"name": "other", "version": "0.1.27", "source": CRATES_IO, "checksum": "e" * 64},
+        ]
+        records = self.records(build, rows, binary="granary-server")
+        self.assertEqual([vars(part) for part in records], [
+            dict(name=name, version=version, license=license, origin=origin, checksum=checksum)
+            for name, version, license, origin, checksum in (
+                ("LLVM libunwind", "(from Rust 1.97.1)", "Apache-2.0 WITH LLVM-exception", "toolchain-native", None),
+                ("Rust standard library", "1.97.1", "(Apache-2.0 OR MIT) AND Unicode-3.0", "rust-stdlib", None),
+                ("granary-client", "0.0.1", "Apache-2.0", "repository", None),
+                ("granary-core", "1.0.0", "Apache-2.0", "repository", None),
+                ("granary-server", "2.3.4-beta.1", "AGPL-3.0-or-later", "repository", None),
+                ("musl", "1.2.5", "MIT", "toolchain-native", None),
+                ("rustc-demangle", "0.1.27", "MIT", "crates.io", "d" * 64),
+                ("rustc-demangle", "0.1.27", "MIT", "rust-vendored", None),
+                ("unused", "4.0.0", "MIT", "crates.io", "a" * 64),
+            )
+        ])
+        with mock.patch.dict(NOTICES["linked_packages"].__globals__, REPOSITORY=build.scratch):
+            packages = NOTICES["linked_packages"](build.write_output(), binary="granary-server")
+        self.assertEqual([(part.name, part.version) for part in packages], [
+            ("LLVM libunwind", "(from Rust 1.97.1)"), ("Rust standard library", "1.97.1"),
+            ("musl", "1.2.5"), ("rustc-demangle", "0.1.27"), ("unused", "4.0.0"),
+        ])
+
+    def test_records_refuse_missing_or_ambiguous_checksums(self):
+        identity = {"name": "demo-crate", "version": "1.2.3", "source": CRATES_IO}
+        checked = {**identity, "checksum": "a" * 64}
+        for label, rows, reason in (
+            ("missing entry", [{**checked, "version": "1.2.4"}], "found 0"),
+            ("missing checksum", [identity], "no valid SHA-256 checksum"),
+            ("short checksum", [{**identity, "checksum": "abc"}], "no valid SHA-256 checksum"),
+            ("uppercase checksum", [{**identity, "checksum": "A" * 64}], "no valid SHA-256 checksum"),
+            ("duplicate entries", [checked, checked], "found 2"),
+        ):
+            with self.subTest(label=label), self.assertRaisesRegex(ValueError, f"demo-crate 1.2.3.*{reason}"):
+                self.records(Build(self.scratch()), rows)
+
+    def test_notices_refuse_unrecognized_cargo_sources(self):
+        for source in (
+            "git+https://example.invalid/demo",
+            "registry+https://other.invalid/index",
+            "external path",
+        ):
+            with self.subTest(source=source):
+                build = Build(self.scratch())
+                artifact = build.artifacts[0]
+                prefix = f'path+{Path(artifact["manifest_path"]).parent.as_uri()}' if source == "external path" else source
+                artifact["package_id"] = f"{prefix}#1.2.3"
+                with (mock.patch.dict(NOTICES["linked_packages"].__globals__, REPOSITORY=build.scratch / "repository"),
+                      self.assertRaisesRegex(ValueError, re.escape(
+                          f"{prefix}#1.2.3 has an unsupported Cargo source, so inspect it with "
+                          f"cargo tree --offline --locked -i ") + ".*#1\\.2\\.3")):
+                    self.packages(build)
+
+    def test_notices_refuse_paths_that_are_not_the_crate_in_the_repository(self):
+        for label in ("another directory", "link out of the repository"):
+            with self.subTest(label=label):
+                build = Build(self.scratch())
+                artifact = build.artifacts[0]
+                repository = build.scratch / "repository"
+                repository.mkdir()
+                sources = Path(artifact["manifest_path"]).parent
+                crate = repository / "demo-crate"
+                if label == "another directory":
+                    sources.rename(crate)
+                    source = repository / "other"
+                else:
+                    crate.symlink_to(sources)
+                    source = crate
+                artifact["manifest_path"] = str(crate / "Cargo.toml")
+                artifact["package_id"] = f"path+{source.as_uri()}#demo-crate@1.2.3"
+                with (mock.patch.dict(NOTICES["linked_packages"].__globals__, REPOSITORY=repository),
+                      self.assertRaisesRegex(ValueError, "unsupported Cargo source")):
+                    self.packages(build)
+
+    def test_notices_refuse_a_package_id_that_disagrees_with_its_manifest(self):
+        for fragment in ("other-crate@1.2.3", "demo-crate@1.2.4", "1.2.3"):
+            with self.subTest(fragment=fragment):
+                build = Build(self.scratch())
+                build.artifacts[0]["package_id"] = f"{CRATES_IO}#{fragment}"
+                with self.assertRaisesRegex(ValueError, "demo-crate has a Cargo package ID that disagrees"):
+                    self.packages(build)
 
     def test_notices_cli_accepts_arm64_musl_and_refuses_gnu(self):
         arm64 = "aarch64-unknown-linux-musl"

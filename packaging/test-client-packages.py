@@ -103,6 +103,29 @@ def package_contents(description):
         yield fields["dst"], fields
 
 
+class PackageNoticeTests(ARCHIVE["ScratchTest"]):
+    def test_notices_keep_their_bytes_for_both_binaries_and_targets(self):
+        # SHA-256 of the complete notices for the fixture below, with equal and with different texts of one crate.
+        for binary, identical, different in (
+            ("gran", "2b799d40da5349e947f70b5ee89f87f5f84f8b2754ecb4a179cb748322a54f2a",
+             "b1878b096b634076c9d45620661333548729cdbc9595add00f3900ccfd91596f"),
+            ("granary-server", "15bd39a7e749ed3f17c8cac9f1042fb50d96e00e3c29525a26b6fb3e4c734730",
+             "243fd2c65f3b8f17fda7d9ca0c55b5ae20f379d24d995d3af7aa94dbcb48341a"),
+        ):
+            for processor in ("x86_64", "aarch64"):
+                for text, expected in (("demangle text\n", identical), ("registry demangle text\n", different)):
+                    with self.subTest(binary=binary, processor=processor, text=text):
+                        target = f"{processor}-unknown-linux-musl"
+                        build = ARCHIVE["Build"](self.scratch(), target)
+                        build.add_crate("rustc-demangle", "0.1.27", text)
+                        result = subprocess.run(
+                            [sys.executable, "-I", PACKAGING / "third-party-notices.py",
+                             "--target", target, "--binary", binary, build.write_output()],
+                            capture_output=True, timeout=30, check=True,
+                        )
+                        self.assertEqual(hashlib.sha256(result.stdout).hexdigest(), expected)
+
+
 class PackageVersionTests(ARCHIVE["ScratchTest"]):
     def test_server_version_usage_requires_two_arguments(self):
         script = PACKAGING / "server-package-version.py"
