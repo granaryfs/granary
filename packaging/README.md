@@ -20,6 +20,13 @@ sh packaging/build-packages.sh
 
 The command compiles once and writes `granary-client.deb`, `granary-client.rpm`,
 `granary-server.deb` and `granary-server.rpm` in the directory where you ran it.
+It also writes `granary-client.cdx.json` and `granary-server.cdx.json` beside the
+packages. Each CycloneDX 1.6 SBOM describes the binary and its linked parts.
+Its scope is the executable inside the package. The other installed files
+are outside that scope.
+Run one build at a time. Another build that uses the same target directory
+or writes to the same directory can mix its files with yours. `check-reproducible-packages.sh`,
+described below, builds in directories of its own.
 Use `sh packaging/build-client-packages.sh` for only the client or
 `sh packaging/build-packages.sh server` for only the server.
 On x86_64 a client build also writes
@@ -56,13 +63,14 @@ configuration for byte-for-byte rebuilds. Use Linux with `ar`, `bsdtar`,
 sh packaging/check-reproducible-packages.sh
 ```
 
-Pass `server` to check the server alone. The existing
+Pass `server` to check the server alone.
 `sh packaging/check-reproducible-client-packages.sh` checks the client alone.
 The check builds the committed `HEAD` in two fresh worktrees with separate
-target directories. It compares every package's bytes, reads every payload,
-checks the installed program's ELF architecture and linkage, and scans the
-extracted files and maintainer scripts for the known build paths. Relative
-`GRANARY_NFPM_ARCHIVE` and `GRANARY_NFPM_BINARY` paths are relative to the
+target directories. It compares the packages and SBOMs byte for byte and
+scans the extracted files, maintainer scripts and SBOMs for the known
+build paths. It checks each installed program's ELF architecture and linkage,
+then compares its SHA-256 with the matching SBOM. Relative
+`GRANARY_NFPM_ARCHIVE` and `GRANARY_NFPM_BINARY` paths start at the
 directory where you run the command.
 
 Add `--keep DIRECTORY` to keep the verified files. Choose a new directory
@@ -79,18 +87,20 @@ The last line names the directory. It appears in one step after verification,
 with mode `0755`, and contains only the checked files, with mode `0644`.
 Without `--keep`, the checker discards both builds.
 
-| Package | x86_64 download | arm64 download |
+| File | x86_64 download | arm64 download |
 | --- | --- | --- |
 | Client DEB | `granary-client-VERSION-linux-amd64.deb` | `granary-client-VERSION-linux-arm64.deb` |
 | Client RPM | `granary-client-VERSION-linux-x86_64.rpm` | `granary-client-VERSION-linux-aarch64.rpm` |
 | Client RHEL 7 RPM | `granary-client-VERSION-el7-x86_64.rpm` | |
+| Client SBOM | `granary-client-VERSION-linux-x86_64.cdx.json` | `granary-client-VERSION-linux-aarch64.cdx.json` |
 | Server DEB | `granary-server-VERSION-linux-amd64.deb` | `granary-server-VERSION-linux-arm64.deb` |
 | Server RPM | `granary-server-VERSION-linux-x86_64.rpm` | `granary-server-VERSION-linux-aarch64.rpm` |
+| Server SBOM | `granary-server-VERSION-linux-x86_64.cdx.json` | `granary-server-VERSION-linux-aarch64.cdx.json` |
 
 `VERSION` uses the Cargo form, for example `0.1.0-alpha.1`. The checker reads
 each verified package's version metadata and requires all packages in the
-run to agree. The package builders still write their fixed names for local
-installation.
+run to agree with each other and with the SBOMs. The package builders use
+fixed filenames for local installation.
 
 The package-format tests need `ar`, `bsdtar`, `rpm` and `sha256sum`. Version-order tests
 report a skip when their comparison tool (`dpkg` or `rpm`) is missing.
@@ -163,7 +173,7 @@ in `FILES` in `check-client-archive.py` and in the expected list in
 `test-client-archive.py`. In the mount guide, add it to the table and to the
 steps for installing and removing.
 
-## Write a software bill of materials
+## Software bills of materials
 
 `sbom.py` writes a CycloneDX 1.6 JSON software bill of materials for one static
 GranaryFS binary. Its only supported input is one build by
@@ -176,26 +186,9 @@ It lists the parts named to the linker. A part on this list
 may contribute no code to the final executable. The list omits build-time
 crates and covers only the binary itself.
 
-The package builders delete Cargo's output when they end. To keep it, call
-the build function yourself. From the root of a git checkout on x86_64
-GNU/Linux, with the musl target installed as described above, run:
-
-```sh
-sh -eu <<'EOF'
-. ./packaging/reproducible.sh
-. ./packaging/build-static-client.sh
-prepare_reproducible_build "$(pwd -P)" "$(rustc -vV)"
-target=x86_64-unknown-linux-musl
-build_static_client "$target" "$build_dir" "$flag_separator" "$build_dir/build-output"
-for binary in gran granary-server; do
-    python3 -I packaging/sbom.py --binary "$binary" \
-        "$build_dir/$target/release/$binary" "$build_dir/build-output" > "$build_dir/$binary.cdx.json"
-done
-EOF
-```
-
-This writes `gran.cdx.json` and `granary-server.cdx.json` in the target
-directory, `target/` or `CARGO_TARGET_DIR`.
+Run `sh packaging/build-packages.sh` to write both SBOMs. The builder calls
+`sbom.py` while Cargo's output is available and publishes the SBOMs with the
+packages.
 
 The writer accepts the known linker arguments and checks each linked crate's
 build-script messages. Only zstd-sys, aws-lc-sys and blake3 may report native
@@ -215,6 +208,9 @@ reproducibility checks and container installation tests. The **assemble** job
 summary gives the commands to sign and push the annotated tag for the built
 commit. Check that GitHub verifies the signature, then have the owner approve
 the `release` deployment. The workflow publishes a GranaryFS prerelease.
+Assembly checks that the SHA-256 of `gran` in the static archive matches the
+client SBOM, which also covers the client DEB, RPM and RHEL 7 RPM. Both SBOMs
+are release downloads and appear in `SHA256SUMS`.
 
 For a rehearsal, reject the deployment once every other job has passed, so that
 no old run waits for approval. The workflow can use the

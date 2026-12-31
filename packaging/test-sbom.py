@@ -40,6 +40,18 @@ SCHEMA_HASHES = {
 }
 
 
+def application_sbom(program, name, version, target=TARGET):
+    """Make a small CycloneDX fixture bound to the supplied executable bytes."""
+    return {
+        "bomFormat": "CycloneDX", "specVersion": "1.6", "version": 1,
+        "metadata": {"component": {
+            "type": "application", "name": name, "version": version,
+            "properties": [{"name": "granaryfs:target", "value": target}],
+            "hashes": [{"alg": "SHA-256", "content": hashlib.sha256(program).hexdigest()}],
+        }},
+    }
+
+
 def read_schemas():
     """Return the checked bytes of the three schemas from CycloneDX tag 1.6.2."""
     schemas = {name: (PACKAGING / "cyclonedx" / name).read_bytes() for name in SCHEMA_HASHES}
@@ -96,16 +108,14 @@ class SbomBuild(ARCHIVE["ScratchTest"]):
             manifest = manifests[name]
             text = manifest.read_text(encoding="utf-8").replace('license = "MIT"', f'license = "{expression}"')
             write(manifest, text)
-        toolchain = build.rustlib / target / "lib"
         rustc = build.deps / "rustck7ibyU"
-        startup = "rcrt1.o" if target == TARGET else "crt1.o"
+        build.add_musl_linker_inputs(target)
         build.native += [
             *(["-m64", "-static-pie"] if target == TARGET else ["-static", "-no-pie"]),
             "-Wl,--as-needed", "-Wl,-Bstatic", "-Wl,-Bdynamic", "-Wl,--eh-frame-hdr",
             "-Wl,-z,noexecstack", "-nostartfiles", "-Wl,--gc-sections", "-Wl,-z,relro,-z,now",
             "-Wl,-O1", "-Wl,--strip-debug", "-nodefaultlibs",
-            str(toolchain / "self-contained" / startup), str(build.deps / "gran.rcgu.o"), str(rustc / "symbols.o"),
-            "-L", str(rustc / "raw-dylibs"), "-L", str(toolchain / "self-contained"), "-L", str(toolchain),
+            str(build.deps / "gran.rcgu.o"), str(rustc / "symbols.o"), "-L", str(rustc / "raw-dylibs"),
         ]
         for name, libraries in (
             ("zstd_sys", ["static=zstd"]),
@@ -510,7 +520,7 @@ class SbomTests(SbomBuild):
                 build.native = arguments
                 with self.subTest(target=target, missing=label):
                     self.assert_refuses(self.run_writer(checkout, build, target=target),
-                                        f"does not use the toolchain's {missing},")
+                                        f"does not use the toolchain's {missing}\n")
             build.native = native
             (directory / "libunwind.a").unlink()
             with self.subTest(target=target, missing="libunwind.a"):
@@ -687,7 +697,8 @@ class SbomTests(SbomBuild):
             with self.subTest(epoch=epoch):
                 result = self.run_writer(checkout, build, epoch=epoch)
                 self.assert_refuses(result, "SOURCE_DATE_EPOCH must be", status=2)
-                self.assertIn(b"show -s --format=%ct HEAD", result.stderr)
+                self.assertIn(b'run export SOURCE_DATE_EPOCH="$(git show -s --format=%ct HEAD)" in your checkout',
+                              result.stderr)
         bom = json.loads(self.sbom_bytes(checkout, build, epoch="0"))
         self.assertEqual(bom["metadata"]["timestamp"], "1970-01-01T00:00:00Z")
 

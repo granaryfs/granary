@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 # SPDX-License-Identifier: Apache-2.0
 
-# Builds native Linux packages from one static build.
+# Builds native Linux packages from one static build. Run one build at a time:
+# another build with the same target or output directory can mix its files in.
 set -eu
 umask 022
 
@@ -129,6 +130,16 @@ package_server() {
     cd "$source_dir"
 }
 
+# Stages the built executable $2 of product $1 and writes the SBOM of the same bytes.
+stage_executable() {
+    executable="$build_dir/$target/release/$2"
+    install -m 0755 "$executable" "$scratch/$1/$2"
+    python3 -I packaging/sbom.py --target "$target" --binary "$2" "$executable" "$scratch/build-output" \
+        > "$scratch/$1/granary-$1.cdx.json"
+    # Notice another build that replaced the executable after it was copied.
+    cmp -- "$executable" "$scratch/$1/$2" >&2
+}
+
 # Checks a staged executable and stages its third-party notices.
 stage_program() {
     python3 -I packaging/check-client-archive.py --check-program "${target%%-*}" "$staging/$1" "$scratch/build-output"
@@ -162,14 +173,14 @@ fi
 prepare_reproducible_build "$source_dir" "$rustc_version"
 build_static_client "$target" "$build_dir" "$flag_separator" "$scratch/build-output"
 
-# Copy the selected programs before any package work uses the staged copies.
+# Stage the selected programs before any package work uses the staged copies.
 if [ "$selection" != server ]; then
     gran="$build_dir/$target/release/gran"
-    install -m 0755 "$gran" "$scratch/client/gran"
+    stage_executable client gran
 fi
 if [ "$selection" != client ]; then
     server="$build_dir/$target/release/granary-server"
-    install -m 0755 "$server" "$scratch/server/granary-server"
+    stage_executable server granary-server
 fi
 export GRANARY_PACKAGE_ARCH
 export CARGO_TARGET_DIR="$build_dir"
@@ -177,18 +188,18 @@ export CARGO_TARGET_DIR="$build_dir"
 set --
 if [ "$selection" != server ]; then
     package_client
-    set -- "$scratch/client/granary-client.deb" "$scratch/client/granary-client.rpm"
+    set -- "$scratch/client/granary-client.deb" "$scratch/client/granary-client.rpm" "$scratch/client/granary-client.cdx.json"
     if [ "$GRANARY_PACKAGE_ARCH" = amd64 ]; then set -- "$@" "$scratch/client/granary-client-rhel7.rpm"; fi
 fi
 if [ "$selection" != client ]; then
     package_server
-    set -- "$@" "$scratch/server/granary-server.deb" "$scratch/server/granary-server.rpm"
+    set -- "$@" "$scratch/server/granary-server.deb" "$scratch/server/granary-server.rpm" "$scratch/server/granary-server.cdx.json"
 fi
 
-# Publish finished packages only after nFPM has built them all.
+# Publish the finished packages and SBOMs after all selected outputs succeed.
 chmod 0644 "$@"
-for package in "$@"; do
+for file in "$@"; do
     # Use Python to replace files and refuse directory destinations without GNU mv -T.
-    python3 -I -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$package" "$output_dir/${package##*/}"
-    printf 'Built %s\n' "$output_dir/${package##*/}"
+    python3 -I -c 'import os, sys; os.replace(sys.argv[1], sys.argv[2])' "$file" "$output_dir/${file##*/}"
+    printf 'Built %s\n' "$output_dir/${file##*/}"
 done

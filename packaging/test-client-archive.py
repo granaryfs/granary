@@ -119,6 +119,13 @@ class Build:
     def link_command(self, program, crates):
         return shlex.join(["PATH=/bin", "cc", *map(str, crates), *self.native, "-o", str(self.deps / f"{program}-{HASH}")])
 
+    def add_musl_linker_inputs(self, target):
+        """Name the toolchain's target-specific startup object and search directories."""
+        toolchain = self.rustlib / target / "lib"
+        startup = "rcrt1.o" if target == TARGET else "crt1.o"
+        self.native += ["-L", str(toolchain / "self-contained"), "-L", str(toolchain),
+                        str(toolchain / "self-contained" / startup)]
+
     def output(self):
         """Return what cargo prints: its messages, and a linker command for each program."""
         gran = {"reason": "compiler-artifact", "package_id": self.client_package_id,
@@ -447,7 +454,7 @@ class StaticClientBuildTest(ScratchTest):
         write(build.scratch / "cargo-output", build.output())
         server_input = write(build.scratch / "server-base", server or b"")
         # A checker run builds in directories of its own, so the stand-in for
-        # cargo moves the target directory in the output to the one it is given.
+        # cargo points the output at the target directory and checkout it was given.
         cargo = f"""test "$1" = build || exit 0
         test -d "$TMPDIR" || {{ echo "Build temporary directory does not exist: $TMPDIR" >&2; exit 7; }}
         printf %s "$CARGO_ENCODED_RUSTFLAGS" > {shlex.quote(str(build.scratch / "rustflags"))}
@@ -460,7 +467,8 @@ class StaticClientBuildTest(ScratchTest):
         rm -f "$target/{target}/release/granary-server"
         cp {shlex.quote(str(server_input))} "$target/{target}/release/granary-server"
         chmod 0755 "$target/{target}/release/granary-server"
-        sed "s|{build.scratch}/target/|$target/|g" {shlex.quote(str(build.scratch / "cargo-output"))}"""
+        sed -e "s|{build.scratch}/target/|$target/|g" -e "s|/granary-fixture/|$PWD/|g" \
+            {shlex.quote(str(build.scratch / "cargo-output"))}"""
         tools = build.scratch / "bin"
         for name, command in (("cargo", cargo),
                               ("rustc", DEBIAN["rustc_stand_in"](build.sysroot).replace("aarch64-unknown-linux-gnu", host))):
@@ -619,6 +627,7 @@ class ArchiveBuildInputTests(StaticClientBuildTest):
                 built_file_names() { echo 'package package.sha256'; }
                 extract_package() { mkdir "$2"; }
                 list_package() { mkdir "$2"; }
+                release_names() { printf '%s\n' "$2"; }
                 source_dir=$1; shift
                 check_two_builds "$source_dir" build.sh "$@" """
                 result = subprocess.run(["/bin/sh", "-c", script, "sh", str(source), *command], capture_output=True, text=True,
@@ -857,7 +866,7 @@ class ClientArchiveTests(StaticClientBuildTest):
             ("same", crates, None, 0, "are byte-identical"),
             ("different", f"{crates}; date +%N", None, 1, r"differ\."),
             # Both builds name the same path, so only the search can find it.
-            ("path", f'{crates}; echo "$CARGO_HOME/file.rs"', None, 1, r"names\s+1 build-machine paths"),
+            ("path", f'{crates}; echo "$CARGO_HOME/file.rs"', None, 1, r"build-machine paths in\s+1 different lines"),
             ("no checksum files", crates, keep_checksum, 1, f"The second build wrote no {ARCHIVE}.sha256."),
         ):
             with self.subTest(case=case):

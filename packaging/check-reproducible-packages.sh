@@ -28,24 +28,30 @@ rust_host=$(printf '%s\n' "$rustc_version" | sed -n 's/^host: //p')
 target=$(client_musl_target "$rust_host")
 processor=${target%%-*}
 packages=
+sboms=
 if [ "$selection" != server ]; then
     packages='granary-client.deb granary-client.rpm'
+    sboms=granary-client.cdx.json
     if [ "$processor" = x86_64 ]; then packages="$packages granary-client-rhel7.rpm"; fi
 fi
 if [ "$selection" != client ]; then
     packages="${packages:+$packages }granary-server.deb granary-server.rpm"
+    sboms="${sboms:+$sboms }granary-server.cdx.json"
 fi
 
-# Prints the fixed output names for the selected packages.
+# Prints the fixed output names for the selected packages and SBOMs.
 built_file_names() {
-    printf '%s\n' "$packages"
+    printf '%s %s\n' "$packages" "$sboms"
 }
 
-# Reads each selected package and its scripts into the build-path scan directory.
+# Copies the SBOMs and extracts each package and its scripts for the build-path scan.
 # check_two_builds passes the first artifact, so locate its siblings beside it.
 extract_package() {
     package_dir=$(dirname -- "$1")
     mkdir "$2"
+    for name in $sboms; do
+        cp -- "$package_dir/$name" "$2/$name"
+    done
     for name in $packages; do
         file="$package_dir/$name"
         extracted="$2/$name"
@@ -93,20 +99,29 @@ list_package() {
     done
 }
 
-# Maps each verified package's own version to its download name, in build order.
+# Checks package versions and SBOMs, then prints download names in build order.
 release_names() {
-    python3 -I - "$1" "$processor" "$2" <<'PY'
+    python3 -I - "$1" "$processor" "$2" "$target" "$source_dir/packaging" <<'PY'
+from hashlib import file_digest
 from pathlib import Path
 import re
+from runpy import run_path
 import subprocess
 import sys
 
 directory = Path(sys.argv[1])
 processor = sys.argv[2]
+packaging = Path(sys.argv[5])
 deb_arch = {"x86_64": "amd64", "aarch64": "arm64"}[processor]
 first = None
+programs = {}
+names = []
+sboms = []
 for name in sys.argv[3].split():
-    product, extension = name.split(".")
+    product, extension = name.split(".", 1)
+    if extension == "cdx.json":
+        sboms.append((product, name))
+        continue
     if extension == "deb":
         control = (directory / "data" / name / "control").read_text(encoding="utf-8")
         fields = re.findall(r"^Version: (.*)-1$", control, flags=re.MULTILINE)
@@ -131,7 +146,23 @@ for name in sys.argv[3].split():
     if version != previous:
         sys.exit(f"{name} has version {version} and {other} has version {previous}.")
     # An underscore-delimited version such as _0.1.0-alpha.1_ reads as Debian revision alpha.1.
-    print(f"{product}-{version}-{platform}.{extension}")
+    names.append(f"{product}-{version}-{platform}.{extension}")
+    programs.setdefault(product, []).append(name)
+
+read_application = run_path(str(packaging / "sbom.py"))["read_application"]
+try:
+    for product, name in sboms:
+        binary = {"granary-client": "gran", "granary-server": "granary-server"}[product]
+        expected = read_application(directory / name, name=binary, version=version, target=sys.argv[4])
+        for package in programs[product]:
+            with (directory / "data" / package / "usr/bin" / binary).open("rb") as program:
+                actual = file_digest(program, "sha256").hexdigest()
+            if actual != expected:
+                raise ValueError(f"SHA-256 of {binary} in {package} differs from {name}")
+        names.append(f"{product}-{version}-linux-{processor}.cdx.json")
+except (OSError, ValueError) as error:
+    sys.exit(f"{error}.")
+print("\n".join(names))
 PY
 }
 
