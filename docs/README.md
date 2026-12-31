@@ -26,6 +26,7 @@
 | Add a dependency | [Dependency policy](dependency-policy.md) |
 | Understand the licence split | [Licensing rationale](licensing-rationale.md) |
 | See which GranaryFS interfaces are versioned and why | [Versioned interfaces](versioned-interfaces.md) |
+| Implement or audit signing and verification | [Signature forms](signature-forms.md) |
 
 With the current [client and server packages](operating-the-server.md#install-the-server-package),
 use `gran server demo` to start the demo.
