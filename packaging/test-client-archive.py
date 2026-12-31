@@ -5,6 +5,7 @@
 """Check the static client archive build, its checker and its third-party notices."""
 
 import gzip
+import hashlib
 import io
 import json
 import os
@@ -12,6 +13,8 @@ from pathlib import Path
 import re
 import shlex
 import shutil
+import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -27,8 +30,8 @@ CHECKER = run_path(str(PACKAGING / "check-client-archive.py"))
 NOTICES = CHECKER["NOTICES"]
 DEBIAN = run_path(str(PACKAGING / "test-descriptions.py"))
 TARGET = NOTICES["TARGET"]
-ARCHIVE = "granary-client-x86_64-linux.tar.gz"
-TOP = "granary-client-x86_64-linux"
+TOP = "granary-client-0.0.1-alpha.1-linux-x86_64"
+ARCHIVE = f"{TOP}.tar.gz"
 HASH = "0123456789abcdef"
 EPOCH = 1700000000
 GNU_TOOLS = all(DEBIAN["is_gnu"](tool) for tool in ("tar", "mv"))
@@ -70,6 +73,7 @@ class Build:
         self.sysroot = scratch / "toolchain"
         self.rustlib = self.sysroot / "lib/rustlib"
         self.gran = self.deps.parent / "gran"
+        self.client_package_id = "path+file:///granary/crates/granary-cli#0.0.1-alpha.1"
         self.server = self.deps.parent / "granary-server"
         self.server_package_id = "path+file:///granary/crates/granary-server#2.3.4-beta.1"
         library = self.rustlib / "src/rust/library"
@@ -114,8 +118,9 @@ class Build:
 
     def output(self):
         """Return what cargo prints: its messages, and a linker command for each program."""
-        gran = {"reason": "compiler-artifact", "package_id": "path+file:///granary/crates/granary-cli#0.0.1",
-                "manifest_path": "/granary/Cargo.toml", "target": {"name": "gran"}, "filenames": [str(self.gran)],
+        gran = {"reason": "compiler-artifact", "package_id": self.client_package_id,
+                "manifest_path": "/granary/Cargo.toml", "target": {"name": "gran", "kind": ["bin"]},
+                "filenames": [str(self.gran)],
                 "executable": str(self.gran)}
         client_only = self.deps / f"libdemo_crate-{HASH}.rlib"
         server_crates = [crate for crate in self.linked if crate != client_only]
@@ -293,7 +298,7 @@ class StaticClientBuildTest(ScratchTest):
 
     def build(self, environment=None, gran=None, source=None, script="build-client-archive.sh", prepare=None,
               program=None, host="x86_64-unknown-linux-gnu", scratch=None, target=TARGET,
-              server=None, arguments=()):
+              server=None, arguments=(), stdout=subprocess.PIPE):
         """Run a real packaging script with stand-ins for cargo and rustc."""
         build = Build(scratch or self.scratch(), target)
         if prepare:
@@ -325,7 +330,7 @@ class StaticClientBuildTest(ScratchTest):
             write(tools / name, f"#!/bin/sh\n{command}\n").chmod(0o755)
         (tools / "python3").symlink_to(sys.executable)
         work = build.scratch / "work"
-        work.mkdir()
+        work.mkdir(exist_ok=True)
         env = {
             "PATH": f"{tools}:{os.defpath}", "TMPDIR": str(build.scratch), "SOURCE_DATE_EPOCH": str(EPOCH),
             "CARGO_TARGET_DIR": str(build.scratch / "target"), "CARGO_HOME": str(build.scratch / "cargo-home"),
@@ -333,15 +338,16 @@ class StaticClientBuildTest(ScratchTest):
         }
         env.update(environment or {})
         result = subprocess.run(["/bin/sh", str((source or PACKAGING.parent) / "packaging" / script), *arguments], cwd=work, env=env,
-                                capture_output=True, text=True, timeout=60)
+                                stdout=stdout, stderr=subprocess.PIPE, text=True, timeout=60)
         return build, work / ARCHIVE, result
 
 
 class ArchiveBuildInputTests(StaticClientBuildTest):
     def test_archive_builder_and_checker_accept_a_caller_relative_tmpdir(self):
         def stop_at_tar(build):
-            """Report the temporary directory inherited by tar and stop before archiving."""
-            write(build.scratch / "bin/tar", '#!/bin/sh\ncd "$TMPDIR" && pwd -P\nexit 7\n').chmod(0o755)
+            """Report tar's temporary directory and archive root before stopping the build."""
+            write(build.scratch / "bin/tar", '#!/bin/sh\ncd "$TMPDIR" && pwd -P\n'
+                  'for last do :; done\nprintf "%s\\n" "$last"\nexit 7\n').chmod(0o755)
 
         source = self.scratch()
         shutil.copytree(PACKAGING, source / "packaging", ignore=shutil.ignore_patterns("__pycache__"))
@@ -357,11 +363,131 @@ class ArchiveBuildInputTests(StaticClientBuildTest):
                                           environment={"TMPDIR": "../tmp"}, prepare=stop_at_tar)
                 self.assertEqual(result.returncode, 7, result.stderr)
                 self.assertEqual(result.stderr, "")
+                temp_dir, folder = result.stdout.splitlines()
+                self.assertEqual(folder, TOP)
                 if checker:
-                    self.assertRegex(result.stdout, rf"^{re.escape(str(temp))}/granary-reproducible\.[^/\n]+/first\n$")
+                    self.assertRegex(temp_dir, rf"^{re.escape(str(temp))}/granary-reproducible\.[^/\n]+/first$")
                 else:
-                    self.assertEqual(result.stdout, f"{temp}\n")
+                    self.assertEqual(temp_dir, str(temp))
                 self.assertFalse(list(temp.glob("granary-reproducible.*")))
+
+    def test_archive_folder_must_agree_with_the_filename(self):
+        build = Build(self.scratch())
+        write(build.gran, b"/cargo/registry/src/index/demo-crate-1.2.3/src/lib.rs")
+        archive = build.scratch / ARCHIVE
+        old_top = "granary-client-x86_64-linux"
+        with archive.open("wb") as file, gzip.GzipFile("", "w", fileobj=file, mtime=0) as stream, \
+                tarfile.open(fileobj=stream, mode="w") as target:
+            entry = tarfile.TarInfo(old_top)
+            entry.type, entry.mode, entry.mtime = tarfile.DIRTYPE, 0o755, EPOCH
+            entry.uname = entry.gname = "root"
+            target.addfile(entry)
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        write(archive.with_name(f"{ARCHIVE}.sha256"), f"{digest}  {ARCHIVE}\n")
+        found = CHECKER["problems"](archive, build.write_output(), EPOCH)
+        self.assertTrue(any(f"expected {TOP}: directory" in line for line in found), found)
+        other = archive.rename(archive.with_name(ARCHIVE.replace("0.0.1", "0.0.2")))
+        self.assertEqual(CHECKER["problems"](other, build.write_output(), EPOCH), [f"archive name must be {ARCHIVE}"])
+
+    def test_archive_checker_keeps_the_archive_and_checksum(self):
+        """Exercise archive discovery and publication with a stand-in archive build."""
+        scratch = self.scratch()
+        source = scratch / "granary"
+        for name in ("check-reproducible-client-archive.sh", "reproducible.sh"):
+            write(source / "packaging" / name, (PACKAGING / name).read_bytes())
+        payload = write(scratch / "payload", "verified archive payload\n")
+        archive = scratch / ARCHIVE
+        subprocess.run(["tar", "-czf", archive, "-C", scratch, payload.name], check=True, timeout=30)
+        checksum = write(archive.with_name(f"{ARCHIVE}.sha256"),
+                         f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {ARCHIVE}\n")
+        builder = source / "packaging/build-client-archive.sh"
+        build_command = f"cp {shlex.quote(str(archive))} {shlex.quote(str(checksum))} ."
+        alternate = ARCHIVE.replace("0.0.1", "0.0.2")
+        write(builder, build_command + '\neval "${AFTER_BUILD:-}"\n')
+        rename_second = f'case "$PWD" in */second) mv {ARCHIVE} {alternate} ;; esac'
+        one_archive = "The first build must write exactly one client archive."
+        DEBIAN["commit_all"](source)
+        write(builder, "exit 7\n")
+        worktrees = ["git", "-C", source, "worktree", "list", "--porcelain"]
+        registered = subprocess.check_output(worktrees, timeout=30)
+        def hang_up(build):
+            """Signal the checker during extraction, when both worktrees exist."""
+            write(build.scratch / "bin/tar", '#!/bin/sh\nkill -HUP "$PPID"\n').chmod(0o755)
+
+        def hang_up_in_cleanup(build):
+            """Signal the checker while it removes a worktree."""
+            write(build.scratch / "bin/git", '#!/bin/sh\n'
+                  'case " $* " in *" worktree remove "*) kill -HUP "$PPID" ;; esac\n'
+                  f'exec {shlex.quote(shutil.which("git"))} "$@"\n').chmod(0o755)
+
+        # A shell started with HUP ignored cannot install a trap for it.
+        self.addCleanup(signal.signal, signal.SIGHUP, signal.signal(signal.SIGHUP, signal.SIG_DFL))
+        for arguments, prepare, after_build, status, message in (
+            ((), None, "", 0, ""),
+            (("--keep", "release files"), None, "", 0, ""),
+            ((), hang_up, "", 129, ""),
+            ((), hang_up_in_cleanup, "", 0, ""),
+            ((), None, rename_second, 1, f"differ ({ARCHIVE} and {alternate})."),
+            ((), None, f"mv {ARCHIVE} granary-client-x86_64-linux.tar.gz", 1, one_archive),
+            ((), None, f"cp {ARCHIVE} {alternate}", 1, one_archive),
+            ((), None, f"mv {ARCHIVE} 'granary-client-1 2-linux-x86_64.tar.gz'", 1, "Unexpected client archive name: "),
+        ):
+            with self.subTest(arguments=arguments, status=status, after_build=after_build):
+                build, _, result = self.build(source=source, script="check-reproducible-client-archive.sh",
+                                              arguments=arguments, prepare=prepare,
+                                              environment={"AFTER_BUILD": after_build})
+                self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+                self.assertIn(message, result.stderr)
+                work = build.scratch / "work"
+                self.assertFalse(list(build.scratch.glob("granary-reproducible.*")))
+                self.assertEqual(subprocess.check_output(worktrees, timeout=30), registered)
+                if arguments:
+                    release = work / arguments[-1]
+                    self.assertEqual(result.stdout.splitlines()[-1], f"Kept verified files in {release}")
+                    self.assertEqual(list(work.iterdir()), [release])
+                    self.assertEqual(stat.S_IMODE(release.stat().st_mode), 0o755)
+                    self.assertCountEqual(release.iterdir(), [release / archive.name, release / checksum.name])
+                    for expected in (archive, checksum):
+                        kept = release / expected.name
+                        self.assertEqual(kept.read_bytes(), expected.read_bytes())
+                        self.assertEqual(stat.S_IMODE(kept.stat().st_mode), 0o644)
+                else:
+                    self.assertEqual(list(work.iterdir()), [])
+
+        with self.subTest("closed output"):
+            reader, writer = os.pipe()
+            os.close(reader)
+            self.addCleanup(os.close, writer)
+            build, _, result = self.build(source=source, script="check-reproducible-client-archive.sh",
+                                          arguments=("--keep", "release files"), stdout=writer)
+            self.assertEqual(result.returncode, 141, result.stderr)
+            self.assertFalse(list(build.scratch.glob("granary-reproducible.*")))
+            self.assertEqual(subprocess.check_output(worktrees, timeout=30), registered)
+            self.assertEqual(list((build.scratch / "work").iterdir()), [])
+
+    def test_two_checksum_files_must_match(self):
+        sha256sum = shutil.which("sha256sum")
+        if sha256sum is None:
+            self.skipTest("the checker needs sha256sum")
+        path = os.pathsep.join((os.defpath, str(Path(sha256sum).parent)))
+        source = self.scratch()
+        write(source / "packaging/reproducible.sh", (PACKAGING / "reproducible.sh").read_bytes())
+        write(source / "packaging/build.sh", "echo same > package\n[ $# -eq 0 ] || \"$@\" > package.sha256\n")
+        DEBIAN["commit_all"](source)
+        # Without a command, both builds write no checksum file.
+        for command, status in ((["echo", "same"], 0), (["pwd"], 1), ([], 1)):
+            with self.subTest(command=command):
+                script = """set -eu
+                . "$1/packaging/reproducible.sh"
+                built_file_names() { echo 'package package.sha256'; }
+                extract_package() { mkdir "$2"; }
+                list_package() { mkdir "$2"; }
+                source_dir=$1; shift
+                check_two_builds "$source_dir" build.sh "$@" """
+                result = subprocess.run(["/bin/sh", "-c", script, "sh", str(source), *command], capture_output=True, text=True,
+                                        env={"PATH": path, "HOME": str(source), "TMPDIR": str(self.scratch())}, timeout=60)
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertEqual("The second build wrote no package.sha256." in result.stderr, not command, result.stderr)
 
 
 @unittest.skipUnless(GNU_TOOLS, NEEDS_GNU_TOOLS)
@@ -400,6 +526,18 @@ class ClientArchiveTests(StaticClientBuildTest):
                 subprocess.run(["sha256sum", "--check", "--quiet", f"{ARCHIVE}.sha256"], cwd=archive.parent, check=True,
                                timeout=30)
                 self.assertEqual(sorted(path.name for path in archive.parent.iterdir()), [ARCHIVE, f"{ARCHIVE}.sha256"])
+
+    def test_archive_is_named_after_the_built_client(self):
+        def newer_client(build):
+            build.client_package_id = build.client_package_id.replace("0.0.1-alpha.1", "0.2.0")
+
+        build, _, result = self.build(prepare=newer_client)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        top = "granary-client-0.2.0-linux-x86_64"
+        archive = build.scratch / "work" / f"{top}.tar.gz"
+        self.assertCountEqual(archive.parent.iterdir(), [archive, archive.with_name(f"{archive.name}.sha256")])
+        with tarfile.open(archive) as packed:
+            self.assertEqual(packed.getnames()[0], top)
 
     def test_archive_is_dated_at_the_commit_without_an_epoch(self):
         commit_time = int(subprocess.check_output(
@@ -602,26 +740,6 @@ class ClientArchiveTests(StaticClientBuildTest):
                                           script="check-reproducible-client-archive.sh")
                 self.assertEqual(result.returncode, status, result.stderr)
                 self.assertRegex(result.stdout + result.stderr, reason)
-
-    def test_two_checksum_files_must_match(self):
-        source = self.scratch()
-        write(source / "packaging/reproducible.sh", (PACKAGING / "reproducible.sh").read_bytes())
-        write(source / "packaging/build.sh", "echo same > package\n[ $# -eq 0 ] || \"$@\" > package.sha256\n")
-        DEBIAN["commit_all"](source)
-        # Without a command, both builds write no checksum file.
-        for command, status in ((["echo", "same"], 0), (["date", "+%N"], 1), ([], 1)):
-            with self.subTest(command=command):
-                script = """set -eu
-                . "$1/packaging/reproducible.sh"
-                extract_package() { mkdir "$2"; }
-                list_package() { mkdir "$2"; }
-                source_dir=$1; shift
-                check_two_builds "$source_dir" "package package.sha256" build.sh "$@" """
-                result = subprocess.run(["/bin/sh", "-c", script, "sh", str(source), *command], capture_output=True, text=True,
-                                        env={"PATH": os.defpath, "HOME": str(source), "TMPDIR": str(self.scratch())}, timeout=60)
-                self.assertEqual(result.returncode, status, result.stderr)
-                self.assertEqual("The second build wrote no package.sha256." in result.stderr, not command, result.stderr)
-
 
 if __name__ == "__main__":
     unittest.main()

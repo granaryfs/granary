@@ -11,7 +11,8 @@ owner, mode and time, and with the bytes of the build and of this checkout. The
 gran in it must be a static x86-64 program.
 BUILD_OUTPUT is the output that third-party-notices.py reads. It names the
 built gran and what that gran links. The checksum file is read next to the
-archive. Every difference is reported, and any difference fails the check.
+archive. Any difference fails the check. A wrong archive name or damaged gzip
+data ends it at once; otherwise every difference is reported.
 
 --check-program checks a standalone gran or granary-server for the named
 processor. If given BUILD_OUTPUT, it also checks that the notices cover the
@@ -33,7 +34,6 @@ import zlib
 
 PACKAGING = Path(__file__).resolve().parent
 NOTICES = run_path(str(PACKAGING / "third-party-notices.py"))
-TOP = "granary-client-x86_64-linux"
 # Each file in the archive: its mode, and its source in this checkout. The
 # build supplies the two without one. build-client-archive.sh stages the files.
 FILES = {
@@ -60,14 +60,20 @@ def built_gran(build_output):
     return Path(paths[0])
 
 
-def expected_entries(contents, epoch):
+def archive_stem(executable, build_output):
+    """Return the archive and top-level folder stem for the built gran."""
+    version = NOTICES["executable_version"](executable, build_output, "gran", "granary-cli")
+    return f"granary-client-{version}-linux-x86_64"
+
+
+def expected_entries(contents, epoch, top):
     """Return the metadata of every entry the archive must hold, in order."""
-    entries = [(TOP, "directory", 0o755, 0, 0, "root", "root", epoch)]
-    entries.extend((f"{TOP}/{name}", "file", FILES[name][0], 0, 0, "root", "root", epoch) for name in sorted(contents))
+    entries = [(top, "directory", 0o755, 0, 0, "root", "root", epoch)]
+    entries.extend((f"{top}/{name}", "file", FILES[name][0], 0, 0, "root", "root", epoch) for name in sorted(contents))
     return entries
 
 
-def read_archive(tar):
+def read_archive(tar, top):
     """Return the metadata of every entry of the uncompressed archive, in order, and the bytes of its files."""
     entries, contents = [], {}
     with tarfile.open(fileobj=io.BytesIO(tar), mode="r:") as archive:
@@ -77,7 +83,7 @@ def read_archive(tar):
             entries.append((member.name, kind, member.mode, member.uid, member.gid, member.uname, member.gname,
                             member.mtime))
             if kind == "file":
-                contents[member.name.removeprefix(f"{TOP}/")] = archive.extractfile(member).read()
+                contents[member.name.removeprefix(f"{top}/")] = archive.extractfile(member).read()
     return entries, contents
 
 
@@ -127,9 +133,13 @@ def problems(archive, build_output, epoch):
     """Return a line for each way the archive differs from what its build must give."""
     packages = NOTICES["linked_packages"](build_output)
     expected = {name: (PACKAGING.parent / source).read_bytes() for name, (_, source) in FILES.items() if source}
-    expected["gran"] = built_gran(build_output).read_bytes()
+    gran = built_gran(build_output)
+    top = archive_stem(gran, build_output)
+    if archive.name != f"{top}.tar.gz":
+        return [f"archive name must be {top}.tar.gz"]
+    expected["gran"] = gran.read_bytes()
     expected["THIRD-PARTY-NOTICES"] = NOTICES["format_notices"](packages).encode()
-    wanted = expected_entries(expected, epoch)
+    wanted = expected_entries(expected, epoch, top)
 
     packed = archive.read_bytes()
     try:
@@ -138,7 +148,7 @@ def problems(archive, build_output, epoch):
         tar = gzip.decompress(packed)
     except (EOFError, OSError, zlib.error) as error:
         return [f"the gzip data is damaged: {error}"]
-    entries, contents = read_archive(tar)
+    entries, contents = read_archive(tar, top)
 
     found = [f"missing or different: expected {describe(entry)}" for entry in wanted if entry not in entries]
     found.extend(f"extra or different: found {describe(entry)}" for entry in entries if entry not in wanted)

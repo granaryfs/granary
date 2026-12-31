@@ -12,20 +12,18 @@ umask 022
 # GNU tar and gzip read extra options from these.
 unset TAR_OPTIONS GZIP
 
-if [ "$#" -ne 0 ]; then
-    printf 'Usage: %s\n' "$0" >&2
-    exit 2
-fi
-
 source_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd -P)
-# shellcheck source=reproducible.sh
+# shellcheck source=packaging/reproducible.sh
 . "$source_dir/packaging/reproducible.sh"
+resolve_keep_directory "" "$@"
 
+# Unpacks the archive for the build-path scan.
 extract_package() {
     mkdir "$2"
     tar -xzf "$1" -C "$2"
 }
 
+# Lists the gzip header and tar entries before extracting the archive.
 list_package() {
     # The gzip header can hold a name and a time.
     file -b -- "$1"
@@ -33,5 +31,30 @@ list_package() {
     extract_package "$1" "$2"
 }
 
-archive=granary-client-x86_64-linux.tar.gz
-check_two_builds "$source_dir" "$archive $archive.sha256" build-client-archive.sh
+# Returns the only release archive in a build's output directory.
+find_client_archive() {
+    build_label=$2
+    set -- "$1"/granary-client-*-linux-x86_64.tar.gz
+    if [ "$#" -ne 1 ] || [ ! -f "$1" ]; then
+        printf 'The %s build must write exactly one client archive.\n' "$build_label" >&2
+        return 1
+    fi
+    archive=${1##*/}
+    case "$archive" in
+        *[!a-zA-Z0-9._-]*) printf 'Unexpected client archive name: %s\n' "$archive" >&2; return 1 ;;
+    esac
+    printf '%s\n' "$archive"
+}
+
+# Prints the archive and its checksum in comparison order.
+built_file_names() {
+    archive=$(find_client_archive "$1" "$2") || return
+    printf '%s %s.sha256\n' "$archive" "$archive"
+}
+
+# Keeps the names the archive builder uses.
+release_names() {
+    printf '%s\n' "$2"
+}
+
+check_two_builds "$source_dir" build-client-archive.sh

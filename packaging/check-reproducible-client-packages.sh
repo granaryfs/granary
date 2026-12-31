@@ -5,9 +5,9 @@
 # Checks reproducibility of the client packages.
 set -eu
 
-if [ "$#" -ne 0 ]; then
-    printf 'Usage: %s\n' "$0" >&2
-    exit 2
-fi
+case "$#:${1:-}:${2:+set}" in
+    0:: | 2:--keep:set) ;;
+    *) printf 'Usage: %s [--keep DIRECTORY]\n' "$0" >&2; exit 2 ;;
+esac
 
-exec sh "$(dirname -- "$0")/check-reproducible-packages.sh" client
+exec sh "$(dirname -- "$0")/check-reproducible-packages.sh" client "$@"
