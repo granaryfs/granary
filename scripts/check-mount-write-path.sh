@@ -9,7 +9,8 @@
 # Inventory derived from the CLI dispatch and its local callees:
 #   main.rs: dispatch, pins/origin/wire arguments, clock, snapshot exit;
 #   command.rs and command/completion.rs: help, version and completion;
-#   command/addon.rs and command/sibling.rs: add-on dispatch and installed sibling exec;
+#   command/addon.rs and command/sibling.rs: add-on dispatch, installed sibling exec
+#     and the server version probe;
 #   attach.rs: parsing, admission, preflight, session, daemon and shutdown;
 #   attach/boot.rs: the directories and the checks of a mount at boot;
 #   attach/dead_mount.rs: removal of a mount by name whose process has ended;
@@ -18,7 +19,7 @@
 #   attach/control/support.rs: bounded support-producer lifecycle and framing;
 #   attach/mount_table.rs: mount preflight and shutdown verification;
 #   attach/stop_signals.rs: what a stop signal does before and during a mount;
-#   signals.rs: signal mask, taking and sending, shared with the explore console and the sibling exec;
+#   signals.rs: signal mask, action, taking and sending, shared with the explore console and the sibling programs;
 #   admission.rs: process credentials and set-ID refusal;
 #   sink.rs: the protected writer and its destination worker;
 #   logging.rs: output selection, the rotated file and the destination the
@@ -47,11 +48,10 @@
 # scanned by default, including nested functions and impl methods.
 # Real stderr handles are accepted ONLY in the bounded-direct implementation's
 # exact write_line_to call and sink_to's owned destination construction in main.
-# Help, version and completion own one stdout handle in command.rs's
-# write_information, and the explore console owns one in explore.rs's invoke,
-# which it lends to its terminal session; its picker, verify view and revision
-# preview draw only through that session. No output site licenses another
-# writer, even inside the same item.
+# The information and version writers in command.rs each own one stdout
+# handle. The explore console in explore.rs's invoke lends its handle to the
+# terminal session, which draws the picker, verify view and revision preview.
+# No output site licenses another writer, even inside the same item.
 # Imports of standard-stream constructors, renamed I/O modules and constructor
 # calls under any namespace refuse too. Only dot-prefixed methods are exempt:
 # Command::stderr configures a child's stream instead of writing to ours.
@@ -177,7 +177,7 @@ REQUIRED = {
     "attach/status.rs": {"mounts", "mounts_with"},
     "attach/stop_signals.rs": {"watch", "arm", "arm_with_helper_timeout", "set_helper_wait", "now", "HelperWait::start", "follow", "act", "end", "lock_route", "read_status", "mask_of", "holds"},
     "attach/metrics_export.rs": {"Options::prepare", "read_configuration", "start_with", "start", "record_event"},
-    "command.rs": {"request", "answer", "invalid_top_level", "help_for", "write_information"},
+    "command.rs": {"request", "answer", "invalid_top_level", "help_for", "write_information", "write_version"},
     "command/addon.rs": {"executable", "invoke"},
     "command/sibling.rs": {"exec_sibling"},
     "command/completion.rs": {"candidates", "invoke"},
@@ -644,9 +644,11 @@ def scan():
     report_handle = unique(direct.t[report_start:report_start+len(values(report_statement))],
                            "stderr()", "recovery report destination handle") + report_start
     information = sources["command.rs"]
-    start, end = information.item("write_information")
-    info_handle = unique(information.t, "stdout()", "information stdout destination")
-    need(start < info_handle < end, "moved information stdout destination boundary")
+    information_handles = set()
+    for writer in ("write_information", "write_version"):
+        start, end = information.item(writer)
+        handle = unique(information.t[start:end], "stdout()", f"{writer} stdout destination")
+        information_handles.add(("command.rs", start + handle))
     console_statement = "let mut output = std::io::stdout().lock();"
     console = sources["command/explore.rs"]
     start, end = console.item("invoke")
@@ -654,9 +656,10 @@ def scan():
     need(start < console_start < end, "moved console stdout destination boundary")
     console_handle = unique(console.t[console_start:console_start+len(values(console_statement))],
                             "stdout()", "console stdout handle") + console_start
-    owned_handles = {("main.rs", sink_handle), ("terminal.rs", direct_handle),
-                     ("terminal.rs", report_handle),
-                     ("command.rs", info_handle), ("command/explore.rs", console_handle)}
+    owned_handles = information_handles | {
+        ("main.rs", sink_handle), ("terminal.rs", direct_handle),
+        ("terminal.rs", report_handle), ("command/explore.rs", console_handle),
+    }
     violations = []
     for name in sorted(PRODUCTION):
         source = sources[name]
@@ -1167,10 +1170,14 @@ def self_test(shard=0, shards=1):
         replace("command.rs", help_anchor, help_anchor + "\n" + help_anchor + " None }")
         expect("duplicate required-only item", 2, blind + ": duplicate guarded item name: command.rs::help_for")
         restore("command.rs")
-        info_site = "let mut stdout = std::io::stdout().lock();"
-        replace("command.rs", info_site, info_site + "\n    std::io::stderr();")
-        expect("information stdout does not license stderr", 1, refusal)
-        restore("command.rs")
+        for writer, following in (
+            ("information", "\n    let rendered = "),
+            ("version", "\n    let result = "),
+        ):
+            stdout_site = "let mut stdout = std::io::stdout().lock();" + following
+            replace("command.rs", stdout_site, "std::io::stderr();\n    " + stdout_site)
+            expect(f"{writer} stdout does not license stderr", 1, refusal)
+            restore("command.rs")
         console_site = "let mut output = std::io::stdout().lock();"
         replace("command/explore.rs", console_site, console_site + "\n    std::io::stderr();")
         expect("console stdout does not license stderr", 1, refusal)

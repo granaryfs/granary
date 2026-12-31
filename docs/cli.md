@@ -70,6 +70,14 @@ For automatic loading, save the Zsh script as `_gran` in an `fpath`
 directory before running `compinit`, or save the Fish script as
 `~/.config/fish/completions/gran.fish`.
 
+## Checking installed versions
+
+`gran version` prints the client version first. If it finds a server beside
+the client that it may start, it prints the server version on a second line.
+If the probe fails or times out after one second, the second line reads
+`granary-server (version unknown)`. A set-ID run prints only the client version.
+Use `gran --version` or `gran -V` to show just the client version.
+
 ## Running server commands
 
 `gran server` and `gran server --help` list the installed server's commands.

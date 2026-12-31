@@ -240,7 +240,7 @@ impl Walk {
                 results.extend(["--help", "-h"]);
             }
             if matches!(scope, Scope::Root) {
-                results.extend(["--version", "-V", "version", "help"]);
+                results.extend(["--version", "-V", "help"]);
             }
             if let Some(commands) = scope.children() {
                 let root = matches!(scope, Scope::Root);

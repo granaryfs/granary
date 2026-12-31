@@ -468,12 +468,12 @@ For curl, the counts describe curl itself.
 
 | Task | Before (options / typed values) | After (options / typed values) |
 |---|---|---|
-| Start with the default | `gran server serve` (0 / 0) | `gran server serve` (0 / 0) |
+| Start with the default | `granary-server` (0 / 0) | `gran server serve` (0 / 0) |
 | Enable with provisioned files | No exporter | `GRANARY_METRICS_LISTEN=on gran server serve` (0 / 1) |
 | Start a second exporter on its own port | No exporter | `GRANARY_METRICS_LISTEN=127.0.0.1:9844 gran server serve` (0 / 1) |
 | Select a separately provisioned directory | No exporter | `GRANARY_METRICS_LISTEN=on GRANARY_METRICS_CREDENTIALS_DIR=/etc/granary-metrics gran server serve` (0 / 2) |
 | Check a scrape | No scrape target | `sudo -u prometheus curl --fail --silent --show-error --cacert /etc/prometheus/granary/tls.crt --variable bearer@/etc/prometheus/granary/token --expand-header 'Authorization: Bearer {{bearer:trim}}' https://127.0.0.1:9843/metrics` (6 / 4) |
-| Disable for a foreground start | `gran server serve` (0 / 0) | `GRANARY_METRICS_LISTEN=off gran server serve` (0 / 1) |
+| Disable for a foreground start | `granary-server` (0 / 0) | `GRANARY_METRICS_LISTEN=off gran server serve` (0 / 1) |
 | Apply a service settings change | `sudo systemctl restart granary-server` (0 / 1) | `sudo systemctl restart granary-server` (0 / 1) |
 
 The fleet role provisions the same three files and renders the scrape job

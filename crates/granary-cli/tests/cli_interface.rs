@@ -585,8 +585,8 @@ fn help_to_a_closed_reader_is_best_effort() {
     }
 }
 
-/// Any other stdout write failure (here `/dev/full`, `ENOSPC`) of help or
-/// the catalog is reported in one line, exit 1. Linux only: macOS has no `/dev/full`, and std treats
+/// Help, the catalog and version report other stdout write failures in one
+/// line and exit 1. Linux only: macOS has no `/dev/full`, and std treats
 /// `EBADF` on stdout as a sink, so a read-only descriptor would not fail.
 #[cfg(target_os = "linux")]
 #[test]
@@ -599,7 +599,12 @@ fn help_reports_another_stdout_write_failure() {
         .write(true)
         .open("/dev/full")
         .unwrap_or_else(|error| panic!("open /dev/full: {error}"));
-    for args in [&["--help"][..], &["explore", "--list"]] {
+    for args in [
+        &["--help"][..],
+        &["--version"],
+        &["version"],
+        &["explore", "--list"],
+    ] {
         let stdout = full
             .try_clone()
             .unwrap_or_else(|error| panic!("clone /dev/full: {error}"));
@@ -624,6 +629,10 @@ fn help_and_version_succeed_on_stdout() {
     let help = stdout(run(&["--help"]));
     assert!(help.contains("GranaryFS distributes versioned filesystem trees."));
     assert!(help.contains("Run a separately installed GranaryFS add-on"));
+    assert!(
+        help.lines()
+            .any(|line| line.trim_start().starts_with("version "))
+    );
     assert!(help.contains("thresh") && help.contains("gran help <command>"));
     for args in [["-h"], ["help"]] {
         assert_eq!(stdout(run(&args)), help);
@@ -633,9 +642,7 @@ fn help_and_version_succeed_on_stdout() {
         stdout(run(&["help", "overlay", "reconcile"])),
         stdout(run(&["overlay", "reconcile", "--help"]))
     );
-    for flag in ["-V", "version"] {
-        assert_eq!(stdout(run(&[flag])), stdout(run(&["--version"])));
-    }
+    assert_eq!(stdout(run(&["-V"])), stdout(run(&["--version"])));
     assert_eq!(
         stdout(run(&["--version"])),
         concat!("gran ", env!("CARGO_PKG_VERSION"), "\n")
@@ -1182,7 +1189,7 @@ fn completion_scripts_and_queries_use_the_command_tree() {
     }
 
     for (prefix, words, expected) in [
-        ("ve", &["--log-format", "text"][..], "version\nverify\n"),
+        ("ve", &["--log-format", "text"][..], "verify\nversion\n"),
         ("rec", &["--quiet", "overlay"][..], "reconcile\n"),
         ("--pub", &["overlay", "reconcile"][..], "--publisher-key\n"),
         ("a", &["--color"][..], "auto\nalways\n"),
@@ -1206,7 +1213,7 @@ fn completion_scripts_and_queries_use_the_command_tree() {
         ("--log-file=REA", &[][..], ":files:--log-file=\n"),
         // `-q` is a switch like `--quiet`; `cat`'s options complete attached
         // too, and an attached value does not stop later options.
-        ("ve", &["-q"][..], "version\nverify\n"),
+        ("ve", &["-q"][..], "verify\nversion\n"),
         ("--seq=", &["cat"][..], ""),
         // A global option is never another's separate value: here
         // `--log-format=json` is read as the logging option it is, so
@@ -1501,7 +1508,7 @@ fn bash_completion_handles_escaped_values_under_nounset() {
                 "ver",
                 &["gran", "ver"],
                 &["gran", "ver"],
-                "version\nverify\n",
+                "verify\nversion\n",
             ),
         ],
     );
@@ -1555,14 +1562,14 @@ fn bash_completion_reads_continuations_and_skips_redirections() {
                 "ver",
                 &["gran", "--log-config", "2>(true)", "ver"],
                 &["gran", "--log-config", "2", ">", "(", "true)", "ver"],
-                "version\nverify\n",
+                "verify\nversion\n",
             ),
             BashRow::new(
                 "gran --log-config <(true) ver",
                 "ver",
                 &["gran", "--log-config", "<(true)", "ver"],
                 &["gran", "--log-config", "<", "(", "true)", "ver"],
-                "version\nverify\n",
+                "verify\nversion\n",
             ),
         ],
     );
@@ -1948,10 +1955,9 @@ fn artifact_addon_dispatches_only_to_its_installed_sibling() -> std::io::Result<
     use std::os::unix::process::ExitStatusExt as _;
 
     let home = support::Home::new();
-    let cli = home.0.join("gran");
+    let cli = install_gran(&home)?;
     let alternate = home.0.join("alternate-bin");
     fs::create_dir(&alternate)?;
-    fs::copy(env!("CARGO_BIN_EXE_gran"), &cli)?;
     let helper_name = "granary-artifact-admin";
     write_script(&alternate.join(helper_name), "#!/bin/sh\nexit 98\n")?;
     let command = || {
@@ -2046,6 +2052,263 @@ fn artifact_addon_dispatches_only_to_its_installed_sibling() -> std::io::Result<
 }
 
 const SERVER_MISSING: &str = "gran server: granary-server is not installed beside gran. Install the granary-server package: https://granaryfs.com/docs/install/server";
+const GRAN_VERSION: &str = concat!("gran ", env!("CARGO_PKG_VERSION"), "\n");
+const SERVER_VERSION_UNKNOWN: &str = "granary-server (version unknown)\n";
+
+/// Copies gran into the test home so its real sibling can be controlled.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "copies gran into a test-owned directory"
+)]
+fn install_gran(home: &Home) -> std::io::Result<std::path::PathBuf> {
+    let cli = home.0.join("gran");
+    std::fs::copy(env!("CARGO_BIN_EXE_gran"), &cli)?;
+    Ok(cli)
+}
+
+#[test]
+fn version_help_describes_the_command() {
+    let help = stdout(run(&["help", "version"]));
+    assert!(help.starts_with("gran version\n"), "{help}");
+    assert!(help.contains("version of the server"), "{help}");
+    assert_eq!(help, stdout(run(&["version", "--help"])));
+    assert_eq!(
+        stdout(run(&["completion", "--candidates", "version", "help"])),
+        "version\n"
+    );
+}
+
+/// Lookup follows gran's real location and ignores PATH and aliases of gran.
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "installs and checks stand-ins inside a test-owned directory"
+)]
+fn version_checks_the_installed_sibling() -> std::io::Result<()> {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::path::Path;
+
+    let home = Home::new();
+    let cli = install_gran(&home)?;
+    let sibling = home.0.join("granary-server");
+    let alternate = home.0.join("alternate-bin");
+    fs::create_dir(&alternate)?;
+    let alias = alternate.join("gran");
+    symlink(&cli, &alias)?;
+    write_script(
+        &alternate.join("granary-server"),
+        "#!/bin/sh\n: > wrong-server\nprintf 'granary-server wrong\\n'\n",
+    )?;
+    let command = || {
+        let mut cmd = Command::new(&alias);
+        home.environment(&mut cmd);
+        cmd.env("PATH", &alternate);
+        cmd
+    };
+    assert_eq!(stdout(command().arg("version").output()?), GRAN_VERSION);
+    assert!(!home.0.join("wrong-server").exists());
+
+    for link in [symlink::<&Path, &Path>, fs::hard_link] {
+        link(cli.as_path(), sibling.as_path())?;
+        assert_eq!(stdout(command().arg("version").output()?), GRAN_VERSION);
+        fs::remove_file(&sibling)?;
+    }
+    home.file("granary-server", b"not executable");
+    assert_eq!(
+        stdout(command().arg("version").output()?),
+        format!("{GRAN_VERSION}{SERVER_VERSION_UNKNOWN}")
+    );
+
+    write_script(
+        &sibling,
+        concat!(
+            "#!/bin/sh\n: > started\n",
+            "[ \"$#:$1\" = '1:--version' ] || exit 65\n",
+            "if IFS= read -r ignored; then exit 66; fi\n",
+            "printf 'unused diagnostic\\n' >&2\n",
+            "printf 'granary-server 2.3.4+build\\n'\n",
+        ),
+    )?;
+    for flag in ["--version", "-V"] {
+        assert_eq!(stdout(command().arg(flag).output()?), GRAN_VERSION);
+        assert!(!home.0.join("started").exists(), "{flag}");
+    }
+    let (reader, writer) = std::io::pipe()?;
+    drop(reader);
+    let closed = command()
+        .arg("version")
+        .stdout(Stdio::from(writer))
+        .output()?;
+    assert!(
+        closed.status.success() && closed.stderr.is_empty(),
+        "{closed:?}"
+    );
+    assert!(!home.0.join("started").exists());
+
+    let input = home.0.join("input");
+    home.file("input", b"would be read if stdin was inherited\n");
+    let expected = format!("{GRAN_VERSION}granary-server 2.3.4+build\n");
+    for args in [
+        &["version"][..],
+        &[
+            "-q",
+            "--color=always",
+            "--log-file",
+            "unused.log",
+            "version",
+        ],
+    ] {
+        let result = command()
+            .args(args)
+            .stdin(Stdio::from(fs::File::open(&input)?))
+            .output()?;
+        assert_eq!(stdout(result), expected, "{args:?}");
+        assert!(home.0.join("started").exists());
+        fs::remove_file(home.0.join("started"))?;
+    }
+    assert!(!home.0.join("unused.log").exists());
+    let invalid = command()
+        .args(["--log-format=invalid", "version"])
+        .output()?;
+    assert_eq!(invalid.status.code(), Some(2), "{invalid:?}");
+    assert!(invalid.stdout.is_empty());
+    assert!(!home.0.join("started").exists());
+    Ok(())
+}
+
+/// The installed probe can answer with SIGCHLD ignored across exec.
+#[test]
+fn version_accepts_a_server_line_with_sigchld_ignored() -> std::io::Result<()> {
+    let home = Home::new();
+    let cli = install_gran(&home)?;
+    write_script(
+        &home.0.join("granary-server"),
+        "#!/bin/sh\nprintf 'granary-server 1\n'\n",
+    )?;
+    let mut command = Command::new("python3");
+    home.environment(&mut command);
+    let output = command
+        .args([
+            "-I",
+            "-c",
+            include_str!("fixtures/signal_state.py"),
+            "SIGCHLD",
+            "ignored",
+            "open",
+            "none",
+        ])
+        .arg(cli)
+        .arg("version")
+        .output()?;
+    assert_eq!(stdout(output), format!("{GRAN_VERSION}granary-server 1\n"));
+    Ok(())
+}
+
+/// A file size limit lets the first line through and rejects the second.
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "opens the test-owned stdout file"
+)]
+fn version_reports_a_second_line_write_failure() -> std::io::Result<()> {
+    let home = Home::new();
+    let cli = install_gran(&home)?;
+    write_script(
+        &home.0.join("granary-server"),
+        "#!/bin/sh\n: > started\nprintf 'granary-server 1\n'\n",
+    )?;
+    let path = home.0.join("gran.out");
+    let mut command = Command::new("python3");
+    home.environment(&mut command);
+    let output = command
+        .args([
+            "-I",
+            "-c",
+            concat!(
+                "import os, resource, signal, sys\n",
+                "limit = int(sys.argv[2])\n",
+                "resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))\n",
+                "signal.signal(signal.SIGXFSZ, signal.SIG_IGN)\n",
+                "os.execl(sys.argv[1], sys.argv[1], 'version')\n",
+            ),
+        ])
+        .arg(cli)
+        .arg(GRAN_VERSION.len().to_string())
+        .stdout(Stdio::from(std::fs::File::create(&path)?))
+        .output()?;
+    assert_eq!(std::fs::read_to_string(path)?, GRAN_VERSION);
+    assert!(home.0.join("started").is_file());
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.starts_with("gran: cannot write stdout"), "{stderr}");
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    Ok(())
+}
+
+/// A stop sent only to gran is delivered after its server has been reaped.
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "opens the test-owned stdout and reads its stand-in process ID"
+)]
+fn version_flushes_first_and_reaps_the_server_on_a_stop_signal() -> std::io::Result<()> {
+    use std::fs;
+    use std::os::unix::process::ExitStatusExt as _;
+    use std::time::Duration;
+
+    use granary_client::{SyncRuntime as _, TokioSyncRuntime};
+
+    for (name, signal) in [
+        ("HUP", libc::SIGHUP),
+        ("INT", libc::SIGINT),
+        ("TERM", libc::SIGTERM),
+    ] {
+        let home = Home::new();
+        let cli = install_gran(&home)?;
+        write_script(
+            &home.0.join("granary-server"),
+            &format!(
+                "#!/bin/sh\nIFS= read -r first < gran.out\n[ \"$first\" = '{}' ] || exit 65\n\
+                 printf '%s\\n' \"$$\" > started || exit 66\n\
+                 kill -{name} \"$PPID\" || exit 67\nexec /bin/sleep 9\n",
+                GRAN_VERSION.trim_end(),
+            ),
+        )?;
+        let output_path = home.0.join("gran.out");
+        // The runner may ignore a stop signal, which gran would inherit.
+        let mut command = Command::new("python3");
+        home.environment(&mut command);
+        command
+            .args(["-I", "-c", include_str!("fixtures/signal_state.py")])
+            .arg(format!("SIG{name}"))
+            .args(["default", "open", "none"])
+            .arg(cli)
+            .arg("version")
+            .stdout(Stdio::from(fs::File::create(&output_path)?));
+        let start = TokioSyncRuntime.now().into_std();
+        let output = command.output()?;
+        let elapsed = start.elapsed();
+        let pid = fs::read_to_string(home.0.join("started"))?;
+        let pid = pid
+            .trim()
+            .parse::<i32>()
+            .ok()
+            .filter(|&pid| pid > 1)
+            .unwrap_or_else(|| panic!("{name}: expected a server process ID, got {pid:?}"))
+            .to_string();
+        let still_running = Command::new("/bin/kill").args(["-0", &pid]).output()?;
+        assert_eq!(output.status.signal(), Some(signal), "{name}: {output:?}");
+        assert!(
+            !still_running.status.success(),
+            "{name}: server {pid} survived"
+        );
+        // Well above the limit of one second and below the server's nine.
+        assert!(elapsed < Duration::from_secs(5), "{name}: took {elapsed:?}");
+        assert_eq!(fs::read_to_string(output_path)?, GRAN_VERSION, "{name}");
+    }
+    Ok(())
+}
 
 /// Checks server lookup, launch errors and in-place replacement with the original operands.
 #[test]
@@ -2059,11 +2322,10 @@ fn server_execs_only_its_installed_sibling() -> std::io::Result<()> {
     use std::os::unix::{ffi::OsStrExt as _, fs::symlink, process::ExitStatusExt as _};
 
     let home = Home::new();
-    let cli = home.0.join("gran");
+    let cli = install_gran(&home)?;
     let sibling = home.0.join("granary-server");
     let alternate = home.0.join("alternate-bin");
     fs::create_dir(&alternate)?;
-    fs::copy(env!("CARGO_BIN_EXE_gran"), &cli)?;
     let alias = alternate.join("gran");
     symlink(&cli, &alias)?;
     write_script(&alternate.join("granary-server"), "#!/bin/sh\nexit 98\n")?;

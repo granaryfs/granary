@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The signal calls that the shell of `gran explore`, a mount and the start of
-//! an installed sibling program share: the calling thread's signal mask, waiting
-//! for a blocked signal, and sending one.
+//! an installed sibling program share: the calling thread's signal mask, the
+//! action for a signal, waiting for a blocked signal, and sending one.
 
 use std::io;
 
@@ -14,6 +14,15 @@ pub(crate) enum Target {
     Group,
     /// The calling thread alone.
     ThisThread,
+}
+
+/// What [`replace_action`] makes a signal do.
+#[derive(Clone, Copy)]
+pub(crate) enum Action {
+    Default,
+    Ignore,
+    /// Runs a function that may only do what is safe in a signal handler.
+    Handler(extern "C" fn(libc::c_int)),
 }
 
 /// The set that holds `signals`. A number that names no signal is left out.
@@ -55,6 +64,40 @@ pub(crate) fn change_mask(how: libc::c_int, set: &libc::sigset_t) -> io::Result<
             &raw mut previous,
         ))?;
         Ok(previous)
+    }
+}
+
+/// Set what `signal` does in this process. The action before.
+/// # Errors
+/// The system refuses the call; the action is as before.
+#[expect(
+    unsafe_code,
+    reason = "set the action for a signal and keep the previous one"
+)]
+pub(crate) fn replace_action(signal: libc::c_int, action: Action) -> io::Result<libc::sigaction> {
+    let handler = match action {
+        Action::Default => libc::SIG_DFL,
+        Action::Ignore => libc::SIG_IGN,
+        Action::Handler(handler) => handler as *const () as libc::sighandler_t,
+    };
+    // SAFETY: sigaction is a C data record; zeroed fields are replaced or
+    // initialized before use. The handler is SIG_DFL, SIG_IGN or a static
+    // extern C function of the expected type; the only one passed today,
+    // capture_signal of the explore console, does nothing but an atomic update.
+    // No SA_RESTART: a blocked terminal write returns early when a watched
+    // signal arrives.
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = handler;
+        libc::sigemptyset(&raw mut action.sa_mask);
+        // Zeroed, not uninitialized: musl on x86-64 writes only part of
+        // the previous disposition (8 bytes of the mask, no sa_restorer).
+        let mut previous: libc::sigaction = std::mem::zeroed();
+        if libc::sigaction(signal, &raw const action, &raw mut previous) == 0 {
+            Ok(previous)
+        } else {
+            Err(io::Error::last_os_error())
+        }
     }
 }
 

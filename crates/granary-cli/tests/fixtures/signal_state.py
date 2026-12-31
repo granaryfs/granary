@@ -4,9 +4,9 @@
 
 signal_state.py <signal> <default|ignored> <open|blocked> <none|process|thread> <command>...
 
-The other two stop signals have their default action; all three are blocked or
-not. The fourth word leaves the signal pending for the process or for its one
-thread.
+The SIGHUP, SIGINT and SIGTERM actions default unless chosen, and their mask
+is set together. The fourth word selects whether to queue the chosen signal
+for the process or for its one thread.
 """
 
 import os
@@ -19,7 +19,8 @@ wanted = {"default": signal.SIG_DFL, "ignored": signal.SIG_IGN}[action]
 stops = {signal.SIGHUP, signal.SIGINT, signal.SIGTERM}
 blocked = {"open": set(), "blocked": stops}[mask]
 for stop in stops:
-    signal.signal(stop, wanted if stop == chosen else signal.SIG_DFL)
+    signal.signal(stop, signal.SIG_DFL)
+signal.signal(chosen, wanted)
 signal.pthread_sigmask(signal.SIG_UNBLOCK, stops)
 signal.pthread_sigmask(signal.SIG_BLOCK, blocked)
 state = (signal.getsignal(chosen), signal.pthread_sigmask(signal.SIG_BLOCK, []) & stops)
