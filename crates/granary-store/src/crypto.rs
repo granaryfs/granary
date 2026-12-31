@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-//! Ed25519 root signatures. aws-lc-rs is the one
+//! Ed25519 root signatures and ML-DSA-87 signing primitives. aws-lc-rs is the one
 //! crypto stack; the import paths below are the compile-verified
 //! incantation — the `ed25519` module is private, everything lives in
 //! `signature`, and the `KeyPair`/`AsBigEndian` traits must be in
@@ -14,7 +14,7 @@
 //! byte-generic: it signs and verifies prefixes, it does not parse
 //! roots.
 //!
-//! Key material: the aws-lc-rs seed IS the RFC 8032 private key
+//! Ed25519 key material: the aws-lc-rs seed IS the RFC 8032 private key
 //! (proven to test-vector conformance below), so committed test keys
 //! are raw 32-byte seeds — portable to any Ed25519 implementation.
 //! NO FIPS claim attaches to these signatures (the 1.18.0
@@ -25,19 +25,19 @@ use aws_lc_rs::encoding::AsBigEndian;
 use aws_lc_rs::signature::{self, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
 
 /// Ed25519 signature length — the only v1 root signature algorithm.
-pub const SIG_LEN: usize = 64;
+pub const SIG_LEN: usize = granary_core::root::ED25519_SIG_LEN;
 /// Raw seed / public key / key-id lengths.
 pub const SEED_LEN: usize = 32;
-pub const PUBLIC_KEY_LEN: usize = 32;
+pub const PUBLIC_KEY_LEN: usize = granary_core::signature::ED25519_PUBLIC_KEY_LEN;
 pub const KEY_ID_LEN: usize = 32;
 
-/// Signing failure (environmental — aws-lc-rs reports no detail).
+/// Signing key import, generation, fingerprint or signing failure.
 #[derive(Debug, PartialEq, Eq)]
 pub enum CryptoError {
-    /// Key generation / seed extraction / signing failed inside AWS-LC.
+    /// A signing operation failed or returned unexpected key or signature data.
     Backend,
-    /// Seed and public key do not form a consistent Ed25519 pair, or
-    /// the seed is malformed.
+    /// AWS-LC refused the supplied key material, such as an inconsistent
+    /// Ed25519 seed/public-key pair.
     BadKeyMaterial,
 }
 
@@ -206,6 +206,7 @@ fn is_trusted_public_key(public: &[u8; PUBLIC_KEY_LEN]) -> bool {
 }
 
 pub mod control_cover;
+pub mod mldsa87;
 pub mod record;
 mod root_check;
 #[cfg(test)]

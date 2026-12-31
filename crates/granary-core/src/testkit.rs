@@ -192,6 +192,18 @@ pub fn grainid_decode_probe(data: &[u8]) {
     }
 }
 
+/// Checks that an accepted signing key fingerprint round-trips canonically.
+///
+/// # Panics
+/// Panics if accepted text differs from the canonical fingerprint.
+pub fn key_fingerprint_decode_probe(data: &[u8]) {
+    if let Ok(text) = std::str::from_utf8(data)
+        && let Ok(fingerprint) = text.parse::<crate::signature::KeyFingerprint>()
+    {
+        assert_eq!(fingerprint.to_string(), text);
+    }
+}
+
 /// Fuzz probe: manifest object decode totality — decode any bytes as
 /// an object (all four types dispatched via the envelope); when decode
 /// succeeds, re-encode must reproduce the input byte-for-byte

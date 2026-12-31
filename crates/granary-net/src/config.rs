@@ -19,7 +19,7 @@ use crate::pin::{PIN_LEN, SpkiPin};
 use granary_core::encoding::{ParseHexError, parse_hex};
 
 /// Width of a raw Ed25519 public key, in bytes.
-pub const SIGNING_KEY_LEN: usize = 32;
+pub const SIGNING_KEY_LEN: usize = granary_core::signature::ED25519_PUBLIC_KEY_LEN;
 
 /// Where the client TLS verifier's pin set is configured.
 pub const ENV_TLS_PINS: &str = "GRANARY_TLS_PINS";

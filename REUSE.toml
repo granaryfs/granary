@@ -29,7 +29,7 @@ path = ["**/*.md", ".gitignore", ".claude/**", ".vscode/**", ".github/**",
         "crates/granary-bench/tests/fixtures/**",
         "crates/granary-artifact-distribution/tests/fixtures/nix/**",
         "crates/granary-net/tests/*.proptest-regressions",
-        "crates/granary-store/tests/vectors/**",
+        "crates/granary-store/tests/vectors/frame_v1.txt",
         "crates/granary-client/tests/fixtures/**",
         "crates/granary-client/tests/vectors/publication-archives/**",
         # granary-cli's two fixtures moved here with the binary that
@@ -86,3 +86,18 @@ path = ["crates/granary-server/tests/fixtures/**"]
 precedence = "override"
 SPDX-FileCopyrightText = "2026 Adrian Ana <adrian@adrianana.com>"
 SPDX-License-Identifier = "AGPL-3.0-or-later"
+
+# Source: National Institute of Standards and Technology, ACVP-Server commit
+# 3adf0837732eab0f801b387692b2db2166687208. GranaryFS converted selected test
+# cases to binary form on 2026-12-30.
+[[annotations]]
+path = ["crates/granary-store/tests/vectors/mldsa87/nist-*.bin"]
+precedence = "override"
+SPDX-FileCopyrightText = "None (National Institute of Standards and Technology)"
+SPDX-License-Identifier = "NIST-Software"
+
+[[annotations]]
+path = ["crates/granary-store/tests/vectors/mldsa87/wycheproof-*.bin"]
+precedence = "override"
+SPDX-FileCopyrightText = "Project Wycheproof contributors"
+SPDX-License-Identifier = "Apache-2.0"
