@@ -51,7 +51,7 @@ definition can mask a removal. Other callers and references to edited names
 alone do not change the exit status.
 
 The gates job compares the tested PR merge with its first parent, using the
-checker and its sibling from that parent. Use --summary for the GitHub job
+checker from that parent. Use --summary for the GitHub job
 summary form with a 128 KiB limit. Omit it for the full local report.
 Unchanged parser gaps do not affect the outcome. The full report lists their
 paths at the end, and the summary gives their count.
@@ -70,8 +70,8 @@ import io
 import os
 from pathlib import Path
 import re
-import runpy
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -85,15 +85,39 @@ def git_environment():
     return {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
 
 
-# The Git runner and raw diff reader that CI's change classifier uses. Two other
-# readers stay separate because sharing them would mean editing their files:
-# `tree_inputs` in ci-changes.py lists a tree only to select one check's inputs,
-# and refuses paths and file types that this report must list; `lex` in
-# check-mount-write-path.sh is inside that script's embedded Python, and drops
-# the comments that this report reads.
-CHANGES = runpy.run_path(str(Path(__file__).with_name("ci-changes.py")))
-git = CHANGES["git"]
-diff_entries = CHANGES["diff_entries"]
+GIT_ENV = {
+    "GIT_NO_REPLACE_OBJECTS": "1", "GIT_GRAFT_FILE": os.devnull,
+    "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull,
+}
+
+
+def git(*args, cwd=None, env=None, data=None):
+    """Run Git with hooks disabled and isolated defaults for the process environment."""
+    settings = dict(os.environ, **GIT_ENV)
+    if env:
+        settings.update(env)
+    result = subprocess.run(["git", "-c", "core.hooksPath=/dev/null", *args],
+                            cwd=cwd, env=settings, input=data, capture_output=True)
+    if result.returncode:
+        raise ValueError(f"git {args[0]} failed: {result.stderr.decode(errors='replace').strip()}")
+    return result
+
+
+def diff_entries(base, target, cwd=None):
+    """Read a raw Git diff with NUL-delimited paths and no rename folding."""
+    raw = git("diff", "--raw", "-z", "--no-renames", "--no-ext-diff", "--no-textconv",
+              base, target, "--", cwd=cwd).stdout
+    fields = raw.split(b"\0")
+    if fields.pop() != b"" or len(fields) % 2:
+        raise ValueError("unreadable raw diff")
+    entries = []
+    for header, path in zip(fields[::2], fields[1::2]):
+        match = re.fullmatch(rb":([0-7]{6}) ([0-7]{6}) [0-9a-f]+ [0-9a-f]+ ([A-Z][0-9]*)", header)
+        if match is None or not path:
+            raise ValueError("unreadable raw diff entry")
+        entries.append((*match.groups(), path))
+    return entries
+
 
 SHOW, STRONG = 50, 85
 SHINGLE = 8

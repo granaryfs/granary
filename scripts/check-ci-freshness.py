@@ -18,20 +18,23 @@ import sys
 import tempfile
 from time import monotonic
 from urllib.parse import urlencode
-from unittest.mock import patch
 
-# The fork guard scripts/check-fork-guard.py requires on every job on this
-# repository's runners. It is true for every event this check counts (push,
-# schedule, workflow_dispatch), so it is the one condition a worker may carry.
+# The condition required by check-fork-guard.py on private runners. It is
+# true for every event the freshness alarm counts.
 FORK_GUARD = ("github.event_name != 'pull_request'"
               " || github.event.pull_request.head.repo.full_name == github.repository")
 
 
-def _declared_workers(detector):
+# Deferred workers run on every event other than pull_request.
+FULL_WORKER_IF = "github.event_name != 'pull_request'"
+
+
+def read_worker_groups(worker_source):
+    """Read the literal quick and full worker groups without executing the verdict script."""
     try:
-        tree = ast.parse(Path(detector).read_text())
+        tree = ast.parse(Path(worker_source).read_text())
     except SyntaxError as exc:
-        raise ValueError("malformed SKIPPABLE declaration") from exc
+        raise ValueError("malformed WORKERS declaration") from exc
     declarations = []
     for statement in tree.body:
         if isinstance(statement, ast.Assign):
@@ -40,43 +43,60 @@ def _declared_workers(detector):
             targets = [statement.target]
         else:
             continue
-        if any(isinstance(node, ast.Name) and node.id == "SKIPPABLE" and isinstance(node.ctx, ast.Store)
+        if any(isinstance(node, ast.Name) and node.id == "WORKERS" and isinstance(node.ctx, ast.Store)
                for target in targets for node in ast.walk(target)):
             declarations.append(statement)
     if len(declarations) != 1:
-        raise ValueError("SKIPPABLE must have exactly one declaration")
+        raise ValueError("WORKERS must have exactly one declaration")
     declaration, = declarations
-    if not isinstance(declaration, ast.Assign) or not any(
-            isinstance(target, ast.Name) and target.id == "SKIPPABLE" for target in declaration.targets):
-        raise ValueError("malformed SKIPPABLE declaration")
+    if (not isinstance(declaration, ast.Assign)
+            or not any(isinstance(target, ast.Name) and target.id == "WORKERS" for target in declaration.targets)
+            or not isinstance(declaration.value, ast.Dict)):
+        raise ValueError("malformed WORKERS declaration")
     try:
-        names = ast.literal_eval(declaration.value)
+        groups = ast.literal_eval(declaration.value)
     except (TypeError, ValueError) as exc:
-        raise ValueError("malformed SKIPPABLE declaration") from exc
-    worker_ids(names)
-    return set(names)
+        raise ValueError("malformed WORKERS declaration") from exc
+    if (len(declaration.value.keys) != len(groups) or set(groups) != {"quick", "full"}
+            or any(not isinstance(group, tuple) for group in groups.values())):
+        raise ValueError("malformed WORKERS declaration")
+    worker_ids(groups["quick"] + groups["full"])
+    if {worker_id(name) for name in groups["quick"]} & {worker_id(name) for name in groups["full"]}:
+        raise ValueError("WORKERS cannot split a job between quick and full")
+    return groups
+
+
+def _declared_workers(worker_source):
+    """Read the complete set of check names for a full CI run."""
+    groups = read_worker_groups(worker_source)
+    return set(groups["quick"] + groups["full"])
+
+
+def worker_id(name):
+    """Return the job ID from a check name, including matrix and reusable checks."""
+    return name.split(" (", 1)[0].split(" / ", 1)[0]
 
 
 def worker_ids(names):
-    """The one check of a SKIPPABLE tuple; scripts/ci-changes.py calls it too."""
+    """Validate check names and collapse matrix partitions to their job IDs."""
     if (not isinstance(names, tuple) or not names
             or any(not isinstance(name, str) or (name != "candidate-identity / verify" and not re.fullmatch(r"[a-z][a-z0-9-]*(?: \([^()\n]+\))?", name))
                    for name in names)):
-        raise ValueError("SKIPPABLE must contain check names of the form <id> or <id> (…)")
-    ids = tuple(name.split(" (")[0].split(" / ")[0] for name in names)
+        raise ValueError("worker inventory must contain check names of the form <id> or <id> (…)")
+    ids = tuple(worker_id(name) for name in names)
     singletons = [job for job in ids if job not in {"test", "test-macos"}]
     if len(set(names)) != len(names) or len(set(singletons)) != len(singletons):
-        raise ValueError("SKIPPABLE must name distinct workers")
+        raise ValueError("worker inventory must name distinct workers")
     mac = {name for name, job in zip(names, ids) if job == "test-macos"}
     if mac != {f"test-macos ({i})" for i in (1, 2, 3)}:
-        raise ValueError("SKIPPABLE differs from the macOS partition inventory")
+        raise ValueError("worker inventory differs from the macOS partition inventory")
     linux = {name for name, job in zip(names, ids) if job == "test"}
     if linux != {f"test ({i})" for i in (1, 2)}:
-        raise ValueError("SKIPPABLE differs from the Linux partition inventory")
+        raise ValueError("worker inventory differs from the Linux partition inventory")
     return tuple(dict.fromkeys(ids))
 
 
-DETECTOR = Path(__file__).with_name("ci-changes.py")
+WORKER_SOURCE = Path(__file__).with_name("ci-job-results.py")
 LINUX_NEXTEST = (
     'run: cargo nextest run --profile ci --locked --features granary-artifact-distribution/nix-release '
     '--partition "hash:$PARTITION/2" --no-tests fail')
@@ -167,7 +187,8 @@ def run_jobs(repo, run):
     return pages(f"repos/{repo}/actions/runs/{run['id']}/attempts/{attempt}/jobs?per_page=100", "jobs")
 
 
-def inventory(workflow, workers, detector=None, public=False):
+def inventory(workflow, workers, worker_source=None, public=False):
+    """Check the workflow declares the complete full-run job and test inventory."""
     # Read only the small schema used by this workflow; unfamiliar worker or
     # matrix declarations refuse instead of assuming coverage.
     text = Path(workflow).read_text()
@@ -182,20 +203,28 @@ def inventory(workflow, workers, detector=None, public=False):
     head += "\n"
     blocks = re.split(r"(?m)^  ([a-z][a-z0-9-]*):[^\n]*\n", section)
     jobs = dict(zip(blocks[1::2], blocks[2::2]))
-    ids = {name.split(" (")[0].split(" / ")[0] for name in workers}
-    # Only self-tests inject a detector to compare with the default inventory.
-    if detector is not None and _declared_workers(detector) != workers:
-        raise ValueError("SKIPPABLE inventory differs from the default declaration")
+    ids = {worker_id(name) for name in workers}
+    # Only self-tests inject a worker source to compare with the default inventory.
+    if worker_source is not None and _declared_workers(worker_source) != workers:
+        raise ValueError("WORKERS inventory differs from the default declaration")
     needs = re.search(r"(?m)^    needs: \[([^\]]+)\]", jobs["ci-green"])
-    if (set(jobs) != ids | {"ci-green", "changes"} or needs is None
-            or {value.strip() for value in needs[1].split(",")} != ids | {"changes"}):
+    if (set(jobs) != ids | {"ci-green"} or needs is None
+            or {value.strip() for value in needs[1].split(",")} != ids):
         raise ValueError("worker inventory differs from ci.yml")
-    for name in ids | {"changes"}:
+    full_only = set()
+    if public:
+        groups = read_worker_groups(worker_source or WORKER_SOURCE)
+        full_only = {worker_id(name) for name in groups["full"]}
+    for name in ids:
         job = jobs[name]
         # A more-indented line after `if:` folds into the condition
         # (`FORK_GUARD || true`), so the guard must end its condition.
         conditions = re.findall(r"(?m)^    if:(.*)\n((?:[ \t]*(?:#.*)?\n)*)(     )?", job)
-        expected = [] if public else [(" " + FORK_GUARD, "")]
+        expected = [(" " + FORK_GUARD, "")] if not public else []
+        if name in full_only:
+            expected = [(" " + FULL_WORKER_IF, "")]
+        if public and re.search(r"(?m)^    needs[ \t]*:", job):
+            raise ValueError("public worker must run independently")
         if [(text, more) for text, _, more in conditions] != expected:
             raise ValueError("conditional worker cannot establish full coverage")
         if public:
@@ -338,12 +367,13 @@ def block(text, indent, keys):
 
 
 def full_evidence(run, jobs, now, workers):
+    """Check that the complete main CI attempt finished within the freshness window."""
     if (run["path"] != ".github/workflows/ci.yml" or run["head_branch"] != "main"
             or run["event"] not in {"push", "schedule", "workflow_dispatch"}
             or run["status"] != "completed" or run["conclusion"] not in {"success", "failure"}):
         return False
     names = [job["name"] for job in jobs]
-    if set(names) != workers | {"ci-green", "changes"} or len(names) != len(set(names)):
+    if set(names) != workers | {"ci-green"} or len(names) != len(set(names)):
         return False
     finishes = []
     for job in jobs:
@@ -387,12 +417,15 @@ def check(runs, jobs_for, now, workers):
 
 
 def self_test(workers):
+    """Check freshness, GitHub responses and the full worker inventory."""
+    from unittest.mock import patch
+
     now = datetime(2026, 1, 3, tzinfo=timezone.utc)
     run = dict(id=1, run_attempt=1, path=".github/workflows/ci.yml", head_branch="main", event="schedule",
                created_at=now.isoformat(), status="completed", conclusion="success", head_sha="a" * 40, html_url="https://example.invalid/run/1")
     jobs = [dict(name=name, status="completed", conclusion="success", head_sha=run["head_sha"],
                  completed_at=now.isoformat(), steps=[dict(status="completed", conclusion="success")])
-            for name in sorted(workers | {"ci-green", "changes"})]
+            for name in sorted(workers | {"ci-green"})]
     cases = 0
 
     def refused(label, operation, message):
@@ -436,6 +469,8 @@ def self_test(workers):
                          ("conclusion", "cancelled"), ("conclusion", "skipped"), ("status", "in_progress")]:
         case(f"wrong {field} {value}", lambda r, j, f=field, v=value: r.update({f: v}), False)
     case("partial inventory", lambda r, j: j.pop(), False)
+    case("extra successful worker", lambda r, j: j.append(dict(j[0], name="extra-worker")), False)
+    case("substituted worker", lambda r, j: j[0].update(name="other"), False)
     case("missing second macOS partition", lambda r, j: j.remove(next(job for job in j if job["name"] == "test-macos (2)")), False)
     case("missing second Linux partition", lambda r, j: j.remove(next(job for job in j if job["name"] == "test (2)")), False)
     case("duplicate worker", lambda r, j: j.append(j[0]), False)
@@ -517,10 +552,10 @@ def self_test(workers):
         inventory(fixture, workers)
         for label, replacement, message in [
                 ("new worker", text + "\n  extra-worker:\n    runs-on: linux\n", "worker inventory"),
+                ("missing worker", re.sub(r"(?ms)^  purity:.*?(?=^  [a-z][a-z0-9-]*:)", "", text), "worker inventory"),
                 ("missing need", text.replace("needs: [lint, test,", "needs: [test,"), "worker inventory"),
+                ("missing needs declaration", re.sub(r"(?m)^    needs: \[.*\]\n", "", text), "worker inventory"),
                 ("conditional worker", text.replace("  lint:\n", "  lint:\n    if: false\n"), "conditional worker"),
-                ("unguarded changes", text.replace("  changes:\n    if: " + FORK_GUARD + "\n", "  changes:\n"), "conditional worker"),
-                ("conditional changes", text.replace("  changes:\n", "  changes:\n    if: false\n"), "conditional worker"),
                 ("unguarded worker", text.replace("  lint:\n    if: " + FORK_GUARD + "\n", "  lint:\n"), "conditional worker"),
                 ("altered fork guard", text.replace("  lint:\n    if: " + FORK_GUARD, "  lint:\n    if: github.event_name != 'pull_request'"),
                  "conditional worker"),
@@ -578,80 +613,104 @@ def self_test(workers):
                  "NEXTEST_")]:
             fixture.write_text(replacement)
             refused(label, lambda: inventory(fixture, workers), message)
-        detector = root / "ci-changes.py"
+        worker_source = root / "ci-job-results.py"
         names = tuple(sorted(workers))
-        declaration = "SKIPPABLE = " + repr(names) + "\n"
-        absent = "SKIPPABLE must have exactly one declaration"
-        malformed = "SKIPPABLE must contain check names of the form <id> or <id> (…)"
-        distinct = "SKIPPABLE must name distinct workers"
-        mismatch = "SKIPPABLE inventory differs from the default declaration"
+        def declaration_for(names):
+            """Build a literal worker declaration for full-inventory controls."""
+            return f"WORKERS = {{'quick': (), 'full': {names!r}}}\n"
+
+        declaration = declaration_for(names)
+        absent = "WORKERS must have exactly one declaration"
+        malformed = "worker inventory must contain check names of the form <id> or <id> (…)"
+        distinct = "worker inventory must name distinct workers"
+        mismatch = "WORKERS inventory differs from the default declaration"
         copy_script = root / "check-ci-freshness.py"
         copy_script.write_bytes(Path(__file__).read_bytes())
-        detector.write_text(declaration + 'raise RuntimeError("detector executed")\n')
+        worker_source.write_text(declaration + 'raise RuntimeError("worker source executed")\n')
         copied = runpy.run_path(str(copy_script))
-        derived = copied["_declared_workers"](copied["DETECTOR"])
+        derived = copied["_declared_workers"](copied["WORKER_SOURCE"])
         if derived != workers:
-            raise RuntimeError(f"default SKIPPABLE derivation: got {derived!r}, expected {workers!r}")
+            raise RuntimeError(f"default WORKERS derivation: got {derived!r}, expected {workers!r}")
         cases += 1
-        print("freshness self-test: default SKIPPABLE derivation reads literal names PASS")
+        print("freshness self-test: default WORKERS derivation reads literal names PASS")
         env = os.environ.copy()
         env.pop("GITHUB_REPOSITORY", None)
         for label, source, diagnostic in [
-                ("missing file", None, f"[Errno 2] No such file or directory: {str(detector)!r}"),
+                ("missing file", None, f"[Errno 2] No such file or directory: {str(worker_source)!r}"),
                 ("missing declaration", "OTHER = ()\n", absent),
                 ("duplicate declarations", declaration * 2, absent),
-                ("annotated duplicate declaration", declaration + "SKIPPABLE: tuple = ()\n", absent),
-                ("invalid declaration syntax", "SKIPPABLE = (", "malformed SKIPPABLE declaration"),
-                ("nonliteral declaration", "SKIPPABLE = tuple()", "malformed SKIPPABLE declaration"),
-                ("malformed declaration", "SKIPPABLE = " + repr(list(names)), malformed)]:
+                ("annotated duplicate declaration", declaration + "WORKERS: tuple = ()\n", absent),
+                ("augmented duplicate declaration", declaration + "WORKERS |= {}\n", absent),
+                ("invalid declaration syntax", "WORKERS = (", "malformed WORKERS declaration"),
+                ("scalar declaration", "WORKERS = 42\n", "malformed WORKERS declaration"),
+                ("nonliteral declaration", "WORKERS = tuple()", "malformed WORKERS declaration"),
+                ("nonliteral dictionary values", "WORKERS = {'quick': tuple(), 'full': ()}\n",
+                 "malformed WORKERS declaration"),
+                ("destructured declaration", declaration.replace("WORKERS =", "WORKERS, other ="),
+                 "malformed WORKERS declaration"),
+                ("standalone annotated declaration", declaration.replace("WORKERS =", "WORKERS: dict ="),
+                 "malformed WORKERS declaration"),
+                ("duplicate quick key", declaration.replace("'quick': (),", "'quick': ('lint',), 'quick': (),"),
+                 "malformed WORKERS declaration"),
+                ("duplicate full key", declaration.replace("'full':", "'full': (), 'full':"),
+                 "malformed WORKERS declaration"),
+                ("extra key", declaration.replace("'quick': (),", "'extra': (), 'quick': (),"),
+                 "malformed WORKERS declaration"),
+                ("wrong key with same count", declaration.replace("'quick':", "'extra':"),
+                 "malformed WORKERS declaration"),
+                ("missing key", declaration.replace("'quick': (), ", ""), "malformed WORKERS declaration"),
+                ("malformed declaration", declaration_for(list(names)), "malformed WORKERS declaration")]:
             if source is None:
-                detector.unlink()
+                worker_source.unlink()
             else:
-                detector.write_text(source)
+                worker_source.write_text(source)
             for mode, args in [("normal", []), ("--self-test", ["--self-test"])]:
                 result = subprocess.run([sys.executable, str(copy_script), *args],
                                         env=env, capture_output=True, text=True)
                 got = (result.returncode, result.stdout, result.stderr)
                 expected = (1, "", f"freshness: refused — {diagnostic}\n")
                 if got != expected:
-                    raise RuntimeError(f"default detector {label} ({mode}): got {got!r}, expected {expected!r}")
+                    raise RuntimeError(f"default worker source {label} ({mode}): got {got!r}, expected {expected!r}")
                 cases += 1
-                print(f"freshness self-test: default detector {label} ({mode}) refused PASS")
+                print(f"freshness self-test: default worker source {label} ({mode}) refused PASS")
         expanded = workers | {"extra-worker"}
-        detector.write_text("SKIPPABLE = " + repr((*names, "extra-worker")) + "\n")
-        derived = copied["_declared_workers"](copied["DETECTOR"])
+        worker_source.write_text(declaration_for((*names, "extra-worker")))
+        derived = copied["_declared_workers"](copied["WORKER_SOURCE"])
         if derived != expanded:
-            raise RuntimeError(f"expanded SKIPPABLE derivation: got {sorted(derived)!r}, expected {sorted(expanded)!r}")
+            raise RuntimeError(f"expanded WORKERS derivation: got {sorted(derived)!r}, expected {sorted(expanded)!r}")
         cases += 1
-        print("freshness self-test: default SKIPPABLE derivation accepts a different worker count PASS")
-        detector.write_text(declaration)
-        inventory(".github/workflows/ci.yml", workers, detector)
+        print("freshness self-test: default WORKERS derivation accepts a different worker count PASS")
+        worker_source.write_text(declaration)
+        inventory(".github/workflows/ci.yml", workers, worker_source)
         for label, source, diagnostic in [
-                ("missing SKIPPABLE declaration", "OTHER = ()\n", absent),
-                ("duplicate SKIPPABLE declarations", declaration * 2, absent),
-                ("SKIPPABLE list type", "SKIPPABLE = " + repr(list(names)), malformed),
-                ("SKIPPABLE empty tuple", "SKIPPABLE = ()", malformed),
-                ("SKIPPABLE one short", "SKIPPABLE = " + repr(tuple(name for name in names if name != "lint")), mismatch),
-                ("SKIPPABLE one extra", "SKIPPABLE = " + repr(names + ("extra-worker",)), mismatch),
-                ("SKIPPABLE extra macOS partition", "SKIPPABLE = " + repr(names + ("test-macos (4)",)),
-                 "SKIPPABLE differs from the macOS partition inventory"),
-                ("SKIPPABLE extra Linux partition", "SKIPPABLE = " + repr(names + ("test (3)",)),
-                 "SKIPPABLE differs from the Linux partition inventory"),
-                ("SKIPPABLE duplicate names", "SKIPPABLE = " + repr((names[1],) + names[1:]), distinct),
-                ("SKIPPABLE duplicate ids", "SKIPPABLE = " + repr(names + (names[0] + " (extra)",)), distinct),
-                ("SKIPPABLE non-string name", "SKIPPABLE = " + repr((17,) + names[1:]), malformed),
-                ("SKIPPABLE name syntax", "SKIPPABLE = " + repr((names[0] + " (bad\n)",) + names[1:]), malformed),
-                ("SKIPPABLE worker id equality", "SKIPPABLE = " + repr(("different",) + names[1:]), mismatch),
-                ("SKIPPABLE check name changed with the same id", "SKIPPABLE = " + repr((names[0] + " (extra)",) + names[1:]), mismatch)]:
-            detector.write_text(source)
-            refused(label, lambda: inventory(".github/workflows/ci.yml", workers, detector), diagnostic)
+                ("split Linux matrix across groups",
+                 f"WORKERS = {{'quick': ('test (1)',), 'full': {tuple(n for n in names if n != 'test (1)')!r}}}\n",
+                 "WORKERS cannot split a job between quick and full"),
+                ("missing WORKERS declaration", "OTHER = ()\n", absent),
+                ("duplicate WORKERS declarations", declaration * 2, absent),
+                ("WORKERS list type", declaration_for(list(names)), "malformed WORKERS declaration"),
+                ("WORKERS empty tuple", declaration_for(()), malformed),
+                ("WORKERS one short", declaration_for(tuple(name for name in names if name != "lint")), mismatch),
+                ("WORKERS one extra", declaration_for(names + ("extra-worker",)), mismatch),
+                ("WORKERS extra macOS partition", declaration_for(names + ("test-macos (4)",)),
+                 "worker inventory differs from the macOS partition inventory"),
+                ("WORKERS extra Linux partition", declaration_for(names + ("test (3)",)),
+                 "worker inventory differs from the Linux partition inventory"),
+                ("WORKERS duplicate names", declaration_for((names[1],) + names[1:]), distinct),
+                ("WORKERS duplicate ids", declaration_for(names + (names[0] + " (extra)",)), distinct),
+                ("WORKERS non-string name", declaration_for((17,) + names[1:]), malformed),
+                ("WORKERS name syntax", declaration_for((names[0] + " (bad\n)",) + names[1:]), malformed),
+                ("WORKERS worker id equality", declaration_for(("different",) + names[1:]), mismatch),
+                ("WORKERS check name changed with the same id", declaration_for((names[0] + " (extra)",) + names[1:]), mismatch)]:
+            worker_source.write_text(source)
+            refused(label, lambda: inventory(".github/workflows/ci.yml", workers, worker_source), diagnostic)
         # Keep the pinned lint and test steps intact in the smaller inventory.
         shortened = workers - {"purity"}
-        detector.write_text("SKIPPABLE = " + repr(tuple(sorted(shortened))) + "\n")
+        worker_source.write_text(declaration_for(tuple(sorted(shortened))))
         fixture.write_text(re.sub(r"(?ms)^  purity:.*?(?=^  [a-z][a-z0-9-]*:)", "", text)
                            .replace(", purity, gates,", ", gates,"))
-        inventory(fixture, shortened, detector)
-        refused("ci.yml and SKIPPABLE both one short", lambda: inventory(fixture, workers, detector), mismatch)
+        inventory(fixture, shortened, worker_source)
+        refused("ci.yml and WORKERS both one short", lambda: inventory(fixture, workers, worker_source), mismatch)
     # One recent incomplete run plus arbitrarily deep historical runs must
     # produce the alarm, with no attempt-job request for history.
     old = dict(run, created_at=(cutoff(now)-timedelta(seconds=1)).isoformat())
@@ -709,13 +768,16 @@ def self_test(workers):
     workflow_contract(workflow, canary)
     cases += 1
     print("freshness self-test: independent full runs and hosted alarm PASS")
-    if cases != 101:
+    if cases != 124:
         raise RuntimeError(f"wrong case count {cases}")
     inventory(".github/workflows/ci.yml", workers)
     print(f"freshness self-test: {cases}/{cases} controls passed; worker inventory matches")
 
 
 def public_self_test(workers):
+    """Replay private freshness controls and check the hosted public workflow."""
+    from unittest.mock import patch
+
     # Replay every private/API/age/attempt control against its original guarded
     # schema in a disposable tree. The public schema has its own paired controls.
     previous = Path.cwd()
@@ -728,6 +790,7 @@ def public_self_test(workers):
         # Guard only the jobs: workflow keys such as `on:` children and the
         # workflow env carry no fork guard.
         head, jobs_header, section = text.partition("\njobs:\n")
+        section = section.replace("    if: " + FULL_WORKER_IF + "\n", "")
         private = head + jobs_header + re.sub(
             r"(?m)^  (?!ci-green:)([a-z][a-z0-9-]*):[^\n]*\n",
             lambda match: match[0] + "    if: " + FORK_GUARD + "\n", section)
@@ -776,6 +839,12 @@ def public_self_test(workers):
         print("public freshness self-test: process condition follows the process checker PASS")
         for label, altered, diagnostic in (
                 ("conditional worker", text.replace("  lint:\n", "  lint:\n    if: false\n"), "conditional worker"),
+                ("worker can skip in queue", text.replace(FULL_WORKER_IF, FULL_WORKER_IF + " && github.event_name != 'merge_group'", 1),
+                 "conditional worker"),
+                ("deferred worker depends on lint", text.replace("  test:\n", "  test:\n    needs: lint\n", 1),
+                 "public worker must run independently"),
+                ("quick worker depends on another job", text.replace("  lint:\n", "  lint:\n    needs: gates\n", 1),
+                 "public worker must run independently"),
                 ("private runner", text.replace("    runs-on: ubuntu-24.04", "    runs-on: [self-hosted, linux]", 1), "runner differs"),
                 ("wrong Mac image", text.replace("    runs-on: macos-26", "    runs-on: macos-15"), "runner differs"),
                 ("missing partition", text.replace("partition: [1, 2, 3]", "partition: [1, 3]"), "matrix inventory"),
@@ -898,12 +967,13 @@ def public_self_test(workers):
 
 
 def main():
+    """Run the freshness alarm or its offline controls."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--public", action="store_true", help="require the hosted public worker schema")
     args = parser.parse_args()
     try:
-        workers = _declared_workers(DETECTOR)
+        workers = _declared_workers(WORKER_SOURCE)
         if args.self_test:
             if args.public:
                 public_self_test(workers)

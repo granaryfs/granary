@@ -5,8 +5,7 @@
 //! never product logic. The probes deliberately panic on invariant
 //! violations — they are the shared body of the fuzz targets
 //! (`fuzz/fuzz_targets/`) and the stable corpus-replay tests
-//! (`tests/fuzz_corpus_replay.rs`), per the nightly-free PR-CI
-//! design.
+//! (`tests/fuzz_corpus_replay.rs`) in full CI.
 
 use std::future::Future;
 

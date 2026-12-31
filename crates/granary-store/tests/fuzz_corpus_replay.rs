@@ -6,10 +6,9 @@
 // tests/frame_golden.rs carries this line.
 #![cfg(feature = "codec")]
 
-//! Stable-toolchain replay of the committed ingest fuzz corpus — the
-//! granary-STORE twin of `granary-core/tests/fuzz_corpus_replay.rs`. PR
-//! CI runs no nightly; the scheduled `fuzz` lane does the open-ended
-//! fuzzing. Same probe body as the libFuzzer target.
+//! Full CI replays the committed ingest fuzz corpus on the stable toolchain,
+//! like `granary-core/tests/fuzz_corpus_replay.rs`. The scheduled `fuzz` lane
+//! does open-ended fuzzing with the same probe body under libFuzzer.
 //!
 //! Fails CLOSED: the registry below must stay in 4-way set equality with
 //! `fuzz/fuzz_targets/*.rs`, the fuzz `Cargo.toml` `[[bin]]` list, the

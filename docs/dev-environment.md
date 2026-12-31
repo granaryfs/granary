@@ -265,7 +265,7 @@ your user ID.
 PODMAN_USERNS=keep-id scripts/authority-venue.sh --publish-restart
 ```
 
-CI's required `publish-restart` job runs the script directly and refuses
+The `publish-restart` job in full CI runs the script directly and refuses
 unsupported or unreadable storage.
 The venue check inspects the resolved fixture directory: `TMPDIR` when set,
 otherwise `/tmp`, and records that directory in its evidence.

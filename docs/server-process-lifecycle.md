@@ -38,7 +38,7 @@ fixtures) are not invoked by CI and do not provide CI process containment.
 ## Final job check
 
 The `test`, `test-macos`, `breakage`, `crash-points`, `publish-restart` and
-`fuse` jobs in `ci.yml` record a process baseline immediately after the workspace
+`fuse` jobs in full CI record a process baseline immediately after the workspace
 permission guard. Their final `check-server-processes.py check` step uses
 `always()` and requires a successful `server-process-baseline` outcome. A failed
 or skipped baseline skips that finalizer. The weekly macOS test job uses

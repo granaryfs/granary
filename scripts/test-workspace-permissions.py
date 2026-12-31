@@ -136,12 +136,11 @@ sudo() {
 class WorkspacePermissions(unittest.TestCase):
     @staticmethod
     def ci_steps(text):
-        """Each worker's steps, read and checked with the shared workflow reader."""
+        """Read and check steps for every job in the caller workflow."""
         lines = FORK_GUARD["uncommented"](text)
         jobs = FORK_GUARD["jobs"](lines, WORKFLOW.name)
-        workers = runpy.run_path(str(SCRIPTS / "ci-changes.py"))["worker_ids"]()
         found = []
-        for job in (*workers, "ci-green"):
+        for job in jobs:
             if job != "candidate-identity":
                 parsed = FORK_GUARD["workflow_job"](jobs[job])
                 steps = FORK_GUARD["job_steps"](parsed, f"workspace test steps must be a list of mappings: {job}")
@@ -186,9 +185,6 @@ class WorkspacePermissions(unittest.TestCase):
         self.assert_ci_guards_run_immediately_after_checkout(WORKFLOW.read_text())
 
     def test_ci_requires_a_guard_on_new_workers(self):
-        detector = runpy.run_path(str(SCRIPTS / "ci-changes.py"))
-        names = (*detector["SKIPPABLE"], "fixture-worker")
-        workers = detector["worker_ids"](names)
         workflow = WORKFLOW.read_text() + """\
   fixture-worker:
     runs-on: ubuntu-24.04
@@ -196,29 +192,22 @@ class WorkspacePermissions(unittest.TestCase):
       - uses: actions/checkout@fixture
       - run: echo unguarded
 """
-        with patch.object(runpy, "run_path", return_value={"worker_ids": lambda: workers}):
-            with self.assertRaisesRegex(AssertionError, f"fixture-worker: expected {GUARD_NAME}"):
-                self.assert_ci_guards_run_immediately_after_checkout(workflow)
+        with self.assertRaisesRegex(AssertionError, f"fixture-worker: expected {GUARD_NAME}"):
+            self.assert_ci_guards_run_immediately_after_checkout(workflow)
 
     def test_ci_rejects_skipped_or_softened_workspace_guards(self):
         workflow = WORKFLOW.read_text()
-        detector = runpy.run_path(str(SCRIPTS / "ci-changes.py"))
-        names = detector["SKIPPABLE"]
-        for first in ("lint", "test ("):
-            order = tuple(sorted(names, key=lambda name: not name.startswith(first)))
-            workers = detector["worker_ids"](order)
-            with patch.object(runpy, "run_path", return_value={"worker_ids": lambda: workers}):
-                for job in ("lint", "fuse"):
-                    for field, error, diagnostic in (
-                            ("if: ${{ false }}", AssertionError, f"{job}: workspace guard must run and fail closed"),
-                            ("continue-on-error: true", AssertionError,
-                             f"{job}: workspace guard must run and fail closed"),
-                            ("If: false", ValueError, "step keys must be lowercase: If")):
-                        with self.subTest(first_worker=workers[0], job=job, field=field):
-                            modified = self.edit_named_step(workflow, job, GUARD_NAME,
-                                                            lambda line: f"{line}        {field}\n")
-                            with self.assertRaisesRegex(error, diagnostic):
-                                self.assert_ci_guards_run_immediately_after_checkout(modified)
+        for job in ("lint", "fuse"):
+            for field, error, diagnostic in (
+                    ("if: ${{ false }}", AssertionError, f"{job}: workspace guard must run and fail closed"),
+                    ("continue-on-error: true", AssertionError,
+                     f"{job}: workspace guard must run and fail closed"),
+                    ("If: false", ValueError, "step keys must be lowercase: If")):
+                with self.subTest(job=job, field=field):
+                    modified = self.edit_named_step(workflow, job, GUARD_NAME,
+                                                    lambda line: f"{line}        {field}\n")
+                    with self.assertRaisesRegex(error, diagnostic):
+                        self.assert_ci_guards_run_immediately_after_checkout(modified)
 
     def test_ci_steps_refuse_malformed_step_lists(self):
         workflow = WORKFLOW.read_text()
@@ -626,7 +615,7 @@ class WorkspacePermissions(unittest.TestCase):
         """
         process = runpy.run_path(str(SCRIPTS / "check-server-processes.py"))
         freshness = runpy.run_path(str(SCRIPTS / "check-ci-freshness.py"))
-        workers = freshness["_declared_workers"](freshness["DETECTOR"])
+        workers = freshness["_declared_workers"](freshness["WORKER_SOURCE"])
         with TemporaryDirectory() as directory:
             fixture = Path(directory) / WORKFLOW.name
             for label, modified, diagnostic in variants:

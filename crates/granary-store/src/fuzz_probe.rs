@@ -6,11 +6,10 @@
 //! obligation applied to [`crate::verify`].
 //!
 //! **ONE body, two callers.** `fuzz/fuzz_targets/bin_ingest.rs` (nightly,
-//! libFuzzer, weekly) and `tests/fuzz_corpus_replay.rs` (stable, every
-//! PR) both call [`bin_ingest_probe`] and nothing else, so the corpus a
-//! crash produces replays through the identical code — the
-//! `granary_core::testkit` precedent, and the reason PR CI needs no
-//! nightly.
+//! libFuzzer, weekly) and `tests/fuzz_corpus_replay.rs` (stable, full
+//! CI) both use [`bin_ingest_probe`] for ingest. A corpus input follows
+//! the same ingest code in either caller, and replay uses the stable
+//! toolchain.
 //!
 //! **The probe drives the WHOLE pipeline**, not a slice of it:
 //! `decode_bin` → the up-front declared-sum pass → per-frame

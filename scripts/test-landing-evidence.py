@@ -18,6 +18,8 @@ from zipfile import ZipFile
 
 CHECK = Path(__file__).with_name("check-landing-evidence.py").resolve()
 MESSAGE_CHECK = CHECK.with_name("check-pr-message.py")
+FRESHNESS = runpy.run_path(str(CHECK.with_name("check-ci-freshness.py")))
+WORKERS = FRESHNESS["_declared_workers"](FRESHNESS["WORKER_SOURCE"])
 GFM_CONTAINER_SUMMARIES = runpy.run_path(str(CHECK.with_name("message-test-support.py")))["gfm_container_summaries"]
 REPO = "example/granary"
 REPO_ID = 523043277
@@ -135,6 +137,7 @@ class LandingEvidenceTests(unittest.TestCase):
         return self.git(*args, data=f"{message}\n".encode())
 
     def fixture(self):
+        """Provide a full successful attempt and its two authenticated check runs."""
         # The fork's empty association list and the reusable-workflow reference
         # follow github.com/astral-sh/ruff/actions/runs/45741664832/attempts/1.
         run = {
@@ -167,7 +170,11 @@ class LandingEvidenceTests(unittest.TestCase):
             responses[check_endpoint] = [{"id": job_id, "name": name, "head_sha": self.head,
                                           "status": "completed", "conclusion": "success",
                                           "check_suite": {"id": SUITE}, "app": {"id": APP, "slug": "github-actions"}}]
-        responses[JOBS_ENDPOINT] = [[{"total_count": 2, "jobs": jobs}]]
+        other_jobs = WORKERS - {"candidate-identity / verify"}
+        for job_id, name in enumerate(sorted(other_jobs), start=IDENTITY_JOB + 1):
+            jobs.append(dict(jobs[0], id=job_id, name=name,
+                             check_run_url=f"https://api.github.com/{check_run_endpoint(job_id)}"))
+        responses[JOBS_ENDPOINT] = [[{"total_count": len(jobs), "jobs": jobs}]]
         return responses
 
     def check(self, responses=None, *, error=None, gate_paths=(GATE,), checker=CHECK):
@@ -194,8 +201,11 @@ class LandingEvidenceTests(unittest.TestCase):
         self.assertNotIn("Traceback", result.stderr)
 
     def check_message_checker_refusal(self, reason="could not load check-pr-message.py"):
+        """Test a copied preflight with the real CI inventory readers alongside it."""
         checker = self.directory / CHECK.name
         checker.write_bytes(CHECK.read_bytes())
+        for filename in ("check-ci-freshness.py", "ci-job-results.py"):
+            (self.directory / filename).write_bytes(CHECK.with_name(filename).read_bytes())
         self.check(checker=checker, error=f"refused: {reason}")
 
     def test_missing_message_checker_is_a_refusal(self):
@@ -206,6 +216,20 @@ class LandingEvidenceTests(unittest.TestCase):
         checker.mkdir()
         (checker / "__main__.py").write_bytes(MESSAGE_CHECK.read_bytes())
         self.check_message_checker_refusal()
+
+    def test_loader_refuses_nonfiles_before_reading(self):
+        """Check the file type before a read that could block on a special file."""
+        load_checker = runpy.run_path(str(CHECK))["load_checker"]
+        with patch.object(Path, "is_file", return_value=False), patch.object(Path, "read_bytes") as read:
+            with self.assertRaisesRegex(ValueError, "could not load check-pr-message.py"):
+                load_checker("check-pr-message.py", "check_pr_message")
+        read.assert_not_called()
+
+    def test_loader_refuses_missing_exports(self):
+        """Require all requested definitions before returning a loaded checker."""
+        load_checker = runpy.run_path(str(CHECK))["load_checker"]
+        with self.assertRaisesRegex(ValueError, "could not load check-ci-freshness.py"):
+            load_checker("check-ci-freshness.py", "read_worker_groups", "missing")
 
     def test_message_checker_zip_entry_point_is_a_refusal(self):
         with ZipFile(self.directory / MESSAGE_CHECK.name, "w") as checker:
@@ -231,6 +255,16 @@ class LandingEvidenceTests(unittest.TestCase):
         checker = self.directory / "check-pr-message.py"
         checker.write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
         self.check_message_checker_refusal()
+
+    def test_freshness_checker_cannot_exit_successfully_during_load(self):
+        """Refuse a broken sibling before reading any remote evidence."""
+        checker = self.directory / CHECK.name
+        checker.write_bytes(CHECK.read_bytes())
+        (self.directory / MESSAGE_CHECK.name).write_bytes(MESSAGE_CHECK.read_bytes())
+        sibling = self.directory / "check-ci-freshness.py"
+        sibling.write_text("raise SystemExit(0)\n", encoding="utf-8")
+        self.check(checker=checker, error=f"refused: could not load {sibling.name}")
+        self.assertFalse((self.directory / ".git" / "gh-calls").exists())
 
     def test_message_checker_cannot_exit_successfully_during_validation(self):
         sibling = self.directory / MESSAGE_CHECK.name
@@ -356,13 +390,13 @@ class LandingEvidenceTests(unittest.TestCase):
             with self.subTest(mutation=mutation):
                 responses = self.fixture()
                 page = responses[JOBS_ENDPOINT][0][0]
-                summary, identity = page["jobs"]
+                summary, identity = page["jobs"][:2]
                 if mutation == "missing":
                     identity["name"] = "wrong job"
                 elif mutation == "duplicate":
                     identity["name"] = "ci-green"
                 elif mutation == "duplicate-id":
-                    identity["id"] = summary["id"]
+                    page["jobs"][3]["id"] = page["jobs"][2]["id"]
                 elif mutation == "truncated":
                     page["total_count"] += 1
                 elif mutation == "skipped-summary":
@@ -377,15 +411,57 @@ class LandingEvidenceTests(unittest.TestCase):
                     summary["head_sha"] = OTHER_HEAD
                 else:
                     summary["check_run_url"] = "https://example.invalid/check-runs/1"
-                self.check(responses, error="job")
+                self.check(responses, error="duplicate attempt job in the inventory" if mutation == "duplicate-id" else "job")
 
     def test_jobs_must_be_checked_across_pages(self):
+        """Count job identities across every page before trusting the attempt."""
         responses = self.fixture()
-        summary, identity = responses[JOBS_ENDPOINT][0][0]["jobs"]
-        responses[JOBS_ENDPOINT][0] = [{"total_count": 2, "jobs": [summary]}, {"total_count": 2, "jobs": [identity]}]
+        jobs = responses[JOBS_ENDPOINT][0][0]["jobs"]
+        responses[JOBS_ENDPOINT][0] = [{"total_count": len(jobs), "jobs": page} for page in (jobs[:1], jobs[1:])]
         self.assertEqual(self.check(responses)["jobs"], {"ci-green": SUMMARY_JOB, "candidate-identity / verify": IDENTITY_JOB})
-        responses[JOBS_ENDPOINT][0][1]["total_count"] = 3
+        responses[JOBS_ENDPOINT][0][1]["total_count"] += 1
         self.check(responses, error="incomplete attempt job inventory")
+
+    def test_duplicate_nonrequired_job_name_is_refused(self):
+        """A duplicate worker name refuses even with a complete set of names."""
+        responses = self.fixture()
+        page = responses[JOBS_ENDPOINT][0][0]
+        worker, = (job for job in page["jobs"] if job["name"] == "lint")
+        page["jobs"].append(dict(worker, id=worker["id"] + 1000))
+        page["total_count"] += 1
+        self.check(responses, error="duplicate attempt job name")
+
+    def test_quick_pr_cannot_authorize_checked_squash(self):
+        """A green summary does not prove that the full workers succeeded."""
+        responses = self.fixture()
+        page = responses[JOBS_ENDPOINT][0][0]
+        worker, = (job for job in page["jobs"] if job["name"] == "test (1)")
+        worker["conclusion"] = "skipped"
+        self.check(responses, error="full CI job test (1) must succeed")
+        page["jobs"].remove(worker)
+        page["total_count"] -= 1
+        self.check(responses, error="full CI job inventory differs")
+
+    def test_extra_successful_worker_is_refused(self):
+        """Refuse a complete inventory that also contains an undeclared worker."""
+        responses = self.fixture()
+        page = responses[JOBS_ENDPOINT][0][0]
+        worker, = (job for job in page["jobs"] if job["name"] == "test (1)")
+        job_id = worker["id"] + 1000
+        page["jobs"].append(dict(worker, id=job_id, name="extra-worker",
+                                 check_run_url=f"https://api.github.com/{check_run_endpoint(job_id)}"))
+        page["total_count"] += 1
+        self.check(responses, error="full CI job inventory differs")
+
+    def test_full_ci_requires_completed_workers_and_exact_names(self):
+        """Refuse inconsistent worker evidence even with the right number of jobs."""
+        for fields, diagnostic in (({"status": "in_progress"}, "full CI job test (1) must succeed"),
+                                   ({"name": "substitute"}, "full CI job inventory differs")):
+            with self.subTest(fields=fields):
+                responses = self.fixture()
+                worker, = (job for job in responses[JOBS_ENDPOINT][0][0]["jobs"] if job["name"] == "test (1)")
+                worker.update(fields)
+                self.check(responses, error=diagnostic)
 
     def test_check_run_authenticates_app_suite_job_and_outcome(self):
         controls = [("app", {"id": APP + 1, "slug": "github-actions"}), ("app", {"id": APP, "slug": "impostor"}),
@@ -430,14 +506,20 @@ class LandingEvidenceTests(unittest.TestCase):
         self.check(responses, error="workflow run")
 
     def test_job_identity_cannot_change_between_reads(self):
-        responses = self.fixture()
-        new_id = SUMMARY_JOB + 1
-        new_path = check_run_endpoint(new_id)
-        after = copy.deepcopy(responses[JOBS_ENDPOINT][0])
-        after[0]["jobs"][0].update(id=new_id, check_run_url=f"https://api.github.com/{new_path}")
-        responses[JOBS_ENDPOINT].append(after)
-        responses[new_path] = [dict(responses[check_run_endpoint(SUMMARY_JOB)][0], id=new_id)]
-        self.check(responses, error="identity changed during preflight")
+        """Refuse a changed ID even when both reads describe successful jobs."""
+        for name in sorted(WORKERS | {"ci-green"}):
+            with self.subTest(name=name):
+                responses = self.fixture()
+                after = copy.deepcopy(responses[JOBS_ENDPOINT][0])
+                job, = (row for row in after[0]["jobs"] if row["name"] == name)
+                old_path = check_run_endpoint(job["id"])
+                new_id = job["id"] + 1000
+                new_path = check_run_endpoint(new_id)
+                job.update(id=new_id, check_run_url=f"https://api.github.com/{new_path}")
+                responses[JOBS_ENDPOINT].append(after)
+                if old_path in responses:
+                    responses[new_path] = [dict(responses[old_path][0], id=new_id)]
+                self.check(responses, error="identity changed during preflight")
 
     def test_candidate_merge_must_have_exact_ordered_parents(self):
         self.merge = self.commit(self.tree(contributed=True), "reversed merge", self.head, self.base)

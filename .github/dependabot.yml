@@ -41,9 +41,7 @@ updates:
   # MEASURED the first time these three entries went live: they opened SEVEN
   # PRs at once, and four of them duplicated a root PR already open (hyper, h2,
   # fastcdc, blake3) because granary-client/fuzz pulls the client's whole
-  # production graph. Every PR triggers the full ci.yml matrix on a
-  # FOUR-RUNNER self-hosted fleet, and that flood starved the push run that
-  # introduced it — five of its twelve jobs sat queued behind them.
+  # production graph. The duplication delays review and adds merge queue work.
   #
   # The duplication is permanent, not a one-time catch-up: every future root
   # bump has a fuzz twin. So one grouped PR per workspace per week.

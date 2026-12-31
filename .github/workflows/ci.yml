@@ -29,29 +29,6 @@ env:
 # The pr-metadata and scheduled metadata canary jobs use pull-requests: read.
 # Main-only label sync uses issues: write.
 jobs:
-  changes:
-    runs-on: ubuntu-24.04
-    # Usually under a minute, but one good run took 4 (December 2026).
-    timeout-minutes: 10
-    permissions: { contents: read }
-    outputs:
-      mode: ${{ steps.mode.outputs.mode }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { persist-credentials: false, fetch-depth: 0 }
-      - name: classifier and aggregate refusal controls
-        run: python3 -I scripts/ci-changes.py --self-test
-      - name: classify the merge
-        id: mode
-        env:
-          EVENT: ${{ github.event_name }}
-          HEAD: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
-          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
-        run: |
-          set -euo pipefail
-          mode=$(python3 -I scripts/ci-changes.py ci-mode --event "$EVENT" --head "$HEAD" --base "$BASE")
-          printf 'ci-changes mode=%s\n' "$mode"
-          printf 'mode=%s\n' "$mode" >> "$GITHUB_OUTPUT"
   lint:
     runs-on: ubuntu-24.04
     # Step caps bound hangs (15 min or less for clippy, doc and fmt).
@@ -225,7 +202,7 @@ jobs:
           [[ $RUSTUP_TOOLCHAIN =~ ^1\.[0-9]+\.0$ ]] || { echo "invalid MSRV toolchain: '$RUSTUP_TOOLCHAIN'" >&2; exit 1; }
           cargo check --workspace --locked --features granary-artifact-distribution/nix-release
       # An aarch64 musl leg needs its own job on ubuntu-24.04-arm (GitHub's fleet).
-      # Add that job to ci-green's needs and to SKIPPABLE (scripts/ci-changes.py)
+      # Add that job to ci-green's needs and to WORKERS (scripts/ci-job-results.py)
       - run: sudo apt-get update && sudo apt-get install -y musl-tools
         if: ${{ !cancelled() && steps.workspace-guard.outcome == 'success' }}
         timeout-minutes: 25
@@ -268,6 +245,7 @@ jobs:
   # also runs the xtask contract and metrics rows; leg 2 the licence gate
   # and doctests.
   test:
+    if: github.event_name != 'pull_request'
     strategy:
       fail-fast: false
       matrix:
@@ -365,6 +343,7 @@ jobs:
         if: ${{ always() && steps.server-process-baseline.outcome == 'success' }}
         run: python3 -I scripts/check-server-processes.py check --cleanup --state "$RUNNER_TEMP/server-processes.json"
   test-macos:
+    if: github.event_name != 'pull_request'
     strategy:
       fail-fast: false
       matrix:
@@ -437,6 +416,7 @@ jobs:
         if: always()
         run: df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
   purity:
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     # 15.6 min on main (2026-11-28), 14.8 of them check-mount-write-path's
     # self-test (172 cases), which now runs as four parallel shards. The
@@ -489,7 +469,7 @@ jobs:
       # is what the sink exists to prevent), and the per-request span and
       # `served` counter must exist in PRODUCTION code rather than only
       # in comments about it. Reads `crates/granary-server/src` alone,
-      # and runs unconditionally on PR, main and nightly CI. The script exits 2
+      # and runs in full CI. The script exits 2
       # ("THE GATE IS BLIND") rather than 0 when what it greps for is absent.
       # A local battery that runs these gates in sequence under `set -e`
       # stops at the first red lane, so after an earlier failure this gate
@@ -566,7 +546,7 @@ jobs:
           operation = "Git"
           reason = None
           diagnostic = b""
-          # Isolate Git before selecting the parent that supplies both scripts.
+          # Isolate Git before selecting the parent that supplies the checker.
           env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
           env.update(GIT_NO_REPLACE_OBJECTS="1", GIT_GRAFT_FILE=os.devnull,
                      GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull)
@@ -582,14 +562,16 @@ jobs:
                   raise ValueError("second parent does not match the pull request head")
               base, merge = parents[0], checkout
 
-              # Execute the checker and its sibling from the same trusted tree.
+              # Run the checker from the trusted first parent. Older
+              # checkers also read ci-changes.py from that same tree.
               with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as scratch:
                   for name in ("check-consistency.py", "ci-changes.py"):
                       blob = subprocess.run(["git", "cat-file", "blob", f"{base}:scripts/{name}"],
                                             env=env, capture_output=True, timeout=5)
-                      if blob.returncode:
+                      if not blob.returncode:
+                          (Path(scratch) / name).write_bytes(blob.stdout)
+                      elif name == "check-consistency.py":
                           raise ValueError(f"first parent cannot supply scripts/{name}")
-                      (Path(scratch) / name).write_bytes(blob.stdout)
                   with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
                       operation = "checker"
                       result = subprocess.run([sys.executable, "-I", str(Path(scratch) / "check-consistency.py"),
@@ -661,8 +643,7 @@ jobs:
       # cargo installs below and fails fast on wire drift no test in the
       # crate can see.
       #
-      # Check protocol constants on every PR, main push and nightly run,
-      # including document-only changes.
+      # This gate also runs in quick CI.
       - run: python3 -I scripts/check-protocol-constants.py
       # Check hosted runners and permissions, including the byte-pinned
       # main-only label sync job's issues: write scope.
@@ -689,6 +670,7 @@ jobs:
       # The freshness checker's own controls run on every PR. Its scheduled
       # alarm is advisory and runs hours late.
       - run: python3 -I scripts/check-ci-freshness.py --public --self-test
+      - run: python3 -I scripts/ci-job-results.py --self-test
       - run: python3 -I "$GITHUB_WORKSPACE/scripts/test-workspace-permissions.py"
       - run: python3 -I "$GITHUB_WORKSPACE/scripts/test-granary-demo.py"
       - run: python3 -I "$GITHUB_WORKSPACE/scripts/test-m10-venue.py"
@@ -792,6 +774,7 @@ jobs:
       - run: cargo-shear
       - uses: fsfe/reuse-action@676e2d560c9a403aa252096d99fcab3e1132b0f5 # v6.0.0
   breakage:
+    if: github.event_name != 'pull_request'
     # The three `conformance-breakage` gates:
     # the feature-on workspace clippy, the
     # feature-on workspace suite (UNFILTERED, with a count guard on the
@@ -906,6 +889,7 @@ jobs:
         if: ${{ always() && steps.server-process-baseline.outcome == 'success' }}
         run: python3 -I scripts/check-server-processes.py check --cleanup --state "$RUNNER_TEMP/server-processes.json"
   publish-restart:
+    if: github.event_name != 'pull_request'
     # The executable is built separately; server dev edges never arm the client.
     runs-on: ubuntu-24.04
     timeout-minutes: 50
@@ -976,6 +960,7 @@ jobs:
         if: ${{ always() && steps.server-process-baseline.outcome == 'success' }}
         run: python3 -I scripts/check-server-processes.py check --cleanup --state "$RUNNER_TEMP/server-processes.json"
   overlay-faults:
+    if: github.event_name != 'pull_request'
     # The overlay lane's client part: client lints, armed matrices, Linux
     # discard rows and the client suite. overlay-faults-server runs the rest
     # in parallel; scripts/check-overlay-faults.sh with no argument runs both.
@@ -1018,6 +1003,7 @@ jobs:
           # granary-client test build was killed above two jobs.
           GRANARY_OVERLAY_JOBS: '2'
   overlay-faults-server:
+    if: github.event_name != 'pull_request'
     # The overlay lane's server part: server and simulator lints and suites,
     # normal artifact exclusion and the feature-on release wall. The
     # simulator's three largest engine rows run serially (about 5 min).
@@ -1059,6 +1045,7 @@ jobs:
           # granary-client test build was killed above two jobs.
           GRANARY_OVERLAY_JOBS: '2'
   crash-points:
+    if: github.event_name != 'pull_request'
     # The three `crash-points` gates, in the `breakage` job's form: the
     # feature-on clippy of granary-server, its feature-on suite (with a
     # count guard on the crash-named set, which includes the SIGKILL crash
@@ -1158,6 +1145,7 @@ jobs:
         if: ${{ always() && steps.server-process-baseline.outcome == 'success' }}
         run: python3 -I scripts/check-server-processes.py check --cleanup --state "$RUNNER_TEMP/server-processes.json"
   fuse:
+    if: github.event_name != 'pull_request'
     # Run the mounted suites as root on a disposable Linux VM. Keep every
     # root-owned artifact under the per-run tmpfs and every long-lived process
     # in its transient systemd unit. The reap and final checks still prove
@@ -2060,8 +2048,8 @@ jobs:
   candidate-identity: # zizmor: ignore[self-repository] same-commit workflow, pending actionlint support for $/
     permissions: {}
     uses: ./.github/workflows/public-ci-candidate.yml
-  ci-green:                       # Required fan-in: failures and skipped workers refuse.
-    needs: [lint, test, test-macos, candidate-identity, purity, gates, breakage, crash-points, publish-restart, overlay-faults, overlay-faults-server, fuse, changes]
+  ci-green:                       # Required on pull requests and merge groups.
+    needs: [lint, test, test-macos, candidate-identity, purity, gates, breakage, crash-points, publish-restart, overlay-faults, overlay-faults-server, fuse]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -2085,28 +2073,10 @@ jobs:
             dir=${dir%/*}
             dir=${dir:-/}
           done
-      - name: needs list is complete
-        # a job added later but missing from needs would be invisible to the
-        # gate below — assert needs == all job ids minus ci-green
-        run: |
-          python3 -I - <<'EOF'
-          import yaml
-          wf = yaml.safe_load(open(".github/workflows/ci.yml"))
-          jobs = set(wf["jobs"]) - {"ci-green"}
-          needs = set(wf["jobs"]["ci-green"]["needs"])
-          assert needs == jobs, f"ci-green needs {sorted(needs)} != workflow jobs {sorted(jobs)}"
-          print(f"needs list complete: {sorted(needs)}")
-          EOF
+      - name: check CI workflow
+        run: python3 -I scripts/check-fork-guard.py --public
       - name: upstream results succeeded
         env:
+          EVENT: ${{ github.event_name }}
           NEEDS_JSON: ${{ toJSON(needs) }}
-        run: |
-          python3 -I - <<'EOF'
-          import json, os, runpy
-          needs = json.loads(os.environ["NEEDS_JSON"])
-          expected = set(runpy.run_path("scripts/ci-changes.py")["worker_ids"]()) | {"changes"}
-          if not isinstance(needs, dict) or set(needs) != expected:
-              raise SystemExit("upstream job inventory differs")
-          if any(not isinstance(job, dict) or job.get("result") != "success" for job in needs.values()):
-              raise SystemExit("all upstream jobs must succeed")
-          EOF
+        run: python3 -I scripts/ci-job-results.py aggregate

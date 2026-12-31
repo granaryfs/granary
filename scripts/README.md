@@ -13,6 +13,11 @@ A filename in a COMMENT is not an invocation; read the call sites.
 **[`.github/workflows/ci.yml`](../.github/workflows/ci.yml) is the list that runs**, and every gate in it is
 a script here, so any of them can be run by hand.
 
+On a pull request, quick CI runs `candidate-identity`,
+`lint`, `gates`, and `ci-green`. Merge groups, pushes to `main`, scheduled runs,
+and manual runs enable all CI jobs. See [the contributor guide](../CONTRIBUTING.md#open-a-pull-request)
+for local checks and manual full runs.
+
 | gate | what it refuses |
 |---|---|
 | [`check-core-purity.sh`](check-core-purity.sh) | I/O, tokio, clocks or proc-macros reaching `granary-core` |
@@ -116,10 +121,11 @@ Git objects using a temporary index. The default base is the merge base of
 last commit. `./scripts/check-local.sh` also prints the report after Cargo
 returns and preserves Cargo’s exit status.
 
-The `gates` job publishes advice on every pull request after checkout and the
-workspace permission check. It verifies the checked-out merge and its PR head
-parent, then compares the first parent with that merge. Both executed Python
-files come from the first parent. The publishing step comes from the proposed
+On a pull request, the `gates` job publishes advice after a successful checkout
+and workspace permission check. It verifies the checked-out merge and its PR head
+parent, then compares the first parent with that merge. The checker comes
+from the first parent. Older checkers also read `ci-changes.py` from that parent.
+The publishing step comes from the proposed
 workflow, so a pull request can change how the advice is published. The log
 and summary show the selected commits, the elapsed time, and whether the
 report completed. If an older first-parent checker lacks summary support,

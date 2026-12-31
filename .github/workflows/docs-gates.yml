@@ -29,9 +29,8 @@ jobs:
       # >>> THE ADR INDEX GENERATOR AND THE SCOPE-COMPLEMENT GATE RUN
       # IN A NON-SHIPPING CI WORKFLOW. <<< Both have a subject that
       # does not ship — the ADR corpus and the publication partition — so
-      # neither can be invoked from a workflow that DOES ship. The non-shipping
-      # CI workflow carries an unfiltered trigger, so it also runs on every
-      # commit that the path filters here or in `ci.yml` skip.
+      # neither can be invoked from a workflow that DOES ship. The main CI
+      # workflow runs without a path filter on pull requests and pushes to main.
       #
       # The citation gate reads `docs/adr/` AND `scripts/`, which is why
       # `scripts/**` joins this workflow's paths: a shell edit that moves a

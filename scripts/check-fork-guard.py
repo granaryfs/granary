@@ -58,6 +58,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+from runpy import run_path
 import sys
 
 GUARD = ("github.event_name != 'pull_request'"
@@ -66,6 +67,12 @@ FORK = ("github.event_name == 'pull_request'"
         " && github.event.pull_request.head.repo.full_name != github.repository")
 HOSTED = re.compile(r"(ubuntu|macos|windows)-[0-9a-z.-]+")
 TRIGGERS = {"push", "pull_request", "schedule", "workflow_dispatch"}
+# check_merge_group_trigger covers merge_group; workflow_dispatch may gain inputs.
+CI_TRIGGERS = {
+    "push": {"branches": ["main"]},
+    "pull_request": "",
+    "schedule": [{"cron": "'17 9 * * *'"}],
+}
 ROUTED = re.compile(r"\(" + re.escape(GUARD)
                     + r"\) && (?:\(vars\.CI_GREEN_SELF_HOSTED == 'true'"
                     + r" \|\| github\.event_name != 'pull_request'\) && )?"
@@ -702,10 +709,22 @@ def check_merge_group_trigger(name, header, on, *, require_in_ci=False):
         raise ValueError(f"{name}: merge_group must specify exactly types: [checks_requested]")
 
 
-def workspace_checkout(step, ref):
+def check_ci_triggers(name, header):
+    """Require the triggers and filters that start every ci.yml run."""
+    triggers = header.get("on")
+    fixed = {event: triggers.get(event) for event in CI_TRIGGERS} if isinstance(triggers, dict) else None
+    if fixed != CI_TRIGGERS or "workflow_dispatch" not in triggers:
+        raise ValueError(f"{name}: triggers must start CI on every pull request, main push, schedule and dispatch")
+
+
+def workspace_checkout(step, ref=None):
+    """Recognize a checkout with default inputs or an explicit ref and no saved credentials."""
+    inputs = {"persist-credentials": "false"}
+    if ref is not None:
+        inputs["ref"] = ref
     return (
         str(step.get("uses", "")).startswith("actions/checkout@")
-        and step.get("with") == {"ref": ref, "persist-credentials": "false"}
+        and step.get("with") == inputs
     )
 
 
@@ -722,8 +741,54 @@ def unconditional_step(step):
     return not matching_keys(step, "if")
 
 
+def check_ci_inventory(blocks, freshness):
+    """Match CI jobs, check names and verdict prerequisites to the worker declaration."""
+    groups = freshness["read_worker_groups"](freshness["WORKER_SOURCE"])
+    declared = groups["quick"] + groups["full"]
+    expected = set(freshness["worker_ids"](declared))
+    if set(blocks) != expected | {"ci-green"}:
+        raise ValueError("ci.yml: CI worker inventory differs from WORKERS")
+    summary = workflow_job(blocks["ci-green"])
+    if public_job_name("ci.yml", "ci-green", summary) != "ci-green":
+        raise ValueError("ci.yml: effective job name must be ci-green")
+    needs = summary.get("needs")
+    if (not isinstance(needs, list) or len(needs) != len(expected)
+            or not all(isinstance(need, str) for need in needs) or set(needs) != expected):
+        raise ValueError("ci.yml: ci-green must need every upstream job")
+    for job in expected:
+        names = public_job_checks("ci.yml", job, workflow_job(blocks[job]))
+        if sorted(names) != sorted(name for name in declared if freshness["worker_id"](name) == job):
+            raise ValueError(f"ci.yml: {job}: CI check names must match the declaration")
+    return {freshness["worker_id"](name) for name in groups["full"]}
+
+
+def check_ci_verdict(job, steps, lint):
+    """Require the tested checkout, workspace check, workflow guard and verdict in order."""
+    if (job.keys() - {"name", "needs", "if", "runs-on", "timeout-minutes", "permissions", "steps"}
+            or job.get("runs-on") != "ubuntu-24.04" or job.get("timeout-minutes") != "5"):
+        raise ValueError("ci.yml: ci-green job properties differ from the required form")
+    if len(steps) != 4 or steps[2] != {
+        "name": "check CI workflow",
+        "run": "python3 -I scripts/check-fork-guard.py --public",
+    }:
+        raise ValueError("ci.yml: ci-green must check the workflow in its own step before the verdict")
+    checkout, workspace, _, verdict = steps
+    if checkout.keys() != {"uses", "with"} or not workspace_checkout(checkout):
+        raise ValueError("ci.yml: ci-green must check out the tested commit in the workspace")
+    lint_steps = job_steps(lint, "ci.yml: expected lint workspace check")
+    lint_guard = next((step.get("run") for step in lint_steps if step.get("name") == WORKSPACE_GUARD_NAME), None)
+    if workspace != {"name": WORKSPACE_GUARD_NAME, "run": lint_guard}:
+        raise ValueError("ci.yml: ci-green must check workspace permissions after checkout")
+    if verdict != {
+        "name": "upstream results succeeded",
+        "env": {"EVENT": "${{ github.event_name }}", "NEEDS_JSON": "${{ toJSON(needs) }}"},
+        "run": "python3 -I scripts/ci-job-results.py aggregate",
+    }:
+        raise ValueError("ci.yml: ci-green must run the verdict on the actual event and needs")
+
+
 def check_ci_gate_suites(steps):
-    """Require full-history checkout, metadata suites, and the merge_group commit check in gates."""
+    """Require full-history checkout, CI and metadata suites, and the queue commit check."""
     checkout = steps[0]
     if (not unconditional_step(checkout)
             or not str(checkout.get("uses", "")).startswith("actions/checkout@")
@@ -733,6 +798,8 @@ def check_ci_gate_suites(steps):
     commands = {step["run"] for step in steps
                 if isinstance(step.get("run"), str) and unconditional_step(step)
                 and not matching_keys(step, "shell", "working-directory")}
+    if "python3 -I scripts/ci-job-results.py --self-test" not in commands:
+        raise ValueError("ci.yml: gates job must run the CI verdict self-test unconditionally")
     for suite in ("test-pr-message.py", "test-labels.py", "test-landing-evidence.py"):
         if f"'{METADATA_PYTHON} -I scripts/{suite}'" not in commands:
             raise ValueError(f"ci.yml: gates job must run {suite} unconditionally"
@@ -833,15 +900,37 @@ def check_pr_metadata_job(job_id, job, steps):
 
 
 def public_job_name(workflow, job, parsed):
-    # A check name must be readable without evaluating expressions or folding YAML.
+    """Return the literal job name, or the job ID when no name is set."""
     diagnostic = f"{workflow}: job {job} requires a canonical literal job name"
     if "name" not in parsed:
-        return ""
+        return job
     raw = parsed["name"]
     match = PUBLIC_JOB_NAME.fullmatch(raw) if isinstance(raw, str) else None
     if match is None:
         raise ValueError(diagnostic)
-    return match["name"].casefold()
+    return match["name"]
+
+
+def public_job_checks(workflow, job, parsed):
+    """Read the check names for a standalone, partitioned or reusable job.
+
+    No public workflow may use another matrix axis: its check names could not be
+    compared with those reserved for ci.yml.
+    """
+    name = public_job_name(workflow, job, parsed)
+    if job == "candidate-identity":
+        return (f"{name} / verify",)
+    if "strategy" not in parsed:
+        return (name,)
+    strategy = parsed["strategy"]
+    matrix = strategy.get("matrix") if isinstance(strategy, dict) else None
+    partitions = matrix.get("partition") if isinstance(matrix, dict) else None
+    if ("name" in parsed or not isinstance(partitions, list) or not partitions
+            or set(matrix) != {"partition"}
+            or any(not isinstance(part, str) or not re.fullmatch(r"[1-9][0-9]*", part)
+                   for part in partitions)):
+        raise ValueError(f"{workflow}: job {job} needs literal partitions for its CI check names")
+    return tuple(f"{name} ({part})" for part in partitions)
 
 
 def check_public(name, root, on, blocks, lines, *, text, reviewed=None):
@@ -875,16 +964,21 @@ def check_public(name, root, on, blocks, lines, *, text, reviewed=None):
     allowed_triggers = TRIGGERS | {"workflow_call"} | ({"merge_group"} if ci else set())
     if not on <= allowed_triggers:
         raise ValueError("unsupported public workflow trigger")
+    if ci:
+        check_ci_triggers(name, header)
     if [line for line in root if line.startswith("permissions:")] != ["permissions: {}"]:
         raise ValueError("public workflow permissions must be empty")
     if any(re.search(r"\bsecrets\b", line, re.IGNORECASE)
            or re.match(r" *[^#]*\b(?:environment|container|services):", line) for line in lines):
         raise ValueError("public workflows cannot use secrets, environments, containers or services")
+    if ci:
+        freshness = run_path(str(Path(__file__).with_name("check-ci-freshness.py")))
+        full_workers = check_ci_inventory(blocks, freshness)
     for job, body in blocks.items():
         parsed = workflow_job(body)
         job_name = public_job_name(name, job, parsed)
         if (not (metadata and job == PR_METADATA_JOB)
-                and PR_METADATA_JOB in (job.casefold(), job_name)):
+                and PR_METADATA_JOB in (job.casefold(), job_name.casefold())):
             raise ValueError(f"{name}: {PR_METADATA_JOB} is reserved for {PR_METADATA_WORKFLOW}")
         if sensitive:
             public_context_scalars(parsed)
@@ -900,6 +994,8 @@ def check_public(name, root, on, blocks, lines, *, text, reviewed=None):
         if job == "candidate-identity":
             if body != ["    permissions: {}", "    uses: " + CANDIDATE_WORKFLOW]:
                 raise ValueError("candidate-identity must use the exact relative witness without overrides")
+            if ci and job in full_workers:
+                raise ValueError("ci.yml: candidate-identity must run on every event")
             continue
         runner = runs_on(body)
         if runner not in PUBLIC_HOSTED:
@@ -911,8 +1007,13 @@ def check_public(name, root, on, blocks, lines, *, text, reviewed=None):
         elif metadata and job == PR_METADATA_JOB:
             if actual_conditions != [PR_METADATA_IF]:
                 raise ValueError(f"{name}: {job} must always run after a failed prerequisite and allow cancellation")
+        elif ci and job in full_workers:
+            if actual_conditions != [freshness["FULL_WORKER_IF"]]:
+                raise ValueError(f"{name}: {job} must run except on pull_request")
         elif actual_conditions != (["always()"] if job == "ci-green" else []):
             raise ValueError("public workers must be unconditional and ci-green must always run")
+        if ci and job != "ci-green" and "needs" in parsed:
+            raise ValueError(f"{name}: {job} must run independently")
         if len([line for line in body if line.startswith("    timeout-minutes:")]) != 1:
             raise ValueError("public jobs require an explicit timeout")
         steps = job_steps(parsed, "public jobs require a nonempty canonical steps sequence")
@@ -920,6 +1021,8 @@ def check_public(name, root, on, blocks, lines, *, text, reviewed=None):
             check_fuse_finalizer_working_directory(lines, parsed, steps)
             check_fuse_finalizer_order(steps)
         check_job_failure_and_shell(parsed)
+        if ci and job == "ci-green":
+            check_ci_verdict(parsed, steps, workflow_job(blocks["lint"]))
         if metadata:
             check_pr_metadata_job(job, parsed, steps)
         elif label_workflow and job == "check-ref":
@@ -941,6 +1044,8 @@ def check_public(name, root, on, blocks, lines, *, text, reviewed=None):
                 public_bare_if(step.get("if"))
             if ("uses" in step) == ("run" in step):
                 raise ValueError("public steps require exactly one action or run command")
+            if ci and step.get("shell", "bash") != "bash":
+                raise ValueError(f"{name}: {job}: CI steps must use the default shell or bash")
             if "uses" in step and (not isinstance(step["uses"], str) or not re.fullmatch(
                     r"[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}", step["uses"])):
                 raise ValueError("public actions require a full commit pin")
@@ -958,6 +1063,8 @@ def check_public(name, root, on, blocks, lines, *, text, reviewed=None):
                     raise ValueError("public checkout requires canonical lowercase input keys")
                 if not isinstance(inputs, dict) or inputs.get("persist-credentials") != "false":
                     raise ValueError("public checkout must disable persisted credentials")
+                if ci and matching_keys(inputs, "ref", "repository", "path"):
+                    raise ValueError(f"{name}: {job}: checkout must use the tested commit in the workspace")
         if label_sync:
             check_label_sync_job(name, parsed, steps)
     # Give the FUSE checkout-root check precedence over the defaults refusal.
@@ -966,12 +1073,16 @@ def check_public(name, root, on, blocks, lines, *, text, reviewed=None):
         body = blocks.get("verify", [])
         if (on != {"workflow_call"} or set(blocks) != {"verify"}
                 or "    permissions: {}" not in body
+                or matching_keys(workflow_job(body), "name", "strategy")
                 or any(re.match(r" +(?:- )?uses:", line) or "github.token" in line for line in lines)):
             raise ValueError("candidate witness must be a token-free no-checkout reusable job")
 
 
 def public_self_test():
     """Exercise hosted-workflow rules against accepted and refused fixtures."""
+    from tempfile import TemporaryDirectory
+    from unittest.mock import patch
+
     fixture = """name: fixture
 on: [pull_request]
 permissions: {}
@@ -1147,11 +1258,166 @@ jobs:
     ci = WORKFLOWS / "ci.yml"
     text = ci.read_text()
     case("CI gates run the metadata and label suites", text, name=ci.name)
+    test_command = next(line for line in text.splitlines()
+                        if line.startswith("      - run: cargo nextest run") and "hash:$PARTITION/2" in line)
+    case("Linux tests cannot use a syntax-only shell",
+         text.replace(test_command + "\n", test_command + "\n        shell: bash -n {0}\n", 1),
+         "CI steps must use the default shell or bash", name=ci.name)
+    linux_start, linux_end = job_span(text, "test")
+    for key, override in (
+            ("ref", "main"), ("repository", "example/other"), ("path", "other")):
+        altered = text[linux_start:linux_end].replace(
+            "with: { persist-credentials: false }",
+            f"with: {{ persist-credentials: false, {key}: {override} }}", 1)
+        case(f"Linux CI checkout overrides {key}", text[:linux_start] + altered + text[linux_end:],
+             "checkout must use the tested commit in the workspace", name=ci.name)
     case("CI gates job missing", text.replace("  gates:\n", "  other-gates:\n", 1),
          "expected a gates job", name=ci.name)
     case("CI gates job case-variant condition",
          text.replace("  gates:\n", "  gates:\n    If: false\n", 1),
          "job keys must be lowercase: If", name=ci.name)
+    case("CI undeclared worker", text + """\
+  extra-worker:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - run: true
+""", "CI worker inventory", name=ci.name)
+    full_if = "    if: github.event_name != 'pull_request'"
+    for label, replacement in (
+            ("worker can skip in queue", full_if.replace("'pull_request'", "'merge_group'") + "\n"),
+            ("worker always runs", "    if: always()\n"),
+            ("worker has no condition", "")):
+        case(label, text.replace(full_if + "\n", replacement, 1), "must run except on pull_request", name=ci.name)
+    case("deferred worker depends on another job", text.replace(full_if, full_if + "\n    needs: lint", 1),
+         "must run independently", name=ci.name)
+    start, _ = job_span(text, "ci-green")
+    missing, end = job_span(text, "purity")
+    case("CI missing declared worker", text[:missing] + text[end:],
+         "CI worker inventory", name=ci.name)
+    case("incomplete CI needs", text[:start] + text[start:].replace("needs: [lint, test,", "needs: [test,", 1),
+         "ci-green must need every upstream job", name=ci.name)
+    case("missing CI needs", text[:start] + re.sub(r"(?m)^    needs: .*\n", "", text[start:], count=1),
+         "ci-green must need every upstream job", name=ci.name)
+    for label, altered in (
+            ("same-count CI needs substitution", "needs: [test, test,"),
+            ("duplicate CI need", "needs: [lint, test, test,"),
+            ("scalar CI needs", "needs: lint #")):
+        case(label, text[:start] + text[start:].replace("needs: [lint, test,", altered, 1),
+             "ci-green must need every upstream job", name=ci.name)
+    case("mapping in CI needs",
+         re.sub(r"(?m)^    needs: \[lint,.*\]$", "    needs:\n" + "      - job: lint\n" * 12,
+                text, count=1), "ci-green must need every upstream job", name=ci.name)
+    for job, display in (("purity", "ci-green"), ("lint", '"gates"'),
+                         ("test", "lint"), ("test", "test"), ("test-macos", '"test (1)"'),
+                         ("purity", '"candidate-identity / verify"'), ("fuse", "other")):
+        offset, _ = job_span(text, job)
+        header_end = text.index("\n", offset) + 1
+        case(f"CI {job} cannot publish {display}",
+             text[:header_end] + f"    name: {display}\n" + text[header_end:],
+             "canonical literal job name" if any(char in display for char in "(/") else "CI check names", name=ci.name)
+    case("duplicate matrix check", text.replace("partition: [1, 2]", "partition: [1, 1, 2]", 1),
+         "CI check names", name=ci.name)
+    for partition, replacement in (
+            ("scalar", "partition: 12"), ("empty", "partition: []"),
+            ("mapping", "partition:\n          - job: linux"),
+            ("nonliteral", "partition: [1, 2, other]"),
+            ("extra axis", "partition: [1, 2]\n        other: [3]")):
+        case(f"{partition} CI matrix cannot establish check names",
+             text.replace("partition: [1, 2]", replacement, 1), "needs literal partitions", name=ci.name)
+    case("case-variant metadata name is reserved",
+         fixture.replace("  build:\n", "  build:\n    name: PR-METADATA\n", 1),
+         "pr-metadata is reserved")
+    case("wrong reusable check name", witness.replace("  verify:\n", "  verify:\n    name: lint\n"),
+         "candidate witness", name=CANDIDATE_PATH.name)
+    case("matrix reusable check", witness.replace(
+        "  verify:\n", "  verify:\n    strategy:\n      matrix: { partition: 1 }\n"),
+         "candidate witness", name=CANDIDATE_PATH.name)
+    freshness = run_path(str(Path(__file__).with_name("check-ci-freshness.py")))
+    groups = freshness["read_worker_groups"](freshness["WORKER_SOURCE"])
+    quick = tuple(check for check in groups["quick"] if check != "candidate-identity / verify")
+    full = groups["full"] + ("candidate-identity / verify",)
+    with TemporaryDirectory(prefix="granary-guard-workers-") as directory:
+        source = Path(directory) / "ci-job-results.py"
+        source.write_text(f"WORKERS = {{'quick': {quick!r}, 'full': {full!r}}}\n")
+        with patch.dict(globals(), run_path=lambda _: freshness | {"WORKER_SOURCE": source}):
+            case("deferred candidate witness", text, "candidate-identity must run on every event", name=ci.name)
+    case("quick worker depends on another job", text.replace("  lint:\n", "  lint:\n    needs: gates\n", 1),
+         "lint must run independently", name=ci.name)
+    for explicit in ("ci-green", '"ci-green"', "CI-GREEN", "another-check"):
+        case(f"CI verdict named {explicit}", text[:start] + text[start:].replace(
+            "    if: always()\n", f"    if: always()\n    name: {explicit}\n", 1),
+             None if explicit in ("ci-green", '"ci-green"') else "effective job name must be ci-green", name=ci.name)
+    for job in ("lint", "gates", "candidate-identity", "ci-green"):
+        changed = re.sub(rf"(?m)^  {job}:[^\n]*\n", r"\g<0>    if: false\n", text)
+        diagnostic = "exact relative witness" if job == "candidate-identity" else "unconditional"
+        if job == "ci-green":
+            changed = text[:start] + text[start:].replace("    if: always()\n", "    if: false\n", 1)
+        case(f"{job} cannot skip", changed, diagnostic, name=ci.name)
+    for label, before, after in (
+            ("wrong verdict event", "EVENT: ${{ github.event_name }}", "EVENT: pull_request"),
+            ("wrong verdict needs", "NEEDS_JSON: ${{ toJSON(needs) }}", "NEEDS_JSON: '{}'"),
+            ("extra verdict environment", "EVENT: ${{ github.event_name }}",
+             "EVENT: ${{ github.event_name }}\n          EXTRA: example"),
+            ("wrong verdict step name", "name: upstream results succeeded", "name: upstream results"),
+            ("softened verdict", "run: python3 -I scripts/ci-job-results.py aggregate",
+             "run: python3 -I scripts/ci-job-results.py aggregate || true"),
+            ("skipped verdict", "run: python3 -I scripts/ci-job-results.py aggregate",
+             "if: false\n        run: python3 -I scripts/ci-job-results.py aggregate")):
+        case(label, text[:start] + text[start:].replace(before, after, 1), "actual event and needs", name=ci.name)
+    prefix, summary = text[:start], text[start:]
+    guard_step = "      - name: check CI workflow\n        run: python3 -I scripts/check-fork-guard.py --public\n"
+    verdict_step = summary[summary.index("      - name: upstream results succeeded\n"):]
+    for label, altered, diagnostic in (
+            ("missing independent guard", summary.replace(guard_step, ""), "ci-green must check the workflow"),
+            ("condition on independent guard", summary.replace(guard_step, guard_step + "        if: false\n"),
+             "ci-green must check the workflow"),
+            ("softened independent guard", summary.replace(guard_step, guard_step + "        continue-on-error: true\n"),
+             "ci-green must check the workflow"),
+            ("syntax-only guard shell", summary.replace(guard_step, guard_step + "        shell: bash -n {0}\n"),
+             "ci-green must check the workflow"),
+            ("different guard working directory", summary.replace(guard_step, guard_step + "        working-directory: scripts\n"),
+             "ci-green must check the workflow"),
+            ("wrong guard step name", summary.replace(guard_step, guard_step.replace("check CI workflow", "check workflow")),
+             "ci-green must check the workflow"),
+            ("missing --public", summary.replace(guard_step, guard_step.replace(" --public", "")),
+             "ci-green must check the workflow"),
+            ("syntax-only verdict shell", summary + "        shell: bash -n {0}\n", "actual event and needs"),
+            ("softened verdict step", summary + "        continue-on-error: true\n", "actual event and needs"),
+            ("different verdict working directory", summary + "        working-directory: scripts\n", "actual event and needs"),
+            ("guard moved after verdict", summary.replace(guard_step + verdict_step, verdict_step + guard_step),
+             "ci-green must check the workflow"),
+            ("extra ci-green step", summary + "      - run: true\n", "ci-green must check the workflow"),
+            ("conditional ci-green checkout", summary.replace("        with:", "        if: false\n        with:", 1),
+             "ci-green must check out the tested commit"),
+            ("ci-green checkout of main", summary.replace("persist-credentials: false", "persist-credentials: false, ref: main", 1),
+             "ci-green must check out the tested commit"),
+            ("ci-green checkout replaced with run", re.sub(r"(?m)^      - uses: .*", "      - run: true", summary, count=1),
+             "ci-green must check out the tested commit"),
+            ("ci-green checkout replaced with other action", summary.replace("actions/checkout@", "actions/other@", 1),
+             "ci-green must check out the tested commit"),
+            ("conditional ci-green workspace check", summary.replace("        run: |\n", "        if: false\n        run: |\n", 1),
+             "ci-green must check workspace permissions"),
+            ("ci-green workspace check exits early", summary.replace("          set -euo pipefail\n", "          exit 0\n", 1),
+             "ci-green must check workspace permissions"),
+            ("ci-green job concurrency", summary.replace("    if: always()", "    if: always()\n    concurrency: ci"),
+             "ci-green job properties differ"),
+            ("ci-green job env", summary.replace("    if: always()", "    if: always()\n    env: { EVENT: push }"),
+             "ci-green job properties differ"),
+            ("ci-green job continue-on-error", summary.replace("    if: always()", "    if: always()\n    continue-on-error: true"),
+             "public jobs cannot soften failures"),
+            ("ci-green job defaults", summary.replace("    if: always()", "    if: always()\n    defaults: { run: shell }"),
+             "public jobs cannot soften failures"),
+            ("ci-green job timeout", summary.replace("    timeout-minutes: 5\n", "    timeout-minutes: 1\n"),
+             "ci-green job properties differ"),
+            ("ci-green job runner", summary.replace("    runs-on: ubuntu-24.04\n", "    runs-on: macos-26\n"),
+             "ci-green job properties differ")):
+        if altered == summary:
+            raise RuntimeError(f"{label}: mutation did not change ci-green")
+        case(label, prefix + altered, diagnostic, name=ci.name)
+    case("missing CI verdict self-test", text.replace("      - run: python3 -I scripts/ci-job-results.py --self-test\n", ""),
+         "must run the CI verdict self-test", name=ci.name)
     gates_step = f"      - run: '{METADATA_PYTHON} -I scripts/test-labels.py'\n"
     case("CI gates step case-variant condition",
          text.replace(gates_step, gates_step + "        If: false\n", 1),
@@ -1324,18 +1590,79 @@ jobs:
             ("case-variant types key", "  merge_group:\n    Types: [checks_requested]\n")):
         case(f"CI merge_group {label}", text.replace(mg_block, replacement, 1),
              "merge_group must specify exactly types: [checks_requested]", name=ci.name)
+    trigger_diagnostic = "triggers must start CI on every pull request, main push, schedule and dispatch"
+    push = "  push:\n    branches: [main]\n"
+    schedule = "  schedule:\n    - cron: '17 9 * * *'\n"
+    for label, original, replacement in (
+            ("push removed", push, ""),
+            ("push branch changed", push, "  push:\n    branches: [topic]\n"),
+            ("push path filter", push, push + "    paths-ignore: [docs/**]\n"),
+            ("pull_request removed", "  pull_request:\n", ""),
+            ("pull_request path filter", "  pull_request:\n", "  pull_request:\n    paths-ignore: [docs/**]\n"),
+            ("schedule removed", schedule, ""),
+            ("schedule changed", schedule, "  schedule:\n    - cron: '0 0 1 1 *'\n"),
+            ("workflow_dispatch renamed", "  workflow_dispatch:", "  workflow_call:")):
+        if text.count(original) != 1:
+            raise RuntimeError(f"CI trigger fixture is not unique: {label}")
+        case(f"CI {label}", text.replace(original, replacement), trigger_diagnostic, name=ci.name)
     case("merge_group-only workflow with explicit token",
          re.sub(r"(?m)^on:\n(?:  .*\n)+", "on:\n" + mg_block, text, count=1)
          .replace("      - run: cargo fmt --check\n", "      - run: echo '${{ github.token }}'\n", 1),
          "explicit token", name=ci.name)
-    if cases != 191:
+    if cases != 272:
         raise RuntimeError(f"public guard controls missing: {cases}")
     print(f"public fork guard self-test: {cases}/{cases} fixture controls passed")
     production_boundary_self_test()
+    public_tree_self_test()
     witness_self_test()
     canary_self_test()
     labels_sync_self_test()
     pr_metadata_self_test()
+
+
+def public_tree_self_test():
+    """Exercise required workflow files and reserved check names through the tree guard."""
+    from tempfile import TemporaryDirectory
+    from unittest.mock import patch
+
+    with TemporaryDirectory(prefix="granary-public-workflows-") as directory:
+        root = Path(directory)
+        metadata = root / PR_METADATA_WORKFLOW
+        witness = root / CANDIDATE_PATH.name
+        for source in (PR_METADATA_PATH, CANDIDATE_PATH, WORKFLOWS / "ci.yml"):
+            (root / source.name).write_bytes(source.read_bytes())
+        foreign = root / "foreign.yml"
+        public_job = (
+            "    runs-on: ubuntu-24.04\n    permissions: {}\n"
+            "    timeout-minutes: 5\n    steps:\n      - run: true\n"
+        )
+        header = "on: [pull_request]\npermissions: {}\njobs:\n"
+        with (patch.dict(REVIEWED_WORKFLOW_PINS, {metadata: REVIEWED_WORKFLOW_PINS[PR_METADATA_PATH]}),
+              patch.dict(globals(), {"PR_METADATA_PATH": metadata})):
+            check_tree(root, public=True)
+            for content, diagnostic in (
+                    (header + "  test:\n    name: CI-GREEN\n" + public_job, "CI check name is reserved: ci-green"),
+                    (header + "  test:\n    name: lint\n" + public_job, "CI check name is reserved: lint"),
+                    (header + "  test:\n    strategy:\n      matrix:\n        partition: [1, 2]\n" + public_job,
+                     "CI check name is reserved: test"),
+                    (header + "  test:\n" + public_job, "CI check name is reserved: test"),
+                    (header + "  test-macos:\n" + public_job, "CI check name is reserved: test-macos"),
+                    (header + f"  candidate-identity:\n    permissions: {{}}\n    uses: {CANDIDATE_WORKFLOW}\n",
+                     "CI check name is reserved: candidate-identity / verify"),
+                    (None, f"{witness.name} is required")):
+                if content is None:
+                    foreign.unlink()
+                    witness.unlink()
+                else:
+                    foreign.write_text(content)
+                try:
+                    check_tree(root, public=True)
+                except ValueError as exc:
+                    if diagnostic not in str(exc):
+                        raise RuntimeError(f"expected {diagnostic}, got {exc}") from exc
+                else:
+                    raise RuntimeError(f"public workflow tree accepted, expected {diagnostic}")
+                print(f"public fork guard self-test: {diagnostic} PASS")
 
 
 def production_boundary_self_test():
@@ -1581,22 +1908,36 @@ def witness_self_test():
 
 
 def check_tree(root, public=False):
-    """Check all local workflows and require the CI and PR metadata workflows in public mode."""
+    """Check local workflows and reserve public CI check names for ci.yml."""
     files = sorted([*root.glob("*.yml"), *root.glob("*.yaml")])
     if not files:
         raise ValueError(f"no workflow files under {root}")
     if public:
-        for name in (PR_METADATA_WORKFLOW, "ci.yml"):
+        for name in (PR_METADATA_WORKFLOW, "ci.yml", CANDIDATE_PATH.name):
             if root / name not in files:
                 raise ValueError(f"{name} is required under {root}")
     total = own = 0
+    checks = {}
     for path in files:
         if path.is_symlink() or not path.is_file():
             raise ValueError(f"{path.name}: workflow must be a regular file")
         raw = path.read_bytes()
-        jobs_, own_ = check_workflow(path.name, raw.decode("utf-8"), public, path=path, raw=raw)
+        text = raw.decode("utf-8")
+        jobs_, own_ = check_workflow(path.name, text, public, path=path, raw=raw)
         total += jobs_
         own += own_
+        if public:
+            # A matrix job skipped by its job-level if reports its name without a partition.
+            checks[path.name] = {check.casefold()
+                                 for job, body in jobs(uncommented(text), path.name).items()
+                                 for parsed in (workflow_job(body),)
+                                 for check in (*public_job_checks(path.name, job, parsed),
+                                               *((public_job_name(path.name, job, parsed),)
+                                                 if "strategy" in parsed else ()))}
+    if public:
+        for name, names in checks.items():
+            if name != "ci.yml" and (collision := names & checks["ci.yml"]):
+                raise ValueError(f"{name}: CI check name is reserved: {min(collision)}")
     if not public and not own:
         raise ValueError("no job on this repository's runners was found; the reader has gone blind")
     print(f"fork guard: {len(files)} workflows, {total} jobs, {own} on this repository's runners, every one guarded")

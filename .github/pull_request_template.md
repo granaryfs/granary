@@ -13,6 +13,9 @@ one source line each with blank lines between them so GitHub wraps the text.
 Add a link to the related issue when there is one. Use CONTRIBUTING.md to
 choose the change class.
 
+List the tests you ran. The PR's quick CI covers lint and gates. Full CI runs
+on the queued commit before it lands.
+
 If this brings in third-party material, record its source and version,
 what you used, and which terms apply.
 
