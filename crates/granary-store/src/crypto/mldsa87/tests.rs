@@ -5,15 +5,41 @@ use aws_lc_rs::encoding::AsRawBytes;
 use granary_core::encoding::Cursor;
 
 use super::*;
+use crate::crypto::tests::{field, signed_bytes};
 
 const MESSAGE: &[u8] = b"signed bytes";
 
-/// Builds a signer and its valid signature over `MESSAGE` for refusal tests.
+#[test]
+fn signing_refuses_a_wrong_or_missing_selector() {
+    let (key, message, _) = signed_message();
+    let pin = key.fingerprint().unwrap();
+    let wrong_algorithm =
+        KeyFingerprint::from_parts(SignatureAlgorithm::Mldsa87P384, *pin.digest()).unwrap();
+    let wrong_key = SigningKey::from_seed(&[2; SEED_LEN]).unwrap();
+    let wrong_key = wrong_key.fingerprint().unwrap();
+    let wrong_algorithm = signed_bytes(MESSAGE, wrong_algorithm);
+    let wrong_digest = signed_bytes(MESSAGE, wrong_key);
+    let following_byte = [message.as_slice(), &[0]].concat();
+    for input in [MESSAGE, &wrong_algorithm, &wrong_digest, &following_byte] {
+        let error = key.sign(input).unwrap_err();
+        assert_eq!(error, CryptoError::WrongSignerSelector);
+        assert_eq!(error.to_string(), "signing input does not name this key");
+        let signature = key.sign_raw(input).unwrap();
+        assert_eq!(raw::verify(key.public_key(), input, &signature), Ok(()));
+        assert_eq!(
+            verify_pinned(pin, key.public_key(), input, &signature),
+            Err(VerifyError)
+        );
+    }
+}
+
+/// Builds a signer and a signature over `MESSAGE` with its selector.
 #[track_caller]
-fn signed_message() -> (SigningKey, [u8; SIG_LEN]) {
-    let key = SigningKey::from_seed(&[1; 32]).unwrap();
-    let signature = key.sign(MESSAGE).unwrap();
-    (key, signature)
+fn signed_message() -> (SigningKey, Vec<u8>, [u8; SIG_LEN]) {
+    let key = SigningKey::from_seed(&[1; SEED_LEN]).unwrap();
+    let message = signed_bytes(MESSAGE, key.fingerprint().unwrap());
+    let signature = key.sign(&message).unwrap();
+    (key, message, signature)
 }
 
 #[test]
@@ -66,7 +92,8 @@ fn wycheproof_seed_key_generation() {
     );
 }
 
-/// Checks both verification paths and pins all case IDs and wrong-length key IDs.
+/// Checks raw verification of every vector, its refusal by the pinned path for
+/// lack of a signer selector, and all case IDs and wrong-length key IDs.
 #[track_caller]
 fn verify_vectors(
     bytes: &[u8],
@@ -80,8 +107,7 @@ fn verify_vectors(
     let mut wrong_key_lengths = Vec::new();
     let unrelated_pin = KeyFingerprint::from_parts(ALGORITHM, [0xab; 32]).unwrap();
     while vectors.remaining() != 0 {
-        let key_len = usize::from(vectors.u16().unwrap());
-        let public = vectors.take(key_len).unwrap();
+        let public = field(&mut vectors);
         let count = vectors.u8().unwrap();
         assert_ne!(count, 0);
         for _ in 0..count {
@@ -92,12 +118,10 @@ fn verify_vectors(
                 1 => true,
                 other => panic!("invalid fixture result {other} in case {id}"),
             };
-            let msg_len = usize::from(vectors.u16().unwrap());
-            let message = vectors.take(msg_len).unwrap();
-            let sig_len = usize::from(vectors.u16().unwrap());
-            let signature = vectors.take(sig_len).unwrap();
+            let message = field(&mut vectors);
+            let signature = field(&mut vectors);
             assert_eq!(
-                verify(public, message, signature).is_ok(),
+                raw::verify(public, message, signature).is_ok(),
                 expected,
                 "verify vector {id}"
             );
@@ -112,10 +136,11 @@ fn verify_vectors(
                 );
                 unrelated_pin
             };
+            // The upstream vectors lack the GranaryFS signer selector.
             assert_eq!(
-                verify_pinned(pinned, public, message, signature).is_ok(),
-                expected,
-                "pinned verify vector {id}"
+                verify_pinned(pinned, public, message, signature),
+                Err(VerifyError),
+                "pinned verification of an unselected vector {id}"
             );
             valid += usize::from(expected);
         }
@@ -178,14 +203,14 @@ fn fingerprint_matches_independently_computed_sha256() {
 
 #[test]
 fn signing_the_same_bytes_twice_produces_distinct_valid_signatures() {
-    let (key, first) = signed_message();
+    let (key, message, first) = signed_message();
     let pinned = key.fingerprint().unwrap();
-    let second = key.sign(MESSAGE).unwrap();
+    let second = key.sign(&message).unwrap();
     assert!(first != second, "signing reused the first signature");
     for signature in [first, second] {
         assert_eq!(signature.len(), 4627);
         assert_eq!(
-            verify_pinned(pinned, key.public_key(), MESSAGE, &signature),
+            verify_pinned(pinned, key.public_key(), &message, &signature),
             Ok(())
         );
     }
@@ -193,7 +218,7 @@ fn signing_the_same_bytes_twice_produces_distinct_valid_signatures() {
 
 #[test]
 fn signing_key_debug_redacts_key_material() {
-    let (key, _) = signed_message();
+    let (key, _, _) = signed_message();
     assert!(
         format!("{key:?}") == "SigningKey { .. }",
         "signing key Debug must render only its type and redaction marker"
@@ -202,28 +227,38 @@ fn signing_key_debug_redacts_key_material() {
 
 #[test]
 fn pinned_verification_refuses_the_same_digest_under_another_algorithm() {
-    let (key, signature) = signed_message();
+    let (key, message, signature) = signed_message();
     let digest = *key.fingerprint().unwrap().digest();
     let pinned = KeyFingerprint::from_parts(SignatureAlgorithm::Mldsa87P384, digest).unwrap();
     assert_eq!(
-        verify_pinned(pinned, key.public_key(), MESSAGE, &signature),
+        verify_pinned(pinned, key.public_key(), &message, &signature),
         Err(VerifyError)
     );
 }
 
 #[test]
 fn pinned_verification_refuses_a_substitute_key_even_with_its_valid_signature() {
-    let (signer, signature) = signed_message();
+    let (signer, message, signature) = signed_message();
     let substitute = SigningKey::from_seed(&[2; 32]).unwrap();
-    let substitute_signature = substitute.sign(MESSAGE).unwrap();
+    let substitute_pin = substitute.fingerprint().unwrap();
+    let substitute_message = signed_bytes(MESSAGE, substitute_pin);
+    let substitute_signature = substitute.sign(&substitute_message).unwrap();
     let pinned = signer.fingerprint().unwrap();
     assert_eq!(
-        verify(substitute.public_key(), MESSAGE, &substitute_signature),
+        verify_pinned(
+            substitute_pin,
+            substitute.public_key(),
+            &substitute_message,
+            &substitute_signature
+        ),
         Ok(())
     );
-    for signature in [signature, substitute_signature] {
+    for (message, signature) in [
+        (&message, signature),
+        (&substitute_message, substitute_signature),
+    ] {
         assert_eq!(
-            verify_pinned(pinned, substitute.public_key(), MESSAGE, &signature),
+            verify_pinned(pinned, substitute.public_key(), message, &signature),
             Err(VerifyError)
         );
     }
@@ -231,31 +266,33 @@ fn pinned_verification_refuses_a_substitute_key_even_with_its_valid_signature() 
 
 #[test]
 fn pinned_verification_refuses_changed_message_or_signature() {
-    let (key, mut signature) = signed_message();
+    let (key, message, mut signature) = signed_message();
     let pinned = key.fingerprint().unwrap();
+    let mut changed_message = message.clone();
+    changed_message[0] ^= 1;
     assert_eq!(
-        verify_pinned(pinned, key.public_key(), b"changed bytes", &signature),
+        verify_pinned(pinned, key.public_key(), &changed_message, &signature),
         Err(VerifyError)
     );
     signature[0] ^= 1;
     assert_eq!(
-        verify_pinned(pinned, key.public_key(), MESSAGE, &signature),
+        verify_pinned(pinned, key.public_key(), &message, &signature),
         Err(VerifyError)
     );
 }
 
 #[test]
 fn pinned_verification_refuses_short_and_long_signatures() {
-    let (key, signature) = signed_message();
+    let (key, message, signature) = signed_message();
     let pinned = key.fingerprint().unwrap();
     let mut signature = signature.to_vec();
     assert_eq!(
-        verify_pinned(pinned, key.public_key(), MESSAGE, &signature[..4626]),
+        verify_pinned(pinned, key.public_key(), &message, &signature[..4626]),
         Err(VerifyError)
     );
     signature.push(0);
     assert_eq!(
-        verify_pinned(pinned, key.public_key(), MESSAGE, &signature),
+        verify_pinned(pinned, key.public_key(), &message, &signature),
         Err(VerifyError)
     );
 }
@@ -273,10 +310,10 @@ fn fingerprint_refuses_non_raw_key_lengths() {
 fn verification_refuses_a_der_public_key() {
     use aws_lc_rs::encoding::AsDer as _;
 
-    let (key, signature) = signed_message();
+    let (key, message, signature) = signed_message();
     let public = key.pair.public_key().as_der().unwrap();
     assert_eq!(
-        verify(public.as_ref(), MESSAGE, &signature),
+        raw::verify(public.as_ref(), &message, &signature),
         Err(VerifyError)
     );
 }

@@ -101,3 +101,18 @@ path = ["crates/granary-store/tests/vectors/mldsa87/wycheproof-*.bin"]
 precedence = "override"
 SPDX-FileCopyrightText = "Project Wycheproof contributors"
 SPDX-License-Identifier = "Apache-2.0"
+
+# Source: National Institute of Standards and Technology, ACVP-Server commit
+# 3adf0837732eab0f801b387692b2db2166687208. GranaryFS converted selected test
+# cases to binary form on 2026-12-30.
+[[annotations]]
+path = ["crates/granary-store/tests/vectors/mldsa87-p384/nist-*.bin"]
+precedence = "override"
+SPDX-FileCopyrightText = "None (National Institute of Standards and Technology)"
+SPDX-License-Identifier = "NIST-Software"
+
+[[annotations]]
+path = ["crates/granary-store/tests/vectors/mldsa87-p384/wycheproof-*.bin"]
+precedence = "override"
+SPDX-FileCopyrightText = "Project Wycheproof contributors"
+SPDX-License-Identifier = "Apache-2.0"

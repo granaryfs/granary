@@ -28,6 +28,7 @@ criterion = { version = "=0.8.2", default-features = false, features = ["cargo_b
 proptest = "=1.11.0"  # encoder/decoder + chunker invariants (rule-6 memo)
 zstd = { version = "=0.14.3", default-features = false, features = ["zdict_builder"] }  # one zstd frame per grain: granary-store codec (shipped — the pinned level and bulk API) + granary-bench (bench metric). zstd-sys pinned via Cargo.lock AND deny.toml's version-exact build allowance
 aws-lc-rs = { version = "=1.18.0", default-features = false, features = ["aws-lc-sys"] }  # root signing; defaults would duplicate `untrusted`; NO FIPS claim attaches to these signatures
+zeroize = { version = "=1.9.0", default-features = false }  # granary-store's hybrid private-key import buffer
 # Empirically de-risked forms — do not "simplify" them.
 object_store = { version = "=0.14.1", default-features = false, features = ["aws"] }  # ≥0.14.0 is load-bearing (ring→aws-lc-rs default); `fs` deliberately OFF
 reqwest = { version = "=0.13.4", default-features = false }  # granary-store's no-redirect HTTP client (http_client), installed by the client's --direct-s3 route and the server's store: object_store builds its client with reqwest's default redirect policy and exposes no switch, so granary-store builds it. Already in the lock at exactly this version via object_store; the member names the features object_store itself enables (rustls, http2)

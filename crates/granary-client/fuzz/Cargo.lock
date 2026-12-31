@@ -543,6 +543,7 @@ dependencies = [
  "object_store",
  "reqwest",
  "tokio",
+ "zeroize",
  "zstd",
 ]
 

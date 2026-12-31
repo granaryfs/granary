@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Effectful adapters around granary-core's pure formats:
-//! `codec` (zstd grain frames), `crypto` (Ed25519 root signatures),
+//! `codec` (zstd grain frames), `crypto` (Ed25519 root, ML-DSA-87 and hybrid signatures),
 //! `backend` (`object_store` bins + `RootStore` CAS, and the no-redirect
 //! HTTP client every S3 store is built with). Feature-
 //! structured so a future verify-only consumer takes `crypto` without

@@ -234,6 +234,19 @@ left as adopted.
   the exposure is `object_store`'s, which this edge does not change; the
   alternative is a hyper-util `HttpService`, rejected for now as more code and
   a second TLS trust configuration.
+- **`zeroize 1.9.0`** (direct edge from `granary-store`'s `crypto` feature,
+  2026-12-30) — crates.io owners `tarcieri` (user, Tony Arcieri) and the
+  team `github:rustcrypto:utils`, verified 2026-12-30. Repository
+  `github.com/RustCrypto/utils`, with no governance document found. Passes 4a:
+  released 2026-06-12, Apache-2.0 OR MIT, not yanked, no open advisory.
+  Version 1.9.2 was current at verification. The workspace
+  and client fuzz locks already resolve 1.9.0 through `aws-lc-rs`,
+  `rustls` and `rustls-pki-types`. The direct edge enables no features,
+  adds zero packages or proc macros, and the crate declares `build = false`.
+  GranaryFS uses `Zeroizing` to wipe the temporary P-384 private-key import
+  buffer on drop, including when import fails. *If the named owners stop:*
+  the store could replace this small use with a local drop guard that wipes
+  the buffer using volatile writes and a compiler fence.
 - **`hyper-util 0.1.20`** and **`http-body-util 0.1.5`** — sole
   crates.io owner `seanmonstar` (user; no team) for both, verified
   2026-08-15. Repos sit under `hyperium`, but `hyper` itself

@@ -1,13 +1,13 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-//! Ed25519 root signatures and ML-DSA-87 signing primitives. aws-lc-rs is the one
+//! Ed25519 root signatures and ML-DSA-87 and hybrid signing primitives. aws-lc-rs is the one
 //! crypto stack; the import paths below are the compile-verified
 //! incantation — the `ed25519` module is private, everything lives in
 //! `signature`, and the `KeyPair`/`AsBigEndian` traits must be in
 //! scope.
 //!
-//! Signatures cover a root's SIGNED PREFIX — the full canonical object
+//! Ed25519 signatures cover a root's SIGNED PREFIX — the full canonical object
 //! bytes from the first envelope byte through the last byte before the
 //! signature section (`granary_core::root::signed_prefix`); the
 //! envelope's type tag is the domain separator. This module is
@@ -23,6 +23,7 @@
 use aws_lc_rs::digest;
 use aws_lc_rs::encoding::AsBigEndian;
 use aws_lc_rs::signature::{self, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
+use granary_core::signature::{KeyFingerprint, SignatureAlgorithm};
 
 /// Ed25519 signature length — the only v1 root signature algorithm.
 pub const SIG_LEN: usize = granary_core::root::ED25519_SIG_LEN;
@@ -39,6 +40,8 @@ pub enum CryptoError {
     /// AWS-LC refused the supplied key material, such as an inconsistent
     /// Ed25519 seed/public-key pair.
     BadKeyMaterial,
+    /// The signing input does not end with this key's algorithm byte and key ID.
+    WrongSignerSelector,
 }
 
 impl std::fmt::Display for CryptoError {
@@ -46,6 +49,7 @@ impl std::fmt::Display for CryptoError {
         match self {
             Self::Backend => write!(f, "crypto backend failure"),
             Self::BadKeyMaterial => write!(f, "seed/public-key pair rejected"),
+            Self::WrongSignerSelector => write!(f, "signing input does not name this key"),
         }
     }
 }
@@ -186,6 +190,32 @@ pub fn key_id(public: &[u8; PUBLIC_KEY_LEN]) -> [u8; KEY_ID_LEN] {
     out
 }
 
+/// Computes the registered fingerprint for a raw public key of the registered length.
+fn fingerprint_public_key(
+    algorithm: SignatureAlgorithm,
+    public: &[u8],
+) -> Result<KeyFingerprint, VerifyError> {
+    let parameters = algorithm.parameters();
+    if parameters.public_key_len != Some(public.len()) {
+        return Err(VerifyError);
+    }
+    let domain = parameters.fingerprint_domain.ok_or(VerifyError)?;
+    let mut hash = digest::Context::new(&digest::SHA256);
+    hash.update(domain);
+    hash.update(&[algorithm as u8]);
+    hash.update(public);
+    let digest = hash.finish().as_ref().try_into().map_err(|_| VerifyError)?;
+    KeyFingerprint::from_parts(algorithm, digest).map_err(|_| VerifyError)
+}
+
+/// Checks the trailing algorithm byte and key ID in a signing input.
+fn has_signer_selector(message: &[u8], fingerprint: KeyFingerprint) -> bool {
+    message
+        .strip_suffix(fingerprint.digest())
+        .and_then(|prefix| prefix.last())
+        == Some(&(fingerprint.algorithm() as u8))
+}
+
 /// Verify one signature over a root's signed prefix.
 ///
 /// # Errors
@@ -207,6 +237,7 @@ fn is_trusted_public_key(public: &[u8; PUBLIC_KEY_LEN]) -> bool {
 
 pub mod control_cover;
 pub mod mldsa87;
+pub mod mldsa87_p384;
 pub mod record;
 mod root_check;
 #[cfg(test)]
