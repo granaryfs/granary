@@ -1,0 +1,239 @@
+# SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
+# SPDX-License-Identifier: Apache-2.0
+name: release
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  check-ref:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      group: ${{ steps.ref.outputs.group }}
+    steps:
+      - name: Check the dispatch ref
+        id: ref
+        run: |
+          # Actions compares refs case-insensitively.
+          group=release-other
+          if [ "$GITHUB_REF" = refs/heads/main ]; then
+            group=release
+          fi
+          printf 'group=%s\n' "$group" >> "$GITHUB_OUTPUT"
+  build-x86_64:
+    needs: check-ref
+    if: needs.check-ref.outputs.group == 'release'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    outputs:
+      bundle: ${{ steps.build.outputs.bundle }}
+      sums: ${{ steps.checksums.outputs.sums }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential musl-tools cmake pkg-config python3 binutils curl file libarchive-tools rpm dpkg-dev libdigest-sha-perl
+          toolchain=$(python3 -I -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
+          rustup toolchain install "$toolchain" --profile minimal --component rust-src --target x86_64-unknown-linux-musl
+      - name: Keep the reproducible packages and archive
+        id: build
+        run: |
+          mkdir "$RUNNER_TEMP/release-build"
+          sh packaging/check-reproducible-packages.sh --keep "$RUNNER_TEMP/release-build/release-packages"
+          sh packaging/check-reproducible-client-archive.sh --keep "$RUNNER_TEMP/release-build/release-archive"
+          printf 'bundle=release-build-%s\n' "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - name: Record the kept build checksums
+        id: checksums
+        run: |
+          {
+            printf 'sums<<END_SUMS\n'
+            python3 -I packaging/assemble-release.py build-sums "$RUNNER_TEMP/release-build"
+            printf 'END_SUMS\n'
+          } >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.build.outputs.bundle }}
+          path: ${{ runner.temp }}/release-build/
+          if-no-files-found: error
+  install-packages:
+    needs: [check-ref, build-x86_64]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.build-x86_64.outputs.bundle }}
+          path: ${{ runner.temp }}/release-build
+      - name: Verify the downloaded build
+        env:
+          BUILD_SUMS: ${{ needs.build-x86_64.outputs.sums }}
+        run: |
+          python3 -I packaging/assemble-release.py verify-build "$RUNNER_TEMP/release-build"
+      - name: Install the packages on each system
+        run: |
+          sh packaging/test-install-packages.sh "$RUNNER_TEMP/release-build/release-packages"
+  assemble:
+    needs: [check-ref, build-x86_64, install-packages]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.assemble.outputs.version }}
+      bundle: ${{ steps.assemble.outputs.bundle }}
+      sums: ${{ steps.assemble.outputs.sums }}
+      sums-digest: ${{ steps.assemble.outputs.sums-digest }}
+      notes-digest: ${{ steps.assemble.outputs.notes-digest }}
+      has-release-notes: ${{ steps.assemble.outputs.has-release-notes }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.build-x86_64.outputs.bundle }}
+          path: ${{ runner.temp }}/release-build
+      - name: Verify the downloaded build
+        env:
+          BUILD_SUMS: ${{ needs.build-x86_64.outputs.sums }}
+        run: |
+          python3 -I packaging/assemble-release.py verify-build "$RUNNER_TEMP/release-build"
+      - name: Assemble the release files
+        id: assemble
+        run: |
+          python3 -I packaging/assemble-release.py assemble "$RUNNER_TEMP/release-build" "$RUNNER_TEMP/release-final"
+          printf 'bundle=release-final-%s\n' "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.assemble.outputs.bundle }}
+          path: ${{ runner.temp }}/release-final/
+          if-no-files-found: error
+  publish:
+    needs: [check-ref, assemble]
+    concurrency:
+      group: ${{ needs.check-ref.outputs.group }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment:
+      name: release
+      url: ${{ github.server_url }}/${{ github.repository }}/releases/tag/v${{ needs.assemble.outputs.version }}
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.assemble.outputs.version }}
+      TAG: v${{ needs.assemble.outputs.version }}
+      HAS_RELEASE_NOTES: ${{ needs.assemble.outputs.has-release-notes }}
+      SUMS: ${{ needs.assemble.outputs.sums }}
+      SUMS_DIGEST: ${{ needs.assemble.outputs.sums-digest }}
+      NOTES_DIGEST: ${{ needs.assemble.outputs.notes-digest }}
+      LC_ALL: C
+    steps:
+      - name: Require versioned release notes
+        run: |
+          if [ "$HAS_RELEASE_NOTES" != true ]; then
+            printf 'Add the ## %s section to docs/release-notes.md on main and start a new release run.\n' "$VERSION" >&2
+            exit 1
+          fi
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.assemble.outputs.bundle }}
+          path: bundle
+      - name: Verify the final bundle
+        run: |
+          shopt -s dotglob nullglob
+          entries=(bundle/*)
+          if [ "${#entries[@]}" -ne 2 ] || [ ! -d bundle/files ] || [ -L bundle/files ] ||
+              [ ! -f bundle/release-notes.md ] || [ -L bundle/release-notes.md ]; then
+            echo 'The final bundle must contain files/ and release-notes.md.' >&2
+            exit 1
+          fi
+          notes=$(sha256sum bundle/release-notes.md)
+          if [ "${notes%% *}" != "$NOTES_DIGEST" ]; then
+            echo 'The release notes digest differs from the assembled digest.' >&2
+            exit 1
+          fi
+          printf '%s  SHA256SUMS\n%s\n' "$SUMS_DIGEST" "$SUMS" > expected
+          (
+            cd bundle/files
+            files=(*)
+            for file in "${files[@]}"; do
+              if [ ! -f "$file" ] || [ -L "$file" ]; then
+                printf 'Unexpected bundle entry %s.\n' "$file" >&2
+                exit 1
+              fi
+            done
+            sha256sum -- "${files[@]}"
+          ) > actual
+          diff -u expected actual
+      - name: Require the verified tag at this commit and an unused release
+        run: |
+          set -euo pipefail
+          ref=$(gh api "repos/$GH_REPO/git/ref/tags/$TAG")
+          if ! jq -e '.object.type == "tag"' <<< "$ref" >/dev/null; then
+            printf '%s must be an annotated tag.\n' "$TAG" >&2
+            exit 1
+          fi
+          tag_object=$(jq -er '.object.sha' <<< "$ref")
+          tag=$(gh api "repos/$GH_REPO/git/tags/$tag_object")
+          if ! jq -e '.verification.verified == true' <<< "$tag" >/dev/null; then
+            printf 'GitHub has not verified the signature on %s.\n' "$TAG" >&2
+            exit 1
+          fi
+          if ! jq -e --arg tag "$TAG" '.tag == $tag' <<< "$tag" >/dev/null; then
+            printf 'The tag object must be signed as %s.\n' "$TAG" >&2
+            exit 1
+          fi
+          if ! jq -e --arg commit "$GITHUB_SHA" '.object | .type == "commit" and .sha == $commit' <<< "$tag" >/dev/null; then
+            printf '%s must name the commit from this run (%s).\n' "$TAG" "$GITHUB_SHA" >&2
+            exit 1
+          fi
+          existing=$(gh api --paginate "repos/$GH_REPO/releases" |
+            jq -r --arg tag "$TAG" '.[] | select(.tag_name == $tag) | .id')
+          if [ -n "$existing" ]; then
+            printf 'A release or draft for %s already exists, so inspect https://github.com/%s/releases.\n' "$TAG" "$GH_REPO" >&2
+            exit 1
+          fi
+          printf '%s\n' "$tag_object" > verified-tag
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: bundle/files/*
+      - name: Draft, upload, verify and publish the prerelease
+        run: |
+          set -euo pipefail
+          gh release create "$TAG" --verify-tag --draft --prerelease --title "GranaryFS $VERSION" \
+            --notes-file bundle/release-notes.md bundle/files/*
+          mkdir back
+          gh release download "$TAG" --dir back
+          shopt -s dotglob nullglob
+          (cd back && sha256sum -- *) > uploaded
+          diff -u expected uploaded
+          ref=$(gh api "repos/$GH_REPO/git/ref/tags/$TAG")
+          if ! jq -e --arg sha "$(cat verified-tag)" '.object | .type == "tag" and .sha == $sha' <<< "$ref" >/dev/null; then
+            printf '%s changed while the release was a draft.\n' "$TAG" >&2
+            exit 1
+          fi
+          gh release edit "$TAG" --draft=false
+          release=$(gh api "repos/$GH_REPO/releases/tags/$TAG")
+          if ! jq -e --arg tag "$TAG" '.tag_name == $tag and .draft == false and .prerelease == true and .immutable == true' <<< "$release" >/dev/null; then
+            printf 'GitHub did not report %s as a published immutable prerelease.\n' "$TAG" >&2
+            exit 1
+          fi

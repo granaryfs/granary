@@ -11,6 +11,8 @@ The explicit public mode retains the private fixture controls and adds hosted
 runner, permission, checkout, reusable witness and failure-propagation checks.
 The byte-pinned PR metadata check and scheduled canary use
 pull-requests: read. The byte-pinned main-only label sync uses issues: write.
+The byte-pinned release publish job uses the release approval environment
+and writes release contents and attestations.
 The public reader accepts a narrow canonical YAML subset and rejects unknown
 representations. It is a static check of committed files, not the runner access
 boundary: a fork can edit its own guard. Repository and runner-group settings
@@ -345,6 +347,19 @@ CANDIDATE_PATH = WORKFLOWS / Path(CANDIDATE_WORKFLOW).name
 CANARY_WORKFLOW = WORKFLOWS / "ready-pr-metadata-canary.yml"
 LABEL_SYNC_WORKFLOW = WORKFLOWS / "labels-sync.yml"
 LABEL_SYNC_MAIN_IF = "needs.check-ref.outputs.group == 'labels-sync'"
+RELEASE_WORKFLOW = WORKFLOWS / "release.yml"
+RELEASE_MAIN_IF = "needs.check-ref.outputs.group == 'release'"
+RELEASE_ENVIRONMENT = {
+    "name": "release",
+    "url": "${{ github.server_url }}/${{ github.repository }}/releases/tag/v${{ needs.assemble.outputs.version }}",
+}
+RELEASE_NEEDS = {
+    "check-ref": None,
+    "build-x86_64": "check-ref",
+    "install-packages": ["check-ref", "build-x86_64"],
+    "assemble": ["check-ref", "build-x86_64", "install-packages"],
+    "publish": ["check-ref", "assemble"],
+}
 PR_METADATA_JOB = "pr-metadata"
 PR_METADATA_WORKFLOW = f"{PR_METADATA_JOB}.yml"
 PR_METADATA_PATH = WORKFLOWS / PR_METADATA_WORKFLOW
@@ -369,6 +384,7 @@ QUEUE_MESSAGE_COMMAND = (
 REVIEWED_WORKFLOW_PINS = {
     CANARY_WORKFLOW: "beb152a42ef031f16601624926548ffb392cdd5b860aab82ee4dbdaf364f98fc",
     LABEL_SYNC_WORKFLOW: "d1c85f0359df51cc978668fcce60a72170a65c50190292b717e85ade9eb572f2",
+    RELEASE_WORKFLOW: "1548b45d167ae192040bf649cc56c3cc7e81e68d3444654141ee745c6429c9ab",
     PR_METADATA_PATH: "f569578bf04c4366a78400c2aaba28864b118f24ce69e221fd6cf14be86c2970",
 }
 
@@ -717,6 +733,12 @@ def check_ci_triggers(name, header):
         raise ValueError(f"{name}: triggers must start CI on every pull request, main push, schedule and dispatch")
 
 
+def is_checkout_action(step):
+    """Recognize a checkout action even with mixed case or a subpath."""
+    action = step.get("uses")
+    return isinstance(action, str) and action.split("@", 1)[0].casefold().split("/")[:2] == ["actions", "checkout"]
+
+
 def workspace_checkout(step, ref=None):
     """Recognize a checkout with default inputs or an explicit ref and no saved credentials."""
     inputs = {"persist-credentials": "false"}
@@ -822,15 +844,27 @@ def check_ci_gate_suites(steps):
                          " with the default shell and working directory")
 
 
-def check_ref_group_job(name, job, steps):
+def check_step_shell(name, role, step):
+    """Require the inherited default shell for a workflow step."""
+    if matching_keys(step, "shell"):
+        raise ValueError(f"{name}: {role} step must use the default shell")
+
+
+def check_ref_group_job(name, header, job, steps, *, step_env=None):
+    """Require an independent group check with literal shell and scoped inputs."""
     if matching_keys(job, "concurrency"):
         raise ValueError(f"{name}: check-ref job cannot use concurrency")
     if ({"needs", "strategy"} & job.keys() or len(steps) != 1 or "run" not in steps[0]
             or steps[0].get("id") != "ref"
             or job.get("outputs") != {"group": "${{ steps.ref.outputs.group }}"}):
         raise ValueError(f"{name}: expected an independent concurrency group job")
-    if matching_keys(steps[0], "shell"):
-        raise ValueError(f"{name}: check-ref step must use the default shell")
+    step, = steps
+    check_step_shell(name, "check-ref", step)
+    if matching_keys(header, "env") or matching_keys(job, "env") or step.get("env") != step_env:
+        raise ValueError(f"{name}: check-ref cannot set env outside its required step bindings")
+    run = step["run"]
+    if not isinstance(run, str) or not run.startswith("|\n") or "${{" in run:
+        raise ValueError(f"{name}: check-ref run cannot include expressions and must be a literal block")
 
 
 def check_label_sync_job(name, job, steps):
@@ -850,8 +884,7 @@ def check_label_sync_job(name, job, steps):
         raise ValueError(f"{name}: checkout must use refs/heads/main in the workspace")
     if not unconditional_step(sync):
         raise ValueError(f"{name}: expected an unconditional sync step")
-    if matching_keys(sync, "shell"):
-        raise ValueError(f"{name}: sync step must use the default shell")
+    check_step_shell(name, "sync", sync)
     if matching_keys(sync, "working-directory"):
         raise ValueError(f"{name}: sync step must run in the workspace")
     if "run" not in sync or sync.get("env") != {
@@ -861,11 +894,51 @@ def check_label_sync_job(name, job, steps):
         raise ValueError(f"{name}: expected the repository and token bindings in the sync environment")
 
 
+def check_release_workflow(header, on, blocks):
+    """Require an input-free manual dispatch and the release jobs in order."""
+    if on != {"workflow_dispatch"} or header.get("on") != {"workflow_dispatch": ""}:
+        raise ValueError("release.yml: expected only workflow_dispatch without inputs")
+    if list(blocks) != list(RELEASE_NEEDS):
+        raise ValueError("release.yml: expected the release jobs in order")
+
+
+def check_release_job(job_id, job, steps):
+    """Check the main-only release chain and restrict the approval job."""
+    if job.get("needs") != RELEASE_NEEDS[job_id]:
+        raise ValueError("release.yml: expected the release dependencies through check-ref")
+    # Only the group from check-ref keeps a run of another branch from replacing a waiting one.
+    if job.get("concurrency") != ({"group": "${{ needs.check-ref.outputs.group }}", "cancel-in-progress": "false"}
+                                  if job_id == "publish" else None):
+        raise ValueError("release.yml: only publish can queue, in the concurrency group from check-ref")
+    if matching_keys(job, "strategy"):
+        raise ValueError("release.yml: release jobs cannot use a matrix")
+    if job_id == "check-ref":
+        if job.get("permissions") != {}:
+            raise ValueError("release.yml: check-ref permissions must be empty")
+        step, = steps
+        if not unconditional_step(step) or literal_run(step) != (
+            "group=release-other\n"
+            'if [ "$GITHUB_REF" = refs/heads/main ]; then\n'
+            "  group=release\n"
+            "fi\n"
+            "printf 'group=%s\\n' \"$group\" >> \"$GITHUB_OUTPUT\"\n"
+        ):
+            raise ValueError("release.yml: check-ref must use the case-sensitive main comparison")
+    if not all(unconditional_step(step) for step in steps):
+        raise ValueError("release.yml: release steps must run unconditionally")
+    for step in steps:
+        check_step_shell(RELEASE_WORKFLOW.name, job_id, step)
+    if job_id == "publish":
+        if job.get("environment") != RELEASE_ENVIRONMENT:
+            raise ValueError("release.yml: publish must use the release environment and release page URL")
+        if any(is_checkout_action(step) for step in steps):
+            raise ValueError("release.yml: publish cannot check out the repository")
+
+
 def check_pr_metadata_job(job_id, job, steps):
     if not all(unconditional_step(step) for step in steps):
         raise ValueError(f"{PR_METADATA_WORKFLOW}: steps must run unconditionally")
     if job_id == "check-ref":
-        check_ref_group_job(PR_METADATA_WORKFLOW, job, steps)
         return
     if job.get("name") != PR_METADATA_JOB or job.get("needs") != "check-ref" or "strategy" in job:
         raise ValueError(f"{PR_METADATA_WORKFLOW}: expected {PR_METADATA_JOB} to depend only on check-ref")
@@ -885,8 +958,7 @@ def check_pr_metadata_job(job_id, job, steps):
         raise ValueError(f"{PR_METADATA_WORKFLOW}: expected refusal of an unsuccessful or missing concurrency group")
     for step, role in ((refuse, "refusal"), (install, "parser install"),
                        (validate, "validation"), (recheck, "recheck")):
-        if matching_keys(step, "shell"):
-            raise ValueError(f"{PR_METADATA_WORKFLOW}: {role} step must use the default shell")
+        check_step_shell(PR_METADATA_WORKFLOW, role, step)
     if "run" not in install or install.get("name") != "Install pinned Markdown parser":
         raise ValueError(f"{PR_METADATA_WORKFLOW}: expected pinned Markdown parser install")
     if matching_keys(validate, "working-directory"):
@@ -939,6 +1011,9 @@ def check_public(name, root, on, blocks, lines, *, text, reviewed=None):
     ci = name == "ci.yml"
     metadata = name == PR_METADATA_WORKFLOW
     label_workflow = reviewed == LABEL_SYNC_WORKFLOW
+    release_workflow = reviewed == RELEASE_WORKFLOW
+    if release_workflow:
+        check_release_workflow(header, on, blocks)
     if ci and "gates" not in blocks:
         raise ValueError(f"{name}: expected a gates job")
     if metadata:
@@ -947,7 +1022,7 @@ def check_public(name, root, on, blocks, lines, *, text, reviewed=None):
             raise ValueError(f"{name}: expected only the check-ref and {PR_METADATA_JOB} jobs")
     if label_workflow and not {"check-ref", "sync"} <= blocks.keys():
         raise ValueError(f"{name}: expected the check-ref and sync jobs")
-    if (metadata or label_workflow) and matching_keys(header, "concurrency"):
+    if (metadata or label_workflow or release_workflow) and matching_keys(header, "concurrency"):
         raise ValueError(f"{name}: workflow concurrency can cancel check-ref before it runs")
     check_merge_group_trigger(name, header, on, require_in_ci=True)
     sensitive = bool(on & {"pull_request", "merge_group", "workflow_call"})
@@ -968,8 +1043,12 @@ def check_public(name, root, on, blocks, lines, *, text, reviewed=None):
         check_ci_triggers(name, header)
     if [line for line in root if line.startswith("permissions:")] != ["permissions: {}"]:
         raise ValueError("public workflow permissions must be empty")
+    restricted_lines = list(lines)
+    if (release_workflow and "    environment:" in blocks["publish"]
+            and restricted_lines.count("    environment:") == 1):
+        restricted_lines.remove("    environment:")
     if any(re.search(r"\bsecrets\b", line, re.IGNORECASE)
-           or re.match(r" *[^#]*\b(?:environment|container|services):", line) for line in lines):
+           or re.match(r" *[^#]*\b(?:environment|container|services):", line) for line in restricted_lines):
         raise ValueError("public workflows cannot use secrets, environments, containers or services")
     if ci:
         freshness = run_path(str(Path(__file__).with_name("check-ci-freshness.py")))
@@ -990,6 +1069,10 @@ def check_public(name, root, on, blocks, lines, *, text, reviewed=None):
         elif label_sync:
             # Only this byte-pinned main-only job can write issue labels.
             reviewed_fields = ("contents: read", "issues: write")
+        elif release_workflow and job == "publish":
+            reviewed_fields = ("contents: write", "id-token: write", "attestations: write")
+        elif release_workflow and job != "check-ref":
+            reviewed_fields = ("contents: read",)
         public_permissions(body, 4, reviewed_fields)
         if job == "candidate-identity":
             if body != ["    permissions: {}", "    uses: " + CANDIDATE_WORKFLOW]:
@@ -1004,6 +1087,9 @@ def check_public(name, root, on, blocks, lines, *, text, reviewed=None):
         if label_sync:
             if actual_conditions != [LABEL_SYNC_MAIN_IF]:
                 raise ValueError(f"{name}: sync must use the main-only condition from check-ref")
+        elif release_workflow and job == "build-x86_64":
+            if actual_conditions != [RELEASE_MAIN_IF]:
+                raise ValueError(f"{name}: build must use the main-only condition from check-ref")
         elif metadata and job == PR_METADATA_JOB:
             if actual_conditions != [PR_METADATA_IF]:
                 raise ValueError(f"{name}: {job} must always run after a failed prerequisite and allow cancellation")
@@ -1023,10 +1109,19 @@ def check_public(name, root, on, blocks, lines, *, text, reviewed=None):
         check_job_failure_and_shell(parsed)
         if ci and job == "ci-green":
             check_ci_verdict(parsed, steps, workflow_job(blocks["lint"]))
-        if metadata:
+        if job == "check-ref" and (release_workflow or metadata or label_workflow):
+            raw_ref = workflow_job(jobs(uncommented(text, keep_literal_runs=True), name)[job])
+            ref_env = {
+                "PR_NUMBER": "${{ github.event.pull_request.number }}",
+                "HEAD_SHA": "${{ github.event.pull_request.head.sha }}",
+                "BASE_REF": "${{ github.event.pull_request.base.ref }}",
+            } if metadata else None
+            check_ref_group_job(name, header, raw_ref, raw_ref["steps"], step_env=ref_env)
+        if release_workflow:
+            check_release_job(job, parsed, steps)
+        elif metadata:
             check_pr_metadata_job(job, parsed, steps)
         elif label_workflow and job == "check-ref":
-            check_ref_group_job(name, parsed, steps)
             if not unconditional_step(steps[0]):
                 raise ValueError(f"{name}: expected an unconditional check-ref step")
         elif ci and job == "gates":
@@ -1056,8 +1151,7 @@ def check_public(name, root, on, blocks, lines, *, text, reviewed=None):
                     and step["continue-on-error"] == "true" and isinstance(step.get("run"), str)
                     and "scripts/report-macos-unwind.py" in step["run"]):
                 raise ValueError("required public steps cannot soften failures")
-            if (isinstance(step.get("uses"), str)
-                    and step["uses"].split("@", 1)[0].casefold().split("/")[:2] == ["actions", "checkout"]):
+            if is_checkout_action(step):
                 inputs = step.get("with")
                 if isinstance(inputs, dict) and any(key != key.casefold() for key in inputs):
                     raise ValueError("public checkout requires canonical lowercase input keys")
@@ -1617,6 +1711,7 @@ jobs:
     witness_self_test()
     canary_self_test()
     labels_sync_self_test()
+    release_self_test()
     pr_metadata_self_test()
 
 
@@ -1718,6 +1813,19 @@ def labels_sync_self_test():
         ("checkout other ref", text.replace("ref: refs/heads/main", "ref: ${{ github.ref }}", 1)),
     )
     reviewed_workflow_self_test(workflow, text, changes)
+
+
+def release_self_test():
+    """Refuse changed bytes or a copy of the release workflow."""
+    text = RELEASE_WORKFLOW.read_text()
+    reviewed_workflow_self_test(
+        RELEASE_WORKFLOW, text, (("changed bytes", text + "\n"),),
+        copied_path_diagnostic="public workflows cannot use secrets, environments, containers or services",
+    )
+    # Leave the write permissions as the only part that another path may not have.
+    before, rest = text.replace(f"    if: {RELEASE_MAIN_IF}\n", "", 1).split("    environment:\n", 1)
+    copied_workflow_self_test(RELEASE_WORKFLOW, before + rest[rest.index("    permissions:\n"):],
+                              "public permissions must be explicit and read-only", label="copied write permissions")
 
 
 def pr_metadata_self_test():
