@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 # SPDX-License-Identifier: Apache-2.0
-"""Read-only preflight for a pinned GitHub Actions PR landing candidate.
+"""Read-only preflight for a PR candidate with a verified full CI run.
 
 The trusted controller supplies a reviewed gate path list and selects the run
 ID. This command verifies the selected run's current attempt and returns a
 point-in-time evidence record.
+The merge queue checks the commit that will land separately.
 """
 
 import argparse
@@ -169,7 +170,8 @@ def read_jobs(attempt):
     return jobs
 
 
-def read_run_evidence(args, root, run_path, head_identity):
+def read_run_evidence(args, root, run_path, head_identity, workers):
+    """Verify the full attempt, authenticate its required checks and return all job IDs."""
     suite, reusable = validate_run(github(run_path), args, head_identity)
     attempt = f"{run_path}/attempts/{args.attempt}"
     if validate_run(github(attempt), args, head_identity) != (suite, reusable):
@@ -177,14 +179,20 @@ def read_run_evidence(args, root, run_path, head_identity):
 
     jobs = read_jobs(attempt)
     seen = set()
+    evidence = {}
     for job in jobs:
         expect(job, "attempt job does not match the workflow run, attempt and head",
                run_id=args.run_id, run_attempt=args.attempt, head_sha=args.head)
         if not positive(job.get("id")) or job["id"] in seen or not isinstance(job.get("name"), str):
             raise ValueError("invalid or duplicate attempt job in the inventory")
+        if job["name"] in evidence:
+            raise ValueError("duplicate attempt job name in the inventory")
+        expect(job, f"full CI job {job['name']} must succeed", status="completed", conclusion="success")
         seen.add(job["id"])
+        evidence[job["name"]] = job["id"]
+    if evidence.keys() != workers | {args.required_job, args.identity_job}:
+        raise ValueError("full CI job inventory differs from the declared workers")
 
-    evidence = {}
     for name in (args.required_job, args.identity_job):
         matches = [job for job in jobs if job["name"] == name]
         if len(matches) != 1:
@@ -199,7 +207,6 @@ def read_run_evidence(args, root, run_path, head_identity):
         expect(check["check_suite"], f"check run for {name} has the wrong suite", id=suite)
         expect(check["app"], f"check run for {name} has the wrong GitHub Actions App",
                id=args.actions_app_id, slug="github-actions")
-        evidence[name] = job["id"]
     return suite, reusable, evidence
 
 
@@ -209,25 +216,33 @@ def verify_registration(args, root):
            id=args.workflow_id, path=args.workflow_path, state="active")
 
 
-def preflight(args):
-    checker = Path(__file__).resolve().with_name("check-pr-message.py")
+def load_checker(name, *exports):
+    """Read the requested definitions from a sibling Python source file."""
+    checker = Path(__file__).resolve().with_name(name)
     try:
         if not checker.is_file():
             raise ValueError("expected a Python source file")
         namespace = {"__file__": str(checker), "__name__": checker.stem}
         exec(compile(checker.read_bytes(), str(checker), "exec"), namespace)
-        check_pr_message = namespace["check_pr_message"]
+        return tuple(namespace[export] for export in exports)
     except (Exception, SystemExit) as exc:
         raise ValueError(f"could not load {checker.name}") from exc
+
+
+def preflight(args):
+    """Verify candidate, trusted policy and full PR results across repeated reads."""
+    check_pr_message, = load_checker("check-pr-message.py", "check_pr_message")
+    declared_workers, worker_source = load_checker("check-ci-freshness.py", "_declared_workers", "WORKER_SOURCE")
+    workers = declared_workers(worker_source)
     manifest = validate_policy(args)
     root = f"repos/{args.repo}"
     verify_registration(args, root)
 
     head_identity = read_candidate(args, root, check_pr_message)
     run_path = f"{root}/actions/runs/{args.run_id}"
-    suite, reusable, jobs = read_run_evidence(args, root, run_path, head_identity)
-    if read_run_evidence(args, root, run_path, head_identity) != (suite, reusable, jobs):
-        raise ValueError("required job or check suite identity changed during preflight")
+    suite, reusable, jobs = read_run_evidence(args, root, run_path, head_identity, workers)
+    if read_run_evidence(args, root, run_path, head_identity, workers) != (suite, reusable, jobs):
+        raise ValueError("job or check suite identity changed during preflight")
     if read_candidate(args, root, check_pr_message) != head_identity:
         raise ValueError("live PR head identity changed during preflight")
     verify_registration(args, root)
@@ -239,7 +254,9 @@ def preflight(args):
             "head_repository_id": head_identity[0], "head_ref": head_identity[1],
             "workflow_id": args.workflow_id, "workflow_path": args.workflow_path, "run_id": args.run_id,
             "run_attempt": args.attempt, "check_suite_id": suite, "actions_app_id": args.actions_app_id,
-            "reusable_workflow": reusable, "jobs": jobs, "trusted_gate_manifest": manifest}
+            "reusable_workflow": reusable,
+            "jobs": {name: jobs[name] for name in (args.required_job, args.identity_job)},
+            "trusted_gate_manifest": manifest}
 
 
 def positive_id(text):
@@ -254,7 +271,8 @@ def main():
         description=__doc__,
         epilog=(
             "Keep trusted copies of check-landing-evidence.py and check-pr-message.py\n"
-            "in the same resolved directory. Run the preflight with owner-pinned policy\n"
+            "in the same resolved directory as check-ci-freshness.py and ci-job-results.py.\n"
+            "Run the preflight with owner-pinned policy\n"
             "and Git objects. gh supplies GitHub read access.\n"
             "Use the Python that installed scripts/ready-pr-metadata-requirements.txt\n"
             "with pip --require-hashes.\n"

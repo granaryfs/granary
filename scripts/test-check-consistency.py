@@ -13,7 +13,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 CHECK = Path(__file__).with_name("check-consistency.py").resolve()
@@ -125,6 +125,50 @@ BASE = {
 # One copy of the scrub: the checker's own, which runs its git with it.
 CONSISTENCY = runpy.run_path(str(CHECK))
 scrubbed = CONSISTENCY["git_environment"]
+
+
+class GitInputs(unittest.TestCase):
+    def test_git_isolates_config_and_hooks_and_checks_exit_status(self):
+        """Observe the Git process settings and refusal of a nonzero result."""
+        command = CONSISTENCY["git"]
+        with patch.dict(os.environ, GIT_CONFIG_GLOBAL="elsewhere", GIT_CONFIG_SYSTEM="elsewhere",
+                        GIT_NO_REPLACE_OBJECTS="0", GIT_GRAFT_FILE="elsewhere"), \
+             patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 7, b"", b"bad ref\n")) as run:
+            with self.assertRaisesRegex(ValueError, "^git rev-parse failed: bad ref$"):
+                command("rev-parse", "ref", cwd="fixture", env={"GIT_INDEX_FILE": "snapshot"}, data=b"")
+        call = run.call_args
+        self.assertEqual(call.args, (["git", "-c", "core.hooksPath=/dev/null", "rev-parse", "ref"],))
+        self.assertEqual(call.kwargs["cwd"], "fixture")
+        self.assertEqual(call.kwargs["input"], b"")
+        self.assertTrue(call.kwargs["capture_output"])
+        settings = call.kwargs["env"]
+        self.assertEqual({key: settings[key] for key in
+                          ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_NO_REPLACE_OBJECTS",
+                           "GIT_GRAFT_FILE", "GIT_INDEX_FILE")},
+                         {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull,
+                          "GIT_NO_REPLACE_OBJECTS": "1", "GIT_GRAFT_FILE": os.devnull, "GIT_INDEX_FILE": "snapshot"})
+
+    def test_raw_diff_requires_complete_header_path_pairs(self):
+        """Keep Git paths as bytes and refuse partial or malformed records."""
+        header = b":100644 100644 abcd 0123 M"
+        diff_entries = CONSISTENCY["diff_entries"]
+        for payload, expected in (
+                (b"", []),
+                (header + b"\0x\ny\0", [(b"100644", b"100644", b"M", b"x\ny")]),
+                (header + b"\0x\0extra", "unreadable raw diff"),
+                (header + b"\0", "unreadable raw diff"),
+                (b"malformed\0x\0", "unreadable raw diff entry"),
+                (header + b"\0\0", "unreadable raw diff entry")):
+            with self.subTest(payload=payload):
+                git = Mock(return_value=subprocess.CompletedProcess([], 0, payload, b""))
+                with patch.dict(diff_entries.__globals__, git=git):
+                    if isinstance(expected, str):
+                        with self.assertRaisesRegex(ValueError, f"^{expected}$"):
+                            diff_entries("base", "target", "fixture")
+                    else:
+                        self.assertEqual(diff_entries("base", "target", "fixture"), expected)
+                git.assert_called_once_with("diff", "--raw", "-z", "--no-renames", "--no-ext-diff", "--no-textconv",
+                                            "base", "target", "--", cwd="fixture")
 
 
 class Fixture(unittest.TestCase):
@@ -865,7 +909,6 @@ class Summary(Fixture):
     def test_shortened_summary_command_runs_in_a_pr_branch_checkout(self):
         self.base = self.commit({
             "scripts/check-consistency.py": CHECK.read_bytes(),
-            "scripts/ci-changes.py": CHECK.with_name("ci-changes.py").read_bytes(),
         }, "install checker")
         self.git("update-ref", "refs/remotes/origin/main", self.base)
         self.git("switch", "-q", "-c", "proposed")
@@ -993,7 +1036,6 @@ class CiReport(Fixture):
     def test_summary_write_failure_keeps_the_report_in_the_log(self):
         _, head, merge = self.merge({
             "scripts/check-consistency.py": CHECK.read_bytes(),
-            "scripts/ci-changes.py": CHECK.with_name("ci-changes.py").read_bytes(),
         })
         _, log = self.run_step(head, merge, summary_unwritable=True)
         self.assertIn("| Complete without findings.", log)
@@ -1010,7 +1052,6 @@ class CiReport(Fixture):
                 _, head, merge = self.merge({
                     "scripts/check-consistency.py": CHECK.read_bytes().replace(
                         b"sys.exit(main())", diagnostic + b"sys.exit(main())"),
-                    "scripts/ci-changes.py": CHECK.with_name("ci-changes.py").read_bytes(),
                 }, proposed=proposed)
                 summary, log = self.run_step(head, merge)
                 self.assertTrue(summary.startswith(expected), summary)
@@ -1028,14 +1069,20 @@ class CiReport(Fixture):
                         "print('Complete without findings.\\n')\n"
                         "print(f'Compared {sys.argv[2]} with {sys.argv[4]} in 0.00 seconds.')\n"
                         f"print({ending!r}, end='')\n")
-                _, head, merge = self.merge({"scripts/check-consistency.py": body, "scripts/ci-changes.py": ""})
+                _, head, merge = self.merge({"scripts/check-consistency.py": body})
                 summary, _ = self.run_step(head, merge)
                 self.assertIn("DID NOT FINISH: checker produced an invalid summary.", summary)
 
     def test_compares_the_checked_out_merge_to_its_first_parent_with_base_scripts(self):
+        """Legacy checkers load their sibling from the trusted first parent."""
+        dependent = CHECK.read_bytes().replace(
+            b"import argparse",
+            b"from pathlib import Path\nimport runpy\n"
+            b"runpy.run_path(str(Path(__file__).with_name('ci-changes.py')))\nimport argparse",
+        )
         self.base = self.commit({
-            "scripts/check-consistency.py": CHECK.read_bytes(),
-            "scripts/ci-changes.py": CHECK.with_name("ci-changes.py").read_bytes(),
+            "scripts/check-consistency.py": dependent,
+            "scripts/ci-changes.py": "PASS = True\n",
         }, "trusted scripts")
         first, head, merge = self.merge(proposed={
             "docs/guide.md": "# Guide ##[error]label ::error::label\n",
@@ -1085,7 +1132,6 @@ class CiReport(Fixture):
                 "import argparse\nparser = argparse.ArgumentParser()\n"
                 "parser.add_argument('--base')\nparser.add_argument('--head')\nparser.parse_args()\n"
             ),
-            "scripts/ci-changes.py": "",
         })
         summary, _ = self.run_step(head, merge)
         self.assertTrue(summary.startswith("DID NOT FINISH:"))
@@ -1093,11 +1139,19 @@ class CiReport(Fixture):
         self.assertIn(first, summary)
         self.assertIn(merge, summary)
 
-    def test_missing_base_dependency_is_visible(self):
-        _, head, merge = self.merge({"scripts/check-consistency.py": ""})
+    def test_missing_base_checker_is_visible(self):
+        """Report a missing trusted checker even if the proposed tree supplies one."""
+        _, head, merge = self.merge(proposed={"scripts/check-consistency.py": CHECK.read_bytes()})
         summary, _ = self.run_step(head, merge)
         self.assertTrue(summary.startswith("DID NOT FINISH:"))
-        self.assertIn("ci-changes.py", summary)
+        self.assertIn("first parent cannot supply scripts/check-consistency.py", summary)
+
+    def test_first_parent_checker_can_run_without_a_sibling(self):
+        """A first-parent checker with no dependencies can publish its report."""
+        first, head, merge = self.merge({"scripts/check-consistency.py": CHECK.read_bytes()})
+        summary, _ = self.run_step(head, merge)
+        self.assertTrue(summary.startswith("Complete without findings."), summary)
+        self.assertIn(f"Compared {first} with {merge}", summary)
 
     def test_failed_checker_runs_are_advisory_and_explain_the_reason(self):
         for body, reason in (
@@ -1109,7 +1163,7 @@ class CiReport(Fixture):
             ("import time; time.sleep(4)", "checker exceeded its time limit"),
         ):
             with self.subTest(reason=reason):
-                first, head, merge = self.merge({"scripts/check-consistency.py": body, "scripts/ci-changes.py": ""})
+                first, head, merge = self.merge({"scripts/check-consistency.py": body})
                 summary, log = self.run_step(head, merge, shorten_timeout="time.sleep" in body)
                 self.assertTrue(summary.startswith("DID NOT FINISH:"))
                 self.assertIn(reason, summary)

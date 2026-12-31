@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-//! Stable-toolchain replay of the committed fuzz corpus — PR CI runs no
-//! nightly; the scheduled fuzz lane does the open-ended
-//! fuzzing. Same probe bodies as the libFuzzer targets.
+//! Full CI replays the committed fuzz corpus on the stable toolchain.
+//! The scheduled fuzz lane uses nightly for open-ended fuzzing.
+//! Both use the same probe bodies.
 //!
 //! Fails CLOSED: the registry below must
 //! stay in 4-way set equality with `fuzz_targets/*.rs`, the fuzz

@@ -65,11 +65,21 @@ advisory: a longer subject draws a warning on the pull request, a longer body
 only in the queue build. The queue refuses a body larger than 128 KiB.
 
 Check the PR's **Checks** tab after opening it. GitHub may ask the maintainer
-to approve the first workflow run from a fork. On a pull request, GitHub runs
-the main CI workflow, `pr-metadata`, and the advisory consistency report in
-`gates`. The path-filtered `docs-gates` and `container-smoke` workflows also
+to approve the first workflow run from a fork. On a pull request, `ci-green`
+covers `candidate-identity`, `lint`, and `gates`,
+including the advisory consistency report. GitHub also runs `pr-metadata`.
+The path-filtered `docs-gates` and `container-smoke` workflows
 run on a pull request when their watched paths change, and must be green before
 queueing when they ran.
+
+Before asking to queue, run `./scripts/check-local.sh` and focused tests for
+the crates you changed, or run `cargo run --quiet --locked --package xtask -- check-full`.
+A failure found only by the full CI jobs removes the PR from the merge queue
+and causes GitHub to rebuild the PRs behind it.
+
+To request full CI before queueing a PR from a branch in this repository, open
+**Actions → ci → Run workflow** and choose the branch by name. The manual run
+tests that branch. The merge queue tests the exact commit that will land.
 
 Read the advisory consistency report in the `gates` job summary. The local
 command `python3 -I scripts/check-consistency.py` prints the full report for
@@ -87,10 +97,11 @@ Once the required reviews cover the change and the pre-queue checks pass
 the approved pull request into the merge queue at its exact head commit. GitHub
 builds the queue commit from the pull request's single commit message, appending
 the pull request number (` (#N)`) to the subject and inserting a blank line
-before the `Signed-off-by:` trailers. In the queue, the main CI workflow runs
-again against the queued commit (without the PR-only checks), verifying its
+before the `Signed-off-by:` trailers. In the queue, `ci-green` requires every
+CI job to succeed against the queued commit. The workflow verifies its
 single base parent and final commit message with the trailers and human
-sign-offs in `gates`, before landing that commit.
+sign-offs in `gates`, before landing that commit. Use a successful full queue
+or `main` push run for the same commit as CI evidence.
 
 ### Choose a change class
 

@@ -10,6 +10,7 @@ env:
   CARGO_BUILD_WARNINGS: deny
 jobs:
   test:
+    name: macos-weekly
     runs-on: macos-15
     # A cold runner took 8 min to build and reached 5,624/6,626 tests at the 25 min limit.
     timeout-minutes: 50

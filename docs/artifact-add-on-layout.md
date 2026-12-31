@@ -156,8 +156,8 @@ packages by name. Build the optional bundle using the
 - **Existing product gates.** Keep the dependency direction from add-on
   to existing interfaces. Check the resolved CLI and server dependency
   and feature graphs in the actual package builds. Run the existing
-  purity, licensing, unsafe, dependency-inventory, and CI change classifier
-  gates when adding the crate. Check the resolved add-on graph, including
+  purity, licensing, unsafe, and dependency-inventory gates when adding
+  the crate. Check the resolved add-on graph, including
   dev dependencies, for server-library edges. The repository's existing
   licence gate enforces that boundary. Use the project's existing dependency
   choices and exact pins if the service needs new dependencies.

@@ -19,7 +19,7 @@ jobs:
     permissions: { contents: read }
     env:
       # env outranks rust-toolchain.toml, as in lint's MSRV check.
-      # libFuzzer's -Z sanitizer flags need nightly (PR CI replays the
+      # libFuzzer's -Z sanitizer flags need nightly (full CI replays the
       # corpus on stable instead; this lane is the only nightly
       # consumer).
       RUSTUP_TOOLCHAIN: nightly

@@ -192,6 +192,7 @@ class ReadyCanaryTests(unittest.TestCase):
                 call(response)
 
     def test_public_guard_cli_rejects_changed_bytes_and_symlink(self):
+        """Reject a changed or symlinked canary workflow through the public CLI."""
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "scripts").mkdir()
@@ -200,11 +201,14 @@ class ReadyCanaryTests(unittest.TestCase):
             guard = root / "scripts/check-fork-guard.py"
             copied = workflows / WORKFLOW.name
             shutil.copy2(GUARD_SPEC.origin, guard)
+            for name in ("check-ci-freshness.py", "ci-job-results.py"):
+                shutil.copy2(SCRIPT.with_name(name), guard.with_name(name))
             shutil.copy2(WORKFLOW, copied)
-            for name in (GUARD.PR_METADATA_WORKFLOW, "ci.yml"):
+            for name in (GUARD.PR_METADATA_WORKFLOW, GUARD.CANDIDATE_PATH.name, "ci.yml"):
                 shutil.copy2(WORKFLOW.with_name(name), workflows)
             command = [sys.executable, "-I", str(guard), "--public"]
-            self.assertEqual(subprocess.run(command, capture_output=True).returncode, 0)
+            accepted = subprocess.run(command, capture_output=True, text=True)
+            self.assertEqual(accepted.returncode, 0, accepted.stderr)
             copied.write_bytes(copied.read_bytes() + b"\n")
             changed = subprocess.run(command, capture_output=True, text=True)
             self.assertEqual(changed.returncode, 1)
