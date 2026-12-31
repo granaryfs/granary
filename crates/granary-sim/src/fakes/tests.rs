@@ -255,7 +255,7 @@ fn named_create_full_and_slow_have_distinct_durable_effects() {
     let rows = crate::scenario::store_ops(&trace, 0);
     assert_eq!(
         rows.iter()
-            .map(|row| (row.effect, row.outcome))
+            .map(|row| (row.effect, row.outcome.clone()))
             .collect::<Vec<_>>(),
         [
             (
@@ -536,10 +536,12 @@ fn every_store_operation_suspends_exactly_once() {
     let next = pends_once(store.replace_named(NAMED, revision, vec![2])).unwrap();
     check_kind();
     assert_ne!(next, revision);
+    pends_once(store.list_prefix_page("control/", 1, None)).unwrap();
+    check_kind();
     assert_eq!(
         store.store_ops(),
-        12,
-        "twelve store operations, twelve indices"
+        13,
+        "thirteen store operations, thirteen indices"
     );
 
     // Every remote operation the artifact's vocabulary knows about
@@ -567,6 +569,7 @@ fn every_store_operation_suspends_exactly_once() {
             StoreOp::CreateNamed,
             StoreOp::GetNamed,
             StoreOp::ReplaceNamed,
+            StoreOp::ListPrefixPage,
         ]
     );
 }
@@ -1164,7 +1167,7 @@ fn admin_plants_lists_and_deletes_any_seq_outside_the_seam() {
         .entries()
         .iter()
         .filter(|e| e.node == Sim::ADMIN_NODE)
-        .map(|e| (&e.op, e.outcome))
+        .map(|e| (&e.op, e.outcome.clone()))
         .collect();
     assert_eq!(admin_entries.len(), 10, "{}", trace.render());
     assert!(
@@ -1515,7 +1518,7 @@ fn occupied_root_leaves_collision_unfired() {
         .iter()
         .filter_map(|entry| {
             if let Op::AdminPlantRoot { addr, .. } = &entry.op {
-                Some((*addr, entry.outcome))
+                Some((*addr, entry.outcome.clone()))
             } else {
                 None
             }
@@ -1743,7 +1746,7 @@ fn delayed_refusal_arms_probe_only_on_delivery() {
             .entries()
             .iter()
             .filter_map(|entry| match entry.op {
-                Op::DeliverAnswer { answer_of } => Some((answer_of, entry.outcome)),
+                Op::DeliverAnswer { answer_of } => Some((answer_of, entry.outcome.clone())),
                 _ => None,
             })
             .collect();
@@ -1943,7 +1946,7 @@ fn delivery_repeated_request_survives_crash() {
     assert_eq!(read.op, oracle_read.op);
     assert_eq!(read.node, 1);
     assert_eq!(
-        [original, copy].map(|entry| (entry.release_of, entry.effect, entry.outcome)),
+        [original, copy].map(|entry| (entry.release_of, entry.effect, entry.outcome.clone())),
         [
             (None, Some(StoreEffect::Created), Outcome::Ok),
             (Some(0), Some(StoreEffect::Rewritten), Outcome::NoAnswer),
@@ -1985,7 +1988,7 @@ fn delivery_repeated_replace_checks_original_revision() {
     assert_eq!(copy.op, original.op);
     assert!(matches!(read.op, Op::GetNamed { .. }));
     assert_eq!(
-        [original, copy].map(|entry| (entry.release_of, entry.effect, entry.outcome)),
+        [original, copy].map(|entry| (entry.release_of, entry.effect, entry.outcome.clone())),
         [
             (None, Some(StoreEffect::Rewritten), Outcome::Ok),
             (
@@ -2050,7 +2053,11 @@ fn delivery_repeated_replace_can_commit_after_refusal() {
     };
     assert!(matches!(original.op, Op::ReplaceNamed { revision: 1, .. }));
     assert_eq!(
-        (original.release_of, original.effect, original.outcome),
+        (
+            original.release_of,
+            original.effect,
+            original.outcome.clone()
+        ),
         (
             None,
             Some(StoreEffect::Refused(TraceError::Precondition)),
@@ -2193,7 +2200,7 @@ fn create_named_ok(store: &SimStore, name: &str, bytes: &[u8]) -> NamedRevision 
 fn node_outcomes(sim: &Sim, node: u32) -> Vec<(Option<StoreEffect>, Outcome)> {
     crate::scenario::store_ops(&sim.trace(), node)
         .into_iter()
-        .map(|e| (e.effect, e.outcome))
+        .map(|e| (e.effect, e.outcome.clone()))
         .collect()
 }
 
@@ -2627,7 +2634,17 @@ fn damage_missing_hides_present_objects_and_preserves_store() {
     );
     assert_eq!(
         node_outcomes(&sim, 1),
-        [miss, exists, ok, miss, ok, miss, ok, miss, ok]
+        [
+            miss.clone(),
+            exists,
+            ok.clone(),
+            miss.clone(),
+            ok.clone(),
+            miss.clone(),
+            ok.clone(),
+            miss,
+            ok
+        ]
     );
 }
 
@@ -2740,7 +2757,7 @@ fn damage_with_delayed_and_repeated_writes_on_same_name() {
         .trace()
         .entries()
         .iter()
-        .map(|e| (e.node, e.release_of, e.effect, e.outcome))
+        .map(|e| (e.node, e.release_of, e.effect, e.outcome.clone()))
         .collect();
     assert_eq!(
         summary,
@@ -2860,10 +2877,16 @@ fn damage_hits_exact_occurrence() {
             let named_outcomes: Vec<_> = crate::scenario::store_ops(&sim.trace(), 1)
                 .into_iter()
                 .filter(|e| matches!(e.op, Op::GetNamed { .. }))
-                .map(|e| e.outcome)
+                .map(|e| e.outcome.clone())
                 .collect();
             let expected: Vec<_> = (0..3)
-                .map(|i| if i == target { damaged } else { Outcome::Ok })
+                .map(|i| {
+                    if i == target {
+                        damaged.clone()
+                    } else {
+                        Outcome::Ok
+                    }
+                })
                 .collect();
             assert_eq!(named_outcomes, expected);
             assert_eq!(
@@ -2967,4 +2990,898 @@ fn damage_unapplicable_and_unsupported_stay_unfired() {
             .collect::<Vec<_>>(),
         vec![Outcome::Ok; 16]
     );
+}
+
+/// A raw prefix and byte order determine membership, with metadata from exact reads.
+#[test]
+fn named_page_order_and_limits() {
+    let sim = Sim::new();
+    let store = sim.node(0, Faults::none());
+    let oracle = sim.oracle();
+    for name in ["p/é", "p0", "p/A", "p", "p/a", "p/a/x", "p/", ""] {
+        create_named_ok(&store, name, name.as_bytes());
+    }
+    for (prefix, limit, after, names, next) in [
+        ("p/", 0, None, &[][..], None),
+        ("p/", 1, None, &["p/"][..], Some("p/")),
+        ("p/", 1, Some("p/"), &["p/A"][..], Some("p/A")),
+        (
+            "p/",
+            5,
+            None,
+            &["p/", "p/A", "p/a", "p/a/x", "p/é"][..],
+            None,
+        ),
+        (
+            "p/",
+            usize::MAX,
+            None,
+            &["p/", "p/A", "p/a", "p/a/x", "p/é"][..],
+            None,
+        ),
+        ("", 1, None, &[""][..], Some("")),
+        ("", 1, Some(""), &["p"][..], Some("p")),
+        ("absent/", 1, None, &[][..], None),
+        ("p/", 1, Some("z"), &[][..], None),
+        ("p/", 1, Some("a"), &["p/"][..], Some("p/")),
+    ] {
+        let page = pends_once(store.list_prefix_page(prefix, limit, after)).unwrap();
+        assert_eq!(page.next_cursor.as_deref(), next);
+        assert_eq!(page.objects.len(), names.len());
+        for (object, &name) in page.objects.iter().zip(names) {
+            let (bytes, revision) = pends_once(oracle.get_named(name)).unwrap().unwrap();
+            assert_eq!(
+                (&*object.name, object.size, object.revision),
+                (name, bytes.len(), revision)
+            );
+        }
+    }
+}
+
+/// Resumption consults live state even when the last name on the prior page is gone.
+#[test]
+fn named_page_resume_after_write_and_delete() {
+    let sim = Sim::new();
+    let store = sim.node(0, Faults::none());
+    let oracle = sim.oracle();
+    for name in ["p/a", "p/c", "p/d"] {
+        create_named_ok(&store, name, b"old");
+    }
+    let first = pends_once(store.list_prefix_page("p/", 1, None)).unwrap();
+    assert_eq!(first.next_cursor.as_deref(), Some("p/a"));
+    let new = create_named_ok(&store, "p/b", b"new entry");
+    assert!(lock(&sim.world.state).named.remove("p/a").is_some());
+    assert!(lock(&sim.world.state).named.remove("p/c").is_some());
+    assert_eq!(pends_once(oracle.get_named("p/a")), Ok(None));
+    assert_eq!(
+        pends_once(oracle.get_named("p/b")),
+        Ok(Some((b"new entry".to_vec(), new)))
+    );
+    let next = pends_once(store.list_prefix_page("p/", 1, first.next_cursor.as_deref())).unwrap();
+    assert_eq!(
+        next.objects,
+        vec![NamedObject {
+            name: "p/b".into(),
+            size: 9,
+            revision: new
+        }]
+    );
+    assert_eq!(next.next_cursor.as_deref(), Some("p/b"));
+    let last = pends_once(store.list_prefix_page("p/", 1, next.next_cursor.as_deref())).unwrap();
+    assert_eq!(last.objects[0].name, "p/d");
+    assert_eq!(last.next_cursor, None);
+}
+
+/// Lost requests and lost answers leave distinct effects in the common store trace.
+#[test]
+fn named_page_loss_distinguishes_request_and_answer() {
+    let sim = Sim::new();
+    let writer = sim.node(0, Faults::none());
+    let revision = create_named_ok(&writer, "p/a", b"held");
+    let reader = sim.node(
+        1,
+        faults_on(&[
+            (StoreOp::ListPrefixPage, 0, StoreFault::LoseRequest),
+            (StoreOp::ListPrefixPage, 1, StoreFault::LoseAnswer),
+        ]),
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            pends_once(reader.list_prefix_page("p/", 1, None)),
+            Err(injected())
+        );
+        assert_eq!(
+            pends_once(sim.oracle().get_named("p/a")),
+            Ok(Some((b"held".to_vec(), revision)))
+        );
+    }
+    assert_eq!(
+        node_outcomes(&sim, 1),
+        [
+            (
+                Some(StoreEffect::None),
+                Outcome::Failed(TraceError::Injected)
+            ),
+            (
+                Some(StoreEffect::Read),
+                Outcome::Failed(TraceError::Injected)
+            ),
+        ]
+    );
+    assert_eq!(reader.store_ops(), 2);
+    assert!(reader.unfired_faults().is_empty());
+}
+
+/// Held and repeated requests execute through the shared queue, independent of oracle reads.
+#[test]
+fn named_page_held_requests_release_through_store_queue() {
+    for (fault, got_answer) in [
+        (StoreFault::DelayRequest { release_after: 1 }, false),
+        (StoreFault::RepeatRequest { release_after: 1 }, true),
+    ] {
+        let sim = Sim::new();
+        let writer = sim.node(0, Faults::none());
+        let reader = sim.node(1, faults_on(&[(StoreOp::ListPrefixPage, 0, fault)]));
+        let reply = pends_once(reader.list_prefix_page("p/", 2, None));
+        if got_answer {
+            assert!(reply.unwrap().objects.is_empty());
+        } else {
+            assert_eq!(reply, Err(injected()));
+        }
+        let revision = create_named_ok(&writer, "p/a", b"inserted");
+        assert_eq!(
+            pends_once(sim.oracle().get_named("p/a")),
+            Ok(Some((b"inserted".to_vec(), revision)))
+        );
+        assert!(
+            sim.trace()
+                .entries()
+                .iter()
+                .all(|entry| entry.release_of.is_none())
+        );
+        pends_once(writer.get_named("p/a")).unwrap();
+        let trace = sim.trace();
+        let release = trace
+            .entries()
+            .iter()
+            .find(|entry| entry.release_of == Some(0))
+            .unwrap();
+        assert_eq!(release.op, trace.entries()[0].op);
+        assert_eq!(release.outcome, Outcome::NoAnswer);
+        assert_eq!(release.effect, Some(StoreEffect::Read));
+        assert_eq!(reader.store_ops(), 1);
+        assert!(reader.unfired_faults().is_empty());
+
+        // The execution at release, rather than the empty state at admission, is the
+        // predecessor for the missed page after a subsequent write.
+        create_named_ok(&writer, "p/b", b"new");
+        let stale = sim.node(
+            2,
+            faults_on(&[(
+                StoreOp::ListPrefixPage,
+                0,
+                StoreFault::StaleAnswer { versions_back: 1 },
+            )]),
+        );
+        let old = pends_once(stale.list_prefix_page("p/", 2, None)).unwrap();
+        assert_eq!(
+            old.objects,
+            [NamedObject {
+                name: "p/a".into(),
+                size: 8,
+                revision
+            }]
+        );
+    }
+}
+
+/// A delayed answer retains the earlier metadata, or stays undelivered after process death.
+#[test]
+fn named_page_delayed_delivery_and_process_death() {
+    for kill in [false, true] {
+        let sim = Sim::new();
+        let reader = sim.node(
+            1,
+            faults_on(&[(
+                StoreOp::ListPrefixPage,
+                0,
+                StoreFault::DelayAnswer { polls: 1 },
+            )]),
+        );
+        let writer = sim.node(0, Faults::none());
+        let original = create_named_ok(&writer, "p/a", b"old");
+        let mut page = pin!(reader.list_prefix_page("p/", 2, None));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(page.as_mut().poll(&mut cx).is_pending());
+        assert!(page.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(sim.trace().entries()[1].outcome, Outcome::NoAnswer);
+        let new =
+            pends_once(writer.replace_named("p/a", original, b"replacement".to_vec())).unwrap();
+        if kill {
+            sim.kill_process(1);
+            assert_eq!(page.as_mut().poll(&mut cx), Poll::Ready(Err(injected())));
+        } else {
+            let Poll::Ready(Ok(old)) = page.as_mut().poll(&mut cx) else {
+                panic!("expected the delayed page");
+            };
+            assert_eq!(
+                old.objects,
+                [NamedObject {
+                    name: "p/a".into(),
+                    size: 3,
+                    revision: original
+                }]
+            );
+        }
+        assert_eq!(
+            pends_once(sim.oracle().get_named("p/a")),
+            Ok(Some((b"replacement".to_vec(), new)))
+        );
+        assert_eq!(
+            sim.trace()
+                .entries()
+                .iter()
+                .filter(|entry| matches!(entry.op, Op::DeliverAnswer { answer_of: 1 }))
+                .count(),
+            usize::from(!kill)
+        );
+        assert!(reader.unfired_faults().is_empty());
+    }
+}
+
+/// Repeated deliveries carry the same full payload from one read.
+#[test]
+fn named_page_repeated_answer_records_both_payloads() {
+    let sim = Sim::new();
+    let writer = sim.node(0, Faults::none());
+    let rev = create_named_ok(&writer, "p/a", b"data");
+    create_named_ok(&writer, "p/b", b"more");
+    let reader = sim.node(
+        1,
+        faults_on(&[(StoreOp::ListPrefixPage, 0, StoreFault::RepeatAnswer)]),
+    );
+    let page = pends_once(reader.list_prefix_page("p/", 1, Some("p/0"))).unwrap();
+    assert_eq!(
+        pends_once(sim.oracle().get_named("p/a")),
+        Ok(Some((b"data".to_vec(), rev)))
+    );
+    assert_eq!(page.next_cursor.as_deref(), Some("p/a"));
+    assert_eq!(
+        page.objects,
+        [NamedObject {
+            name: "p/a".into(),
+            size: 4,
+            revision: rev
+        }]
+    );
+    let trace = sim.trace();
+    let call = &trace.entries()[2];
+    assert_eq!(
+        call.op,
+        Op::ListPrefixPage {
+            prefix: "p/".into(),
+            max_keys: 1,
+            after: Some("p/0".into())
+        }
+    );
+    assert_eq!(call.effect, Some(StoreEffect::Read));
+    assert_eq!(call.outcome, Outcome::NoAnswer);
+    for entry in &trace.entries()[3..5] {
+        assert_eq!(entry.op, Op::DeliverAnswer { answer_of: 2 });
+        assert_eq!(entry.effect, None);
+        assert_eq!(
+            entry.outcome,
+            Outcome::NamedPage {
+                page: Arc::new(page.clone()),
+                damage: None
+            }
+        );
+    }
+    assert_eq!(
+        trace
+            .render()
+            .matches(
+                "deliver-answer answer-of=2 -> page(next=702f61 name=702f61 size=4 revision=1)"
+            )
+            .count(),
+        2
+    );
+    assert!(reader.unfired_faults().is_empty());
+}
+
+/// A partial page loses its token, and omission can leave a valid-looking gap.
+#[test]
+fn named_page_cut_and_omission_leave_stored_names_intact() {
+    let sim = Sim::new();
+    let writer = sim.node(0, Faults::none());
+    let revisions = ["p/a", "p/b", "p/c"].map(|name| create_named_ok(&writer, name, b"stored"));
+    let reader = sim.node(
+        1,
+        faults_on(&[
+            (
+                StoreOp::ListPrefixPage,
+                0,
+                StoreFault::PartialAnswer { len: 1 },
+            ),
+            (StoreOp::ListPrefixPage, 1, StoreFault::MissingAnswer),
+            (
+                StoreOp::ListPrefixPage,
+                2,
+                StoreFault::PartialAnswer { len: 2 },
+            ),
+            (StoreOp::ListPrefixPage, 3, StoreFault::MissingAnswer),
+            (
+                StoreOp::ListPrefixPage,
+                4,
+                StoreFault::PartialAnswer { len: 0 },
+            ),
+            (StoreOp::ListPrefixPage, 5, StoreFault::MissingAnswer),
+        ]),
+    );
+    for (limit, names, next, damage) in [
+        (
+            2,
+            &["p/a"][..],
+            None,
+            Some(AnswerDamage::Partial { len: 1 }),
+        ),
+        (2, &["p/b"][..], Some("p/b"), Some(AnswerDamage::Missing)),
+        (2, &["p/a", "p/b"][..], Some("p/b"), None),
+        (0, &[][..], None, None),
+        (2, &[][..], None, Some(AnswerDamage::Partial { len: 0 })),
+        (1, &[][..], Some("p/a"), Some(AnswerDamage::Missing)),
+    ] {
+        let page = pends_once(reader.list_prefix_page("p/", limit, None)).unwrap();
+        assert_eq!(
+            page.objects
+                .iter()
+                .map(|object| object.name.as_str())
+                .collect::<Vec<_>>(),
+            names
+        );
+        assert_eq!(page.next_cursor.as_deref(), next);
+        let trace = sim.trace();
+        assert_eq!(
+            crate::scenario::store_ops(&trace, 1)
+                .last()
+                .unwrap()
+                .outcome,
+            Outcome::NamedPage {
+                page: Arc::new(page),
+                damage
+            }
+        );
+        for (name, revision) in ["p/a", "p/b", "p/c"].into_iter().zip(revisions) {
+            assert_eq!(
+                pends_once(sim.oracle().get_named(name)),
+                Ok(Some((b"stored".to_vec(), revision)))
+            );
+        }
+    }
+    assert_eq!(
+        reader.unfired_faults(),
+        fault_list(&[
+            (
+                StoreOp::ListPrefixPage,
+                2,
+                StoreFault::PartialAnswer { len: 2 }
+            ),
+            (StoreOp::ListPrefixPage, 3, StoreFault::MissingAnswer),
+        ])
+    );
+}
+
+/// Repeating a predecessor page replays its token and revisions even after replacement.
+#[test]
+fn named_page_fault_repeats_predecessor() {
+    let sim = Sim::new();
+    let writer = sim.node(0, Faults::none());
+    let old = create_named_ok(&writer, "p/a", b"old");
+    let second = create_named_ok(&writer, "p/b", b"second");
+    let reader = sim.node(
+        1,
+        faults_on(&[
+            (StoreOp::ListPrefixPage, 0, StoreFault::RepeatPage),
+            (StoreOp::ListPrefixPage, 1, StoreFault::RepeatPage),
+            (StoreOp::ListPrefixPage, 2, StoreFault::RepeatPage),
+            (StoreOp::ListPrefixPage, 3, StoreFault::RepeatPage),
+            (StoreOp::ListPrefixPage, 4, StoreFault::RepeatPage),
+            (StoreOp::ListPrefixPage, 5, StoreFault::RepeatPage),
+            (StoreOp::ListPrefixPage, 6, StoreFault::RepeatPage),
+        ]),
+    );
+    let first = pends_once(reader.list_prefix_page("p/", 1, None)).unwrap();
+    let new = pends_once(writer.replace_named("p/a", old, b"replacement".to_vec())).unwrap();
+    let repeated =
+        pends_once(reader.list_prefix_page("p/", 1, first.next_cursor.as_deref())).unwrap();
+    assert_eq!(repeated, first);
+    assert_eq!(
+        node_outcomes(&sim, 1)[1],
+        (
+            Some(StoreEffect::Read),
+            Outcome::NamedPage {
+                page: Arc::new(first.clone()),
+                damage: Some(AnswerDamage::RepeatedPage),
+            }
+        )
+    );
+    let different_limit =
+        pends_once(reader.list_prefix_page("p/", 2, first.next_cursor.as_deref())).unwrap();
+    assert_eq!(
+        different_limit.objects,
+        [NamedObject {
+            name: "p/b".into(),
+            size: 6,
+            revision: second
+        }]
+    );
+    let different_prefix =
+        pends_once(reader.list_prefix_page("q/", 1, first.next_cursor.as_deref())).unwrap();
+    assert!(different_prefix.objects.is_empty());
+    let terminal = pends_once(reader.list_prefix_page("p/", 3, None)).unwrap();
+    assert_eq!(terminal.objects.len(), 2);
+    assert_eq!(terminal.next_cursor, None);
+    let unmatched = pends_once(reader.list_prefix_page("p/", 1, Some("p/az"))).unwrap();
+    assert_eq!(unmatched.objects[0].name, "p/b");
+    assert_eq!(unmatched.next_cursor, None);
+    let from_start = pends_once(reader.list_prefix_page("p/", 1, None)).unwrap();
+    assert_eq!(from_start.objects[0].revision, new);
+    assert_eq!(
+        pends_once(sim.oracle().get_named("p/a")),
+        Ok(Some((b"replacement".to_vec(), new)))
+    );
+    assert_eq!(
+        pends_once(sim.oracle().get_named("p/b")),
+        Ok(Some((b"second".to_vec(), second)))
+    );
+    assert_eq!(
+        reader.unfired_faults(),
+        fault_list(&[
+            (StoreOp::ListPrefixPage, 0, StoreFault::RepeatPage),
+            (StoreOp::ListPrefixPage, 2, StoreFault::RepeatPage),
+            (StoreOp::ListPrefixPage, 3, StoreFault::RepeatPage),
+            (StoreOp::ListPrefixPage, 4, StoreFault::RepeatPage),
+            (StoreOp::ListPrefixPage, 5, StoreFault::RepeatPage),
+            (StoreOp::ListPrefixPage, 6, StoreFault::RepeatPage),
+        ])
+    );
+}
+
+/// Rollback retains the predecessor until a reread supersedes it for the same continuation.
+#[test]
+fn named_page_repeat_uses_latest_predecessor_after_rollback() {
+    let sim = Sim::new();
+    let writer = sim.node(0, Faults::none());
+    for name in ["p/a", "p/c", "p/d"] {
+        create_named_ok(&writer, name, b"stored");
+    }
+    let point = sim.snapshot_store();
+    let first = pends_once(writer.list_prefix_page("p/", 2, None)).unwrap();
+    assert_eq!(first.next_cursor.as_deref(), Some("p/c"));
+    create_named_ok(&writer, "p/b", b"new");
+    let intervening = pends_once(writer.list_prefix_page("p/", 2, Some("p/a"))).unwrap();
+    assert_eq!(intervening.next_cursor.as_deref(), Some("p/c"));
+    assert_ne!(intervening, first);
+    let reader = sim.node(
+        1,
+        faults_on(&[
+            (StoreOp::ListPrefixPage, 0, StoreFault::RepeatPage),
+            (StoreOp::ListPrefixPage, 1, StoreFault::RepeatPage),
+            (StoreOp::ListPrefixPage, 2, StoreFault::RepeatPage),
+        ]),
+    );
+    assert_eq!(
+        pends_once(reader.list_prefix_page("p/", 2, Some("p/c"))),
+        Ok(intervening.clone())
+    );
+    assert!(sim.rollback_store(point, RollbackDomain::Control));
+    assert_eq!(
+        pends_once(reader.list_prefix_page("p/", 2, Some("p/c"))),
+        Ok(intervening)
+    );
+    assert_eq!(
+        pends_once(writer.list_prefix_page("p/", 2, None)),
+        Ok(first.clone())
+    );
+
+    assert_eq!(
+        pends_once(reader.list_prefix_page("p/", 2, Some("p/c"))),
+        Ok(first)
+    );
+    assert!(reader.unfired_faults().is_empty());
+}
+
+/// A resumed call needs a matching predecessor executed by a run node.
+#[test]
+fn named_page_repeat_without_predecessor_stays_unfired() {
+    for oracle_only in [false, true] {
+        let sim = Sim::new();
+        let writer = sim.node(0, Faults::none());
+        create_named_ok(&writer, "p/a", b"first");
+        let revision = create_named_ok(&writer, "p/b", b"second");
+        if oracle_only {
+            let first = pends_once(sim.oracle().list_prefix_page("p/", 1, None)).unwrap();
+            assert_eq!(first.next_cursor.as_deref(), Some("p/a"));
+        }
+        let planned = [(StoreOp::ListPrefixPage, 0, StoreFault::RepeatPage)];
+        let reader = sim.node(1, faults_on(&planned));
+        let page = pends_once(reader.list_prefix_page("p/", 1, Some("p/a"))).unwrap();
+        assert_eq!(
+            page.objects,
+            [NamedObject {
+                name: "p/b".into(),
+                size: 6,
+                revision
+            }]
+        );
+        assert_eq!(page.next_cursor, None);
+        assert_eq!(
+            node_outcomes(&sim, 1),
+            [(
+                Some(StoreEffect::Read),
+                Outcome::NamedPage {
+                    page: Arc::new(page),
+                    damage: None,
+                }
+            )]
+        );
+        assert_eq!(reader.unfired_faults(), fault_list(&planned));
+    }
+}
+
+/// A page ignores unsupported faults and a direct named read ignores a page repeat.
+#[test]
+fn named_page_unsupported_faults_stay_unfired() {
+    let sim = Sim::new();
+    let writer = sim.node(0, Faults::none());
+    let revision = create_named_ok(&writer, "p/a", b"stored");
+    let planned = [
+        (StoreOp::GetNamed, 0, StoreFault::RepeatPage),
+        (
+            StoreOp::ListPrefixPage,
+            0,
+            StoreFault::CorruptAnswer { offset: 0 },
+        ),
+        (StoreOp::ListPrefixPage, 1, StoreFault::Full),
+        (StoreOp::ListPrefixPage, 2, StoreFault::Collision),
+    ];
+    let reader = sim.node(1, faults_on(&planned));
+    let expected = NamedPage {
+        objects: vec![NamedObject {
+            name: "p/a".into(),
+            size: 6,
+            revision,
+        }],
+        next_cursor: None,
+    };
+    for (_, occurrence, fault) in &planned[1..] {
+        assert_eq!(
+            pends_once(reader.list_prefix_page("p/", 1, None)),
+            Ok(expected.clone()),
+            "{fault:?}"
+        );
+        assert_eq!(
+            node_outcomes(&sim, 1)[usize::try_from(*occurrence).unwrap()],
+            (
+                Some(StoreEffect::Read),
+                Outcome::NamedPage {
+                    page: Arc::new(expected.clone()),
+                    damage: None
+                }
+            ),
+            "{fault:?}"
+        );
+    }
+    assert_eq!(
+        pends_once(reader.get_named("p/a")),
+        Ok(Some((b"stored".to_vec(), revision)))
+    );
+    assert_eq!(reader.unfired_faults(), fault_list(&planned));
+}
+
+/// Staleness can cross both writes and a control rollback, while data rollback leaves named objects alone.
+#[test]
+fn named_page_stale_versions_and_rollback() {
+    let sim = Sim::new();
+    let writer = sim.node(0, Faults::none());
+    let rev1 = create_named_ok(&writer, "p/a", b"old");
+    let point = sim.snapshot_store();
+    let earlier = pends_once(writer.list_prefix_page("p/", 2, None)).unwrap();
+    let rev2 = pends_once(writer.replace_named("p/a", rev1, b"newer".to_vec())).unwrap();
+    let rev_b = create_named_ok(&writer, "p/b", b"extra");
+    let stale = StoreFault::StaleAnswer { versions_back: 1 };
+    let reader = sim.node(
+        1,
+        faults_on(&[
+            (StoreOp::ListPrefixPage, 0, stale),
+            (
+                StoreOp::ListPrefixPage,
+                1,
+                StoreFault::Rollback {
+                    snapshot: point,
+                    domain: RollbackDomain::Data,
+                },
+            ),
+            (
+                StoreOp::ListPrefixPage,
+                2,
+                StoreFault::Rollback {
+                    snapshot: point,
+                    domain: RollbackDomain::Control,
+                },
+            ),
+            (StoreOp::ListPrefixPage, 3, stale),
+            (
+                StoreOp::ListPrefixPage,
+                4,
+                StoreFault::StaleAnswer { versions_back: 0 },
+            ),
+            (
+                StoreOp::ListPrefixPage,
+                5,
+                StoreFault::StaleAnswer { versions_back: 3 },
+            ),
+        ]),
+    );
+    let read = || pends_once(reader.list_prefix_page("p/", 2, None)).unwrap();
+    assert_eq!(read(), earlier);
+    let oracle = sim.oracle();
+    assert_eq!(
+        pends_once(oracle.get_named("p/a")),
+        Ok(Some((b"newer".to_vec(), rev2)))
+    );
+    let newer = read();
+    assert_eq!(
+        newer.objects,
+        [
+            NamedObject {
+                name: "p/a".into(),
+                size: 5,
+                revision: rev2
+            },
+            NamedObject {
+                name: "p/b".into(),
+                size: 5,
+                revision: rev_b
+            },
+        ]
+    );
+    assert_eq!(read(), earlier);
+    assert_eq!(read(), newer);
+    for _ in 0..2 {
+        assert_eq!(read(), earlier);
+    }
+    let outcomes = node_outcomes(&sim, 1);
+    for (index, page) in [(0, earlier), (3, newer)] {
+        assert_eq!(
+            outcomes[index].1,
+            Outcome::NamedPage {
+                page: Arc::new(page),
+                damage: Some(AnswerDamage::Stale { versions_back: 1 }),
+            },
+            "listing {index}"
+        );
+    }
+    assert_eq!(
+        pends_once(oracle.get_named("p/a")),
+        Ok(Some((b"old".to_vec(), rev1)))
+    );
+    assert_eq!(pends_once(oracle.get_named("p/b")), Ok(None));
+    assert_eq!(
+        reader.unfired_faults(),
+        fault_list(&[
+            (
+                StoreOp::ListPrefixPage,
+                4,
+                StoreFault::StaleAnswer { versions_back: 0 }
+            ),
+            (
+                StoreOp::ListPrefixPage,
+                5,
+                StoreFault::StaleAnswer { versions_back: 3 }
+            ),
+        ])
+    );
+}
+
+/// A stale fault stays unfired when rollback makes its selected page current again.
+#[test]
+fn named_page_stale_equal_after_rollback_stays_unfired() {
+    let sim = Sim::new();
+    let writer = sim.node(0, Faults::none());
+    create_named_ok(&writer, "p/a", b"old");
+    let point = sim.snapshot_store();
+    let earlier = pends_once(writer.list_prefix_page("p/", 2, None)).unwrap();
+    create_named_ok(&writer, "p/b", b"new");
+    let newer = pends_once(writer.list_prefix_page("p/", 2, None)).unwrap();
+    assert_ne!(newer, earlier);
+    assert!(sim.rollback_store(point, RollbackDomain::Control));
+    let planned = [(
+        StoreOp::ListPrefixPage,
+        0,
+        StoreFault::StaleAnswer { versions_back: 2 },
+    )];
+    let reader = sim.node(1, faults_on(&planned));
+    assert_eq!(
+        pends_once(reader.list_prefix_page("p/", 2, None)),
+        Ok(earlier.clone())
+    );
+    assert_eq!(
+        node_outcomes(&sim, 1),
+        [(
+            Some(StoreEffect::Read),
+            Outcome::NamedPage {
+                page: Arc::new(earlier),
+                damage: None
+            }
+        )]
+    );
+    assert_eq!(reader.unfired_faults(), fault_list(&planned));
+}
+
+/// Stale history distinguishes the prefix, limit and incoming continuation.
+#[test]
+fn named_page_stale_history_matches_the_full_request() {
+    for (prefix, limit, after) in [("", 2, None), ("p/", 1, None), ("p/", 2, Some("p/0"))] {
+        let sim = Sim::new();
+        let writer = sim.node(0, Faults::none());
+        let old = create_named_ok(&writer, "p/a", b"old");
+        pends_once(writer.list_prefix_page(prefix, limit, after)).unwrap();
+        let revision = pends_once(writer.replace_named("p/a", old, b"newer".to_vec())).unwrap();
+        let planned = [(
+            StoreOp::ListPrefixPage,
+            0,
+            StoreFault::StaleAnswer { versions_back: 1 },
+        )];
+        let reader = sim.node(1, faults_on(&planned));
+        let page = pends_once(reader.list_prefix_page("p/", 2, None)).unwrap();
+        assert_eq!(
+            page.objects,
+            [NamedObject {
+                name: "p/a".into(),
+                size: 5,
+                revision
+            }]
+        );
+        assert_eq!(page.next_cursor, None);
+        assert_eq!(reader.unfired_faults(), fault_list(&planned));
+    }
+}
+
+/// Local process and disk loss leave both remote page fault histories available.
+#[test]
+fn named_page_reply_history_survives_local_loss() {
+    for lose in [Sim::kill_process as fn(&Sim, u32), Sim::lose_disk] {
+        let sim = Sim::new();
+        let writer = sim.node(0, Faults::none());
+        let original = create_named_ok(&writer, "p/a", b"old");
+        create_named_ok(&writer, "p/b", b"second");
+        let observer = sim.node(1, Faults::none());
+        let first = pends_once(observer.list_prefix_page("p/", 1, None)).unwrap();
+        assert_eq!(first.next_cursor.as_deref(), Some("p/a"));
+        pends_once(writer.replace_named("p/a", original, b"newer".to_vec())).unwrap();
+
+        lose(&sim, 1);
+        let reader = sim.node(
+            1,
+            faults_on(&[
+                (StoreOp::ListPrefixPage, 0, StoreFault::RepeatPage),
+                (
+                    StoreOp::ListPrefixPage,
+                    1,
+                    StoreFault::StaleAnswer { versions_back: 1 },
+                ),
+            ]),
+        );
+        assert_eq!(
+            pends_once(reader.list_prefix_page("p/", 1, Some("p/a"))),
+            Ok(first.clone())
+        );
+        assert_eq!(
+            pends_once(reader.list_prefix_page("p/", 1, None)),
+            Ok(first)
+        );
+        assert!(reader.unfired_faults().is_empty());
+    }
+}
+
+/// A page requested by the oracle cannot supply a stale reply to a run node.
+#[test]
+fn named_page_oracle_does_not_seed_reply_history() {
+    let sim = Sim::new();
+    let writer = sim.node(0, Faults::none());
+    let oracle = sim.oracle();
+    let earlier = pends_once(oracle.list_prefix_page("p/", 2, None)).unwrap();
+    assert!(earlier.objects.is_empty());
+    let revision = create_named_ok(&writer, "p/a", b"new");
+    let planned = [(
+        StoreOp::ListPrefixPage,
+        0,
+        StoreFault::StaleAnswer { versions_back: 1 },
+    )];
+    let reader = sim.node(1, faults_on(&planned));
+    let page = pends_once(reader.list_prefix_page("p/", 2, None)).unwrap();
+    assert_eq!(
+        page.objects,
+        [NamedObject {
+            name: "p/a".into(),
+            size: 3,
+            revision
+        }]
+    );
+    assert_eq!(reader.unfired_faults(), fault_list(&planned));
+}
+
+/// Each seed delivers the page visible at execution and replays the same complete trace.
+#[test]
+fn named_page_trace_replays() {
+    let replay = |seed, names: &'static [&'static str]| {
+        let sim = Sim::new();
+        let writer = sim.node(0, Faults::none());
+        let reader = sim.node(
+            1,
+            faults_on(&[(StoreOp::ListPrefixPage, 0, StoreFault::RepeatAnswer)]),
+        );
+        let tasks: Vec<Task<()>> = vec![
+            Box::pin(async move {
+                writer.create_named("p/\n", b"data".to_vec()).await.unwrap();
+            }),
+            Box::pin(async move {
+                let page = reader.list_prefix_page("p/", 1, None).await.unwrap();
+                assert_eq!(
+                    page.objects
+                        .iter()
+                        .map(|object| object.name.as_str())
+                        .collect::<Vec<_>>(),
+                    names,
+                    "seed {seed}"
+                );
+            }),
+        ];
+        Scheduler::new(seed).run(tasks);
+        let trace = sim.trace();
+        assert!(
+            trace
+                .entries()
+                .iter()
+                .any(|entry| matches!(entry.outcome, Outcome::NamedPage { .. }))
+        );
+        assert_eq!(trace.render().lines().count(), trace.entries().len());
+        trace
+    };
+    for (seed, names) in [(0, &[][..]), (12, &["p/\n"][..]), (23, &[][..])] {
+        let first = replay(seed, names);
+        let second = replay(seed, names);
+        assert_eq!(first.render(), second.render());
+        assert_eq!(first, second);
+    }
+}
+
+/// Disk loss on admission still lets the read see remote objects.
+#[test]
+fn named_page_disk_loss_leaves_remote_state_intact() {
+    let sim = Sim::new();
+    let store = sim.node(
+        0,
+        faults_on(&[(StoreOp::ListPrefixPage, 0, StoreFault::DiskLoss)]),
+    );
+    let revision = create_named_ok(&store, "p/a", b"remote");
+    assert!(store.put_cache("p/a", b"disk".to_vec()));
+    assert!(store.put_memory("p/a", b"memory".to_vec()));
+    let page = pends_once(store.list_prefix_page("p/", 1, None)).unwrap();
+    assert_eq!(
+        page.objects,
+        [NamedObject {
+            name: "p/a".into(),
+            size: 6,
+            revision
+        }]
+    );
+    assert_eq!(store.get_cache("p/a"), None);
+    assert_eq!(store.get_memory("p/a"), Some(b"memory".to_vec()));
+    assert_eq!(
+        pends_once(sim.oracle().get_named("p/a")),
+        Ok(Some((b"remote".to_vec(), revision)))
+    );
+    assert!(store.unfired_faults().is_empty());
 }

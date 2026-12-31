@@ -10,6 +10,8 @@ use super::{
     LogPath, LogViolation, Op, Outcome, Refusal, RollbackDomain, StoreEffect, Trace, TraceError,
     TruncationDraw, Verdict, Volume,
 };
+use crate::fakes::{Faults, NamedCreate, NamedObject, Sim};
+use crate::sched::block_on;
 use std::io;
 
 const A: Address = Address::new([0xaa; 32]);
@@ -149,6 +151,48 @@ fn record_named(t: &mut Trace) {
         Outcome::Ok,
         None,
     );
+    let store = Sim::new().node(0, Faults::none());
+    let NamedCreate::Created(revision) =
+        block_on(store.create_named("p/\n", b"data".to_vec())).unwrap()
+    else {
+        panic!("expected the first named revision");
+    };
+    for (after, next, objects, damage) in [
+        (
+            Some("p/\n"),
+            Some("p/\n"),
+            vec![],
+            Some(AnswerDamage::RepeatedPage),
+        ),
+        (
+            None,
+            None,
+            vec![NamedObject {
+                name: "p/\n".into(),
+                size: 4,
+                revision,
+            }],
+            None,
+        ),
+    ] {
+        t.record_store(
+            0,
+            Op::ListPrefixPage {
+                prefix: "p/".into(),
+                max_keys: 2,
+                after: after.map(str::to_owned),
+            },
+            StoreEffect::Read,
+            Outcome::NamedPage {
+                page: super::Arc::new(super::NamedPage {
+                    objects,
+                    next_cursor: next.map(str::to_owned),
+                }),
+                damage,
+            },
+            None,
+        );
+    }
     t.record_store(
         0,
         Op::CreateNamed { name: A, addr: B },
@@ -604,6 +648,8 @@ fn render_pins_the_line_format() {
          n2 read-hint vol=demo effect=read -> no-answer\n\
          n2 deliver-answer answer-of=17 -> absent\n\
          n0 get-named name={a} effect=read -> ok\n\
+         n0 list-prefix-page prefix=702f max-keys=2 after=702f0a effect=read -> page(damage=repeated-page next=702f0a)\n\
+         n0 list-prefix-page prefix=702f max-keys=2 after=- effect=read -> page(next=- name=702f0a size=4 revision=1)\n\
          n0 create-named name={a} addr={b} effect=unchanged -> unchanged\n\
          n0 replace-named name={a} revision=43 addr={c} effect=refused(precondition) -> failed(precondition)\n\
          n4 admin-plant-named name={b} addr={c} effect=created -> ok\n\
@@ -855,6 +901,7 @@ fn single_entry_trace(node: u32, op: Op, outcome: Outcome) -> Trace {
 /// word tells a PUT from its later release or from an operator's plant,
 /// and the durable effect tells a held write's two fates apart.
 fn root_writing_corpus() -> Vec<(&'static str, Trace)> {
+    const DEFERRED: Outcome = Outcome::Failed(TraceError::Deferred);
     let one = |op, outcome| single_entry_trace(0, op, outcome);
     let (seq, addr) = (1, A);
     let put = |effect, outcome| {
@@ -872,9 +919,8 @@ fn root_writing_corpus() -> Vec<(&'static str, Trace)> {
         );
         t
     };
-    let deferred = Outcome::Failed(TraceError::Deferred);
     let release = |effect, release_of| {
-        let mut t = put(StoreEffect::None, deferred);
+        let mut t = put(StoreEffect::None, DEFERRED);
         t.record_store(
             0,
             Op::PutRoot {
@@ -883,7 +929,7 @@ fn root_writing_corpus() -> Vec<(&'static str, Trace)> {
                 addr,
             },
             StoreEffect::None,
-            deferred,
+            DEFERRED,
             None,
         );
         t.record_store(
@@ -910,8 +956,11 @@ fn root_writing_corpus() -> Vec<(&'static str, Trace)> {
     };
     let injected = Outcome::Failed(TraceError::Injected);
     vec![
-        ("put-root, deferred", put(StoreEffect::None, deferred)),
-        ("put-root, request lost", put(StoreEffect::None, injected)),
+        ("put-root, deferred", put(StoreEffect::None, DEFERRED)),
+        (
+            "put-root, request lost",
+            put(StoreEffect::None, injected.clone()),
+        ),
         ("put-root, answer lost", put(StoreEffect::Created, injected)),
         (
             "put-root, caller left",
@@ -1132,6 +1181,31 @@ fn local_writing_corpus() -> [(&'static str, Trace); 5] {
     })
 }
 
+/// Listing traces that differ only in cursor presence or answer damage.
+fn named_page_corpus() -> [(&'static str, Trace); 4] {
+    [
+        ("no cursors, clean page", None, None, None),
+        ("empty incoming cursor", Some(""), None, None),
+        ("empty outgoing cursor", None, Some(""), None),
+        ("damaged page", None, None, Some(AnswerDamage::Missing)),
+    ]
+    .map(|(name, after, next, damage)| {
+        let op = Op::ListPrefixPage {
+            prefix: String::new(),
+            max_keys: 1,
+            after: after.map(str::to_owned),
+        };
+        let outcome = Outcome::NamedPage {
+            page: super::Arc::new(super::NamedPage {
+                objects: vec![],
+                next_cursor: next.map(str::to_owned),
+            }),
+            damage,
+        };
+        (name, single_entry_trace(0, op, outcome))
+    })
+}
+
 /// Rule 5, as the property and not as an anecdote: no two
 /// structurally different traces render the same bytes. Each pair
 /// isolates a difference for the node, operation, outcome, durable
@@ -1229,6 +1303,7 @@ fn structurally_different_traces_never_render_identically() {
     .into_iter()
     .chain(root_writing_corpus())
     .chain(local_writing_corpus())
+    .chain(named_page_corpus())
     .collect();
     assert_distinct_renderings(&corpus);
 }
@@ -1241,7 +1316,7 @@ fn structurally_different_traces_never_render_identically() {
 /// a new arm satisfy the compiler alone.
 #[test]
 fn every_variant_really_builds_every_op() {
-    const OP_KINDS: usize = 25;
+    const OP_KINDS: usize = 26;
     /// Give each operation kind a distinct index for the fixture coverage check.
     fn kind(op: &Op) -> usize {
         match op {
@@ -1270,6 +1345,7 @@ fn every_variant_really_builds_every_op() {
             Op::ProcessDeath => 22,
             Op::SnapshotStore { .. } => 23,
             Op::PutLocal { .. } => 24,
+            Op::ListPrefixPage { .. } => 25,
         }
     }
     let mut seen: Vec<usize> = every_variant()
@@ -1291,7 +1367,7 @@ fn every_variant_really_builds_every_op() {
 /// and format tests cannot silently skip a new damage kind.
 #[test]
 fn every_variant_really_builds_every_answer_damage() {
-    const DAMAGE_KINDS: usize = 4;
+    const DAMAGE_KINDS: usize = 5;
     /// Map each answer damage variant to a distinct index without a catch-all arm.
     fn kind(damage: AnswerDamage) -> usize {
         match damage {
@@ -1299,13 +1375,18 @@ fn every_variant_really_builds_every_answer_damage() {
             AnswerDamage::Corrupt { .. } => 1,
             AnswerDamage::Stale { .. } => 2,
             AnswerDamage::Missing => 3,
+            AnswerDamage::RepeatedPage => 4,
         }
     }
     let mut seen: Vec<usize> = every_variant()
         .entries()
         .iter()
         .filter_map(|e| match e.outcome {
-            Outcome::Damaged(damage) => Some(kind(damage)),
+            Outcome::Damaged(damage)
+            | Outcome::NamedPage {
+                damage: Some(damage),
+                ..
+            } => Some(kind(damage)),
             _ => None,
         })
         .collect();
@@ -1360,6 +1441,7 @@ fn named_trace_operations_classify_only_invocations_as_store_ops() {
                 Op::ReleaseRoot { .. } => "root release",
                 Op::DeliverAnswer { .. } => "answer delivery",
                 Op::GetNamed { .. } => "named get",
+                Op::ListPrefixPage { .. } => "named page",
                 Op::CreateNamed { .. } => "named create",
                 Op::ReplaceNamed { .. } => "named replace",
                 Op::AdminPlantNamed { .. } => "competing create",
@@ -1386,6 +1468,8 @@ fn named_trace_operations_classify_only_invocations_as_store_ops() {
             ("root release", None),
             ("answer delivery", None),
             ("named get", Some(StoreOp::GetNamed)),
+            ("named page", Some(StoreOp::ListPrefixPage)),
+            ("named page", Some(StoreOp::ListPrefixPage)),
             ("named create", Some(StoreOp::CreateNamed)),
             ("named replace", Some(StoreOp::ReplaceNamed)),
             ("competing create", None),
