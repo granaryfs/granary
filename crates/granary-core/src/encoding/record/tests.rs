@@ -58,6 +58,18 @@ const ALL_OPERATIONS: [RecordOperation; 3] = [
     RecordOperation::Delete,
 ];
 
+/// The encoder's cap includes the signature the caller will append.
+#[test]
+fn namespace_signing_prefix_leaves_room_for_the_signature() {
+    let principal = PrincipalId::from_bytes([0x14; 16]);
+    for (cap, expected) in [(380, Err(RecordDecodeError::TooLarge)), (381, Ok(317))] {
+        let encoded = encode_provisioner_signed_prefix(principal, &[0; 32], cap, |bytes| {
+            bytes.extend_from_slice(&[0; 239]);
+        });
+        assert_eq!(encoded.map(|bytes| bytes.len()), expected, "cap {cap}");
+    }
+}
+
 #[test]
 fn record_header_and_hash_are_pinned() {
     assert_eq!(

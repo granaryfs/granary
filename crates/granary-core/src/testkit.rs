@@ -511,7 +511,10 @@ pub const RECORD_DECODE_MAX_BYTES: usize = crate::encoding::control_cover::COVER
 /// record and returns `Setting`. Selector 16 checks the complete birth and
 /// re-encodes its header and body on success. Selectors 17–19 check and re-encode
 /// the complete custody marker, inventory descriptor, and inline inventory member
-/// (reported as `AuthorityInventory`), respectively. Field probes require no trailing bytes.
+/// (reported as `AuthorityInventory`), respectively. Selector 20 decodes the
+/// complete namespace identity and checks that re-encoding reproduces the
+/// exact received signed prefix through the provisioner descriptor.
+/// Field probes require no trailing bytes.
 /// Returns `None` for empty or unknown selectors.
 ///
 /// # Errors
@@ -531,11 +534,11 @@ pub fn record_decode_probe(data: &[u8]) -> Option<Result<RecordKind, RecordDecod
     use crate::encoding::control_cover::ControlCover;
     use crate::encoding::control_slot::ControlSlot;
     use crate::encoding::record::{
-        AuthoritySet, BIRTH_MAX_BYTES, CUSTODY_CHECKSUM_LEN, HEADER_LEN, RecordOperation,
-        open_custody_record, open_record_for_operation,
+        AuthoritySet, BIRTH_MAX_BYTES, HEADER_LEN, RecordOperation, open_record_for_operation,
     };
     use crate::root::{
-        AuthorityInventory, Birth, CustodyMarker, CustodyMember, Grant, GrantId, VolumeSetting,
+        AuthorityInventory, Birth, CustodyMarker, CustodyMember, Grant, GrantId,
+        NAMESPACE_IDENTITY_MAX_BYTES, NamespaceIdentity, VolumeSetting,
     };
 
     let (&selector, bytes) = data.split_first()?;
@@ -557,23 +560,12 @@ pub fn record_decode_probe(data: &[u8]) -> Option<Result<RecordKind, RecordDecod
                 .and_then(|_| cursor.finish().map_err(Into::into))
                 .map(|()| RecordKind::Birth)
         }
-        4 => signed_record_decode_probe(bytes, RecordKind::NamespaceIdentity, 381),
-        5 => open_record_for_operation(
+        4 => signed_record_decode_probe(
             bytes,
-            RecordKind::CustodyMarker,
-            TEST_VERSION,
-            RecordOperation::Read,
-            271,
-        )
-        .and_then(open_custody_record)
-        .map(|custody| {
-            let received = bytes.split_last_chunk::<CUSTODY_CHECKSUM_LEN>();
-            assert_eq!(
-                received,
-                Some((custody.authenticated_prefix(), custody.checksum()))
-            );
-            RecordKind::CustodyMarker
-        }),
+            RecordKind::NamespaceIdentity,
+            NAMESPACE_IDENTITY_MAX_BYTES,
+        ),
+        5 => custody_frame_decode_probe(bytes),
         6..=8 => record_feature_decode_probe(selector, bytes),
         9..=12 => record_position_decode_probe(selector, bytes),
         13 => Grant::decode(bytes)
@@ -618,6 +610,15 @@ pub fn record_decode_probe(data: &[u8]) -> Option<Result<RecordKind, RecordDecod
             .and_then(|member| {
                 check_record_reencoding(bytes, RecordKind::AuthorityInventory, member.encode())
             }),
+        20 => NamespaceIdentity::decode(bytes, RecordOperation::Read).and_then(
+            |(identity, signed)| {
+                check_record_reencoding(
+                    signed.signed_prefix(),
+                    RecordKind::NamespaceIdentity,
+                    identity.encode_signed_prefix(),
+                )
+            },
+        ),
         _ => return None,
     })
 }
@@ -721,6 +722,28 @@ fn signed_record_decode_probe(
         open_record_envelope(bytes, kind, TEST_VERSION, RecordOperation::Read as u8, cap)?;
     open_signed_record(envelope)?;
     Ok(kind)
+}
+
+/// Opens the custody frame and checks its exact authenticated prefix and checksum slices.
+fn custody_frame_decode_probe(bytes: &[u8]) -> Result<RecordKind, RecordDecodeError> {
+    use crate::encoding::TEST_VERSION;
+    use crate::encoding::record::{
+        CUSTODY_CHECKSUM_LEN, RecordOperation, open_custody_record, open_record_for_operation,
+    };
+
+    let envelope = open_record_for_operation(
+        bytes,
+        RecordKind::CustodyMarker,
+        TEST_VERSION,
+        RecordOperation::Read,
+        271,
+    )?;
+    let custody = open_custody_record(envelope)?;
+    assert_eq!(
+        bytes.split_last_chunk::<CUSTODY_CHECKSUM_LEN>(),
+        Some((custody.authenticated_prefix(), custody.checksum()))
+    );
+    Ok(RecordKind::CustodyMarker)
 }
 
 /// Fuzz probe: cache-index decode totality + canonical form, for BOTH
