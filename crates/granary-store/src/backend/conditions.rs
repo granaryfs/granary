@@ -15,14 +15,20 @@ use granary_core::rng::{ProcessRng, Rng};
 use granary_core::rootstore::{RefusalKind, RootStoreError};
 use object_store::client::HttpErrorKind;
 use object_store::path::Path;
-use object_store::{Error as StoreError, ObjectStore, ObjectStoreExt, PutMode, UpdateVersion};
+use object_store::{
+    Error as StoreError, ObjectStore, ObjectStoreExt, PutMode, PutPayload, UpdateVersion,
+};
 use tokio::time::{Instant, sleep, timeout, timeout_at};
 
-use super::{collect_bounded, connection_unopened, http_error, put_revision};
+use super::{
+    CreateClient, CreateOutcome, LIST_PAGE_MAX_KEYS, MAX_S3_KEY_BYTES, collect_bounded,
+    connection_unopened, create_once, has_empty_path_segment, http_error, put_revision,
+};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const CONNECT_ATTEMPTS: u32 = 3;
 const CHECK_TIMEOUT: Duration = Duration::from_mins(2);
+const MAX_NUMBERED_CHECK_TIMEOUT: Duration = Duration::from_hours(24);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(15);
 const CLEANUP_WIDTH: usize = 32;
 const READ_CAP: u64 = 128;
@@ -30,6 +36,7 @@ const READ_CAP: u64 = 128;
 // Share the check deadline with requests only while polling the check.
 tokio::task_local! {
     static CHECK_DEADLINE: Instant;
+    static NUMBERED_REQUEST_TIMEOUT: Duration;
 }
 
 /// Reads the pausable clock shared by the probe's timers and send guards.
@@ -158,6 +165,13 @@ pub enum ConditionError {
         /// Keys whose absence could not be confirmed.
         remaining: BTreeSet<Path>,
     },
+    /// The supplied numbered scratch prefix or limits are invalid.
+    InvalidScratch {
+        /// The invalid configuration.
+        reason: &'static str,
+        /// Scratch prefix involved in the failure.
+        path: Path,
+    },
     /// An observation violated a condition.
     Failed {
         /// The violated condition.
@@ -258,6 +272,8 @@ impl fmt::Display for ConditionError {
                 }
                 Ok(())
             }
+            Self::InvalidScratch { reason, path } if path.is_root() => f.write_str(reason),
+            Self::InvalidScratch { reason, path } => write!(f, "{reason} at {path}"),
             Self::Failed { condition, path } => write!(
                 f,
                 "{condition} at {path}, so check that the store enforces conditional writes and provides consistent reads"
@@ -368,8 +384,7 @@ impl ProbeTargets<'_> {
         rounds: NonZeroU32,
     ) -> Result<ConditionReports, ConditionError> {
         let Self { data, control } = self;
-        if data.prefix.prefix_matches(control.prefix) || control.prefix.prefix_matches(data.prefix)
-        {
+        if scratch_prefixes_overlap(data.prefix, control.prefix) {
             return Err(ConditionError::ScratchPrefixesOverlap);
         }
         let (data, control, _) = Box::pin(poll_pair(
@@ -402,6 +417,358 @@ impl ProbeTargets<'_> {
                 control: Box::new(control),
             }),
         }
+    }
+}
+
+/// Bounds for the numbered scratch observations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProbeLimits {
+    /// Racing create rounds per destination, in addition to the seed.
+    pub rounds: u32,
+    /// Successful read body cap from 46 to 128 bytes, excluding transport reads of error bodies.
+    pub max_read_bytes: u64,
+    /// Maximum scratch keys per page.
+    pub page_size: usize,
+    /// Maximum pages available for the seed and racing keys.
+    pub max_pages: usize,
+    /// Positive time budget for each request, at most `check_timeout`.
+    pub request_timeout: Duration,
+    /// Positive total time budget, at most 24 hours, shared by the scratch destinations.
+    pub check_timeout: Duration,
+}
+
+/// The two handles and scratch prefix for one destination.
+#[derive(Debug)]
+pub struct NumberedProbeTarget<'a> {
+    /// Creates the seed, enters each race and reads back each key.
+    pub first: &'a CreateClient,
+    /// Enters each race and reads back each key.
+    pub second: &'a CreateClient,
+    /// Parent of the per-run scratch prefix.
+    pub prefix: &'a Path,
+}
+
+/// Observations made through the supplied scratch handles within the given limits.
+///
+/// Each destination acknowledged a seed and, in each round, one contender
+/// acknowledged the create and the other reported occupancy during an
+/// overlapping caller interval.
+/// Both handles returned the winning bytes and the same revision for each key.
+/// The create and read revisions agree on the fields both answers carry,
+/// with at least one field in common.
+#[derive(Debug)]
+pub struct NumberedProbeReport {
+    scratch_prefixes: Vec<Path>,
+    retained: BTreeSet<Path>,
+    limits: ProbeLimits,
+}
+
+impl NumberedProbeReport {
+    /// Run prefixes in target order.
+    #[must_use]
+    pub fn scratch_prefixes(&self) -> &[Path] {
+        &self.scratch_prefixes
+    }
+
+    /// Exact keys retained for isolated cleanup.
+    #[must_use]
+    pub fn retained(&self) -> &BTreeSet<Path> {
+        &self.retained
+    }
+
+    /// Limits used for these observations.
+    #[must_use]
+    pub fn limits(&self) -> &ProbeLimits {
+        &self.limits
+    }
+}
+
+/// Checks conditional creates and compares returned bytes, declared sizes and revisions.
+///
+/// The caller must supply handles that address the stated scratch destination,
+/// and the report does not prove that they do. Every attempted key that may
+/// exist is retained for isolated cleanup, including after a failed check.
+/// The S3 transport treats partial responses to full reads as full responses.
+///
+/// # Errors
+///
+/// Refuses invalid bounds, empty prefix segments, equal or nested prefixes, overlong keys,
+/// and failed or inconclusive observations.
+///
+/// # Panics
+///
+/// Requires a Tokio runtime with time enabled.
+///
+/// # Cancellation safety
+///
+/// Each possible effect is added to `pending` before a create can be sent.
+/// Keep that set after dropping the future because a create can arrive later.
+pub async fn check_numbered_storage(
+    first: NumberedProbeTarget<'_>,
+    second: Option<NumberedProbeTarget<'_>>,
+    limits: ProbeLimits,
+    pending: &mut BTreeSet<Path>,
+) -> Result<NumberedProbeReport, ConditionError> {
+    let run = scratch_run_name();
+    check_numbered_targets(
+        (first.first, first.second, first.prefix),
+        second.map(|target| (target.first, target.second, target.prefix)),
+        limits,
+        pending,
+        &run,
+    )
+    .await
+}
+
+type NumberedTarget<'a, C> = (&'a C, &'a C, &'a Path);
+
+/// Dispatches checked creates and supplies the reader on the same handle.
+trait NumberedClient: Sync {
+    fn reader(&self) -> &dyn ObjectStore;
+    fn create(
+        &self,
+        path: &Path,
+        payload: PutPayload,
+    ) -> impl Future<Output = CreateOutcome> + Send;
+}
+
+impl NumberedClient for CreateClient {
+    fn reader(&self) -> &dyn ObjectStore {
+        &self.0
+    }
+
+    async fn create(&self, path: &Path, payload: PutPayload) -> CreateOutcome {
+        create_once(self, path, payload).await
+    }
+}
+
+/// Creates the fresh run name used in scratch paths and payloads.
+fn scratch_run_name() -> String {
+    format!("conditions-{:016x}", ProcessRng::new().next_u64())
+}
+
+/// Checks prefix overlap in either direction and only at component boundaries.
+fn scratch_prefixes_overlap(first: &Path, second: &Path) -> bool {
+    first.prefix_matches(second) || second.prefix_matches(first)
+}
+
+/// Validates all targets and budgets before checking either destination.
+async fn check_numbered_targets<C: NumberedClient>(
+    first: NumberedTarget<'_, C>,
+    second: Option<NumberedTarget<'_, C>>,
+    limits: ProbeLimits,
+    pending: &mut BTreeSet<Path>,
+    run: &str,
+) -> Result<NumberedProbeReport, ConditionError> {
+    let key_count = u64::from(limits.rounds) + 1;
+    // Both creates use a run nonce, a sixteen-digit name and a contender suffix.
+    let body_len = run.len().saturating_add("/0000000000000000-a".len());
+    let invalid = if limits.rounds == 0 {
+        Some("rounds must be at least 1")
+    } else if !(body_len as u64..=READ_CAP).contains(&limits.max_read_bytes) {
+        Some("max_read_bytes must be between 46 and 128 bytes inclusive")
+    } else if !(1..=LIST_PAGE_MAX_KEYS).contains(&limits.page_size) {
+        Some("page_size must be between 1 and 1000 inclusive")
+    } else if key_count.div_ceil(limits.page_size as u64) > limits.max_pages as u64 {
+        Some("max_pages must cover the seed and all rounds at the given page_size")
+    } else if limits.check_timeout.is_zero() || limits.check_timeout > MAX_NUMBERED_CHECK_TIMEOUT {
+        Some("check_timeout must be positive and at most 24 hours")
+    } else if limits.request_timeout.is_zero() || limits.request_timeout > limits.check_timeout {
+        Some("request_timeout must be positive and at most check_timeout")
+    } else {
+        None
+    };
+    if let Some(reason) = invalid {
+        return Err(ConditionError::InvalidScratch {
+            reason,
+            path: first.2.clone(),
+        });
+    }
+    let deadline = now()
+        .checked_add(limits.check_timeout)
+        // Tokio rounds deadlines up to milliseconds when it registers a timer.
+        .filter(|deadline| deadline.checked_add(Duration::from_millis(1)).is_some())
+        .ok_or_else(|| ConditionError::InvalidScratch {
+            reason: "check_timeout is too long for the clock, use a shorter duration",
+            path: first.2.clone(),
+        })?;
+    let targets = [Some(first), second];
+    let mut scratch_prefixes = Vec::new();
+    for (_, _, prefix) in targets.into_iter().flatten() {
+        let scratch = prefix.clone().join(run);
+        let invalid = if has_empty_path_segment(prefix) {
+            Some("numbered scratch prefix must be nonempty and contain no empty segments")
+        } else if scratch.as_ref().len().saturating_add(17) > MAX_S3_KEY_BYTES {
+            Some("numbered scratch prefix must leave room for a key of at most 1024 bytes")
+        } else {
+            None
+        };
+        if let Some(reason) = invalid {
+            return Err(ConditionError::InvalidScratch {
+                reason,
+                path: prefix.clone(),
+            });
+        }
+        scratch_prefixes.push(scratch);
+    }
+    if let Some((_, _, prefix)) = second
+        && scratch_prefixes_overlap(first.2, prefix)
+    {
+        return Err(ConditionError::InvalidScratch {
+            reason: "numbered scratch prefixes must be disjoint",
+            path: prefix.clone(),
+        });
+    }
+
+    let mut retained = BTreeSet::new();
+    // Distinct contender suffixes also distinguish the destinations without growing the payload.
+    CHECK_DEADLINE
+        .scope(
+            deadline,
+            NUMBERED_REQUEST_TIMEOUT.scope(limits.request_timeout, async {
+                for ((target, scratch), suffixes) in targets
+                    .into_iter()
+                    .flatten()
+                    .zip(&scratch_prefixes)
+                    .zip([('a', 'b'), ('c', 'd')])
+                {
+                    for number in 1..=key_count {
+                        tokio::task::consume_budget().await;
+                        // NumberedScope::name includes a control prefix. Scratch uses the caller's prefix.
+                        let name = format!("{:016x}", !number);
+                        let path = scratch.clone().join(name);
+                        check_numbered_create(
+                            target,
+                            &path,
+                            run,
+                            suffixes,
+                            number != 1,
+                            limits.max_read_bytes,
+                            pending,
+                        )
+                        .await?;
+                        retained.insert(path);
+                    }
+                }
+                if now() >= deadline {
+                    return Err(timed_out("numbered scratch checks", first.2));
+                }
+                Ok(())
+            }),
+        )
+        .await?;
+    Ok(NumberedProbeReport {
+        scratch_prefixes,
+        retained,
+        limits,
+    })
+}
+
+/// Checks one seed create or racing pair without replaying any outcome.
+async fn check_numbered_create<C: NumberedClient>(
+    (first, second, _): NumberedTarget<'_, C>,
+    path: &Path,
+    run: &str,
+    (left_suffix, right_suffix): (char, char),
+    race: bool,
+    cap: u64,
+    pending: &mut BTreeSet<Path>,
+) -> Result<(), ConditionError> {
+    let name = path.filename().unwrap_or_default();
+    let left = format!("{run}/{name}-{left_suffix}");
+    let right = format!("{run}/{name}-{right_suffix}");
+    let inserted = pending.insert(path.clone());
+    let (left_answer, right_answer, overlapped) = if race {
+        let (left, right, overlapped) = poll_pair(
+            numbered_create_request(first, path, &left),
+            numbered_create_request(second, path, &right),
+        )
+        .await;
+        (left, Some(right), overlapped)
+    } else {
+        (
+            numbered_create_request(first, path, &left).await,
+            None,
+            false,
+        )
+    };
+    // A received error can follow a commit, so only proved unsent attempts permit removal.
+    let may_have_sent = |answer: &Result<CreateOutcome, RequestError>| {
+        !matches!(
+            answer,
+            Err(RequestError::Unsent(_)) | Ok(CreateOutcome::Unopened(_))
+        )
+    };
+    if inserted && !may_have_sent(&left_answer) && !right_answer.as_ref().is_some_and(may_have_sent)
+    {
+        pending.remove(path);
+    }
+
+    let left_answer = numbered_create_answer(path, left_answer)?;
+    let right_answer = right_answer
+        .map(|answer| numbered_create_answer(path, answer))
+        .transpose()?;
+    let (body, revision) = match (left_answer, right_answer) {
+        (Some(revision), None) if !race => (left, revision),
+        (Some(revision), Some(None)) => (left, revision),
+        (None, Some(Some(revision))) => (right, revision),
+        (Some(_), Some(Some(_))) => return Err(failed("both racing creates succeeded", path)),
+        (None, Some(None)) => return Err(failed("neither racing create won", path)),
+        _ => return Err(failed("numbered seed create was refused", path)),
+    };
+    if race && !overlapped {
+        return Err(failed("racing creates did not overlap", path));
+    }
+    let (left_read, right_read, _) = poll_pair(
+        read_bounded(first.reader(), path, cap),
+        read_bounded(second.reader(), path, cap),
+    )
+    .await;
+    let observed = left_read?;
+    if observed != right_read?
+        || !observed.is_some_and(|(bytes, seen)| {
+            bytes == body.as_bytes() && revision_matches(&revision, &seen)
+        })
+    {
+        return Err(failed("numbered create read-back differs", path));
+    }
+    Ok(())
+}
+
+/// Wraps one classified create in the shared request deadline.
+async fn numbered_create_request(
+    client: &impl NumberedClient,
+    path: &Path,
+    body: &str,
+) -> Result<CreateOutcome, RequestError> {
+    let payload = PutPayload::from(body.to_owned());
+    request("create", path, RequestAttempts::Once, || async {
+        Ok(client.create(path, payload.clone()).await)
+    })
+    .await
+}
+
+/// Accepts only an acknowledged revision or a definite occupancy response.
+fn numbered_create_answer(
+    path: &Path,
+    answer: Result<CreateOutcome, RequestError>,
+) -> Result<Option<UpdateVersion>, ConditionError> {
+    match answer.map_err(RequestError::into_error)? {
+        CreateOutcome::Created(revision) => Ok(Some(revision)),
+        CreateOutcome::Occupied => Ok(None),
+        CreateOutcome::Unopened(source) => Err(ConditionError::Connect {
+            operation: "create",
+            path: path.clone(),
+            attempt_count: 1,
+            source,
+        }),
+        CreateOutcome::Conflict(source)
+        | CreateOutcome::Unknown(source)
+        | CreateOutcome::Failed(source) => Err(ConditionError::Store {
+            operation: "create",
+            path: path.clone(),
+            source,
+        }),
     }
 }
 
@@ -750,10 +1117,12 @@ async fn request<T, F: Future<Output = Result<T, ConditionError>>>(
     attempts: RequestAttempts,
     mut send: impl FnMut() -> F,
 ) -> Result<T, RequestError> {
-    let deadline = now() + REQUEST_TIMEOUT;
+    let numbered_timeout = NUMBERED_REQUEST_TIMEOUT.try_with(|budget| *budget).ok();
+    let start = now();
+    let request_deadline = start.checked_add(numbered_timeout.unwrap_or(REQUEST_TIMEOUT));
     let deadline = CHECK_DEADLINE
-        .try_with(|check| deadline.min(*check))
-        .unwrap_or(deadline);
+        .try_with(|check| request_deadline.map_or(*check, |deadline| deadline.min(*check)))
+        .unwrap_or_else(|_| request_deadline.unwrap_or(start));
     if now() >= deadline {
         return Err(RequestError::Unsent(timed_out(operation, path)));
     }
@@ -762,6 +1131,10 @@ async fn request<T, F: Future<Output = Result<T, ConditionError>>>(
         let Ok(mut result) = timeout_at(deadline, send()).await else {
             return Err(RequestError::Deadline(timed_out(operation, path)));
         };
+        // A ready future can return after the timer deadline.
+        if numbered_timeout.is_some() && now() >= deadline {
+            return Err(RequestError::Deadline(timed_out(operation, path)));
+        }
         if let Err(ConditionError::Connect {
             attempt_count: count,
             ..
@@ -888,6 +1261,15 @@ async fn put(
 
 /// Reads the current bytes and revision together, with a bound on the body.
 async fn read(store: &dyn ObjectStore, path: &Path) -> Result<ReadBack, ConditionError> {
+    read_bounded(store, path, READ_CAP).await
+}
+
+/// Reads bounded bytes and the revision from the same GET response.
+async fn read_bounded(
+    store: &dyn ObjectStore,
+    path: &Path,
+    cap: u64,
+) -> Result<ReadBack, ConditionError> {
     request("read", path, RequestAttempts::RetryConnect, || async {
         let response = match store.get(path).await {
             Ok(response) => response,
@@ -898,10 +1280,11 @@ async fn read(store: &dyn ObjectStore, path: &Path) -> Result<ReadBack, Conditio
             e_tag: response.meta.e_tag.clone().filter(|tag| !tag.is_empty()),
             version: response.meta.version.clone(),
         };
+        let size = response.meta.size;
         let bytes = collect_bounded(
             response,
-            READ_CAP,
-            READ_CAP,
+            cap,
+            cap,
             "conditional probe",
             path,
             RefusalKind::OverCap,
@@ -911,6 +1294,12 @@ async fn read(store: &dyn ObjectStore, path: &Path) -> Result<ReadBack, Conditio
             path: path.clone(),
             source,
         })?;
+        if bytes.len() as u64 != size && NUMBERED_REQUEST_TIMEOUT.try_with(|_| ()).is_ok() {
+            return Err(failed(
+                "numbered read size differs from the declared size",
+                path,
+            ));
+        }
         Ok(Some((bytes, revision)))
     })
     .await
@@ -963,7 +1352,7 @@ enum ProbeScope {
 impl<'a> Probe<'a> {
     /// Allocates a scratch namespace and the nonce embedded in each payload.
     fn new(first: &'a dyn ObjectStore, second: &'a dyn ObjectStore, prefix: &Path) -> Self {
-        let run = format!("conditions-{:016x}", ProcessRng::new().next_u64());
+        let run = scratch_run_name();
         Self {
             first,
             second,

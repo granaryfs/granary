@@ -7,7 +7,8 @@ use super::*;
 use crate::backend::{CreateOutcome, build_create_client, classify_create, create_once};
 use object_store::aws::{AmazonS3Builder, Checksum, S3ConditionalPut};
 use object_store::client::{
-    HttpClient, HttpConnector, HttpError, HttpErrorKind, HttpRequest, HttpResponse, HttpService,
+    HttpClient, HttpConnector, HttpError, HttpErrorKind, HttpRequest, HttpResponse,
+    HttpResponseBody, HttpService,
 };
 use object_store::memory::InMemory;
 use object_store::{
@@ -30,6 +31,18 @@ enum Fault {
     AcceptTaken,
     BothCreate,
     NeitherCreate,
+    SerialNumbered,
+    HoldNumbered,
+    ReplaceNumberedAfterRead,
+    WrongNumberedRevision,
+    WrongNumberedWinner,
+    NumberedRead(ReplaceSetup),
+    OversizeNumberedRead,
+    WrongNumberedSize,
+    HoldNumberedRead,
+    LateNumberedRead,
+    ExhaustNumberedDeadline,
+    ReplayNumbered,
     AcceptStale,
     BothReplace,
     NeitherReplace,
@@ -163,8 +176,15 @@ impl FaultStore {
         }
     }
 
-    /// Maps create-race keys to the first round when aliasing is enabled.
+    /// Maps keys to the earlier write whose object the fault replays.
     fn alias(&self, path: &Path) -> Option<Path> {
+        if self.fault == Fault::ReplayNumbered {
+            return Some(
+                Path::from("tests/data")
+                    .join(NUMBERED_RUN)
+                    .join(path.filename().unwrap()),
+            );
+        }
         (self.fault == Fault::AliasRounds
             && path
                 .filename()
@@ -343,6 +363,69 @@ impl HttpService for ConflictResponse {
     }
 }
 
+/// Serves numbered creates and reads through the in-memory fixture.
+#[derive(Clone, Debug)]
+struct NumberedHttpService(Arc<FaultStore>);
+
+impl HttpConnector for NumberedHttpService {
+    fn connect(&self, _: &ClientOptions) -> object_store::Result<HttpClient> {
+        Ok(HttpClient::new(self.clone()))
+    }
+}
+
+impl HttpService for NumberedHttpService {
+    /// Translates whole-object S3 calls into fixture requests without opening a socket.
+    fn call<'a, 'f>(
+        &'a self,
+        request: HttpRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<HttpResponse, HttpError>> + Send + 'f>>
+    where
+        'a: 'f,
+        Self: 'f,
+    {
+        Box::pin(async move {
+            let path = Path::from_url_path(request.uri().path().strip_prefix("/scratch/").unwrap())
+                .unwrap();
+            let mut response = HttpResponse::new(Vec::new().into());
+            match *request.method() {
+                reqwest::Method::PUT => {
+                    assert_eq!(request.headers()["if-none-match"], "*");
+                    let body = HttpResponseBody::new(request.into_body()).bytes().await?;
+                    match self
+                        .0
+                        .put_opts(&path, body.into(), PutMode::Create.into())
+                        .await
+                    {
+                        Ok(result) => {
+                            response
+                                .headers_mut()
+                                .insert("etag", result.e_tag.unwrap().parse().unwrap());
+                        }
+                        Err(StoreError::AlreadyExists { .. }) => {
+                            *response.status_mut() = reqwest::StatusCode::PRECONDITION_FAILED;
+                        }
+                        Err(error) => panic!("{error}"),
+                    }
+                }
+                reqwest::Method::GET => {
+                    assert!(!request.headers().contains_key("range"));
+                    let result = self.0.get(&path).await.unwrap();
+                    let headers = response.headers_mut();
+                    headers.insert("etag", result.meta.e_tag.as_ref().unwrap().parse().unwrap());
+                    headers.insert("content-length", result.meta.size.into());
+                    headers.insert(
+                        "last-modified",
+                        "Thu, 01 Jan 2026 00:00:00 GMT".parse().unwrap(),
+                    );
+                    *response.body_mut() = result.bytes().await.unwrap().into();
+                }
+                _ => panic!("unexpected request method {}", request.method()),
+            }
+            Ok(response)
+        })
+    }
+}
+
 impl fmt::Display for FaultStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("conditional-write fixture")
@@ -413,7 +496,9 @@ impl ObjectStore for FaultStore {
             if name == "deleted" && opts.mode == PutMode::Create {
                 self.delete_setup_put_count.fetch_add(1, Ordering::Relaxed);
             }
-            let create_race = name.starts_with("create-race-");
+            let numbered_race =
+                name.len() == 16 && name.starts_with("ffffffff") && name != NUMBERED_SEED;
+            let create_race = name.starts_with("create-race-") || numbered_race;
             let replace_race = self.fault != Fault::CreateOverlapOnly
                 && name.starts_with("replace-race-")
                 && matches!(opts.mode, PutMode::Update(_));
@@ -439,7 +524,10 @@ impl ObjectStore for FaultStore {
             }
             let serial_retry =
                 self.fault == Fault::ConnectRaceSerialRetry && name == "create-race-0-retry-2";
-            if race && !repeat && !serial_retry {
+            if numbered_race && self.fault == Fault::HoldNumbered {
+                return std::future::pending().await;
+            }
+            if race && !repeat && !serial_retry && self.fault != Fault::SerialNumbered {
                 self.race.wait().await;
             }
             if let Fault::ConnectReplaceRace(setup) = self.fault
@@ -468,7 +556,11 @@ impl ObjectStore for FaultStore {
             {
                 return Err(connect_error());
             }
-            let alias = self.alias(path);
+            let alias = if self.fault == Fault::ReplayNumbered {
+                None
+            } else {
+                self.alias(path)
+            };
             let path = alias.as_ref().unwrap_or(path);
             let exists = self.inner.head(path).await.ok();
             let response_lost = || StoreError::Generic {
@@ -526,7 +618,10 @@ impl ObjectStore for FaultStore {
                     self.inner.put_opts(path, payload, opts).await?;
                     return ConflictResponse::put(path, PutMode::Create).await;
                 }
-                (PutMode::Create, Fault::CommitAndDeny, "create" | "create-retry") => {
+                (PutMode::Create, Fault::CommitAndDeny, _)
+                    if matches!(name, "create" | "create-retry" | NUMBERED_SEED)
+                        || numbered_race =>
+                {
                     self.inner.put_opts(path, payload, opts).await?;
                     return Err(StoreError::PermissionDenied {
                         path: path.to_string(),
@@ -552,8 +647,8 @@ impl ObjectStore for FaultStore {
                 (
                     PutMode::Create,
                     Fault::ForeignCreate { over_cap } | Fault::ForeignConflict { over_cap },
-                    "create",
-                ) if exists.is_none() => {
+                    name,
+                ) if (name == "create" || name == NUMBERED_SEED) && exists.is_none() => {
                     let foreign: &'static [u8] = if over_cap { &[b'x'; 129] } else { b"foreign" };
                     self.inner
                         .put(path, PutPayload::from_static(foreign))
@@ -583,11 +678,10 @@ impl ObjectStore for FaultStore {
                     }
                     return Err(response_lost());
                 }
-                (
-                    PutMode::Create,
-                    Fault::CommitAfterDelete | Fault::CommitBetweenReads,
-                    "create-race-0",
-                ) if !self.replaced.swap(true, Ordering::Relaxed) => {
+                (PutMode::Create, Fault::CommitAfterDelete | Fault::CommitBetweenReads, name)
+                    if (name == "create-race-0" || numbered_race)
+                        && !self.replaced.swap(true, Ordering::Relaxed) =>
+                {
                     let inner = self.inner.clone();
                     let path = path.clone();
                     let commit = self.late_commit.clone();
@@ -627,13 +721,11 @@ impl ObjectStore for FaultStore {
                         extensions: Extensions::default(),
                     });
                 }
-                (PutMode::Create, Fault::BothCreate | Fault::AcceptStale, n)
-                    if n.starts_with("create-race-") =>
-                {
+                (PutMode::Create, Fault::BothCreate | Fault::AcceptStale, _) if create_race => {
                     // AcceptStale also breaks the race to check which failure is reported first.
                     opts.mode = PutMode::Overwrite;
                 }
-                (PutMode::Create, Fault::NeitherCreate, n) if n.starts_with("create-race-") => {
+                (PutMode::Create, Fault::NeitherCreate, _) if create_race => {
                     return Err(taken());
                 }
                 (PutMode::Update(v), Fault::AcceptStale, "create")
@@ -652,6 +744,16 @@ impl ObjectStore for FaultStore {
                     if n.starts_with("replace-race-") =>
                 {
                     return Err(stale());
+                }
+                (PutMode::Create, Fault::WrongNumberedWinner, _)
+                    if numbered_race && exists.is_some() =>
+                {
+                    // Report the true winner's validator even after saving the loser's body.
+                    let tag = exists.unwrap().e_tag.unwrap();
+                    self.stale.put(path, tag.into()).await?;
+                    opts.mode = PutMode::Overwrite;
+                    self.inner.put_opts(path, payload, opts).await?;
+                    return Err(taken());
                 }
                 (PutMode::Create, Fault::OwnCreateTaken, "create") if exists.is_none() => {
                     self.inner.put_opts(path, payload, opts).await?;
@@ -774,6 +876,13 @@ impl ObjectStore for FaultStore {
         Box::pin(async move {
             self.requests.lock().unwrap().push((path.clone(), "read"));
             let attempt = self.read_count.fetch_add(1, Ordering::Relaxed);
+            match self.fault {
+                Fault::HoldNumberedRead if path.filename() == Some(NUMBERED_RACE) => {
+                    return std::future::pending().await;
+                }
+                Fault::LateNumberedRead => tokio::task::yield_now().await,
+                _ => {}
+            }
             if let Fault::SlowRequests(delay) = self.fault {
                 sleep(delay).await;
             }
@@ -889,6 +998,45 @@ impl ObjectStore for FaultStore {
             }
             if self.fault == Fault::EqualEtag && path.filename() == Some("equal") {
                 result.meta.version = result.meta.e_tag.replace("\"equal\"".to_owned());
+            }
+            if path.filename() == Some(NUMBERED_RACE) {
+                match self.fault {
+                    Fault::NumberedRead(ReplaceSetup::Missing) => {
+                        return Err(StoreError::NotFound {
+                            path: path.to_string(),
+                            source: "second handle cannot read the object".into(),
+                        });
+                    }
+                    Fault::NumberedRead(ReplaceSetup::ChangedBody)
+                    | Fault::OversizeNumberedRead => {
+                        let body: &'static [u8] = if self.fault == Fault::OversizeNumberedRead {
+                            &[b'x'; 65]
+                        } else {
+                            b"changed"
+                        };
+                        self.stale.put(path, PutPayload::from_static(body)).await?;
+                        let changed = self.stale.get(path).await?;
+                        result.meta.size = changed.meta.size;
+                        result.range = changed.range;
+                        result.payload = changed.payload;
+                    }
+                    Fault::WrongNumberedSize => result.meta.size += 1,
+                    Fault::ExhaustNumberedDeadline => {
+                        // Allow this answer's deadline guard, then expire before the next send.
+                        EXPIRE_AFTER_CONFLICT.with(|reads| reads.set(Some(1)));
+                    }
+                    Fault::ReplaceNumberedAfterRead => {
+                        self.inner
+                            .put(path, PutPayload::from_static(b"foreign"))
+                            .await?;
+                    }
+                    Fault::WrongNumberedRevision => result.meta.e_tag = Some("foreign".to_owned()),
+                    Fault::WrongNumberedWinner => {
+                        let tag = self.stale.get(path).await?.bytes().await?;
+                        result.meta.e_tag = Some(String::from_utf8(tag.to_vec()).unwrap());
+                    }
+                    _ => {}
+                }
             }
             Ok(result)
         })
@@ -4037,4 +4185,1160 @@ async fn reports_when_equal_bytes_keep_the_revision() {
     .await
     .unwrap();
     assert!(report.equal_bytes_keep_revision);
+}
+
+const NUMBERED_RUN: &str = "conditions-0123456789abcdef";
+const NUMBERED_SEED: &str = "fffffffffffffffe";
+const NUMBERED_RACE: &str = "fffffffffffffffd";
+const NUMBERED_LIMITS: ProbeLimits = ProbeLimits {
+    rounds: 1,
+    max_read_bytes: 64,
+    page_size: 1,
+    max_pages: 2,
+    request_timeout: Duration::from_secs(1),
+    check_timeout: Duration::from_secs(5),
+};
+
+impl NumberedClient for FaultStore {
+    fn reader(&self) -> &dyn ObjectStore {
+        self
+    }
+
+    /// Sends one fixture PUT and exposes its classified reply.
+    async fn create(&self, path: &Path, payload: PutPayload) -> CreateOutcome {
+        let mut result = self.put_opts(path, payload, PutMode::Create.into()).await;
+        if self.fault == Fault::ReplayNumbered
+            && let Ok(result) = &mut result
+        {
+            let meta = self.inner.head(&self.alias(path).unwrap()).await.unwrap();
+            result.e_tag = meta.e_tag;
+            result.version = meta.version;
+        }
+        let status = match &result {
+            Ok(_) => Some(reqwest::StatusCode::OK),
+            Err(error) if is_s3_conflict(error) => Some(reqwest::StatusCode::CONFLICT),
+            Err(StoreError::AlreadyExists { .. }) => Some(reqwest::StatusCode::PRECONDITION_FAILED),
+            Err(StoreError::PermissionDenied { .. }) => Some(reqwest::StatusCode::FORBIDDEN),
+            _ => None,
+        };
+        classify_create(status, result)
+    }
+}
+
+impl ScopedStores {
+    /// Shares a trace to check the full order across both contenders and cleanup.
+    fn numbered(prefix: &str, first: Fault, second: Fault) -> Self {
+        let mut stores = Self::new(prefix, first, Fault::Healthy);
+        stores.second.fault = second;
+        stores.second.requests = stores.first.requests.clone();
+        stores.cleanup.requests = stores.first.requests.clone();
+        stores
+    }
+
+    fn numbered_target(&self) -> NumberedTarget<'_, FaultStore> {
+        (&self.first, &self.second, &self.prefix)
+    }
+
+    /// Checks the exact wire-order keys and operations recorded by the fixture.
+    #[track_caller]
+    fn assert_numbered_requests(&self, expected: &[(&str, &str)]) {
+        let prefix = self.prefix.clone().join(NUMBERED_RUN);
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|&(name, op)| (prefix.clone().join(name), op))
+            .collect();
+        assert_eq!(*self.first.requests.lock().unwrap(), expected);
+    }
+
+    /// Runs the same check as the controlled entry with a stable scratch run name.
+    async fn check_numbered(
+        &self,
+        pending: &mut BTreeSet<Path>,
+    ) -> Result<NumberedProbeReport, ConditionError> {
+        check_numbered_targets(
+            self.numbered_target(),
+            None,
+            NUMBERED_LIMITS,
+            pending,
+            NUMBERED_RUN,
+        )
+        .await
+    }
+}
+
+const SEED_REQUESTS: &[(&str, &str)] = &[
+    (NUMBERED_SEED, "create"),
+    (NUMBERED_SEED, "read"),
+    (NUMBERED_SEED, "read"),
+];
+const RACE_REQUESTS: &[(&str, &str)] = &[
+    (NUMBERED_RACE, "create"),
+    (NUMBERED_RACE, "create"),
+    (NUMBERED_RACE, "read"),
+    (NUMBERED_RACE, "read"),
+];
+
+const SEED_CREATE: &[(&str, &str)] = &[(NUMBERED_SEED, "create")];
+const RACE_CREATES: &[(&str, &str)] = &[(NUMBERED_RACE, "create"), (NUMBERED_RACE, "create")];
+
+/// Checks both independent scratch destinations and records the exact keys kept on each.
+#[tokio::test]
+async fn numbered_reports_observed_creates_on_both_destinations() {
+    let first = ScopedStores::numbered("tests/data", Fault::Healthy, Fault::Healthy);
+    let second = ScopedStores::numbered("tests/control", Fault::Healthy, Fault::Healthy);
+    let mut pending = BTreeSet::from([Path::from("previous/run/key")]);
+    let limits = ProbeLimits {
+        rounds: 2,
+        max_pages: 3,
+        ..NUMBERED_LIMITS
+    };
+    let report = check_numbered_targets(
+        first.numbered_target(),
+        Some(second.numbered_target()),
+        limits,
+        &mut pending,
+        NUMBERED_RUN,
+    )
+    .await
+    .unwrap();
+    let prefixes = [
+        first.prefix.clone().join(NUMBERED_RUN),
+        second.prefix.clone().join(NUMBERED_RUN),
+    ];
+    assert_eq!(report.scratch_prefixes(), &prefixes);
+    assert_eq!(report.limits(), &limits);
+    let next_race = "fffffffffffffffc";
+    let retained: BTreeSet<_> = prefixes
+        .iter()
+        .flat_map(|prefix| {
+            [
+                prefix.clone().join(NUMBERED_SEED),
+                prefix.clone().join(NUMBERED_RACE),
+                prefix.clone().join(next_race),
+            ]
+        })
+        .collect();
+    assert_eq!(report.retained(), &retained);
+    assert_eq!(
+        pending,
+        retained
+            .into_iter()
+            .chain([Path::from("previous/run/key")])
+            .collect::<BTreeSet<_>>()
+    );
+    for stores in [&first, &second] {
+        let next: Vec<_> = RACE_REQUESTS
+            .iter()
+            .map(|&(_, op)| (next_race, op))
+            .collect();
+        stores.assert_numbered_requests(&[SEED_REQUESTS, RACE_REQUESTS, &next].concat());
+        assert_eq!(stores.first.put_count.load(Ordering::Relaxed), 3);
+        assert_eq!(stores.second.put_count.load(Ordering::Relaxed), 2);
+    }
+}
+
+/// Every invalid budget refuses before either destination or ledger changes.
+#[tokio::test]
+async fn numbered_invalid_limits_issue_no_requests() {
+    let first = ScopedStores::numbered("tests/data", Fault::Healthy, Fault::Healthy);
+    let second = ScopedStores::numbered("tests/control", Fault::Healthy, Fault::Healthy);
+    for (limits, setting) in [
+        (
+            ProbeLimits {
+                rounds: 0,
+                ..NUMBERED_LIMITS
+            },
+            "rounds",
+        ),
+        (
+            ProbeLimits {
+                max_read_bytes: 0,
+                ..NUMBERED_LIMITS
+            },
+            "max_read_bytes",
+        ),
+        (
+            ProbeLimits {
+                page_size: 0,
+                ..NUMBERED_LIMITS
+            },
+            "page_size",
+        ),
+        (
+            ProbeLimits {
+                page_size: LIST_PAGE_MAX_KEYS + 1,
+                ..NUMBERED_LIMITS
+            },
+            "page_size",
+        ),
+        (
+            ProbeLimits {
+                max_pages: 0,
+                ..NUMBERED_LIMITS
+            },
+            "max_pages",
+        ),
+        (
+            ProbeLimits {
+                max_pages: 1,
+                ..NUMBERED_LIMITS
+            },
+            "max_pages",
+        ),
+        (
+            ProbeLimits {
+                request_timeout: Duration::ZERO,
+                ..NUMBERED_LIMITS
+            },
+            "request_timeout",
+        ),
+        (
+            ProbeLimits {
+                request_timeout: Duration::from_secs(6),
+                ..NUMBERED_LIMITS
+            },
+            "request_timeout",
+        ),
+        (
+            ProbeLimits {
+                check_timeout: Duration::ZERO,
+                ..NUMBERED_LIMITS
+            },
+            "check_timeout",
+        ),
+        (
+            ProbeLimits {
+                check_timeout: Duration::MAX,
+                ..NUMBERED_LIMITS
+            },
+            "check_timeout",
+        ),
+    ] {
+        let mut pending = BTreeSet::new();
+        let result = check_numbered_targets(
+            first.numbered_target(),
+            Some(second.numbered_target()),
+            limits,
+            &mut pending,
+            NUMBERED_RUN,
+        )
+        .await;
+        assert!(
+            matches!(
+                result,
+                Err(ConditionError::InvalidScratch { reason, .. }) if reason.starts_with(setting)
+            ),
+            "{result:?}"
+        );
+        assert!(!result.unwrap_err().to_string().contains("store"));
+        assert!(pending.is_empty());
+        first.assert_numbered_requests(&[]);
+        second.assert_numbered_requests(&[]);
+    }
+}
+
+/// A bad route at either position refuses before either destination is used.
+#[tokio::test]
+async fn numbered_invalid_routes_issue_no_requests() {
+    for (first, second, expected) in [
+        ("", None, "empty segments"),
+        ("tests/data", Some(""), "empty segments"),
+        ("", Some("tests/control"), "empty segments"),
+        (
+            "tests/data",
+            Some("tests/data"),
+            "numbered scratch prefixes must be disjoint",
+        ),
+        (
+            "tests/data",
+            Some("tests/data/nested"),
+            "numbered scratch prefixes must be disjoint",
+        ),
+        (
+            "tests/data/nested",
+            Some("tests/data"),
+            "numbered scratch prefixes must be disjoint",
+        ),
+        ("tests/data", Some("x".repeat(1024).as_str()), "1024 bytes"),
+    ] {
+        let first = ScopedStores::numbered(first, Fault::Healthy, Fault::Healthy);
+        let second =
+            second.map(|prefix| ScopedStores::numbered(prefix, Fault::Healthy, Fault::Healthy));
+        let mut pending = BTreeSet::new();
+        let result = check_numbered_targets(
+            first.numbered_target(),
+            second.as_ref().map(ScopedStores::numbered_target),
+            NUMBERED_LIMITS,
+            &mut pending,
+            NUMBERED_RUN,
+        )
+        .await;
+        assert!(
+            matches!(result, Err(ConditionError::InvalidScratch { reason, .. }) if reason.contains(expected)),
+            "{result:?}"
+        );
+        let message = result.unwrap_err().to_string();
+        assert!(!message.contains("store"));
+        assert_eq!(message.trim_end(), message);
+        assert!(!message.ends_with(" at"));
+        assert!(pending.is_empty());
+        first.assert_numbered_requests(&[]);
+        if let Some(second) = second {
+            second.assert_numbered_requests(&[]);
+        }
+    }
+}
+
+/// Rejects malformed prefixes in either position before any request or ledger change.
+#[tokio::test]
+async fn numbered_empty_segments_issue_no_requests() {
+    let trailing = Path::from("tests/control").join("");
+    let interior = trailing.clone().join("nested");
+    let data = ScopedStores::numbered("tests/data", Fault::Healthy, Fault::Healthy);
+    let mut control = ScopedStores::numbered("unused", Fault::Healthy, Fault::Healthy);
+    let previous = BTreeSet::from([Path::from("previous/run/key")]);
+    for prefix in [interior, trailing] {
+        control.prefix = prefix;
+        for (first, second) in [(&data, &control), (&control, &data)] {
+            let mut pending = previous.clone();
+            let result = check_numbered_targets(
+                first.numbered_target(),
+                Some(second.numbered_target()),
+                NUMBERED_LIMITS,
+                &mut pending,
+                NUMBERED_RUN,
+            )
+            .await;
+            assert!(
+                matches!(result, Err(ConditionError::InvalidScratch { ref path, reason })
+                    if path == &control.prefix && reason.contains("empty segment")),
+                "{result:?}"
+            );
+            assert_eq!(pending, previous);
+            first.assert_numbered_requests(&[]);
+            second.assert_numbered_requests(&[]);
+        }
+    }
+}
+
+/// Checks the first accepted and refused limits with the same seed and race.
+#[tokio::test(start_paused = true)]
+async fn numbered_limit_boundaries() {
+    for (prefix_len, max_read_bytes, diagnostic) in [
+        (5, 45, Some("max_read_bytes")),
+        (5, 46, None),
+        (5, 128, None),
+        (5, 129, Some("max_read_bytes")),
+        (979, 64, None),
+        (980, 64, Some("1024 bytes")),
+    ] {
+        let stores =
+            ScopedStores::numbered(&"x".repeat(prefix_len), Fault::Healthy, Fault::Healthy);
+        let limits = ProbeLimits {
+            max_read_bytes,
+            ..NUMBERED_LIMITS
+        };
+        let previous = BTreeSet::from([Path::from("previous/run/key")]);
+        let mut pending = previous.clone();
+        let result = check_numbered_targets(
+            stores.numbered_target(),
+            None,
+            limits,
+            &mut pending,
+            NUMBERED_RUN,
+        )
+        .await;
+        if let Some(expected) = diagnostic {
+            assert!(
+                matches!(result, Err(ConditionError::InvalidScratch { reason, .. })
+                    if reason.contains(expected)),
+                "expected {expected}: {result:?}"
+            );
+            stores.assert_numbered_requests(&[]);
+            assert_eq!(pending, previous);
+        } else {
+            let report = result.unwrap();
+            assert_eq!(report.limits(), &limits);
+            assert_eq!(report.retained().len(), 2);
+            assert_eq!(
+                pending,
+                previous.union(report.retained()).cloned().collect()
+            );
+            stores.assert_numbered_requests(&[SEED_REQUESTS, RACE_REQUESTS].concat());
+        }
+    }
+}
+
+/// Checks the time cap at nanosecond precision before either destination is touched.
+#[tokio::test(start_paused = true)]
+async fn numbered_timeout_boundaries() {
+    let day = Duration::from_hours(24);
+    for (check_timeout, accepted) in [(day, true), (day + Duration::from_nanos(1), false)] {
+        let first = ScopedStores::numbered("tests/data", Fault::Healthy, Fault::Healthy);
+        let second = ScopedStores::numbered("tests/control", Fault::Healthy, Fault::Healthy);
+        let limits = ProbeLimits {
+            check_timeout,
+            request_timeout: check_timeout,
+            ..NUMBERED_LIMITS
+        };
+        let previous = BTreeSet::from([Path::from("previous/run/key")]);
+        let mut pending = previous.clone();
+        let result = check_numbered_targets(
+            first.numbered_target(),
+            Some(second.numbered_target()),
+            limits,
+            &mut pending,
+            NUMBERED_RUN,
+        )
+        .await;
+        if accepted {
+            let report = result.unwrap();
+            assert_eq!(report.limits(), &limits);
+            assert_eq!(report.retained().len(), 4);
+            for stores in [&first, &second] {
+                stores.assert_numbered_requests(&[SEED_REQUESTS, RACE_REQUESTS].concat());
+            }
+        } else {
+            assert!(
+                matches!(result, Err(ConditionError::InvalidScratch { reason, .. })
+                    if reason.contains("check_timeout")),
+                "{result:?}"
+            );
+            first.assert_numbered_requests(&[]);
+            second.assert_numbered_requests(&[]);
+            assert_eq!(pending, previous);
+        }
+    }
+}
+
+/// Refuses a deadline that fits the clock with no room for Tokio rounding.
+#[tokio::test(start_paused = true)]
+async fn numbered_deadline_leaves_room_for_timer_rounding() {
+    let start = now();
+    let mut remaining = Duration::ZERO;
+    for step in (0..64)
+        .rev()
+        .map(|bit| Duration::from_secs(1 << bit))
+        .chain((0..30).rev().map(|bit| Duration::from_nanos(1 << bit)))
+    {
+        if let Some(next) = remaining.checked_add(step)
+            && start.checked_add(next).is_some()
+        {
+            remaining = next;
+        }
+    }
+    tokio::time::advance(
+        remaining
+            .checked_sub(NUMBERED_LIMITS.check_timeout)
+            .unwrap(),
+    )
+    .await;
+    let stores = ScopedStores::numbered("tests", Fault::Unresponsive, Fault::Healthy);
+    let mut pending = BTreeSet::from([Path::from("previous/run/key")]);
+    let previous = pending.clone();
+    let limits = ProbeLimits {
+        request_timeout: NUMBERED_LIMITS.check_timeout,
+        ..NUMBERED_LIMITS
+    };
+    let result = check_numbered_targets(
+        stores.numbered_target(),
+        None,
+        limits,
+        &mut pending,
+        NUMBERED_RUN,
+    )
+    .await;
+    assert!(
+        matches!(result, Err(ConditionError::InvalidScratch { reason, .. })
+            if reason.contains("check_timeout")),
+        "{result:?}"
+    );
+    stores.assert_numbered_requests(&[]);
+    assert_eq!(pending, previous);
+}
+
+/// A replay of the first destination's create revision and reads fails on the second seed.
+#[tokio::test]
+async fn numbered_refuses_answers_replayed_from_the_first_destination() {
+    let first = ScopedStores::numbered("tests/data", Fault::Healthy, Fault::Healthy);
+    let mut second = ScopedStores::numbered(
+        "tests/control",
+        Fault::ReplayNumbered,
+        Fault::ReplayNumbered,
+    );
+    second.first.inner = first.first.inner.clone();
+    second.second.inner = first.first.inner.clone();
+    let mut pending = BTreeSet::new();
+    let result = check_numbered_targets(
+        first.numbered_target(),
+        Some(second.numbered_target()),
+        NUMBERED_LIMITS,
+        &mut pending,
+        NUMBERED_RUN,
+    )
+    .await;
+    let first_prefix = first.prefix.clone().join(NUMBERED_RUN);
+    let second_seed = second.prefix.clone().join(NUMBERED_RUN).join(NUMBERED_SEED);
+    assert!(
+        matches!(result, Err(ConditionError::Failed {
+            condition: "numbered create read-back differs",
+            ref path,
+        }) if path == &second_seed),
+        "{result:?}"
+    );
+    first.assert_numbered_requests(&[SEED_REQUESTS, RACE_REQUESTS].concat());
+    second.assert_numbered_requests(SEED_REQUESTS);
+    assert_eq!(
+        pending,
+        BTreeSet::from([
+            first_prefix.clone().join(NUMBERED_SEED),
+            first_prefix.join(NUMBERED_RACE),
+            second_seed,
+        ])
+    );
+}
+
+/// A seed acknowledgment without a revision stops before any read and keeps the key.
+#[tokio::test]
+async fn numbered_refuses_missing_create_revisions() {
+    for fault in [Fault::MissingPutRevision, Fault::EmptyPutEtag] {
+        let stores = ScopedStores::numbered("tests", fault, Fault::Healthy);
+        let mut pending = BTreeSet::new();
+        let result = stores.check_numbered(&mut pending).await;
+        let seed = stores.prefix.clone().join(NUMBERED_RUN).join(NUMBERED_SEED);
+        assert!(
+            matches!(result, Err(ConditionError::Store { operation: "create", ref path, .. })
+                if path == &seed),
+            "{fault:?}: {result:?}"
+        );
+        stores.assert_numbered_requests(SEED_CREATE);
+        assert_eq!(pending, BTreeSet::from([seed]));
+    }
+}
+
+/// Checks the same numbered race trace and retained keys for each refused observation.
+async fn assert_numbered_race_refusal(
+    first: Fault,
+    second: Fault,
+    diagnostic: &str,
+    read_back: bool,
+) {
+    let stores = ScopedStores::numbered("tests", first, second);
+    let mut pending = BTreeSet::new();
+    let result = stores.check_numbered(&mut pending).await;
+    let race = if read_back {
+        RACE_REQUESTS
+    } else {
+        RACE_CREATES
+    };
+    stores.assert_numbered_requests(&[SEED_REQUESTS, race].concat());
+    let error = result.unwrap_err();
+    assert!(error.to_string().contains(diagnostic), "{error}");
+    let prefix = stores.prefix.clone().join(NUMBERED_RUN);
+    assert_eq!(
+        pending,
+        BTreeSet::from([
+            prefix.clone().join(NUMBERED_SEED),
+            prefix.join(NUMBERED_RACE)
+        ])
+    );
+}
+
+#[tokio::test]
+async fn numbered_refuses_two_winners() {
+    assert_numbered_race_refusal(
+        Fault::BothCreate,
+        Fault::BothCreate,
+        "both racing creates succeeded",
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn numbered_refuses_no_winner() {
+    assert_numbered_race_refusal(
+        Fault::NeitherCreate,
+        Fault::NeitherCreate,
+        "neither racing create won",
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn numbered_refuses_no_overlap() {
+    assert_numbered_race_refusal(
+        Fault::SerialNumbered,
+        Fault::SerialNumbered,
+        "racing creates did not overlap",
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn numbered_refuses_wrong_winner() {
+    assert_numbered_race_refusal(
+        Fault::WrongNumberedWinner,
+        Fault::WrongNumberedWinner,
+        "numbered create read-back differs",
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn numbered_refuses_wrong_revision() {
+    assert_numbered_race_refusal(
+        Fault::WrongNumberedRevision,
+        Fault::WrongNumberedRevision,
+        "numbered create read-back differs",
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn numbered_refuses_lost_reply() {
+    assert_numbered_race_refusal(
+        Fault::LostRaceWinner,
+        Fault::LostRaceWinner,
+        "create failed",
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn numbered_conflict_is_never_replayed() {
+    assert_numbered_race_refusal(
+        Fault::Healthy,
+        Fault::RaceConflict {
+            late: false,
+            replay_connect: false,
+        },
+        "create failed",
+        false,
+    )
+    .await;
+}
+
+/// An expired request before its send leaves the exact ledger untouched.
+#[tokio::test(start_paused = true)]
+async fn numbered_deadline_before_send() {
+    let stores = ScopedStores::numbered("tests", Fault::Healthy, Fault::Healthy);
+    let mut pending = BTreeSet::new();
+    let path = stores.prefix.clone().join(NUMBERED_RUN).join(NUMBERED_RACE);
+    let result = CHECK_DEADLINE
+        .scope(
+            now(),
+            check_numbered_create(
+                stores.numbered_target(),
+                &path,
+                NUMBERED_RUN,
+                ('a', 'b'),
+                true,
+                NUMBERED_LIMITS.max_read_bytes,
+                &mut pending,
+            ),
+        )
+        .await;
+    assert!(
+        matches!(result, Err(ConditionError::Timeout { .. })),
+        "{result:?}"
+    );
+    stores.assert_numbered_requests(&[]);
+    assert!(pending.is_empty());
+}
+
+/// Dropping the check preserves each key already exposed to a create.
+#[tokio::test]
+async fn numbered_cancellation_retains_each_possible_effect() {
+    for (first, second, trace) in [
+        (Fault::Unresponsive, Fault::Healthy, SEED_CREATE.to_vec()),
+        (
+            Fault::Healthy,
+            Fault::HoldNumberedRead,
+            [SEED_REQUESTS, RACE_REQUESTS].concat(),
+        ),
+        (
+            Fault::Healthy,
+            Fault::HoldNumbered,
+            [SEED_REQUESTS, RACE_CREATES].concat(),
+        ),
+    ] {
+        let stores = ScopedStores::numbered("tests", first, second);
+        let mut pending = BTreeSet::new();
+        {
+            let mut check = pin!(stores.check_numbered(&mut pending));
+            poll_fn(|cx| {
+                assert!(check.as_mut().poll(cx).is_pending());
+                // The racing puts can yield before the read-back starts.
+                if stores.first.requests.lock().unwrap().len() >= trace.len() {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await;
+        }
+        stores.assert_numbered_requests(&trace);
+        let prefix = stores.prefix.clone().join(NUMBERED_RUN);
+        let mut expected = BTreeSet::from([prefix.clone().join(NUMBERED_SEED)]);
+        if matches!(second, Fault::HoldNumbered | Fault::HoldNumberedRead) {
+            expected.insert(prefix.join(NUMBERED_RACE));
+        }
+        assert_eq!(pending, expected, "{first:?}, {second:?}");
+    }
+}
+
+/// A replacement installed after the read stays in the store and in the ledger.
+#[tokio::test]
+async fn numbered_foreign_replacement_is_retained() {
+    let stores = ScopedStores::numbered("tests", Fault::Healthy, Fault::ReplaceNumberedAfterRead);
+    let mut pending = BTreeSet::new();
+    let report = stores.check_numbered(&mut pending).await.unwrap();
+    stores.assert_numbered_requests(&[SEED_REQUESTS, RACE_REQUESTS].concat());
+    let prefix = stores.prefix.clone().join(NUMBERED_RUN);
+    let path = prefix.clone().join(NUMBERED_RACE);
+    assert_eq!(
+        pending,
+        BTreeSet::from([prefix.join(NUMBERED_SEED), path.clone()])
+    );
+    assert_eq!(report.retained(), &pending);
+    assert_eq!(
+        stores
+            .first
+            .inner
+            .get(&path)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap(),
+        &b"foreign"[..]
+    );
+}
+
+/// An unsettled delivery stays named across the caller's isolated cleanup.
+#[tokio::test]
+async fn numbered_held_delivery_after_cleanup_stays_pending() {
+    Box::pin(tokio::task::LocalSet::new().run_until(async {
+        let stores =
+            ScopedStores::numbered("tests", Fault::CommitAfterDelete, Fault::NeitherCreate);
+        let mut pending = BTreeSet::new();
+        let error = stores.check_numbered(&mut pending).await.unwrap_err();
+        assert!(error.to_string().contains("create failed"), "{error}");
+        stores.assert_numbered_requests(&[SEED_REQUESTS, RACE_CREATES].concat());
+        let prefix = stores.prefix.clone().join(NUMBERED_RUN);
+        let seed = prefix.clone().join(NUMBERED_SEED);
+        let path = prefix.join(NUMBERED_RACE);
+        assert!(matches!(
+            stores.first.inner.head(&path).await,
+            Err(StoreError::NotFound { .. })
+        ));
+        stores.cleanup.delete(&seed).await.unwrap();
+        stores.first.late_commit.notify_one();
+        stores.first.committed.notified().await;
+        assert!(stores.first.inner.head(&path).await.is_ok());
+        assert_eq!(pending, BTreeSet::from([seed, path]));
+        stores.assert_numbered_requests(
+            &[SEED_REQUESTS, RACE_CREATES, &[(NUMBERED_SEED, "delete")]].concat(),
+        );
+    }))
+    .await;
+}
+
+/// A refused first destination leaves the second destination untouched.
+#[tokio::test]
+async fn numbered_stops_before_the_second_destination_after_a_refusal() {
+    let first = ScopedStores::numbered("tests/data", Fault::NeitherCreate, Fault::NeitherCreate);
+    let second = ScopedStores::numbered("tests/control", Fault::Healthy, Fault::Healthy);
+    let mut pending = BTreeSet::new();
+    let result = check_numbered_targets(
+        first.numbered_target(),
+        Some(second.numbered_target()),
+        NUMBERED_LIMITS,
+        &mut pending,
+        NUMBERED_RUN,
+    )
+    .await;
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("neither racing create won")
+    );
+    let prefix = first.prefix.clone().join(NUMBERED_RUN);
+    assert_eq!(
+        pending,
+        BTreeSet::from([
+            prefix.clone().join(NUMBERED_SEED),
+            prefix.join(NUMBERED_RACE)
+        ])
+    );
+    second.assert_numbered_requests(&[]);
+    first.assert_numbered_requests(&[SEED_REQUESTS, RACE_CREATES].concat());
+}
+
+/// The controlled adapter sends each failed create once, keeping its exact key.
+#[tokio::test(start_paused = true)]
+async fn numbered_public_entry_uses_the_controlled_client() {
+    for status in [
+        reqwest::StatusCode::CONFLICT,
+        reqwest::StatusCode::FORBIDDEN,
+        reqwest::StatusCode::REQUEST_TIMEOUT,
+        reqwest::StatusCode::TOO_MANY_REQUESTS,
+        reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+        reqwest::StatusCode::SERVICE_UNAVAILABLE,
+    ] {
+        let fixture = ConflictResponse::status(status);
+        let client = build_create_client(fixture.builder(), fixture.clone()).unwrap();
+        let prefix = Path::from("tests");
+        let mut pending = BTreeSet::new();
+        let error = check_numbered_storage(
+            NumberedProbeTarget {
+                first: &client,
+                second: &client,
+                prefix: &prefix,
+            },
+            None,
+            NUMBERED_LIMITS,
+            &mut pending,
+        )
+        .await
+        .unwrap_err();
+        let ConditionError::Store {
+            operation: "create",
+            path,
+            source,
+        } = error
+        else {
+            panic!("{status}: {error:?}");
+        };
+        if status == reqwest::StatusCode::FORBIDDEN {
+            assert!(matches!(source, StoreError::PermissionDenied { .. }));
+        }
+        if status == reqwest::StatusCode::CONFLICT {
+            assert!(is_s3_conflict(&source));
+        }
+        assert!(path.prefix_matches(&prefix) && path.filename() == Some(NUMBERED_SEED));
+        assert_eq!(fixture.calls.load(Ordering::Relaxed), 1, "{status}");
+        assert_eq!(pending, BTreeSet::from([path]), "{status}");
+    }
+}
+
+/// The public entry observes a seed and a race through the controlled S3 clients.
+#[tokio::test(start_paused = true)]
+async fn numbered_public_entry_reports_success() {
+    let service = NumberedHttpService(Arc::new(FaultStore::new(Fault::Healthy)));
+    let builder = ConflictResponse::status(reqwest::StatusCode::OK).builder();
+    let first = build_create_client(builder.clone(), service.clone()).unwrap();
+    let second = build_create_client(builder, service.clone()).unwrap();
+    let prefix = Path::from("tests");
+    let mut pending = BTreeSet::new();
+    let report = check_numbered_storage(
+        NumberedProbeTarget {
+            first: &first,
+            second: &second,
+            prefix: &prefix,
+        },
+        None,
+        NUMBERED_LIMITS,
+        &mut pending,
+    )
+    .await
+    .unwrap();
+    let [scratch] = report.scratch_prefixes() else {
+        panic!(
+            "expected one scratch prefix, got {:?}",
+            report.scratch_prefixes()
+        );
+    };
+    assert_eq!(scratch.parent().as_ref(), Some(&prefix));
+    assert_eq!(report.limits(), &NUMBERED_LIMITS);
+    assert_eq!(
+        pending,
+        BTreeSet::from([
+            scratch.clone().join(NUMBERED_SEED),
+            scratch.clone().join(NUMBERED_RACE)
+        ])
+    );
+    assert_eq!(report.retained(), &pending);
+    assert_eq!(service.0.put_count.load(Ordering::Relaxed), 3);
+    assert_eq!(service.0.read_count.load(Ordering::Relaxed), 4);
+}
+
+/// A seed collision stays named and the existing bytes survive.
+#[tokio::test]
+async fn numbered_retains_seed_collision() {
+    let stores = ScopedStores::numbered(
+        "tests",
+        Fault::ForeignCreate { over_cap: false },
+        Fault::Healthy,
+    );
+    let mut pending = BTreeSet::new();
+    let result = stores.check_numbered(&mut pending).await;
+    stores.assert_numbered_requests(SEED_CREATE);
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("numbered seed create was refused")
+    );
+    let path = stores.prefix.clone().join(NUMBERED_RUN).join(NUMBERED_SEED);
+    assert_eq!(pending, BTreeSet::from([path.clone()]));
+    assert_eq!(
+        stores
+            .first
+            .inner
+            .get(&path)
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap(),
+        &b"foreign"[..]
+    );
+}
+
+/// Keep committed keys even when the store answers with a refusal.
+#[tokio::test]
+async fn numbered_retains_commits_answered_with_403() {
+    for (first, second, name, trace) in [
+        (
+            Fault::CommitAndDeny,
+            Fault::Healthy,
+            NUMBERED_SEED,
+            SEED_CREATE.to_vec(),
+        ),
+        (
+            Fault::ConnectRaceAlways,
+            Fault::CommitAndDeny,
+            NUMBERED_RACE,
+            [SEED_REQUESTS, RACE_CREATES].concat(),
+        ),
+    ] {
+        let stores = ScopedStores::numbered("tests", first, second);
+        let mut pending = BTreeSet::new();
+        assert!(stores.check_numbered(&mut pending).await.is_err());
+        let prefix = stores.prefix.clone().join(NUMBERED_RUN);
+        let path = prefix.clone().join(name);
+        assert!(stores.first.inner.head(&path).await.is_ok(), "{name}");
+        let mut expected = BTreeSet::from([path]);
+        if name == NUMBERED_RACE {
+            expected.insert(prefix.join(NUMBERED_SEED));
+        }
+        assert_eq!(pending, expected, "{name}");
+        stores.assert_numbered_requests(&trace);
+    }
+}
+
+/// Remove only a newly recorded key whose two contenders could not open a connection.
+#[tokio::test]
+async fn numbered_unopened_creates() {
+    for (second, preexisting) in [
+        (Fault::Healthy, false),
+        (Fault::ConnectRaceAlways, false),
+        (Fault::ConnectRaceAlways, true),
+    ] {
+        let stores = ScopedStores::numbered("tests", Fault::ConnectRaceAlways, second);
+        let prefix = stores.prefix.clone().join(NUMBERED_RUN);
+        let race = prefix.clone().join(NUMBERED_RACE);
+        let mut pending: BTreeSet<_> = preexisting.then(|| race.clone()).into_iter().collect();
+        let error = stores.check_numbered(&mut pending).await.unwrap_err();
+        assert!(matches!(
+            error,
+            ConditionError::Connect {
+                attempt_count: 1,
+                ..
+            }
+        ));
+        let mut expected = BTreeSet::from([prefix.join(NUMBERED_SEED)]);
+        if second == Fault::Healthy || preexisting {
+            expected.insert(race.clone());
+        }
+        assert_eq!(
+            stores.first.inner.head(&race).await.is_ok(),
+            second == Fault::Healthy
+        );
+        assert_eq!(pending, expected);
+        stores.assert_numbered_requests(&[SEED_REQUESTS, RACE_CREATES].concat());
+    }
+}
+
+/// Both reads must return the same object, with bytes consistent with their metadata.
+#[tokio::test]
+async fn numbered_refuses_missing_or_inconsistent_reads() {
+    for (first, second, diagnostic) in [
+        (
+            Fault::Healthy,
+            Fault::NumberedRead(ReplaceSetup::ChangedBody),
+            "numbered create read-back differs",
+        ),
+        (
+            Fault::Healthy,
+            Fault::WrongNumberedRevision,
+            "numbered create read-back differs",
+        ),
+        (
+            Fault::Healthy,
+            Fault::NumberedRead(ReplaceSetup::Missing),
+            "numbered create read-back differs",
+        ),
+        (
+            Fault::NumberedRead(ReplaceSetup::Missing),
+            Fault::NumberedRead(ReplaceSetup::Missing),
+            "numbered create read-back differs",
+        ),
+        (
+            Fault::Healthy,
+            Fault::OversizeNumberedRead,
+            "reading the probe body failed",
+        ),
+        (
+            Fault::Healthy,
+            Fault::WrongNumberedSize,
+            "numbered read size differs",
+        ),
+    ] {
+        assert_numbered_race_refusal(first, second, diagnostic, true).await;
+    }
+}
+
+/// A hanging create consumes its request budget, and a ready but late read still times out.
+#[tokio::test(start_paused = true)]
+async fn numbered_refuses_hanging_and_late_requests() {
+    for (first, second, operation, trace) in [
+        (Fault::Unresponsive, Fault::Healthy, "create", SEED_CREATE),
+        (
+            Fault::Healthy,
+            Fault::LateNumberedRead,
+            "read",
+            SEED_REQUESTS,
+        ),
+    ] {
+        let stores = ScopedStores::numbered("tests", first, second);
+        let mut pending = BTreeSet::new();
+        let start = now();
+        let result = if second == Fault::LateNumberedRead {
+            let (result, (), _) = poll_pair(
+                stores.check_numbered(&mut pending),
+                tokio::time::advance(NUMBERED_LIMITS.request_timeout),
+            )
+            .await;
+            result
+        } else {
+            stores.check_numbered(&mut pending).await
+        };
+        assert!(
+            matches!(result, Err(ConditionError::Timeout { operation: timed, .. }) if timed == operation),
+            "{result:?}"
+        );
+        assert_eq!(start.elapsed(), NUMBERED_LIMITS.request_timeout);
+        assert_eq!(
+            pending,
+            BTreeSet::from([stores.prefix.clone().join(NUMBERED_RUN).join(NUMBERED_SEED)])
+        );
+        stores.assert_numbered_requests(trace);
+    }
+}
+
+/// The next destination starts with only the remainder of the shared deadline.
+#[tokio::test(start_paused = true)]
+async fn numbered_destinations_share_the_deadline() {
+    let slow = Fault::SlowRequests(Duration::from_millis(200));
+    let first = ScopedStores::numbered("tests/data", slow, slow);
+    let second = ScopedStores::numbered("tests/control", Fault::Unresponsive, Fault::Healthy);
+    let limits = ProbeLimits {
+        check_timeout: Duration::from_millis(1100),
+        ..NUMBERED_LIMITS
+    };
+    let start = now();
+    let mut pending = BTreeSet::new();
+    let result = check_numbered_targets(
+        first.numbered_target(),
+        Some(second.numbered_target()),
+        limits,
+        &mut pending,
+        NUMBERED_RUN,
+    )
+    .await;
+    let prefix = first.prefix.clone().join(NUMBERED_RUN);
+    let second_seed = second.prefix.clone().join(NUMBERED_RUN).join(NUMBERED_SEED);
+    assert!(
+        matches!(result, Err(ConditionError::Timeout { operation: "create", ref path }) if path == &second_seed),
+        "{result:?}"
+    );
+    assert_eq!(start.elapsed(), limits.check_timeout);
+    assert_eq!(
+        pending,
+        BTreeSet::from([
+            prefix.clone().join(NUMBERED_SEED),
+            prefix.join(NUMBERED_RACE),
+            second_seed
+        ])
+    );
+    first.assert_numbered_requests(&[SEED_REQUESTS, RACE_REQUESTS].concat());
+    second.assert_numbered_requests(SEED_CREATE);
+}
+
+/// A shared deadline exhausted at the destination boundary leaves the second store untouched.
+#[tokio::test(start_paused = true)]
+async fn numbered_deadline_expires_between_destinations() {
+    let first =
+        ScopedStores::numbered("tests/data", Fault::Healthy, Fault::ExhaustNumberedDeadline);
+    let second = ScopedStores::numbered("tests/control", Fault::Healthy, Fault::Healthy);
+    let mut pending = BTreeSet::new();
+    let result = EXPIRE_AFTER_CONFLICT
+        .scope(
+            Cell::new(None),
+            check_numbered_targets(
+                first.numbered_target(),
+                Some(second.numbered_target()),
+                NUMBERED_LIMITS,
+                &mut pending,
+                NUMBERED_RUN,
+            ),
+        )
+        .await;
+    let prefix = first.prefix.clone().join(NUMBERED_RUN);
+    let blocked = second.prefix.clone().join(NUMBERED_RUN).join(NUMBERED_SEED);
+    assert!(
+        matches!(result, Err(ConditionError::Timeout { operation: "create", ref path }) if path == &blocked),
+        "{result:?}"
+    );
+    assert_eq!(
+        pending,
+        BTreeSet::from([
+            prefix.clone().join(NUMBERED_SEED),
+            prefix.join(NUMBERED_RACE)
+        ])
+    );
+    first.assert_numbered_requests(&[SEED_REQUESTS, RACE_REQUESTS].concat());
+    second.assert_numbered_requests(&[]);
+}
+
+/// A final read can complete just before expiry while the report would be too late.
+#[tokio::test(start_paused = true)]
+async fn numbered_deadline_expires_before_report() {
+    let stores = ScopedStores::numbered("tests", Fault::Healthy, Fault::ExhaustNumberedDeadline);
+    let mut pending = BTreeSet::new();
+    let result = EXPIRE_AFTER_CONFLICT
+        .scope(Cell::new(None), stores.check_numbered(&mut pending))
+        .await;
+    assert!(
+        matches!(result, Err(ConditionError::Timeout { ref path, .. }) if path == &stores.prefix),
+        "{result:?}"
+    );
+    stores.assert_numbered_requests(&[SEED_REQUESTS, RACE_REQUESTS].concat());
+    let prefix = stores.prefix.clone().join(NUMBERED_RUN);
+    assert_eq!(
+        pending,
+        BTreeSet::from([
+            prefix.clone().join(NUMBERED_SEED),
+            prefix.join(NUMBERED_RACE)
+        ])
+    );
 }
