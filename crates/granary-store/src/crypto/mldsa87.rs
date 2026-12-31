@@ -5,15 +5,12 @@
 
 use std::fmt;
 
-use aws_lc_rs::digest;
-use aws_lc_rs::signature::{
-    KeyPair, ML_DSA_87, ML_DSA_87_SIGNING, PqdsaKeyPair, UnparsedPublicKey,
-};
+use aws_lc_rs::signature::{KeyPair, ML_DSA_87_SIGNING, PqdsaKeyPair};
 use granary_core::signature::{
     KeyFingerprint, MLDSA87_PUBLIC_KEY_LEN, MLDSA87_SIG_LEN, SignatureAlgorithm,
 };
 
-use super::{CryptoError, VerifyError};
+use super::{CryptoError, VerifyError, fingerprint_public_key, has_signer_selector};
 
 /// Length in bytes of the ML-DSA-87 seed.
 pub const SEED_LEN: usize = 32;
@@ -50,6 +47,12 @@ impl SigningKey {
         Ok(Self { pair })
     }
 
+    /// Generates a key pair with the AWS-LC key generator.
+    pub(super) fn generate() -> Result<Self, CryptoError> {
+        let pair = PqdsaKeyPair::generate(&ML_DSA_87_SIGNING).map_err(|_| CryptoError::Backend)?;
+        Ok(Self { pair })
+    }
+
     /// Borrows the raw 2,592-byte public key.
     #[must_use]
     pub fn public_key(&self) -> &[u8] {
@@ -64,12 +67,22 @@ impl SigningKey {
         fingerprint(self.public_key()).map_err(|_| CryptoError::Backend)
     }
 
-    /// Signs the exact message bytes using pure ML-DSA-87 and an empty context.
+    /// Signs the complete input, including the trailing ML-DSA-87 algorithm byte and key ID.
+    ///
+    /// The caller supplies the complete signing input for its record format, including the suite.
     ///
     /// # Errors
-    /// Returns [`CryptoError::Backend`] if AWS-LC fails to sign or reports
-    /// an unexpected signature length.
+    /// Returns [`CryptoError::WrongSignerSelector`] if the input does not name this key.
+    /// Returns [`CryptoError::Backend`] if fingerprinting or signing fails.
     pub fn sign(&self, message: &[u8]) -> Result<[u8; SIG_LEN], CryptoError> {
+        if !has_signer_selector(message, self.fingerprint()?) {
+            return Err(CryptoError::WrongSignerSelector);
+        }
+        self.sign_raw(message)
+    }
+
+    /// Signs with pure ML-DSA-87 and an empty context after the caller checks its selector.
+    pub(super) fn sign_raw(&self, message: &[u8]) -> Result<[u8; SIG_LEN], CryptoError> {
         let mut signature = [0; SIG_LEN];
         let written = self
             .pair
@@ -87,46 +100,50 @@ impl SigningKey {
 /// # Errors
 /// Returns [`VerifyError`] for an incorrect public key length or an invalid fingerprint.
 pub fn fingerprint(public: &[u8]) -> Result<KeyFingerprint, VerifyError> {
-    if public.len() != PUBLIC_KEY_LEN {
-        return Err(VerifyError);
-    }
-    let domain = ALGORITHM
-        .parameters()
-        .fingerprint_domain
-        .ok_or(VerifyError)?;
-    let input = [domain, &[ALGORITHM as u8], public].concat();
-    let hash = digest::digest(&digest::SHA256, &input);
-    let digest = hash.as_ref().try_into().map_err(|_| VerifyError)?;
-    KeyFingerprint::from_parts(ALGORITHM, digest).map_err(|_| VerifyError)
+    fingerprint_public_key(ALGORITHM, public)
 }
 
-/// Verifies a pure ML-DSA-87 signature using a raw public key and an empty context.
-///
-/// # Errors
-/// Returns [`VerifyError`] if either length is incorrect or verification fails.
-fn verify(public: &[u8], message: &[u8], signature: &[u8]) -> Result<(), VerifyError> {
-    if public.len() != PUBLIC_KEY_LEN || signature.len() != SIG_LEN {
-        return Err(VerifyError);
+pub(super) mod raw {
+    use aws_lc_rs::signature::{ML_DSA_87, UnparsedPublicKey};
+
+    use super::{PUBLIC_KEY_LEN, SIG_LEN, VerifyError};
+
+    /// Verifies a pure ML-DSA-87 signature with an empty context and no selector check.
+    ///
+    /// # Errors
+    /// Returns [`VerifyError`] if either length is incorrect or verification fails.
+    pub(in crate::crypto) fn verify(
+        public: &[u8],
+        message: &[u8],
+        signature: &[u8],
+    ) -> Result<(), VerifyError> {
+        if public.len() != PUBLIC_KEY_LEN || signature.len() != SIG_LEN {
+            return Err(VerifyError);
+        }
+        UnparsedPublicKey::new(&ML_DSA_87, public)
+            .verify(message, signature)
+            .map_err(|_| VerifyError)
     }
-    UnparsedPublicKey::new(&ML_DSA_87, public)
-        .verify(message, signature)
-        .map_err(|_| VerifyError)
 }
 
-/// Checks the received key against the pinned fingerprint before verifying its signature.
+/// Verifies a signature after checking the pinned fingerprint and trailing signer selector.
+///
+/// The input ends in the ML-DSA-87 algorithm byte and the key ID of the pinned key.
+/// The pin must come from trusted configuration, never from the sender of the key.
 ///
 /// # Errors
-/// Returns [`VerifyError`] for an algorithm or key mismatch or if verification fails.
+/// Returns [`VerifyError`] for a mismatched pin or selector, incorrect lengths or an invalid signature.
 pub fn verify_pinned(
     pinned: KeyFingerprint,
     public: &[u8],
     message: &[u8],
     signature: &[u8],
 ) -> Result<(), VerifyError> {
-    if pinned.algorithm() != ALGORITHM || pinned.digest() != fingerprint(public)?.digest() {
+    let received = fingerprint(public)?;
+    if pinned != received || !has_signer_selector(message, received) {
         return Err(VerifyError);
     }
-    verify(public, message, signature)
+    raw::verify(public, message, signature)
 }
 
 #[cfg(test)]

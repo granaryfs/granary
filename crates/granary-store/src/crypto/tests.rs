@@ -12,7 +12,20 @@
 //! the parent file while it keeps its path and declares
 //! `#[cfg(test)] mod tests;` — the sibling-directory form.
 
+use granary_core::encoding::Cursor;
+
 use super::*;
+
+/// Reads one length-prefixed field from a conformance fixture.
+pub(super) fn field<'a>(fixture: &mut Cursor<'a>) -> &'a [u8] {
+    let len = usize::from(fixture.u16().unwrap());
+    fixture.take(len).unwrap()
+}
+
+/// Appends the algorithm byte and key ID to the supplied fixture prefix.
+pub(super) fn signed_bytes(prefix: &[u8], pin: KeyFingerprint) -> Vec<u8> {
+    [prefix, &[pin.algorithm() as u8], pin.digest()].concat()
+}
 
 const RFC_TEST_1_SEED: [u8; 32] = [
     0x9d, 0x61, 0xb1, 0x9d, 0xef, 0xfd, 0x5a, 0x60, 0xba, 0x84, 0x4a, 0xf4, 0x92, 0xec, 0x2c, 0xc4,

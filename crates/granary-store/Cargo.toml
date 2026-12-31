@@ -17,7 +17,7 @@ description = "object_store adapters: bins, RootStore CAS"
 # Everything is on by default.
 default = ["codec", "crypto", "backend"]
 codec = ["dep:zstd"]        # grain frames: zstd bulk, level 3
-crypto = ["dep:aws-lc-rs"]  # signature primitives: Ed25519 and ML-DSA-87
+crypto = ["dep:aws-lc-rs", "dep:zeroize"]  # signature primitives and private key import
 backend = ["dep:object_store", "dep:reqwest", "dep:tokio"]  # bins + RootStore CAS on object stores (async; the RUNTIME belongs to callers), and the no-redirect HTTP client (http_client) every S3 store is built with
 # Build-works lane only: GranaryFS makes no FIPS claim about signatures in
 # Phase 1 (the 1.18.0 fips module is submitted, not certified).
@@ -27,6 +27,7 @@ fips = ["crypto", "aws-lc-rs/fips"]
 granary-core = { path = "../granary-core" }
 zstd = { workspace = true, optional = true }
 aws-lc-rs = { workspace = true, optional = true }
+zeroize = { workspace = true, optional = true }
 object_store = { workspace = true, optional = true }
 # The conditional-write probe uses time. Release checks also use sync and the workspace's rt feature.
 tokio = { workspace = true, optional = true, features = ["time", "sync"] }
