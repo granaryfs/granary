@@ -2362,19 +2362,19 @@ fn cat_profile_failure_reports_one_sanitised_line() {
 /// the call site, never in the shared `Display`.
 #[test]
 fn a_missing_root_at_a_named_seq_reads_differently_from_an_empty_volume() {
-    let head = cat_resolve_message(None, &ResolveError::NoHead);
+    let volume = vol("docs");
+    let head = cat_resolve_message(&volume, None, &ResolveError::NoHead);
     assert_eq!(
         head,
         ResolveError::NoHead.to_string(),
         "the default path's text is EXACTLY as it was"
     );
-    let at = cat_resolve_message(Some(7), &ResolveError::NoHead);
+    let at = cat_resolve_message(&volume, Some(7), &ResolveError::NoHead);
     assert_ne!(head, at, "the two absences must not read alike");
-    assert!(
-        at.contains("seq 7"),
-        "and must name the seq asked for: {at}"
+    assert_eq!(
+        at,
+        "docs version 7 was not returned by the server. Omit --seq to request the newest version"
     );
-    assert!(at.contains("--seq"), "and the flag that asked for it: {at}");
     // Every OTHER variant is the same failure whichever entry point
     // produced it, so the seq must not repaint those.
     let broken = ResolveError::Mismatch {
@@ -2383,8 +2383,8 @@ fn a_missing_root_at_a_named_seq_reads_differently_from_an_empty_volume() {
         doc: "4".to_owned(),
     };
     assert_eq!(
-        cat_resolve_message(None, &broken),
-        cat_resolve_message(Some(3), &broken),
+        cat_resolve_message(&volume, None, &broken),
+        cat_resolve_message(&volume, Some(3), &broken),
         "only the ABSENCE means something different under --seq"
     );
 }
@@ -2455,7 +2455,7 @@ async fn cat_read_bytes<R: RootStore + BinStore>(
         &mut out,
     )
     .await
-    .map_err(|e| cat_resolve_message(seq, &e))?;
+    .map_err(|e| cat_resolve_message(&vol(volume), seq, &e))?;
     Ok(out)
 }
 
@@ -2619,7 +2619,7 @@ async fn seq_reads_the_honest_head_of_a_volume_a_planted_root_denied() {
     // And an UNOCCUPIED seq is a clear, distinguishable refusal —
     // not the empty-volume message, on a volume holding two roots.
     let empty = read(Some(3)).await.expect_err("nothing is stored at seq 3");
-    assert!(empty.contains("seq 3"), "got: {empty}");
+    assert!(empty.contains("version 3 was not returned"), "got: {empty}");
     assert!(
         !empty.contains("the volume has no head"),
         "an unoccupied seq is not an unpublished volume, got: {empty}"

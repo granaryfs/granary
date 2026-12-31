@@ -1,13 +1,15 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-//! Preparing and mounting a configured volume at boot.
+//! Preparing directories for a configured volume and checking them at boot.
 //!
 //! `gran prepare-mount` makes the mountpoint and the cache, and
 //! `gran mount --systemd-instance` uses them. Both read and check the volume's
 //! card and its writer settings file if present. Both compare the mountpoint with
 //! the mount table before they touch it. A mount that is already there can be
 //! dead, and opening its path could then wait without end.
+//! A manual root mount also uses the preparation lock when its default
+//! mountpoint is missing.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -43,8 +45,7 @@ const HELP_COMMAND: &str = "gran prepare-mount --help";
 /// The switch that both commands share.
 pub(super) const SYSTEMD_INSTANCE: &str = "--systemd-instance";
 
-/// How long to wait for another `gran prepare-mount`. systemd allows a start 90
-/// seconds.
+/// How long to wait for directory preparation. systemd allows a start 90 seconds.
 #[cfg(target_os = "linux")]
 const LOCK_BOUND: std::time::Duration = std::time::Duration::from_mins(1);
 
@@ -137,6 +138,27 @@ impl BootVolume {
             .map_err(MountPreflightError::BootFolder)
     }
 
+    pub(super) fn mountpoint(&self) -> &std::path::Path {
+        &self.mountpoint
+    }
+
+    /// Checks the mount table and directory chain before manual mountpoint preparation.
+    pub(super) fn check_mountpoint(&self) -> Result<bool, MountPreflightError> {
+        self.refuse_if_mounted()?;
+        self.folders
+            .check_mountpoint(&self.name)
+            .map_err(MountPreflightError::BootFolder)
+    }
+
+    /// Creates the missing mountpoint directories under the same lock as `prepare-mount`.
+    pub(super) fn prepare_mountpoint(&self, places: &Places) -> Result<(), PrepareError> {
+        let _lock = self.preparation_lock(&places.run, LOCK_BOUND)?;
+        self.folders
+            .prepare_mountpoint(&self.name)
+            .map_err(MountPreflightError::BootFolder)?;
+        Ok(())
+    }
+
     /// Create the missing directories, one process at a time. A mount at the
     /// mountpoint is refused before the wait for the lock and again under it.
     pub(super) fn prepare(
@@ -144,15 +166,26 @@ impl BootVolume {
         run: &std::path::Path,
         timeout: std::time::Duration,
     ) -> Result<(), PrepareError> {
+        let _lock = self.preparation_lock(run, timeout)?;
+        self.folders
+            .prepare(&self.name)
+            .map_err(MountPreflightError::BootFolder)?;
+        Ok(())
+    }
+
+    /// Acquires the preparation lock with the mount table checked before and after waiting.
+    fn preparation_lock(
+        &self,
+        run: &std::path::Path,
+        timeout: std::time::Duration,
+    ) -> Result<std::fs::File, PrepareError> {
         self.refuse_if_mounted()?;
-        let _lock = control::lock_preparation(run, 0, timeout)
+        let lock = control::lock_preparation(run, 0, timeout)
             .map_err(PrepareError::Lock)?
             .ok_or(PrepareError::Busy(timeout))?;
         // Another start of this volume can have mounted it meanwhile.
         self.refuse_if_mounted()?;
-        self.folders
-            .prepare(&self.name)
-            .map_err(|error| PrepareError::Refused(MountPreflightError::BootFolder(error)))
+        Ok(lock)
     }
 }
 
@@ -180,7 +213,7 @@ impl std::fmt::Display for PrepareError {
             Self::Lock(error) => write!(f, "the lock in /run/granary-prepare: {error}"),
             Self::Busy(timeout) => write!(
                 f,
-                "another gran prepare-mount was still at work after {} seconds. Run the command \
+                "another gran prepare-mount or gran mount was still at work after {} seconds. Run the command \
                  again",
                 timeout.as_secs()
             ),

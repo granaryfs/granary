@@ -2451,7 +2451,7 @@ fn mount_preflight_error_display_names_every_condition() {
 fn mount_preflight_refuses_a_missing_mountpoint() {
     let dir = MountScratchDir::new();
     let missing = dir.0.join("nope");
-    let err = mount_preflight(&missing, false, || None, None, false)
+    let err = mount_preflight(&missing, false, || None, None, MountpointPreflight::Resolve)
         .expect_err("a missing path must be refused");
     assert!(matches!(err, MountPreflightError::NotFound(p) if p == missing));
 }
@@ -2461,7 +2461,7 @@ fn mount_preflight_refuses_a_plain_file() {
     let dir = MountScratchDir::new();
     let file = dir.0.join("plain");
     std::fs::write(&file, b"x").unwrap_or_else(|e| panic!("{e}"));
-    let err = mount_preflight(&file, false, || None, None, false)
+    let err = mount_preflight(&file, false, || None, None, MountpointPreflight::Resolve)
         .expect_err("a non-directory must be refused");
     assert!(matches!(err, MountPreflightError::NotADirectory(p) if p == file));
 }
@@ -2475,7 +2475,7 @@ fn mount_preflight_refuses_a_symlinked_mountpoint() {
     std::os::unix::fs::symlink(&target, &link).unwrap_or_else(|e| panic!("{e}"));
     for suffix in ["", "/", "/."] {
         let spelled = PathBuf::from(format!("{}{suffix}", link.display()));
-        let err = mount_preflight(&spelled, false, || None, None, false)
+        let err = mount_preflight(&spelled, false, || None, None, MountpointPreflight::Resolve)
             .expect_err("a symlink must be refused");
         assert!(
             matches!(err, MountPreflightError::Symlink(p) if p == spelled),
@@ -2488,7 +2488,7 @@ fn mount_preflight_refuses_a_symlinked_mountpoint() {
 fn mount_preflight_names_the_platform_when_the_mount_check_is_unsupported() {
     // An existing directory lets preflight reach the platform-specific mount check.
     let dir = MountScratchDir::new();
-    let err = mount_preflight(&dir.0, false, || None, None, false);
+    let err = mount_preflight(&dir.0, false, || None, None, MountpointPreflight::Resolve);
     if cfg!(target_os = "linux") {
         // Linux implements the mount check, so it cannot report this refusal.
         return;
@@ -5615,6 +5615,181 @@ fn mount_help_states_the_allow_other_security_consequence() {
     assert!(MOUNT_HELP.contains("own credentials"));
 }
 
+/// Installs a card for `volume` and resolves its default mount by root.
+fn root_mount_from_card(
+    scratch: &MountScratchDir,
+    volume: &str,
+) -> (granary_client::ConfiguredVolume, MountConnection) {
+    let (cards, _) = install_mount_card(&scratch.0, volume, |_| {});
+    configured_mount(OsStr::new(volume), None, 0, &cards, &|message| {
+        panic!("{message}")
+    })
+    .unwrap()
+}
+
+/// Each condition independently suppresses advice for the successful startup callback.
+#[test]
+fn mount_sharing_notice_requires_a_private_manual_root_snapshot_by_name() {
+    let scratch = MountScratchDir::new();
+    let volume = "example.com/tools";
+    let (name, mut connection) = root_mount_from_card(&scratch, volume);
+    let args = parse_mount(&[osstr(volume)]).unwrap();
+    assert_eq!(
+        mount_sharing_notice(&args, &connection, Some(&name), 0).as_deref(),
+        Some(
+            "Only root can read this mount. To let every local user read the entire volume and run its programs, unmount it and run `gran mount example.com/tools --allow-other`."
+        ),
+    );
+    assert!(
+        mount_sharing_notice(&args, &connection, Some(&name), 1000).is_none(),
+        "ordinary user"
+    );
+    assert!(
+        mount_sharing_notice(&args, &connection, None, 0).is_none(),
+        "no resolved card name"
+    );
+    let explicit = parse_mount(&mount_argv(&["--root-key", &root_key_str()])).unwrap();
+    assert!(
+        mount_sharing_notice(&explicit, explicit.explicit(), None, 0).is_none(),
+        "bare volume"
+    );
+    let mut unexpected = Vec::new();
+    for (words, context) in [
+        (&[volume, "--allow-other"][..], "already shared"),
+        (&[volume, "/mnt/tools"], "explicit mountpoint"),
+        (
+            &[volume, "/gran/example.com/tools"],
+            "explicit default path",
+        ),
+        (&["--systemd-instance", "example.com-tools"], "boot service"),
+    ] {
+        let args = parse_mount(&words.iter().copied().map(osstr).collect::<Vec<_>>()).unwrap();
+        if mount_sharing_notice(&args, &connection, Some(&name), 0).is_some() {
+            unexpected.push(context);
+        }
+    }
+    assert!(
+        unexpected.is_empty(),
+        "unexpected notice for {unexpected:?}"
+    );
+    connection.writable = true;
+    assert!(
+        mount_sharing_notice(&args, &connection, Some(&name), 0).is_none(),
+        "writable"
+    );
+    connection.writable = false;
+    connection.root_key = None;
+    connection.trust_server = true;
+    let trust_server_notice = mount_sharing_notice(&args, &connection, Some(&name), 0);
+    connection.trust_server = false;
+    connection.manifest_root = Some(GrainId::of(b"manifest"));
+    assert_eq!(
+        (
+            trust_server_notice,
+            mount_sharing_notice(&args, &connection, Some(&name), 0)
+        ),
+        (None, None),
+        "trust server and manifest root respectively",
+    );
+}
+
+/// Replay carries explicit repeatable options and uses shell-safe values.
+#[test]
+fn mount_sharing_notice_keeps_repeatable_options() {
+    let scratch = MountScratchDir::new();
+    let volume = "example.com/latest-tools";
+    let (name, connection) = root_mount_from_card(&scratch, volume);
+    let (logging, words) = crate::logging::Flags::split(
+        [
+            "--quiet",
+            "--log-format",
+            "json",
+            "--cache-size",
+            "2GiB",
+            "--seq",
+            "42",
+            "--foreground",
+            "--force",
+            "--wait-for-server",
+            "--uid",
+            "27",
+            "--",
+            volume,
+        ]
+        .map(osstr),
+    )
+    .unwrap();
+    let mut args = parse_mount(&words).unwrap();
+    args.logging = logging;
+    let notice = mount_sharing_notice(&args, &connection, Some(&name), 0).unwrap();
+    assert!(notice.ends_with("unmount it and run `gran --quiet --log-format 'json' mount example.com/latest-tools --cache-size '2GiB' --foreground --uid '27' --wait-for-server --seq '42' --force --allow-other`."), "{notice}");
+}
+
+/// Options unsafe to replay or print leave only the switch in the notice.
+#[test]
+fn mount_sharing_notice_falls_back_to_the_switch() {
+    let scratch = MountScratchDir::new();
+    let volume = "example.com/tools";
+    let (name, connection) = root_mount_from_card(&scratch, volume);
+    let mut unexpected = Vec::new();
+    for options in [
+        &["--reset-floor"][..],
+        &["--cache-dir", "/var/cache/tools-link"],
+        &["--cache-dir", "./tools-cache"],
+        &[
+            "--wire-snapshot",
+            "/tmp/snap.json",
+            "--wire-run-id",
+            "run-1",
+            "--wire-role",
+            "client-1",
+        ],
+        &[
+            "--metrics-listen",
+            "127.0.0.1:3000",
+            "--metrics-token-file",
+            "private token path",
+            "--metrics-tls-cert",
+            "cert",
+            "--metrics-tls-key",
+            "key",
+        ],
+    ] {
+        let words = std::iter::once(volume).chain(options.iter().copied());
+        let args = parse_mount(&words.map(osstr).collect::<Vec<_>>()).unwrap();
+        let notice = mount_sharing_notice(&args, &connection, Some(&name), 0);
+        if notice.as_deref()
+            != Some(
+                "Only root can read this mount. To let every local user read the entire volume and run its programs, unmount it and use `--allow-other` on your next mount.",
+            )
+        {
+            unexpected.push((options, notice));
+        }
+    }
+    assert!(unexpected.is_empty(), "unexpected notices: {unexpected:?}");
+}
+
+/// A notice never echoes private log destinations or configuration paths.
+#[test]
+fn mount_sharing_notice_omits_private_logging_paths() {
+    let scratch = MountScratchDir::new();
+    let volume = "example.com/tools";
+    let (name, connection) = root_mount_from_card(&scratch, volume);
+    for flag in ["--log-file", "--log-config"] {
+        let (logging, words) =
+            crate::logging::Flags::split([flag, "private path", "mount", volume].map(osstr))
+                .unwrap();
+        let mut args = parse_mount(words.get(1..).unwrap()).unwrap();
+        args.logging = logging;
+        let notice = mount_sharing_notice(&args, &connection, Some(&name), 0).unwrap();
+        assert!(
+            notice.ends_with("use `--allow-other` on your next mount."),
+            "{notice}"
+        );
+        assert!(!notice.contains("private path"), "{notice}");
+    }
+}
+
 #[test]
 fn mount_help_states_the_exit_codes() {
     assert!(MOUNT_HELP.contains("0 clean"));
@@ -7657,6 +7832,7 @@ fn mount_open_diagnostic(
         error,
         args,
         args.explicit(),
+        None,
         Path::new("/cache"),
         options.manifest_prefetch,
         &|message| {
@@ -9374,7 +9550,7 @@ fn mount_by_name_selects_mountpoint_and_keeps_connection_details_out_of_retry() 
         ),
     ] {
         report.borrow_mut().clear();
-        report_read_only_mount_open_error(&error, &args, &root, &cache, true, &emit);
+        report_read_only_mount_open_error(&error, &args, &root, None, &cache, true, &emit);
         let messages = report.borrow().join("\n");
         assert!(messages.contains(&format!("repeat your command {expected}")));
         assert!(messages.contains("trusted release record"));
@@ -9453,7 +9629,7 @@ fn mount_by_name_wait_selects_the_resolved_cache() {
         false,
         || Some(Cow::Owned(alias.join("missing/cache"))),
         None,
-        true,
+        MountpointPreflight::Resolved,
     )
     .unwrap();
     assert_eq!(selected, Some(base.join("missing/cache")));
@@ -9501,6 +9677,7 @@ fn mount_by_name_wait_cache_advice_skips_the_mountpoint() {
         &MountError::DegradedCacheRefused,
         &args,
         &connection,
+        None,
         &base.join("cache"),
         true,
         &|line| lines.borrow_mut().push(line.to_string()),
@@ -9715,6 +9892,73 @@ fn mount_by_name_describes_its_card_in_the_support_bundle() {
     );
 }
 
+/// An exact version miss reports the request and gives a command for checking the newest version.
+#[test]
+fn mount_by_name_reports_an_unavailable_version() {
+    let scratch = MountScratchDir::new();
+    let (name, connection) = root_mount_from_card(&scratch, "example.com/tools");
+    for invocation in [
+        &["example.com/tools", "--seq", "42"][..],
+        &["--systemd-instance", "example.com-tools", "--seq", "42"],
+    ] {
+        let args = parse_mount(&invocation.iter().copied().map(osstr).collect::<Vec<_>>()).unwrap();
+        let messages = RefCell::new(Vec::new());
+        report_read_only_mount_open_error(
+            &MountError::Resolve(granary_client::ResolveError::NoHead),
+            &args,
+            &connection,
+            Some(&name),
+            &scratch.0,
+            true,
+            &|message| messages.borrow_mut().push(message.to_string()),
+        );
+        assert_eq!(
+            messages.into_inner(),
+            [
+                "gran mount: example.com/tools version 42 was not returned by the server. To check the newest version, run `gran newest example.com/tools`"
+            ],
+            "{invocation:?}"
+        );
+    }
+}
+
+/// A missing exact version does not make a mount discover a replacement version.
+#[test]
+fn mount_reports_an_unavailable_version_from_the_peer() {
+    let scratch = MountScratchDir::new();
+    let mountpoint = std::fs::canonicalize(&scratch.0).unwrap().join("mount");
+    std::fs::create_dir(&mountpoint).unwrap();
+    #[cfg(not(target_os = "linux"))]
+    let _unmounted = UnmountedFixture::new(&mountpoint);
+    let runtime = http_fixture::loopback_runtime();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let (server, key, _) = serve_mount_publication(&runtime, {
+        let requests = Arc::clone(&requests);
+        move |path| requests.lock().unwrap().push(path.to_owned())
+    });
+    let (result, message) = native_mount_attempt(&native_mount_argv(
+        &mountpoint,
+        &server.endpoint,
+        &granary_net::config::render_tls_pin(&server.pin),
+        &key,
+        &scratch.0.join("cache"),
+        ["--seq", "7"],
+        cfg!(feature = "conformance-breakage"),
+    ));
+    assert!(
+        matches!(result, Err(MountRefusal::SessionOpen)),
+        "{result:?}"
+    );
+    assert_eq!(
+        message,
+        "gran mount: vol version 7 was not returned by the server. Omit --seq to request the newest version"
+    );
+    assert_eq!(
+        requests.lock().unwrap().as_slice(),
+        ["/volume/vol/root/00000000000000000007"]
+    );
+}
+
 /// Busy-cache retries keep the chosen sequence and account for local directories.
 #[test]
 fn mount_by_name_keeps_the_chosen_sequence_when_its_cache_is_busy() {
@@ -9745,6 +9989,7 @@ fn mount_by_name_keeps_the_chosen_sequence_when_its_cache_is_busy() {
             &MountError::DegradedCacheRefused,
             &args,
             &connection,
+            None,
             cache,
             true,
             &|message| report.borrow_mut().push(message.to_string()),
@@ -9808,6 +10053,7 @@ fn mount_by_name_busy_cache_retry_round_trips_dash_mountpoint() {
         &MountError::DegradedCacheRefused,
         &args,
         &connection,
+        None,
         &cache,
         true,
         &|message| report.borrow_mut().push(message.to_string()),
@@ -9895,6 +10141,7 @@ fn mount_by_name_wait_busy_cache_advice_without_seq() {
         &MountError::DegradedCacheRefused,
         &args,
         &connection,
+        None,
         &cache,
         true,
         &|message| messages.borrow_mut().push(message.to_string()),
@@ -9968,7 +10215,7 @@ fn mount_by_name_prepares_its_default_cache_or_names_the_next_command() {
     let scratch = MountScratchDir::new();
     let name = granary_client::ConfiguredVolume::parse(b"example.com/tools").unwrap();
     let report = RefCell::new(String::new());
-    let refused = configured_cache(None, None, 1234, &|message| {
+    let refused = configured_cache(None, None, 1234, true, &|message| {
         *report.borrow_mut() = message.to_string();
     });
     assert!(matches!(refused, Err(MountRefusal::ConfiguredCache)));
@@ -9987,7 +10234,7 @@ fn mount_by_name_prepares_its_default_cache_or_names_the_next_command() {
     let cache = scratch.0.join(".cache/granary/example.com/tools");
     let selected = resolve_startup_cache(&cache).unwrap();
     for (selection, expected) in [(Some(selected.as_path()), &selected), (None, &cache)] {
-        let prepared = configured_cache(Some(&location), selection, euid, &|message| {
+        let prepared = configured_cache(Some(&location), selection, euid, true, &|message| {
             panic!("{message}")
         })
         .unwrap();
@@ -10002,7 +10249,7 @@ fn mount_by_name_prepares_its_default_cache_or_names_the_next_command() {
     // The refusal names the directory above the cache that is wrong.
     let refusal = |selection| {
         let report = RefCell::new(String::new());
-        let refused = configured_cache(Some(&location), selection, euid, &|message| {
+        let refused = configured_cache(Some(&location), selection, euid, true, &|message| {
             *report.borrow_mut() = message.to_string();
         });
         assert!(matches!(refused, Err(MountRefusal::ConfiguredCache)));
@@ -10046,7 +10293,7 @@ fn mount_by_name_wait_refuses_a_missing_default_cache_base_component() {
     let euid = process_credentials().euid;
     let refusal = |selected| {
         let message = RefCell::new(String::new());
-        let result = configured_cache(Some(&location), selected, euid, &|line| {
+        let result = configured_cache(Some(&location), selected, euid, true, &|line| {
             *message.borrow_mut() = line.to_string();
         });
         assert!(
@@ -10072,14 +10319,15 @@ fn mount_by_name_wait_rechecks_default_cache_permissions() {
         PathBuf::from("cache"),
     );
     let euid = process_credentials().euid;
-    let cache = configured_cache(Some(&location), None, euid, &|line| panic!("{line}")).unwrap();
+    let cache =
+        configured_cache(Some(&location), None, euid, true, &|line| panic!("{line}")).unwrap();
     std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o755)).unwrap();
     let message = RefCell::new(String::new());
     let report = |line: std::fmt::Arguments<'_>| *message.borrow_mut() = line.to_string();
     // A user-selected cache follows the explicit cache rules.
     check_startup_cache(&cache, None, euid, &report).unwrap();
     assert!(matches!(
-        configured_cache(Some(&location), None, euid, &report),
+        configured_cache(Some(&location), None, euid, true, &report),
         Err(MountRefusal::ConfiguredCache)
     ));
     let ordinary = message.take();
@@ -10109,6 +10357,7 @@ fn mount_by_name_wait_refuses_redirected_default_cache_base() {
         Some(&location),
         Some(&selected),
         process_credentials().euid,
+        true,
         &|message| *report.borrow_mut() = message.to_string(),
     );
     assert!(matches!(result, Err(MountRefusal::ConfiguredCache)));
@@ -10353,6 +10602,7 @@ fn mount_by_name_asks_to_try_again_while_another_start_creates_the_cache() {
         &MountError::Cache(error),
         &args,
         &connection,
+        None,
         &cache,
         true,
         &|message| report.borrow_mut().push(message.to_string()),

@@ -352,7 +352,7 @@ fn daemon_linux_support_bundle_verb_publishes_live_archive() {
         forced.force,
         || Some(Cow::Borrowed(cache.as_path())),
         None,
-        false,
+        MountpointPreflight::Resolve,
     )
     .unwrap();
     let output_parent = scratch.0.join("output");
@@ -1966,6 +1966,7 @@ impl Daemon {
                     mode: setup.mode,
                     status: test_status(setup.facts),
                     arm_at_attachment: false,
+                    resolved_mountpoint: false,
                     force: false,
                 },
                 move |tx| {

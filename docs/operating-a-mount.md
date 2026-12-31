@@ -233,10 +233,16 @@ after installation is complete so it reads the intended set of files.
 while the volume is mounted. See
 [Showing the newest version of a volume](cli.md#showing-the-newest-version-of-a-volume).
 
-As root, create the mountpoint and start the read-only mount.
+On Linux, when root omits the mountpoint for a manual read-only mount by name,
+`/gran` must already exist. GranaryFS creates missing directories below it
+before contacting the server. A new organization directory has mode `0755`
+and a new volume directory has mode `0500`. These directories stay after an
+error or an unmount. Each directory in the default path must belong to root
+and other users must be unable to write to it, even with `--force`. Every user
+must be able to search `/gran` and the organization directory. An explicit
+mountpoint must already exist and can be outside `/gran`.
 
 ```sh
-mkdir -p -- /gran/example.com/tools
 gran mount example.com/tools
 ```
 

@@ -21,6 +21,18 @@ The default is 10 GiB. A mount by configured name can use its default cache
 directory. The other forms require `--cache-dir` when setting the size. See
 [Choosing a cache size](operating-a-mount.md#choosing-a-cache-size).
 
+See [Mount by name](operating-a-mount.md#mount-by-name) for default and explicit
+mountpoints.
+
+After a manual, owner-only, read-only mount by name at the default mountpoint,
+root sees a reminder to add `--allow-other` after unmounting. GranaryFS shows files
+as readable for everybody who may use the mount, whatever modes they had when published.
+
+Read-only `gran mount` and `gran cat` request the exact version given with
+`--seq`. If the server does not return it, omit `--seq` to request the newest
+version. For a configured volume, `gran newest example.com/tools` checks the
+newest version without mounting it.
+
 Pass `--quiet` (or `-q`) before the command to hide routine progress from
 text logs on stderr. Use `--color auto|always|never` to style help output and to style
 text logs sent to stderr. Auto uses color on a terminal unless `NO_COLOR` is
