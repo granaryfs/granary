@@ -360,6 +360,13 @@ const COMMANDS: &[Command] = &[
         &[Path],
     ),
     Command::new(
+        "version",
+        "gran version\n\nPrint the client version and the version of the server installed beside it, when that server may be run.",
+        "Print the client and installed server versions",
+        &[],
+        &[],
+    ),
+    Command::new(
         "mount",
         MOUNT_HELP,
         "Mount a volume on Linux",
@@ -605,7 +612,7 @@ pub(super) fn invalid_top_level(arg: Option<&OsString>) -> ExitCode {
 /// invocations still go to their verb, including a help-like option value.
 /// What an information request asks for; see [`request`].
 pub(super) enum Request<'a> {
-    Version,
+    Version { include_server: bool },
     RootHelp,
     CommandHelp(String),
     Completion(&'a [OsString]),
@@ -617,7 +624,9 @@ pub(super) enum Request<'a> {
 /// including a trailing `--help` that is not a help form (an option's value).
 pub(super) fn request(args: &[OsString]) -> Option<Request<'_>> {
     Some(match args {
-        [version] if is_version(version) => Request::Version,
+        [version] if is_version(version) => Request::Version {
+            include_server: version == "version",
+        },
         [help] if help == "help" || is_help(help) => Request::RootHelp,
         [alias, help] if alias == "help" && is_help(help) => Request::RootHelp,
         [alias, path @ ..] if alias == "help" => Request::CommandHelp(help_for(path)?),
@@ -707,7 +716,7 @@ fn visit_catalog(commands: &[Command], parent: &str, visit: &mut impl FnMut(&str
 pub(super) fn answer(request: Request<'_>, color: Color) -> ExitCode {
     let style = |terminal| HelpStyle(color.enabled(terminal));
     match request {
-        Request::Version => write_information(|_| concat!("gran ", env!("CARGO_PKG_VERSION"))),
+        Request::Version { include_server } => write_version(include_server),
         Request::RootHelp => write_information(|terminal| root_help(style(terminal))),
         Request::CommandHelp(help) => {
             write_information(|terminal| style(terminal).command_help(help))
@@ -764,7 +773,7 @@ impl HelpStyle {
 fn root_help(style: HelpStyle) -> String {
     const OPTIONS: &[(&str, &str)] = &[
         ("-h, --help", "Show help"),
-        ("-V, --version", "Print the version"),
+        ("-V, --version", "Print the client version"),
         ("-q, --quiet", "Hide routine progress in terminal text logs"),
         (
             "--color <mode>",
@@ -829,6 +838,27 @@ fn find_command<'a>(commands: &'a [Command], name: &OsString) -> Option<&'a Comm
     commands.iter().find(|command| name == command.name)
 }
 
+/// Flushes the client version before probing for an optional server version.
+fn write_version(include_server: bool) -> ExitCode {
+    let mut stdout = std::io::stdout().lock();
+    let result = writeln!(stdout, concat!("gran ", env!("CARGO_PKG_VERSION"))).and_then(|()| {
+        stdout.flush()?;
+        if include_server
+            && let Ok(version) =
+                sibling::read_server_version(&crate::admission::process_credentials())
+        {
+            let line = version
+                .as_deref()
+                .unwrap_or("granary-server (version unknown)");
+            writeln!(stdout, "{line}")?;
+            stdout.flush()?;
+        }
+        Ok(())
+    });
+    stdout_exit(result)
+}
+
+/// Renders and flushes an information request to stdout.
 fn write_information<T: AsRef<str>>(render: impl FnOnce(bool) -> T) -> ExitCode {
     let mut stdout = std::io::stdout().lock();
     let rendered = render(stdout.is_terminal());
@@ -836,7 +866,12 @@ fn write_information<T: AsRef<str>>(render: impl FnOnce(bool) -> T) -> ExitCode 
     if message.is_empty() {
         return ExitCode::SUCCESS;
     }
-    match writeln!(stdout, "{message}").and_then(|()| stdout.flush()) {
+    stdout_exit(writeln!(stdout, "{message}").and_then(|()| stdout.flush()))
+}
+
+/// Reports stdout errors other than a reader closing its pipe early.
+fn stdout_exit(result: std::io::Result<()>) -> ExitCode {
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         // A reader that stopped early (`gran --help | head -1`) is not a
         // failure: help and version are best effort, as overlay help was.

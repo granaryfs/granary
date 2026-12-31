@@ -11,7 +11,7 @@ use std::time::Duration;
 use granary_client::{InstantClock, MonotonicClock as _, MonotonicToken};
 
 use super::Appearance;
-use crate::signals::{self, Target, change_mask, set_of};
+use crate::signals::{self, Action, Target, change_mask, replace_action, set_of};
 
 const ENTER_SCREEN: &[u8] = b"\x1b[?1049h\x1b[?2004h";
 const LEAVE_SCREEN: &[u8] = b"\x1b[?2004l\x1b[?25h\x1b[?1049l";
@@ -1236,10 +1236,13 @@ impl Signals {
         // inherited mask is caught when it is unblocked.
         let mut previous = Vec::new();
         for signal in WATCHED {
-            previous.push((signal, replace_signal(signal, capture_handler())?));
+            previous.push((
+                signal,
+                replace_action(signal, Action::Handler(capture_signal))?,
+            ));
         }
         for signal in IGNORED {
-            previous.push((signal, replace_signal(signal, libc::SIG_IGN)?));
+            previous.push((signal, replace_action(signal, Action::Ignore)?));
         }
         match change_mask(libc::SIG_UNBLOCK, &set_of(&WATCHED)) {
             Ok(mask) => Ok(Self { previous, mask }),
@@ -1431,31 +1434,6 @@ fn read_input(fd: RawFd, bytes: &mut [u8]) -> io::Result<Option<&[u8]>> {
 
 #[expect(
     unsafe_code,
-    reason = "install an atomic-only POSIX signal handler with a saved disposition"
-)]
-fn replace_signal(signal: libc::c_int, handler: libc::sighandler_t) -> io::Result<libc::sigaction> {
-    // SAFETY: sigaction is a C data record; zeroed fields are replaced or
-    // initialized before use. The handler is SIG_DFL, SIG_IGN or the static
-    // extern C function capture_signal. No SA_RESTART: a blocked terminal
-    // write returns early when a watched signal arrives.
-    unsafe {
-        let mut action: libc::sigaction = std::mem::zeroed();
-        action.sa_sigaction = handler;
-        libc::sigemptyset(&raw mut action.sa_mask);
-        // Zeroed, not uninitialized: musl on x86-64 writes only part of
-        // the previous disposition (8 bytes of the mask, no sa_restorer).
-        let mut previous: libc::sigaction = std::mem::zeroed();
-        cvt(libc::sigaction(
-            signal,
-            &raw const action,
-            &raw mut previous,
-        ))?;
-        Ok(previous)
-    }
-}
-
-#[expect(
-    unsafe_code,
     reason = "restore a signal disposition recorded by sigaction"
 )]
 fn restore_signal(signal: libc::c_int, previous: &libc::sigaction) {
@@ -1465,27 +1443,23 @@ fn restore_signal(signal: libc::c_int, previous: &libc::sigaction) {
     }
 }
 
-fn capture_handler() -> libc::sighandler_t {
-    capture_signal as *const () as libc::sighandler_t
-}
-
 /// Stop the foreground group, then catch SIGTSTP again once resumed. Call it
 /// only after restoring the terminal.
 fn stop_job() -> io::Result<()> {
-    replace_signal(libc::SIGTSTP, libc::SIG_IGN)?;
+    replace_action(libc::SIGTSTP, Action::Ignore)?;
     let stopped = (|| {
         // Ignore the group send in this process. A process-directed signal
         // could reach another thread after the capture handler is rearmed.
         signals::send(Target::Group, libc::SIGTSTP)?;
         // Linux can queue the group signal if its target thread blocks it.
         // Setting SIG_IGN discards any such pending stop before the raise.
-        replace_signal(libc::SIGTSTP, libc::SIG_IGN)?;
-        replace_signal(libc::SIGTSTP, libc::SIG_DFL)?;
+        replace_action(libc::SIGTSTP, Action::Ignore)?;
+        replace_action(libc::SIGTSTP, Action::Default)?;
         // SIGTSTP is unblocked on this thread. Target it so the default
         // action is taken before we rearm the handler.
         signals::send(Target::ThisThread, libc::SIGTSTP)
     })();
-    replace_signal(libc::SIGTSTP, capture_handler())?;
+    replace_action(libc::SIGTSTP, Action::Handler(capture_signal))?;
     stopped
 }
 

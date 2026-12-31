@@ -13,6 +13,11 @@ The server package recommends the client package. See
 `granary-server --version` prints the installed server version, and
 `granary-server --help` lists the server commands.
 
+`gran version` now prints the client version followed by the server version
+when it finds a server beside the client that it may start. A server that
+cannot report its version is shown as `granary-server (version unknown)`.
+`gran --version` and `gran -V` print only the client version.
+
 `gran check cards` validates optional TOML writer settings in
 `/etc/granary/writers/<organization>/<volume>.toml`. System and
 named checks and read-only mounts compare added publisher keys with keys from other

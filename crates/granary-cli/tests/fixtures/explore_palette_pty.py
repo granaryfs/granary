@@ -162,12 +162,20 @@ def palette_freshness():
 
 
 def palette_plain():
-    term = Terminal(["explore"], env(NO_COLOR="1"), rows=28)
+    term = Terminal(["explore"], env(NO_COLOR="1"), rows=29)
     frame = term.expect(
-        b"granaryfs", b"> ", b"thresh", b"verify", b"support-bundle", b"explore"
+        b"granaryfs", b"> ", b"thresh", b"verify", b"  version ", b"support-bundle", b"explore"
     )
     assert b"\x1b[2J" in frame, frame
     assert b"\x1b[1;33m" not in frame and b"\x1b[38;" not in frame, frame
+    term.send(b"ver")
+    term.expect(b"> ver", b"verify")
+    term.send(b"\r")
+    term.expect(b"Verify  Choose a folder")
+    term.send(b"\x1b")
+    term.expect(b"> ver", b"> verify ")
+    term.send(b"\x15")  # Ctrl-U clears the search.
+    term.expect(b"thresh")
     # Filtering, then navigation within the filtered list.
     mark = len(term.screen)
     term.send(b"over")
