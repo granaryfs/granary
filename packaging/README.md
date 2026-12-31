@@ -162,3 +162,33 @@ To add a file to the archive, install it in `build-client-archive.sh`, list it
 in `FILES` in `check-client-archive.py` and in the expected list in
 `test-client-archive.py`. In the mount guide, add it to the table and to the
 steps for installing and removing.
+
+## Make a release
+
+Set up the GitHub `release` environment with the owner as a required reviewer.
+Allow deployments from `main` only. Enable immutable releases for the repository.
+
+In GitHub Actions, run **release** on `main`. Wait for the x86_64 build,
+reproducibility checks and container installation tests. The **assemble** job
+summary gives the commands to sign and push the annotated tag for the built
+commit. Check that GitHub verifies the signature, then have the owner approve
+the `release` deployment. The workflow publishes a GranaryFS prerelease.
+
+For a rehearsal, reject the deployment once every other job has passed, so that
+no old run waits for approval. The workflow can use the
+`Unreleased` notes to reach approval. Publication requires notes headed by the
+release version.
+
+If publishing stops, open **Releases** and inspect the release and the failed
+step. If the final check failed after publication, the prerelease is public
+and the draft is gone. Do not rerun the job. If the prerelease is wrong,
+proceed with the next version.
+
+Keep any draft while investigating. A retry refuses a tag with an existing
+release or draft. To retry from scratch, confirm the draft belongs to the failed
+run and remove that draft in GitHub while keeping the signed tag. Rerun the
+failed job and approve it again.
+
+To run the installation tests locally with Docker and a verified package folder,
+run `sh packaging/test-install-packages.sh release-packages` from the checkout
+that built the packages.
