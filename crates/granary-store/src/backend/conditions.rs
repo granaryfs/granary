@@ -435,7 +435,7 @@ impl ProbeTargets<'_> {
 pub struct ProbeLimits {
     /// Racing create rounds per destination, in addition to the seed.
     pub rounds: u32,
-    /// Successful read body cap from 46 to 128 bytes, excluding transport reads of error bodies.
+    /// Successful read body cap from 46 to 128 bytes. The S3 transport keeps at most 64 KiB of an error body.
     pub max_read_bytes: u64,
     /// Maximum scratch keys per page.
     pub page_size: usize,
@@ -510,7 +510,7 @@ impl NumberedProbeReport {
 /// The caller must supply handles that address the stated scratch destination,
 /// and the report does not prove that they do. Every attempted key that may
 /// exist is retained for isolated cleanup, including after a failed check.
-/// The S3 transport treats partial responses to full reads as full responses.
+/// For a full GET, the S3 transport refuses any success other than HTTP 200 and any HTTP 200 with `Content-Range`.
 ///
 /// # Errors
 ///
@@ -550,7 +550,7 @@ pub async fn check_numbered_storage(
 /// A page without a continuation token can be cut off. An incomplete scan
 /// establishes no absence, and a normalized key cannot prove its raw spelling.
 /// This check compares the adapter's responses with the keys created in this run.
-/// The S3 transport does not recognise a partial response to a full read.
+/// For a full GET, the S3 transport refuses any success other than HTTP 200 and any HTTP 200 with `Content-Range`.
 ///
 /// # Errors
 ///

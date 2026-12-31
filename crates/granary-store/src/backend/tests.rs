@@ -15,8 +15,10 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::error::Error as _;
 use std::fmt::Write as _;
+use std::future::{Future as _, poll_fn};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use object_store::aws::{AmazonS3, AmazonS3Builder};
 use object_store::client::{
@@ -28,7 +30,7 @@ use object_store::{ClientOptions, Extensions, ListResult, RetryConfig};
 use super::*;
 use std::net::SocketAddr;
 use tokio::io::BufReader;
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
 
 #[path = "../../tests/common/stalled_resolver.rs"]
 mod stalled_resolver;
@@ -184,41 +186,75 @@ async fn serve_create_connection(
             "/scratch/tests/lost" => "",
             "/scratch/tests/first" | "/scratch/tests/second" => "200 OK\r\nETag: \"e\"\r\n",
             "/scratch/tests/body-401" => "401 Unauthorized\r\n",
-            "/scratch/tests/body-403" => "403 Forbidden\r\n",
+            "/scratch/tests/body-403"
+            | "/scratch/tests/large-403"
+            | "/scratch/tests/invalid-403"
+            | "/scratch/tests/split-403" => "403 Forbidden\r\n",
             "/scratch/tests/body-404" => "404 Not Found\r\n",
-            "/scratch/tests/body-409" => "409 Conflict\r\n",
-            "/scratch/tests/body-412" => "412 Precondition Failed\r\n",
+            "/scratch/tests/body-409" | "/scratch/tests/large-409" => "409 Conflict\r\n",
+            "/scratch/tests/body-412" | "/scratch/tests/large-412" => "412 Precondition Failed\r\n",
+            "/scratch/tests/large-500" => "500 Internal Server Error\r\n",
+            "/scratch/tests/body-503"
+            | "/scratch/tests/cap-503"
+            | "/scratch/tests/stall-503"
+            | "/scratch/tests/chunked-503" => "503 Service Unavailable\r\n",
             _ => panic!("unexpected request path {path}"),
         };
         if status.is_empty() {
             return;
         }
+        if path == "/scratch/tests/chunked-503" {
+            let bytes = vec![b'x'; 65_537];
+            let mut response = format!(
+                "HTTP/1.1 {status}Transfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+                bytes.len()
+            )
+            .into_bytes();
+            response.extend(bytes);
+            response.extend_from_slice(b"\r\n");
+            // Keep the connection open without a terminating chunk.
+            stream.write_all(&response).await.unwrap();
+            continue;
+        }
         let truncated = path.starts_with("/scratch/tests/body-");
-        let response = format!(
-            "HTTP/1.1 {status}Content-Length: {}\r\n\r\n",
-            usize::from(truncated)
-        );
-        stream.write_all(response.as_bytes()).await.unwrap();
-        if truncated {
+        let oversized = path.starts_with("/scratch/tests/large-");
+        let (length, bytes) = match path.as_str() {
+            "/scratch/tests/invalid-403" => (1, vec![0xff]),
+            "/scratch/tests/split-403" => {
+                let mut bytes = vec![b'x'; 65_535];
+                bytes.extend_from_slice("é".as_bytes());
+                (bytes.len(), bytes)
+            }
+            "/scratch/tests/cap-503" => (65_537, vec![b'x'; 65_536]),
+            "/scratch/tests/stall-503" => (2, vec![b'x']),
+            _ if oversized => (65_537, vec![b'x'; 65_537]),
+            _ => (usize::from(truncated), Vec::new()),
+        };
+        let mut response =
+            format!("HTTP/1.1 {status}Content-Length: {length}\r\n\r\n").into_bytes();
+        response.extend(bytes);
+        stream.write_all(&response).await.unwrap();
+        if truncated || path == "/scratch/tests/cap-503" {
             return;
         }
     }
 }
 
-/// Checks socket requests, including a committed create whose first answer is 500.
+/// Checks one-send creates and classifies status even when error diagnostics cannot be read.
 #[expect(
     clippy::disallowed_methods,
     reason = "serves real loopback connections outside the simulator"
 )]
+#[expect(
+    clippy::too_many_lines,
+    reason = "keeps the scripted requests, socket counts and expected outcomes together"
+)]
 #[tokio::test]
 async fn create_once_through_production_connector() {
+    use object_store::ClientConfigKey;
     use object_store::aws::{AmazonS3ConfigKey, S3ConditionalPut};
     use object_store::client::ReqwestConnector;
-    use object_store::{ClientConfigKey, RetryConfig};
-    use std::future::{Future as _, poll_fn};
     use std::pin::pin;
-    use std::time::Duration;
-    use tokio::net::TcpListener;
     use tokio::task::JoinSet;
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -227,7 +263,11 @@ async fn create_once_through_production_connector() {
         AmazonS3Builder::new()
             .with_http_connector(ReqwestConnector::default())
             .with_endpoint(endpoint)
-            .with_allow_http(true)
+            .with_client_options(
+                ClientOptions::default()
+                    .with_allow_http(true)
+                    .with_timeout(Duration::from_secs(2)),
+            )
             .with_bucket_name("scratch")
             .with_skip_signature(true)
             .with_conditional_put(S3ConditionalPut::Disabled)
@@ -260,7 +300,20 @@ async fn create_once_through_production_connector() {
     });
     let regular = ["commit", "lost", "redirect", "see-other", "first", "second"];
     let truncated = ["body-401", "body-403", "body-404", "body-409", "body-412"];
-    let keys = regular.into_iter().chain(truncated);
+    let oversized = ["large-403", "large-409", "large-412", "large-500"];
+    let error_bodies = [
+        "body-503",
+        "invalid-403",
+        "cap-503",
+        "stall-503",
+        "split-403",
+        "chunked-503",
+    ];
+    let keys = regular
+        .into_iter()
+        .chain(truncated)
+        .chain(oversized)
+        .chain(error_bodies);
     let mut create = pin!(async {
         let mut results = Vec::new();
         for key in keys.clone() {
@@ -294,9 +347,11 @@ async fn create_once_through_production_connector() {
         calls.len(),
         "each create needs a fresh connection: {calls:?}"
     );
+    let (results, error_bodies) =
+        results.split_at(regular.len() + truncated.len() + oversized.len());
     assert!(
         matches!(
-            results.as_slice(),
+            results,
             [
                 CreateOutcome::Unknown(_),
                 CreateOutcome::Unknown(_),
@@ -304,26 +359,48 @@ async fn create_once_through_production_connector() {
                 CreateOutcome::Unknown(_),
                 CreateOutcome::Created(_),
                 CreateOutcome::Created(_),
-                CreateOutcome::Failed(_),
-                CreateOutcome::Failed(_),
-                CreateOutcome::Failed(_),
-                CreateOutcome::Conflict(_),
+                CreateOutcome::Failed(StoreError::Generic { .. }),
+                CreateOutcome::Failed(StoreError::Generic { .. }),
+                CreateOutcome::Failed(StoreError::Generic { .. }),
+                CreateOutcome::Conflict(StoreError::Generic { .. }),
                 CreateOutcome::Occupied,
+                CreateOutcome::Failed(StoreError::PermissionDenied { .. }),
+                CreateOutcome::Conflict(StoreError::AlreadyExists { .. }),
+                CreateOutcome::Occupied,
+                CreateOutcome::Unknown(StoreError::Generic { .. }),
             ]
         ),
         "{results:?}"
     );
+    let [
+        CreateOutcome::Unknown(truncated),
+        CreateOutcome::Failed(invalid),
+        CreateOutcome::Unknown(at_cap),
+        CreateOutcome::Unknown(stalled),
+        CreateOutcome::Failed(split),
+        CreateOutcome::Unknown(chunked),
+    ] = error_bodies
+    else {
+        panic!("unexpected outcomes for error bodies: {error_bodies:?}");
+    };
+    assert!(http_error(truncated).is_some(), "{truncated:?}");
+    assert_eq!(http_error(invalid).unwrap().kind(), HttpErrorKind::Decode);
+    assert!(http_error(at_cap).is_none(), "{at_cap:?}");
+    let stalled = http_error(stalled).unwrap();
+    assert_eq!(stalled.kind(), HttpErrorKind::Timeout);
+    assert!(!connection_unopened(stalled), "{stalled:?}");
+    assert!(
+        matches!(split, StoreError::PermissionDenied { .. }),
+        "{split:?}"
+    );
+    assert!(http_error(chunked).is_none(), "{chunked:?}");
 }
 
-/// The allocation clamp, pinned here for the same reason
-/// `conditional_token` is: it is UNOBSERVABLE end-to-end. Every
-/// caller of `alloc_hint` has already made `hint <= cap` true:
-/// `get_bounded` through its size gate, `read_hint` by passing the cap
-/// itself, and `get_bin_range` through `range_alloc_hint`.
-/// Deleting the clamp therefore changes no
-/// outcome any public read can produce. It is defence in depth for
-/// the next caller, and only inspecting the value catches its
-/// removal.
+/// Checks the allocation clamp directly because the returned bytes hide the reservation.
+/// Bounded object reads already constrain the hint: `get_bounded` through its
+/// size gate, `read_hint` by passing the cap, and `get_bin_range` through
+/// `range_alloc_hint`. The HTTP diagnostic reader can pass a declared length
+/// above the cap and relies on `alloc_hint` to bound that reservation.
 ///
 /// The hint `get_bin_range` chooses is a different property — that
 /// one asks which number the caller picked, this one asks what

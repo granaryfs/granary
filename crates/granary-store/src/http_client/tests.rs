@@ -7,9 +7,448 @@
 
 use std::time::Duration;
 
+use object_store::client::{HttpRequestBody, HttpResponseBody};
 use object_store::{ClientConfigKey, ClientOptions};
+use reqwest::{Method, StatusCode, header};
+use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::net::TcpListener;
 
 use super::*;
+
+// Pins the 64 KiB contract independently of the implementation.
+const ERROR_LIMIT: usize = 65_536;
+
+/// Builds the request shared by the response-policy tests.
+fn response_request(method: Method, range: bool) -> HttpRequest {
+    let mut request = HttpRequest::new(HttpRequestBody::empty());
+    *request.method_mut() = method;
+    if range {
+        request
+            .headers_mut()
+            .insert(header::RANGE, "bytes=0-45".parse().unwrap());
+    }
+    if request.method() == Method::PUT {
+        request
+            .headers_mut()
+            .insert(header::IF_NONE_MATCH, "*".parse().unwrap());
+    }
+    request
+}
+
+/// Serves one HTTP response and checks that the transport sends once and closes.
+async fn response_exchange(
+    mut request: HttpRequest,
+    response_head: &str,
+    response_body: &[u8],
+) -> Result<(StatusCode, header::HeaderMap, Vec<u8>), HttpError> {
+    use std::future::Future as _;
+    use std::pin::pin;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    *request.uri_mut() = format!("http://{}/", listener.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let client = SingleSendConnector
+        .connect(
+            &ClientOptions::default()
+                .with_allow_http(true)
+                .with_timeout_disabled(),
+        )
+        .unwrap();
+    let method = request.method().clone();
+    let expected_headers = request.headers().clone();
+    let serve = async {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut stream = BufReader::new(stream);
+        let mut line = String::new();
+        stream.read_line(&mut line).await.unwrap();
+        assert_eq!(line, format!("{method} / HTTP/1.1\r\n"));
+        let mut observed_headers = header::HeaderMap::new();
+        loop {
+            line.clear();
+            assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            let (name, value) = line.split_once(':').unwrap();
+            if expected_headers.contains_key(name) {
+                let name = header::HeaderName::try_from(name).unwrap();
+                observed_headers.append(name, value.trim().parse().unwrap());
+            }
+        }
+        assert_eq!(observed_headers, expected_headers);
+        let response = [response_head.as_bytes(), response_body].concat();
+        stream.write_all(&response).await.unwrap();
+        // For an open-ended chunked body this also proves the client stopped
+        // without requesting the next chunk or waiting for a terminating chunk.
+        match stream.read(&mut [0; 1]).await {
+            Ok(0) => (),
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => (),
+            other => panic!("expected the client to close its only connection: {other:?}"),
+        }
+    };
+    let send = async {
+        let (parts, body) = client.execute(request).await?.into_parts();
+        Ok((parts.status, parts.headers, body.bytes().await?.to_vec()))
+    };
+    let result = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut serve = pin!(serve);
+        let mut send = pin!(send);
+        let mut served = false;
+        let result = poll_fn(|cx| {
+            if !served {
+                served = serve.as_mut().poll(cx).is_ready();
+            }
+            send.as_mut().poll(cx)
+        })
+        .await;
+        if !served {
+            serve.await;
+        }
+        result
+    })
+    .await
+    .expect("single HTTP exchange timed out");
+    let next =
+        poll_fn(|cx| std::task::Poll::Ready(pin!(listener.accept()).poll(cx).is_pending())).await;
+    assert!(next, "the transport opened a second connection");
+    result
+}
+
+/// A 307 with an unfinished body returns its head on both request paths.
+#[tokio::test]
+async fn single_send_returns_unfinished_redirect_over_http() {
+    let head =
+        "HTTP/1.1 307 Temporary Redirect\r\nLocation: /other\r\nTransfer-Encoding: chunked\r\n\r\n";
+    for method in [Method::PUT, Method::GET] {
+        let (status, headers, body) =
+            response_exchange(response_request(method, false), head, b"1\r\nx\r\n")
+                .await
+                .unwrap();
+        assert_eq!(status, StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(headers[header::LOCATION], "/other");
+        assert_eq!(headers[header::TRANSFER_ENCODING], "chunked");
+        assert!(body.is_empty());
+    }
+}
+
+/// A range response can look like a complete object if only length is checked.
+#[tokio::test]
+async fn single_send_refuses_partial_full_get_over_http() {
+    let body = [b'x'; 46];
+    for status in ["206 Partial Content", "200 OK"] {
+        let head = format!(
+            "HTTP/1.1 {status}\r\nContent-Range: bytes 0-45/100\r\nContent-Length: 46\r\n\r\n"
+        );
+        let err = response_exchange(response_request(Method::GET, false), &head, &body)
+            .await
+            .expect_err(status);
+        assert_eq!(err.kind(), HttpErrorKind::Decode);
+    }
+}
+
+/// Ranged GET, ordinary GET, and a response to another method keep their bytes.
+#[tokio::test]
+async fn single_send_preserves_other_success_responses_over_http() {
+    let body = [b'x'; 46];
+    for (method, range, status, fields, expected) in [
+        (
+            Method::GET,
+            true,
+            "206 Partial Content",
+            "Content-Range: bytes 0-45/100\r\n",
+            StatusCode::PARTIAL_CONTENT,
+        ),
+        (Method::GET, false, "200 OK", "", StatusCode::OK),
+        (
+            Method::POST,
+            false,
+            "200 OK",
+            "Content-Range: bytes 0-45/100\r\n",
+            StatusCode::OK,
+        ),
+    ] {
+        let head = format!("HTTP/1.1 {status}\r\n{fields}Content-Length: 46\r\n\r\n");
+        let (status, headers, got) =
+            response_exchange(response_request(method, range), &head, &body)
+                .await
+                .unwrap();
+        assert_eq!(status, expected);
+        assert_eq!(headers[header::CONTENT_LENGTH], "46");
+        assert_eq!(
+            headers.contains_key(header::CONTENT_RANGE),
+            !fields.is_empty()
+        );
+        assert_eq!(got, body);
+    }
+}
+
+/// Stops an open-ended chunked response as soon as the byte budget is spent.
+#[tokio::test]
+async fn single_send_stops_reading_an_endless_error_over_http() {
+    let head = "HTTP/1.1 500 Internal Server Error\r\nTransfer-Encoding: chunked\r\n\r\n";
+    let mut chunk = format!("{ERROR_LIMIT:x}\r\n").into_bytes();
+    chunk.extend(vec![b'x'; ERROR_LIMIT]);
+    chunk.extend_from_slice(b"\r\n");
+    let (status, _, bytes) = response_exchange(response_request(Method::POST, false), head, &chunk)
+        .await
+        .unwrap();
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(bytes, vec![b'x'; ERROR_LIMIT]);
+}
+
+/// Keeps an exact error body and adjusts the length of one that was cut.
+#[tokio::test]
+async fn single_send_caps_error_bodies_over_http() {
+    for size in [ERROR_LIMIT, ERROR_LIMIT + 1] {
+        let body = vec![b'x'; size];
+        let head = format!("HTTP/1.1 500 Internal Server Error\r\nContent-Length: {size}\r\n\r\n");
+        let (status, headers, bytes) =
+            response_exchange(response_request(Method::GET, false), &head, &body)
+                .await
+                .unwrap();
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(headers[header::CONTENT_LENGTH], "65536");
+        assert_eq!(bytes, vec![b'x'; ERROR_LIMIT]);
+    }
+}
+
+/// Supplies a single response without requiring a socket, including on sandboxed hosts.
+#[derive(Debug)]
+struct OneResponse(std::sync::Mutex<Option<HttpResponse>>);
+
+impl HttpService for OneResponse {
+    fn call<'a, 'f>(
+        &'a self,
+        _: HttpRequest,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<HttpResponse, HttpError>> + Send + 'f>,
+    >
+    where
+        'a: 'f,
+        Self: 'f,
+    {
+        Box::pin(async {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .take()
+                .expect("sent a second request"))
+        })
+    }
+}
+
+/// Builds the same policy around a one-response transport for a socket-free assertion.
+fn response_client(response: HttpResponse) -> HttpClient {
+    HttpClient::new(SingleSendService(HttpClient::new(OneResponse(
+        std::sync::Mutex::new(Some(response)),
+    ))))
+}
+
+/// Installs a scripted client as the SDK's transport.
+#[derive(Debug)]
+struct ResponseConnector(HttpClient);
+
+impl HttpConnector for ResponseConnector {
+    /// Shares the scripted client with the SDK.
+    fn connect(&self, _: &ClientOptions) -> object_store::Result<HttpClient> {
+        Ok(self.0.clone())
+    }
+}
+
+/// Builds an S3 client that runs the single-send policy on one scripted GET reply.
+fn single_send_s3(status: StatusCode) -> object_store::aws::AmazonS3 {
+    use object_store::aws::AmazonS3Builder;
+
+    let mut response = HttpResponse::new(HttpResponseBody::from(b"fixture".to_vec()));
+    *response.status_mut() = status;
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_LENGTH, 7.into());
+    headers.insert(header::ETAG, header::HeaderValue::from_static("\"e\""));
+    headers.insert(
+        header::LAST_MODIFIED,
+        header::HeaderValue::from_static("Thu, 01 Jan 2026 00:00:00 GMT"),
+    );
+    AmazonS3Builder::new()
+        .with_http_connector(ResponseConnector(response_client(response)))
+        .with_bucket_name("scratch")
+        .with_skip_signature(true)
+        .with_retry(object_store::RetryConfig {
+            max_retries: 0,
+            ..Default::default()
+        })
+        .build()
+        .unwrap()
+}
+
+/// A 206 without Content-Range must fail the full GET before the SDK accepts its metadata.
+#[tokio::test]
+async fn single_send_rejects_partial_full_get_through_sdk() {
+    use object_store::{ObjectStoreExt as _, path::Path};
+
+    let error = single_send_s3(StatusCode::PARTIAL_CONTENT)
+        .get(&Path::from("key"))
+        .await
+        .expect_err("the SDK accepted HTTP 206 as a complete object");
+    assert!(
+        error.to_string().contains("full GET requires HTTP 200"),
+        "{error:?}"
+    );
+}
+
+/// An ordinary full GET returns the complete object through the SDK.
+#[tokio::test]
+async fn single_send_accepts_full_get_through_sdk() {
+    use object_store::{ObjectStoreExt as _, path::Path};
+
+    let result = single_send_s3(StatusCode::OK)
+        .get(&Path::from("key"))
+        .await
+        .unwrap();
+    assert_eq!(result.bytes().await.unwrap().as_ref(), b"fixture");
+}
+
+/// A full GET requires status 200 even when no Content-Range field is present.
+#[tokio::test]
+async fn single_send_rejects_incomplete_full_get() {
+    let mut accepted = Vec::new();
+    for status in [
+        StatusCode::ACCEPTED,
+        StatusCode::PARTIAL_CONTENT,
+        StatusCode::IM_USED,
+    ] {
+        let mut response = HttpResponse::new(HttpResponseBody::from(vec![b'x'; 46]));
+        *response.status_mut() = status;
+        response
+            .headers_mut()
+            .insert(header::CONTENT_LENGTH, 46.into());
+        match response_client(response)
+            .execute(response_request(Method::GET, false))
+            .await
+        {
+            Ok(_) => accepted.push(status),
+            Err(error) => assert_eq!(error.kind(), HttpErrorKind::Decode, "{status}"),
+        }
+    }
+    assert!(accepted.is_empty(), "full GET accepted {accepted:?}");
+}
+
+/// Returning a redirect preserves its headers and discards even a complete body.
+#[tokio::test]
+async fn single_send_discards_redirect_body() {
+    for method in [Method::PUT, Method::GET] {
+        let mut response = HttpResponse::new(HttpResponseBody::from(vec![b'x']));
+        *response.status_mut() = StatusCode::TEMPORARY_REDIRECT;
+        response
+            .headers_mut()
+            .insert(header::LOCATION, "/other".parse().unwrap());
+        response
+            .headers_mut()
+            .insert(header::CONTENT_LENGTH, 1.into());
+        let (parts, body) = response_client(response)
+            .execute(response_request(method, false))
+            .await
+            .unwrap()
+            .into_parts();
+        assert_eq!(parts.status, StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(parts.headers[header::LOCATION], "/other");
+        assert_eq!(parts.headers[header::CONTENT_LENGTH], "1");
+        assert!(body.bytes().await.unwrap().is_empty(), "kept redirect body");
+    }
+}
+
+/// A successful full GET with a Content-Range field also fails before body consumption.
+#[tokio::test]
+async fn single_send_rejects_content_range_on_full_get() {
+    let mut response = HttpResponse::new(HttpResponseBody::from(vec![b'x'; 46]));
+    response
+        .headers_mut()
+        .insert(header::CONTENT_RANGE, "bytes 0-45/100".parse().unwrap());
+    let error = response_client(response)
+        .execute(response_request(Method::GET, false))
+        .await
+        .expect_err("full GET accepted a Content-Range field");
+    assert_eq!(error.kind(), HttpErrorKind::Decode);
+}
+
+/// Bounds the decoded diagnostic and retains its status and classification headers.
+#[tokio::test]
+async fn single_send_caps_error_body_prefix() {
+    for (size, expected) in [
+        (7, 7),
+        (ERROR_LIMIT, ERROR_LIMIT),
+        (ERROR_LIMIT + 1, ERROR_LIMIT),
+    ] {
+        let mut response = HttpResponse::new(HttpResponseBody::from(vec![b'x'; size]));
+        *response.status_mut() = StatusCode::CONFLICT;
+        response
+            .headers_mut()
+            .insert(header::CONTENT_LENGTH, size.into());
+        response
+            .headers_mut()
+            .insert("x-amz-request-id", "fixture".parse().unwrap());
+        let (parts, body) = response_client(response)
+            .execute(response_request(Method::PUT, false))
+            .await
+            .unwrap()
+            .into_parts();
+        assert_eq!(parts.status, StatusCode::CONFLICT);
+        assert_eq!(parts.headers["x-amz-request-id"], "fixture");
+        assert_eq!(body.bytes().await.unwrap().as_ref(), vec![b'x'; expected]);
+        assert_eq!(parts.headers[header::CONTENT_LENGTH], expected.to_string());
+    }
+}
+
+/// A cap through a UTF-8 character must preserve the diagnostic's HTTP status in the SDK.
+#[tokio::test]
+async fn single_send_keeps_error_prefix_valid_at_a_split_character() {
+    for (length, chunked) in [("65537", false), ("65536", true), ("65537, 65537", false)] {
+        let mut bytes = vec![b'x'; ERROR_LIMIT - 1];
+        bytes.extend_from_slice("é".as_bytes());
+        let mut response = HttpResponse::new(HttpResponseBody::from(bytes));
+        *response.status_mut() = StatusCode::FORBIDDEN;
+        response
+            .headers_mut()
+            .insert(header::CONTENT_LENGTH, length.parse().unwrap());
+        if chunked {
+            response
+                .headers_mut()
+                .insert(header::TRANSFER_ENCODING, "chunked".parse().unwrap());
+        }
+        let (parts, body) = response_client(response)
+            .execute(response_request(Method::GET, false))
+            .await
+            .unwrap()
+            .into_parts();
+        assert_eq!(parts.status, StatusCode::FORBIDDEN);
+        assert_eq!(parts.headers[header::CONTENT_LENGTH], "65535");
+        assert_eq!(
+            body.bytes().await.unwrap().as_ref(),
+            vec![b'x'; ERROR_LIMIT - 1]
+        );
+    }
+}
+
+/// Preserves invalid UTF-8 that was sent by the peer rather than split by the cap.
+#[tokio::test]
+async fn single_send_preserves_invalid_error_bytes() {
+    for (length, invalid_byte) in [("65536", 0xc3), ("65537", 0xff)] {
+        let mut bytes = vec![b'x'; ERROR_LIMIT - 1];
+        bytes.push(invalid_byte);
+        let mut response = HttpResponse::new(HttpResponseBody::from(bytes.clone()));
+        *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+        response
+            .headers_mut()
+            .insert(header::CONTENT_LENGTH, length.parse().unwrap());
+        let (_, body) = response_client(response)
+            .execute(response_request(Method::GET, false))
+            .await
+            .unwrap()
+            .into_parts();
+        assert_eq!(body.bytes().await.unwrap().as_ref(), bytes);
+    }
+}
 
 #[test]
 fn durations_in_object_stores_printed_form_parse() {

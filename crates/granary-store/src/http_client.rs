@@ -56,10 +56,18 @@
 //! restate `USER_AGENT`: a setting `object_store` starts applying is not
 //! applied here until it is named.
 
+use std::future::{Future, poll_fn};
+use std::pin::Pin;
 use std::{error::Error, time::Duration};
 
-use object_store::client::{HttpClient, HttpConnector};
+use object_store::client::{
+    HttpClient, HttpConnector, HttpError, HttpErrorKind, HttpRequest, HttpResponse, HttpService,
+};
 use object_store::{ClientConfigKey, ClientOptions};
+use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE, RANGE, TRANSFER_ENCODING};
+use reqwest::{Method, StatusCode};
+
+use crate::backend::{alloc_hint, create_reply_observer};
 
 /// The user agent `object_store` sends by default, stated for the version this
 /// workspace pins (`Cargo.toml`: `object_store = "=0.14.1"`).
@@ -102,14 +110,102 @@ pub(super) fn s3_error(source: impl Into<Box<dyn Error + Send + Sync>>) -> objec
 }
 
 /// Builds a no-redirect transport without retries or pooled connections.
+/// Callers must keep SDK retries at zero because a body-read error can otherwise trigger a resend.
 #[derive(Debug)]
 pub(crate) struct SingleSendConnector;
 
 impl HttpConnector for SingleSendConnector {
-    /// Disables reqwest retries and connection reuse regardless of the idle pool setting.
+    /// Builds a single-send client that checks full GETs and caps error bodies.
     fn connect(&self, options: &ClientOptions) -> object_store::Result<HttpClient> {
-        client(options, true).map_err(s3_error)
+        let client = client(options, true).map_err(s3_error)?;
+        Ok(HttpClient::new(SingleSendService(client)))
     }
+}
+
+#[derive(Debug)]
+struct SingleSendService(HttpClient);
+
+const ERROR_BODY_MAX: usize = 64 * 1024;
+
+impl HttpService for SingleSendService {
+    /// Checks the reply to a single request before handing it to the SDK.
+    fn call<'a, 'f>(
+        &'a self,
+        request: HttpRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<HttpResponse, HttpError>> + Send + 'f>>
+    where
+        'a: 'f,
+        Self: 'f,
+    {
+        let full_get = request.method() == Method::GET && !request.headers().contains_key(RANGE);
+        let observe_create_reply = create_reply_observer(&request);
+        Box::pin(async move {
+            let response = self.0.execute(request).await?;
+            let status = response.status();
+            if status.is_success() {
+                if full_get
+                    && (status != StatusCode::OK || response.headers().contains_key(CONTENT_RANGE))
+                {
+                    // The SDK treats Decode as a failed read and never retries it.
+                    return Err(HttpError::new_boxed(
+                        HttpErrorKind::Decode,
+                        "full GET requires HTTP 200 without Content-Range".into(),
+                    ));
+                }
+                return Ok(response);
+            }
+            // The create outcome still needs the status if reading the body fails.
+            observe_create_reply(status);
+            if status.is_redirection() {
+                return Ok(response.map(|_| Vec::new().into()));
+            }
+            read_error_response(response).await
+        })
+    }
+}
+
+/// Reads at most the diagnostic budget and drops the transport stream at that boundary.
+///
+/// # Cancellation safety
+/// Dropping the future drops the response stream. The request may have taken effect.
+async fn read_error_response(response: HttpResponse) -> Result<HttpResponse, HttpError> {
+    let (mut parts, body) = response.into_parts();
+    let length = if parts.headers.contains_key(TRANSFER_ENCODING) {
+        None
+    } else {
+        parts
+            .headers
+            .get(CONTENT_LENGTH)
+            .and_then(|field| field.to_str().ok()?.parse::<u64>().ok())
+    };
+    let cap = ERROR_BODY_MAX as u64;
+    let mut bytes = Vec::with_capacity(alloc_hint(length.unwrap_or(0), cap));
+    let mut stream = body.bytes_stream();
+    while bytes.len() < ERROR_BODY_MAX {
+        let Some(chunk) = poll_fn(|cx| stream.as_mut().poll_next(cx)).await else {
+            break;
+        };
+        let mut chunk = chunk?;
+        chunk.truncate(ERROR_BODY_MAX.saturating_sub(bytes.len()));
+        bytes.extend_from_slice(&chunk);
+    }
+    drop(stream);
+
+    if bytes.len() == ERROR_BODY_MAX && length != Some(cap) {
+        // The SDK decodes the diagnostic as UTF-8 before classifying the status.
+        // Drop a code point split by the cap, preserving any earlier decoding error.
+        // With no known length, a split character and an incomplete character at EOF
+        // look the same at the cap.
+        if let Err(error) = std::str::from_utf8(&bytes)
+            && error.error_len().is_none()
+        {
+            bytes.truncate(error.valid_up_to());
+        }
+        if parts.headers.contains_key(CONTENT_LENGTH) {
+            parts.headers.insert(CONTENT_LENGTH, bytes.len().into());
+        }
+    }
+    Ok(HttpResponse::from_parts(parts, bytes.into()))
 }
 
 /// Builds the no-redirect client, optionally disabling retries and connection reuse.
