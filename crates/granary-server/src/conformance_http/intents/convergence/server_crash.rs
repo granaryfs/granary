@@ -1376,10 +1376,12 @@ async fn authority_child() {
             ));
         } else if stop == ChildStop::LiveMount {
             server.shutdown.send(true).unwrap();
-            assert_eq!(
-                server.served.await.unwrap().unwrap(),
-                granary_net::accept::ShutdownOutcome::DeadlineExpired
-            );
+            // The HTTP/2 shutdown acknowledgement and this deadline both take
+            // one second, so an idle mount connection can end on either side.
+            match server.served.await.unwrap().unwrap() {
+                granary_net::accept::ShutdownOutcome::Drained
+                | granary_net::accept::ShutdownOutcome::DeadlineExpired => (),
+            }
             assert_eq!(server.handle.stop().await, crate::RunEnd::Stopped);
             assert_eq!(server.driver.await.unwrap(), crate::RunEnd::Stopped);
         } else {
