@@ -40,6 +40,7 @@ REPOSITORY = PACKAGING.parent
 CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
 TARGET = "x86_64-unknown-linux-musl"
 TARGETS = (TARGET, "aarch64-unknown-linux-musl")
+REBUILD = "use the output of one build by build_static_client in packaging/build-static-client.sh, which always links"
 # The musl release that the pinned toolchain links.
 MUSL_VERSION = "1.2.5"
 # A license name without an extension or with a text ending. The two names with
@@ -110,14 +111,14 @@ def find_texts(directory, name, skip=()):
     return tuple(dict.fromkeys(texts))
 
 
-def read_package(directory, *, repository=False):
+def read_package(manifest, *, repository=False):
     """Read a package manifest and collect texts for third-party notices."""
-    package = tomllib.loads((directory / "Cargo.toml").read_text(encoding="utf-8"))["package"]
+    package = tomllib.loads(manifest.read_text(encoding="utf-8"))["package"]
     name = package["name"]
     if "license" not in package:
         raise ValueError(f"{name}: its manifest names no license")
     if not repository:
-        return Package(name, package["version"], package["license"], find_texts(directory, name))
+        return Package(name, package["version"], package["license"], find_texts(manifest.parent, name))
     inherited = [field for field in ("version", "license") if package[field] == {"workspace": True}]
     if inherited:
         workspace = tomllib.loads((REPOSITORY / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]
@@ -131,17 +132,16 @@ def read_cargo_package(message):
     source, _, identity = message["package_id"].partition("#")
     manifest = Path(message["manifest_path"])
     if source == CRATES_IO:
-        package = read_package(manifest.parent)
         origin = "crates.io"
     elif (source.startswith("path+file:///")
           and Path(unquote(source.removeprefix("path+file://"))) == manifest.parent
           and manifest.resolve().is_relative_to(REPOSITORY)):
-        package = read_package(manifest.parent, repository=True)
         origin = "repository"
     else:
         # A package ID may hold only the version, and a library can be named differently from its package.
         raise ValueError(f"{message['package_id']} has an unsupported Cargo source, so inspect it with "
                          f"cargo tree --offline --locked -i {shlex.quote(message['package_id'])}")
+    package = read_package(manifest, repository=origin == "repository")
     expected = f"{package.name}@{package.version}"
     if identity != expected and not (origin == "repository" and identity == package.version):
         raise ValueError(f"{package.name} has a Cargo package ID that disagrees with its manifest, so inspect it with "
@@ -150,9 +150,15 @@ def read_cargo_package(message):
 
 
 def read_build_output(path, binary="gran"):
-    """Return the linker arguments for the named binary and cargo's messages about the artifacts it built."""
+    """Return the link command arguments and compiler artifact messages."""
+    arguments, artifacts, _ = read_build_messages(path, binary)
+    return arguments, artifacts
+
+
+def read_build_messages(path, binary):
+    """Read a binary's link command and the build's artifact and build-script messages."""
     output_name = re.escape(binary.replace("-", "_")) + r"-[0-9a-f]{16}"
-    commands, artifacts = [], []
+    commands, artifacts, build_scripts = [], [], {}
     for line in path.read_text(encoding="utf-8").splitlines():
         # Cargo starts each of its messages with a brace. The compiler prints
         # the linker commands between them.
@@ -160,13 +166,15 @@ def read_build_output(path, binary="gran"):
             message = json.loads(line)
             if message["reason"] == "compiler-artifact":
                 artifacts.append(message)
+            elif message["reason"] == "build-script-executed":
+                build_scripts.setdefault(message["package_id"], []).append(message)
             continue
         arguments = shlex.split(line)
         if "-o" in arguments and re.fullmatch(output_name, Path(arguments[arguments.index("-o") + 1]).name):
             commands.append(arguments)
     if len(commands) != 1:
-        raise ValueError(f"{path}: found {len(commands)} linker commands for {binary}, expected one")
-    return commands[0], artifacts
+        raise ValueError(f"{path}: found {len(commands)} linker commands for {binary}, expected one, so {REBUILD}")
+    return commands[0], artifacts, build_scripts
 
 
 def read_native_library(name, rustlib, target, binary="gran"):
@@ -186,15 +194,27 @@ def read_native_library(name, rustlib, target, binary="gran"):
 def executable_version(executable, build_output, binary, package):
     """Return the Cargo version of the compiler artifact for the exact executable."""
     _, artifacts = read_build_output(build_output, binary)
-    identities = [row["package_id"] for row in artifacts
-                  if row["executable"] == str(executable) and row["target"]["name"] == binary
-                  and row["target"]["kind"] == ["bin"]]
-    if len(identities) != 1:
-        raise ValueError(f"expected one compiler artifact for {executable}, found {len(identities)}")
+    artifact = find_executable_artifact(artifacts, executable, binary)
+    return artifact_version(artifact, package)
+
+
+def find_executable_artifact(artifacts, executable, binary):
+    """Find the one compiler artifact for the named binary at this path."""
+    matches = [row for row in artifacts
+               if row["executable"] == str(executable) and row["target"]["name"] == binary
+               and row["target"]["kind"] == ["bin"]]
+    if len(matches) != 1:
+        raise ValueError(f"expected one compiler artifact for {executable}, found {len(matches)}")
+    return matches[0]
+
+
+def artifact_version(artifact, package):
+    """Read the supported release version from the binary artifact's package ID."""
+    identity = artifact["package_id"]
     match = re.fullmatch(rf"path\+file://[^#]+#(?:{re.escape(package)}@)?"
-                         r"([0-9]+\.[0-9]+\.[0-9]+(?:-[a-z0-9]+\.[0-9]+)?)", identities[0])
+                         r"([0-9]+\.[0-9]+\.[0-9]+(?:-[a-z0-9]+\.[0-9]+)?)", identity)
     if match is None:
-        raise ValueError(f"unsupported package ID {identities[0]!r}")
+        raise ValueError(f"unsupported package ID {identity!r}")
     return match[1]
 
 
@@ -217,14 +237,13 @@ def read_library_crate(name, rustlib):
              if re.fullmatch(re.escape(name).replace("_", "[-_]") + r"-[0-9].*", path.name)]
     if len(found) != 1:
         raise ValueError(f"{name}: found {len(found)} sources in {library / 'vendor'}, expected one")
-    return "rust-vendored", read_package(found[0])
+    return "rust-vendored", read_package(found[0] / "Cargo.toml")
 
 
-def read_linked_parts(build_output, target, binary):
-    """Collect the packages named by the linker, keeping their origins distinct."""
+def linked_parts(arguments, artifacts, target, binary):
+    """Collect the linked packages, their Cargo artifacts and the toolchain's rustlib path."""
     if target not in TARGETS:
         raise ValueError(f"unsupported Linux musl target: {target}")
-    arguments, artifacts = read_build_output(build_output, binary)
     built = {filename: message for message in artifacts for filename in message["filenames"]}
     crates = [Path(argument) for argument in arguments if argument.endswith(".rlib")]
     toolchain = [crate for crate in crates if crate.parent.parts[-4:] == ("lib", "rustlib", target, "lib")]
@@ -232,6 +251,7 @@ def read_linked_parts(build_output, target, binary):
         raise ValueError(f"the linker command for {binary} names no crate of the standard library")
     rustlib = toolchain[0].parents[2]
     packages = set()
+    linked_artifacts = []
     for crate in crates:
         name = re.fullmatch(r"lib(.+)-[0-9a-f]{16}\.rlib", crate.name)
         if name is None:
@@ -244,19 +264,21 @@ def read_linked_parts(build_output, target, binary):
         message = built.get(str(crate)) or built.get(str(crate.parents[1] / f"lib{name[1]}.rlib"))
         if message is None:
             raise ValueError(f"{crate}: cargo reported no package for this crate")
-        packages.add(read_cargo_package(message))
+        origin, package = read_cargo_package(message)
+        packages.add((origin, package))
+        linked_artifacts.append((origin, package, message))
     for argument in arguments:
         if argument.startswith("-l"):
             packages.add(("toolchain-native", read_native_library(argument.removeprefix("-l"), rustlib, target, binary)))
         elif argument.endswith((".a", ".so")):
             raise ValueError(f"{binary} links {argument}, which has no notice")
-    return packages
+    return packages, linked_artifacts, rustlib
 
 
 def linked_packages(build_output, target=TARGET, binary="gran"):
     """Return sorted third-party notice entries, deduplicated by package and texts."""
-    return sorted({package for origin, package in read_linked_parts(build_output, target, binary)
-                   if origin != "repository"})
+    packages, _, _ = linked_parts(*read_build_output(build_output, binary), target, binary)
+    return sorted({package for origin, package in packages if origin != "repository"})
 
 
 def find_lock_checksum(package, lock_packages):
@@ -272,9 +294,8 @@ def find_lock_checksum(package, lock_packages):
     return checksum
 
 
-def linked_records(build_output, target=TARGET, binary="gran"):
-    """Return sorted metadata for the linked parts, including crates of this repository."""
-    packages = read_linked_parts(build_output, target, binary)
+def linked_records(packages):
+    """Return sorted metadata without local paths for the origin and package pairs of linked_parts()."""
     lock_packages = []
     if any(origin == "crates.io" for origin, _ in packages):
         lock_packages = tomllib.loads((REPOSITORY / "Cargo.lock").read_text(encoding="utf-8")).get("package", [])

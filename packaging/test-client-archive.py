@@ -75,8 +75,10 @@ class Build:
         self.rustlib = self.sysroot / "lib/rustlib"
         self.gran = self.deps.parent / "gran"
         self.client_package_id = "path+file:///granary/crates/granary-cli#0.0.1-alpha.1"
+        self.client_manifest = "/granary/Cargo.toml"
         self.server = self.deps.parent / "granary-server"
         self.server_package_id = "path+file:///granary/crates/granary-server#2.3.4-beta.1"
+        self.server_manifest = "/granary/crates/granary-server/Cargo.toml"
         library = self.rustlib / "src/rust/library"
         write(library / "backtrace/LICENSE-MIT", "Rust MIT text\n")
         write(library / "vendor/unlinked-1.0.0/LICENSE", "unlinked library text\n")
@@ -84,8 +86,10 @@ class Build:
         write(self.rustlib / "src/rust/src/llvm-project/libunwind/LICENSE.TXT", "libunwind text\n")
         write(self.sysroot / "share/doc/rust/licenses/Unicode-3.0.txt", "Unicode text\n")
         write(self.rustlib / target / "lib/self-contained/libc.a", b"musl 1.2.5\0")
+        write(self.rustlib / target / "lib/self-contained/libunwind.a", b"!<arch>\n")
         write(self.sysroot / "bin/rustc", "#!/bin/sh\necho 'rustc 1.97.1 (stand-in)'\n").chmod(0o755)
         self.artifacts = []
+        self.build_scripts = []
         self.linked = [self.rustlib / target / f"lib/lib{name}-{HASH}.rlib" for name in ("std", "core", "rustc_demangle")]
         self.native = ["-lunwind", "-lc"]
         self.add_crate("demo-crate", "1.2.3", "demo text\r\n")
@@ -118,21 +122,22 @@ class Build:
     def output(self):
         """Return what cargo prints: its messages, and a linker command for each program."""
         gran = {"reason": "compiler-artifact", "package_id": self.client_package_id,
-                "manifest_path": "/granary/Cargo.toml", "target": {"name": "gran", "kind": ["bin"]},
+                "manifest_path": str(self.client_manifest), "target": {"name": "gran", "kind": ["bin"]},
                 "filenames": [str(self.gran)],
-                "executable": str(self.gran)}
+                "executable": str(self.gran), "fresh": False}
         client_only = self.deps / f"libdemo_crate-{HASH}.rlib"
         server_crates = [crate for crate in self.linked if crate != client_only]
         server_crates.append(self.deps / f"libunused-{HASH}.rlib")
         return "\n".join([
             *map(json.dumps, self.artifacts),
+            *map(json.dumps, self.build_scripts),
             self.link_command("granary_server", server_crates),
             self.link_command("gran", self.linked),
             json.dumps(gran), json.dumps({
                 "reason": "compiler-artifact", "package_id": self.server_package_id,
-                "manifest_path": "/granary/crates/granary-server/Cargo.toml",
+                "manifest_path": str(self.server_manifest),
                 "target": {"name": "granary-server", "kind": ["bin"]}, "filenames": [str(self.server)],
-                "executable": str(self.server),
+                "executable": str(self.server), "fresh": False,
             }),
             json.dumps({"reason": "build-finished", "success": True}), "",
         ])
@@ -193,7 +198,9 @@ class ThirdPartyNoticesTests(ScratchTest):
             for row in lock_rows))
         records = NOTICES["linked_records"]
         with mock.patch.dict(records.__globals__, REPOSITORY=build.scratch):
-            return records(build.write_output(), binary=binary)
+            output = NOTICES["read_build_output"](build.write_output(), binary)
+            packages, _, _ = NOTICES["linked_parts"](*output, TARGET, binary)
+            return records(packages)
 
     def test_records_keep_each_origin_and_both_demangle_crates(self):
         build = Build(self.scratch())
@@ -365,6 +372,12 @@ class ThirdPartyNoticesTests(ScratchTest):
         def unknown_library_crate(build):
             build.linked.append(build.rustlib / TARGET / f"lib/libstranger-{HASH}.rlib")
 
+        def crate_without_a_hash(build):
+            build.linked.append(build.deps / "libstranger.rlib")
+
+        def no_library_crates(build):
+            build.linked = [crate for crate in build.linked if not crate.is_relative_to(build.rustlib)]
+
         def native_library(build):
             build.native.append("-lfuse3")
 
@@ -381,6 +394,8 @@ class ThirdPartyNoticesTests(ScratchTest):
             (empty_unicode_text, "Rust standard library: the license text Unicode-3.0.txt is empty"),
             (unreported_crate, "cargo reported no package"),
             (unknown_library_crate, "stranger: found 0 sources"),
+            (crate_without_a_hash, "libstranger.rlib: unreadable crate file name"),
+            (no_library_crates, "names no crate of the standard library"),
             (native_library, "native library fuse3"),
             (static_library, "libfuse3.a, which has no notice"),
             (other_musl, "is not musl 1.2.5"),
@@ -391,6 +406,11 @@ class ThirdPartyNoticesTests(ScratchTest):
                 with self.assertRaisesRegex(ValueError, reason):
                     self.packages(build)
 
+    def test_an_unknown_target_is_refused(self):
+        output = Build(self.scratch()).write_output()
+        with self.assertRaisesRegex(ValueError, "unsupported Linux musl target: riscv64gc-unknown-linux-musl"):
+            NOTICES["linked_packages"](output, "riscv64gc-unknown-linux-musl")
+
     def test_an_empty_musl_text_is_refused(self):
         build = Build(self.scratch())
         write(build.scratch / "LICENSE-musl-1.2.5", "\n")
@@ -398,12 +418,16 @@ class ThirdPartyNoticesTests(ScratchTest):
               self.assertRaisesRegex(ValueError, "musl: the license text LICENSE-musl-1.2.5 is empty")):
             self.packages(build)
 
-    def test_a_build_that_did_not_link_gran_is_refused(self):
+    def test_a_build_that_did_not_link_gran_once_is_refused(self):
         build = Build(self.scratch())
-        output = write(build.scratch / "build-output", "\n".join(
-            line for line in build.output().splitlines() if f"/gran-{HASH}" not in line))
-        with self.assertRaisesRegex(ValueError, "found 0 linker commands for gran"):
-            NOTICES["linked_packages"](output)
+        lines = build.output().splitlines()
+        command = next(line for line in lines if f"/gran-{HASH}" in line)
+        for count in (0, 2):
+            output = write(build.scratch / "build-output",
+                           "\n".join([line for line in lines if line != command] + [command] * count))
+            with self.subTest(count=count), self.assertRaisesRegex(
+                    ValueError, f"found {count} linker commands for gran, expected one, so use the output of one build by"):
+                NOTICES["linked_packages"](output)
 
 
 class StaticClientBuildTest(ScratchTest):

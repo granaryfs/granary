@@ -163,6 +163,48 @@ in `FILES` in `check-client-archive.py` and in the expected list in
 `test-client-archive.py`. In the mount guide, add it to the table and to the
 steps for installing and removing.
 
+## Write a software bill of materials
+
+`sbom.py` writes a CycloneDX 1.6 JSON software bill of materials for one static
+GranaryFS binary. Its only supported input is one build by
+`build-static-client.sh`, with one target and one target directory. Run it
+directly after that build with the executable that the build linked and Cargo's
+output. It refuses an executable that Cargo reused, that is not in the release
+folder of its target, or that the linker did not write into `deps/` beside it.
+The path of the target directory must be plain ASCII.
+It lists the parts named to the linker. A part on this list
+may contribute no code to the final executable. The list omits build-time
+crates and covers only the binary itself.
+
+The package builders delete Cargo's output when they end. To keep it, call
+the build function yourself. From the root of a git checkout on x86_64
+GNU/Linux, with the musl target installed as described above, run:
+
+```sh
+sh -eu <<'EOF'
+. ./packaging/reproducible.sh
+. ./packaging/build-static-client.sh
+prepare_reproducible_build "$(pwd -P)" "$(rustc -vV)"
+target=x86_64-unknown-linux-musl
+build_static_client "$target" "$build_dir" "$flag_separator" "$build_dir/build-output"
+for binary in gran granary-server; do
+    python3 -I packaging/sbom.py --binary "$binary" \
+        "$build_dir/$target/release/$binary" "$build_dir/build-output" > "$build_dir/$binary.cdx.json"
+done
+EOF
+```
+
+This writes `gran.cdx.json` and `granary-server.cdx.json` in the target
+directory, `target/` or `CARGO_TARGET_DIR`.
+
+The writer accepts the known linker arguments and checks each linked crate's
+build-script messages. Only zstd-sys, aws-lc-sys and blake3 may report native
+inputs. Each named archive must be a regular file in the script's output
+directory, with symbolic links refused. LLVM libunwind carries the Rust
+toolchain version as provenance, and the linker command must use the
+toolchain's own copies of it and of musl. Only parts from crates.io get checksums and
+package URLs. The AWS-LC license is stated at its crate, `aws-lc-sys`.
+
 ## Make a release
 
 Set up the GitHub `release` environment with the owner as a required reviewer.
