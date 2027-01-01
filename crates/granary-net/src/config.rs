@@ -180,5 +180,91 @@ pub(crate) fn decode_hex32(s: &str) -> Result<[u8; SIGNING_KEY_LEN], KeyParseErr
     })
 }
 
+/// Exercises signature suite list parsing for the settings fuzz target and corpus replay.
+#[doc(hidden)]
+pub fn signature_suites_decode_probe(names: &[&str]) {
+    let _ = std::hint::black_box(signature_suite_policy::SignatureSuitePolicy::from_names(
+        Some(names),
+        None,
+    ));
+}
+
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "no runtime configuration caller applies this policy yet"
+    )
+)]
+mod signature_suite_policy {
+    use granary_core::signature::{KeyFingerprint, SignatureSuite};
+
+    /// Why a signature suite allowlist was refused.
+    #[derive(Debug, PartialEq, Eq)]
+    pub(super) enum SignatureSuitePolicyError {
+        InvalidSuiteName,
+        DuplicateSuite,
+    }
+
+    /// Independent signature suite allowlists for reading and creation.
+    #[derive(Debug)]
+    pub(super) struct SignatureSuitePolicy {
+        allowed_read_signature_suites: Vec<SignatureSuite>,
+        allowed_create_signature_suites: Vec<SignatureSuite>,
+    }
+
+    impl SignatureSuitePolicy {
+        /// Builds a policy from exact suite names.
+        ///
+        /// An omitted list allows both supported suites. An empty list denies
+        /// every suite for that operation.
+        pub(super) fn from_names(
+            read: Option<&[&str]>,
+            create: Option<&[&str]>,
+        ) -> Result<Self, SignatureSuitePolicyError> {
+            Ok(Self {
+                allowed_read_signature_suites: parse_signature_suites(read)?,
+                allowed_create_signature_suites: parse_signature_suites(create)?,
+            })
+        }
+
+        /// Checks whether a record's exact suite is allowed for reading.
+        pub(super) fn allows_read_suite(&self, suite: SignatureSuite) -> bool {
+            self.allowed_read_signature_suites.contains(&suite)
+        }
+
+        /// Checks whether the selected suite is allowed for creation or signing.
+        pub(super) fn allows_create_suite(&self, suite: SignatureSuite) -> bool {
+            self.allowed_create_signature_suites.contains(&suite)
+        }
+
+        /// Checks whether an allowed read suite uses the fingerprint's algorithm.
+        pub(super) fn allows_read_fingerprint(&self, fingerprint: KeyFingerprint) -> bool {
+            self.allowed_read_signature_suites
+                .iter()
+                .any(|suite| suite.algorithm() == fingerprint.algorithm())
+        }
+    }
+
+    /// Uses the default suites for an omitted list, or validates each supplied name.
+    fn parse_signature_suites(
+        names: Option<&[&str]>,
+    ) -> Result<Vec<SignatureSuite>, SignatureSuitePolicyError> {
+        let Some(names) = names else {
+            return Ok(vec![SignatureSuite::Mldsa87, SignatureSuite::Mldsa87P384]);
+        };
+        let mut suites = Vec::new();
+        for name in names {
+            let suite = SignatureSuite::from_name(name)
+                .ok_or(SignatureSuitePolicyError::InvalidSuiteName)?;
+            if suites.contains(&suite) {
+                return Err(SignatureSuitePolicyError::DuplicateSuite);
+            }
+            suites.push(suite);
+        }
+        Ok(suites)
+    }
+}
+
 #[cfg(test)]
 mod tests;

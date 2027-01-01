@@ -1,0 +1,2 @@
+allowed_read_signature_suites = ["mldsa87", "mldsa87-p384"]
+allowed_create_signature_suites = []
