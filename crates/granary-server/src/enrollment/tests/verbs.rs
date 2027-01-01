@@ -5,6 +5,8 @@
 //! bounds, the door, the write's order, the lock, and the credential's
 //! two spellings.
 
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::FileTypeExt as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -794,6 +796,32 @@ fn a_credential_is_a_written_digest_or_a_certificate_and_never_a_pasted_key() {
     ));
 }
 
+/// Reports the prefix-based refusal even when the suffix is malformed or non-UTF-8.
+#[test]
+fn a_credential_refuses_publisher_fingerprint_prefixes() {
+    let suffixes: &[&[u8]] = &[
+        b"202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+        b"not-hex",
+        b"client.pem",
+        b"client-\xff.pem",
+    ];
+    let mut errors = Vec::new();
+    for prefix in ["mldsa87:", "mldsa87-p384:", "ed25519:"] {
+        for suffix in suffixes {
+            let bytes = [prefix.as_bytes(), suffix].concat();
+            let input = OsStr::from_bytes(&bytes);
+            let error = resolve_credential(input).unwrap_err().to_string();
+            if error
+                != "this name starts with a publisher fingerprint or signing-key prefix, so \
+                    supply the client certificate file or put `./` before this name if it names a file"
+            {
+                errors.push(format!("{input:?}: {error}"));
+            }
+        }
+    }
+    assert!(errors.is_empty(), "{}", errors.join("\n"));
+}
+
 /// The fixed Ed25519 key's seed, and its PKCS#8 v1 wrapping.
 const SEED: [u8; 32] = [7; 32];
 const PKCS8_ED25519_PREFIX: [u8; 16] = [
@@ -807,8 +835,24 @@ const SPKI_ED25519_PREFIX: [u8; 12] = [
 const CERT_DIGEST_GOLDEN: &str =
     "clientspki-v1:93e79526c1e0df8466604401028d644a19aa86d46319fc1cc6a1a083e0d6c7c5";
 
+/// Resolves qualified certificate paths and refuses a bare publisher prefix before a blocking open.
 #[test]
 fn a_certificate_digest_is_the_spki_digest_of_its_key_golden() {
+    const CHILD: &str = "GRANARY_ENROLLMENT_CERTIFICATE_PATH_CHILD";
+    const NAME: &str = "mldsa87:client.pem";
+    const FIFO: &str = "mldsa87:client-fifo.pem";
+    if std::env::var_os(CHILD).is_some() {
+        let got = resolve_credential("./mldsa87:client.pem".as_ref()).unwrap();
+        assert_eq!(got.to_string(), CERT_DIGEST_GOLDEN);
+        for bare in [NAME, FIFO] {
+            assert!(matches!(
+                resolve_credential(bare.as_ref()),
+                Err(CredentialError::Written(WrittenFormError::RootSigningKey))
+            ));
+        }
+        return;
+    }
+
     let mut pkcs8 = PKCS8_ED25519_PREFIX.to_vec();
     pkcs8.extend_from_slice(&SEED);
     let key = rcgen::KeyPair::try_from(pkcs8.as_slice()).unwrap();
@@ -819,7 +863,7 @@ fn a_certificate_digest_is_the_spki_digest_of_its_key_golden() {
         .self_signed(&key)
         .unwrap();
     let fx = Fx::new("enr-cert");
-    let path = fx.base.join("client.pem");
+    let path = fx.base.join(NAME);
     // A key block before the certificate: the first CERTIFICATE block is
     // the one read.
     std::fs::write(&path, format!("{}{}", key.serialize_pem(), cert.pem())).unwrap();
@@ -830,6 +874,26 @@ fn a_certificate_digest_is_the_spki_digest_of_its_key_golden() {
         "the complete DER SPKI is digested"
     );
     assert_eq!(got.to_string(), CERT_DIGEST_GOLDEN);
+
+    // A blocking read-only open of this FIFO waits for a writer that never arrives.
+    fifo(&fx.base.join(FIFO));
+    let output = crate::output::output_within(
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .current_dir(&fx.base)
+            .env(CHILD, "1")
+            .args([
+                "--exact",
+                "enrollment::tests::verbs::a_certificate_digest_is_the_spki_digest_of_its_key_golden",
+            ]),
+        Duration::from_secs(10),
+    )
+    .expect("the credential path test child must exit without blocking on the FIFO");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]

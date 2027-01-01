@@ -105,15 +105,14 @@ const _: () = assert!(TENANT_NAME_MAX <= crate::authlog::TENANT_MAX);
 
 // ============================================================ written forms
 
-/// Why a written principal or digest did not parse. Two pasted forms that
-/// look like keys an operator holds have their own variants, so the message
-/// can say what was pasted rather than only that it is wrong.
+/// Why a written principal or digest did not parse. Recognized forms that
+/// name another kind of key have their own variants for diagnostics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WrittenFormError {
     /// A `sha256/…` TLS server pin: it
     /// names a server's key, never a client's.
     TlsServerPin,
-    /// An `ed25519:…` root-signing public key.
+    /// Input starts with a recognized root-signing public-key or publisher fingerprint prefix.
     RootSigningKey,
     /// A `keyid:…` key locator.
     KeyLocator,

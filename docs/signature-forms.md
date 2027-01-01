@@ -571,10 +571,12 @@ package signatures.
   TLVs or checksums, invalid endpoints, zero, duplicate or out-of-order
   pins and fingerprints, and any fingerprint with no matching allowed
   read suite. Fingerprint text parsing also refuses noncanonical hex and
-  wrong lengths. The planned enrollment check will refuse both old and new
-  fingerprint text as a credential. Suite policy refuses malformed settings
-  and test-only suite numbers in records, settings and command-line
-  selection.
+  wrong lengths. Enrollment refuses credential arguments starting with
+  `mldsa87:`, `mldsa87-p384:`, or `ed25519:` before looking up a certificate
+  file, even if the suffix is malformed. For a relative certificate filename
+  starting with one of these prefixes, put `./` before the name. Suite
+  policy refuses malformed settings and test-only suite numbers in records,
+  settings and command-line selection.
 - **GranaryFS TLS clients and servers:** Refuse any other exchange or
   signature scheme and any other certificate key type, including RSA
   of any size, P-256, P-521, Ed25519, ML-DSA-44 and ML-DSA-65. Refuse
