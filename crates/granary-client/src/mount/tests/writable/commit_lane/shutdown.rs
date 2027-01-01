@@ -2160,26 +2160,97 @@ fn shutdown_at_the_bound_does_not_wait_for_a_busy_mediator() {
     }
 }
 
-/// A clean or committed shutdown answers while another task holds the store
-/// from the release on. The phase and the base come from one transaction, so
-/// a phase seen as released means that the base has been read.
+/// The shutdown sequence reports Clean or Committed within two ticks of the
+/// bound while the test holds the mediator after observing Released. The
+/// Release transaction reads the base before exposing Released to the probe.
 #[test]
 fn shutdown_after_its_release_does_not_wait_for_a_busy_mediator() {
+    use std::sync::{TryLockError, mpsc};
+    use std::task::Poll;
+
+    // Tokio can round the deadline up and the current time down to a millisecond.
+    const TIMER_ROUNDING_MS: u128 = 2;
+    const PHASE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(5);
+    let bound = std::time::Duration::from_secs(5);
+    let elapsed_ms = bound.as_millis()..=bound.as_millis() + TIMER_ROUNDING_MS;
     for (dirty, expected) in [(false, Outcome::Clean), (true, Outcome::Committed(2))] {
-        let runtime = multi_thread();
-        let (mut fixture, controller) = walled(&runtime, std::time::Duration::from_secs(5));
-        if dirty {
-            create(fixture.ready.backend_for_test(), "a", b"dirty");
-        }
-        controller.answer_late_for_test();
-        let probe = fixture.probe();
-        let store = probe.mediator.clone_arc();
-        let outcome = begin_on_thread(&Arc::new(controller));
-        wait_until("released", || probe.phase() == Phase::Released);
-        let held = store.lock().unwrap();
-        let answer = outcome.recv_timeout(HANG);
+        let (released, wait_for_release) = mpsc::channel();
+        let (locked, wait_for_lock) = mpsc::channel();
+        let (send_report, receive_report) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let runtime = paused_runtime();
+            let (mut fixture, controller) = walled(&runtime, bound);
+            if dirty {
+                create(fixture.ready.backend_for_test(), "a", b"dirty");
+            }
+            controller.answer_late_for_test();
+            let store = fixture.mediator().clone_arc();
+            let mut sequence = std::pin::pin!(controller.run_session_end_sequence_for_test());
+            loop {
+                let observed_release = runtime.block_on(std::future::poll_fn(|cx| {
+                    match store.try_lock() {
+                        Ok(guard) if guard.snapshot().phase == Phase::Released => {
+                            return Poll::Ready(true);
+                        }
+                        Ok(_) => {}
+                        Err(TryLockError::WouldBlock) => return Poll::Ready(false),
+                        Err(TryLockError::Poisoned(_)) => {
+                            panic!("dirty={dirty}: shutdown mediator poisoned");
+                        }
+                    }
+                    if let Poll::Ready(report) = sequence.as_mut().poll(cx) {
+                        panic!(
+                            "dirty={dirty}: shutdown reported before observing Release: {report:?}"
+                        );
+                    }
+                    Poll::Pending
+                }));
+                if observed_release {
+                    break;
+                }
+                // Back off outside the paused runtime and stop retrying if the test exits.
+                match wait_for_lock.recv_timeout(PHASE_RETRY_DELAY) {
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    Ok(()) => panic!("dirty={dirty}: test locked the mediator before Release"),
+                }
+            }
+            // Keep the sequence parked until the test holds the mediator.
+            released.send(store).unwrap();
+            wait_for_lock
+                .recv_timeout(HANG)
+                .expect("test acquired the mediator");
+            let _ = send_report.send(runtime.block_on(sequence));
+        });
+        let store = wait_for_release
+            .recv_timeout(HANG)
+            .unwrap_or_else(|error| panic!("dirty={dirty}: Release checkpoint: {error}"));
+        let mut held = None;
+        wait_until("the test acquired the released mediator", || {
+            match store.try_lock() {
+                Ok(guard) => held = Some(guard),
+                Err(TryLockError::WouldBlock) => {}
+                Err(TryLockError::Poisoned(_)) => {
+                    panic!("dirty={dirty}: shutdown mediator poisoned");
+                }
+            }
+            held.is_some()
+        });
+        locked.send(()).unwrap();
+        let answer = receive_report.recv_timeout(HANG);
         drop(held);
-        assert_eq!(answer, Ok(expected), "dirty={dirty}");
+        let report = answer.unwrap_or_else(|error| {
+            panic!("dirty={dirty}: shutdown report while holding the mediator: {error}")
+        });
+        wait_until("the shutdown worker and runtime finished", || {
+            worker.is_finished()
+        });
+        worker.join().unwrap();
+        assert_eq!(report.outcome, expected, "dirty={dirty}: {report:?}");
+        assert!(
+            elapsed_ms.contains(&u128::from(report.elapsed_ms)),
+            "dirty={dirty}: expected {elapsed_ms:?} ms, got {report:?}"
+        );
     }
 }
 
