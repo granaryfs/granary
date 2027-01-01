@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
+use super::publisher_fingerprints::{PublisherFingerprintSetError, PublisherFingerprints};
 use super::*;
 
 #[test]
@@ -234,5 +235,77 @@ fn signing_suites_have_exact_names_ids_and_algorithms() {
         "slh-dsa-sha2-256s",
     ] {
         assert_eq!(SignatureSuite::from_name(name), None);
+    }
+}
+
+#[test]
+fn publisher_fingerprints_allow_one_through_eight_distinct_entries() {
+    let standard = KeyFingerprint::from_parts(SignatureAlgorithm::Mldsa87, [1; 32]).unwrap();
+    let hybrid = KeyFingerprint::from_parts(SignatureAlgorithm::Mldsa87P384, [1; 32]).unwrap();
+    let mut fingerprints = vec![hybrid, standard];
+    for id in 2..=7 {
+        fingerprints
+            .push(KeyFingerprint::from_parts(SignatureAlgorithm::Mldsa87, [id; 32]).unwrap());
+    }
+
+    for count in 1..=8 {
+        let selected = &fingerprints[..count];
+        assert_eq!(
+            PublisherFingerprints::new(selected).unwrap().as_slice(),
+            selected
+        );
+    }
+}
+
+#[test]
+fn publisher_fingerprints_refuse_empty_input() {
+    assert_eq!(
+        PublisherFingerprints::new(&[]).unwrap_err(),
+        PublisherFingerprintSetError::Empty
+    );
+}
+
+#[test]
+fn publisher_fingerprints_refuse_a_nonadjacent_duplicate() {
+    let standard = KeyFingerprint::from_parts(SignatureAlgorithm::Mldsa87, [1; 32]).unwrap();
+    let hybrid = KeyFingerprint::from_parts(SignatureAlgorithm::Mldsa87P384, [1; 32]).unwrap();
+    assert_eq!(
+        PublisherFingerprints::new(&[standard, hybrid, standard]).unwrap_err(),
+        PublisherFingerprintSetError::Duplicate
+    );
+}
+
+#[test]
+fn publisher_fingerprints_refuse_a_ninth_entry() {
+    let fingerprints = std::array::from_fn::<_, 9, _>(|index| {
+        KeyFingerprint::from_parts(
+            SignatureAlgorithm::Mldsa87,
+            [u8::try_from(index + 1).unwrap(); 32],
+        )
+        .unwrap()
+    });
+    assert_eq!(
+        PublisherFingerprints::new(&fingerprints).unwrap_err(),
+        PublisherFingerprintSetError::TooMany
+    );
+}
+
+#[test]
+fn publisher_fingerprint_set_error_describes_each_refusal() {
+    for (error, reason) in [
+        (
+            PublisherFingerprintSetError::Empty,
+            "publisher fingerprint set is empty",
+        ),
+        (
+            PublisherFingerprintSetError::TooMany,
+            "too many publisher fingerprints",
+        ),
+        (
+            PublisherFingerprintSetError::Duplicate,
+            "duplicate publisher fingerprint",
+        ),
+    ] {
+        assert_eq!(error.to_string(), reason);
     }
 }

@@ -358,5 +358,69 @@ impl std::error::Error for ParseKeyFingerprintError {
     }
 }
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "no runtime publisher trust caller uses this set yet"
+    )
+)]
+mod publisher_fingerprints {
+    use super::{KeyFingerprint, fmt};
+
+    const MAX_PUBLISHER_FINGERPRINTS: usize = 8;
+
+    /// Why a publisher fingerprint set was refused.
+    #[derive(Debug, PartialEq, Eq)]
+    pub(super) enum PublisherFingerprintSetError {
+        Empty,
+        TooMany,
+        Duplicate,
+    }
+
+    impl fmt::Display for PublisherFingerprintSetError {
+        /// Describes the refused set without printing any fingerprint.
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(match self {
+                Self::Empty => "publisher fingerprint set is empty",
+                Self::TooMany => "too many publisher fingerprints",
+                Self::Duplicate => "duplicate publisher fingerprint",
+            })
+        }
+    }
+
+    /// One to eight distinct publisher fingerprints in input order.
+    #[derive(Debug)]
+    pub(super) struct PublisherFingerprints(Vec<KeyFingerprint>);
+
+    impl PublisherFingerprints {
+        /// Copies a nonempty, bounded list after checking each fingerprint for repeats.
+        pub(super) fn new(
+            fingerprints: &[KeyFingerprint],
+        ) -> Result<Self, PublisherFingerprintSetError> {
+            if fingerprints.is_empty() {
+                return Err(PublisherFingerprintSetError::Empty);
+            }
+            if fingerprints.len() > MAX_PUBLISHER_FINGERPRINTS {
+                return Err(PublisherFingerprintSetError::TooMany);
+            }
+
+            let mut distinct = Vec::with_capacity(fingerprints.len());
+            for &fingerprint in fingerprints {
+                if distinct.contains(&fingerprint) {
+                    return Err(PublisherFingerprintSetError::Duplicate);
+                }
+                distinct.push(fingerprint);
+            }
+            Ok(Self(distinct))
+        }
+
+        /// The validated fingerprints in input order.
+        pub(super) fn as_slice(&self) -> &[KeyFingerprint] {
+            &self.0
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;

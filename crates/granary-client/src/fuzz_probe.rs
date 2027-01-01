@@ -179,6 +179,7 @@ pub fn upload_progress_decode_probe(data: &[u8]) {
 pub const SETTINGS_DECODE_MAX_BYTES: usize = 16 * 1024 + 1;
 
 /// Checks bounded settings parsing, typed access and diagnostic redaction.
+/// Exercises suite list parsing.
 ///
 /// # Panics
 /// If parsing accepts oversize or overdeep data, or a diagnostic contains the probe value.
@@ -223,7 +224,16 @@ pub fn settings_decode_probe(data: &[u8]) {
 
 /// Walks named tables and exercises typed lookups for known settings.
 fn walk_settings(table: granary_net::settings::SettingsTable<'_>, marker: &str) {
-    const KNOWN: &[&str] = &["cache-size", "key-seed", "publisher-keys", "volumes"];
+    const READ_SUITES: &str = "allowed_read_signature_suites";
+    const CREATE_SUITES: &str = "allowed_create_signature_suites";
+    const KNOWN: &[&str] = &[
+        "cache-size",
+        "key-seed",
+        "publisher-keys",
+        "volumes",
+        READ_SUITES,
+        CREATE_SUITES,
+    ];
     assert!(!format!("{table:?}").contains(marker));
     for name in table.unknown_names(KNOWN) {
         assert!(!format!("{:?}", name.value).contains(marker));
@@ -248,17 +258,23 @@ fn walk_settings(table: granary_net::settings::SettingsTable<'_>, marker: &str) 
             assert_settings_redacted(&error, marker);
         }
     }
-    let result = table.get_strings("publisher-keys");
-    assert!(!format!("{result:?}").contains(marker));
-    match result {
-        Ok(Some(strings)) => {
-            for item in strings.value {
-                assert!(item.position.line > 0 && item.position.column > 0);
-                assert!(!format!("{item:?}").contains(marker));
+    for name in ["publisher-keys", READ_SUITES, CREATE_SUITES] {
+        let result = table.get_strings(name);
+        assert!(!format!("{result:?}").contains(marker));
+        match result {
+            Ok(Some(strings)) => {
+                for item in &strings.value {
+                    assert!(item.position.line > 0 && item.position.column > 0);
+                    assert!(!format!("{item:?}").contains(marker));
+                }
+                if matches!(name, READ_SUITES | CREATE_SUITES) {
+                    let names: Vec<_> = strings.value.into_iter().map(|item| item.value).collect();
+                    granary_net::config::signature_suites_decode_probe(&names);
+                }
             }
+            Ok(None) => {}
+            Err(error) => assert_settings_redacted(&error, marker),
         }
-        Ok(None) => {}
-        Err(error) => assert_settings_redacted(&error, marker),
     }
 }
 

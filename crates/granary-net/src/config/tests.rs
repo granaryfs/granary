@@ -12,6 +12,9 @@
 //! of the parent file while it keeps its path and declares
 //! `#[cfg(test)] mod tests;` — the sibling-directory form.
 
+use granary_core::signature::{KeyFingerprint, SignatureAlgorithm, SignatureSuite};
+
+use super::signature_suite_policy::{SignatureSuitePolicy, SignatureSuitePolicyError};
 use super::{
     ENV_ROOT_KEYS, ENV_TLS_PINS, KeyParseError, PinParseError, SIGNING_KEY_LEN, parse_key_set,
     parse_pin_set, parse_signing_key, parse_tls_pin, render_tls_pin,
@@ -308,5 +311,117 @@ fn key_set_splits_and_refuses_an_empty_token() {
         parse_key_set(&format!("{GOLDEN_KEY},{GOLDEN_KEYID}")),
         Err(KeyParseError::Prefix),
         "one bad token refuses the whole set"
+    );
+}
+
+#[test]
+fn signature_suite_policy_defaults_to_both_suites() {
+    let policy = SignatureSuitePolicy::from_names(None, None).unwrap();
+    for suite in [SignatureSuite::Mldsa87, SignatureSuite::Mldsa87P384] {
+        assert!(policy.allows_read_suite(suite));
+        assert!(policy.allows_create_suite(suite));
+        let pin = KeyFingerprint::from_parts(suite.algorithm(), [1; 32]).unwrap();
+        assert!(policy.allows_read_fingerprint(pin));
+    }
+
+    let recovery =
+        KeyFingerprint::from_parts(SignatureAlgorithm::SlhDsaSha2_256s, [1; 32]).unwrap();
+    assert!(!policy.allows_read_fingerprint(recovery));
+}
+
+#[test]
+fn signature_suite_policy_accepts_both_suites_explicitly() {
+    let names = ["mldsa87-p384", "mldsa87"];
+    let policy = SignatureSuitePolicy::from_names(Some(&names), Some(&names)).unwrap();
+
+    for suite in [SignatureSuite::Mldsa87, SignatureSuite::Mldsa87P384] {
+        assert!(policy.allows_read_suite(suite));
+        assert!(policy.allows_create_suite(suite));
+    }
+}
+
+#[test]
+fn signature_suite_policy_keeps_read_and_create_independent() {
+    let standard = SignatureSuite::Mldsa87;
+    let hybrid = SignatureSuite::Mldsa87P384;
+    let standard_pin = KeyFingerprint::from_parts(standard.algorithm(), [1; 32]).unwrap();
+    let hybrid_pin = KeyFingerprint::from_parts(hybrid.algorithm(), [1; 32]).unwrap();
+    let policy =
+        SignatureSuitePolicy::from_names(Some(&["mldsa87"]), Some(&["mldsa87-p384"])).unwrap();
+
+    assert!(policy.allows_read_suite(standard));
+    assert!(policy.allows_create_suite(hybrid));
+    assert!(!policy.allows_read_suite(hybrid));
+    assert!(!policy.allows_create_suite(standard));
+    assert!(policy.allows_read_fingerprint(standard_pin));
+    assert!(!policy.allows_read_fingerprint(hybrid_pin));
+}
+
+#[test]
+fn signature_suite_policy_distinguishes_empty_from_omitted() {
+    for suite in [SignatureSuite::Mldsa87, SignatureSuite::Mldsa87P384] {
+        let no_read = SignatureSuitePolicy::from_names(Some(&[]), None).unwrap();
+        let no_create = SignatureSuitePolicy::from_names(None, Some(&[])).unwrap();
+        let fingerprint = KeyFingerprint::from_parts(suite.algorithm(), [1; 32]).unwrap();
+        assert!(!no_read.allows_read_suite(suite));
+        assert!(!no_read.allows_read_fingerprint(fingerprint), "{suite:?}");
+        assert!(no_read.allows_create_suite(suite));
+        assert!(no_create.allows_read_suite(suite));
+        assert!(!no_create.allows_create_suite(suite));
+    }
+}
+
+#[test]
+fn signature_suite_policy_refuses_malformed_names() {
+    for name in [
+        "",
+        "mldsa87 ",
+        "MLDSA87",
+        "standard",
+        "hybrid",
+        "ed25519",
+        "mldsa65",
+        "slh-dsa-sha2-256s",
+        "id-MLDSA87-ECDSA-P384-SHA512",
+    ] {
+        assert_eq!(
+            SignatureSuitePolicy::from_names(Some(&["mldsa87", name]), None).unwrap_err(),
+            SignatureSuitePolicyError::InvalidSuiteName,
+            "{name:?}"
+        );
+        assert_eq!(
+            SignatureSuitePolicy::from_names(None, Some(&[name])).unwrap_err(),
+            SignatureSuitePolicyError::InvalidSuiteName,
+            "{name:?}"
+        );
+    }
+}
+
+#[test]
+fn signature_suite_policy_refuses_test_only_suite_numbers() {
+    for id in 0xf0_u8..=0xff {
+        for name in [id.to_string(), format!("{id:#04x}")] {
+            assert_eq!(
+                SignatureSuitePolicy::from_names(Some(&[&name]), Some(&["mldsa87"])).unwrap_err(),
+                SignatureSuitePolicyError::InvalidSuiteName
+            );
+            assert_eq!(
+                SignatureSuitePolicy::from_names(Some(&["mldsa87"]), Some(&[&name])).unwrap_err(),
+                SignatureSuitePolicyError::InvalidSuiteName
+            );
+        }
+    }
+}
+
+#[test]
+fn signature_suite_policy_refuses_duplicate_names() {
+    let names = ["mldsa87", "mldsa87-p384", "mldsa87"];
+    assert_eq!(
+        SignatureSuitePolicy::from_names(Some(&names), None).unwrap_err(),
+        SignatureSuitePolicyError::DuplicateSuite
+    );
+    assert_eq!(
+        SignatureSuitePolicy::from_names(None, Some(&names)).unwrap_err(),
+        SignatureSuitePolicyError::DuplicateSuite
     );
 }
