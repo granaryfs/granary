@@ -224,7 +224,7 @@ impl MountFacts {
         let _ = self
             .0
             .read_failure
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |stored| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |stored| {
                 let lasts = stored_code(stored).is_some_and(|code| !code.is_transient());
                 (!(lasts && code.is_transient())).then_some(failure)
             });
