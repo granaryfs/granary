@@ -38,7 +38,7 @@ impl Interrupts {
     fn record_stop_with(&self, signal: i32, mut before_update: impl FnMut()) -> Stop {
         match self
             .0
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |state| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |state| {
                 before_update();
                 (state & SIGNAL_MASK == 0).then_some(state | signal)
             }) {
@@ -67,9 +67,10 @@ impl Interrupts {
         }
     }
 
+    /// Claims receipt completion only from the initial state.
     pub(super) fn claim_completion(&self) -> bool {
         self.0
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |state| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |state| {
                 #[cfg(test)]
                 tests::before_state_update();
                 (state == 0).then_some(COMPLETE)

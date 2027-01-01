@@ -160,7 +160,7 @@ impl BinStore for Origin {
         GateWait(&self.gate).await;
         if self
             .fail_next
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
             .is_ok()
         {
             return Err(RootStoreError::Backend("injected origin failure".into()));
@@ -178,7 +178,7 @@ impl BinStore for Origin {
         let mut out = bin[start..end].to_vec();
         if self
             .corrupt_next
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
             .is_ok()
             && let Some(b) = out.last_mut()
         {
