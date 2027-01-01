@@ -95,6 +95,11 @@ does not drive `cmd_unit`; the unit check runs only through `linux-container.sh 
   with [`fleet-loadgen.py`](fleet-loadgen.py) as its clients. CI runs only its [tests](test-shield-benchmark.py),
   which also check the committed result again.
 - **[`ci-mounts.sh`](ci-mounts.sh)** — lists, checks or reaps the CI FUSE lane's mounts.
+- **[`client-archive-mount.py`](client-archive-mount.py)** — checks the native static
+  client archive with a local server and real Linux FUSE as an ordinary user.
+  The [client archive mount workflow](../.github/workflows/client-archive-mount.yml)
+  builds the archive twice and checks cold reads, cached reads after the server
+  stops, and idle and busy unmounts on an arm64 runner.
 - **[`authority-venue.sh`](authority-venue.sh)** (+ **[`authority-venue-strace.py`](authority-venue-strace.py)**, its
   syscall-trace checker) — the authority log adapter's Linux venue: ext4 on a loop device
   behind a device-mapper table in the podman VM, the adapter's tests on it, a traced

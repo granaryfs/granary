@@ -1,0 +1,37 @@
+# SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
+# SPDX-License-Identifier: Apache-2.0
+name: client-archive-mount
+on:
+  pull_request:
+    paths: ['.github/workflows/client-archive-mount.yml', '.cargo/**', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'crates/**', 'xtask/**', 'packaging/**', 'LICENSE-APACHE', 'docs/operating-a-mount.md', 'scripts/client-archive-mount.py', 'scripts/test-client-archive-mount.py', 'scripts/gen-determinism-fixture.py', 'scripts/executable-test-support.py', 'scripts/granary-demo.sh', 'scripts/ci-mounts.sh']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    permissions: { contents: read }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: Install build and mount tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential musl-tools binutils file fuse3
+          if [ ! -c /dev/fuse ]; then sudo modprobe fuse; fi
+          test -c /dev/fuse
+          test "$(uname -m)" = aarch64
+      - name: Provision the invoking user's mount runtime directory
+        run: |
+          uid=$(id -u)
+          runtime="/run/user/$uid"
+          if [ ! -d "$runtime" ]; then
+            sudo install -d -m 0700 -o "$uid" -g "$(id -g)" "$runtime"
+          fi
+      - run: python3 -I scripts/test-client-archive-mount.py -v
+      - run: rustup target add aarch64-unknown-linux-musl
+      - name: Build and compare two native archives
+        run: sh packaging/check-reproducible-client-archive.sh --keep "$RUNNER_TEMP/client-archive"
+      - run: cargo build --locked --release -p granary-server
+      - name: Mount the checked archive on the runner
+        run: python3 -I scripts/client-archive-mount.py "$RUNNER_TEMP"/client-archive/*.tar.gz target/release/granary-server

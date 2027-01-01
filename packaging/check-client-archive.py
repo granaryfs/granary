@@ -129,6 +129,12 @@ def notice_problems(program, packages, binary="gran"):
     return [f"{binary} contains {name} {version}, which has no notice" for name, version in sorted(named - listed)]
 
 
+def archive_checksum_matches(archive, packed):
+    """Check that the sidecar names this archive and matches the supplied bytes."""
+    checksum = archive.with_name(archive.name + ".sha256").read_text(encoding="utf-8")
+    return checksum == f"{hashlib.sha256(packed).hexdigest()}  {archive.name}\n"
+
+
 def problems(archive, build_output, epoch):
     """Return a line for each way the archive differs from what its build must give."""
     gran = built_gran(build_output)
@@ -169,8 +175,7 @@ def problems(archive, build_output, epoch):
     # Bytes 3 to 7 of a gzip file are its flags, such as a stored name, and its time.
     if packed[3:8] != bytes(5):
         found.append("the gzip header stores a name or a time")
-    checksum = archive.with_name(archive.name + ".sha256").read_text(encoding="utf-8")
-    if checksum != f"{hashlib.sha256(packed).hexdigest()}  {archive.name}\n":
+    if not archive_checksum_matches(archive, packed):
         found.append(f"{archive.name}.sha256 does not match the archive")
     return found
 
