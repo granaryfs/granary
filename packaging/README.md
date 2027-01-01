@@ -116,19 +116,20 @@ systemd and FUSE require Linux.
 
 ## Build the static client archive
 
-`granary-client-VERSION-linux-x86_64.tar.gz` holds a static `gran`, the two systemd units
+The static client archive holds `gran`, the two systemd units
 and a drop-in for systemd 219, the mount guide, the Apache-2.0 license and the
 third-party notices. The
 [mount guide](../docs/operating-a-mount.md#install-the-static-client-archive) says
-how to install it.
+how to install the x86_64 archive.
 
-Use x86_64 Linux and the Rust toolchain pinned in `rust-toolchain.toml`. On
-Ubuntu 24.04, install `build-essential`, `musl-tools`, `file` and Python 3.11 or
-newer, and add the target:
+Use native x86_64 or arm64 GNU/Linux and the Rust toolchain pinned in
+`rust-toolchain.toml`. On Ubuntu 24.04, install `build-essential`, `musl-tools`,
+`binutils`, `file` and Python 3.11 or newer. Add the target for the build machine.
 
-```sh
-rustup target add x86_64-unknown-linux-musl
-```
+| Build machine | Command | Archive |
+| --- | --- | --- |
+| x86_64 | `rustup target add x86_64-unknown-linux-musl` | `granary-client-VERSION-linux-x86_64.tar.gz` |
+| arm64 | `rustup target add aarch64-unknown-linux-musl` | `granary-client-VERSION-linux-aarch64.tar.gz` |
 
 From the repository root, run:
 
@@ -137,12 +138,13 @@ sh packaging/build-client-archive.sh
 ```
 
 It writes the archive and its `.sha256` file in the directory where you ran it.
-The top-level folder is `granary-client-VERSION-linux-x86_64`. CI's `lint` job
-runs the same script.
+The top-level folder has the same name as the archive with `.tar.gz` removed.
+CI's `lint` job runs the same script.
 Before the files appear, `check-client-archive.py` reads the archive back. It
 fails if a file is missing, extra, repeated or different from its source, if an
 entry has another order, owner, mode or time, if the packed `gran` is not a
-static x86-64 program, or if the notices do not match it.
+static program for the architecture in the archive name, or if the notices do
+not match the program and its musl target.
 
 The archive is reproducible under the same conditions as the packages. To
 check this, commit your changes and run:
@@ -151,9 +153,10 @@ check this, commit your changes and run:
 sh packaging/check-reproducible-client-archive.sh
 ```
 
-It builds the committed `HEAD` twice and fails if the two archives or their
-checksum files differ, or if the archive names the directories of either build,
-the Cargo home or the rustup home.
+It builds the committed `HEAD` twice for the host. Each build must produce one
+archive for that host. The check fails if the archives or checksum files differ,
+or if the archive names the directories of either build, the Cargo home or the
+rustup home.
 
 To keep the verified archive and checksum together, run:
 

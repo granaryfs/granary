@@ -32,6 +32,9 @@ DEBIAN = run_path(str(PACKAGING / "test-descriptions.py"))
 TARGET = NOTICES["TARGET"]
 TOP = "granary-client-0.0.1-alpha.1-linux-x86_64"
 ARCHIVE = f"{TOP}.tar.gz"
+ARM_TARGET = "aarch64-unknown-linux-musl"
+ARM_HOST = "aarch64-unknown-linux-gnu"
+ARM_TOP = "granary-client-0.0.1-alpha.1-linux-aarch64"
 HASH = "0123456789abcdef"
 CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
 EPOCH = 1700000000
@@ -488,6 +491,99 @@ class StaticClientBuildTest(ScratchTest):
 
 
 class ArchiveBuildInputTests(StaticClientBuildTest):
+    def test_arm64_build_stages_the_native_archive(self):
+        """Inspect the archive staging inputs at the GNU tar boundary."""
+        def inspect_staging(build):
+            """Save the staged payload before the builder cleans up its scratch directory."""
+            write(build.scratch / "bin/tar", '#!/bin/sh\n'
+                  'for last do :; done\nprintf "%s\\n" "$last"\n'
+                  f'cp -R "$2/$last" {shlex.quote(str(build.scratch / "staged"))}\nexit 7\n').chmod(0o755)
+
+        program = elf_program(machine=183)
+        build, _, result = self.build(host=ARM_HOST, target=ARM_TARGET, program=program, prepare=inspect_staging)
+        self.assertEqual(result.returncode, 7, result.stderr)
+        self.assertEqual(result.stdout, f"{ARM_TOP}\n")
+        self.assertIn(f"--target {ARM_TARGET} ", (build.scratch / "cargo-arguments").read_text())
+        staged = build.scratch / "staged"
+        self.assertTrue((staged / "gran").read_bytes().startswith(program))
+        notices = NOTICES["format_notices"](NOTICES["linked_packages"](build.write_output(), ARM_TARGET))
+        self.assertEqual((staged / "THIRD-PARTY-NOTICES").read_text(), notices)
+
+    def test_unknown_host_is_refused_before_the_archive_build(self):
+        """An unrelated Rust host never reaches Cargo or publishes an archive."""
+        build, archive, result = self.build(host="riscv64gc-unknown-linux-gnu")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("Found riscv64gc-unknown-linux-gnu", result.stderr)
+        self.assertFalse((build.scratch / "cargo-arguments").exists())
+        self.assertEqual(list(archive.parent.iterdir()), [])
+
+    def test_archive_name_folder_program_and_notices_agree(self):
+        """Check both target names and reject internally consistent fixtures with one wrong input."""
+        for target, top, machine, label, other in (
+            (ARM_TARGET, ARM_TOP, 183, "AArch64", 62),
+            (TARGET, TOP, 62, "x86-64", 183),
+        ):
+            for case in ("match", "program", "folder", "notices", "name"):
+                with self.subTest(target=target, case=case):
+                    other_target, other_top = (TARGET, TOP) if target == ARM_TARGET else (ARM_TARGET, ARM_TOP)
+                    build = Build(self.scratch(), target)
+                    notices_build = build if case != "notices" else Build(self.scratch(), other_target)
+                    if case == "notices":
+                        # Keep the gran artifact path valid and change the target in the linker inputs only.
+                        build.linked = notices_build.linked[:3] + build.linked[3:]
+                    program = write(build.gran, elf_program(other if case == "program" else machine)
+                                    + b"/cargo/registry/src/index/demo-crate-1.2.3/src/lib.rs").read_bytes()
+                    output = build.write_output()
+                    notices = NOTICES["format_notices"](NOTICES["linked_packages"](notices_build.write_output(),
+                                                                                    other_target if case == "notices" else target))
+                    archive = build.scratch / f"{other_top if case == 'name' else top}.tar.gz"
+                    folder = other_top if case == "folder" else top
+                    buffer = io.BytesIO()
+                    with gzip.GzipFile(filename="", mode="wb", fileobj=buffer, mtime=0) as stream:
+                        with tarfile.open(fileobj=stream, mode="w", format=tarfile.USTAR_FORMAT) as packed:
+                            entry = tarfile.TarInfo(folder)
+                            entry.type, entry.mode, entry.mtime = tarfile.DIRTYPE, 0o755, EPOCH
+                            entry.uname = entry.gname = "root"
+                            packed.addfile(entry)
+                            for name, (mode, source) in sorted(CHECKER["FILES"].items()):
+                                data = (PACKAGING.parent / source).read_bytes() if source else (
+                                    program if name == "gran" else notices.encode())
+                                entry = tarfile.TarInfo(f"{folder}/{name}")
+                                entry.mode, entry.mtime, entry.size = mode, EPOCH, len(data)
+                                entry.uname = entry.gname = "root"
+                                packed.addfile(entry, io.BytesIO(data))
+                    archive.write_bytes(buffer.getvalue())
+                    write(archive.with_name(f"{archive.name}.sha256"),
+                          f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n")
+                    tools = build.scratch / "bin"
+                    if readelf := shutil.which("readelf"):
+                        tools.mkdir()
+                        (tools / "readelf").symlink_to(readelf)
+                    else:
+                        # Supply readelf's output for the two synthetic ELF fixtures on macOS.
+                        write(tools / "readelf", f"""#!{sys.executable}
+import sys
+from pathlib import Path
+data = Path(sys.argv[-1]).read_bytes()
+machines = {{bytes.fromhex({elf_program().hex()!r}): 'Advanced Micro Devices X86-64',
+            bytes.fromhex({elf_program(machine=183).hex()!r}): 'AArch64'}}
+machine = machines[data[:{len(elf_program())}]]
+print(f'  Class: ELF64\\n  Type: DYN\\n  Machine: {{machine}}\\n  Entry point address: 0x1000\\n  LOAD fixture')
+""").chmod(0o755)
+                    result = subprocess.run(
+                        [sys.executable, "-I", PACKAGING / "check-client-archive.py", archive, output],
+                        env={**os.environ, "PATH": f"{tools}:{os.defpath}", "SOURCE_DATE_EPOCH": str(EPOCH)},
+                        capture_output=True, text=True, timeout=30,
+                    )
+                    if case == "match":
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                    else:
+                        self.assertEqual(result.returncode, 1, result.stderr)
+                        self.assertIn({"program": f"gran is not an {label} program",
+                                       "folder": f"expected {top}: directory",
+                                       "notices": "names no crate of the standard library",
+                                       "name": f"archive name must be {top}.tar.gz"}[case], result.stderr)
+
     def test_archive_builder_and_checker_accept_a_caller_relative_tmpdir(self):
         def stop_at_tar(build):
             """Report tar's temporary directory and archive root before stopping the build."""
@@ -538,7 +634,7 @@ class ArchiveBuildInputTests(StaticClientBuildTest):
         """Exercise archive discovery and publication with a stand-in archive build."""
         scratch = self.scratch()
         source = scratch / "granary"
-        for name in ("check-reproducible-client-archive.sh", "reproducible.sh"):
+        for name in ("check-reproducible-client-archive.sh", "reproducible.sh", "build-static-client.sh"):
             write(source / "packaging" / name, (PACKAGING / name).read_bytes())
         payload = write(scratch / "payload", "verified archive payload\n")
         archive = scratch / ARCHIVE
@@ -610,6 +706,35 @@ class ArchiveBuildInputTests(StaticClientBuildTest):
             self.assertEqual(subprocess.check_output(worktrees, timeout=30), registered)
             self.assertEqual(list((build.scratch / "work").iterdir()), [])
 
+        arm_archive = f"{ARM_TOP}.tar.gz"
+        arm_checksum = write(scratch / f"{arm_archive}.sha256",
+                             f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {arm_archive}\n")
+        rename_to_arm = (f"mv {ARCHIVE} {arm_archive}; rm {ARCHIVE}.sha256; "
+                         f"cp {shlex.quote(str(arm_checksum))} .")
+        for host, after_build, message in (
+            (ARM_HOST, rename_to_arm, ""),
+            (ARM_HOST, "", "this host needs a linux-aarch64 archive"),
+            (ARM_HOST, f"cp {ARCHIVE} {arm_archive}; cp {shlex.quote(str(arm_checksum))} .", one_archive),
+            ("x86_64-unknown-linux-gnu", rename_to_arm, "this host needs a linux-x86_64 archive"),
+            ("x86_64-unknown-linux-gnu", f"cp {ARCHIVE} {arm_archive}", one_archive),
+            (ARM_HOST, f"{rename_to_arm}; cp {arm_archive} extra.tar.gz", one_archive),
+        ):
+            for arguments in ((), ("--keep", "release")):
+                with self.subTest(host=host, after_build=after_build, arguments=arguments):
+                    build, _, result = self.build(source=source, script="check-reproducible-client-archive.sh",
+                                                  host=host, arguments=arguments,
+                                                  environment={"AFTER_BUILD": after_build})
+                    release = build.scratch / "work/release"
+                    self.assertEqual(result.returncode, int(bool(message)), result.stdout + result.stderr)
+                    self.assertIn(message, result.stderr)
+                    if arguments and not message:
+                        self.assertCountEqual((file.name for file in release.iterdir()),
+                                              [arm_archive, f"{arm_archive}.sha256"])
+                        self.assertEqual((release / arm_archive).read_bytes(), archive.read_bytes())
+                        self.assertEqual((release / arm_checksum.name).read_bytes(), arm_checksum.read_bytes())
+                    else:
+                        self.assertFalse(release.exists())
+
     def test_two_checksum_files_must_match(self):
         sha256sum = shutil.which("sha256sum")
         if sha256sum is None:
@@ -642,6 +767,17 @@ class ClientArchiveTests(StaticClientBuildTest):
         build, archive, result = self.build(**options)
         self.assertEqual(result.returncode, 0, result.stderr)
         return build, archive
+
+    def test_arm64_archive_and_checksum_are_published(self):
+        """Check the final filenames and bytes after the real archive checker runs."""
+        _, x86_path = self.built(host=ARM_HOST, target=ARM_TARGET, program=elf_program(machine=183))
+        archive = x86_path.with_name(f"{ARM_TOP}.tar.gz")
+        checksum = archive.with_name(f"{archive.name}.sha256")
+        self.assertCountEqual(archive.parent.iterdir(), [archive, checksum])
+        self.assertEqual(checksum.read_text(), f"{hashlib.sha256(archive.read_bytes()).hexdigest()}  {archive.name}\n")
+        with tarfile.open(archive) as packed:
+            self.assertEqual(packed.getnames()[0], ARM_TOP)
+            self.assertTrue(packed.extractfile(f"{ARM_TOP}/gran").read().startswith(elf_program(machine=183)))
 
     def test_archive_holds_exactly_the_client_files(self):
         # A new file is added to this list too.
@@ -724,7 +860,7 @@ class ClientArchiveTests(StaticClientBuildTest):
         self.assertIn(f"--locked --release --target {TARGET} ", arguments)
 
     def test_other_hosts_and_caller_flags_are_refused(self):
-        for options, reason in (({"host": "aarch64-unknown-linux-gnu"}, "Found aarch64-unknown-linux-gnu"),
+        for options, reason in (({"host": "riscv64gc-unknown-linux-gnu"}, "Found riscv64gc-unknown-linux-gnu"),
                                 ({"environment": {"RUSTFLAGS": "-Ctarget-cpu=native"}}, "Unset RUSTFLAGS")):
             with self.subTest(options=options):
                 _, archive, result = self.build(**options)
