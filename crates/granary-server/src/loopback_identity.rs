@@ -9,16 +9,23 @@ use std::net::Ipv4Addr;
 
 use granary_net::pin::{SpkiPin, spki_digest};
 use granary_net::tls::{ClientAuth, server_tls_config};
+use rcgen::{CertificateParams, KeyPair, PKCS_ML_DSA_87};
 use rustls::ServerConfig;
 use rustls_pki_types::PrivatePkcs8KeyDer;
 
-/// Makes a new certificate for `127.0.0.1` and returns the TLS settings that
-/// serve it, with the pin that a client needs. The key stays in the settings.
+/// Makes a fresh ML-DSA-87 identity for `127.0.0.1` and returns its TLS
+/// settings and SPKI pin.
 pub(super) fn loopback_identity() -> Result<(ServerConfig, SpkiPin), Box<dyn Error>> {
-    let identity = rcgen::generate_simple_self_signed(vec![Ipv4Addr::LOCALHOST.to_string()])?;
-    let cert = identity.cert.der().clone();
+    let key = KeyPair::generate_for(&PKCS_ML_DSA_87)?;
+    let params = CertificateParams::new(vec![Ipv4Addr::LOCALHOST.to_string()])?;
+    let cert = params.self_signed(&key)?.into();
     let pin = spki_digest(&cert)?;
-    let key = PrivatePkcs8KeyDer::from(identity.signing_key.serialize_der());
+    let key = PrivatePkcs8KeyDer::from(key.serialize_der());
     let tls = server_tls_config(vec![cert], key.into(), ClientAuth::None)?;
     Ok((tls, pin))
 }
+
+#[cfg(test)]
+// The range example imports this module with `#[path]`.
+#[path = "loopback_identity/tests.rs"]
+mod tests;
