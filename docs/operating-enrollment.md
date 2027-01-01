@@ -117,11 +117,14 @@ Every verb also takes `--accept-unsupported-filesystem`. `D` is the
 directory's absolute path. `C` is a credential: either its written digest,
 `clientspki-v1:` followed by 64 lowercase hex characters, or the path of a
 PEM certificate file, whose first `CERTIFICATE` block is the client's
-end-entity certificate. A pasted TLS server pin (`sha256/…`), root-signing key
-(`ed25519:…`) or key locator (`keyid:…`) is refused with a message saying what
-it is. `P` is a principal, `principal:` followed by 32 lowercase hex
-characters. `T` is a tenant name: 1 to 255 printable ASCII characters, no
-space.
+end-entity certificate. Enrollment refuses TLS server pins (`sha256/…`) and
+key locators (`keyid:…`). It also refuses any credential argument starting with
+a publisher fingerprint prefix (`mldsa87:` or `mldsa87-p384:`) or the legacy
+signing-key prefix (`ed25519:`). Supply the client certificate file. If a
+relative filename starts with one of these three prefixes, put `./` before it,
+as in `./mldsa87:client.pem`. `P` is a principal, `principal:` followed by 32
+lowercase hex characters. `T` is a tenant name: 1 to 255 printable ASCII
+characters, no space.
 
 | verb | does | prints | refuses when |
 |---|---|---|---|

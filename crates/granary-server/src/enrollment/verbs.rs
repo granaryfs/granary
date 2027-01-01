@@ -208,8 +208,13 @@ pub enum CredentialError {
 }
 
 impl std::fmt::Display for CredentialError {
+    /// Describes the credential error and gives path guidance for a publisher prefix refusal.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Written(WrittenFormError::RootSigningKey) => f.write_str(
+                "this name starts with a publisher fingerprint or signing-key prefix, so \
+                 supply the client certificate file or put `./` before this name if it names a file",
+            ),
             Self::Written(e) => write!(f, "{e}"),
             Self::Certificate { path, detail } => {
                 write!(f, "certificate {}: {detail}", path.display())
@@ -225,13 +230,22 @@ impl std::error::Error for CredentialError {}
 /// first `CERTIFICATE` block is the end-entity certificate, whose complete
 /// DER `SubjectPublicKeyInfo` is digested.
 ///
-/// A pasted TLS server pin, root-signing key or key locator is refused with
-/// a message naming what it is; anything else without the digest's prefix
-/// is read as a path.
+/// Arguments starting with `mldsa87:`, `mldsa87-p384:` or `ed25519:` are
+/// refused before certificate lookup. Use `./` to pass a relative filename
+/// beginning with one of these prefixes. Pasted TLS server pins and key
+/// locators are also refused.
 ///
 /// # Errors
 /// [`CredentialError`].
 pub fn resolve_credential(arg: &OsStr) -> Result<ClientSpkiDigest, CredentialError> {
+    // Recognize the ASCII prefix even when the suffix is not UTF-8.
+    let bytes = arg.as_encoded_bytes();
+    if bytes.starts_with(b"mldsa87:")
+        || bytes.starts_with(b"mldsa87-p384:")
+        || bytes.starts_with(b"ed25519:")
+    {
+        return Err(CredentialError::Written(WrittenFormError::RootSigningKey));
+    }
     if let Some(s) = arg.to_str() {
         match ClientSpkiDigest::parse_written(s) {
             Ok(digest) => return Ok(digest),
