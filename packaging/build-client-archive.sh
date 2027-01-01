@@ -2,8 +2,8 @@
 # SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 # SPDX-License-Identifier: Apache-2.0
 
-# Builds the static x86_64 Linux programs and packs gran with the files a
-# client needs. Writes granary-client-VERSION-linux-x86_64.tar.gz and its .sha256 file
+# Builds the static native Linux programs and packs gran with the files a
+# client needs. Writes the archive for the build host and its .sha256 file
 # in the current directory, after check-client-archive.py has passed.
 
 set -eu
@@ -26,11 +26,7 @@ cd "$source_dir"
 
 rustc_version=$(rustc -vV)
 rust_host=$(printf '%s\n' "$rustc_version" | sed -n 's/^host: //p')
-if [ "$rust_host" != x86_64-unknown-linux-gnu ]; then
-    printf 'A native x86_64 GNU/Linux Rust toolchain is required. Found %s.\n' "$rust_host" >&2
-    exit 2
-fi
-target=x86_64-unknown-linux-musl
+target=$(client_musl_target "$rust_host")
 
 prepare_reproducible_build "$source_dir" "$rustc_version"
 # tar and gzip read default options from these.
@@ -51,13 +47,14 @@ staging=$(mktemp -d "$output_dir/.granary-client.XXXXXX")
 
 build_static_client "$target" "$build_dir" "$flag_separator" "$staging/build-output"
 gran="$build_dir/$target/release/gran"
-name=$(python3 -I - "$gran" "$staging/build-output" <<'PY'
+name=$(python3 -I - "$gran" "$staging/build-output" "${target%%-*}" <<'PY'
 from pathlib import Path
 from runpy import run_path
 import sys
 
 try:
-    print(run_path("packaging/check-client-archive.py")["archive_stem"](Path(sys.argv[1]), Path(sys.argv[2])))
+    archive_stem = run_path("packaging/check-client-archive.py")["archive_stem"]
+    print(archive_stem(Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]))
 except (OSError, ValueError, KeyError) as error:
     sys.exit(f"Could not name the client archive from the built gran: {error}")
 PY
@@ -69,7 +66,7 @@ mkdir "$package_dir"
 install -m 0755 "$gran" "$package_dir"
 install -m 0644 LICENSE-APACHE packaging/gran-boot@.service packaging/gran-mount@.service \
     packaging/gran-mount-systemd-219.conf docs/operating-a-mount.md "$package_dir"
-python3 -I packaging/third-party-notices.py "$staging/build-output" > "$package_dir/THIRD-PARTY-NOTICES"
+python3 -I packaging/third-party-notices.py --target "$target" "$staging/build-output" > "$package_dir/THIRD-PARTY-NOTICES"
 
 # A default ACL on the output directory can override the umask, so set the modes
 # that install did not set. GNU chmod keeps a directory's setgid bit unless the

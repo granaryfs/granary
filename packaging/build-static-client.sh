@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 # SPDX-License-Identifier: Apache-2.0
 #
-# Sourced by the client archive and package builders and the package checker after reproducible.sh.
+# Sourced by the archive and package builders and their checkers after reproducible.sh.
 
 # Selects the musl target for a supported native GNU/Linux Rust toolchain.
 client_musl_target() {

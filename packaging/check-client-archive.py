@@ -8,7 +8,7 @@
 
 The archive must hold exactly the entries in FILES, in name order, with fixed
 owner, mode and time, and with the bytes of the build and of this checkout. The
-gran in it must be a static x86-64 program.
+gran in it must be static and match the archive's processor.
 BUILD_OUTPUT is the output that third-party-notices.py reads. It names the
 built gran and what that gran links. The checksum file is read next to the
 archive. Any difference fails the check. A wrong archive name or damaged gzip
@@ -60,10 +60,10 @@ def built_gran(build_output):
     return Path(paths[0])
 
 
-def archive_stem(executable, build_output):
-    """Return the archive and top-level folder stem for the built gran."""
+def archive_stem(executable, build_output, processor):
+    """Return the archive and folder stem for the built gran and its processor."""
     version = NOTICES["executable_version"](executable, build_output, "gran", "granary-cli")
-    return f"granary-client-{version}-linux-x86_64"
+    return f"granary-client-{version}-linux-{processor}"
 
 
 def expected_entries(contents, epoch, top):
@@ -131,12 +131,16 @@ def notice_problems(program, packages, binary="gran"):
 
 def problems(archive, build_output, epoch):
     """Return a line for each way the archive differs from what its build must give."""
-    packages = NOTICES["linked_packages"](build_output)
-    expected = {name: (PACKAGING.parent / source).read_bytes() for name, (_, source) in FILES.items() if source}
     gran = built_gran(build_output)
-    top = archive_stem(gran, build_output)
+    # Cargo places the program in TARGET/release. Check the linker inputs for
+    # that target and the packed ELF for its processor before accepting the name.
+    target = gran.parent.parent.name
+    packages = NOTICES["linked_packages"](build_output, target)
+    processor = target.split("-", 1)[0]
+    top = archive_stem(gran, build_output, processor)
     if archive.name != f"{top}.tar.gz":
         return [f"archive name must be {top}.tar.gz"]
+    expected = {name: (PACKAGING.parent / source).read_bytes() for name, (_, source) in FILES.items() if source}
     expected["gran"] = gran.read_bytes()
     expected["THIRD-PARTY-NOTICES"] = NOTICES["format_notices"](packages).encode()
     wanted = expected_entries(expected, epoch, top)
@@ -160,7 +164,7 @@ def problems(archive, build_output, epoch):
     found.extend(notice_problems(contents.get("gran", b""), packages))
 
     if "gran" in contents:
-        found.extend(program_problems(contents["gran"]))
+        found.extend(program_problems(contents["gran"], processor))
 
     # Bytes 3 to 7 of a gzip file are its flags, such as a stored name, and its time.
     if packed[3:8] != bytes(5):
