@@ -3,6 +3,8 @@
 
 #![cfg(test)]
 
+mod selector;
+
 use super::*;
 use crate::backend::tests::{ScriptedListStore, page, s3_list_xml};
 use crate::backend::{CreateOutcome, build_create_client, classify_create, create_once};
