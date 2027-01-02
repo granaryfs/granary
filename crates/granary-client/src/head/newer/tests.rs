@@ -139,6 +139,21 @@ async fn a_list_that_fails_after_32_versions_in_a_row_hides_none_of_them() {
 }
 
 #[tokio::test]
+async fn a_list_that_succeeds_ends_the_delay_after_a_failed_one() {
+    let mut mount = Mount::serving(5, 1);
+    mount.store.list_failures.store(1, Ordering::SeqCst);
+    mount.pass(28 * HOUR);
+    assert_eq!(mount.look().await, (Err(planned_failure()), 1, 1));
+    mount.pass(84 * MINUTE);
+    assert_eq!(mount.look().await, (Ok(Found::Nothing), 1, 1));
+
+    for seq in 6..=45 {
+        mount.publish(seq);
+    }
+    assert_eq!(mount.look().await, (Ok(Found::Newer(45)), 32, 1));
+}
+
+#[tokio::test]
 async fn an_empty_list_after_32_versions_in_a_row_is_asked_for_once() {
     for since_start in [MINUTE, 28 * HOUR] {
         let mut mount = Mount::serving(5, 1);
