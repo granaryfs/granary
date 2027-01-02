@@ -392,6 +392,11 @@ fn outcome_rows() -> Vec<(&'static str, Outcome, u16, Option<&'static str>)> {
             CacheControl::NoStore,
         ),
         public_cache_miss_row(
+            "root_missing",
+            Outcome::root_missing(),
+            CacheControl::NoStore,
+        ),
+        public_cache_miss_row(
             "hint_missing",
             Outcome::hint_missing(),
             CacheControl::NoCache,
@@ -600,7 +605,7 @@ fn authority_outcome_rows() -> Vec<(&'static str, Outcome, u16, Option<&'static 
 #[test]
 fn outcome_rows_render_their_status_token_and_metadata() {
     let rows = outcome_rows();
-    assert_eq!(rows.len(), 38, "rendering fixture rows");
+    assert_eq!(rows.len(), 39, "rendering fixture rows");
 
     for (name, outcome, status, expected) in rows {
         let is_refusal = outcome.status().is_refusal();

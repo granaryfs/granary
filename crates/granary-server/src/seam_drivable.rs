@@ -475,7 +475,7 @@ fn a_root_is_put_if_absent_and_becomes_the_head() {
         Some(ErrorToken::NotFound),
         "§8.1: the token is what lets a client map this to Ok(None)"
     );
-    assert_eq!(unpublished.cache_control(), None);
+    assert_eq!(unpublished.cache_control(), Some(CacheControl::NoStore));
 
     let head_seq = drive(
         &store,

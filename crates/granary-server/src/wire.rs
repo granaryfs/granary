@@ -444,8 +444,9 @@ pub enum CacheControl {
     /// A year, and no revalidation inside it. The representation cannot
     /// change: its identity is its hash.
     Immutable,
-    /// A publish can make a cached `max-seq` response stale. Authority responses also use
-    /// `no-store` for submission results, volume status and intent state.
+    /// A publish can make a cached `max-seq` response or a cached missing root stale.
+    /// Authority responses also use `no-store` for submission results, volume status and
+    /// intent state.
     NoStore,
     /// The hint may be reused only after successful revalidation. The
     /// freshness lifetime is zero, deliberately: the `ETag` is what makes
@@ -1257,8 +1258,8 @@ impl Outcome {
     //
     // Generic seam refusals carry no cache directive of their own; one
     // answered on an authority resource takes that resource's refusal
-    // directive through `refused_on`. Max-seq and hint misses carry their
-    // resource directives (§6). Publish and status answer
+    // directive through `refused_on`. Max-seq, hint and root misses carry
+    // a directive of their own, set below. Publish and status answer
     // refusals through `publish_refused` and `status_refused`, which carry
     // `no-store` and admit only the refusals §5.11 and §5.12 define; the
     // one refusal both kinds share by construction, the `405`, takes its
@@ -1281,6 +1282,15 @@ impl Outcome {
         let mut empty = Self::not_found();
         empty.cache_control = Some(CacheControl::NoStore);
         empty
+    }
+
+    /// `404` + `not-found` for a missing root, with `no-store`. A cache may
+    /// keep a `404` without a directive (RFC 9110 §15.5.5), and would then
+    /// hide the version that a later publish puts at this seq.
+    pub(crate) const fn root_missing() -> Self {
+        let mut missing = Self::not_found();
+        missing.cache_control = Some(CacheControl::NoStore);
+        missing
     }
 
     /// `404` + `not-found` for a missing hint, with `no-cache` (§5.8, §6).

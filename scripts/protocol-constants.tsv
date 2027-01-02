@@ -83,6 +83,7 @@ Outcome	publish_pending	no-store
 Outcome	publish_refused	no-store
 Outcome	publish_settled	no-store
 Outcome	root	max-age=31536000, immutable
+Outcome	root_missing	no-store
 Outcome	status_refused	no-store
 Outcome	volume_status	no-store
 

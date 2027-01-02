@@ -88,11 +88,20 @@ fn fixture_refuses_invalid_max_seq_volume() {
 }
 
 #[test]
-fn fixture_empty_max_seq_returns_not_found() {
+fn fixture_empty_max_seq_and_missing_root_are_not_found_and_no_store() {
     let store = Publication::new(InMemory::new());
-    let response = loopback_runtime().block_on(get(&store, "/volume/example/max-seq", &[]));
-    assert_error_response(&response, StatusCode::NOT_FOUND, "not-found");
-    assert_eq!(response.headers().get("cache-control").unwrap(), "no-store");
+    for path in [
+        "/volume/example/max-seq",
+        "/volume/example/root/00000000000000000001",
+    ] {
+        let response = loopback_runtime().block_on(get(&store, path, &[]));
+        assert_error_response(&response, StatusCode::NOT_FOUND, "not-found");
+        assert_eq!(
+            response.headers().get(CACHE_CONTROL),
+            Some(&HeaderValue::from_static("no-store")),
+            "{path}"
+        );
+    }
 }
 
 #[test]
