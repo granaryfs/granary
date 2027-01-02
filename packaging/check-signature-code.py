@@ -95,6 +95,9 @@ STORE_SIGNER = (
     "<aws_lc_rs::rsa::signature::RsaSignatureEncoding as aws_lc_rs::rsa::signature::RsaEncoding>::encoding",
 )
 STORE_CLIENT = (*STORE_SIGNER, PROVIDER)
+# gran calls these two methods of its store with a deadline, so the function is the one that waits for them.
+STORE_TIMEOUT = ("<tokio::time::timeout::Timeout<<granary_store::backend::GranaryStore<object_store::aws::AmazonS3>"
+                 " as granary_core::rootstore::RootStore>::{}> as core::future::future::Future>::poll")
 STORE_MODULES = (
     ("granary_store::backend::", "object_store", STORE_SIGNER),
     ("granary_store::http_client::", "", (PROVIDER,)),
@@ -106,9 +109,8 @@ NARINFO_CHECK = (
 ALLOWED = {
     "gran": (
         *STORE_MODULES,
-        ("gran::publication::direct", "object_store", STORE_SIGNER),
-        ("<granary_client::direct_deadline::DirectStoreDeadline as granary_core::rootstore::RootStore>::max_seq",
-         "object_store", STORE_SIGNER),
+        (STORE_TIMEOUT.format("max_seq"), "object_store", STORE_SIGNER),
+        (STORE_TIMEOUT.format("write_hint"), "object_store", STORE_SIGNER),
         ("granary_client::route::open_publish_route_with_client_credential", "object_store", STORE_CLIENT),
     ),
     "granary-server": (
