@@ -576,6 +576,7 @@ fn fsync_waits_for_inflight_commit() {
                 .unwrap()
                 .extend(plan.iter().map(|p| match p {
                     PublishPlan::Land => PublishPlan::Land,
+                    PublishPlan::AlternateLanded => PublishPlan::AlternateLanded,
                     PublishPlan::Accepted => PublishPlan::Accepted,
                     PublishPlan::Timeout => PublishPlan::Timeout,
                     PublishPlan::DelayedLand => PublishPlan::DelayedLand,

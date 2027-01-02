@@ -221,6 +221,7 @@ async fn unexpected_status_guard() {
         );
     }
 }
+/// Preserves alternate answers after checking the position and sequence.
 #[tokio::test]
 async fn identity_guards() {
     let r = request();
@@ -241,27 +242,40 @@ async fn identity_guards() {
             occupant: GrainId::of(b"occupant"),
             head: None,
         },
-    ] {
-        refused(
-            publish_response(&s, &r, answer_response(answer)).await,
-            "candidate id mismatch",
-        );
-    }
-    for (id, seq, reason) in [
-        (foreign, 5, "stored id mismatch"),
-        (r.candidate.id, 6, "landed root sequence mismatch"),
-    ] {
-        let answer = PublishAnswer::Landed {
+        PublishAnswer::Landed {
             receipt: Receipt {
                 position: position(),
-                root_seq: seq,
-                stored_id: id,
+                root_seq: 5,
+                stored_id: foreign,
             },
             head: None,
-        };
-        refused(
+        },
+    ] {
+        assert!(matches!(
+            check_answer(&r, answer),
+            Err(AnswerDisagreement::AlternateCandidate(_))
+        ));
+        assert_eq!(
             publish_response(&s, &r, answer_response(answer)).await,
-            reason,
+            Err(AuthorityError::AlternateCandidate(Box::new(answer))),
+        );
+    }
+    for stored_id in [r.candidate.id, foreign] {
+        refused(
+            publish_response(
+                &s,
+                &r,
+                answer_response(PublishAnswer::Landed {
+                    receipt: Receipt {
+                        position: position(),
+                        root_seq: 6,
+                        stored_id,
+                    },
+                    head: None,
+                }),
+            )
+            .await,
+            "landed root sequence mismatch",
         );
     }
 }

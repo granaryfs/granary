@@ -106,18 +106,13 @@ pub struct NoWriteProof {
     attempts: u64,
 }
 impl NoWriteProof {
-    /// Derive from a retained submission whose saved answers prove no write.
+    /// Derive from a retained submission whose classified answers prove no write.
     /// The caller supplies a freshly loaded generation and the journal attempt
     /// count under the commit lock. Replacement requires that count unchanged.
     #[must_use]
     pub fn from_submission(record: &Submission, attempts: u64) -> Option<Self> {
         granary_core::retained_submission::validate(record).ok()?;
-        (!record.is_complete()
-            && record
-                .candidates
-                .iter()
-                .all(|candidate| candidate.evidence.never_decided()))
-        .then(|| Self {
+        (!record.is_complete() && !super::publication_uncertain(record)).then(|| Self {
             publication: record.publication_id,
             candidate: granary_core::hash::GrainId::of(&record.frozen.initial_root),
             attempts,
@@ -437,7 +432,7 @@ impl PublicationJournal for PublicationStore<'_> {
     }
 }
 
-/// Authorizes a new read cycle after an interrupted/failed probe or loaded rebase.
+/// Authorizes a new read cycle after an interrupted or retained unresolved probe, or loaded rebase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecoveryIntent {
     Continue,
@@ -453,6 +448,7 @@ pub struct PublicationHandle {
 /// Retained result of an invocation. No variant except Landed releases content.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PublicationOutcome {
+    /// Identifies the version that landed, using the stored envelope and ID for a store-proven landing.
     Landed(Completion),
     Pending,
     Refused,
@@ -469,8 +465,11 @@ pub struct PublicationResult {
     pub restart_record: Option<granary_core::retained_submission::Submission>,
     pub handle: PublicationHandle,
     pub outcome: PublicationOutcome,
+    /// Numbered root bytes authenticated by this invocation's chain walk.
+    /// A completion found by the chain walk already carries this envelope and its ID.
+    pub stored_root: Option<Vec<u8>>,
     pub response: Option<PublishResponse>,
-    /// Whether any surviving candidate can still have an unresolved decision.
+    /// Whether a candidate may still land or a saved answer still needs classification.
     /// A proven-lost candidate is released and contributes no uncertainty.
     pub uncertain: bool,
     pub diagnostic: Option<String>,
@@ -533,6 +532,7 @@ impl PublicationResult {
             restart_record: None,
             handle,
             outcome,
+            stored_root: None,
             response,
             uncertain,
             diagnostic,
@@ -560,6 +560,12 @@ pub enum RecoveryError {
     /// ancestry, a missing or mismatched sheaf. The rule is a fixed phrase.
     /// Distinct from [`Self::Invalid`], which is a failure of local state.
     RemoteIntegrity(&'static str),
+    /// An authenticated chain contradicts the completed content or receipt at this sequence.
+    LandingConflict(u64),
+    /// A completion read found a root without a trusted signature at this sequence and ID.
+    UntrustedHead(u64, GrainId, granary_store::crypto::MissingRootSigner),
+    /// The newest root needs a trusted signature before recovery can continue.
+    MissingHeadSigner(granary_store::crypto::MissingRootSigner),
     Remote(RootStoreError),
 }
 
@@ -582,6 +588,16 @@ impl std::fmt::Display for RecoveryError {
             }
             Self::ParentChanged(None) => f.write_str("the volume has no version any more"),
             Self::Remote(e) => write!(f, "remote: {e}"),
+            Self::LandingConflict(_) => f.write_str("stored landing mismatch"),
+            Self::UntrustedHead(seq, _, missing) => {
+                write!(f, "version {seq} could not be verified because {missing}")
+            }
+            Self::MissingHeadSigner(missing) => {
+                write!(
+                    f,
+                    "the newest version could not be verified because {missing}"
+                )
+            }
         }
     }
 }
@@ -598,6 +614,9 @@ impl std::error::Error for RecoveryError {
             | Self::Invalid(_)
             | Self::Refused(_)
             | Self::ParentChanged(_)
+            | Self::LandingConflict(_)
+            | Self::UntrustedHead(..)
+            | Self::MissingHeadSigner(_)
             | Self::RemoteIntegrity(_) => None,
         }
     }

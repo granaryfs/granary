@@ -68,6 +68,18 @@ pub struct RegisterRequest {
     pub root_id: GrainId,
 }
 
+impl From<&super::Registration<'_>> for RegisterRequest {
+    fn from(request: &super::Registration<'_>) -> Self {
+        Self {
+            writer: request.writer,
+            epoch: request.epoch,
+            instance: request.instance,
+            generation: request.generation,
+            root_id: request.root_id(),
+        }
+    }
+}
+
 /// The identity of a release the client sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReleaseRequest {

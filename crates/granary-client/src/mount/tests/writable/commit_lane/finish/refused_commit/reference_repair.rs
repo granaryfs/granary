@@ -1028,12 +1028,7 @@ fn replacement_with_history(phase: &'static str, foreign: bool) {
                 .insert(original.seq, vec![0; oversized]);
             assert!(restart_or_recover(&stopped, true, &crate::FaultControl::default()).is_err());
             let failed = retained(&stopped);
-            assert!(matches!(
-                failed.phase,
-                retained_submission::Phase::Unresolved(probe)
-                    if probe.seq == original.seq
-                        && probe.reason == retained_submission::ProbeReason::Malformed
-            ));
+            assert_eq!(failed.phase, saved.phase);
             assert_eq!(failed.candidates, saved.candidates);
             assert_eq!(failed.last_response, saved.last_response);
             assert_eq!(publications(&stopped), sent);

@@ -42,7 +42,9 @@ mod journal;
 pub(crate) use journal::{DirtyWitness, WitnessTree};
 mod landing;
 pub use journal::RecoveryJournal;
-pub(crate) use landing::finish_landing_matches;
+pub(crate) use landing::completion_matches_landing;
+#[cfg(test)]
+pub(crate) use landing::take_finish_substitute;
 #[cfg(test)]
 pub(crate) use landing::{LandingHooks, landing_hooks_for_test};
 mod preparation;
@@ -51,7 +53,7 @@ mod probe;
 pub(crate) use probe::candidate_seqs;
 pub(crate) use probe::probe_archive;
 pub use probe::{NeverLandedProof, ProbeOutcome, probe_submission};
-pub(crate) use probe::{refetch_landing, same_landing};
+pub use probe::{refetch_landing, verify_landing_at_head};
 mod refusal_reports;
 pub use refusal_reports::RefusalReportDeliveryLock;
 mod residual;
@@ -92,6 +94,9 @@ pub(crate) use coordinator::{reference_repair_pending, saved_reference_refusal};
 use granary_core::hash::GrainId;
 use granary_core::retained_submission::{Completion, Phase, Probe, ProbeReason, Role, Submission};
 
+/// Diagnostic for a numbered root that the recovery chain requires.
+pub(crate) const MISSING_PROBE_ROOT: &str = "probe chain root missing";
+
 pub(crate) fn retire(record: &mut Submission, epoch: [u8; 16]) {
     record
         .candidates
@@ -119,14 +124,19 @@ pub(crate) fn waiting_result(record: &Submission) -> PublicationResult {
     coordinator::result(record, PublicationOutcome::Pending, None, None)
 }
 
-/// Whether the retained evidence still allows a decision without a known landing.
-pub(crate) fn publication_uncertain(record: &Submission) -> bool {
-    !record.is_complete() && probe::possibly_written_candidates(record).next().is_some()
+/// Whether retained work may still land or awaits classification of a saved answer.
+#[must_use]
+pub fn publication_uncertain(record: &Submission) -> bool {
+    !record.is_complete()
+        && (deferred_answer_pending(record)
+            || probe::possibly_written_candidates(record).next().is_some())
 }
 
 /// Whether the record is landed or refused, so that a drive sends nothing more.
 pub(crate) fn sends_nothing(record: &Submission) -> bool {
-    record.is_complete() || coordinator::saved_admission_refusal(record).is_some()
+    record.is_complete()
+        || coordinator::saved_admission_refusal(record).is_some()
+        || coordinator::saved_alternate_candidate(record).is_some()
 }
 
 pub(crate) fn deferred_answer_pending(record: &Submission) -> bool {
@@ -156,14 +166,14 @@ fn deferred_probe(record: &Submission) -> Option<Probe> {
 /// Installs a proved winner or prunes history without losing a repair's saved refusal.
 fn compare(
     record: &mut Submission,
-    winner: Option<&granary_core::retained_submission::Candidate>,
+    winner: Option<&probe::VerifiedLanding>,
     occupants: impl IntoIterator<Item = (u64, GrainId)>,
 ) {
     if let Some(winner) = winner {
         record.phase = Phase::Complete(Completion {
-            seq: winner.seq,
-            id: winner.id,
-            root: winner.root.clone(),
+            seq: winner.candidate.seq,
+            id: winner.stored_id,
+            root: winner.stored_root.clone(),
             receipt: None,
         });
         record.current = None;

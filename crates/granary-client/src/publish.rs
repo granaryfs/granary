@@ -820,8 +820,14 @@ pub async fn read_head_version<R: RootStore>(
     }))
 }
 
-/// The bytes and content of the newest root, checked by `check_head`.
-async fn read_head_root<R: RootStore>(
+/// Reads the newest root's exact bytes and verified document, or `None` for an empty volume.
+///
+/// # Errors
+/// As for [`read_head_version`].
+///
+/// # Cancellation safety
+/// Dropping abandons only reads.
+pub async fn read_head_root<R: RootStore>(
     remote: &R,
     volume: &VolumeName,
     trusted: &TrustedKeys,

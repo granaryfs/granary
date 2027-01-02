@@ -195,7 +195,8 @@ async fn run(
     protected: &[FileIdentity],
     retained: Option<Submission>,
 ) -> InvocationReport {
-    let start = async { Ok(stored_head(args, peer).await) };
+    let trust = args.configuration.publishers.build(*signer.public_key());
+    let start = read_head_verified(&peer.remote, &args.volume, trust);
     run_from(args, peer, store, signer, protected, retained, start).await
 }
 /// The newest stored version, without a check of its signature.
@@ -257,7 +258,7 @@ async fn run_direct(
         protected,
         &mut CacheOnDrop(None),
         &mut report,
-        start,
+        head_version_only(start),
     )
     .await;
     report
@@ -317,6 +318,65 @@ fn persist(store: &mut Store, r: &Submission) {
         .unwrap()
         .begin(r)
         .unwrap();
+}
+
+#[test]
+fn deferred_stale_answer_stays_uncertain_in_cli_selection() {
+    let (_dir, mut args, mut store, key, _) = setup();
+    let mut saved = record(
+        &args,
+        &key,
+        Some(Phase::Unresolved(Probe {
+            cycle: 1,
+            seq: 1,
+            reason: ProbeReason::ContentUnavailable,
+        })),
+    );
+    saved.candidates[0].evidence.answer(1, true, false).unwrap();
+    saved.last_response = Some(granary_core::retained_submission::LastResponse {
+        candidate: 1,
+        attempt: 1,
+        status: 409,
+        token: b"stale-base".to_vec(),
+        answer: authority_answer::encode(PublishAnswer::StaleBase(authority_answer::Head::new(
+            Some((1, GrainId::of(b"stored envelope"))),
+        )))
+        .unwrap(),
+    });
+    persist(&mut store, &saved);
+    let mut selected = InvocationReport::new(Some(saved.volume.clone()));
+    note_selected_publication(&args, Some(&saved), &mut selected);
+    args.mode = PublishMode::LegacyServer;
+    let mut route = InvocationReport::new(Some(saved.volume.clone()));
+    assert!(
+        select(
+            &args,
+            &mut store,
+            process_credentials().euid,
+            Some(&saved.scope),
+            &mut route
+        )
+        .is_err()
+    );
+    assert_eq!(route.outcome, Outcome::Refused);
+    args.mode = PublishMode::Auto;
+    args.selection = Selection::New;
+    let mut new = InvocationReport::new(Some(saved.volume.clone()));
+    assert!(
+        select(
+            &args,
+            &mut store,
+            process_credentials().euid,
+            Some(&saved.scope),
+            &mut new
+        )
+        .is_err()
+    );
+    assert_eq!(new.outcome, Outcome::Refused);
+    assert_eq!(
+        (selected.uncertain, route.uncertain, new.uncertain),
+        (true, true, true)
+    );
 }
 
 thread_local! {
@@ -1338,26 +1398,39 @@ async fn explicit_trust_reaches_coordinator_and_refuses_every_seam() {
     persist(&mut store, &r);
     a.source = "-".into();
     let peer = Peer::new(vec![]);
+    let winner = r.candidates[0].id;
+    peer.remote
+        .put_root(a.volume.as_str(), 1, r.candidates[0].root.clone())
+        .await
+        .unwrap();
     let refused = run(&a, &peer, &mut store, &key, &protected, Some(r.clone())).await;
     assert_eq!(refused.outcome, Outcome::Refused);
     assert_eq!(
         refused.diagnostic.as_deref(),
-        Some("the saved publication was signed by a key that is not trusted now")
+        Some(format!(
+            "publisher key ID {} is needed to verify version 1, so ask the volume administrator for the matching verified public key",
+            hex(&old.key_id())
+        ).as_str())
     );
+    assert_eq!(refused.retention, Retention::Live);
     assert!(refused.completion.is_none());
-    assert!(refused.next_action.is_none() && refused.next_step.is_none());
+    assert!(refused.next_action.is_none());
+    shell_command_args(
+        refused.next_step.unwrap().lines().last().unwrap().trim(),
+        "newest",
+    );
     for key in [&key, &old] {
         a.configuration
             .publishers
             .push(&format!("ed25519:{}", hex(key.public_key())))
             .unwrap();
     }
-    let winner = r.candidates[0].id;
     let report = run(&a, &peer, &mut store, &key, &protected, Some(r)).await;
     assert_eq!(report.outcome, Outcome::Landed);
     assert_eq!(report.completion.unwrap().id, winner);
     assert_eq!(report.hint.result, "not-attempted");
     assert!(peer.hints.lock().unwrap().is_empty());
+    assert_eq!(peer.root_reads.load(Ordering::SeqCst), 2);
     assert_eq!(peer.posts.load(Ordering::SeqCst), 0);
     let (_dir, mut a, mut store, key, protected) = setup();
     a.configuration
@@ -1496,6 +1569,10 @@ async fn completion_winner_drives_cache_anchor_and_redisplay_without_writing_hin
     initial_cache.raise_anchor(&a.volume, Some(2), HintUpdate::Unchanged);
     initial_cache.close().unwrap();
     let peer = Peer::new(vec![]);
+    peer.remote
+        .put_root(a.volume.as_str(), 4, winner.clone())
+        .await
+        .unwrap();
     for _ in 0..2 {
         let selected = select(
             &a,
@@ -1546,6 +1623,10 @@ async fn excluded_old_winner_skips_cache_and_hint_and_keeps_higher_floor() {
     cache.raise_anchor(&a.volume, Some(99), HintUpdate::Unchanged);
     cache.close().unwrap();
     let peer = Peer::new(vec![]);
+    peer.remote
+        .put_root(a.volume.as_str(), 1, r.candidates[0].root.clone())
+        .await
+        .unwrap();
     let report = run(&a, &peer, &mut store, &key, &protected, Some(r)).await;
     assert_eq!(report.outcome, Outcome::Landed);
     assert_eq!(report.cache.result, "skipped");
@@ -2375,12 +2456,13 @@ async fn a_retry_before_saving_publishes_the_updated_source() {
     let unserved = StatusResponse::Refused(StatusRefusal::UnknownVolume);
     *peer.status.lock().unwrap() = vec![observed(), unserved, observed()].into();
     let start = async {
-        let newest = stored_head(&call, &peer).await;
+        let trust = call.configuration.publishers.build(*key.public_key());
+        let newest = read_head_verified(&peer.remote, &call.volume, trust).await;
         let theirs = run(&rival, &peer, &mut rival_store, &key, &protected, None);
         let landed = Box::pin(theirs).await;
         assert_eq!(landed.outcome, Outcome::Landed, "{:?}", landed.diagnostic);
         assert_eq!(landed.completion.unwrap().seq, 2);
-        Ok(newest)
+        newest
     };
     let refused = run_from(&call, &peer, &mut store, &key, &protected, None, start).await;
     assert_eq!(
@@ -2647,7 +2729,10 @@ async fn cache_admission_failure_is_advisory_and_hint_still_repairs() {
         assert_eq!(report.outcome, Outcome::Landed);
         assert_eq!(report.completion.as_ref().unwrap().id, winner);
         assert_eq!(report.cache.result, "failed");
-        assert_eq!(report.cache.reason, Some("root or anchor admission failed"));
+        assert_eq!(
+            report.cache.reason.as_deref(),
+            Some("root or anchor admission failed")
+        );
         assert_eq!(report.hint.result, hint);
         assert!(
             report

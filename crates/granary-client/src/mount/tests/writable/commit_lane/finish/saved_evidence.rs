@@ -9,6 +9,109 @@ mod replay;
 mod spill;
 mod unchanged;
 
+/// A start with only the mount key retains a reply that explicit recovery can classify.
+#[test]
+fn writable_restart_keeps_the_reply_until_the_cosigner_key_is_restored() {
+    use granary_core::{
+        authlog::Epoch,
+        authority_answer::{self, Position, PublishAnswer},
+    };
+    use granary_store::testkit::{cosigner, sign_root};
+    use retained_submission::{LastResponse, Phase, Probe, ProbeReason};
+
+    let mut fixture = fixture_with(crate::SyncProfile::DurablePrepared);
+    create(fixture.ready.backend_for_test(), "a", DIRTY);
+    fixture.state.lock().unwrap().publish_timeouts = 1;
+    fixture
+        .faults
+        .arm("sync.commit", "before_submit", 2, crate::FaultAction::Fail);
+    let lane = fixture.construct(70).unwrap();
+    assert!(
+        fixture
+            .drive(&lane, 80)
+            .is_err_and(|error| error.to_string().contains("SyncInjectedFault"))
+    );
+    let stopped = stop(fixture);
+    let mut saved = retained(&stopped);
+    let candidate = &mut saved.candidates[0];
+    assert_eq!(candidate.evidence.started, 1);
+    let other = cosigner();
+    let stored = sign_root(
+        granary_core::root::decode_root(&candidate.root).unwrap(),
+        &other,
+    );
+    candidate.evidence.answer(1, false, true).unwrap();
+    let (seq, id) = (candidate.seq, GrainId::of(&stored));
+    let answer = PublishAnswer::Lost {
+        position: Position {
+            epoch: Epoch::from_bytes(candidate.request.epoch),
+            entry_seq: 77,
+        },
+        candidate_id: candidate.id,
+        occupant: id,
+        head: None,
+    };
+    let (status, token) = crate::authority_transport::answer_tuple(answer);
+    saved.last_response = Some(LastResponse {
+        candidate: candidate.number,
+        attempt: candidate.evidence.started,
+        status,
+        token: token.unwrap_or_default().as_bytes().to_vec(),
+        answer: authority_answer::encode(answer).unwrap(),
+    });
+    saved.phase = Phase::Unresolved(Probe {
+        cycle: saved.generation,
+        seq,
+        reason: ProbeReason::ContentUnavailable,
+    });
+    std::fs::write(
+        residual::submission_path(&stopped),
+        retained_submission::encode(&saved).unwrap(),
+    )
+    .unwrap();
+    runtime()
+        .block_on(remote_handle(&stopped.tree.mem).put_root(saved.volume.as_str(), seq, stored))
+        .unwrap();
+    stopped.state.lock().unwrap().head_seq = seq;
+
+    let sends = publications(&stopped);
+    let refusal = restart_paused(&stopped, &Events::default()).err().unwrap();
+    assert_eq!(refusal.name(), "UnknownSigner");
+    let writer = stopped.state.lock().unwrap().row.unwrap().writer;
+    let refusal = recover_with_faults(&stopped, writer, None, 80, crate::FaultControl::default())
+        .unwrap_err();
+    assert!(
+        refusal
+            .to_string()
+            .contains(&granary_core::encoding::hex(&other.key_id())),
+        "{refusal}"
+    );
+    let deferred = retained(&stopped);
+    assert_eq!(deferred.last_response, saved.last_response);
+    assert_eq!(deferred.candidates, saved.candidates);
+    assert!(crate::recovery::deferred_answer_pending(&deferred));
+    assert_eq!(publications(&stopped), sends);
+
+    let keys = granary_store::crypto::TrustedKeys::new([
+        *stopped.tree.key.public_key(),
+        *other.public_key(),
+    ])
+    .unwrap();
+    recover_with_keys(
+        &stopped,
+        writer,
+        None,
+        81,
+        crate::FaultControl::default(),
+        &stopped.tree.seed,
+        &keys,
+    )
+    .unwrap();
+    assert!(retained(&stopped).is_complete());
+    assert_eq!(root_at(&stopped, &runtime(), seq), Some(id));
+    assert_eq!(publications(&stopped), sends);
+}
+
 /// Syncs one file through the same prepared registration path as fsync.
 fn sync_file(fixture: &EngineMount, object: u64) -> Result<(), crate::CoordinationError> {
     fixture.runtime.block_on(async {

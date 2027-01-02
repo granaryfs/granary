@@ -150,6 +150,353 @@ async fn publish_response_metadata_agrees() {
     check(&fx.send(publish(1, vec![])).await, 503, Some("stopped"));
 }
 
+/// A restart from a committed Decision without a reply keeps the first
+/// publication answer across re-signing while registration stays byte-bound.
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the durable cut, both client reply checks and the unchanged snapshot share one authority restart"
+)]
+async fn alternate_replays_after_a_decision_cut_keep_the_first_ids() {
+    use crate::authority::IntentOperation;
+    use granary_core::intent;
+
+    let (mut fx, driver) = Fx::new(true, &[], &[]).await;
+    let mut running = spawn_driver(driver);
+    let crate::authority::Initialised::Created { epoch } =
+        fx.handle.initialise(&a()).await.unwrap()
+    else {
+        panic!("new fixture log")
+    };
+    fx.service.maintain_intents().await.unwrap();
+    let grant = fx
+        .handle
+        .intent(
+            &a(),
+            PRINCIPAL,
+            IntentOperation::Ownership,
+            intent::encode_ownership(intent::Ownership {
+                writer: [1; 16],
+                instance: [2; 16],
+                mode: intent::OwnershipMode::Acquire { observed_cursor: 0 },
+            })
+            .unwrap(),
+        )
+        .await;
+    let owner = intent::decode_grant(grant.body()).unwrap().receipt;
+    let primary = publisher();
+    let secondary = granary_store::testkit::cosigner();
+    let first = signed_root(&a(), 1, None, 1, &[&primary, &secondary]);
+    let alternate = granary_store::testkit::resign_cosigned_root(&first);
+    let register = |bytes: &[u8]| {
+        intent::encode_register(&owner.writer, owner.epoch, &owner.instance, 1, bytes).unwrap()
+    };
+    let registered = fx
+        .handle
+        .intent(&a(), PRINCIPAL, IntentOperation::Register, register(&first))
+        .await;
+    assert_eq!(registered.status().as_u16(), 200);
+    let path = fx.state_dir.join("vol-a.intent");
+    let snapshot = std::fs::read(&path).unwrap();
+    assert_eq!(fx.handle.stop().await, RunEnd::Stopped);
+    assert_eq!(running.join_next().await.unwrap().unwrap(), RunEnd::Stopped);
+
+    let decision = decision_for(&first);
+    fx.log
+        .append(&encode_append(&Envelope::new(a(), epoch), &decision).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(fx.records().await, vec![decision.clone()]);
+    let keys = TrustedKeys::new([*primary.public_key(), *secondary.public_key()]).unwrap();
+    let Log::File(log, _) = &fx.log else {
+        panic!("expected the durable log")
+    };
+    let config = VolumeConfig::new(a(), keys).with_intents(log.intent_store());
+    let (handle, driver) = start(fx.parts(), boot(2), vec![config]).await.unwrap();
+    fx.service = fx.service_with_budget(handle.clone(), crate::adapter::WRITE_BODY_BUDGET_BYTES);
+    fx.handle = handle;
+    let pending_put = fx.store.root_put_gate.lock().await;
+    let mut running = spawn_driver(driver);
+
+    let retained_candidate =
+        granary_client::OwnedCandidate::new(a().as_str(), alternate.clone().into()).unwrap();
+    let request = granary_client::PublishRequest::new(
+        a().as_str(),
+        epoch,
+        &[1],
+        retained_candidate.clone(),
+        vec![retained_candidate],
+    )
+    .unwrap();
+    let mut post = publish(1, alternate.clone());
+    post.headers_mut().insert(
+        "granary-epoch",
+        granary_core::encoding::hex(&epoch.to_bytes())
+            .parse()
+            .unwrap(),
+    );
+    let response = fx.send(post).await;
+    check(&response, 202, None);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let reply = codec::decode(&bytes).unwrap();
+    assert_eq!(
+        reply,
+        PublishAnswer::Open {
+            position: granary_core::authority_answer::Position {
+                epoch,
+                entry_seq: 1
+            },
+            candidate_id: GrainId::of(&first),
+        }
+    );
+    assert!(matches!(
+        granary_client::validate_publish_answer(&request, 202, None, &bytes),
+        Err(granary_client::AuthorityError::AlternateCandidate(answer)) if *answer == reply
+    ));
+    assert_eq!(
+        fx.records()
+            .await
+            .iter()
+            .filter(|record| matches!(record.body(), RecordBody::Decision { .. }))
+            .count(),
+        1
+    );
+    drop(pending_put);
+
+    let retried = fx
+        .handle
+        .intent(
+            &a(),
+            PRINCIPAL,
+            IntentOperation::Register,
+            register(&alternate),
+        )
+        .await;
+    assert_eq!(retried.status().as_u16(), 409);
+    assert_eq!(retried.error(), Some(crate::ErrorToken::IntentBound));
+    assert_eq!(retried.body(), registered.body());
+    assert_eq!(std::fs::read(path).unwrap(), snapshot);
+    assert_eq!(fx.handle.stop().await, RunEnd::Stopped);
+    assert_eq!(running.join_next().await.unwrap().unwrap(), RunEnd::Stopped);
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the concurrent replies, winning root and single decision are checked on the same authority"
+)]
+async fn concurrent_publishers_keep_the_first_decision_and_envelope() {
+    use crate::authority::join::{JoinAll, Joined};
+
+    for equivalent in [true, false] {
+        let volume = a();
+        let (mut fx, driver) = Fx::new(false, std::slice::from_ref(&volume), &[]).await;
+        drop(driver);
+        let primary = publisher();
+        let secondary = granary_store::testkit::cosigner();
+        let keys = TrustedKeys::new([*primary.public_key(), *secondary.public_key()]).unwrap();
+        let (handle, driver) = start(
+            fx.parts(),
+            boot(2),
+            vec![VolumeConfig::new(volume.clone(), keys)],
+        )
+        .await
+        .unwrap();
+        fx.service =
+            fx.service_with_budget(handle.clone(), crate::adapter::WRITE_BODY_BUDGET_BYTES);
+        fx.handle = handle;
+        let mut running = spawn_driver(driver);
+        let first = signed_root(&volume, 1, None, 1, &[&primary, &secondary]);
+        let second = if equivalent {
+            granary_store::testkit::resign_cosigned_root(&first)
+        } else {
+            let mut doc = root::decode_root(&first).unwrap();
+            doc.timestamp.secs += 1;
+            doc.sigs.clear();
+            add_root_signatures(&mut doc, &[&primary, &secondary]);
+            root::encode_root(&doc).unwrap()
+        };
+        assert_ne!(GrainId::of(&first), GrainId::of(&second));
+
+        // Both clients use the same principal and operation on distinct connections.
+        let rotated = ClientSpkiDigest::from_bytes([77; 32]);
+        crate::enrollment::attach(&fx.dir.join("enrollment"), OPTIONS, PRINCIPAL, rotated).unwrap();
+        let mut post = publish(1, second.clone());
+        post.extensions_mut()
+            .insert(ConnectionIdentity::Verified(rotated));
+        let hold = fx.store.root_put_gate.lock().await;
+        let (mut left, mut right) = (None, None);
+        let requests: [Joined<'_>; 2] = [
+            Box::pin(async { left = Some(fx.send(publish(1, first.clone())).await) }),
+            Box::pin(async { right = Some(fx.send(post).await) }),
+        ];
+        JoinAll::new(requests).await;
+        let (left, right) = (left.unwrap(), right.unwrap());
+
+        let decisions: Vec<_> = fx
+            .records()
+            .await
+            .into_iter()
+            .filter(|r| matches!(r.body(), RecordBody::Decision { .. }))
+            .collect();
+        let [decision] = decisions.as_slice() else {
+            panic!("expected exactly one decision: {decisions:?}");
+        };
+        let winner_id = decision.body().identity().candidate_id();
+        let (winner, replay, winner_bytes, retry_bytes) = if winner_id == GrainId::of(&first) {
+            (left, right, first, second)
+        } else {
+            (right, left, second, first)
+        };
+        assert_eq!(winner_id, GrainId::of(&winner_bytes));
+        assert!(
+            matches!(binary(winner, 202, None, 3).await, PublishAnswer::Accepted { candidate_id, .. } if candidate_id == winner_id)
+        );
+        if equivalent {
+            check(&replay, 202, None);
+            let bytes = replay.into_body().collect().await.unwrap().to_bytes();
+            let answer = codec::decode(&bytes).unwrap();
+            assert!(
+                matches!(answer, PublishAnswer::Open { candidate_id, .. } if candidate_id == winner_id)
+            );
+            let candidate =
+                granary_client::OwnedCandidate::new(volume.as_str(), retry_bytes.into()).unwrap();
+            let request = granary_client::PublishRequest::new(
+                volume.as_str(),
+                Epoch::from_bytes([WORLD_EPOCH; 16]),
+                &[1],
+                candidate.clone(),
+                vec![candidate],
+            )
+            .unwrap();
+            assert!(
+                matches!(granary_client::validate_publish_answer(&request, 202, None, &bytes), Err(granary_client::AuthorityError::AlternateCandidate(named)) if *named == answer)
+            );
+        } else {
+            assert!(
+                matches!(binary(replay, 409, Some("operation-bound"), 6).await, PublishAnswer::OperationBound(codec::Bound::Open { candidate_id, .. }) if candidate_id == winner_id)
+            );
+        }
+        drop(hold);
+        let stored = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(root) = fx.store.get_root(volume.as_str(), 1).await.unwrap() {
+                    break root;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(stored, winner_bytes);
+        assert_eq!(fx.handle.stop().await, RunEnd::Stopped);
+        assert_eq!(running.join_next().await.unwrap().unwrap(), RunEnd::Stopped);
+        assert_eq!(
+            fx.records()
+                .await
+                .iter()
+                .filter(|r| matches!(r.body(), RecordBody::Decision { .. }))
+                .count(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+/// Concurrent registrations share a successful receipt only for the same envelope.
+async fn concurrent_registrations_replay_the_same_receipt() {
+    use granary_core::intent;
+
+    let volume = a();
+    let (mut fx, driver) = Fx::new(true, &[], &[]).await;
+    drop(driver);
+    let primary = publisher();
+    let secondary = granary_store::testkit::cosigner();
+    let keys = TrustedKeys::new([*primary.public_key(), *secondary.public_key()]).unwrap();
+    let Log::File(log, _) = &fx.log else {
+        panic!("registration requires a durable intent store")
+    };
+    let config = VolumeConfig::new(volume.clone(), keys).with_intents(log.intent_store());
+    let (handle, driver) = start(fx.parts(), boot(2), vec![config]).await.unwrap();
+    fx.service = fx.service_with_budget(handle.clone(), crate::adapter::WRITE_BODY_BUDGET_BYTES);
+    fx.handle = handle;
+    let mut running = spawn_driver(driver);
+    fx.handle.initialise(&volume).await.unwrap();
+    fx.service.maintain_intents().await.unwrap();
+    let grant = fx
+        .handle
+        .intent(
+            &volume,
+            PRINCIPAL,
+            IntentOperation::Ownership,
+            intent::encode_ownership(intent::Ownership {
+                writer: [1; 16],
+                instance: [2; 16],
+                mode: intent::OwnershipMode::Acquire { observed_cursor: 0 },
+            })
+            .unwrap(),
+        )
+        .await;
+    let owner = intent::decode_grant(grant.body()).unwrap().receipt;
+    let first = signed_root(&volume, 1, None, 1, &[&primary, &secondary]);
+    let register = |generation, bytes: &[u8]| {
+        (
+            PRINCIPAL,
+            IntentOperation::Register,
+            intent::encode_register(
+                &owner.writer,
+                owner.epoch,
+                &owner.instance,
+                generation,
+                bytes,
+            )
+            .unwrap(),
+        )
+    };
+    let (first_reply, second_reply) = super::intents::concurrent(
+        &fx.handle,
+        &volume,
+        register(1, &first),
+        register(1, &first),
+    )
+    .await;
+    assert_eq!(first_reply.status().as_u16(), 200);
+    assert_eq!(second_reply.status().as_u16(), 200);
+    assert_eq!(first_reply.body(), second_reply.body());
+    let receipt = intent::decode_receipt(first_reply.body()).unwrap();
+    assert!(
+        matches!(receipt.state, intent::ReceiptState::Live { prepared_root_id } if prepared_root_id == GrainId::of(&first))
+    );
+    let different = signed_root(&volume, 1, None, 2, &[&secondary, &primary]);
+    let (left, right) = super::intents::concurrent(
+        &fx.handle,
+        &volume,
+        register(2, &first),
+        register(2, &different),
+    )
+    .await;
+    let (winner, refused, stored) = if left.status().as_u16() == 200 {
+        (left, right, &first)
+    } else {
+        (right, left, &different)
+    };
+    assert_eq!(winner.status().as_u16(), 200);
+    assert_eq!(
+        (refused.status().as_u16(), refused.error()),
+        (409, Some(crate::ErrorToken::IntentBound))
+    );
+    assert_eq!(refused.body(), winner.body());
+    let receipt = intent::decode_receipt(winner.body()).unwrap();
+    assert_eq!(
+        receipt.state,
+        intent::ReceiptState::Live {
+            prepared_root_id: GrainId::of(stored)
+        }
+    );
+    assert_eq!(fx.handle.stop().await, RunEnd::Stopped);
+    assert_eq!(running.join_next().await.unwrap().unwrap(), RunEnd::Stopped);
+}
+
 #[tokio::test]
 async fn publish_fields_are_strict_and_bounded() {
     let (fx, driver) = Fx::new(false, &[], &[]).await;

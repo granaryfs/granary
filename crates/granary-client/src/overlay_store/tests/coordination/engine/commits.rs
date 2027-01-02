@@ -4,6 +4,7 @@
 #![cfg(test)]
 
 use super::*;
+use crate::recovery::tests::cosigner as commit_cosigner;
 use crate::{
     AuthorityError, AuthorityTransport, IntentCompletion, PublicationOutcome, PublishRequest,
     PublishResponse, RecoveryDelay, RecoveryIntent, StatusResponse, validate_publish_answer,
@@ -39,6 +40,10 @@ mod tree_minimum;
 pub(super) enum PublishPlan {
     Land,
     LandVariant,
+    /// Re-signs the co-signed candidate and loses the reply.
+    LandWithoutReply,
+    /// Stores the reversed envelope and returns a receipt naming the sent candidate.
+    LandReorderedWithReceipt,
     LandAfterDelay(Duration),
     /// Land once the test releases the hold; until then the send is one
     /// unresolved attempt, dropped unanswered if its caller stops waiting.
@@ -68,6 +73,8 @@ pub(super) enum PublishPlan {
     StaleParentUnavailable,
     StaleCurrent,
     EpochMismatch(Epoch),
+    LandedReceipt(authority_answer::Receipt),
+    BoundLandedReceipt(authority_answer::Receipt),
 }
 
 /// An answer that proves no write and always uses up an attempt.
@@ -113,6 +120,19 @@ impl AuthorityTransport for Remote {
             entry_seq: 1,
         };
         let (status, token, answer) = match action {
+            PublishPlan::LandedReceipt(receipt) => (
+                200,
+                None,
+                PublishAnswer::Landed {
+                    receipt,
+                    head: None,
+                },
+            ),
+            PublishPlan::BoundLandedReceipt(receipt) => (
+                409,
+                Some("operation-bound"),
+                PublishAnswer::OperationBound(authority_answer::Bound::Landed(receipt)),
+            ),
             PublishPlan::EpochMismatch(epoch) => (
                 409,
                 Some("epoch-mismatch"),
@@ -129,21 +149,28 @@ impl AuthorityTransport for Remote {
             }
             PublishPlan::Land
             | PublishPlan::LandVariant
+            | PublishPlan::LandWithoutReply
+            | PublishPlan::LandReorderedWithReceipt
             | PublishPlan::LandAfterDelay(_)
             | PublishPlan::Hold => {
-                let mut stored = request.candidate().bytes().to_vec();
-                if matches!(action, PublishPlan::LandVariant) {
-                    let mut doc = granary_core::root::decode_root(&stored).unwrap();
-                    doc.sigs.push(granary_core::root::RootSig {
-                        key_id: [98; 32],
-                        sig: [0; 64],
-                    });
-                    stored = granary_core::root::encode_root(&doc).unwrap();
-                }
+                let candidate = request.candidate().bytes();
+                let stored = match action {
+                    PublishPlan::LandVariant => {
+                        crate::recovery::tests::cosigned_envelopes(candidate, &commit_cosigner()).0
+                    }
+                    PublishPlan::LandWithoutReply => {
+                        granary_store::testkit::resign_cosigned_root(candidate)
+                    }
+                    PublishPlan::LandReorderedWithReceipt => reverse_signatures(candidate),
+                    _ => candidate.to_vec(),
+                };
                 self.published
                     .lock()
                     .unwrap()
                     .insert(request.candidate().seq(), stored);
+                if matches!(action, PublishPlan::LandWithoutReply) {
+                    return Err(AuthorityError::Elapsed);
+                }
                 (
                     200,
                     None,
@@ -351,7 +378,19 @@ impl AuthorityTransport for Remote {
 
 /// The publisher keys for the commit fixtures.
 fn trusted() -> TrustedKeys {
-    TrustedKeys::new([*selected::signer().public_key()]).unwrap()
+    TrustedKeys::new([
+        *selected::signer().public_key(),
+        *commit_cosigner().public_key(),
+    ])
+    .unwrap()
+}
+
+/// Reorders the two slots of an already co-signed fixture root.
+fn reverse_signatures(bytes: &[u8]) -> Vec<u8> {
+    let mut doc = granary_core::root::decode_root(bytes).unwrap();
+    assert_eq!(doc.sigs.len(), 2);
+    doc.sigs.reverse();
+    granary_core::root::encode_root(&doc).unwrap()
 }
 
 /// Runs a command with the fixture authority and, when supplied, a locked store.
@@ -369,7 +408,7 @@ fn with_recovery_command_fixture<T>(
     // behind that deadline by the real time the test has used.
     let _entered = runtime.enter();
     let key = selected::signer();
-    let keys = TrustedKeys::new([*key.public_key()]).unwrap();
+    let keys = trusted();
     let command = crate::RecoveryCommand {
         construction_workspace_bytes: crate::SyncOptions::default().workspace_bytes,
         local: io.map(|io| (Store::open(root).unwrap(), io)),
@@ -919,8 +958,7 @@ impl Fixture {
             register(&mut local, &mut remote.authority.lock().unwrap(), 2);
         }
         let store = Arc::new(Mutex::new(local));
-        let trusted =
-            TrustedKeys::new([*SigningKey::from_seed(&[39; 32]).unwrap().public_key()]).unwrap();
+        let trusted = trusted();
         let engine = SyncEngine::with_runtime(
             store.clone(),
             remote.clone(),

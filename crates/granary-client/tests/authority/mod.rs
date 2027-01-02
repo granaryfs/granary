@@ -295,11 +295,15 @@ async fn publish_sends_exact_tuple_and_rejects_hostile_answers() {
         candidate_id: own,
     })
     .unwrap();
-    let wrong_id = codec::encode(PublishAnswer::Accepted {
+    let wrong_id = PublishAnswer::Accepted {
         position,
         candidate_id: foreign,
-    })
-    .unwrap();
+    };
+    let wire = codec::encode(wrong_id).unwrap();
+    let peer = stub(answering(move |_| binary(202, None, ANSWER, wire.clone()))).await;
+    let alternate = AuthorityError::AlternateCandidate(Box::new(wrong_id));
+    assert_eq!(peer.store().publish_once(&request).await, Err(alternate));
+    assert_eq!(peer.seen().len(), 1);
     let wrong_seq = codec::encode(PublishAnswer::Landed {
         receipt: Receipt {
             position,
@@ -327,7 +331,6 @@ async fn publish_sends_exact_tuple_and_rejects_hostile_answers() {
         (202, None, ANSWER, trailing),
         (202, None, ANSWER, vec![0; 154]),
         (202, None, ANSWER, wrong_epoch),
-        (202, None, ANSWER, wrong_id),
         (200, None, ANSWER, wrong_seq),
         (409, Some("epoch-mismatch"), ANSWER, mismatch),
         (409, Some("stale-base"), ANSWER, not_decided.clone()),

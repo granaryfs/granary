@@ -72,6 +72,49 @@ fn run_until_stuck(
 
 // ------------------------------------------------- the classification table
 
+/// A replayed lost decision with an invalid signature cannot mask a verified decision.
+#[test]
+fn replay_indexes_a_verified_decision_after_a_bad_signature() {
+    let volume = a();
+    let first = publisher();
+    let second = stranger();
+    let valid = signed_root(&volume, 1, None, 1, &[&first, &second]);
+    let reissued = signed_root(&volume, 1, None, 1, &[&second, &first]);
+    let mut damaged = root::decode_root(&valid).unwrap();
+    damaged.sigs[1].sig[0] ^= 1;
+    let invalid = decision_of(1, 1, &root::encode_root(&damaged).unwrap());
+    let verified = decision_of(2, 1, &valid);
+    let winner = GrainId::of(&valid);
+    let world = World::with_records(
+        &volume,
+        &[
+            invalid.clone(),
+            attestation(&invalid),
+            lost(&invalid, GrainId::of(b"other occupant")),
+            verified,
+        ],
+        Faults::none(),
+    );
+    world.plant(&volume, 1, &valid);
+    let keys = TrustedKeys::new([*first.public_key(), *second.public_key()]).unwrap();
+    let parts = parts_with(&world.log, world.store.clone(), 1);
+    let sub = submission(&volume, 1, &reissued);
+    let (handle, driver) =
+        block(async move { start(parts, boot(1), vec![VolumeConfig::new(volume, keys)]).await })
+            .unwrap();
+    let (end, answer) = run_beside(0, driver, async move {
+        let answer = settle(&handle, &sub).await;
+        handle.stop().await;
+        answer
+    });
+    assert_eq!(end, RunEnd::Stopped);
+    assert!(
+        matches!(answer, Answer::Landed { receipt, .. }
+            if receipt.position == World::position(2) && receipt.stored_id == winner),
+        "{answer:?}"
+    );
+}
+
 /// The recorded bytes: landed, whether the PUT created them or found
 /// them already there (a late landing from before the start). One PUT,
 /// then the landed record.

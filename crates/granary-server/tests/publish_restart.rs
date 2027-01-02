@@ -264,11 +264,7 @@ async fn c3_probe_destination_preserves_catalogue_and_owned_completion() {
                 );
             } else {
                 match scenario {
-                    "failed" | "malformed" | "oversized" => assert!(
-                        matches!(saved.phase, Phase::Unresolved(_)),
-                        "{:?}",
-                        saved.phase
-                    ),
+                    "failed" | "malformed" | "oversized" => assert_eq!(saved.phase, old.phase),
                     "foreign" => assert_eq!(saved.phase, Phase::Rebase),
                     "empty" => assert_eq!(saved.phase, Phase::Ready),
                     _ => assert!(saved.is_complete()),
@@ -300,7 +296,7 @@ async fn c3_probe_destination_preserves_catalogue_and_owned_completion() {
             };
             assert_eq!(fx.transcript(), expected);
             fx.reset_transcript();
-            check_probe_restart(&fx, &old, &saved, side, scenario).await;
+            check_probe_restart(&fx, &old, &saved, side, scenario, &expected).await;
             observed.push(format!("probe-result:{side}"));
         }
     }
@@ -319,8 +315,9 @@ async fn check_probe_restart(
     saved: &granary_core::retained_submission::Submission,
     side: &str,
     scenario: &str,
+    expected: &[Exchange],
 ) {
-    if side == "before" || scenario != "empty" && scenario != "owned" {
+    if side == "before" || scenario == "foreign" {
         let json = run(&mut fx.command(true), 5).await;
         assert!(json.contains("explicit recovery required"), "{json}");
         assert!(
@@ -328,6 +325,13 @@ async fn check_probe_restart(
             "unresolved probe continued automatically"
         );
         assert_catalogue(saved, &fx.record().unwrap());
+    } else if matches!(scenario, "failed" | "malformed" | "oversized") {
+        let json = run(&mut fx.command(true), 5).await;
+        assert!(json.contains("probe unresolved"), "{json}");
+        assert_eq!(fx.transcript(), expected);
+        let retried = fx.record().unwrap();
+        assert_catalogue(saved, &retried);
+        assert_eq!(retried.phase, old.phase);
     } else if scenario == "owned" {
         assert!(
             saved.is_complete(),
@@ -335,13 +339,12 @@ async fn check_probe_restart(
         );
         let json = run(&mut fx.command(true), 0).await;
         assert_landed_report(&json, old);
-        assert!(
-            fx.transcript().is_empty(),
-            "Complete performed catalogue/network publication work"
-        );
         let Phase::Complete(done) = &saved.phase else {
             panic!("not complete");
         };
+        assert!(done.receipt.is_none());
+        assert_eq!(fx.transcript(), support::saved_completion_reads(&done.root));
+        assert_eq!(&fx.record().unwrap(), saved);
         assert_eq!(done.root, fx.peer.lock().unwrap().roots[ROOT_PATH]);
     } else {
         landed(fx, old, true).await;

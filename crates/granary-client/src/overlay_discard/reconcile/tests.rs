@@ -11,14 +11,14 @@ use super::*;
 use crate::{
     OverlayDisk, OverlayIo as _, Store,
     overlay_test_support::ScratchDir,
-    recovery::tests::{record, sign_doc, support::Transport},
+    recovery::tests::{cosigned_envelopes, cosigner, record, sign_doc, support::Transport},
 };
 use granary_core::{
     authority_answer::{self, Head, PublishAnswer},
     hash::HashAlgorithm,
     overlay_discard::parse_hex,
     overlay_journal::{IntentCause, JournalHeader},
-    root::{self, RootSig},
+    root,
     rootstore::RootStoreError,
 };
 use granary_store::crypto::SigningKey;
@@ -32,6 +32,7 @@ struct Case {
     root: PathBuf,
     area: PathBuf,
     key: SigningKey,
+    stored: Vec<u8>,
     remote: Transport,
     record: Submission,
     journal: Vec<Record>,
@@ -48,7 +49,7 @@ impl Case {
         let mut doc = root::decode_root(&record.frozen.initial_root).unwrap();
         doc.seq = 2;
         doc.parent = Some(base);
-        let bytes = sign_doc(doc, &key);
+        let (bytes, stored) = cosigned_envelopes(&sign_doc(doc, &key), &cosigner());
         let candidate = &mut record.candidates[0];
         candidate.id = GrainId::of(&bytes);
         candidate.seq = 2;
@@ -88,6 +89,7 @@ impl Case {
             root: path,
             area,
             key,
+            stored,
             remote: Transport::default(),
             record,
             journal,
@@ -156,7 +158,7 @@ impl Case {
         let record = &self.record;
         let evidence =
             ArchiveReconciliation::open(&self.root, self.scope(), &record.volume, tuple).unwrap();
-        let keys = TrustedKeys::new([*self.key.public_key()]).unwrap();
+        let keys = TrustedKeys::new([*self.key.public_key(), *cosigner().public_key()]).unwrap();
         let rows = evidence
             .probe(&self.remote, Some(route.unwrap_or(&record.scope)), &keys)
             .await;
@@ -224,11 +226,7 @@ async fn reconcile_awaiting_answer_lands_at_head_then_below_head_with_stored_id(
     case.remote.remote.lock().unwrap().head_error = None;
     let candidate = &case.record.candidates[0];
     let mut doc = root::decode_root(&candidate.root).unwrap();
-    doc.sigs.push(RootSig {
-        key_id: [98; 32],
-        sig: [0; 64],
-    });
-    let stored = root::encode_root(&doc).unwrap();
+    let stored = case.stored.clone();
     let stored_id = GrainId::of(&stored);
     assert_ne!(stored_id, candidate.id);
     case.put_root(stored);

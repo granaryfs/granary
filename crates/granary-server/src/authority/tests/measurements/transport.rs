@@ -617,6 +617,9 @@ impl granary_client::AuthorityTransport for Cadence {
             Err(granary_client::AuthorityError::Transport(_)) => (0, "transport-error".into()),
             Err(granary_client::AuthorityError::Elapsed) => (0, "elapsed".into()),
             Err(granary_client::AuthorityError::Request(_)) => (0, "request-error".into()),
+            Err(granary_client::AuthorityError::AlternateCandidate(_)) => {
+                (0, "alternate-candidate".into())
+            }
         };
         if status == 429 {
             self.rate_limited.fetch_add(1, Ordering::Relaxed);

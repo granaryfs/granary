@@ -118,6 +118,7 @@ impl IntentReply {
     pub fn registration(&self, request: &intent::RegisterRequest) -> Verdict<Receipt> {
         intent::judge_register(request, &self.borrowed())
     }
+
     #[must_use]
     pub fn release(&self, request: &intent::ReleaseRequest) -> Verdict<Receipt> {
         intent::judge_release(request, &self.borrowed())
@@ -315,13 +316,7 @@ impl HttpStore {
     ) -> Result<IntentReply, IntentTransportError> {
         let request = intent::decode_register(bytes, volume, verify)
             .map_err(|_| IntentTransportError::InvalidRequest)?;
-        let identity = intent::RegisterRequest {
-            writer: request.writer,
-            epoch: request.epoch,
-            instance: request.instance,
-            generation: request.generation,
-            root_id: request.root_id(),
-        };
+        let identity = intent::RegisterRequest::from(&request);
         let reply = self
             .intent_once(
                 scope,
@@ -333,7 +328,8 @@ impl HttpStore {
                 intent::RECEIPT_MAX_BYTES,
             )
             .await?;
-        if matches!(reply.registration(&identity), Verdict::Backend(_)) {
+        let verdict = reply.registration(&identity);
+        if matches!(verdict, Verdict::Backend(_)) {
             return Err(IntentTransportError::Backend);
         }
         Ok(reply)

@@ -3,6 +3,158 @@
 
 use super::*;
 
+/// A different signer set cannot classify an unauthenticated numbered head.
+#[tokio::test]
+async fn different_signers_do_not_authenticate_the_head() {
+    let (transport, _, _, keys, _, _) = setup();
+    let mut saved = record();
+    let other = cosigner();
+    let candidate = &saved.candidates[0];
+    let stored = sign_doc(root::decode_root(&candidate.root).unwrap(), &other);
+    let stored_id = GrainId::of(&stored);
+    transport.remote.lock().unwrap().roots.insert(1, stored);
+    assert!(matches!(
+        probe_submission(&transport, &saved, 8, &keys).await,
+        Err(RecoveryError::MissingHeadSigner(missing)) if missing.0 == other.key_id()
+    ));
+    saved.phase = Phase::Complete(Completion {
+        seq: 1,
+        id: candidate.id,
+        root: candidate.root.clone(),
+        receipt: None,
+    });
+    saved.current = None;
+    assert!(matches!(
+        refetch_landing(&LandingReader(&transport), &saved, None, &keys).await,
+        Err(RecoveryError::UntrustedHead(1, id, missing)) if id == stored_id && missing.0 == other.key_id()
+    ));
+}
+
+/// Exact recovery still reports a saved refusal after an interrupted probe.
+#[tokio::test]
+async fn exact_recovery_keeps_a_refusal_after_an_interrupted_probe() {
+    let (transport, mut journal, key, keys, mut entropy, mut delay) = setup();
+    let mut saved = record();
+    saved.candidates[0].evidence = Evidence {
+        started: 1,
+        last_answered_attempt: 1,
+        ..Evidence::default()
+    };
+    saved.last_response = Some(granary_core::retained_submission::LastResponse {
+        candidate: saved.candidates[0].number,
+        attempt: 1,
+        status: 413,
+        token: b"publish-work-limit".to_vec(),
+        answer: Vec::new(),
+    });
+    saved.phase = Phase::ProbeStarted(Probe {
+        cycle: saved.generation,
+        seq: 1,
+        reason: ProbeReason::Started,
+    });
+    *transport.durable.lock().unwrap() = Some(saved.clone());
+    let recovered = resume_exact_publication(
+        parts(
+            &transport,
+            &mut journal,
+            &key,
+            &keys,
+            &mut entropy,
+            &FixedClock(1),
+            &mut delay,
+        ),
+        &handle(&saved),
+        RecoveryIntent::ExplicitRecovery,
+    )
+    .await
+    .unwrap();
+    assert_eq!(recovered.outcome, PublicationOutcome::Refused);
+    let remote = transport.remote.lock().unwrap();
+    assert!(remote.probes >= 1);
+    assert!(remote.sends.is_empty());
+}
+
+/// Exact recovery checks again after an interrupted probe observes an empty slot.
+#[tokio::test]
+async fn exact_recovery_reads_the_store_after_an_interrupted_probe() {
+    for observations in [&[false, true][..], &[true][..]] {
+        let (transport, mut journal, key, keys, mut entropy, mut delay) = setup();
+        let mut saved = record();
+        saved.phase = Phase::ProbeStarted(Probe {
+            cycle: saved.generation,
+            seq: 1,
+            reason: ProbeReason::Started,
+        });
+        let bytes = saved.candidates[0].root.clone();
+        *transport.durable.lock().unwrap() = Some(saved.clone());
+        for &occupied in observations {
+            if occupied {
+                transport
+                    .remote
+                    .lock()
+                    .unwrap()
+                    .roots
+                    .insert(1, bytes.clone());
+            }
+            let recovered = resume_exact_publication(
+                parts(
+                    &transport,
+                    &mut journal,
+                    &key,
+                    &keys,
+                    &mut entropy,
+                    &FixedClock(1),
+                    &mut delay,
+                ),
+                &handle(&saved),
+                RecoveryIntent::ExplicitRecovery,
+            )
+            .await
+            .unwrap();
+            if occupied {
+                assert!(
+                    matches!(&recovered.outcome, PublicationOutcome::Landed(done) if done.root == bytes),
+                    "{:?}",
+                    recovered.outcome
+                );
+            } else {
+                assert_eq!(recovered.outcome, PublicationOutcome::Unresolved);
+                assert!(matches!(
+                    transport.durable.lock().unwrap().as_ref().unwrap().phase,
+                    Phase::Rebase
+                ));
+            }
+            let remote = transport.remote.lock().unwrap();
+            assert!(remote.probes >= 1);
+            assert!(remote.sends.is_empty());
+        }
+    }
+}
+
+/// A trusted successor authenticates its parent's envelope even after key rotation.
+#[tokio::test]
+async fn a_trusted_successor_authenticates_an_ancestor_signed_by_an_unknown_key() {
+    let (transport, _, key, keys, _, _) = setup();
+    let record = record();
+    let candidate = &record.candidates[0];
+    let stored = sign_doc(root::decode_root(&candidate.root).unwrap(), &cosigner());
+    let stored_id = GrainId::of(&stored);
+    let mut head = root::decode_root(&stored).unwrap();
+    head.seq = 2;
+    head.parent = Some(stored_id);
+    transport
+        .remote
+        .lock()
+        .unwrap()
+        .roots
+        .extend([(1, stored.clone()), (2, sign_doc(head, &key))]);
+    assert!(matches!(
+        probe_submission(&transport, &record, 8, &keys).await,
+        Ok(ProbeOutcome::Landed { candidate: matched, stored_root, stored_id: id })
+            if matched == *candidate && stored_root == stored && id == stored_id
+    ));
+}
+
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,
@@ -18,34 +170,39 @@ async fn a_signature_slot_cannot_turn_the_landed_candidate_into_foreign_occupanc
         ("ambiguous-ancestor", true, false, true, false),
         ("exact-alias", false, false, true, true),
         ("unsent-alias", false, false, true, false),
+        ("single-signer-alias", false, false, true, false),
     ] {
-        let (transport, _, key, keys, _, _) = setup();
+        let (transport, _, key, _, _, _) = setup();
+        let keys =
+            granary_store::crypto::TrustedKeys::new([*key.public_key(), *cosigner().public_key()])
+                .unwrap();
         let mut record = record();
-        let mut doc = root::decode_root(&record.candidates[0].root).unwrap();
+        let single = record.candidates[0].root.clone();
+        let (retained, stored) = cosigned_envelopes(&single, &cosigner());
+        record.candidates[0] = candidate(1, 1, retained.clone());
+        freeze_first_candidate(&mut record);
         if aliases {
-            doc.sigs.push(RootSig {
-                key_id: [99; 32],
-                sig: [0; 64],
-            });
-            let mut alias = candidate(2, 1, root::encode_root(&doc).unwrap());
+            let alias_root = if exact {
+                stored.clone()
+            } else if name == "single-signer-alias" {
+                assert!(single != retained && single != stored && retained != stored);
+                single
+            } else {
+                retained
+            };
+            let mut alias = candidate(2, 1, alias_root);
             alias.role = Role::History;
-            doc.sigs.pop();
             if name == "unsent-alias" {
-                alias.root = record.candidates[0].root.clone();
-                alias.id = record.candidates[0].id;
                 alias.evidence = Evidence::default();
             }
             record.candidates.push(alias);
         }
         let bytes = if foreign {
+            let mut doc = root::decode_root(&stored).unwrap();
             doc.writer_uuid = [99; 16];
             sign_doc(doc, &key)
         } else {
-            doc.sigs.push(RootSig {
-                key_id: [if exact { 99 } else { 98 }; 32],
-                sig: [0; 64],
-            });
-            root::encode_root(&doc).unwrap()
+            stored
         };
         granary_store::crypto::check_head(&bytes, record.volume.as_str(), 1, &keys).unwrap();
         {
@@ -95,7 +252,7 @@ async fn a_signature_slot_cannot_turn_the_landed_candidate_into_foreign_occupanc
             remote.bin_uploads,
         ));
     }
-    assert_eq!(actual.len(), 7);
+    assert_eq!(actual.len(), 8);
     assert_eq!(
         actual,
         [
@@ -112,6 +269,10 @@ async fn a_signature_slot_cannot_turn_the_landed_candidate_into_foreign_occupanc
             ),
             ("exact-alias", "landed"),
             ("unsent-alias", "landed"),
+            (
+                "single-signer-alias",
+                "Err(RemoteIntegrity(\"ambiguous probe candidate\"))"
+            ),
         ]
         .map(|(name, ending)| (name, ending.to_owned(), 0, 0, 0))
     );
@@ -140,7 +301,7 @@ async fn read_only_probe_distinguishes_landed_foreign_and_empty_without_writes()
         let observed = match result {
             ProbeOutcome::Landed { .. } => "landed",
             ProbeOutcome::NeverLanded(_) => "foreign",
-            ProbeOutcome::Unresolved { seq } => {
+            ProbeOutcome::Unresolved { seq, .. } => {
                 assert_eq!(seq, 1);
                 "empty"
             }
@@ -297,15 +458,14 @@ async fn read_only_probe_ignores_never_sent_future_slots_and_binds_every_possibl
 async fn probe_returns_the_highest_candidate_and_its_stored_envelope_after_the_whole_walk() {
     let mut cases = 0;
     for (later, broken) in [(true, true), (false, false), (true, false)] {
-        let (transport, _, key, keys, _, _) = setup();
+        let (transport, _, key, _, _, _) = setup();
+        let also = cosigner();
+        let keys = granary_store::crypto::TrustedKeys::new([*key.public_key(), *also.public_key()])
+            .unwrap();
         let mut record = record();
-        let earlier = record.candidates[0].clone();
-        let mut variant = root::decode_root(&earlier.root).unwrap();
-        variant.sigs.push(RootSig {
-            key_id: [98; 32],
-            sig: [0; 64],
-        });
-        let variant = root::encode_root(&variant).unwrap();
+        let (retained, variant) = cosigned_envelopes(&record.candidates[0].root, &also);
+        record.candidates[0] = candidate(1, 1, retained);
+        freeze_first_candidate(&mut record);
         let mut next = root::decode_root(&variant).unwrap();
         next.seq = 2;
         next.parent = Some(GrainId::of(&variant));
@@ -372,8 +532,15 @@ async fn completed_landing_refetch_preserves_candidate_identity_and_pins_the_jou
     let mut cases = 0;
     for journalled in [false, true] {
         for fault in ["none", "missing", "read", "foreign", "journal-id"] {
-            let (transport, _, key, keys, _, _) = setup();
+            let (transport, _, key, _, _, _) = setup();
+            let also = cosigner();
+            let keys =
+                granary_store::crypto::TrustedKeys::new([*key.public_key(), *also.public_key()])
+                    .unwrap();
             let mut record = record();
+            let (retained, stored) = cosigned_envelopes(&record.candidates[0].root, &also);
+            record.candidates[0] = candidate(1, 1, retained);
+            freeze_first_candidate(&mut record);
             let candidate = record.candidates[0].clone();
             record.phase = Phase::Complete(Completion {
                 seq: candidate.seq,
@@ -383,12 +550,6 @@ async fn completed_landing_refetch_preserves_candidate_identity_and_pins_the_jou
             });
             record.current = None;
             let original = record.clone();
-            let mut stored = root::decode_root(&candidate.root).unwrap();
-            stored.sigs.push(RootSig {
-                key_id: [98; 32],
-                sig: [0; 64],
-            });
-            let stored = root::encode_root(&stored).unwrap();
             let id = GrainId::of(&stored);
             {
                 let mut remote = transport.remote.lock().unwrap();
@@ -493,15 +654,15 @@ impl granary_core::rootstore::RootStore for LandingReader<'_> {
 
 #[tokio::test]
 async fn completed_landing_refetch_does_not_reselect_a_higher_candidate() {
-    let (transport, _, key, keys, _, _) = setup();
+    let (transport, _, key, _, _, _) = setup();
+    let also = cosigner();
+    let keys =
+        granary_store::crypto::TrustedKeys::new([*key.public_key(), *also.public_key()]).unwrap();
     let mut record = record();
+    let (retained, variant) = cosigned_envelopes(&record.candidates[0].root, &also);
+    record.candidates[0] = candidate(1, 1, retained);
+    freeze_first_candidate(&mut record);
     let earlier = record.candidates[0].clone();
-    let mut variant = root::decode_root(&earlier.root).unwrap();
-    variant.sigs.push(RootSig {
-        key_id: [98; 32],
-        sig: [0; 64],
-    });
-    let variant = root::encode_root(&variant).unwrap();
     let mut later = root::decode_root(&variant).unwrap();
     later.seq = 2;
     later.parent = Some(GrainId::of(&variant));
@@ -535,4 +696,30 @@ async fn completed_landing_refetch_does_not_reselect_a_higher_candidate() {
         cases += 1;
     }
     assert_eq!(cases, 2);
+    let Phase::Complete(done) = &mut record.phase else {
+        unreachable!()
+    };
+    done.receipt = Some(granary_core::authority_answer::Receipt {
+        position: granary_core::authority_answer::Position {
+            epoch: granary_core::authlog::Epoch::from_bytes([1; 16]),
+            entry_seq: 91,
+        },
+        root_seq: done.seq,
+        stored_id: done.id,
+    });
+    let reduced = granary_store::crypto::TrustedKeys::new([*key.public_key()]).unwrap();
+    for trust in [&keys, &reduced] {
+        assert!(matches!(
+            verify_landing_at_head(&record, &variant, trust),
+            Err(RecoveryError::LandingConflict(1))
+        ));
+        for journal in [None, Some((1, GrainId::of(&variant)))] {
+            let observed =
+                refetch_landing(&LandingReader(&transport), &record, journal, trust).await;
+            assert!(
+                matches!(observed, Err(RecoveryError::LandingConflict(1))),
+                "receipt must pin the original ID even with journal witness {journal:?}: {observed:?}"
+            );
+        }
+    }
 }

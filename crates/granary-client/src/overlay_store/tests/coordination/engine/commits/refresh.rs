@@ -58,6 +58,40 @@ async fn rate_limited_refresh_past_retry_horizon_stalls_and_keeps_start_refusal(
     );
 }
 
+/// Missing publisher trust enters the refusal schedule for a live commit.
+#[tokio::test]
+async fn missing_publisher_trust_gets_the_initial_commit_pause() {
+    let fixture = Fixture::new().await;
+    let missing = granary_store::crypto::MissingRootSigner([63; 32]);
+    let error = CoordinationError::Recovery(crate::RecoveryError::MissingHeadSigner(missing));
+    assert_eq!(
+        (
+            crate::sync::failure_class(&error),
+            fixture.engine.live_refusal_pause_for_test(&error),
+        ),
+        (
+            crate::FailureClass::Refused,
+            Some(Duration::from_millis(40))
+        )
+    );
+}
+
+/// Writable startup carries the missing signer diagnostic through finish and attach.
+#[test]
+fn missing_publisher_trust_keeps_the_writable_start_diagnostic() {
+    let missing = granary_store::crypto::MissingRootSigner([63; 32]);
+    for attaching in [false, true] {
+        let error = CoordinationError::Recovery(crate::RecoveryError::MissingHeadSigner(missing));
+        let refusal =
+            crate::writable_start::shared_finish::finish_refusal_for_test(error, attaching);
+        assert_eq!(refusal.class(), crate::FailureClass::Refused);
+        assert!(
+            refusal.to_string().contains(&missing.to_string()),
+            "{refusal}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn live_lane_resumes_a_marked_refresh_interrupted_before_dispatch() {
     let fixture = Fixture::new().await;
@@ -767,18 +801,23 @@ async fn superseded_landed_refresh_fences_and_coalesced_selection_is_subsumed() 
     );
 }
 
-/// The authority exposes a different signature envelope while the retained
-/// completion continues to name exactly the submitted candidate.
+/// Stops after a landing with either a receipt or a verified numbered-root witness.
 async fn stored_refresh_cut(variant: bool, phase: &'static str) -> Fixture {
     let fixture = Fixture::new().await;
     fixture.create("local", b"sealed");
     if variant {
         fixture
+            .engine
+            .commit_cosigner
+            .lock()
+            .unwrap()
+            .replace(commit_cosigner());
+        fixture
             .remote
             .publication_plan
             .lock()
             .unwrap()
-            .push_back(PublishPlan::LandVariant);
+            .push_back(PublishPlan::LandWithoutReply);
     }
     fixture
         .store
@@ -809,10 +848,133 @@ async fn stored_refresh_cut(variant: bool, phase: &'static str) -> Fixture {
             done.root == stored,
             done.receipt.is_some()
         ),
-        (2, !variant, !variant, true),
+        (2, true, true, !variant),
         "phase={phase}: candidate/stored premise"
     );
     fixture
+}
+
+#[tokio::test]
+async fn live_commit_refuses_a_different_signer_set_against_receipt() {
+    let fixture = Fixture::new().await;
+    fixture.create("local", b"sealed");
+    fixture
+        .remote
+        .publication_plan
+        .lock()
+        .unwrap()
+        .push_back(PublishPlan::LandVariant);
+    let error = first_commit_fault(&fixture, "landed_readback")
+        .await
+        .unwrap();
+    assert_eq!(
+        error.to_string(),
+        "intent refused: SyncCommitLandingBinding"
+    );
+    assert!(fixture.remote.attempts.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn live_commit_refuses_reordered_envelope_against_receipt() {
+    let fixture = Fixture::new().await;
+    fixture.create("local", b"sealed");
+    fixture
+        .engine
+        .commit_cosigner
+        .lock()
+        .unwrap()
+        .replace(commit_cosigner());
+    fixture
+        .remote
+        .publication_plan
+        .lock()
+        .unwrap()
+        .push_back(PublishPlan::LandReorderedWithReceipt);
+    let error = first_commit_fault(&fixture, "landed_readback")
+        .await
+        .unwrap();
+    assert_eq!(
+        error.to_string(),
+        "intent refused: SyncCommitLandingBinding"
+    );
+    assert_eq!(durable_commit_state(&fixture).1, (false, false));
+    assert!(fixture.remote.attempts.lock().unwrap().is_empty());
+}
+
+/// Seeds a receipt for either the stored envelope or the equivalent candidate bytes.
+fn retain_landing_receipt(fixture: &Fixture, names_stored_root: bool) {
+    use granary_core::{authority_answer::Receipt, retained_submission::Phase};
+
+    let mut record = budget::saved(fixture);
+    let Phase::Complete(done) = &mut record.phase else {
+        panic!("expected completion");
+    };
+    if names_stored_root {
+        let stored = fixture.remote.published.lock().unwrap()[&done.seq].clone();
+        done.id = GrainId::of(&stored);
+        done.root = stored;
+        record.candidates[0].id = done.id;
+        record.candidates[0].root.clone_from(&done.root);
+    } else {
+        done.id = record.candidates[0].id;
+        done.root.clone_from(&record.candidates[0].root);
+    }
+    done.receipt = Some(Receipt {
+        position: Position {
+            epoch: Epoch::from_bytes(record.candidates[0].request.epoch),
+            entry_seq: 1,
+        },
+        root_seq: done.seq,
+        stored_id: done.id,
+    });
+    crate::fsguard::testutil::write(
+        &budget::paths(fixture).1,
+        &granary_core::retained_submission::encode(&record).unwrap(),
+    );
+}
+
+/// A prepared refresh must agree with the receipt before restart sends it.
+#[tokio::test]
+async fn stored_landing_restart_refuses_a_contradictory_receipt_before_registration() {
+    let control = stored_refresh_cut(true, "landed_refresh").await;
+    retain_landing_receipt(&control, true);
+    control.try_restart_over(vec![]).await.unwrap();
+    let fixture = stored_refresh_cut(true, "landed_refresh").await;
+    retain_landing_receipt(&fixture, false);
+    let remote = fixture.remote.clone();
+    let sends = remote.authority.lock().unwrap().sends.len();
+    let result = fixture.try_restart_over(vec![]).await;
+    assert_eq!(
+        (
+            result.err().map(|error| error.to_string()),
+            remote.authority.lock().unwrap().sends.len() - sends,
+        ),
+        (Some("intent refused: IntentLandedReplayInvalid".into()), 0)
+    );
+}
+
+/// A clean journal must agree with the retained receipt before recovery releases it.
+#[tokio::test]
+async fn stored_landing_recovery_refuses_a_contradictory_receipt_before_release() {
+    let fixture = stored_refresh_cut(true, "landed_refresh")
+        .await
+        .restart()
+        .await;
+    restart_drives_the_lane(&fixture, "landed_refresh", RecoveryIntent::ExplicitRecovery).await;
+    assert_eq!(
+        fixture.store.lock().unwrap().recovery_rule().unwrap(),
+        crate::RecoveryRule::Release
+    );
+    retain_landing_receipt(&fixture, false);
+    assert!(matches!(
+        fixture.store.lock().unwrap().recovery_rule(),
+        Err(CoordinationError::Refused("IntentLandedReplayInvalid"))
+    ));
+    retain_landing_receipt(&fixture, true);
+    assert_eq!(
+        fixture.store.lock().unwrap().recovery_rule().unwrap(),
+        crate::RecoveryRule::Release
+    );
 }
 
 #[expect(

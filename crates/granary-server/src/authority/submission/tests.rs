@@ -1,14 +1,16 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-//! Rule 2's well-formedness, and the report's age and flag, alone.
+//! Rule 2 validation, Rule 3 replay under current trust, and the report's age and flag.
 
 use std::time::Duration;
 
-use granary_core::authlog::{EPOCH_LEN, Envelope};
+use granary_core::authlog::{EPOCH_LEN, Envelope, Record, RecordBody};
 
 use super::*;
-use crate::authority::tests::{good_root, publisher, signed_root, stranger, vol};
+use crate::authority::tests::{
+    attestation, good_root, landed, lost, publisher, signed_root, stranger, vol,
+};
 
 fn volume() -> VolumeName {
     vol("vol-submit")
@@ -97,6 +99,201 @@ fn no_log_answers_before_the_candidate_is_read() {
         rules_1_to_4(None, &keys(), &sub(b"junk".to_vec())),
         Early::Answer(Answer::NoLog)
     );
+}
+
+/// Equivalent signed submissions return the first decision's ID and outcome,
+/// including when the authority has rebuilt its state from the log.
+#[test]
+fn equivalent_submissions_replay_the_first_decision() {
+    let publisher = publisher();
+    let other = granary_store::testkit::cosigner();
+    let keys = TrustedKeys::new([*publisher.public_key(), *other.public_key()]).unwrap();
+    let original = sub(signed_root(&volume(), 1, None, 1, &[&publisher, &other]));
+    let retry = sub(granary_store::testkit::resign_cosigned_root(
+        original.candidate(),
+    ));
+    assert_ne!(original.candidate(), retry.candidate());
+    let decision = Record::new(
+        1,
+        RecordBody::Decision {
+            identity: original.identity(),
+            root_seq: 1,
+            base: None,
+            decided_at: at(100, 0),
+            candidate: RootBytes::new(original.candidate().to_vec()).unwrap(),
+        },
+    )
+    .unwrap();
+    let candidate_id = original.identity().candidate_id();
+    let position = Position {
+        epoch: original.epoch(),
+        seq: 1,
+    };
+    let mut live = state();
+    live.apply(&decision, &keys).unwrap();
+    assert_eq!(
+        rules_1_to_4(Some(&live), &keys, &retry),
+        Early::Answer(Answer::Open {
+            position,
+            candidate_id
+        })
+    );
+    let reduced = TrustedKeys::new([*publisher.public_key()]).unwrap();
+    let restarted = VolumeState::replay(
+        live.envelope().clone(),
+        std::slice::from_ref(&decision),
+        &reduced,
+    )
+    .unwrap();
+    assert_eq!(
+        rules_1_to_4(Some(&restarted), &reduced, &original),
+        Early::Answer(Answer::Open {
+            position,
+            candidate_id
+        })
+    );
+    assert_eq!(
+        rules_1_to_4(Some(&restarted), &reduced, &retry),
+        Early::Answer(Answer::Validation(
+            crate::authority::content::ValidationError::Unavailable
+        ))
+    );
+    let finish = |outcome| {
+        VolumeState::replay(
+            live.envelope().clone(),
+            &[decision.clone(), attestation(&decision), outcome],
+            &keys,
+        )
+        .unwrap()
+    };
+    let landed = finish(landed(&decision));
+    let receipt = Receipt {
+        position,
+        seq: 1,
+        stored_id: candidate_id,
+    };
+    assert_eq!(
+        rules_1_to_4(Some(&landed), &keys, &retry),
+        Early::Recorded(RecordedOutcome::Landed(receipt))
+    );
+    for root in [
+        signed_root(&volume(), 1, None, 1, &[&publisher]),
+        signed_root(&volume(), 1, None, 2, &[&publisher, &other]),
+        signed_root(&volume(), 2, Some(candidate_id), 1, &[&publisher, &other]),
+    ] {
+        assert_eq!(
+            rules_1_to_4(Some(&landed), &keys, &sub(root)),
+            Early::Answer(Answer::OperationBound(Bound::Landed(receipt)))
+        );
+    }
+    let mut bad = retry.candidate().to_vec();
+    *bad.last_mut().unwrap() ^= 1;
+    assert!(matches!(
+        rules_1_to_4(Some(&landed), &keys, &sub(bad)),
+        Early::Answer(Answer::InvalidCandidate(InvalidCandidate::Root(
+            HeadError::BadSignature { .. }
+        )))
+    ));
+    let occupant = GrainId::of(b"occupant");
+    let lost = finish(lost(&decision, occupant));
+    assert_eq!(
+        rules_1_to_4(Some(&lost), &keys, &retry),
+        Early::Recorded(RecordedOutcome::Lost {
+            position,
+            candidate_id,
+            occupant
+        })
+    );
+}
+
+/// A historically logged alternate cannot displace a fully verified first decision.
+#[test]
+fn a_logged_alternate_does_not_replace_the_first_answer() {
+    let publisher = publisher();
+    let other = granary_store::testkit::cosigner();
+    let keys = TrustedKeys::new([*publisher.public_key(), *other.public_key()]).unwrap();
+    let first = sub(signed_root(&volume(), 1, None, 1, &[&publisher, &other]));
+    let second = sub(granary_store::testkit::resign_cosigned_root(
+        first.candidate(),
+    ));
+    let decision = |at, submission: &Submission| {
+        Record::new(
+            at,
+            RecordBody::Decision {
+                identity: submission.identity(),
+                root_seq: 1,
+                base: None,
+                decided_at: Timestamp {
+                    secs: 100,
+                    nanos: 0,
+                },
+                candidate: RootBytes::new(submission.candidate().to_vec()).unwrap(),
+            },
+        )
+        .unwrap()
+    };
+    let original = decision(1, &first);
+    let occupant = GrainId::of(b"occupant");
+    let replayed = VolumeState::replay(
+        state().envelope().clone(),
+        &[
+            original.clone(),
+            attestation(&original),
+            lost(&original, occupant),
+            decision(2, &second),
+        ],
+        &keys,
+    )
+    .unwrap();
+    let answer = rules_1_to_4(Some(&replayed), &keys, &second);
+    assert_eq!(
+        answer,
+        Early::Recorded(RecordedOutcome::Lost {
+            position: Position {
+                epoch: first.epoch(),
+                seq: 1
+            },
+            candidate_id: first.identity().candidate_id(),
+            occupant,
+        })
+    );
+}
+
+/// A trailer that was ignored on admission must verify before the authority
+/// can treat a later envelope as equivalent under a new trust configuration.
+#[test]
+fn equivalent_submission_requires_valid_stored_signatures() {
+    let publisher = publisher();
+    let other = stranger();
+    let valid = signed_root(&volume(), 1, None, 1, &[&publisher, &other]);
+    let mut damaged = valid.clone();
+    *damaged.last_mut().unwrap() ^= 1;
+    let original = sub(damaged);
+    let Early::Eligible(admitted) = early(original.candidate().to_vec()) else {
+        panic!("the then-untrusted trailer slot should be ignored on admission");
+    };
+    let decision = Record::new(
+        1,
+        RecordBody::Decision {
+            identity: admitted.identity,
+            root_seq: admitted.seq,
+            base: admitted.parent,
+            decided_at: at(100, 0),
+            candidate: admitted.candidate,
+        },
+    )
+    .unwrap();
+    let keys = TrustedKeys::new([*publisher.public_key(), *other.public_key()]).unwrap();
+    let state = VolumeState::replay(
+        state().envelope().clone(),
+        &[decision.clone(), attestation(&decision), landed(&decision)],
+        &keys,
+    )
+    .unwrap();
+    assert!(matches!(
+        rules_1_to_4(Some(&state), &keys, &sub(valid)),
+        Early::Answer(Answer::OperationBound(Bound::Landed(_)))
+    ));
 }
 
 // ------------------------------------------------ the report's age and flag

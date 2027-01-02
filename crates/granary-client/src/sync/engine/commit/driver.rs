@@ -965,6 +965,11 @@ where
         });
         let bytes =
             granary_core::root::encode_root(&doc).map_err(|_| refused("SyncCommitSignature"))?;
+        #[cfg(test)]
+        let bytes = match self.commit_cosigner.lock().unwrap().take() {
+            Some(key) => crate::recovery::tests::cosigned_envelopes(&bytes, &key).0,
+            None => bytes,
+        };
         let record = self
             .initial_submission(bytes, capture.deadline, publication, operation)
             .await?;

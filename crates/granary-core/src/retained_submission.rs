@@ -283,6 +283,17 @@ impl Submission {
         matches!(self.phase, Phase::Complete(_))
     }
 
+    /// Finds the retained attempt for the completion, preferring exact bytes.
+    #[must_use]
+    pub fn completion_candidate(&self) -> Option<&Candidate> {
+        let Phase::Complete(done) = &self.phase else {
+            return None;
+        };
+        matching_candidate(self.candidates.iter(), done.seq, &done.root)
+            .ok()
+            .flatten()
+    }
+
     /// Returns the next number for a rebased candidate.
     /// Candidate 1 is reserved for the frozen manifest, even when the
     /// catalogue is empty. Numbers above 1 order the retained candidates.
@@ -340,6 +351,30 @@ impl Submission {
         *self = next;
         Ok(())
     }
+}
+
+/// Finds the exact candidate or the unique signed-prefix match at the sequence.
+/// The caller establishes whether the stored bytes are authenticated.
+///
+/// # Errors
+/// Several candidates match the prefix and none matches the envelope exactly.
+pub fn matching_candidate<'a>(
+    candidates: impl Iterator<Item = &'a Candidate> + Clone,
+    seq: u64,
+    stored: &[u8],
+) -> Result<Option<&'a Candidate>, Error> {
+    let candidates = candidates.filter(|candidate| candidate.seq == seq);
+    if let Some(exact) = candidates
+        .clone()
+        .find(|candidate| candidate.root == stored)
+    {
+        return Ok(Some(exact));
+    }
+    let mut matching =
+        candidates.filter(|candidate| root::same_signed_prefix(&candidate.root, stored));
+    let winner = matching.next();
+    require(matching.next().is_none(), "ambiguous probe candidate")?;
+    Ok(winner)
 }
 
 fn checked_root(bytes: &[u8], volume: &VolumeName) -> Result<root::RootDoc, Error> {
@@ -471,16 +506,23 @@ fn validate_phase(s: &Submission, active: usize) -> Result<(), Error> {
         }
         Phase::Complete(done) => {
             require(s.current.is_none(), "complete current identity")?;
-            let matches = || {
-                s.candidates
-                    .iter()
-                    .filter(|c| c.seq == done.seq && c.id == done.id && c.root == done.root)
-            };
-            require(matches().next().is_some(), "completion binding")?;
+            let winner = s
+                .completion_candidate()
+                .ok_or(Error::Invalid("completion binding"))?;
+            if winner.root == done.root {
+                require(winner.id == done.id, "completion binding")?;
+            } else {
+                let doc = checked_root(&done.root, &s.volume)?;
+                require(
+                    doc.seq == done.seq && GrainId::of(&done.root) == done.id,
+                    "completion binding",
+                )?;
+            }
             if let Some(r) = done.receipt {
                 require(
-                    matches().any(|c| {
+                    s.candidates.iter().any(|c| {
                         r.position.entry_seq != 0
+                            && c.root == done.root
                             && r.position.epoch.to_bytes() == c.request.epoch
                             && r.root_seq == c.seq
                             && r.stored_id == c.id

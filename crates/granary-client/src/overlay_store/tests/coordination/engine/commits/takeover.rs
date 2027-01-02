@@ -509,10 +509,9 @@ fn retained_evidence(f: &Fixture) -> (usize, BTreeSet<GrainId>, Option<u64>) {
 
 /// A first send whose answer never came, then a probe whose one GET fails:
 /// the first caller ends unresolved, before exhausting its budget. The next
-/// published caller re-probes under its own deadline, finds nothing landed
-/// at the unchanged parent, and retains exactly one more candidate over the
-/// same frozen manifest, its attempts still charged, before that lane lands
-/// and then its own capture does.
+/// published caller re-probes under its own deadline and finds the unchanged
+/// parent. It retries the saved candidate with the earlier attempt still
+/// charged, then publishes its own capture.
 #[tokio::test]
 async fn projected_takeover_reprobes_failed_read_cycle() {
     let mut outcomes = Vec::new();
@@ -591,7 +590,7 @@ async fn projected_takeover_reprobes_failed_read_cycle() {
             first.map(str::to_owned).map_err(str::to_owned),
             1,
             Some(1),
-            Some((2, 1, true, Some(2))),
+            Some((1, 1, true, Some(2))),
             Ok(()),
             Some(b"first lane".to_vec()),
             Some(b"second caller".to_vec()),
@@ -606,7 +605,7 @@ async fn projected_takeover_reprobes_failed_read_cycle() {
             row((false, false), Ok("Unresolved")),
             row((true, true), unresolved),
         ],
-        "a failed probe is re-probed under the next caller's deadline, one candidate more"
+        "the next caller re-probes and retains the same candidate"
     );
 }
 

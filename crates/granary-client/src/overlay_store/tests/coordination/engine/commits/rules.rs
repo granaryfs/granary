@@ -89,6 +89,12 @@ fn exhausted_boundary(
 
 fn sealed_boundary(runtime: &tokio::runtime::Runtime) -> (Fixture, RetainedCommit) {
     let fixture = runtime.block_on(Fixture::new());
+    fixture
+        .engine
+        .commit_cosigner
+        .lock()
+        .unwrap()
+        .replace(commit_cosigner());
     fixture.create("local", b"sealed");
     runtime.block_on(authenticate_registration(&fixture));
     let lane = runtime
@@ -332,8 +338,17 @@ fn landing_cut(
     runtime: &tokio::runtime::Runtime,
     change_live_stage: bool,
     suffix: Option<&[u8]>,
+    cosigned: bool,
 ) -> LandingCut {
     let fixture = runtime.block_on(Fixture::new());
+    if cosigned {
+        fixture
+            .engine
+            .commit_cosigner
+            .lock()
+            .unwrap()
+            .replace(commit_cosigner());
+    }
     let stage = fixture.create("local", b"sealed");
     runtime.block_on(authenticate_registration(&fixture));
     retained_landing_cut(runtime, fixture, stage, change_live_stage, suffix)
@@ -1043,6 +1058,118 @@ fn recovery_acknowledging_missing_reference_resends_the_exact_candidate_once() {
     );
 }
 
+#[test]
+fn acknowledged_resend_rejects_direct_landing_against_the_verified_slot() {
+    check_acknowledged_resend_landing(false);
+}
+
+#[test]
+fn acknowledged_resend_rejects_bound_landing_against_the_verified_slot() {
+    check_acknowledged_resend_landing(true);
+}
+
+/// Neither receipt can replace a slot the settlement walk has already verified.
+fn check_acknowledged_resend_landing(bound: bool) {
+    use granary_core::{authority_answer::Receipt, retained_submission::Role};
+
+    let runtime = current_thread_runtime();
+    let (fixture, lane) = sealed_boundary(&runtime);
+    fixture
+        .remote
+        .publication_plan
+        .lock()
+        .unwrap()
+        .extend([PublishPlan::Timeout, PublishPlan::MissingReference]);
+    runtime.block_on(budget::drive(&fixture, &lane, &mut Delay));
+    let record = budget::saved(&fixture);
+    let active = record.candidates[0].clone();
+    let mut history = active.clone();
+    history.number += 1;
+    history.role = Role::History;
+    let mut doc = granary_core::root::decode_root(&history.root).unwrap();
+    doc.timestamp.secs += 1;
+    let signed = crate::recovery::tests::sign_doc(doc, &super::selected::signer());
+    history.root = crate::recovery::tests::cosigned_envelopes(&signed, &commit_cosigner()).0;
+    history.id = GrainId::of(&history.root);
+    budget::rewrite(&fixture, |record| record.candidates.push(history.clone()));
+
+    let root = runtime.block_on(super::selected::one_file(
+        &fixture.remote,
+        b"foreign",
+        b"occupied",
+        [99; 16],
+    ));
+    fixture
+        .remote
+        .published
+        .lock()
+        .unwrap()
+        .insert(active.seq, root);
+    let candidate = if bound { &history } else { &active };
+    let receipt = Receipt {
+        position: Position {
+            epoch: Epoch::from_bytes(candidate.request.epoch),
+            entry_seq: 1,
+        },
+        root_seq: candidate.seq,
+        stored_id: candidate.id,
+    };
+    let plan = if bound {
+        PublishPlan::BoundLandedReceipt(receipt)
+    } else {
+        PublishPlan::LandedReceipt(receipt)
+    };
+    fixture
+        .remote
+        .publication_plan
+        .lock()
+        .unwrap()
+        .push_back(plan);
+    let (scratch, io, remote, local) = fixture.reload_carrier();
+    let observer_remote = Arc::downgrade(&remote);
+    let reads_at_dispatch = Arc::new(AtomicU64::new(u64::MAX));
+    let observer_reads = Arc::clone(&reads_at_dispatch);
+    *remote.publication_observer.lock().unwrap() = Some(Box::new(move || {
+        let remote = observer_remote.upgrade().unwrap();
+        observer_reads.store(remote.root_reads.load(Ordering::Relaxed), Ordering::Relaxed);
+        *remote.root_probe_fault.lock().unwrap() =
+            Some(RootStoreError::Backend("probe after dispatch".into()));
+    }));
+    let writer = local.writer_uuid();
+    drop(local);
+    let result = recovery_outcome(
+        &scratch,
+        &io,
+        &remote,
+        &runtime,
+        writer,
+        None,
+        Some(record.publication_id),
+        FaultControl::default(),
+    );
+    let saved = super::selected::retained(&mut start(&scratch, &io, 131)).unwrap();
+    assert!(!saved.is_complete(), "bound={bound}");
+    assert_eq!(remote.publication_sends.lock().unwrap().len(), 3);
+    assert!(remote.root_probe_fault.lock().unwrap().is_some());
+    assert_eq!(
+        remote.root_reads.load(Ordering::Relaxed),
+        reads_at_dispatch.load(Ordering::Relaxed),
+        "bound={bound}: numbered root reread after dispatch"
+    );
+    assert_eq!(
+        saved
+            .candidates
+            .iter()
+            .map(|c| (c.id, c.role))
+            .collect::<Vec<_>>(),
+        [(active.id, Role::Active), (history.id, Role::History)]
+    );
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        "intent refused: RecoveryResendInvalidAnswer"
+    );
+}
+
 /// Public settlement cannot reserve a resend before a repair has a replacement.
 #[test]
 fn settlement_ignores_resend_consent_for_pending_reference_repair() {
@@ -1726,7 +1853,7 @@ fn m13_finish_rederives_and_binds_the_exact_signed_landing() {
         .build()
         .unwrap();
 
-    let substituted = landing_cut(&runtime, false, None);
+    let substituted = landing_cut(&runtime, false, None, false);
     let mut doc = granary_core::root::decode_root(&substituted.record.candidates[0].root).unwrap();
     doc.timestamp.secs += 1;
     doc.sigs.clear();
@@ -1754,7 +1881,7 @@ fn m13_finish_rederives_and_binds_the_exact_signed_landing() {
         "different signed timestamp passed the finish-seam binding"
     );
 
-    let failed_read = landing_cut(&runtime, false, None);
+    let failed_read = landing_cut(&runtime, false, None, false);
     crate::recovery::landing_hooks_for_test(crate::recovery::LandingHooks {
         witness_failure: true,
         ..crate::recovery::LandingHooks::default()
@@ -1783,7 +1910,7 @@ fn m13_finish_rederives_and_binds_the_exact_signed_landing() {
         events.recover()
     );
 
-    let valid = landing_cut(&runtime, false, None);
+    let valid = landing_cut(&runtime, false, None, false);
     let expected = valid.record.candidates[0].root.clone();
     let sends = valid.remote.publication_sends.lock().unwrap().len();
     run_landing_cut(&valid, &runtime).unwrap();
@@ -1804,7 +1931,7 @@ fn incomplete_landing_repair_prefers_the_exact_stored_candidate_without_sending(
         .enable_all()
         .build()
         .unwrap();
-    let cut = landing_cut(&runtime, false, None);
+    let cut = landing_cut(&runtime, false, None, false);
     let mut local = start(&cut.scratch, &cut.io, 138);
     let base = cut.remote.published.lock().unwrap()[&1].clone();
     let mut opened = header();
@@ -1912,7 +2039,7 @@ fn landed_refresh_retry_uses_the_callers_advancing_clock() {
         .enable_all()
         .build()
         .unwrap();
-    let cut = landing_cut(&runtime, false, None);
+    let cut = landing_cut(&runtime, false, None, false);
     cut.remote.unknown.store(true, Ordering::Relaxed);
     cut.remote.hold_first.store(true, Ordering::Relaxed);
     let remote = cut.remote.clone();
@@ -1948,6 +2075,12 @@ fn m14_b2_completes_and_installs_the_highest_matching_candidate() {
         .unwrap();
     let fixture = runtime.block_on(Fixture::new());
     runtime.block_on(authenticate_registration(&fixture));
+    fixture
+        .engine
+        .commit_cosigner
+        .lock()
+        .unwrap()
+        .replace(commit_cosigner());
     let lane = runtime
         .block_on(
             fixture
@@ -1956,12 +2089,7 @@ fn m14_b2_completes_and_installs_the_highest_matching_candidate() {
         )
         .unwrap();
     let initial_record = budget::saved(&fixture);
-    let mut earlier = granary_core::root::decode_root(&initial_record.candidates[0].root).unwrap();
-    earlier.sigs.push(RootSig {
-        key_id: [98; 32],
-        sig: [0; 64],
-    });
-    let earlier = granary_core::root::encode_root(&earlier).unwrap();
+    let earlier = granary_store::testkit::resign_cosigned_root(&initial_record.candidates[0].root);
     fixture
         .remote
         .published
@@ -2005,11 +2133,22 @@ fn m14_b2_completes_and_installs_the_highest_matching_candidate() {
         key_id: key.key_id(),
         sig: key.sign(&granary_core::root::signing_prefix_of(&prepared_doc).unwrap()),
     });
-    higher.root = granary_core::root::encode_root(&prepared_doc).unwrap();
+    let (retained, stored) = crate::recovery::tests::cosigned_envelopes(
+        &granary_core::root::encode_root(&prepared_doc).unwrap(),
+        &commit_cosigner(),
+    );
+    higher.root = retained;
     higher.id = GrainId::of(&higher.root);
     higher.seq = granary_core::root::decode_root(&higher.root).unwrap().seq;
     higher.number += 1;
     higher.evidence = granary_core::retained_submission::Evidence::default();
+    higher.evidence.start().unwrap();
+    fixture
+        .remote
+        .published
+        .lock()
+        .unwrap()
+        .insert(higher.seq, stored.clone());
     record.candidates.push(higher.clone());
     record.generation += 1;
     runtime
@@ -2030,22 +2169,13 @@ fn m14_b2_completes_and_installs_the_highest_matching_candidate() {
     let PublicationOutcome::Landed(done) = &result.outcome else {
         panic!("variant landing did not complete before dispatch: {result:?}")
     };
+    assert_eq!(
+        (done.seq, done.id, &done.root),
+        (higher.seq, GrainId::of(&stored), &stored)
+    );
     let record = budget::saved(&fixture);
-    let higher = record
-        .candidates
-        .iter()
-        .find(|candidate| candidate.id == done.id)
-        .unwrap()
-        .clone();
-    let stored_higher = fixture
-        .remote
-        .published
-        .lock()
-        .unwrap()
-        .get(&higher.seq)
-        .unwrap()
-        .clone();
-    assert_ne!(higher.id, GrainId::of(&stored_higher));
+    assert!(record.candidates.contains(&higher));
+    assert_ne!(higher.id, done.id);
     assert_eq!(
         (
             record.phase,
@@ -2054,10 +2184,10 @@ fn m14_b2_completes_and_installs_the_highest_matching_candidate() {
         ),
         (
             granary_core::retained_submission::Phase::Complete(done.clone()),
-            stored_higher,
+            stored,
             sends,
         ),
-        "(candidate completion, installed stored variant, publication sends)"
+        "(stored completion, installed stored root, publication sends)"
     );
 }
 
@@ -2069,7 +2199,7 @@ fn m15_requires_retained_checkpoint_material_and_preserves_journal_on_read_failu
         .unwrap();
     let mut cases = 0;
     for material in ["missing", "foreign"] {
-        let cut = landing_cut(&runtime, false, None);
+        let cut = landing_cut(&runtime, false, None, false);
         crate::recovery::landing_hooks_for_test(crate::recovery::LandingHooks {
             checkpoint_failure: true,
             ..crate::recovery::LandingHooks::default()
@@ -2112,7 +2242,7 @@ fn m15_requires_retained_checkpoint_material_and_preserves_journal_on_read_failu
         cases += 1;
     }
 
-    let valid = landing_cut(&runtime, true, None);
+    let valid = landing_cut(&runtime, true, None, false);
     let root = valid.record.candidates[0].root.clone();
     let sends = valid.remote.publication_sends.lock().unwrap().len();
     run_landing_cut(&valid, &runtime).unwrap();
@@ -2840,6 +2970,14 @@ fn installed_release_binds_header_root_and_sequence() {
                     .await
             })
             .unwrap();
+        if variant {
+            fixture
+                .engine
+                .commit_cosigner
+                .lock()
+                .unwrap()
+                .replace(commit_cosigner());
+        }
         let lane = runtime
             .block_on(
                 fixture
@@ -2862,12 +3000,7 @@ fn installed_release_binds_header_root_and_sequence() {
         let candidate = &record.candidates[0];
         let mut stored = candidate.root.clone();
         if variant {
-            let mut doc = granary_core::root::decode_root(&stored).unwrap();
-            doc.sigs.push(RootSig {
-                key_id: [98; 32],
-                sig: [0; 64],
-            });
-            stored = granary_core::root::encode_root(&doc).unwrap();
+            stored = granary_store::testkit::resign_cosigned_root(&stored);
         }
         fixture
             .remote

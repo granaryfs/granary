@@ -9,7 +9,12 @@ use crate::overlay_test_support::current_thread_runtime;
 /// An exhausted publication whose verified landing is durable, but whose
 /// owner was displaced before registering the landing.
 fn displaced(runtime: &tokio::runtime::Runtime, variant: bool, suffix: bool) -> LandingCut {
-    let cut = landing_cut(runtime, false, suffix.then_some(b"suffix".as_slice()));
+    let cut = landing_cut(
+        runtime,
+        false,
+        suffix.then_some(b"suffix".as_slice()),
+        variant,
+    );
     let stored = super::archived::published(&cut.record, variant, false);
     let candidate = &cut.record.candidates[0];
     cut.remote

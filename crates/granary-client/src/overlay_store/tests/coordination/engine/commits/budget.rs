@@ -95,7 +95,10 @@ fn fenced(f: &Fixture) -> bool {
 }
 
 /// A sealed commit of one new file, `dirty`, and the answers to its next sends.
-async fn sealed(plan: &[PublishPlan], bound: Duration) -> (Fixture, crate::RetainedCommit) {
+pub(super) async fn sealed(
+    plan: &[PublishPlan],
+    bound: Duration,
+) -> (Fixture, crate::RetainedCommit) {
     let f = Fixture::new().await;
     f.create("dirty", b"uncommitted");
     let lane = f
@@ -2027,11 +2030,10 @@ async fn commit_lands_after_epoch_mismatch_retires_the_only_candidate() {
     assert_eq!(published::head_file(&f, "remote"), Some(Vec::new()));
 }
 
-/// The probe before a prepared candidate's first send fails in more runs than a
-/// record has room for candidates. Each run replaces the unsent candidate of
-/// the run before, so the commit still lands once the probes answer.
+/// Failed dispatch probes preserve the prepared candidate and its dispatch budget.
+/// The stale-base case prepares a replacement for the foreign parent once.
 #[tokio::test]
-async fn commit_lands_after_more_failed_dispatch_probes_than_a_record_holds() {
+async fn failed_dispatch_probes_keep_the_prepared_candidate() {
     for plan in [&[][..], &[PublishPlan::StaleForeign]] {
         let earlier = plan.len();
         let (f, lane) = sealed(plan, Duration::from_mins(5)).await;
@@ -2047,23 +2049,21 @@ async fn commit_lands_after_more_failed_dispatch_probes_than_a_record_holds() {
         );
         for run in 0..=retained::MAX_CANDIDATES {
             let before = saved(&f);
-            let head = *f
-                .remote
-                .published
-                .lock()
-                .unwrap()
-                .last_key_value()
-                .unwrap()
-                .0;
-            let slots = crate::recovery::candidate_seqs(&before);
-            // A run probes each candidate position, then the published chain to
-            // merge, then the positions of the new record. The first run saves
-            // the verified chain, so later runs read only its head.
-            let chain = if run == 0 { head } else { 1 };
-            let failing = f.remote.probes.load(Ordering::Relaxed)
-                + u64::try_from(slots.len()).unwrap()
-                + chain
-                + 1;
+            let replaces = earlier != 0 && run == 0;
+            let probes_before_dispatch = if replaces {
+                let head = *f
+                    .remote
+                    .published
+                    .lock()
+                    .unwrap()
+                    .last_key_value()
+                    .unwrap()
+                    .0;
+                u64::try_from(crate::recovery::candidate_seqs(&before).len()).unwrap() + head
+            } else {
+                0
+            };
+            let failing = f.remote.probes.load(Ordering::Relaxed) + probes_before_dispatch + 1;
             f.remote.failed_probe.store(failing, Ordering::Relaxed);
             let result = drive(&f, &lane, &mut Delay).await;
             let after = saved(&f);
@@ -2086,13 +2086,17 @@ async fn commit_lands_after_more_failed_dispatch_probes_than_a_record_holds() {
                 (
                     "Unresolved".to_owned(),
                     failing,
-                    before.candidates.last().unwrap().number + 1,
+                    before.candidates.last().unwrap().number + u64::from(replaces),
                     1,
                     false,
                     earlier,
                 ),
                 "{earlier} earlier sends run {run}: (outcome, last probe, last candidate, unsent, fenced, sends): {result:?}"
             );
+            assert_eq!(after.phase, Phase::Ready);
+            if !replaces {
+                assert_eq!(after.candidates, before.candidates);
+            }
         }
         let landed = drive(&f, &lane, &mut Delay).await;
         assert_eq!(

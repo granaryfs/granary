@@ -104,6 +104,7 @@ fn a_landed_report_names_the_new_root_and_the_replaced_version() {
             report.outcome = Outcome::Landed;
             report.route = Some(route);
             report.completion = Some(Winner {
+                signers: Vec::new(),
                 seq: 1,
                 id,
                 manifest_root: Some(manifest),
