@@ -211,3 +211,18 @@ fn alpha_maxima_and_sequence_head_policy_are_independent() {
     }
     assert_eq!(ROOT_MAX_BYTES, 65_536);
 }
+
+#[test]
+fn decode_alpha_root_error_exposes_underlying_decode_source() {
+    use std::error::Error as _;
+
+    assert!(DecodeAlphaRootError::LegacyFormat.source().is_none());
+    let wrapped = DecodeAlphaRootError::Decode(DecodeError::Truncated);
+    let source = wrapped
+        .source()
+        .expect("Decode variant must expose DecodeError as source");
+    assert_eq!(
+        source.downcast_ref::<DecodeError>(),
+        Some(&DecodeError::Truncated)
+    );
+}

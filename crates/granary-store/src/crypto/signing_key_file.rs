@@ -302,4 +302,4 @@ pub fn decode_probe(bytes: &[u8]) -> bool {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

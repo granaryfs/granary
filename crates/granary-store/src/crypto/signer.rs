@@ -7,7 +7,7 @@ use std::fmt;
 
 use granary_core::signature::{KeyFingerprint, SignatureAlgorithm, SignatureSuite};
 
-use super::{fingerprint_public_key, has_signer_selector, mldsa87, mldsa87_p384};
+use super::{fingerprint_public_key, has_signer_selector, mldsa87_p384, verify_suite_pinned};
 
 /// Why a signer could not return verified signature bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,15 +169,17 @@ impl Signer {
         if self.algorithm().parameters().signature_len != Some(signature.len()) {
             return Err(SigningError::Length);
         }
-        let verify = match self.suite {
-            SignatureSuite::Mldsa87 => mldsa87::verify_pinned,
-            SignatureSuite::Mldsa87P384 => mldsa87_p384::verify_pinned,
-        };
-        verify(self.fingerprint, &self.public, message, &signature)
-            .map_err(|_| SigningError::Verification)?;
+        verify_suite_pinned(
+            self.suite,
+            self.fingerprint,
+            &self.public,
+            message,
+            &signature,
+        )
+        .map_err(|_| SigningError::Verification)?;
         Ok(signature)
     }
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

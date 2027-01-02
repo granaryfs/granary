@@ -774,6 +774,34 @@ fn decode_expected_checks_the_volume_before_the_seq() {
 }
 
 #[test]
+fn check_expected_location_reports_volume_before_seq_and_formats_errors() {
+    let vol = VolumeName::new("granary-test".to_owned()).unwrap();
+    assert_eq!(check_expected_location(&vol, 1, "granary-test", 1), Ok(()));
+    let vol_err = check_expected_location(&vol, 1, "other-vol", 2).unwrap_err();
+    assert_eq!(
+        vol_err,
+        RootLocationError::VolumeMismatch {
+            expected: "other-vol".to_owned(),
+            found: "granary-test".to_owned(),
+        }
+    );
+    assert_eq!(
+        vol_err.to_string(),
+        "root names volume granary-test, expected other-vol"
+    );
+    let seq_err = check_expected_location(&vol, 1, "granary-test", 2).unwrap_err();
+    assert_eq!(
+        seq_err,
+        RootLocationError::SeqMismatch {
+            expected: 2,
+            found: 1,
+        }
+    );
+    assert_eq!(seq_err.to_string(), "root carries seq 1, expected 2");
+    let _: &dyn std::error::Error = &vol_err;
+}
+
+#[test]
 fn link_accepts_the_ancestor_the_child_names() {
     let bytes = seq1_bytes();
     let doc = check_link(Some(GrainId::of(&bytes)), &bytes, "granary-test", 1)

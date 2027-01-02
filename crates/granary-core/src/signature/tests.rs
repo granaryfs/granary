@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-use super::publisher_fingerprints::{PublisherFingerprintSetError, PublisherFingerprints};
 use super::*;
 
 #[test]
@@ -307,5 +306,65 @@ fn publisher_fingerprint_set_error_describes_each_refusal() {
         ),
     ] {
         assert_eq!(error.to_string(), reason);
+        let _: &dyn std::error::Error = &error;
+    }
+}
+
+#[test]
+fn publisher_fingerprints_membership_binds_algorithm_and_digest() {
+    let standard = KeyFingerprint::from_parts(SignatureAlgorithm::Mldsa87, [1; 32]).unwrap();
+    let hybrid_same_digest =
+        KeyFingerprint::from_parts(SignatureAlgorithm::Mldsa87P384, [1; 32]).unwrap();
+    let other = KeyFingerprint::from_parts(SignatureAlgorithm::Mldsa87, [2; 32]).unwrap();
+    let set = PublisherFingerprints::new(&[standard]).unwrap();
+
+    assert!(set.contains(standard));
+    assert!(!set.contains(hybrid_same_digest));
+    assert!(!set.contains(other));
+}
+
+#[test]
+fn allowed_signature_suites_cover_nonempty_subsets_and_refuse_empty_or_duplicate() {
+    assert_eq!(
+        SignatureSuite::ALL,
+        &[SignatureSuite::Mldsa87, SignatureSuite::Mldsa87P384]
+    );
+    let all = AllowedSignatureSuites::all();
+    assert_eq!(AllowedSignatureSuites::new(SignatureSuite::ALL), Ok(all));
+    for &suite in SignatureSuite::ALL {
+        assert!(all.contains(suite));
+        let single = AllowedSignatureSuites::new(&[suite]).unwrap();
+        assert!(single.contains(suite));
+    }
+    assert!(
+        !AllowedSignatureSuites::new(&[SignatureSuite::Mldsa87])
+            .unwrap()
+            .contains(SignatureSuite::Mldsa87P384)
+    );
+    assert!(
+        !AllowedSignatureSuites::new(&[SignatureSuite::Mldsa87P384])
+            .unwrap()
+            .contains(SignatureSuite::Mldsa87)
+    );
+    assert_eq!(
+        AllowedSignatureSuites::new(&[]),
+        Err(AllowedSignatureSuitesError::Empty)
+    );
+    assert_eq!(
+        AllowedSignatureSuites::new(&[SignatureSuite::Mldsa87, SignatureSuite::Mldsa87]),
+        Err(AllowedSignatureSuitesError::Duplicate)
+    );
+    for (error, text) in [
+        (
+            AllowedSignatureSuitesError::Empty,
+            "allowed signature suite set is empty",
+        ),
+        (
+            AllowedSignatureSuitesError::Duplicate,
+            "duplicate allowed signature suite",
+        ),
+    ] {
+        assert_eq!(error.to_string(), text);
+        let _: &dyn std::error::Error = &error;
     }
 }
