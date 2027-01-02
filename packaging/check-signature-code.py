@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 # SPDX-License-Identifier: Apache-2.0
-"""Check which GranaryFS functions of a built program can reach Ed25519, RSA or P-256 signature code.
+"""Check which GranaryFS functions of a built program can reach signature code that they must not use.
 
   python3 -I packaging/check-signature-code.py PROGRAM... -- COMMAND...
 
@@ -13,6 +13,8 @@ released programs are back in their place.
 From each signature function, the check follows the references backwards and
 stops at the first GranaryFS function on each path. ALLOWED and KNOWN below hold
 the callers. Any other caller fails, and so does an entry without a caller.
+Ed25519 and RSA always need an entry. ECDSA and ML-DSA need one only if a path
+reaches them without rustls, rustls-webpki or rcgen.
 
 References from data count as much as calls. A trait object names its functions
 in a table, and rustls names its algorithms in lists, so a path may lead through
@@ -23,9 +25,11 @@ that reads it.
 A function that the compiler inlined counts as a part of its caller, so a listed
 caller also covers the functions inside it.
 
-The check cannot tell P-256 from P-384 below rustls and rcgen, because
-aws-lc-rs uses the same functions for both curves. It does not look into the C
-code of AWS-LC, whose shared tables name every algorithm.
+The check cannot see a curve or a parameter set. Below rustls and rustls-webpki,
+P-256 and P-521 look like P-384, and ML-DSA-44 and ML-DSA-65 look like
+ML-DSA-87. It also misses a new algorithm constant inside an allowed caller. It
+does not look into the C code of AWS-LC, whose shared tables name every
+algorithm.
 """
 
 from bisect import bisect_right
@@ -39,16 +43,22 @@ import subprocess
 import sys
 import tempfile
 
-# Ed25519, RSA and the functions that accept or make keys of several types. A
-# wrapper can be inlined into its caller, so most rows name a whole module.
+# The signature code of aws-lc-rs and the functions that accept or make keys of
+# several types. A wrapper can be inlined into its caller, so most rows name a
+# whole module.
 SIGNATURE_CODE = re.compile(r"""[<&]*(?:
-    aws_lc_rs::(?:ed25519|rsa)::
+    aws_lc_rs::(?:ec|ed25519|pqdsa|rsa)::
     | aws_lc_rs::signature::parse_public_key$
     | rcgen::key_pair::KeyPair>::(?:from_|generate)
     | rustls::crypto::aws_lc_rs::(?:default_provider$|SUPPORTED_SIG_ALGS$|sign::(?:any_|Ed25519|Rsa))
     | rustls::crypto::ring::(?:default_provider$|SUPPORTED_SIG_ALGS$|sign::)
     | (?:ring::(?:ec|ed25519|rsa|signature)|webpki::ring_algs)::
 )""", re.VERBOSE)
+# ECDSA and ML-DSA use the same functions for every curve and size, and the
+# allowed P-384 and ML-DSA-87 reach them through these crates. So only a caller
+# that gets there without them counts.
+ECDSA_OR_MLDSA = re.compile(r"[<&]*aws_lc_rs::(?:ec|pqdsa)::")
+TLS_CRATES = {"rcgen", "rustls", "webpki"}
 
 CHECK = "<aws_lc_rs::ed25519::EdDSAParameters as aws_lc_rs::signature::VerificationAlgorithm>::verify_sig"
 CHECK_DIGEST = "<aws_lc_rs::ed25519::EdDSAParameters as aws_lc_rs::signature::VerificationAlgorithm>::verify_digest_sig"
@@ -209,6 +219,7 @@ class References:
         """Return the sections that refer to each section."""
         sources = defaultdict(set)
         in_code = None
+        from_data = False
         for line in run_tool("readelf", "--relocs", "--wide", program).splitlines():
             if line.startswith("Relocation section"):
                 table = line.split("'")[1]
@@ -229,22 +240,26 @@ class References:
                     continue  # A jump table.
                 target += int(sign + addend, 16)
                 if relative and kind.startswith("R_X86_64"):
-                    target += 4  # x86-64 counts from the end of the four address bytes.
+                    # x86-64 counts from the end of the instruction, which is the end of the four address
+                    # bytes unless a constant follows, as in a comparison. Such an instruction only reads or
+                    # writes data there. It cannot call a function or load its address, so it hides no path.
+                    target += 4
             source = self.section_at(int(address, 16))
             if source is None:
                 raise ValueError(f"the map of {program.name} has no section at {address}")
             target = self.section_at(target)
             if target is not None and target != source:
                 sources[target].add(source)
-        if not sources:
-            raise ValueError(f"{program.name} has no references, so link it with --emit-relocs")
+                from_data = from_data or not in_code
+        if not from_data:
+            raise ValueError(f"{program.name} has no references from data, so link it with a linker that keeps them")
         return sources
 
-    def callers(self, function, signature_functions, avoid=""):
+    def callers(self, function, signature_functions, avoid=frozenset()):
         """Return the first GranaryFS functions on the paths to a signature function.
 
         A path ends at another signature function, which has callers of its own.
-        With avoid, leave out the paths through that crate.
+        Leave out the paths through the crates in avoid.
         """
         found, seen, pending = set(), {function}, [function]
         while pending:
@@ -255,8 +270,7 @@ class References:
                     found.add(None)
                 elif own:
                     found |= own
-                elif not avoid or not self.names[source] or not all(
-                        avoid in crates_of(name) for name in self.names[source]):
+                elif not self.names[source] or any(avoid.isdisjoint(crates_of(name)) for name in self.names[source]):
                     pending.append(source)
         return found
 
@@ -267,9 +281,11 @@ class References:
         functions = {section: names for section, names in functions.items() if names}
         uses = {}
         for section, names in functions.items():
-            callers = self.callers(section, functions)
-            direct = {crate: self.callers(section, functions, avoid=crate) for crate in crates}
-            for caller in callers - {None} or ({NO_CALLER} if not callers else ()):
+            callers = self.callers(section, functions) or {NO_CALLER}
+            if all(map(ECDSA_OR_MLDSA.match, names)):
+                callers &= self.callers(section, functions, avoid=TLS_CRATES) | {NO_CALLER}
+            direct = {crate: self.callers(section, functions, avoid={crate}) for crate in crates}
+            for caller in callers - {None}:
                 through = {crate for crate in crates if caller not in direct[crate]}
                 uses.update({(caller, name): through for name in names})
         return uses

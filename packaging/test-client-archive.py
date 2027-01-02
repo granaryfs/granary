@@ -508,6 +508,9 @@ pub mod ed25519 {
     }
 }
 pub mod rsa { #[inline(never)] pub fn sign(data: &[u8]) -> u8 { core::hint::black_box(data)[0] ^ 1 } }
+pub mod ec {
+    #[inline(never)] pub fn sign(data: &[u8]) -> u8 { core::hint::black_box(data)[0] ^ 64 }
+}
 pub mod signature {
     pub struct UnparsedPublicKey<'a>(pub &'a [u8]);
     impl UnparsedPublicKey<'_> {
@@ -520,6 +523,9 @@ OBJECT_STORE = """#![no_std]
 pub trait Signer { fn sign(&self, data: &[u8]) -> u8; }
 pub struct Rsa;
 impl Signer for Rsa { fn sign(&self, data: &[u8]) -> u8 { aws_lc_rs::rsa::sign(data) ^ 16 } }
+"""
+RUSTLS = """#![no_std]
+#[inline(never)] pub fn handshake(data: &[u8]) -> u8 { aws_lc_rs::ec::sign(core::hint::black_box(data)) ^ 128 }
 """
 GRAN = """
 use std::hint::black_box;
@@ -541,18 +547,19 @@ RSA_SIGN = "aws_lc_rs::rsa::sign"
 class SignatureCodeTests(ScratchTest):
     """Check programs made from crates that have the names of the real ones."""
 
-    def check(self, calls="", items="", *, program=GRAN, library=OBJECT_STORE, second="",
+    def check(self, calls="", items="", *, program=GRAN, library=OBJECT_STORE, second="{build}",
               allowed=(("gran::store::", "object_store", ""),), known=(("gran::card::check", VERIFY),)):
         """Link gran from the template with more calls and items, then check it against the lists."""
         scratch = self.scratch()
         gran = scratch / "release/gran"
         gran.parent.mkdir()
         rustc = "rustc --edition 2024 -O -C link-arg=-fuse-ld=bfd -C codegen-units=1 -C symbol-mangling-version=v0 -L ."
-        uses = "--extern aws_lc_rs --extern object_store"
+        uses = "--extern aws_lc_rs --extern object_store --extern rustls"
         build = f"{rustc} --crate-name gran {uses} -o release/gran gran.rs"
         for name, source, command in (
             ("aws_lc_rs", AWS_LC_RS, f"{rustc} --crate-type rlib aws_lc_rs.rs"),
             ("object_store", library, f"{rustc} --crate-type rlib --extern aws_lc_rs object_store.rs"),
+            ("rustls", RUSTLS, f"{rustc} --crate-type rlib --extern aws_lc_rs rustls.rs"),
             ("gran", f"{program}{calls}}}\n{items}", build),
         ):
             write(scratch / f"{name}.rs", source)
@@ -568,7 +575,7 @@ import sys
 script = run_path(sys.argv[1])
 script["main"].__globals__.update(literal_eval(sys.argv[2]))
 sys.exit(script["main"](sys.argv[3:]))
-""", PACKAGING / "check-signature-code.py", repr(lists), gran, "--", *shlex.split(f"{second} {build}")],
+""", PACKAGING / "check-signature-code.py", repr(lists), gran, "--", "sh", "-c", second.format(build=build)],
             cwd=scratch, capture_output=True, text=True, timeout=60)
         # The released program stays as it was, and nothing else stays beside it.
         self.assertEqual(gran.read_bytes(), released)
@@ -614,6 +621,19 @@ sys.exit(script["main"](sys.argv[3:]))
                             "nothing matches the allowed caller gran::store::, so remove it from ALLOWED, "
                             "or correct it if a name changed")
 
+    def test_ecdsa_is_allowed_only_through_the_tls_crates(self):
+        self.assertEqual(self.check("black_box(rustls::handshake(key));").stderr, "")
+        result = self.check("black_box((rustls::handshake(key), pin::sign(key)));", "mod pin { #[inline(never)] "
+                            "pub fn sign(key: &[u8]) -> u8 { aws_lc_rs::ec::sign(key) ^ 32 } }")
+        self.assert_refused(result, self.new_use("gran::pin::sign", "aws_lc_rs::ec::sign"))
+
+    def test_a_second_link_without_references_from_data_is_refused(self):
+        result = self.check(second="{build} && objcopy --remove-section='.rela.*data*' --remove-section='.rela.*array' "
+                            "release/gran")
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stderr, "Could not check the signature code: gran has no references from data, "
+                         "so link it with a linker that keeps them\n")
+
     def test_signature_code_without_a_granaryfs_caller_is_refused(self):
         # The C library calls every function of .init_array before main.
         result = self.check(library=f"""{OBJECT_STORE}
@@ -655,7 +675,7 @@ core::arch::global_asm!(".set \\"$x.1\\", {fetch}", fetch = sym fetch);
         for part, call in (("code", f"if {changed} {{ black_box(card::check(key)); }}"),
                            ("data", f"static TABLE: u64 = if {changed} {{ 1 }} else {{ 2 }}; black_box(&TABLE);")):
             with self.subTest(part=part):
-                result = self.check(call, second="env CHANGED=1")
+                result = self.check(call, second="CHANGED=1 {build}")
                 self.assertEqual(result.returncode, 2)
                 self.assertEqual(result.stderr, "Could not check the signature code: the second link of gran "
                                  "has other code or data than the program\n")

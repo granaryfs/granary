@@ -51,6 +51,7 @@ multiple-versions = "warn"
 deny = [
     { name = "ring" }, { name = "ed25519-dalek" }, { name = "p256" }, { name = "rsa" },
     { name = "aws-lc-sys", wrappers = ["aws-lc-rs"] },
+    { name = "aws-lc-fips-sys", wrappers = ["aws-lc-rs"] },
 ]
 [bans.build]
 include-workspace = true        # without this, members' own build.rs are skipped
