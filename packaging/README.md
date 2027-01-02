@@ -120,7 +120,7 @@ The static client archive holds `gran`, the two systemd units
 and a drop-in for systemd 219, the mount guide, the Apache-2.0 license and the
 third-party notices. The
 [mount guide](../docs/operating-a-mount.md#install-the-static-client-archive) says
-how to install the x86_64 archive.
+how to install it.
 
 Use native x86_64 or arm64 GNU/Linux and the Rust toolchain pinned in
 `rust-toolchain.toml`. On Ubuntu 24.04, install `build-essential`, `musl-tools`,
@@ -206,14 +206,15 @@ package URLs. The AWS-LC license is stated at its crate, `aws-lc-sys`.
 Set up the GitHub `release` environment with the owner as a required reviewer.
 Allow deployments from `main` only. Enable immutable releases for the repository.
 
-In GitHub Actions, run **release** on `main`. Wait for the x86_64 build,
-reproducibility checks and container installation tests. The **assemble** job
+In GitHub Actions, run **release** on `main`. Wait for the x86_64 and arm64
+builds, reproducibility checks and container installation tests. The **assemble** job
 summary gives the commands to sign and push the annotated tag for the built
 commit. Check that GitHub verifies the signature, then have the owner approve
 the `release` deployment. The workflow publishes a GranaryFS prerelease.
-Assembly checks that the SHA-256 of `gran` in the static archive matches the
-client SBOM, which also covers the client DEB, RPM and RHEL 7 RPM. Both SBOMs
-are release downloads and appear in `SHA256SUMS`.
+Assembly checks that the SHA-256 of `gran` in each static archive matches the
+client SBOM of that architecture, which also covers its client DEB and RPM and,
+on x86_64, the RHEL 7 RPM. All four SBOMs are release downloads and appear in
+`SHA256SUMS`.
 
 For a GranaryFS package or static client archive, run
 `gh attestation verify FILE --repo granaryfs/granary --predicate-type https://cyclonedx.org/bom`
@@ -237,4 +238,5 @@ failed job and approve it again.
 
 To run the installation tests locally with Docker and a verified package folder,
 run `sh packaging/test-install-packages.sh release-packages` from the checkout
-that built the packages.
+that built the packages. It installs the packages for this machine, and tests
+CentOS 7 on x86_64 only.

@@ -24,7 +24,8 @@ PACKAGING = Path(__file__).resolve().parent
 ROOT = PACKAGING.parent
 WORKFLOW = ROOT / ".github/workflows/release.yml"
 GUARD = runpy.run_path(str(ROOT / "scripts/check-fork-guard.py"))
-ScratchTest = runpy.run_path(str(PACKAGING / "test-client-archive.py"))["ScratchTest"]
+ARCHIVE_TEST = runpy.run_path(str(PACKAGING / "test-client-archive.py"))
+ScratchTest = ARCHIVE_TEST["ScratchTest"]
 SUPPORT = runpy.run_path(str(ROOT / "scripts/workflow-test-support.py"))
 WRITE_EXECUTABLE = runpy.run_path(str(ROOT / "scripts/executable-test-support.py"))["write_executable"]
 RELEASE = runpy.run_path(str(PACKAGING / "assemble-release.py"))
@@ -33,6 +34,10 @@ DEBS = ("granary-client-0.1.0-alpha.1-linux-amd64.deb", "granary-server-0.1.0-al
 RPMS = ("granary-client-0.1.0-alpha.1-linux-x86_64.rpm", "granary-server-0.1.0-alpha.1-linux-x86_64.rpm")
 EL7 = "granary-client-0.1.0-alpha.1-el7-x86_64.rpm"
 ARCHIVE = "granary-client-0.1.0-alpha.1-linux-x86_64.tar.gz"
+ARM_DEBS = tuple(name.replace("amd64", "arm64") for name in DEBS)
+ARM_RPMS = tuple(name.replace("x86_64", "aarch64") for name in RPMS)
+ARM_ARCHIVE = ARCHIVE.replace("x86_64", "aarch64")
+ARM_TARGET = "aarch64-unknown-linux-musl"
 # A stand-in that only notes how it was called.
 LOG_CALL = """\
 import json, os, sys
@@ -41,9 +46,13 @@ with open(os.environ["LOG"], "a") as log:
 """
 SBOMS = ("granary-client-0.1.0-alpha.1-linux-x86_64.cdx.json",
          "granary-server-0.1.0-alpha.1-linux-x86_64.cdx.json")
+ARM_SBOMS = tuple(name.replace("x86_64", "aarch64") for name in SBOMS)
+DOWNLOADS = (EL7, *DEBS, *RPMS, *SBOMS, ARCHIVE, f"{ARCHIVE}.sha256",
+             *ARM_DEBS, *ARM_RPMS, *ARM_SBOMS, ARM_ARCHIVE, f"{ARM_ARCHIVE}.sha256")
 SBOM_VERIFY = "gh attestation verify FILE --repo granaryfs/granary --predicate-type https://cyclonedx.org/bom"
 ATTEST_ACTION = "actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6"
-GRAN = b"a small gran program\n"
+GRAN = ARCHIVE_TEST["elf_program"]()
+ARM_GRAN = ARCHIVE_TEST["elf_program"](machine=183)
 GRAN_DIGEST = hashlib.sha256(GRAN).hexdigest()
 GRAN_MEMBER = f"{ARCHIVE.removesuffix('.tar.gz')}/gran"
 APPLICATION_SBOM = runpy.run_path(str(PACKAGING / "test-sbom.py"))["application_sbom"]
@@ -71,16 +80,13 @@ class ReleaseTest(ScratchTest):
         for name in ("assemble-release.py", "test-install-packages.sh"):
             script = self.source / "packaging" / name
             script.symlink_to(PACKAGING / name)
-        self.bundle = self.directory / "release-build"
+        self.builds = self.directory / "release-build"
+        self.bundle = self.builds / "x86_64"
+        self.arm_bundle = self.builds / "aarch64"
         self.packages = self.bundle / "release-packages"
         self.archive = self.bundle / "release-archive"
-        for directory in (self.packages, self.archive):
-            directory.mkdir(parents=True)
-        for name in (EL7, *DEBS, *RPMS):
-            (self.packages / name).write_text(name)
-        for name, binary, program in zip(SBOMS, ("gran", "granary-server"), (GRAN, b"server\n")):
-            (self.packages / name).write_text(json.dumps(APPLICATION_SBOM(program, binary, VERSION)))
-        self.write_archive([(GRAN_MEMBER, GRAN)])
+        self.write_build(self.bundle, (EL7, *DEBS, *RPMS), SBOMS, ARCHIVE, GRAN, "x86_64-unknown-linux-musl")
+        self.write_build(self.arm_bundle, (*ARM_DEBS, *ARM_RPMS), ARM_SBOMS, ARM_ARCHIVE, ARM_GRAN, ARM_TARGET)
         self.output = self.directory / "final"
         self.outputs = self.directory / "outputs"
         self.artifacts = self.scratch()
@@ -92,6 +98,7 @@ class ReleaseTest(ScratchTest):
             "PATH": f"{self.bin}{os.pathsep}{os.environ['PATH']}",
             "GITHUB_OUTPUT": str(self.outputs), "GITHUB_STEP_SUMMARY": "", "LC_ALL": "C", "LOG": str(self.log),
         }
+        self.machine("x86_64")
 
     def run_command(self, *args, directory=None, settings=None, script=None):
         """Run a release command with the fixture inputs and capture its result."""
@@ -102,9 +109,9 @@ class ReleaseTest(ScratchTest):
         """Put sections below the licence comment and title of the release notes."""
         self.notes.write_text(f"<!-- A licence comment. -->\n\n# Release notes\n\n{sections}")
 
-    def write_archive(self, entries):
+    def write_archive(self, entries, directory=None, name=ARCHIVE):
         """Write a tar.gz and a matching sidecar, using a symlink for an entry with no bytes."""
-        path = self.archive / ARCHIVE
+        path = (directory or self.archive) / name
         with tarfile.open(path, "w:gz", format=tarfile.USTAR_FORMAT) as archive:
             for name, data in entries:
                 member = tarfile.TarInfo(name)
@@ -116,13 +123,24 @@ class ReleaseTest(ScratchTest):
                     member.size = len(data)
                     archive.addfile(member, io.BytesIO(data))
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        (self.archive / f"{ARCHIVE}.sha256").write_text(f"{digest}  {ARCHIVE}\n")
+        path.with_name(f"{path.name}.sha256").write_text(f"{digest}  {path.name}\n")
 
-    def assemble(self, error=None):
+    def write_build(self, bundle, package_names, sbom_names, name, gran, target):
+        """Write one build fixture with names independent of the release assembler."""
+        packages, archive = bundle / "release-packages", bundle / "release-archive"
+        for directory in (packages, archive):
+            directory.mkdir(parents=True)
+        for package in package_names:
+            (packages / package).write_text(package)
+        for sbom, binary, program in zip(sbom_names, ("gran", "granary-server"), (gran, b"server\n")):
+            (packages / sbom).write_text(json.dumps(APPLICATION_SBOM(program, binary, VERSION, target)))
+        self.write_archive([(f"{name.removesuffix('.tar.gz')}/gran", gran)], archive, name)
+
+    def assemble(self, error=None, *, bundle=None):
         """Assemble the fixture or assert that assembly refuses it."""
         script = self.source / "packaging/assemble-release.py"
         self.assertTrue(script.is_file(), "assemble-release.py is missing")
-        result = self.run_command(sys.executable, "-I", script, "assemble", self.bundle, self.output)
+        result = self.run_command(sys.executable, "-I", script, "assemble", bundle or self.builds, self.output)
         if error:
             self.assertNotEqual(result.returncode, 0, result.stdout)
             self.assertIn(error, result.stderr)
@@ -133,6 +151,67 @@ class ReleaseTest(ScratchTest):
         else:
             self.assertEqual(result.returncode, 0, result.stderr)
             return (self.output / "release-notes.md").read_text()
+
+    def test_release_requires_both_architectures_and_accepts_the_complete_set(self):
+        """Require both build directories even when a valid x86_64 bundle is supplied."""
+        self.assemble("unexpected entries", bundle=self.bundle)
+        bundles = self.directory / "builds"
+        shutil.copytree(self.bundle, bundles / "x86_64")
+        self.assemble("missing entries ['aarch64']", bundle=bundles)
+        shutil.copytree(self.arm_bundle, bundles / "aarch64")
+        shutil.rmtree(bundles / "x86_64")
+        self.assemble("missing entries ['x86_64']", bundle=bundles)
+        self.assemble()
+
+    def test_assembly_refuses_arm64_name_changes_and_el7(self):
+        """Require exactly the arm64 filenames and exclude the EL7 package."""
+        packages = self.arm_bundle / "release-packages"
+        path = packages / ARM_RPMS[0]
+        for wrong, error in ((None, "missing entries"), (RPMS[0], "unexpected entries"),
+                             (EL7.replace("x86_64", "aarch64"), "unexpected entries")):
+            with self.subTest(wrong=wrong):
+                data = path.read_bytes()
+                if wrong and wrong.startswith(f"granary-client-{VERSION}-el7"):
+                    (packages / wrong).touch()
+                else:
+                    path.unlink()
+                    if wrong:
+                        (packages / wrong).write_bytes(data)
+                try:
+                    self.assemble(f"{error} ['{wrong or path.name}']")
+                finally:
+                    if wrong:
+                        (packages / wrong).unlink()
+                    path.write_bytes(data)
+
+    def test_assembly_refuses_cross_architecture_sboms(self):
+        """Check the application target of each SBOM against its build architecture."""
+        for product, x86, arm in zip(("client", "server"), SBOMS, ARM_SBOMS):
+            paths = (self.packages / x86, self.arm_bundle / "release-packages" / arm)
+            originals = [path.read_bytes() for path in paths]
+            for path, original, wrong, target in zip(
+                paths, originals, reversed(originals), ("x86_64-unknown-linux-musl", ARM_TARGET)
+            ):
+                with self.subTest(product=product, target=target):
+                    path.write_bytes(wrong)
+                    self.assemble(f"{path.name!r} has an invalid SBOM (expected application target {target})")
+                    path.write_bytes(original)
+            for path, wrong in zip(paths, reversed(originals)):
+                path.write_bytes(wrong)
+            self.assemble("expected application target x86_64-unknown-linux-musl")
+            for path, original in zip(paths, originals):
+                path.write_bytes(original)
+
+    def test_assembly_refuses_program_from_the_other_archive(self):
+        """A fresh sidecar cannot make the other build's program match the client SBOM."""
+        for processor, name, wrong, original in (("x86_64", ARCHIVE, ARM_GRAN, GRAN),
+                                                  ("aarch64", ARM_ARCHIVE, GRAN, ARM_GRAN)):
+            with self.subTest(processor=processor):
+                folder = self.builds / processor / "release-archive"
+                member = f"{name.removesuffix('.tar.gz')}/gran"
+                self.write_archive([(member, wrong)], folder, name)
+                self.assemble(f"SHA-256 of gran in {name} differs from the client SBOM")
+                self.write_archive([(member, original)], folder, name)
 
     def test_missing_file_is_refused(self):
         (self.packages / EL7).unlink()
@@ -277,12 +356,12 @@ class ReleaseTest(ScratchTest):
 
     def test_changed_copy_is_refused(self):
         def damaged_copy(source, copy):
+            """Simulate a copy whose destination differs from the source."""
             copy.write_bytes(source.read_bytes() + b"x")
 
-        packages = dict.fromkeys((EL7, *DEBS, *RPMS, *SBOMS), "a download")
         with patch.dict(RELEASE["assemble_release"].__globals__, ROOT=self.source, copyfile=damaged_copy):
             with self.assertRaisesRegex(ValueError, "differs from the built file"):
-                RELEASE["assemble_release"](self.bundle, self.output, VERSION, packages, ARCHIVE)
+                RELEASE["assemble_release"](self.builds, self.output, VERSION)
 
     def test_archive_must_match_its_checksum(self):
         (self.archive / ARCHIVE).write_bytes(b"changed")
@@ -290,8 +369,9 @@ class ReleaseTest(ScratchTest):
 
     def test_files_keep_their_bytes_and_sums_are_in_byte_order(self):
         self.assemble()
-        names = (EL7, DEBS[0], SBOMS[0], RPMS[0], ARCHIVE, f"{ARCHIVE}.sha256", DEBS[1], SBOMS[1], RPMS[1])
-        built = {path.name: path.read_bytes() for folder in (self.packages, self.archive) for path in folder.iterdir()}
+        names = sorted(DOWNLOADS, key=os.fsencode)
+        built = {path.name: path.read_bytes() for path in self.builds.glob("*/*/*")}
+        self.assertEqual({path.name for path in (self.output / "files").iterdir()}, {*names, "SHA256SUMS"})
         self.assertEqual({name: (self.output / "files" / name).read_bytes() for name in names}, built)
         expected = "".join(f"{hashlib.sha256(built[name]).hexdigest()}  {name}\n" for name in names)
         self.assertEqual((self.output / "files/SHA256SUMS").read_text(), expected)
@@ -317,6 +397,17 @@ class ReleaseTest(ScratchTest):
             with self.subTest(source=source):
                 self.assertIn(f"`{SBOM_VERIFY}`", text)
                 self.assertIn("this repository's workflow bound the SBOM to that file", " ".join(text.split()))
+
+    def test_release_notes_list_the_downloads_by_architecture(self):
+        """Give each architecture its own download list."""
+        body = self.assemble()
+        x86, heading, arm = body.partition("### Downloads for arm64 (aarch64) Linux\n")
+        self.assertTrue(heading, "missing arm64 download heading")
+        self.assertIn("### Downloads for x86_64 Linux", x86)
+        for section, names in ((x86, (*DEBS, *RPMS, EL7, *SBOMS, ARCHIVE)),
+                               (arm, (*ARM_DEBS, *ARM_RPMS, *ARM_SBOMS, ARM_ARCHIVE))):
+            self.assertEqual(set(re.findall(r"^- `(granary-[^`]+)`", section, re.MULTILINE)),
+                             {*names, f"{names[-1]}.sha256"})
 
     def test_summary_supplies_the_signed_tag_command_for_the_built_commit(self):
         sha = "a" * 40
@@ -454,15 +545,18 @@ class ReleaseTest(ScratchTest):
         return result, directory
 
     def build(self):
-        """Replay the build job with stand-ins for its tools and its two package builds."""
+        """Replay both build jobs with stand-ins for tools and kept build outputs."""
         for name in ("sudo", "rustup"):
             self.stand_in(name, LOG_CALL)
-        for name, kept in (("packages", self.packages), ("client-archive", self.archive)):
-            script = self.source / f"packaging/check-reproducible-{name}.sh"
-            script.write_text(f'[ "$1" = --keep ] && cp -R "{kept}" "$2"\n')
         shutil.copy(ROOT / "rust-toolchain.toml", self.source)
-        result, _ = self.replay("build-x86_64")
-        self.assertEqual(result.returncode, 0, result.stderr)
+        for job, bundle in (("build-x86_64", self.bundle), ("build-arm64", self.arm_bundle)):
+            for name, folder in (("packages", "release-packages"), ("client-archive", "release-archive")):
+                script = self.source / f"packaging/check-reproducible-{name}.sh"
+                script.write_text(f'[ "$1" = --keep ] && cp -R "{bundle / folder}" "$2"\n')
+            result, _ = self.replay(job)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotEqual(self.context["needs.build-x86_64.outputs.bundle"],
+                            self.context["needs.build-arm64.outputs.bundle"])
 
     def test_jobs_hand_the_built_files_to_the_release(self):
         """Run every job in order. A failed publish job runs again without the jobs before it."""
@@ -473,52 +567,81 @@ class ReleaseTest(ScratchTest):
         self.publish_tools()
         self.build()
         self.stand_in("docker", LOG_CALL)
-        for job, attempt, failure in (("install-packages", "1", ""), ("assemble", "2", ""),
+        for job, attempt, failure in (("install-packages", "1", ""), ("install-packages-arm64", "1", ""),
+                                      ("assemble", "2", ""),
                                       ("publish", "3", "unverified"), ("publish", "4", "")):
+            if job == "install-packages-arm64":
+                self.machine("aarch64")
             self.env["FAILURE"] = failure
             result, directory = self.replay(job, attempt)
             self.assertEqual(result.returncode != 0, failure != "", result.stdout + result.stderr)
         calls = [json.loads(line) for line in self.log.read_text().splitlines()]
-        self.assertEqual([image for call in calls for image in IMAGES if image in call], list(IMAGES))
+        self.assertEqual([image for call in calls for image in IMAGES if image in call], [*IMAGES, *IMAGES[:-1]])
         self.assertTrue(any("install" in call and "rpm" in call for call in calls))
         toolchain = tomllib.loads((ROOT / "rust-toolchain.toml").read_text())["toolchain"]["channel"]
-        self.assertTrue(any(call[:3] == ["toolchain", "install", toolchain] and
-                            "x86_64-unknown-linux-musl" in call for call in calls))
-        for folder in (self.packages, self.archive):
-            for path in folder.iterdir():
-                self.assertEqual((directory / "uploaded-release/files" / path.name).read_bytes(), path.read_bytes())
+        self.assertEqual([call[-1] for call in calls if call[:3] == ["toolchain", "install", toolchain]],
+                         ["x86_64-unknown-linux-musl", ARM_TARGET])
+        built = sorted(self.builds.glob("*/*/*"), key=lambda path: path.name)
+        for path in built:
+            self.assertEqual((directory / "uploaded-release/files" / path.name).read_bytes(), path.read_bytes())
         self.assertEqual(self.context["needs.assemble.outputs.sums"], "\n".join(
             f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}"
-            for path in sorted((*self.packages.iterdir(), *self.archive.iterdir()), key=lambda path: path.name)))
+            for path in built))
 
     def test_download_jobs_verify_the_kept_build_bytes(self):
         """Damage the artifact of the build job before each job that downloads it."""
         self.build()
         self.stand_in("docker", LOG_CALL)
-        bundle, = self.artifacts.iterdir()
-        original = bundle.rename(self.directory / "kept")
-        for job in ("install-packages", "assemble"):
+        for build, install, rpm, sbom, archive in (
+            ("build-x86_64", "install-packages", RPMS[0], SBOMS[0], ARCHIVE),
+            ("build-arm64", "install-packages-arm64", ARM_RPMS[0], ARM_SBOMS[0], ARM_ARCHIVE),
+        ):
+            bundle = self.artifacts / self.context[f"needs.{build}.outputs.bundle"]
+            # The records must cover every file of the build, whatever its kind.
+            self.assertCountEqual(self.context[f"needs.{build}.outputs.sums"].splitlines(), [
+                f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.relative_to(bundle)}"
+                for path in bundle.rglob("*") if path.is_file()])
+            original = self.directory / build
+            shutil.copytree(bundle, original)
             for damage, diagnostic in (
-                ("changed", "checksum differs for release-packages/" + RPMS[0]),
-                ("changed SBOM", "checksum differs for release-packages/" + SBOMS[0]),
+                ("changed", "checksum differs for release-packages/" + rpm),
+                ("changed SBOM", "checksum differs for release-packages/" + sbom),
+                ("changed archive", "checksum differs for release-archive/" + archive),
                 ("missing", "missing entries"), ("extra", "unexpected entries"),
             ):
-                with self.subTest(job=job, damage=damage):
-                    shutil.copytree(original, bundle)
-                    target = bundle / "release-packages" / RPMS[0]
-                    if damage == "changed":
-                        target.write_text("changed")
-                    elif damage == "changed SBOM":
-                        (bundle / "release-packages" / SBOMS[0]).write_text("changed")
-                    elif damage == "missing":
-                        target.unlink()
-                    else:
-                        target.with_name("granary-client-0.0.1-linux-x86_64.rpm").touch()
-                    result, _ = self.replay(job)
-                    shutil.rmtree(bundle)
-                    self.assertNotEqual(result.returncode, 0)
-                    self.assertIn(diagnostic, result.stderr)
+                target = bundle / "release-packages" / rpm
+                if damage == "changed":
+                    target.write_text("changed")
+                elif damage == "changed SBOM":
+                    target.with_name(sbom).write_text("changed")
+                elif damage == "changed archive":
+                    (bundle / "release-archive" / archive).write_text("changed")
+                elif damage == "missing":
+                    target.unlink()
+                else:
+                    target.with_name(rpm.replace(VERSION, "0.0.1")).touch()
+                for job in (install, "assemble"):
+                    with self.subTest(job=job, build=build, damage=damage):
+                        result, _ = self.replay(job)
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn(diagnostic, result.stderr)
+                shutil.rmtree(bundle)
+                shutil.copytree(original, bundle)
         self.assertNotIn("docker.io", self.log.read_text())
+
+    def test_download_jobs_refuse_checksums_from_the_other_build(self):
+        """Replaying a download job with the other build's records must fail."""
+        self.build()
+        keys = [f"needs.{job}.outputs.sums" for job in ("build-x86_64", "build-arm64")]
+        self.assertIn(keys[1], self.context, "missing arm64 build checksums")
+        self.assertNotEqual(self.context[keys[0]], self.context[keys[1]])
+        for job, index in (("install-packages", 0), ("install-packages-arm64", 1), ("assemble", 0), ("assemble", 1)):
+            with self.subTest(job=job, build=keys[index]), patch.dict(
+                self.context, {keys[index]: self.context[keys[1 - index]]}
+            ):
+                result, _ = self.replay(job)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("expected SHA-256 records for all", result.stderr)
 
     def test_relative_links_point_to_the_tag(self):
         self.write_notes(f"""## {VERSION}
@@ -561,13 +684,17 @@ Old notes.
 
     def test_the_real_release_notes_can_be_published(self):
         """Read this checkout's notes with this checkout's version, as the release does."""
-        notes, _ = RELEASE["release_notes"](RELEASE["release_version"](), {}, ARCHIVE)
+        notes, _ = RELEASE["release_notes"](RELEASE["release_version"]())
         for link in RELEASE["LINK"].finditer(notes):
             self.assertTrue(link["code"] or link["target"].startswith("https://"), link[0])
 
     def stand_in(self, name, script):
         """Put a stand-in for an external command on the fixture PATH."""
         WRITE_EXECUTABLE(self.bin / name, f"#!{sys.executable}\n{script}", 0o700)
+
+    def machine(self, processor):
+        """Answer uname -m with the processor and any other use of uname with an error."""
+        self.stand_in("uname", f"import sys\nsys.exit('uname needs -m') if sys.argv[1:] != ['-m'] else print({processor!r})\n")
 
     def install(self, directory):
         """Record container invocations without fetching or starting images."""
@@ -597,6 +724,28 @@ sys.exit("quay.io/rockylinux/rockylinux:8" in sys.argv and os.environ.get("FAIL_
                 "run", "--rm", "-i", "--platform", "linux/amd64", "--volume", f"{self.packages}:/packages:ro",
                 "--entrypoint", "/bin/sh", image, "-eu", "-s", "--", VERSION, manager,
                 *(f"/packages/{name}" for name in names)])
+
+    def test_arm64_installs_the_native_packages_without_centos_7(self):
+        """Install the ordinary arm64 packages on every system except CentOS 7."""
+        packages = self.arm_bundle / "release-packages"
+        self.machine("aarch64")
+        result, calls = self.install(packages)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([call[9] for call in calls], list(IMAGES[:-1]))
+        for image, call in zip(IMAGES[:-1], calls):
+            manager, names = (
+                ("apt", ARM_DEBS) if "/debian:" in image or "/ubuntu:" in image else
+                ("zypper", ARM_RPMS) if "opensuse" in image else ("dnf", ARM_RPMS))
+            self.assertEqual(call, [
+                "run", "--rm", "-i", "--platform", "linux/arm64", "--volume", f"{packages}:/packages:ro",
+                "--entrypoint", "/bin/sh", image, "-eu", "-s", "--", VERSION, manager,
+                *(f"/packages/{name}" for name in names)])
+        self.log.unlink()
+        (packages / EL7).touch()
+        result, calls = self.install(packages)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(EL7, result.stderr)
+        self.assertEqual(calls, [])
 
     def test_container_installs_checks_versions_and_removes_packages(self):
         result, calls = self.install(self.packages)
@@ -705,6 +854,25 @@ if name == "granary-server":
         result = self.run_command("sh", self.source / "packaging/test-install-packages.sh")
         self.assertEqual(result.returncode, 2)
         self.assertIn("Usage: ", result.stderr)
+
+    @unittest.skipUnless(shutil.which("sha256sum"), "the guide needs sha256sum")
+    def test_mount_guide_checks_the_archive_for_the_machine(self):
+        """Run the guide's first step with the archives of both architectures present."""
+        text = (ROOT / "docs/operating-a-mount.md").read_text()
+        install = text.partition("## Install the static client archive\n")[2].partition("### Install\n")[2]
+        command, replaced = re.subn(r"(?m)^( *version=).*", rf"\g<1>{VERSION}",
+                                    re.search(r"```sh\n(.*?)```", install, re.DOTALL)[1])
+        self.assertEqual(replaced, 1)
+        for name in (ARCHIVE, ARM_ARCHIVE):
+            path = self.directory / name
+            path.write_text(name)
+            path.with_name(f"{name}.sha256").write_text(f"{hashlib.sha256(name.encode()).hexdigest()}  {name}\n")
+        for processor, expected in (("x86_64", ARCHIVE), ("aarch64", ARM_ARCHIVE)):
+            with self.subTest(processor=processor):
+                self.machine(processor)
+                result = self.run_command("sh", "-es", script=command)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, f"{expected}: OK\n")
 
     def test_invalid_folders_are_refused_before_containers_start(self):
         (self.packages / "unknown.rpm").touch()
@@ -846,7 +1014,7 @@ match args:
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         commands = [call for call in calls if call[0] == "release"]
         self.assertEqual([call[1] for call in commands], ["create", "download", "edit"])
-        files = sorted((EL7, *DEBS, *RPMS, *SBOMS, ARCHIVE, f"{ARCHIVE}.sha256", "SHA256SUMS"))
+        files = sorted((*DOWNLOADS, "SHA256SUMS"))
         self.assertLess(calls.index(["attest", *files]), calls.index(commands[0]))
         self.assertIn(f"GranaryFS {VERSION}", commands[0])
         bundle = self.artifacts / self.context["needs.assemble.outputs.bundle"]
@@ -854,11 +1022,13 @@ match args:
         self.assertEqual(calls[-1], ["api", f"repos/granaryfs/granary/releases/tags/v{VERSION}"])
 
     def assert_sbom_attestations(self):
-        """Check both SBOM bindings and their position in the replayed publish job."""
+        """Check each SBOM binding and its position in the replayed publish job."""
         result, calls, _ = self.publish()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         sboms = [["attest-sbom", SBOMS[0], *sorted((DEBS[0], RPMS[0], EL7, ARCHIVE))],
-                 ["attest-sbom", SBOMS[1], *sorted((DEBS[1], RPMS[1]))]]
+                 ["attest-sbom", SBOMS[1], *sorted((DEBS[1], RPMS[1]))],
+                 ["attest-sbom", ARM_SBOMS[0], *sorted((ARM_DEBS[0], ARM_RPMS[0], ARM_ARCHIVE))],
+                 ["attest-sbom", ARM_SBOMS[1], *sorted((ARM_DEBS[1], ARM_RPMS[1]))]]
         self.assertCountEqual([call for call in calls if call[0] == "attest-sbom"], sboms,
                               "incorrect SBOM bindings")
         provenance, = (index for index, call in enumerate(calls) if call[0] == "attest")
@@ -878,11 +1048,13 @@ match args:
         client_sbom, server_sbom = (name.replace(VERSION, version) for name in SBOMS)
         client_deb = DEBS[0].replace(VERSION, version)
         steps = re.split(r"(?=^      - )", text, flags=re.MULTILINE)
-        self.assertEqual(sum("sbom-path:" in step for step in steps), 2, "expected both SBOM steps")
+        self.assertEqual(sum("sbom-path:" in step for step in steps), 4, "expected four SBOM steps")
         provenance, = (step for step in steps if "subject-path: bundle/files/*" in step)
         client, = (step for step in steps if f"sbom-path: bundle/files/{client_sbom}" in step)
         server, = (step for step in steps if f"sbom-path: bundle/files/{server_sbom}" in step)
-        draft, = (step for step in steps if 'gh release create "$TAG"' in step)
+        arm_client_sbom = ARM_SBOMS[0].replace(VERSION, version)
+        arm_client, = (step for step in steps if f"sbom-path: bundle/files/{arm_client_sbom}" in step)
+        arm_client_deb = ARM_DEBS[0].replace(VERSION, version)
         for step, names in ((client, (DEBS[0], RPMS[0], EL7, ARCHIVE)), (server, (DEBS[1], RPMS[1]))):
             for name in names:
                 self.assertIn(f"bundle/files/{name.replace(VERSION, version)}\n", step)
@@ -891,6 +1063,10 @@ match args:
             ("swapped SBOMs", text.replace(client, client.replace(client_sbom, server_sbom)).replace(
                 server, server.replace(server_sbom, client_sbom)), "incorrect SBOM bindings"),
             ("omitted subject", text.replace(f"            bundle/files/{client_deb}\n", ""), "incorrect SBOM bindings"),
+            ("arm64 SBOM on x86_64 subject", text.replace(arm_client, arm_client.replace(arm_client_deb, client_deb)),
+             "incorrect SBOM bindings"),
+            ("x86_64 SBOM on arm64 subject", text.replace(client, client.replace(client_deb, arm_client_deb)),
+             "incorrect SBOM bindings"),
             ("extra subject", text.replace(client, client + "            bundle/files/SHA256SUMS\n"),
              "incorrect SBOM bindings"),
             ("glob", text.replace(client_deb, "[g]" + client_deb[1:]), "SBOM subject must be a literal path"),
@@ -898,7 +1074,7 @@ match args:
             ("wrong action pin", text.replace(client, client.replace(ATTEST_ACTION, "actions/attest@" + "0" * 40)),
              "SBOM attestation action pin"),
             ("before provenance", text.replace(provenance + client, client + provenance), "before provenance"),
-            ("after draft", text.replace(server + draft, draft + server), "after draft creation"),
+            ("after draft", text.replace(server, "") + server, "after draft creation"),
         ):
             with self.subTest(fault=fault):
                 self.assertNotEqual(changed, text)
@@ -948,10 +1124,38 @@ class WorkflowTest(ScratchTest):
                                                 os.environ | {"GITHUB_REF": ref})
                 self.assertEqual(group, expected)
 
+    def test_arm64_jobs_use_the_native_runner_and_gate_assembly(self):
+        """Both native builds and install jobs must complete before assembly."""
+        _, jobs = self.workflow()
+        self.assertEqual(list(jobs), ["check-ref", "build-x86_64", "build-arm64", "install-packages",
+                                      "install-packages-arm64", "assemble", "publish"])
+        for name in ("build-arm64", "install-packages-arm64"):
+            self.assertEqual(jobs[name]["runs-on"], "ubuntu-24.04-arm")
+        self.assertEqual(jobs["install-packages-arm64"]["needs"], ["check-ref", "build-arm64"])
+        self.assertEqual(jobs["assemble"]["needs"],
+                         ["check-ref", "build-x86_64", "build-arm64", "install-packages", "install-packages-arm64"])
+
+    def test_release_guard_refuses_another_hosted_runner(self):
+        """A new reviewed digest cannot change a release job's runner."""
+        text, _ = self.workflow()
+        changed = text.replace("    runs-on: ubuntu-24.04\n", "    runs-on: ubuntu-24.04-arm\n", 1)
+        self.assertNotEqual(changed, text)
+        with self.assertRaisesRegex(ValueError, "expected runner ubuntu-24.04"):
+            SUPPORT["check_reviewed_workflow_fixture"](GUARD, WORKFLOW, changed)
+        changed = text.replace("    runs-on: ubuntu-24.04-arm\n", "    runs-on: ubuntu-24.04\n", 1)
+        self.assertNotEqual(changed, text)
+        with self.assertRaisesRegex(ValueError, "expected runner ubuntu-24.04-arm"):
+            SUPPORT["check_reviewed_workflow_fixture"](GUARD, WORKFLOW, changed)
+
     def test_reviewed_workflow_controls(self):
+        """Check structural refusals separately from the pinned workflow bytes."""
         text, _ = self.workflow()
         check = SUPPORT["check_reviewed_workflow_fixture"]
-        self.assertEqual(GUARD["check_workflow"](WORKFLOW.name, text, public=True, path=WORKFLOW), (5, 0))
+        self.assertEqual(GUARD["check_workflow"](WORKFLOW.name, text, public=True, path=WORKFLOW), (7, 0))
+        changed_step = text.replace("aarch64-unknown-linux-musl", "x86_64-unknown-linux-musl")
+        self.assertNotEqual(changed_step, text)
+        with self.assertRaisesRegex(ValueError, "workflow differs from reviewed bytes"):
+            GUARD["check_workflow"](WORKFLOW.name, changed_step, public=True, path=WORKFLOW)
         for old, new, error in (
             ("  workflow_dispatch:", "  push:", "only workflow_dispatch"),
             ("  workflow_dispatch:", "  workflow_dispatch:\n    inputs: {}", "only workflow_dispatch"),
@@ -959,10 +1163,13 @@ class WorkflowTest(ScratchTest):
             ('[ "$GITHUB_REF" = refs/heads/main ]', '[ "$GITHUB_REF" = refs/heads/Main ]', "case-sensitive"),
             (" == 'release'", " != 'release'", "main-only condition"),
             ("needs: [check-ref, assemble]", "needs: assemble", "release dependencies"),
+            ("install-packages, install-packages-arm64]", "install-packages]", "release dependencies"),
+            ("install-packages, install-packages-arm64]", "install-packages-arm64]", "release dependencies"),
             ("    needs: [check-ref, assemble]\n", "    needs: [check-ref, assemble]\n    if: always()\n",
              "workers must be unconditional"),
             ("    permissions: {}", "    permissions: {contents: read}", "check-ref permissions"),
             ("    needs: check-ref", "    needs: check-ref\n    strategy: {fail-fast: false}", "matrix"),
+            ("  build-arm64:\n", "  build-arm64:\n    strategy:\n      matrix:\n        arch: [arm64]\n", "matrix"),
             ("jobs:\n", "concurrency: release\njobs:\n", "workflow concurrency can cancel check-ref"),
             ("jobs:\n", "env: {BASH_ENV: /tmp/release-env}\njobs:\n", "check-ref cannot set env"),
             ("  check-ref:\n", "  check-ref:\n    env: {BASH_ENV: /tmp/release-env}\n", "check-ref cannot set env"),
@@ -976,6 +1183,9 @@ class WorkflowTest(ScratchTest):
              "      - name: Install the packages on each system\n        if: false", "steps must run unconditionally"),
             ("      - name: Verify the downloaded build",
              "      - name: Verify the downloaded build\n        if: false", "steps must run unconditionally"),
+            ("      - name: Verify the downloaded build\n        env:\n          BUILD_SUMS: ${{ needs.build-arm64.outputs.sums }}",
+             "      - name: Verify the downloaded build\n        if: false\n        env:\n"
+             "          BUILD_SUMS: ${{ needs.build-arm64.outputs.sums }}", "steps must run unconditionally"),
             ("cancel-in-progress: false", "cancel-in-progress: true", "only publish can queue"),
             ("      contents: read", "      contents: write", "read-only"),
             ("      contents: read", "      actions: read", "exact reviewed scope"),
@@ -1002,7 +1212,8 @@ class WorkflowTest(ScratchTest):
     def test_shell_overrides_are_refused(self):
         text, _ = self.workflow()
         for selector, role in (("id: ref", "check-ref"), ("name: Require versioned release notes", "publish"),
-                               ("name: Install the packages on each system", "install-packages")):
+                               ("name: Install the packages on each system", "install-packages"),
+                               ("name: Install the arm64 packages on each system", "install-packages-arm64")):
             SUPPORT["assert_shell_overrides_refused"](
                 self, lambda changed: SUPPORT["check_reviewed_workflow_fixture"](GUARD, WORKFLOW, changed),
                 text, selector, f"{role} step must use the default shell")

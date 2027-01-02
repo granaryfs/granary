@@ -2618,7 +2618,8 @@ also leaves your mounts, enabled instances, cards, drop-ins, caches and data in 
 
 ## Install the static client archive
 
-`granary-client-VERSION-linux-x86_64.tar.gz` holds a static `gran` for x86_64 Linux. It
+`granary-client-VERSION-linux-x86_64.tar.gz` holds a static `gran` for x86_64 Linux,
+and `granary-client-VERSION-linux-aarch64.tar.gz` holds one for arm64 Linux. It
 needs no C library or other shared library from the system, so it also starts
 where the Debian package cannot be installed. There is no published archive
 yet. [`packaging/README.md`](../packaging/README.md#build-the-static-client-archive)
@@ -2691,7 +2692,7 @@ installation.
 
    ```sh
    version=0.0.1
-   archive="granary-client-${version}-linux-x86_64"
+   archive="granary-client-${version}-linux-$(uname -m)"
    sha256sum -c "$archive.tar.gz.sha256"
    ```
 
