@@ -622,6 +622,21 @@ def previous_root(results, sequence):
     return report["completion"]["id"]
 
 
+def publish_command(args, private, stage, sequence, connection, *, mode="legacy-server"):
+    """The command that publishes STAGE as version SEQUENCE, after the version before it."""
+    return [args.gran, "publish", private / "writer", stage, "artifact-releases",
+            "--publish-mode", mode, "--key-seed", private / "publisher", "--json",
+            "--expect-root", previous_root(args.results, sequence), *connection]
+
+
+def landed_report(stdout, sequence):
+    """The JSON report in the output of a publication, which must have landed as SEQUENCE."""
+    report, = [json.loads(line) for line in stdout.splitlines() if line.startswith(b'{"schema_version"')]
+    require(report["outcome"] == "landed" and report["completion"]["seq"] == sequence,
+            "fixture publication did not land")
+    return report
+
+
 def publish(args, private, stage, sequence, connection, *, mode="legacy-server",
             show_failure_stdout=False):
     """Publish STAGE as version SEQUENCE and return its root id.
@@ -629,13 +644,9 @@ def publish(args, private, stage, sequence, connection, *, mode="legacy-server",
     Writes the report to publish-SEQUENCE.json in the results directory. A caller can
     opt into showing the JSON refusal on stdout when publish exits unsuccessfully.
     """
-    stdout = run(args.gran, "publish", private / "writer", stage, "artifact-releases",
-                 "--publish-mode", mode, "--key-seed", private / "publisher", "--json",
-                 "--expect-root", previous_root(args.results, sequence), *connection,
+    stdout = run(*publish_command(args, private, stage, sequence, connection, mode=mode),
                  show_failure_stdout=show_failure_stdout, step="publish fixture")
-    report, = [json.loads(line) for line in stdout.splitlines() if line.startswith(b'{"schema_version"')]
-    require(report["outcome"] == "landed" and report["completion"]["seq"] == sequence,
-            "fixture publication did not land")
+    report = landed_report(stdout, sequence)
     (args.results / f"publish-{sequence}.json").write_text(json.dumps(report, indent=2) + "\n")
     return report["completion"]["id"]
 
