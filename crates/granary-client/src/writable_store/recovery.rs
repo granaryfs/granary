@@ -770,29 +770,29 @@ impl<P: OverlayIo> WritableStore<P> {
         let journal = crate::overlay_store::journal_condition(&mut self.io, &self.area)?;
         let clean = journal.as_ref().is_none_or(|(_, clean)| *clean);
         let live = live(&self.carrier);
+        if live
+            && clean
+            && let (Some(r), Some((header, _))) = (&record, &journal)
+            && let granary_core::retained_submission::Phase::Complete(done) = &r.phase
+        {
+            let root = granary_core::hash::GrainId::of(&self.carrier.root);
+            if intent::decode_receipt(&self.carrier.current).is_ok_and(|receipt| {
+                receipt.state
+                    == ReceiptState::Live {
+                        prepared_root_id: root,
+                    }
+            }) && (header.base_root, header.base_seq) == (root, done.seq)
+                && granary_core::root::same_signed_prefix(&done.root, &self.carrier.root)
+                && self.carrier.pending.iter().all(|p| p.context.is_empty())
+            {
+                if !crate::recovery::completion_matches_landing(r, header.base_seq, root) {
+                    return Err(refused("IntentLandedReplayInvalid"));
+                }
+                return Ok(RecoveryRule::Release);
+            }
+        }
         Ok(match record {
             Some(r) if !r.is_complete() => RecoveryRule::ResumeRecovery,
-            Some(r)
-                if live
-                    && clean
-                    && journal.as_ref().is_some_and(|(header, _)| {
-                        let granary_core::retained_submission::Phase::Complete(done) = &r.phase
-                        else {
-                            return false;
-                        };
-                        let root = granary_core::hash::GrainId::of(&self.carrier.root);
-                        intent::decode_receipt(&self.carrier.current).is_ok_and(|receipt| {
-                            receipt.state
-                                == ReceiptState::Live {
-                                    prepared_root_id: root,
-                                }
-                        }) && (header.base_root, header.base_seq) == (root, done.seq)
-                            && crate::recovery::same_landing(&done.root, &self.carrier.root)
-                            && self.carrier.pending.iter().all(|p| p.context.is_empty())
-                    }) =>
-            {
-                RecoveryRule::Release
-            }
             // Byte equality: a root's id is the hash of its signed bytes, and
             // an equal tree under another root is a different publication.
             Some(r) if live && clean && r.frozen.initial_root == self.carrier.root => {

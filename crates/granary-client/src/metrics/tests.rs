@@ -893,9 +893,13 @@ async fn metrics_linux_stalled_snapshot_allows_recording_collection_and_cancella
     const WAIT: Duration = Duration::from_secs(2);
     let metrics = metrics();
     metrics.set_available(MetricsGroup::Transport, true);
-    let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()]).unwrap();
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_87).unwrap();
+    let cert = rcgen::CertificateParams::new(vec!["127.0.0.1".to_owned()])
+        .unwrap()
+        .self_signed(&key)
+        .unwrap();
     let mut roots = RootCertStore::empty();
-    roots.add(cert.cert.der().clone()).unwrap();
+    roots.add(cert.der().clone()).unwrap();
     let tls = ClientConfig::builder_with_provider(Arc::new(granary_net::crypto_provider()))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
@@ -911,8 +915,8 @@ async fn metrics_linux_stalled_snapshot_allows_recording_collection_and_cancella
         let config = Configuration::new(
             addr.to_string().parse().unwrap(),
             &[b'a'; 64],
-            cert.cert.pem().as_bytes(),
-            cert.signing_key.serialize_pem().as_bytes(),
+            cert.pem().as_bytes(),
+            key.serialize_pem().as_bytes(),
         )
         .unwrap();
         drop(held);

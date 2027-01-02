@@ -203,13 +203,13 @@ def reap_mount(work):
 
 
 def certificate(work, name):
-    capture(["openssl", "req", "-new", "-newkey", "ec", "-pkeyopt",
-             "ec_paramgen_curve:prime256v1", "-nodes", "-subj", f"/CN={name}",
+    capture(["openssl", "req", "-new", "-sha384", "-newkey", "ec", "-pkeyopt",
+             "ec_paramgen_curve:secp384r1", "-nodes", "-subj", f"/CN={name}",
              "-keyout", work / f"{name}.key", "-out", work / f"{name}.csr"])
     usage = "serverAuth" if name == "server" else "clientAuth"
     extensions = work / f"{name}.ext"
     extensions.write_text(f"extendedKeyUsage={usage}\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n")
-    capture(["openssl", "x509", "-req", "-in", work / f"{name}.csr", "-CA", work / "ca.pem",
+    capture(["openssl", "x509", "-req", "-sha384", "-in", work / f"{name}.csr", "-CA", work / "ca.pem",
              "-CAkey", work / "ca.key", "-CAcreateserial", "-days", "2", "-extfile", extensions,
              "-out", work / f"{name}.pem"])
 
@@ -264,8 +264,8 @@ def require_unlink_noop(rows, work):
 
 
 def exercise(args, work, env):
-    capture(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt",
-             "ec_paramgen_curve:prime256v1", "-nodes", "-subj", "/CN=POSIX venue CA",
+    capture(["openssl", "req", "-x509", "-sha384", "-newkey", "ec", "-pkeyopt",
+             "ec_paramgen_curve:secp384r1", "-nodes", "-subj", "/CN=POSIX venue CA",
              "-days", "2", "-keyout", work / "ca.key", "-out", work / "ca.pem",
              "-addext", "basicConstraints=critical,CA:TRUE"])
     for name in ("server", "client"):

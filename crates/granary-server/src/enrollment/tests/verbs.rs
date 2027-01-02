@@ -822,18 +822,20 @@ fn a_credential_refuses_publisher_fingerprint_prefixes() {
     assert!(errors.is_empty(), "{}", errors.join("\n"));
 }
 
-/// The fixed Ed25519 key's seed, and its PKCS#8 v1 wrapping.
-const SEED: [u8; 32] = [7; 32];
-const PKCS8_ED25519_PREFIX: [u8; 16] = [
-    0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
+/// The fixed P-384 key's private scalar, and its PKCS#8 v1 wrapping.
+const PRIVATE_SCALAR: [u8; 48] = [7; 48];
+const PKCS8_P384_PREFIX: [u8; 32] = [
+    0x30, 0x4e, 0x02, 0x01, 0x00, 0x30, 0x10, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01,
+    0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22, 0x04, 0x37, 0x30, 0x35, 0x02, 0x01, 0x01, 0x04, 0x30,
 ];
-/// The DER `SubjectPublicKeyInfo` prefix of an Ed25519 key.
-const SPKI_ED25519_PREFIX: [u8; 12] = [
-    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+/// The DER `SubjectPublicKeyInfo` prefix of an uncompressed P-384 key.
+const SPKI_P384_PREFIX: [u8; 23] = [
+    0x30, 0x76, 0x30, 0x10, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x05, 0x2b,
+    0x81, 0x04, 0x00, 0x22, 0x03, 0x62, 0x00,
 ];
 /// The digest of the fixed key's SPKI, pinned.
 const CERT_DIGEST_GOLDEN: &str =
-    "clientspki-v1:93e79526c1e0df8466604401028d644a19aa86d46319fc1cc6a1a083e0d6c7c5";
+    "clientspki-v1:9d158738608c996f63e3f8e235296e6e387341f60f79226902363ff755f5a39d";
 
 /// Resolves qualified certificate paths and refuses a bare publisher prefix before a blocking open.
 #[test]
@@ -853,10 +855,13 @@ fn a_certificate_digest_is_the_spki_digest_of_its_key_golden() {
         return;
     }
 
-    let mut pkcs8 = PKCS8_ED25519_PREFIX.to_vec();
-    pkcs8.extend_from_slice(&SEED);
-    let key = rcgen::KeyPair::try_from(pkcs8.as_slice()).unwrap();
-    let mut spki = SPKI_ED25519_PREFIX.to_vec();
+    let pkcs8 = [PKCS8_P384_PREFIX.as_slice(), &PRIVATE_SCALAR].concat();
+    let key = rcgen::KeyPair::from_pkcs8_der_and_sign_algo(
+        &pkcs8.as_slice().into(),
+        &rcgen::PKCS_ECDSA_P384_SHA384,
+    )
+    .unwrap();
+    let mut spki = SPKI_P384_PREFIX.to_vec();
     spki.extend_from_slice(key.public_key_raw());
     let cert = rcgen::CertificateParams::new(vec!["client.test".to_owned()])
         .unwrap()

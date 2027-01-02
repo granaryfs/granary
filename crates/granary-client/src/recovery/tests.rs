@@ -159,7 +159,11 @@ fn two_reinitialisations_keep_a_and_b_when_a_lands_late() {
         .candidates
         .iter()
         .find(|candidate| (candidate.seq, candidate.id) == (1, occupant))
-        .cloned();
+        .map(|candidate| super::probe::VerifiedLanding {
+            candidate: candidate.clone(),
+            stored_id: occupant,
+            stored_root: roots[&1].clone(),
+        });
     compare(&mut record, winner.as_ref(), [(1, occupant)]);
     assert!(
         matches!(&record.phase, Phase::Complete(done) if done.id == a.id && done.root == a.root),
@@ -712,14 +716,20 @@ async fn bound_open_swaps_roles_preserving_candidate_attempt_numbers() {
     );
 }
 
+/// Checks continuation and explicit recovery from each saved probe phase.
 #[tokio::test]
-async fn failed_interrupted_and_loaded_rebase_require_explicit_recovery() {
+async fn saved_probe_phase_controls_ordinary_and_explicit_rechecks() {
     for phase in [
         Phase::Ready,
         Phase::ProbeStarted(granary_core::retained_submission::Probe {
             cycle: 1,
             seq: 1,
             reason: granary_core::retained_submission::ProbeReason::Started,
+        }),
+        Phase::Unresolved(granary_core::retained_submission::Probe {
+            cycle: 1,
+            seq: 1,
+            reason: granary_core::retained_submission::ProbeReason::Transport,
         }),
         Phase::Rebase,
     ] {
@@ -744,8 +754,12 @@ async fn failed_interrupted_and_loaded_rebase_require_explicit_recovery() {
         .await
         .unwrap();
         assert_eq!(out.outcome, PublicationOutcome::Unresolved);
-        let probes = transport.remote.lock().unwrap().probes;
-        assert_eq!(probes, usize::from(matches!(phase, Phase::Ready)));
+        let probes = usize::from(matches!(phase, Phase::Ready));
+        assert_eq!(transport.remote.lock().unwrap().probes, probes);
+        assert_eq!(
+            transport.durable.lock().unwrap().as_ref().unwrap().phase,
+            phase
+        );
         let again = resume_publication(
             parts(
                 &transport,
@@ -762,7 +776,7 @@ async fn failed_interrupted_and_loaded_rebase_require_explicit_recovery() {
         .await
         .unwrap();
         assert_eq!(again.outcome, PublicationOutcome::Unresolved);
-        assert_eq!(transport.remote.lock().unwrap().probes, probes);
+        assert_eq!(transport.remote.lock().unwrap().probes, probes * 2);
         resume_publication(
             parts(
                 &transport,
@@ -778,7 +792,7 @@ async fn failed_interrupted_and_loaded_rebase_require_explicit_recovery() {
         )
         .await
         .unwrap();
-        assert_eq!(transport.remote.lock().unwrap().probes, probes + 1);
+        assert_eq!(transport.remote.lock().unwrap().probes, probes * 2 + 1);
         assert!(transport.remote.lock().unwrap().sends.is_empty());
     }
 }
@@ -1181,13 +1195,10 @@ async fn over_cap_and_invalid_answers_retain_without_release() {
             }
         );
         if !invalid_answer {
-            assert!(matches!(
+            assert_eq!(
                 transport.durable.lock().unwrap().as_ref().unwrap().phase,
-                Phase::Unresolved(granary_core::retained_submission::Probe {
-                    reason: granary_core::retained_submission::ProbeReason::Malformed,
-                    ..
-                })
-            ));
+                r.phase
+            );
             assert_eq!(transport.remote.lock().unwrap().probes, 1);
         }
         assert_eq!(
@@ -1479,6 +1490,15 @@ pub(crate) fn sign_doc(mut doc: RootDoc, key: &SigningKey) -> Vec<u8> {
     });
     root::encode_root(&doc).unwrap()
 }
+
+/// Produces two envelopes with the same content and fixture signers.
+pub(crate) fn cosigned_envelopes(bytes: &[u8], other: &SigningKey) -> (Vec<u8>, Vec<u8>) {
+    let original = granary_store::testkit::cosign_root(bytes, other);
+    let alternate = granary_store::testkit::resign_cosigned_root(&original);
+    (original, alternate)
+}
+
+pub(crate) use granary_store::testkit::cosigner;
 
 #[tokio::test]
 async fn rebase_requires_publisher_trust_overlap_and_root_and_sheaf_ancestry() {

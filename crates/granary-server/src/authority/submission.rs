@@ -18,7 +18,10 @@ use granary_core::authlog::{Epoch, Operation, Principal, RootBytes, SubmissionId
 use granary_core::hash::GrainId;
 use granary_core::root::{RootIdentityError, VolumeName, decode_root};
 use granary_core::sheaf::{NANOS_PER_SEC, Timestamp};
-use granary_store::crypto::{HeadError, TrustedKeys, check_signatures};
+use granary_store::crypto::{
+    HeadError, MissingRootSigner, TrustedKeys, check_signatures, missing_root_signer,
+    root_decision_id,
+};
 
 use super::chain::VerifiedHead;
 use super::state::{OpenEntry, Outcome, VolumeState, operation_key};
@@ -241,6 +244,8 @@ pub enum Answer {
 /// A candidate rules 1 to 4 passed, as rules 5 to 9 need it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WellFormed {
+    decision: GrainId,
+    missing_signer: Option<MissingRootSigner>,
     pub(crate) identity: SubmissionIdentity,
     pub(crate) seq: u64,
     pub(crate) parent: Option<GrainId>,
@@ -317,6 +322,8 @@ fn well_formed(
     }
     let candidate = RootBytes::new(bytes.to_vec()).map_err(|_| InvalidCandidate::TooLong)?;
     Ok(WellFormed {
+        decision: root_decision_id(&doc, bytes).map_err(identity)?,
+        missing_signer: missing_root_signer(&doc, keys),
         references: (&doc).into(),
         identity: submission.identity(),
         seq: doc.seq,
@@ -334,7 +341,8 @@ fn position(state: &VolumeState, seq: u64) -> Position {
 }
 
 /// Spec §3 rules 1 to 4, in order, for `submission` against the volume's
-/// `state` (`None` while it has no log). Rule 5 is [`rule_5`].
+/// `state` (`None` while it has no log). Rule 3 returns the logged ID
+/// even when a retry uses an equivalent signature envelope.
 pub(crate) fn rules_1_to_4(
     state: Option<&VolumeState>,
     keys: &TrustedKeys,
@@ -347,8 +355,20 @@ pub(crate) fn rules_1_to_4(
         Ok(candidate) => candidate,
         Err(invalid) => return Early::Answer(Answer::InvalidCandidate(invalid)),
     };
-    let candidate_id = candidate.identity.candidate_id();
-    if let Some(recorded) = state.recorded(&candidate.identity) {
+    let recorded = match state.recorded(
+        &candidate.identity,
+        candidate.decision,
+        candidate.missing_signer,
+    ) {
+        Ok(recorded) => recorded,
+        Err(missing) => {
+            tracing::warn!(volume = %submission.volume.as_str(), %missing, "publication replay unresolved");
+            return Early::Answer(Answer::Validation(
+                super::content::ValidationError::Unavailable,
+            ));
+        }
+    };
+    if let Some((candidate_id, recorded)) = recorded {
         let position = position(state, recorded.seq);
         return match recorded.outcome {
             Outcome::Open => Early::Answer(Answer::Open {

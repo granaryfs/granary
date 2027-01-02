@@ -188,7 +188,7 @@ except OSError as e:
 '
 
 HOME=$work/home; export HOME; mkdir "$HOME"
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -noenc -days 1 -subj /CN=localhost \
+openssl req -x509 -sha384 -newkey ec -pkeyopt ec_paramgen_curve:secp384r1 -noenc -days 1 -subj /CN=localhost \
     -addext subjectAltName=DNS:localhost,IP:127.0.0.1 -out "$work/cert.pem" -keyout "$work/key.pem" 2>/dev/null
 pin="sha256/$(openssl x509 -in "$work/cert.pem" -pubkey -noout | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | openssl base64 -A)"
 endpoint=https://127.0.0.1:18443

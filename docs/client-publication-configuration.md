@@ -202,12 +202,17 @@ To move a volume to a new key, keep this order:
 A saved whole-tree publication lands only on the version it was started on. If a
 writable mount published meanwhile, step 2 cannot finish it, and you give it up;
 see [When another version arrives first](#when-another-version-arrives-first).
-After removing the old key from the client trust set, a saved publication
-signed by that key cannot be reported again. Use `--expect-root` with the
-verified newest version to publish from that version, or `--replace` if your
-source is the complete replacement.
+After removing the old key from the client trust set, use `-` or `--recover`
+to report a saved publication when a chain from a trusted newest root
+authenticates its stored root. An ordinary folder invocation that repeats a
+publication with a receipt still needs a trusted signature on the saved root.
+Use `--expect-root` with the verified newest version to publish from that
+version, or `--replace` if your source is the complete replacement.
 
 Step 3 lists both public keys, so that the client can verify the old version.
+If the client reports an unknown publisher during this step, check that
+`$PUBLISHER_KEY` is the verified public key already used for the old version
+and that both `--publisher-key` arguments are present.
 `--new` publishes the tree with the new key even if the files are unchanged.
 `$ROOT_ID` is the root ID of that version, which your source was made from:
 
@@ -272,14 +277,18 @@ publication, an ordinary invocation with `-` exits with 2. Direct routes also
 check live state across all scopes and refuse every incomplete publication.
 
 When an unchanged tree repeats a finished publication, the result identifies
-the earlier publication by its original sequence and publication ID. With
+the earlier publication by its original sequence and publication ID. An
+explicit `--expect-root` can match the original starting version only if the
+finished root has that parent and the original manifest. Otherwise the
+expectation is checked against the verified newest version. With
 `--json`, a successful publication or repeat reports `source_result` as
 `"published"`, `"unchanged"`, or `"not-read"`. Reports without a source result
 use null.
 
 `--recover ID` must name the exact live publication; it authorizes another read
-cycle after an interrupted/unresolved probe or loaded rebase. An ordinary rerun
-uses Continue and does not grant that authorization. IDs are exactly 32 lowercase
+cycle after an interrupted probe, unresolved verification, or a loaded rebase.
+An ordinary rerun can retry a store check that returned a transport failure
+and restored the earlier phase. IDs are exactly 32 lowercase
 hexadecimal digits, including the all-zero value. `--new`, `--recover` and
 `--abandon` are mutually exclusive.
 
@@ -393,10 +402,12 @@ Use `--new` with the usual replacement checks to publish an unchanged tree again
 
 An unfinished publication continues only on its saved starting version. If
 `--expect-root` names another version, the command stops with exit 4.
-For a finished publication and an unchanged tree, naming the starting version
-retries its saved result. Naming the newest version or using `--replace`
-repeats the result when that publication is still newest and publishes a new
-version when a later publication has landed. For a changed tree, an explicit
+Naming the original starting version can repeat a finished publication only
+if the finished root has that parent and the original manifest. A saved-only
+selection with `-` or `--recover` can only report the saved result. With an
+unchanged folder, naming the newest version or using `--replace` repeats
+the result when that publication is still newest and publishes a new version
+when a later publication has landed. For a changed tree, an explicit
 `--expect-root` must name the newest version, even when repeating the same
 command would work without it.
 
@@ -526,7 +537,7 @@ Schema v1 always includes these fields; unavailable values are explicit nulls:
 | `outcome`, `exit_code`, `uncertain`, `retention` | typed outcome; code above; unchanged publication uncertainty; none/live/archive/unknown |
 | `routing_evidence`, `response` | checked `{status,token,kind}` or null; registered tokens only |
 | `diagnostic`, `next_action` | sanitized diagnostic; `{action,publication_id}` remedy or null |
-| `completion` | `{seq,id,manifest_root,root_epoch,evidence,receipt,replaced}` or null; the authority receipt is a genuine `{epoch,position}` or null; `replaced` is the root id of the replaced version, `"none"` for a first version, or null |
+| `completion` | `{seq,id,manifest_root,root_epoch,evidence,receipt,replaced,signers}` or null. The authority receipt is a genuine `{epoch,position}` or null. `replaced` is the root id of the replaced version, `"none"` for a first version, or null. `signers` lists the key IDs of verified publisher keys. |
 | `archive`, `pin_difference` | store-provided locator; `{retained,configured}` public pin bytes as hex or null |
 | `cache`, `hint` | `{result,reason}` with written/skipped/failed/not-configured/not-attempted results |
 | `metrics` | invocation response bytes; direct publication counters or null historical publication costs |
@@ -550,10 +561,15 @@ winner is checked under publisher trust, and separately under the cache origin's
 single signing key before root admission and floor advancement. An old-key
 winner excluded by that origin skips both cache operations. A newly completed
 publication attempts the independent hint write through the same configured
-transport. A saved completion redisplay can repair the cache while preserving
-its higher floor. It skips the hint write because the backend cannot prevent an
-older sequence from replacing a newer hint. Advisory failure leaves Landed at
-exit 0. Abandoned and non-landed outcomes perform no completion repair.
+transport. A saved completion redisplay can repair the cache when the stored
+envelope verifies under the signing key used for this invocation. It preserves
+any higher cache floor. If the store is unavailable, redisplaying a locally
+verified completion without a receipt skips cache repair and can report the
+saved copy's ID in `completion.id` under `completion.evidence` of `chain` even
+when the numbered object has a different ID. Redisplay skips the hint write
+because the backend cannot prevent an older sequence from replacing a newer
+hint. Advisory failure leaves Landed at exit 0. Abandoned and non-landed
+outcomes perform no completion repair.
 
 Wire snapshots use winner sequence/manifest. Authority publication counters are
 null because retained submissions do not preserve historical costs. Direct

@@ -146,7 +146,8 @@ impl Party {
 }
 
 fn mint() -> Party {
-    let key = rcgen::KeyPair::generate().unwrap_or_else(|e| panic!("keypair: {e}"));
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_87)
+        .unwrap_or_else(|e| panic!("keypair: {e}"));
     let mut params = rcgen::CertificateParams::new(vec![HOST.to_owned()])
         .unwrap_or_else(|e| panic!("cert params: {e}"));
     params.not_before = rcgen::date_time_ymd(2020, 1, 1);

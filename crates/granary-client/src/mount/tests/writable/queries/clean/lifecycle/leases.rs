@@ -1766,7 +1766,7 @@ fn fsync_job_sends_its_logged_correlation_id_on_every_http_request_and_falls_bac
 
     let seen: Arc<Mutex<Vec<(Method, String, HeaderMap)>>> = Arc::new(Mutex::new(Vec::new()));
     let (base_url, pin, _server_guard) = runtime.block_on(async {
-        let key = rcgen::KeyPair::generate().unwrap();
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_87).unwrap();
         let mut params = rcgen::CertificateParams::new(vec!["localhost".to_owned()]).unwrap();
         params.not_before = rcgen::date_time_ymd(2020, 1, 1);
         params.not_after = rcgen::date_time_ymd(2099, 1, 1);

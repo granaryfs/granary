@@ -18,12 +18,182 @@ use granary_core::{
 };
 use granary_sim::secure_random::SeededSecureRandom;
 use granary_store::crypto::SigningKey;
+use granary_store::testkit::{cosign_root, cosigner};
 
 const FOREIGN: [u8; 16] = [77; 16];
 
 #[path = "recovery/journal.rs"]
 mod journal;
 
+/// A saved alternate reply cannot prevent numbered evidence settling the mount boundary.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "live and archived cuts check one boundary and its retained reply"
+)]
+fn alternate_publication_reply_is_checked_at_the_mount_boundary() {
+    use granary_client::{
+        AuthorityError, MayLandAcknowledgement, RecoveryCommandError, RecoveryError,
+        settle_recovery_boundary,
+    };
+    use granary_store::crypto::TrustedKeys;
+
+    let publisher = SigningKey::from_seed(&[39; 32]).unwrap();
+    let keys = TrustedKeys::new([*publisher.public_key()]).unwrap();
+    let alternate_message = "authority: the authority replied with a different signed root for this publication, so ask the volume administrator to check the decision";
+    for (archived, foreign_at_slot) in [(false, false), (false, true), (true, true)] {
+        let fixture = Fixture::new();
+        fixture.create("local", b"sealed");
+        fixture
+            .remote
+            .publication_plan
+            .lock()
+            .unwrap()
+            .push_back(PublishPlan::AlternateLanded);
+        let (result, _) = fixture
+            .runtime
+            .run(19, 100_000, async {
+                let lane = fixture
+                    .engine
+                    .construct_commit(
+                        SyncOptions::default(),
+                        &mut SeededSecureRandom::for_incarnation(19, 0),
+                    )
+                    .await
+                    .unwrap();
+                fixture
+                    .engine
+                    .drive_commit(
+                        &lane,
+                        &mut SeededSecureRandom::for_incarnation(19, 1),
+                        &mut Delay,
+                        RecoveryIntent::Continue,
+                        SyncOptions::default(),
+                    )
+                    .await
+            })
+            .unwrap();
+        let first = result.unwrap_err();
+        let foreign = prepare(&fixture, 20, &[("other", b"foreign")], FOREIGN);
+        let (_scratch, remote, runtime, mut local, record) = fixture.into_recovery_store();
+        let candidate = &record.candidates[0];
+        let response = record.last_response.as_ref().unwrap();
+        let answer = granary_core::authority_answer::decode(&response.answer).unwrap();
+        assert!(matches!(answer,
+            granary_core::authority_answer::PublishAnswer::Landed { receipt, .. }
+                if receipt.stored_id == GrainId::of(b"alternate fixture envelope")));
+
+        if archived {
+            let archive = local
+                .publication_transaction(|journal| {
+                    journal.abandon(
+                        &record.scope,
+                        &record.volume,
+                        record.publication_id,
+                        MayLandAcknowledgement::Acknowledged,
+                    )
+                })
+                .unwrap();
+            assert!(!archive.archive.settled);
+        }
+        let (with_empty_slot, _) = runtime
+            .run(
+                21,
+                100_000,
+                settle_recovery_boundary(
+                    &mut local,
+                    remote.as_ref(),
+                    &keys,
+                    Some(record.publication_id),
+                ),
+            )
+            .unwrap();
+        let empty_slot = with_empty_slot.unwrap_err();
+        if archived {
+            assert_eq!(
+                empty_slot.to_string(),
+                "intent refused: RecoveryArchivedUnresolved"
+            );
+        } else {
+            assert!(
+                matches!(
+                    &empty_slot,
+                    RecoveryCommandError::Publication(RecoveryError::Authority(
+                        AuthorityError::AlternateCandidate(reply)
+                    )) if **reply == answer
+                ),
+                "{empty_slot:?}"
+            );
+            assert_eq!(empty_slot.to_string(), alternate_message);
+        }
+        assert!(first.to_string().ends_with(alternate_message), "{first}");
+        assert_eq!(remote.publication_sends.lock().unwrap().len(), 1);
+        remote.published.lock().unwrap().insert(
+            candidate.seq,
+            if foreign_at_slot {
+                foreign
+            } else {
+                candidate.root.clone()
+            },
+        );
+        let (settled, _) = runtime
+            .run(
+                22,
+                100_000,
+                settle_recovery_boundary(
+                    &mut local,
+                    remote.as_ref(),
+                    &keys,
+                    Some(record.publication_id),
+                ),
+            )
+            .unwrap();
+        assert!(settled.is_ok(), "{settled:?}");
+        assert_eq!(remote.publication_sends.lock().unwrap().len(), 1);
+        assert_eq!(
+            local.recovery_rule().unwrap(),
+            if foreign_at_slot {
+                RecoveryRule::DirtyJournal
+            } else {
+                RecoveryRule::LandedUnrefreshed
+            }
+        );
+        if foreign_at_slot && !archived {
+            let digest = record.scope.digest().unwrap();
+            let proof = local
+                .publication_transaction(|j| {
+                    j.inspect_archive(&digest, &record.volume, record.publication_id)
+                })
+                .unwrap();
+            assert!(proof.settled);
+        }
+    }
+}
+
+/// Retains a co-signed candidate before dispatch and returns its alternate envelope.
+fn retain_cosigned_candidate(fixture: &Fixture, signer: &SigningKey) -> Vec<u8> {
+    let mut local = fixture.store.lock().unwrap();
+    let (scope, volume) = (
+        local.snapshot().scope.clone(),
+        local.snapshot().volume.clone(),
+    );
+    local
+        .publication_transaction(|journal| {
+            let mut record = journal.observe(&scope, &volume)?.unwrap();
+            let candidate = record.candidates.first_mut().unwrap();
+            candidate.root = cosign_root(&candidate.root, signer);
+            candidate.id = GrainId::of(&candidate.root);
+            let alternate = granary_store::testkit::resign_cosigned_root(&candidate.root);
+            assert_ne!(candidate.id, GrainId::of(&alternate));
+            let generation = record.generation;
+            record.generation += 1;
+            journal.replace(generation, &record)?;
+            Ok(alternate)
+        })
+        .unwrap()
+}
+
+/// Rechecks exact and equivalent archived landings without dispatching them again.
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -35,6 +205,10 @@ fn archived_proof_rederivation_distinguishes_integrity_from_abandonment() {
         RejectionProof,
     };
     use granary_store::crypto::TrustedKeys;
+    let signer = SigningKey::from_seed(&[39; 32]).unwrap();
+    let cosigning_key = cosigner();
+    let full_trust = TrustedKeys::new([*signer.public_key(), *cosigning_key.public_key()]).unwrap();
+    let reduced_trust = TrustedKeys::new([*signer.public_key()]).unwrap();
     let mut actual = Vec::new();
     let mut expected = Vec::new();
     for fenced in [false, true] {
@@ -43,7 +217,12 @@ fn archived_proof_rederivation_distinguishes_integrity_from_abandonment() {
             "never-landed",
             "contradiction-exact",
             "contradiction-variant",
+            "contradiction-unknown-variant",
+            "contradiction-extra-slot",
+            "contradiction-unknown-extra-slot",
             "acknowledged",
+            "acknowledged-extra-slot",
+            "acknowledged-unknown-variant",
             "interrupted-promotion",
             "interrupted-promotion-aliases",
             "missing",
@@ -75,6 +254,15 @@ fn archived_proof_rederivation_distinguishes_integrity_from_abandonment() {
                 )
                 .unwrap();
             let lane = lane.unwrap();
+            let unknown = ending.ends_with("-unknown-variant");
+            let extra_slot = ending.ends_with("-extra-slot");
+            let keys = if unknown || ending == "contradiction-unknown-extra-slot" {
+                &reduced_trust
+            } else {
+                &full_trust
+            };
+            let alternate = (ending == "contradiction-variant" || unknown)
+                .then(|| retain_cosigned_candidate(&fixture, &cosigning_key));
             if fenced {
                 let (result, _) = fixture
                     .runtime
@@ -146,20 +334,18 @@ fn archived_proof_rederivation_distinguishes_integrity_from_abandonment() {
                     .unwrap()
                     .insert(candidate.seq, foreign.clone());
             }
-            let keys = TrustedKeys::new([*SigningKey::from_seed(&[39; 32]).unwrap().public_key()])
-                .unwrap();
             let proof = if ending == "no-write" {
                 Some(RejectionProof::NoWrite(
                     NoWriteProof::from_submission(&record, attempts).unwrap(),
                 ))
-            } else if ending == "acknowledged" {
+            } else if ending.starts_with("acknowledged") {
                 None
             } else {
                 let (probe, _) = runtime
                     .run(
                         22,
                         100_000,
-                        granary_client::probe_submission(remote.as_ref(), &record, attempts, &keys),
+                        granary_client::probe_submission(remote.as_ref(), &record, attempts, keys),
                     )
                     .unwrap();
                 let probe = probe.unwrap();
@@ -232,17 +418,25 @@ fn archived_proof_rederivation_distinguishes_integrity_from_abandonment() {
             if ending.starts_with("contradiction")
                 || matches!(
                     ending,
-                    "acknowledged" | "interrupted-promotion" | "interrupted-promotion-aliases"
+                    "acknowledged"
+                        | "acknowledged-extra-slot"
+                        | "acknowledged-unknown-variant"
+                        | "interrupted-promotion"
+                        | "interrupted-promotion-aliases"
                 )
             {
-                let mut doc = granary_core::root::decode_root(&candidate.root).unwrap();
-                if ending.ends_with("variant") {
-                    doc.sigs.push(RootSig {
-                        key_id: [98; 32],
-                        sig: [0; 64],
-                    });
-                }
-                let bytes = granary_core::root::encode_root(&doc).unwrap();
+                let bytes = if extra_slot {
+                    assert_eq!(
+                        granary_core::root::decode_root(&candidate.root)
+                            .unwrap()
+                            .sigs
+                            .len(),
+                        1
+                    );
+                    cosign_root(&candidate.root, &cosigning_key)
+                } else {
+                    alternate.unwrap_or_else(|| candidate.root.clone())
+                };
                 if ending.starts_with("contradiction") {
                     replacements = remote.replace_published_head_for_test(
                         candidate.seq,
@@ -278,7 +472,7 @@ fn archived_proof_rederivation_distinguishes_integrity_from_abandonment() {
                     granary_client::settle_recovery_boundary(
                         &mut local,
                         remote.as_ref(),
-                        &keys,
+                        keys,
                         None,
                     ),
                 )
@@ -298,6 +492,22 @@ fn archived_proof_rederivation_distinguishes_integrity_from_abandonment() {
                     .eq(after.iter().filter(staging)),
             );
             let refusal = result.err().map(|error| error.to_string());
+            if unknown || extra_slot {
+                let retained = local
+                    .publication_transaction(|j| {
+                        j.inspect_archive(
+                            &record.scope.digest().unwrap(),
+                            &record.volume,
+                            record.publication_id,
+                        )
+                    })
+                    .unwrap();
+                assert_eq!(retained.settled, archive.settled);
+                assert_eq!(
+                    retained.submission.candidates,
+                    archive.submission.candidates
+                );
+            }
             actual.push((
                 fenced,
                 ending,
@@ -316,10 +526,12 @@ fn archived_proof_rederivation_distinguishes_integrity_from_abandonment() {
                 staged,
                 text.matches("\"event\":\"recover.unresolved\"").count(),
             ));
-            let matched = ending.starts_with("contradiction")
+            let acknowledged = ending.starts_with("acknowledged");
+            let matched = acknowledged
+                || ending.starts_with("contradiction")
                 || matches!(
                     ending,
-                    "acknowledged" | "interrupted-promotion" | "interrupted-promotion-aliases"
+                    "interrupted-promotion" | "interrupted-promotion-aliases"
                 );
             let pending = ending == "missing";
             let integrity = ending == "missing-chain";
@@ -332,7 +544,7 @@ fn archived_proof_rederivation_distinguishes_integrity_from_abandonment() {
                     Some("RecoveryRemoteIntegrity: probe chain root missing".to_owned())
                 } else if matched {
                     Some(
-                        if matches!(ending, "acknowledged" | "interrupted-promotion") {
+                        if acknowledged || ending == "interrupted-promotion" {
                             "intent refused: RecoveryArchivedLanded"
                         } else {
                             "RecoveryRemoteIntegrity: archived non-landing contradicted"
@@ -357,7 +569,7 @@ fn archived_proof_rederivation_distinguishes_integrity_from_abandonment() {
             ));
         }
     }
-    assert_eq!(actual.len(), 18);
+    assert_eq!(actual.len(), 28);
     assert_eq!(
         actual, expected,
         "archive provenance/refusal/classifier/events/evidence/sends/fault count"

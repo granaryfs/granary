@@ -231,30 +231,33 @@ async fn run(seed: u64) -> Result<RecoveryRun, RecoveryRunError> {
         }
     }
     if seed & 4 != 0 {
-        lock(&shared).fail_probe = true;
-        invoke(
-            &shared,
-            &transport,
-            &keys,
-            &key,
-            &handle,
-            4,
-            RecoveryIntent::Continue,
-        )
-        .await?;
-        let before = lock(&shared).probe_calls;
-        invoke(
-            &shared,
-            &transport,
-            &keys,
-            &key,
-            &handle,
-            5,
-            RecoveryIntent::Continue,
-        )
-        .await?;
-        if lock(&shared).probe_calls != before {
-            return Err(failure(&shared, "unauthorized repeated probe".into()));
+        let sends = {
+            let mut w = lock(&shared);
+            w.fail_probe = true;
+            w.send_calls
+        };
+        for incarnation in [4, 5] {
+            let before = lock(&shared).probe_calls;
+            let out = invoke(
+                &shared,
+                &transport,
+                &keys,
+                &key,
+                &handle,
+                incarnation,
+                RecoveryIntent::Continue,
+            )
+            .await?;
+            let w = lock(&shared);
+            if out.outcome != PublicationOutcome::Unresolved
+                || w.probe_calls != before + 1
+                || w.send_calls != sends
+                || !w
+                    .record()
+                    .is_some_and(|r| r.phase == granary_core::retained_submission::Phase::Ready)
+            {
+                return Err(w.failure("completed probe did not restore a resumable phase"));
+            }
         }
         lock(&shared).fail_probe = false;
     }

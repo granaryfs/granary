@@ -281,7 +281,7 @@ pub use mount::{
 pub use publish::{
     BinmapWork, Policy, Prepared, PublishError, PublishSummary, VolumeVersion, commit, prepare,
     prepare_excluding_file, prepare_excluding_files, prepare_from_manifest, publish,
-    publish_excluding_file, publish_excluding_files, read_head_version,
+    publish_excluding_file, publish_excluding_files, read_head_root, read_head_version,
 };
 pub use published::{
     BrowseError, Listing, ListingKind, ListingPage, OpenError, PREVIEW_MAX_BYTES, Preview,
@@ -320,8 +320,8 @@ pub use recovery::{
     RecoveryJournal, RecoveryOutcome, RecoveryParts, RefusalReportDeliveryLock, RejectionProof,
     SelectedPublication, begin_exact_publication, begin_harvested_publication_on_parent,
     begin_publication, begin_publication_on_parent, begin_selected_publication,
-    bootstrap_publication, probe_submission, resume_exact_publication, resume_publication,
-    settle_recovery_boundary,
+    bootstrap_publication, probe_submission, publication_uncertain, refetch_landing,
+    resume_exact_publication, resume_publication, settle_recovery_boundary, verify_landing_at_head,
 };
 
 mod local_report;

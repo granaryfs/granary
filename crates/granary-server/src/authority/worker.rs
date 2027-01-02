@@ -1099,7 +1099,7 @@ impl Worker {
                 |appended| {
                     appended.map_err(FenceCause::Failed)?;
                     state
-                        .apply(record)
+                        .apply(record, &self.keys)
                         .map_err(FenceCause::CommittedRecordRefused)?;
                     self.view.committed(Some(state));
                     Ok(())

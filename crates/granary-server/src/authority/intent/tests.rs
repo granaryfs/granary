@@ -384,6 +384,74 @@ fn intent_registration_binding_and_release_max_preserve_historical_grant() {
         Some(ErrorToken::IntentSuperseded),
     );
 }
+
+/// A registration generation stays bound to the original envelope.
+#[test]
+fn registration_replay_requires_the_original_envelope() {
+    use crate::authority::tests::{publisher, signed_root};
+
+    let p = owned(1);
+    let row = &p.rows[&[1; 16]];
+    let publisher = publisher();
+    let other = granary_store::testkit::cosigner();
+    let keys = TrustedKeys::new([*publisher.public_key(), *other.public_key()]).unwrap();
+    let original = signed_root(&volume(), 1, None, 1, &[&publisher, &other]);
+    let alternate = granary_store::testkit::resign_cosigned_root(&original);
+    assert_ne!(original, alternate);
+    let register = |root: &[u8]| {
+        wire::encode_register(
+            &row.receipt.writer,
+            row.receipt.epoch,
+            &row.receipt.instance,
+            1,
+            root,
+        )
+        .unwrap()
+    };
+    let first = transition(
+        Some(&p),
+        IntentOperation::Register,
+        &register(&original),
+        &volume(),
+        &keys,
+        now(),
+    );
+    assert_eq!(first.outcome.status().as_u16(), 200);
+    let mut saved = codec::decode(
+        encoded(&snapshot(first.next.unwrap())).as_slice(),
+        &volume(),
+        None,
+        &keys,
+    )
+    .unwrap();
+    let p = saved
+        .principals
+        .remove(&PrincipalId::from_bytes([1; 16]))
+        .unwrap();
+    let replay = |root: &[u8]| {
+        transition(
+            Some(&p),
+            IntentOperation::Register,
+            &register(root),
+            &volume(),
+            &keys,
+            Timestamp {
+                secs: 101,
+                nanos: 0,
+            },
+        )
+    };
+    let replayed = replay(&original);
+    assert_eq!(replayed.outcome.status().as_u16(), 200);
+    assert_eq!(replayed.outcome.body(), first.outcome.body());
+    assert!(replayed.next.is_none());
+    assert_eq!(p.rows[&[1; 16]].root.as_bytes(), original);
+    let refused = replay(&alternate);
+    assert_eq!(refused.outcome.status().as_u16(), 409);
+    assert_eq!(refused.outcome.error(), Some(ErrorToken::IntentBound));
+    assert!(refused.next.is_none());
+}
+
 #[test]
 fn intent_exhaustion_quota_and_replay_order() {
     let mut p = Principal::default();

@@ -63,7 +63,7 @@ CLIENT_TESTS = {
     "recovery::tests::lost::lost_compares_owned_occupants_before_release_and_keeps_retired_twins",
     "recovery::tests::epoch_transition_draws_full_fresh_operation_and_preserves_writer",
     "recovery::tests::epoch_retry_after_unsaved_answer_preserves_third_attempt_and_retired_tuple",
-    "recovery::tests::failed_interrupted_and_loaded_rebase_require_explicit_recovery",
+    "recovery::tests::saved_probe_phase_controls_ordinary_and_explicit_rechecks",
     "recovery::tests::pending_scope_handle_and_capacity_refuse_before_network",
     "recovery::tests::persistence_faults_stop_network_and_fresh_handle_resumes",
     "recovery::tests::frozen_closure_recovers_missing_and_corrupt_local_objects",

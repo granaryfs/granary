@@ -90,7 +90,7 @@ pub(super) struct Walk<'a, 'b> {
 /// Every retained request must be terminal, answered with receipt bytes and
 /// free of capture context. The carrier must still have a writable revision
 /// and the writer must be able to allocate above its durable ceiling on reopen.
-fn carrier_is_settled(carrier: &o::Carrier, writer: &WriterRecord) -> bool {
+pub(crate) fn carrier_is_settled(carrier: &o::Carrier, writer: &WriterRecord) -> bool {
     carrier.fence == 0
         && matches!(carrier.phase, o::Phase::Serving | o::Phase::Released)
         && carrier.revision < u64::MAX

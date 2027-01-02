@@ -20,7 +20,9 @@
 //!
 //! The check is pure: it takes bytes the caller already read.
 
+use granary_core::hash::{GrainId, GrainIdHasher, HashAlgorithm};
 use granary_core::root::{self, RootDoc, RootIdentityError};
+use std::collections::BTreeSet;
 
 use super::{KEY_ID_LEN, PUBLIC_KEY_LEN, is_trusted_public_key, key_id, verify};
 
@@ -197,6 +199,116 @@ pub fn check_signatures(doc: &RootDoc, bytes: &[u8], keys: &TrustedKeys) -> Resu
     } else {
         Err(HeadError::NoTrustedSlot)
     }
+}
+
+/// A signature slot whose public key is absent from the current trust set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MissingRootSigner(pub [u8; KEY_ID_LEN]);
+
+impl std::fmt::Display for MissingRootSigner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "publisher key {} is missing from the trusted keys",
+            granary_core::encoding::hex(&self.0)
+        )
+    }
+}
+
+/// What two root envelopes establish about the decision they sign.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootComparison {
+    /// Exact bytes, or the same signed prefix and fully verified signer set.
+    Same,
+    /// The signed prefixes differ.
+    DifferentPrefix,
+    /// The signed prefix agrees and the complete sets of signer IDs differ.
+    DifferentSigners,
+    /// The signed prefix and signer IDs agree, but a key is missing.
+    Unknown(MissingRootSigner),
+}
+
+/// The received signed prefix and all signer IDs from the strict decode.
+fn root_decision_content<'a>(
+    doc: &RootDoc,
+    bytes: &'a [u8],
+) -> Result<(&'a [u8], BTreeSet<[u8; KEY_ID_LEN]>), RootIdentityError> {
+    let prefix = root::signed_prefix(bytes).map_err(RootIdentityError::Decode)?;
+    let signers = doc.sigs.iter().map(|slot| slot.key_id).collect();
+    Ok((prefix, signers))
+}
+
+/// Index key for a strictly decoded root's signed prefix and complete signer set.
+/// The document and bytes must come from the same decode.
+///
+/// # Errors
+/// The supplied bytes have no valid signed prefix.
+pub fn root_decision_id(doc: &RootDoc, bytes: &[u8]) -> Result<GrainId, root::RootIdentityError> {
+    let (prefix, signers) = root_decision_content(doc, bytes)?;
+    let mut hash = GrainIdHasher::new(HashAlgorithm::Blake3);
+    // The root decoder determines the prefix boundary from the header alone,
+    // and the remaining fixed-width IDs determine the signer count.
+    hash.update(prefix);
+    for id in signers {
+        hash.update(&id);
+    }
+    Ok(hash.finalize())
+}
+
+/// Verifies the present signers of a strictly decoded root and identifies an absent key.
+/// The document and bytes must come from the same decode.
+///
+/// # Errors
+/// Any present signer's signature fails verification.
+pub fn verify_root_signers(
+    doc: &RootDoc,
+    bytes: &[u8],
+    keys: &TrustedKeys,
+) -> Result<Option<MissingRootSigner>, HeadError> {
+    match check_signatures(doc, bytes, keys) {
+        Ok(()) | Err(HeadError::NoTrustedSlot) => Ok(missing_root_signer(doc, keys)),
+        Err(error) => Err(error),
+    }
+}
+
+/// Finds the first absent key by key ID among a root's complete signer set.
+pub fn missing_root_signer(doc: &RootDoc, keys: &TrustedKeys) -> Option<MissingRootSigner> {
+    doc.sigs
+        .iter()
+        .map(|slot| slot.key_id)
+        .filter(|id| keys.public_for(id).is_none())
+        .min()
+        .map(MissingRootSigner)
+}
+
+/// Compares root envelopes by exact bytes, then by signed content and signers.
+/// Callers apply their own identity and authentication requirements to exact bytes.
+///
+/// # Errors
+/// A different envelope is malformed, or a signature from a trusted key
+/// fails for a pair with the same signed prefix.
+pub fn compare_signed_roots(
+    left: &[u8],
+    right: &[u8],
+    keys: &TrustedKeys,
+) -> Result<RootComparison, HeadError> {
+    if left == right {
+        return Ok(RootComparison::Same);
+    }
+    let invalid = |error| HeadError::Identity(RootIdentityError::Decode(error));
+    let left_doc = root::decode_root(left).map_err(invalid)?;
+    let right_doc = root::decode_root(right).map_err(invalid)?;
+    let left_content = root_decision_content(&left_doc, left).map_err(HeadError::Identity)?;
+    let right_content = root_decision_content(&right_doc, right).map_err(HeadError::Identity)?;
+    if left_content.0 != right_content.0 {
+        return Ok(RootComparison::DifferentPrefix);
+    }
+    let missing = verify_root_signers(&left_doc, left, keys)?;
+    verify_root_signers(&right_doc, right, keys)?;
+    if left_content.1 != right_content.1 {
+        return Ok(RootComparison::DifferentSigners);
+    }
+    Ok(missing.map_or(RootComparison::Same, RootComparison::Unknown))
 }
 
 #[cfg(test)]

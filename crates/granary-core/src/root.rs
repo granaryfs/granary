@@ -770,6 +770,15 @@ pub fn signed_prefix(bytes: &[u8]) -> Result<&[u8], DecodeError> {
     c.consumed_bytes(bytes)
 }
 
+/// Checks whether both root envelopes carry the same signed bytes.
+#[must_use]
+pub fn same_signed_prefix(left: &[u8], right: &[u8]) -> bool {
+    signed_prefix(left)
+        .ok()
+        .zip(signed_prefix(right).ok())
+        .is_some_and(|(left, right)| left == right)
+}
+
 /// Decode a root from the full object bytes. Strict: exact length,
 /// every registry value named, every cross-rule enforced.
 ///

@@ -140,12 +140,67 @@ fn oracle_refutes_premature_release_false_completion_and_cross_epoch_reuse() {
     );
 }
 #[test]
+fn oracle_keeps_failed_probe_restricted_without_a_durable_result() {
+    let mut oracle = Oracle::default();
+    oracle.begin_invocation(1);
+    assert!(oracle.probe(1, false, true, 1, false).is_none());
+    oracle.begin_invocation(3);
+    assert!(oracle.probe(1, false, false, 3, false).is_some());
+}
+
+#[test]
+fn oracle_keeps_failed_probe_restricted_after_an_unresolved_save() {
+    use granary_core::retained_submission::{Probe, ProbeReason};
+
+    let mut oracle = Oracle::default();
+    oracle.begin_invocation(1);
+    assert!(oracle.probe(1, false, true, 1, false).is_none());
+    let probe = Probe {
+        cycle: 1,
+        seq: 1,
+        reason: ProbeReason::Started,
+    };
+    oracle.saved_phase(
+        Some(&Phase::ProbeStarted(probe)),
+        &Phase::Unresolved(Probe {
+            reason: ProbeReason::Transport,
+            ..probe
+        }),
+    );
+    oracle.begin_invocation(2);
+    assert!(oracle.probe(1, false, false, 2, false).is_some());
+}
+
+#[test]
+fn oracle_requires_a_result_save_after_an_explicit_probe_retry() {
+    for saved in [false, true] {
+        let mut oracle = Oracle::default();
+        oracle.begin_invocation(1);
+        assert!(oracle.probe(1, false, true, 1, false).is_none());
+        oracle.begin_invocation(2);
+        assert!(oracle.probe(1, false, false, 2, true).is_none());
+        if saved {
+            let started = Phase::ProbeStarted(granary_core::retained_submission::Probe {
+                cycle: 1,
+                seq: 1,
+                reason: granary_core::retained_submission::ProbeReason::Started,
+            });
+            oracle.saved_phase(Some(&started), &Phase::Ready);
+        }
+        oracle.begin_invocation(3);
+        assert_eq!(oracle.probe(1, false, false, 3, false).is_none(), saved);
+    }
+}
+
+#[test]
 fn oracle_requires_new_explicit_invocation_after_failed_probe() {
     let mut oracle = Oracle::default();
     assert!(oracle.probe(1, false, true, 1, false).is_none());
     assert!(oracle.probe(1, false, false, 2, false).is_some());
     assert!(oracle.probe(1, false, false, 1, true).is_some());
-    assert!(oracle.probe(1, false, false, 2, true).is_none());
+    oracle.begin_invocation(2);
+    assert!(oracle.probe(1, false, true, 2, true).is_none());
+    assert!(oracle.probe(1, false, false, 2, true).is_some());
 }
 
 #[test]

@@ -207,18 +207,41 @@ fn driver() {
     }
 }
 
+/// Adds the fixture cosigner and optionally replaces its signature for a retry.
+fn cosign_content_root(
+    prepared: &[u8],
+    other: &granary_store::crypto::SigningKey,
+    retry: bool,
+) -> (Vec<u8>, GrainId) {
+    let original = granary_store::testkit::cosign_root(prepared, other);
+    let first_id = GrainId::of(&original);
+    if !retry {
+        return (original, first_id);
+    }
+    let alternate = granary_store::testkit::resign_cosigned_root(&original);
+    assert_ne!(GrainId::of(&alternate), first_id);
+    (alternate, first_id)
+}
+
 /// One valid genesis, backed by the bounded production reader while the
 /// directory store and `FileLog` preserve publication and decision bytes.
 #[tokio::test]
 #[ignore = "a process the crash harness runs"]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the child owns the fixture, crash plan, driver and resulting receipt checks"
+)]
 async fn content_driver() {
     let state = PathBuf::from(env(STATE_ENV));
     let store = PathBuf::from(env(STORE_ENV));
     let pipe = PathBuf::from(env(PIPE_ENV));
     let boot_byte: u8 = env(BOOT_ENV).parse().unwrap();
     let plan_text = env(PLAN_ENV);
+    let cosigned_new = plan_text.strip_prefix("cosigned-new ");
+    let cosigned_plan = cosigned_new.or_else(|| plan_text.strip_prefix("cosigned "));
+    let plan_text = cosigned_plan.unwrap_or(&plan_text);
     let intake_plan = plan_text.strip_prefix("intake ");
-    let plan = parse_plan(intake_plan.unwrap_or(&plan_text)).unwrap();
+    let plan = parse_plan(intake_plan.unwrap_or(plan_text)).unwrap();
     crash::install(&pipe, plan).unwrap();
     crash::note(&format!("START {boot_byte}"));
 
@@ -232,6 +255,24 @@ async fn content_driver() {
         contents.put_root(a().as_str(), 1, genesis).await.unwrap();
         prepared = fixture(&contents).await;
     }
+    let (volumes, first_id) = if cosigned_plan.is_some() {
+        let other = granary_store::testkit::cosigner();
+        let (envelope, first_id) = cosign_content_root(&prepared, &other, boot_byte != 1);
+        prepared = envelope;
+        let keys = granary_store::crypto::TrustedKeys::new([
+            *super::publisher().public_key(),
+            *other.public_key(),
+        ])
+        .unwrap();
+        let expected = if cosigned_new.is_some() {
+            GrainId::of(&prepared)
+        } else {
+            first_id
+        };
+        (vec![super::super::VolumeConfig::new(a(), keys)], expected)
+    } else {
+        (configs(&[a()]), GrainId::of(&prepared))
+    };
     let limits = crate::ValidationLimits {
         reads: 8,
         ..crate::ValidationLimits::default()
@@ -247,7 +288,7 @@ async fn content_driver() {
             pause: YieldPause,
         },
         boot(boot_byte),
-        configs(&[a()]),
+        volumes,
     )
     .await
     .unwrap();
@@ -278,7 +319,19 @@ async fn content_driver() {
         })
         .await
         .unwrap();
-        assert!(matches!(answer, Answer::Landed { .. }), "{answer:?}");
+        assert!(
+            matches!(answer, Answer::Landed { receipt, .. } if receipt.stored_id == first_id),
+            "{answer:?}"
+        );
+        if cosigned_plan.is_some() {
+            let root = granary_core::root::decode_root(&prepared).unwrap();
+            let stored = DirStore::new(&store, None)
+                .get_root(a().as_str(), root.seq)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(GrainId::of(&stored), first_id);
+        }
         crash::note("CONTENT-LANDED");
         let _ = handle.stop().await;
     };
@@ -1148,6 +1201,68 @@ fn content_crash_cuts_converge_on_one_decision() {
                 .iter()
                 .any(|r| matches!(r.body(), RecordBody::Landed { .. }))
         );
+    }
+}
+
+/// A fresh signature creates the only decision or replays the committed decision after a crash.
+#[test]
+fn cosigned_retry_after_the_decision_commit_keeps_the_first_frame() {
+    for (site, frames, stored) in [
+        (Site::ValidatedBeforeAppend, 0, 0),
+        (Site::ValidatedDecisionCommitted, 1, 0),
+        (Site::PutReturned, 2, 1),
+    ] {
+        let base = Base::fresh();
+        let cut = run(
+            &base,
+            1,
+            &format!("content cosigned kill {} 1", site.name()),
+        );
+        assert!(matches!(cut, Ran::Killed(_)), "{site:?}");
+        let before = base.log(&a()).unwrap();
+        assert_eq!(before.records.len(), frames, "{site:?}");
+        if let Some(decision) = before.records.first() {
+            assert!(matches!(decision.body(), RecordBody::Decision { .. }));
+        }
+        if let Some(attestation) = before.records.get(1) {
+            assert!(matches!(attestation.body(), RecordBody::Attestation { .. }));
+        }
+        let before_store = digest_tree(&base.store());
+        assert_eq!(before_store.len(), stored, "{site:?}");
+
+        let restart_plan = if frames == 0 {
+            "content cosigned-new list"
+        } else {
+            "content cosigned list"
+        };
+        let restarted = run(&base, 2, restart_plan);
+        assert!(matches!(restarted, Ran::Exited(_)), "{site:?}");
+        assert!(
+            restarted
+                .lines()
+                .iter()
+                .any(|line| line == "CONTENT-LANDED"),
+            "{site:?}"
+        );
+        let after = base.log(&a()).unwrap();
+        assert!(after.records.starts_with(&before.records));
+        assert_eq!(
+            after
+                .records
+                .iter()
+                .filter(|r| matches!(r.body(), RecordBody::Decision { .. }))
+                .count(),
+            1
+        );
+        let snapshot = digest_tree(&base.store());
+        assert_eq!(snapshot.len(), 1);
+        if stored == 1 {
+            assert_eq!(snapshot, before_store);
+        }
+        let repeated = run(&base, 3, restart_plan);
+        assert!(repeated.lines().iter().any(|line| line == "CONTENT-LANDED"));
+        assert_eq!(base.log(&a()).unwrap().bytes, after.bytes);
+        assert_eq!(digest_tree(&base.store()), snapshot);
     }
 }
 

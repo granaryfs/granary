@@ -293,6 +293,7 @@ impl From<AuthorityError> for Failure {
             AuthorityError::Transport(error) => Self::Transport(error.to_string()),
             AuthorityError::Elapsed => Self::Elapsed,
             AuthorityError::Backend(error) => Self::Protocol(error.to_string()),
+            error @ AuthorityError::AlternateCandidate(_) => Self::Protocol(error.to_string()),
         }
     }
 }

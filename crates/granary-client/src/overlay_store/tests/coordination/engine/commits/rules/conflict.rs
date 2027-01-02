@@ -16,6 +16,12 @@ fn boundary(runtime: &tokio::runtime::Runtime, mode: &str) -> Fixture {
         }
         runtime.block_on(authenticate_registration(&fixture));
         fixture
+            .engine
+            .commit_cosigner
+            .lock()
+            .unwrap()
+            .replace(commit_cosigner());
+        fixture
     };
     let lane = (mode != "answered").then(|| {
         runtime
@@ -299,8 +305,9 @@ fn check_landed(variant: bool) {
         .unwrap()
         .unwrap();
     assert!(
-        matches!(completed.phase, granary_core::retained_submission::Phase::Complete(ref done) if done.id == record.candidates[0].id && done.root == record.candidates[0].root)
+        matches!(completed.phase, granary_core::retained_submission::Phase::Complete(ref done) if done.id == GrainId::of(&stored) && done.root == stored)
     );
+    assert_eq!(completed.candidates, record.candidates);
     let mut landed = None;
     codec::scan_journal_with(&io.recovered_bytes("journal").unwrap(), |_, record| {
         if let Record::LandedCommit { landed_root, .. } = record {

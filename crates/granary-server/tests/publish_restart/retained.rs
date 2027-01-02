@@ -561,19 +561,11 @@ async fn assert_settled_completion(
     let before = fx.responses();
     let output = Process::spawn(&mut fx.client.command(true)).output().await;
     report(&output, EXIT_VERB_DONE, old, "landed");
-    let mut reloaded = fx.client.record().unwrap();
-    let generation = reloaded.generation;
-    let previous_generation = done.generation;
-    reloaded.generation = previous_generation;
     let trace = oracle::request_trace(fx.responses().strip_prefix(&before).unwrap());
     assert_eq!(
-        (trace, reloaded, generation),
-        (
-            Ok(((0, 0, 0, 0), Vec::new())),
-            done,
-            previous_generation + 1
-        ),
-        "saved completion redisplay advances one load generation without requests: {previous_generation} -> {generation}\n{}",
+        (trace, fx.client.record().unwrap()),
+        (Ok(oracle::saved_completion_trace()), done),
+        "saved completion redisplay checks the chain and leaves the record as it was\n{}",
         diagnostics(&output)
     );
     assert_eq!(

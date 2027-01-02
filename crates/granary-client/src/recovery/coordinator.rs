@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::{
-    AuthorityTransport, Overtaken, PublicationHandle, PublicationJournal, PublicationOutcome,
-    PublicationResult, RecoveryError, RecoveryIntent, RecoveryParts, clear_pruned_response,
-    compare, deferred_answer_pending,
+    AuthorityTransport, MISSING_PROBE_ROOT, Overtaken, PublicationHandle, PublicationJournal,
+    PublicationOutcome, PublicationResult, RecoveryError, RecoveryIntent, RecoveryParts,
+    clear_pruned_response, compare, deferred_answer_pending,
     preparation::{self, RequiredParent},
     probe, retire,
     types::{
@@ -14,7 +14,7 @@ use super::{
 use crate::{
     AuthorityError, CheckedConflict, OwnedCandidate, Policy, PublishRefusal, PublishRequest,
     PublishResponse, ServiceReason, StatusResponse,
-    authority_transport::{answer_tuple, check_answer},
+    authority_transport::{AnswerDisagreement, answer_tuple, check_answer},
     observe::{RecoverEvent, recover},
 };
 use granary_core::{
@@ -644,8 +644,10 @@ async fn read_selection_ancestors<T: AuthorityTransport, J: PublicationJournal>(
 }
 
 /// Continue the exact publication selected by its local handle. Completion is
-/// terminal. A loaded rebase or failed/interrupted probe requires an explicit
-/// recovery invocation, which authorizes a fresh read cycle.
+/// terminal. A loaded rebase, interrupted probe or retained unresolved probe
+/// requires explicit recovery, except that a saved alternate reply makes even
+/// ordinary continuation check the store without dispatch. A completed check
+/// that restores Ready allows ordinary continuation.
 /// # Errors
 /// Ownership, identity, format, persistence or entropy failure. No journal error
 /// is followed by network work on the failed handle.
@@ -847,6 +849,7 @@ async fn save_answer<J: PublicationJournal>(
     };
     save_at(journal, record, Some(cut)).await
 }
+/// Builds the authority request with the history owned by the candidate's operation.
 fn request(record: &Submission, candidate: &Candidate) -> Result<PublishRequest, RecoveryError> {
     let owned = OwnedCandidate::new(record.volume.as_str(), candidate.root.clone().into())
         .map_err(|_| RecoveryError::Invalid("retained candidate"))?;
@@ -895,6 +898,7 @@ pub(super) fn result(
         },
         uncertain: super::publication_uncertain(record),
         outcome,
+        stored_root: None,
         response,
         diagnostic,
         overtaken_by: None,
@@ -925,12 +929,12 @@ fn overtaken(
     record: &Submission,
     response: Option<PublishResponse>,
     newest: Option<crate::VolumeVersion>,
-    foreign: &BTreeSet<u64>,
+    foreign: &BTreeMap<u64, GrainId>,
 ) -> PublicationResult {
     let may_land = record
         .candidates
         .iter()
-        .any(|c| !c.evidence.never_decided() && !foreign.contains(&c.seq));
+        .any(|c| !c.evidence.never_decided() && !foreign.contains_key(&c.seq));
     PublicationResult {
         overtaken_by: Some(Overtaken { newest }),
         uncertain: may_land,
@@ -966,9 +970,9 @@ pub(super) struct ExactRetry {
 
 struct Barrier {
     retry: Option<ExactRetry>,
-    landing: Option<(u64, GrainId)>,
+    landing: Option<Box<probe::VerifiedLanding>>,
     /// The slots of the verified chain, when none of them holds a candidate.
-    foreign: BTreeSet<u64>,
+    foreign: BTreeMap<u64, GrainId>,
 }
 
 enum BarrierOutcome {
@@ -1045,7 +1049,7 @@ fn deferred_occupancy(record: &Submission) -> Result<Option<DeferredAnswer>, Def
     // conflict: the 409 answers, each of which `request_wrote_nothing` counts.
     let answer =
         check_answer(&request(record, active)?, answer).map_err(|reason| DeferredRefusal {
-            error: RecoveryError::Invalid(reason),
+            error: RecoveryError::Invalid(reason.reason()),
             wrote_nothing: answer_tuple(answer).0 == 409,
         })?;
     match answer {
@@ -1111,7 +1115,7 @@ async fn barrier<T: AuthorityTransport, J: PublicationJournal>(
         return Ok(BarrierOutcome::Ready(Barrier {
             retry: None,
             landing: None,
-            foreign: BTreeSet::new(),
+            foreign: BTreeMap::new(),
         }));
     };
     let last = seqs.last().copied().unwrap_or(candidate_first);
@@ -1140,7 +1144,7 @@ async fn barrier<T: AuthorityTransport, J: PublicationJournal>(
         .map(|answer| answer.claimed.0)
         .map_or(candidate_first, |seq| candidate_first.min(seq));
     let destination = record.phase.clone();
-    let mut needs_rebase = matches!(destination, Phase::Rebase);
+    let mut needs_rebase = matches!(destination, Phase::Rebase | Phase::ProbeStarted(_));
     let mut retry = None;
     let mut roots = BTreeMap::new();
     for &seq in &seqs {
@@ -1189,20 +1193,9 @@ async fn barrier<T: AuthorityTransport, J: PublicationJournal>(
                 )
                 .await;
             }
-            other => {
-                if deferred.is_none() {
-                    let reason = if other.is_err() {
-                        ProbeReason::Transport
-                    } else {
-                        ProbeReason::Malformed
-                    };
-                    record.phase = Phase::Unresolved(Probe { reason, ..probe });
-                }
-                #[cfg(feature = "publish-restart-tests")]
-                restart_point("probe-result", "before", record)?;
-                save(journal, record).await?;
-                #[cfg(feature = "publish-restart-tests")]
-                restart_point("probe-result", "after", record)?;
+            _ => {
+                record.phase = destination;
+                save_at(journal, record, Some("probe-result")).await?;
                 return Ok(BarrierOutcome::Unresolved);
             }
         };
@@ -1233,28 +1226,27 @@ async fn barrier<T: AuthorityTransport, J: PublicationJournal>(
     let listing_unavailable = (head_unavailable && (deferred.is_some() || observed.is_some()))
         || deferred.is_some_and(|answer| !head.is_some_and(|head| head >= answer.claimed.0));
     if listing_unavailable {
-        if deferred.is_none() {
-            record.phase = Phase::Unresolved(Probe {
-                cycle: record.generation,
-                seq: last,
-                reason: ProbeReason::Transport,
-            });
-        }
-        #[cfg(feature = "publish-restart-tests")]
-        restart_point("probe-result", "before", record)?;
-        save(journal, record).await?;
-        #[cfg(feature = "publish-restart-tests")]
-        restart_point("probe-result", "after", record)?;
+        record.phase = destination;
+        save_at(journal, record, Some("probe-result")).await?;
         return Ok(BarrierOutcome::Unresolved);
     }
+    // The numbered read loop has already restored the saved phase.
     let verified = match head {
         Some(head) if head >= first => {
-            let walked =
-                probe::walk_chain(record, true, head, first, &roots, publisher_keys, |seq| {
-                    transport.probe_root_once(record.volume.as_str(), seq)
-                })
-                .await;
+            let walked = probe::walk_chain(
+                record,
+                probe::ProbeMode::Live,
+                head,
+                first,
+                &roots,
+                publisher_keys,
+                |seq| transport.probe_root_once(record.volume.as_str(), seq),
+            )
+            .await;
             match walked {
+                Err(error @ RecoveryError::MissingHeadSigner(_)) if deferred.is_some() => {
+                    return Err(error);
+                }
                 Err(error) if deferred.is_some() => {
                     return end_deferred_invalid(
                         journal,
@@ -1264,10 +1256,14 @@ async fn barrier<T: AuthorityTransport, J: PublicationJournal>(
                     )
                     .await;
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    save_at(journal, record, Some("probe-result")).await?;
+                    return Err(error);
+                }
                 Ok(Ok(verified)) => verified,
                 Ok(Err(probe::ChainReadError::Missing)) if deferred.is_none() => {
-                    return Err(RecoveryError::RemoteIntegrity("probe chain root missing"));
+                    save_at(journal, record, Some("probe-result")).await?;
+                    return Err(RecoveryError::RemoteIntegrity(MISSING_PROBE_ROOT));
                 }
                 Ok(Err(probe::ChainReadError::Read(error)))
                     if deferred.is_some()
@@ -1282,18 +1278,7 @@ async fn barrier<T: AuthorityTransport, J: PublicationJournal>(
                     .await;
                 }
                 Ok(Err(probe::ChainReadError::Missing | probe::ChainReadError::Read(_))) => {
-                    if deferred.is_none() {
-                        record.phase = Phase::Unresolved(Probe {
-                            cycle: record.generation,
-                            seq: last,
-                            reason: ProbeReason::Transport,
-                        });
-                    }
-                    #[cfg(feature = "publish-restart-tests")]
-                    restart_point("probe-result", "before", record)?;
-                    save(journal, record).await?;
-                    #[cfg(feature = "publish-restart-tests")]
-                    restart_point("probe-result", "after", record)?;
+                    save_at(journal, record, Some("probe-result")).await?;
                     return Ok(BarrierOutcome::Unresolved);
                 }
             }
@@ -1314,15 +1299,11 @@ async fn barrier<T: AuthorityTransport, J: PublicationJournal>(
         )
         .await;
     }
-    let winner = verified.landing.as_ref().map(|landing| &landing.candidate);
-    let landing = verified
-        .landing
-        .as_ref()
-        .map(|landing| (landing.candidate.seq, landing.stored_id));
-    let mut foreign = BTreeSet::new();
+    let winner = verified.landing.as_ref();
+    let mut foreign = BTreeMap::new();
     if winner.is_none() {
         for (seq, id) in &verified.occupants {
-            foreign.insert(*seq);
+            foreign.insert(*seq, *id);
             if let Some(active) = record
                 .candidates
                 .iter()
@@ -1342,7 +1323,7 @@ async fn barrier<T: AuthorityTransport, J: PublicationJournal>(
             }
         }
     }
-    if let Some(deferred) = deferred {
+    let landing = if let Some(deferred) = deferred {
         let candidate = record
             .candidates
             .iter()
@@ -1351,12 +1332,13 @@ async fn barrier<T: AuthorityTransport, J: PublicationJournal>(
             .ok_or(RecoveryError::Invalid("answer candidate absent"))?;
         let mut next = record.clone();
         next.phase = Phase::Ready;
+        let occupancy = AnswerOccupancy::Verified(Box::new(verified));
         if let Err(error) = apply_answer_classification(
             &mut next,
             &candidate,
             deferred.answer,
             retry.as_ref(),
-            &AnswerOccupancy::Verified(Box::new(verified)),
+            &occupancy,
         ) {
             return end_deferred_invalid(
                 journal,
@@ -1367,6 +1349,7 @@ async fn barrier<T: AuthorityTransport, J: PublicationJournal>(
             .await;
         }
         *record = next;
+        occupancy.into_landing()
     } else {
         compare(record, winner, verified.occupants.iter().copied());
         if !record.is_complete() {
@@ -1378,7 +1361,8 @@ async fn barrier<T: AuthorityTransport, J: PublicationJournal>(
                 destination
             };
         }
-    }
+        verified.landing
+    };
     #[cfg(feature = "publish-restart-tests")]
     restart_point("probe-result", "before", record)?;
     save(journal, record).await?;
@@ -1386,7 +1370,7 @@ async fn barrier<T: AuthorityTransport, J: PublicationJournal>(
     restart_point("probe-result", "after", record)?;
     Ok(BarrierOutcome::Ready(Barrier {
         retry,
-        landing,
+        landing: landing.map(Box::new),
         foreign,
     }))
 }
@@ -1401,7 +1385,9 @@ pub(super) async fn replay_deferred_answer<T: AuthorityTransport, J: Publication
         return Err(RecoveryError::Invalid("deferred answer absent"));
     }
     match Box::pin(barrier(transport, journal, publisher_keys, record)).await? {
-        BarrierOutcome::Ready(Barrier { landing, .. }) => Ok(DeferredReplay::Applied { landing }),
+        BarrierOutcome::Ready(Barrier { landing, .. }) => Ok(DeferredReplay::Applied {
+            landing: landing.map(|landing| (landing.candidate.seq, landing.stored_id)),
+        }),
         BarrierOutcome::Unresolved => Ok(DeferredReplay::Unresolved),
         BarrierOutcome::Invalid(error) => Ok(DeferredReplay::Invalid(error)),
     }
@@ -1418,16 +1404,69 @@ enum AnswerOccupancy {
     NotApplicable,
     Verified(Box<probe::VerifiedChain>),
     Deferred(String),
+    Unverified(RecoveryError),
 }
 
+impl AnswerOccupancy {
+    /// Takes the landing proved by this answer's numbered-root evidence.
+    fn into_landing(self) -> Option<probe::VerifiedLanding> {
+        match self {
+            Self::Verified(chain) => chain.landing,
+            _ => None,
+        }
+    }
+
+    /// Whether an answer is retained while its numbered-root evidence is unresolved.
+    fn is_deferred(&self) -> bool {
+        matches!(self, Self::Deferred(_) | Self::Unverified(_))
+    }
+}
+
+/// Checks whether observed IDs disagree with any previously verified slot.
+fn contradicts_occupancy(
+    prior: Option<&BTreeMap<u64, GrainId>>,
+    mut observed: impl Iterator<Item = (u64, GrainId)>,
+) -> bool {
+    prior.is_some_and(|slots| {
+        observed.any(|(seq, id)| slots.get(&seq).is_some_and(|prior| *prior != id))
+    })
+}
+
+/// Checks an answer against verified occupancy or reads the chain it claims.
+#[expect(
+    clippy::too_many_lines,
+    reason = "checks reply claims before I/O and classifies the chain evidence together"
+)]
 async fn answer_occupancy<T: AuthorityTransport>(
     transport: &T,
     record: &Submission,
     active: &Candidate,
     answer: PublishResponse,
     retry: Option<&ExactRetry>,
+    foreign: Option<&BTreeMap<u64, GrainId>>,
     keys: &granary_store::crypto::TrustedKeys,
 ) -> Result<AnswerOccupancy, RecoveryError> {
+    let landing = match answer {
+        PublishResponse::Landed(landed) => Some((
+            landed.receipt(),
+            "landed receipt contradicts foreign occupancy",
+        )),
+        PublishResponse::Conflict(CheckedConflict::OperationBound(bound)) => match bound.bound() {
+            Bound::Landed(receipt) => {
+                Some((receipt, "bound landing contradicts foreign occupancy"))
+            }
+            Bound::Open { .. } => None,
+        },
+        _ => None,
+    };
+    if let Some((receipt, diagnostic)) = landing
+        && contradicts_occupancy(
+            foreign,
+            std::iter::once((receipt.root_seq, receipt.stored_id)),
+        )
+    {
+        return Err(RecoveryError::Invalid(diagnostic));
+    }
     if retry.is_some_and(|witness| match answer {
         PublishResponse::Lost(lost) => lost.occupant() != witness.foreign,
         PublishResponse::Conflict(CheckedConflict::StaleBase(head)) => head
@@ -1439,12 +1478,24 @@ async fn answer_occupancy<T: AuthorityTransport>(
     }
     let claimed = match answer {
         PublishResponse::Lost(lost) => Some((active.seq, lost.occupant())),
+        PublishResponse::Conflict(CheckedConflict::StaleBase(head))
+            if head.root.is_none() && foreign.is_some_and(|slots| !slots.is_empty()) =>
+        {
+            return Err(RecoveryError::Invalid(
+                "stale head contradicts foreign occupancy",
+            ));
+        }
         PublishResponse::Conflict(CheckedConflict::StaleBase(head)) => head.root,
         _ => None,
     };
     let Some((claimed_seq, expected_id)) = claimed else {
         return Ok(AnswerOccupancy::NotApplicable);
     };
+    if contradicts_occupancy(foreign, std::iter::once((claimed_seq, expected_id))) {
+        return Err(RecoveryError::Invalid(
+            "answer contradicts verified occupancy",
+        ));
+    }
     let claimed_root = match transport
         .probe_root_once(record.volume.as_str(), claimed_seq)
         .await
@@ -1456,9 +1507,7 @@ async fn answer_occupancy<T: AuthorityTransport>(
             bytes
         }
         Ok(Some(_)) => return Err(RecoveryError::RemoteIntegrity("untrusted probe head")),
-        Ok(None) => {
-            return Ok(AnswerOccupancy::Deferred("probe chain root missing".into()));
-        }
+        Ok(None) => return Ok(AnswerOccupancy::Deferred(MISSING_PROBE_ROOT.into())),
         Err(error) if let Some(diagnostic) = classify_deferred_read(&error) => {
             return Err(RecoveryError::RemoteIntegrity(diagnostic));
         }
@@ -1469,28 +1518,41 @@ async fn answer_occupancy<T: AuthorityTransport>(
     }
     let head = match transport.max_seq(record.volume.as_str()).await {
         Ok(Some(head)) if head >= claimed_seq => head,
-        Ok(_) => {
-            return Ok(AnswerOccupancy::Deferred("probe chain root missing".into()));
-        }
+        Ok(_) => return Ok(AnswerOccupancy::Deferred(MISSING_PROBE_ROOT.into())),
         Err(error) => return Ok(AnswerOccupancy::Deferred(error.to_string())),
     };
     let first = probe::candidate_floor(record, true)?.min(claimed_seq);
     let roots = BTreeMap::from([(claimed_seq, claimed_root)]);
-    match probe::walk_chain(record, true, head, first, &roots, keys, |seq| {
-        transport.probe_root_once(record.volume.as_str(), seq)
-    })
-    .await?
+    match probe::walk_chain(
+        record,
+        probe::ProbeMode::Live,
+        head,
+        first,
+        &roots,
+        keys,
+        |seq| transport.probe_root_once(record.volume.as_str(), seq),
+    )
+    .await
     {
-        Ok(verified) => Ok(AnswerOccupancy::Verified(Box::new(verified))),
-        Err(probe::ChainReadError::Missing) => {
-            Ok(AnswerOccupancy::Deferred("probe chain root missing".into()))
+        Err(error @ RecoveryError::MissingHeadSigner(_)) => Ok(AnswerOccupancy::Unverified(error)),
+        Err(error) => Err(error),
+        Ok(Ok(verified)) if contradicts_occupancy(foreign, verified.occupants.iter().copied()) => {
+            Err(RecoveryError::RemoteIntegrity(
+                "the store changed a verified version",
+            ))
         }
-        Err(probe::ChainReadError::Read(error))
+        Ok(Ok(verified)) => Ok(AnswerOccupancy::Verified(Box::new(verified))),
+        Ok(Err(probe::ChainReadError::Missing)) => {
+            Ok(AnswerOccupancy::Deferred(MISSING_PROBE_ROOT.into()))
+        }
+        Ok(Err(probe::ChainReadError::Read(error)))
             if let Some(diagnostic) = classify_deferred_read(&error) =>
         {
             Err(RecoveryError::RemoteIntegrity(diagnostic))
         }
-        Err(probe::ChainReadError::Read(error)) => Ok(AnswerOccupancy::Deferred(error.to_string())),
+        Ok(Err(probe::ChainReadError::Read(error))) => {
+            Ok(AnswerOccupancy::Deferred(error.to_string()))
+        }
     }
 }
 
@@ -1501,7 +1563,7 @@ async fn save_invalid_answer<J: PublicationJournal>(
     attempt: u64,
     answer: PublishResponse,
     error: &RecoveryError,
-) -> Result<Result<PublishResponse, SendFailure>, RecoveryError> {
+) -> Result<Result<(PublishResponse, Option<Vec<u8>>), SendFailure>, RecoveryError> {
     record
         .candidates
         .iter_mut()
@@ -1535,7 +1597,8 @@ async fn save_invalid_answer<J: PublicationJournal>(
 /// event order; no caller holds a journal transaction across the transport.
 #[expect(
     clippy::too_many_arguments,
-    reason = "the transport, durable state, witness and two fault hooks are independent seams"
+    clippy::too_many_lines,
+    reason = "the transport, durable state, witness and fault hooks keep one checked send in protocol order"
 )]
 pub(super) async fn send_once<T: AuthorityTransport, J: PublicationJournal>(
     transport: &T,
@@ -1543,10 +1606,11 @@ pub(super) async fn send_once<T: AuthorityTransport, J: PublicationJournal>(
     record: &mut Submission,
     active: &Candidate,
     retry: Option<&ExactRetry>,
+    foreign: Option<&BTreeMap<u64, GrainId>>,
     keys: &granary_store::crypto::TrustedKeys,
     before_send: impl FnOnce(&mut J) + Send,
     after_send: impl FnOnce() + Send,
-) -> Result<Result<PublishResponse, SendFailure>, RecoveryError> {
+) -> Result<Result<(PublishResponse, Option<Vec<u8>>), SendFailure>, RecoveryError> {
     let req = request(record, active)?;
     let c = record
         .candidates
@@ -1570,7 +1634,9 @@ pub(super) async fn send_once<T: AuthorityTransport, J: PublicationJournal>(
     match answer {
         Ok(answer) => {
             let occupancy =
-                match answer_occupancy(transport, record, active, answer, retry, keys).await {
+                match answer_occupancy(transport, record, active, answer, retry, foreign, keys)
+                    .await
+                {
                     Ok(occupancy) => occupancy,
                     Err(error) => {
                         return save_invalid_answer(
@@ -1629,11 +1695,20 @@ pub(super) async fn send_once<T: AuthorityTransport, J: PublicationJournal>(
             }
             *record = next;
             save_answer(journal, record).await?;
-            if let AnswerOccupancy::Deferred(diagnostic) = occupancy {
-                Ok(Err(SendFailure::Deferred(answer, diagnostic)))
-            } else {
-                Ok(Ok(answer))
+            match occupancy {
+                AnswerOccupancy::Deferred(diagnostic) => {
+                    Ok(Err(SendFailure::Deferred(answer, diagnostic)))
+                }
+                AnswerOccupancy::Unverified(error) => Err(error),
+                occupancy => Ok(Ok((
+                    answer,
+                    occupancy.into_landing().map(|landing| landing.stored_root),
+                ))),
             }
+        }
+        Err(AuthorityError::AlternateCandidate(wire)) => {
+            save_alternate_answer(journal, record, active.number, attempt, *wire).await?;
+            Err(AuthorityError::AlternateCandidate(wire).into())
         }
         Err(error) => {
             record.phase = Phase::Ready;
@@ -1641,6 +1716,56 @@ pub(super) async fn send_once<T: AuthorityTransport, J: PublicationJournal>(
             Ok(Err(SendFailure::Authority(error)))
         }
     }
+}
+
+/// Retains the reply and its attempt without crediting a decision or no-write proof.
+async fn save_alternate_answer<J: PublicationJournal>(
+    journal: &mut J,
+    record: &mut Submission,
+    number: u64,
+    attempt: u64,
+    wire: PublishAnswer,
+) -> Result<(), RecoveryError> {
+    let (status, _) = crate::authority_transport::answer_tuple(wire);
+    record
+        .candidates
+        .iter_mut()
+        .find(|candidate| candidate.number == number)
+        .ok_or(RecoveryError::Invalid("answer candidate absent"))?
+        .evidence
+        .answer(attempt, false, false)?;
+    record.last_response = Some(LastResponse {
+        candidate: number,
+        attempt,
+        status,
+        token: Vec::new(),
+        answer: granary_core::authority_answer::encode(wire)
+            .map_err(|_| RecoveryError::Invalid("answer encoding"))?,
+    });
+    record.phase = Phase::Ready;
+    save_answer(journal, record).await
+}
+
+/// Rechecks a retained mismatch without treating the reply as an owned receipt.
+pub(super) fn saved_alternate_candidate(record: &Submission) -> Option<PublishAnswer> {
+    let response = record.last_response.as_ref()?;
+    let candidate = record
+        .candidates
+        .iter()
+        .find(|c| c.number == response.candidate)?;
+    let wire = granary_core::authority_answer::decode(&response.answer).ok()?;
+    (candidate.role == Role::Active
+        && record.current == Some(candidate.request)
+        && candidate.evidence.started == response.attempt
+        && response.token.is_empty()
+        && crate::authority_transport::answer_tuple(wire) == (response.status, None)
+        && request(record, candidate).is_ok_and(|request| {
+            matches!(
+                check_answer(&request, wire),
+                Err(AnswerDisagreement::AlternateCandidate(_))
+            )
+        }))
+    .then_some(wire)
 }
 
 /// Finds the refusal for the active candidate or a repair awaiting replacement.
@@ -1747,6 +1872,37 @@ async fn drive<T: AuthorityTransport, J: PublicationJournal>(
         if record.is_complete() {
             return Ok(result(record, PublicationOutcome::Pending, response, None));
         }
+        if let Some(answer) = saved_alternate_candidate(record) {
+            // The reply bars dispatch. Only the numbered store can prove a landing.
+            if let BarrierOutcome::Ready(Barrier {
+                landing, foreign, ..
+            }) = Box::pin(barrier(p.transport, p.journal, p.publisher_keys, record)).await?
+            {
+                if record.is_complete() {
+                    return Ok(PublicationResult {
+                        stored_root: landing.map(|landing| landing.stored_root),
+                        ..result(record, PublicationOutcome::Pending, response, None)
+                    });
+                }
+                if !exact
+                    && writer.is_none()
+                    && !foreign.is_empty()
+                    && probe::possibly_written_candidates(record)
+                        .all(|c| foreign.contains_key(&c.seq))
+                {
+                    return Ok(PublicationResult {
+                        uncertain: false,
+                        ..result(
+                            record,
+                            PublicationOutcome::Unresolved,
+                            response,
+                            Some("the authority replied with a different signed root, and the numbered store proves this publication did not land".into()),
+                        )
+                    });
+                }
+            }
+            return Err(AuthorityError::AlternateCandidate(Box::new(answer)).into());
+        }
         let classification_owed = deferred_answer_pending(record);
         let saved_refusal =
             saved_admission_refusal(record).map(|(refusal, _)| PublishResponse::Refused(refusal));
@@ -1758,7 +1914,13 @@ async fn drive<T: AuthorityTransport, J: PublicationJournal>(
             u64::from(sends)
         };
         let exhausted = charged >= u64::from(DISPATCH_ATTEMPTS);
-        if exhausted && !classification_owed && saved_refusal.is_none() {
+        // Exact recovery checks for a landing even after an earlier probe saved Rebase.
+        // A saved refusal goes through Ready below, which checks the store too.
+        let reprobe_exact = exact
+            && resume == Some(RecoveryIntent::ExplicitRecovery)
+            && saved_refusal.is_none()
+            && matches!(record.phase, Phase::ProbeStarted(_) | Phase::Rebase);
+        if exhausted && !classification_owed && saved_refusal.is_none() && !reprobe_exact {
             return Ok(result(record, PublicationOutcome::Pending, response, None));
         }
         if let Some(intent) = resume.take() {
@@ -1784,7 +1946,9 @@ async fn drive<T: AuthorityTransport, J: PublicationJournal>(
                         ),
                     ));
                 }
-                Phase::ProbeStarted(_) | Phase::Unresolved(_) if !classification_owed => {
+                Phase::ProbeStarted(_) | Phase::Unresolved(_)
+                    if !classification_owed && !reprobe_exact =>
+                {
                     record.phase = if record.candidates.iter().any(|c| c.role == Role::Active)
                         && (saved_refusal.is_some() || reference_repair_pending(record))
                     {
@@ -1801,7 +1965,10 @@ async fn drive<T: AuthorityTransport, J: PublicationJournal>(
             record.phase = Phase::Ready;
             save(p.journal, record).await?;
         }
-        if exact && matches!(record.phase, Phase::Rebase | Phase::EpochRecovery { .. }) {
+        if exact
+            && !reprobe_exact
+            && matches!(record.phase, Phase::Rebase | Phase::EpochRecovery { .. })
+        {
             return Ok(result(
                 record,
                 PublicationOutcome::Unresolved,
@@ -1823,8 +1990,12 @@ async fn drive<T: AuthorityTransport, J: PublicationJournal>(
             save_at(p.journal, record, Some("operation-save")).await?;
         }
         let barrier = Box::pin(barrier(p.transport, p.journal, p.publisher_keys, record)).await?;
-        let (retry, foreign) = match barrier {
-            BarrierOutcome::Ready(Barrier { retry, foreign, .. }) => (retry, foreign),
+        let (retry, foreign, landing) = match barrier {
+            BarrierOutcome::Ready(Barrier {
+                retry,
+                foreign,
+                landing,
+            }) => (retry, foreign, landing),
             BarrierOutcome::Unresolved => {
                 return Ok(result(
                     record,
@@ -1843,7 +2014,10 @@ async fn drive<T: AuthorityTransport, J: PublicationJournal>(
             }
         };
         if record.is_complete() {
-            continue;
+            return Ok(PublicationResult {
+                stored_root: landing.map(|landing| landing.stored_root),
+                ..result(record, PublicationOutcome::Pending, response, None)
+            });
         }
         // A saved, unreserved replacement needs only the ordinary send barrier.
         let pending_repair = reference_repair_pending(record) && saved_reference_refusal(record);
@@ -1911,7 +2085,7 @@ async fn drive<T: AuthorityTransport, J: PublicationJournal>(
             record.phase = Phase::Rebase;
             save(p.journal, record).await?;
         }
-        if matches!(record.phase, Phase::Rebase) {
+        if reprobe_exact || matches!(record.phase, Phase::Rebase) {
             if exact {
                 return Ok(result(
                     record,
@@ -2082,6 +2256,7 @@ async fn drive<T: AuthorityTransport, J: PublicationJournal>(
             record,
             &active,
             retry.as_ref(),
+            Some(&foreign),
             p.publisher_keys,
             |journal| {
                 if attempts.is_some() && sends > 1 {
@@ -2097,10 +2272,20 @@ async fn drive<T: AuthorityTransport, J: PublicationJournal>(
             },
             || {},
         )
-        .await?;
+        .await;
+        let answer = match answer {
+            Err(RecoveryError::Authority(AuthorityError::AlternateCandidate(_))) => continue,
+            other => other?,
+        };
         match answer {
-            Ok(answer) => {
+            Ok((answer, stored_root)) => {
                 response = Some(answer);
+                if record.is_complete() {
+                    return Ok(PublicationResult {
+                        stored_root,
+                        ..result(record, PublicationOutcome::Pending, response, None)
+                    });
+                }
                 if p.journal.resend_wait() > MAX_RESEND_BACKOFF {
                     return Ok(result(record, PublicationOutcome::Pending, response, None));
                 }
@@ -2272,7 +2457,7 @@ fn apply_answer_with_retry(
     });
     record.phase = Phase::Ready;
     apply_answer_classification(record, &candidate, answer, retry, occupancy)?;
-    if matches!(occupancy, AnswerOccupancy::Deferred(_)) {
+    if occupancy.is_deferred() {
         record.phase = Phase::Unresolved(Probe {
             cycle: record.generation,
             seq: candidate.seq,
@@ -2322,11 +2507,11 @@ fn apply_answer_classification(
                     "lost occupant contradicts foreign occupancy",
                 ));
             }
-            let deferred = matches!(occupancy, AnswerOccupancy::Deferred(_));
+            let deferred = occupancy.is_deferred();
             if let AnswerOccupancy::Verified(verified) = occupancy {
                 compare(
                     record,
-                    verified.landing.as_ref().map(|landing| &landing.candidate),
+                    verified.landing.as_ref(),
                     verified.occupants.iter().copied(),
                 );
             } else if !deferred {
@@ -2353,12 +2538,12 @@ fn apply_answer_classification(
                     "stale head contradicts foreign occupancy",
                 ));
             }
-            let deferred = matches!(occupancy, AnswerOccupancy::Deferred(_));
+            let deferred = occupancy.is_deferred();
             if head.root.is_some() {
                 if let AnswerOccupancy::Verified(verified) = occupancy {
                     compare(
                         record,
-                        verified.landing.as_ref().map(|landing| &landing.candidate),
+                        verified.landing.as_ref(),
                         verified.occupants.iter().copied(),
                     );
                 } else if !deferred {

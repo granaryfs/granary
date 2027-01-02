@@ -1314,7 +1314,8 @@ fn intent_lifecycle_crash_rows() {
     assert_eq!(cases, 8);
 }
 
-async fn concurrent(
+/// Starts two intent requests together and returns their corresponding outcomes.
+pub(super) async fn concurrent(
     handle: &authority::AuthorityHandle,
     volume: &granary_core::root::VolumeName,
     (left, left_op, left_body): (PrincipalId, IntentOperation, Vec<u8>),

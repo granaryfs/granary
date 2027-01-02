@@ -31,24 +31,27 @@ struct Pair {
 }
 
 fn keypair() -> rcgen::KeyPair {
-    rcgen::KeyPair::generate().unwrap_or_else(|e| panic!("keypair: {e}"))
+    rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_87).unwrap_or_else(|e| panic!("keypair: {e}"))
 }
 
 fn mint() -> Pair {
-    let ca_key = keypair();
+    issue(&keypair(), &keypair())
+}
+
+/// Issues a leaf for `key` from a new CA that holds `ca_key`.
+fn issue(ca_key: &rcgen::KeyPair, key: &rcgen::KeyPair) -> Pair {
     let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new())
         .unwrap_or_else(|e| panic!("ca params: {e}"));
     ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
     let ca = ca_params
-        .self_signed(&ca_key)
+        .self_signed(ca_key)
         .unwrap_or_else(|e| panic!("ca: {e}"));
-    let key = keypair();
     let mut params = rcgen::CertificateParams::new(Vec::<String>::new())
         .unwrap_or_else(|e| panic!("leaf params: {e}"));
     params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
-    let issuer = rcgen::Issuer::from_params(&ca_params, &ca_key);
+    let issuer = rcgen::Issuer::from_params(&ca_params, ca_key);
     let leaf = params
-        .signed_by(&key, &issuer)
+        .signed_by(key, &issuer)
         .unwrap_or_else(|e| panic!("leaf: {e}"));
     Pair {
         leaf: leaf.pem(),
@@ -147,7 +150,9 @@ fn crlf_line_ends_and_surrounding_whitespace_are_admitted() {
 
 #[test]
 fn eight_certificates_are_admitted_and_a_ninth_is_refused() {
-    let pair = mint();
+    // Eight ML-DSA-87 certificates are larger than `CREDENTIAL_FILE_MAX`.
+    let p384 = || rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
+    let pair = issue(&p384(), &p384());
     loads(&pair);
     let eight = format!("{}{}", pair.leaf, pair.ca.repeat(CERTIFICATE_CHAIN_MAX - 1));
     assert!(ClientCertifiedKey::from_pem(eight.as_bytes(), pair.key.as_bytes()).is_ok());

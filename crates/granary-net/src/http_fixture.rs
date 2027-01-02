@@ -42,13 +42,14 @@ pub fn loopback_runtime() -> Runtime {
         .unwrap_or_else(|error| panic!("build fixture runtime: {error}"))
 }
 
-/// Issue a self-signed identity and its corresponding SPKI pin.
+/// Issue a self-signed ML-DSA-87 identity and its corresponding SPKI pin.
 ///
 /// # Panics
 /// Panics if certificate generation or TLS setup fails.
 #[must_use]
 pub fn serving_key() -> (TlsAcceptor, SpkiPin) {
-    let key = rcgen::KeyPair::generate().unwrap_or_else(|error| panic!("keypair: {error}"));
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_87)
+        .unwrap_or_else(|error| panic!("keypair: {error}"));
     let mut params = rcgen::CertificateParams::new(vec!["localhost".to_owned()])
         .unwrap_or_else(|error| panic!("certificate: {error}"));
     params.not_before = rcgen::date_time_ymd(2020, 1, 1);
@@ -68,13 +69,14 @@ pub fn serving_key() -> (TlsAcceptor, SpkiPin) {
     (TlsAcceptor::from(Arc::new(tls)), pin)
 }
 
-/// Generate a self-signed client identity as a PEM certificate and private key.
+/// Generate a self-signed ML-DSA-87 client identity as a PEM certificate and private key.
 ///
 /// # Panics
 /// Panics if certificate generation fails.
 #[must_use]
 pub fn client_identity_pem() -> (String, String) {
-    let key = rcgen::KeyPair::generate().unwrap_or_else(|error| panic!("keypair: {error}"));
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_87)
+        .unwrap_or_else(|error| panic!("keypair: {error}"));
     let mut params = rcgen::CertificateParams::default();
     params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
     let cert = params

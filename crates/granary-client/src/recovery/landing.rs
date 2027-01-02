@@ -10,7 +10,7 @@ use crate::sync::refused;
 use crate::{OverlayIo, RecoveryCommit, WritableStore};
 use granary_core::{
     hash::GrainId,
-    retained_submission::{Completion, Phase},
+    retained_submission::{Completion, Phase, Submission},
 };
 use granary_store::crypto::TrustedKeys;
 
@@ -34,12 +34,25 @@ pub(crate) fn landing_hooks_for_test(hooks: LandingHooks) {
     HOOKS.set(hooks);
 }
 
-pub(crate) fn finish_landing_matches(candidate: &[u8], stored: &[u8]) -> bool {
-    #[cfg(test)]
-    if let Some(substitute) = FINISH_SUBSTITUTE.take() {
-        return super::same_landing(candidate, &substitute);
+/// Takes the injected envelope for the local landing binding check.
+#[cfg(test)]
+pub(crate) fn take_finish_substitute() -> Option<Vec<u8>> {
+    FINISH_SUBSTITUTE.take()
+}
+
+/// Checks the sequence and any pinned ID. The caller checks the content.
+pub(crate) fn completion_matches_landing(record: &Submission, seq: u64, id: GrainId) -> bool {
+    let Phase::Complete(done) = &record.phase else {
+        return false;
+    };
+    if let Some(receipt) = done.receipt {
+        return (receipt.root_seq, receipt.stored_id) == (seq, id);
     }
-    super::same_landing(candidate, stored)
+    done.seq == seq
+        && (done.id == id
+            || record
+                .completion_candidate()
+                .is_some_and(|c| c.id == done.id))
 }
 
 /// Authenticate the retained capture and stored landing before engine attachment.
@@ -101,12 +114,12 @@ pub(super) async fn prepare<P: OverlayIo + Send + Sync, T: AuthorityTransport + 
             .ok_or_else(|| refused("SyncCommitLandingBinding"))?
     } else {
         let (seq, id) = stored.ok_or_else(|| refused("SyncCommitLandingBinding"))?;
-        let (root, matched) =
+        let (root, _) =
             super::probe::read_landing_candidate(remote, &record, seq, id, keys).await?;
         record.phase = Phase::Complete(Completion {
             seq,
-            id: matched.id,
-            root: matched.root.clone(),
+            id: root.id(),
+            root: root.bytes().to_vec(),
             receipt: None,
         });
         record.current = None;

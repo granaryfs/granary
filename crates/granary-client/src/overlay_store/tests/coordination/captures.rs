@@ -59,7 +59,11 @@ fn prepared(
 /// Creates a non-executable file at the volume root and writes its bytes in one transaction.
 ///
 /// The returned stage is not captured, sealed or flushed.
-fn create_staged_file(client: &mut WritableStore<SimIo>, name: &str, bytes: &[u8]) -> u64 {
+pub(super) fn create_staged_file(
+    client: &mut WritableStore<SimIo>,
+    name: &str,
+    bytes: &[u8],
+) -> u64 {
     client
         .overlay_transaction(|t| {
             let stage = t.create_file(at(name), false)?;

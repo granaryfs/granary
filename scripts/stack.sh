@@ -426,7 +426,7 @@ start_stack() {
     || die "MinIO harness returned success but pid $minio_pid is not alive"
 
   set +e
-  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+  openssl req -x509 -sha384 -newkey ec -pkeyopt ec_paramgen_curve:secp384r1 \
     -keyout "$key_pem" -out "$cert_pem" -days 2 -nodes -subj "/CN=localhost" \
     -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" \
     > "$STATE_DIR/tls.log" 2>&1

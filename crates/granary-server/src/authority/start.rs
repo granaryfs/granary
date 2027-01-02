@@ -243,7 +243,8 @@ async fn classify_volume<L: DecisionLog>(
             committed_len,
             tail_len,
         }) => {
-            let state = VolumeState::replay(envelope, &records).map_err(VolumeRefusal::Replay)?;
+            let state = VolumeState::replay(envelope, &records, &config.keys)
+                .map_err(VolumeRefusal::Replay)?;
             Ok(Found {
                 volume: volume.clone(),
                 keys: config.keys.clone(),

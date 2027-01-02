@@ -338,8 +338,24 @@ async fn an_unanswered_attempt_behind_another_version_is_refused_and_kept() {
     let mut ours = Publisher::new(&remote, 100);
     let started = ours.begin(None, vec![Plan::LostReply]).await.unwrap();
     remote.remote.lock().unwrap().fail_probe = true;
-    let (outcome, ..) = ours.resume(&started, RecoveryIntent::Continue).await;
-    assert_eq!(outcome, PublicationOutcome::Unresolved);
+    // Cut the result save after the load and the probe-start save.
+    ours.journal.fail_at = Some(ours.journal.cuts + 3);
+    assert!(matches!(
+        ours.try_resume(&started, RecoveryIntent::Continue).await,
+        Err(RecoveryError::Journal(_))
+    ));
+    assert!(matches!(
+        ours.transport
+            .durable
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .phase,
+        Phase::ProbeStarted(_)
+    ));
+    ours.journal.poisoned = false;
+    ours.journal.fail_at = None;
     let sends = {
         let mut remote = remote.remote.lock().unwrap();
         remote.fail_probe = false;

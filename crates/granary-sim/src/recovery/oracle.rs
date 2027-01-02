@@ -55,6 +55,16 @@ impl Oracle {
     pub(super) fn begin_invocation(&mut self, invocation: u64) {
         self.invocation = invocation;
     }
+
+    /// Releases failed reads from this invocation when a durable save settles the probe.
+    pub(super) fn saved_phase(&mut self, previous: Option<&Phase>, saved: &Phase) {
+        if matches!(previous, Some(Phase::ProbeStarted(_)))
+            && !matches!(saved, Phase::ProbeStarted(_) | Phase::Unresolved(_))
+        {
+            self.failed_probe
+                .retain(|_, invocation| *invocation != self.invocation);
+        }
+    }
     pub(super) fn no_write(&mut self, r: &Submission, number: u64) {
         if let Some(c) = r.candidates.iter().find(|c| c.number == number) {
             *self.proofs.entry(key(r, c)).or_default() += 1;
@@ -132,6 +142,7 @@ impl Oracle {
             }
         }
     }
+    /// Records a probe read and restricts retries until a durable result is saved.
     pub(super) fn probe(
         &mut self,
         seq: u64,
@@ -140,15 +151,15 @@ impl Oracle {
         invocation: u64,
         explicit: bool,
     ) -> Option<String> {
-        if let Some(prior) = self.failed_probe.get(&seq)
+        let prior = self.failed_probe.get(&seq);
+        if let Some(prior) = prior
             && (!explicit || *prior == invocation)
         {
             return Some("failed probe repeated without a new explicit invocation".into());
         }
-        if failed {
+        if failed || prior.is_some() {
+            // A successful explicit retry can still be interrupted before its result save.
             self.failed_probe.insert(seq, invocation);
-        } else {
-            self.failed_probe.remove(&seq);
         }
         if occupied {
             self.observed.insert(seq);

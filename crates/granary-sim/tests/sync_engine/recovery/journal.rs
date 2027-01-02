@@ -2,9 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::super::support::journal::Journal;
+use super::super::support::{scope, volume};
 use super::*;
-use granary_client::{FaultAction, FaultControl, RecoveryOutcome};
+use granary_client::{FaultAction, FaultControl, RecoveryOutcome, Store};
+use std::os::unix::fs::MetadataExt;
 
+/// Builds an interrupted journal with the requested publication evidence.
 #[expect(
     clippy::too_many_lines,
     reason = "one restart fixture preserves the real capture, publication and durable handoff sequence"
@@ -13,6 +16,9 @@ fn fixture(seed: u64, mode: &str) -> Journal {
     let fixture = Fixture::new();
     let stage = fixture.create("local", b"sealed");
     assert!(fixture.sync(seed, stage).0.is_ok());
+    let undo = mode
+        .starts_with("extra-slot")
+        .then(|| fixture.create("undone", b"captured"));
     super::super::support::journal::persist_content(&fixture);
     if mode == "plain" {
         return Journal::new(fixture);
@@ -38,7 +44,32 @@ fn fixture(seed: u64, mode: &str) -> Journal {
         return Journal::new(fixture);
     }
     let lane = lane.unwrap();
-    if matches!(mode, "landed" | "variant" | "mount-refresh") {
+    if let Some(stage_id) = undo {
+        use granary_core::overlay_journal::{DeleteKind, Record};
+        fixture
+            .store
+            .lock()
+            .unwrap()
+            .overlay_transaction(|transaction| {
+                transaction.namespace_record(Record::Delete {
+                    at: super::super::support::at("undone"),
+                    kind: DeleteKind::File {
+                        stage_id: Some(stage_id),
+                    },
+                })
+            })
+            .unwrap();
+    }
+    let cosigning_key =
+        matches!(mode, "variant" | "extra-slot" | "extra-slot-ancestor").then(cosigner);
+    let alternate = cosigning_key
+        .as_ref()
+        .filter(|_| mode == "variant")
+        .map(|signer| retain_cosigned_candidate(&fixture, signer));
+    if matches!(
+        mode,
+        "landed" | "variant" | "extra-slot" | "extra-slot-ancestor" | "mount-refresh"
+    ) {
         fixture.create("suffix", b"remaining");
     }
     if matches!(mode, "conflict-answered" | "conflict-never-sent") {
@@ -124,17 +155,26 @@ fn fixture(seed: u64, mode: &str) -> Journal {
         PublicationOutcome::Exhausted,
         "mode={mode}: {result:?}"
     );
-    if matches!(mode, "landed" | "variant") {
-        let mut bytes = record.candidates.first().unwrap().root.clone();
-        if mode == "variant" {
-            let mut doc = granary_core::root::decode_root(&bytes).unwrap();
-            doc.sigs.push(RootSig {
-                key_id: [98; 32],
-                sig: [0; 64],
-            });
-            bytes = granary_core::root::encode_root(&doc).unwrap();
+    if matches!(
+        mode,
+        "landed" | "variant" | "extra-slot" | "extra-slot-ancestor"
+    ) {
+        let retained = &record.candidates.first().unwrap().root;
+        let stored = alternate.unwrap_or_else(|| {
+            cosigning_key
+                .as_ref()
+                .map_or_else(|| retained.clone(), |signer| cosign_root(retained, signer))
+        });
+        fixture.publish_root(stored);
+        if mode == "extra-slot-ancestor" {
+            let successor = super::prepare(
+                &fixture,
+                seed + 1,
+                &[("local", b"sealed"), ("undone", b"captured")],
+                FOREIGN,
+            );
+            fixture.publish_root(successor);
         }
-        fixture.publish_root(bytes);
     }
     if matches!(mode, "conflict" | "disjoint" | "generic-fence") {
         let foreign = super::prepare(
@@ -160,7 +200,88 @@ fn fixture(seed: u64, mode: &str) -> Journal {
                 .push_back(PublishPlan::Reject);
         }
     }
-    Journal::new(fixture)
+    let mut journal = Journal::new(fixture);
+    if matches!(mode, "variant" | "extra-slot" | "extra-slot-ancestor") {
+        journal.cosigner = cosigning_key.map(|signer| *signer.public_key());
+    }
+    journal
+}
+
+/// Settles the stored envelope before replaying the later journal suffix.
+#[test]
+fn journal_settles_a_different_signer_set_at_the_head_or_in_history() {
+    for mode in ["extra-slot", "extra-slot-ancestor"] {
+        let journal = fixture(42, mode);
+        let owner_uid = std::fs::metadata(&journal.scratch.0).unwrap().uid();
+        let mut store = Store::open(&journal.scratch.0).unwrap();
+        let before = store
+            .publications(owner_uid)
+            .unwrap()
+            .observe(&scope(), &volume())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            granary_core::root::decode_root(&before.candidates[0].root)
+                .unwrap()
+                .sigs
+                .len(),
+            1
+        );
+        drop(store);
+        let candidate = &before.candidates[0];
+        let (stored, head) = {
+            let published = journal.remote.published.lock().unwrap();
+            (
+                GrainId::of(&published[&candidate.seq]),
+                GrainId::of(published.last_key_value().unwrap().1),
+            )
+        };
+        assert_ne!(stored, candidate.id);
+        let sends = journal.remote.publication_sends.lock().unwrap().len();
+        let faults = FaultControl::default();
+        faults.arm("sync.commit", "before_replace", 1, FaultAction::Fail);
+        let capture = super::super::commit_faults::Capture::default();
+        let _guard = tracing::subscriber::set_default(granary_client::subscriber(
+            granary_client::LogFormat::Json,
+            tracing_subscriber::EnvFilter::new("trace"),
+            capture.clone(),
+        ));
+        let result = journal.run(1, faults.clone(), false);
+        assert!(result.is_err(), "{mode}: {result:?}");
+        assert_eq!(
+            faults.sync_fired().len(),
+            1,
+            "{mode}: {result:?}: {}",
+            String::from_utf8_lossy(&capture.0.lock().unwrap())
+        );
+        assert!(!journal.released());
+        assert_eq!(
+            journal.remote.publication_sends.lock().unwrap().len(),
+            sends
+        );
+        let mut store = Store::open(&journal.scratch.0).unwrap();
+        let mut publications = store.publications(owner_uid).unwrap();
+        let after = publications.observe(&scope(), &volume()).unwrap().unwrap();
+        assert!(matches!(after.phase, SubmissionPhase::Complete(ref done) if done.id == stored));
+        assert_eq!(after.candidates, before.candidates);
+        assert!(publications.list_archives(&volume()).unwrap().is_empty());
+        drop(publications);
+        drop(store);
+        assert!(journal.run(2, FaultControl::default(), false).is_ok());
+        let result = {
+            let published = journal.remote.published.lock().unwrap();
+            granary_core::root::decode_root(published.last_key_value().unwrap().1).unwrap()
+        };
+        assert_eq!(result.parent, Some(head));
+        assert_eq!(
+            result.manifest_root,
+            super::super::support::oracle_root(&[("local", b"sealed"), ("suffix", b"remaining")])
+        );
+        assert_eq!(
+            journal.remote.publication_sends.lock().unwrap().len(),
+            sends + 1
+        );
+    }
 }
 
 #[test]

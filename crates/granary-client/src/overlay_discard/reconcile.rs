@@ -441,17 +441,16 @@ impl Publication {
                 stored_id,
                 ..
             }) => {
-                let receipt = match &self.record.phase {
-                    p::Phase::Complete(done) => done.receipt,
-                    _ => None,
-                };
                 let status = if self.settled
                     || self
                         .witness
                         .is_some_and(|w| w != (candidate.seq, stored_id))
-                    || receipt
-                        .is_some_and(|r| (r.root_seq, r.stored_id) != (candidate.seq, stored_id))
-                {
+                    || (self.record.is_complete()
+                        && !recovery::completion_matches_landing(
+                            &self.record,
+                            candidate.seq,
+                            stored_id,
+                        )) {
                     Status::Integrity
                 } else if deferred {
                     Status::Unresolved

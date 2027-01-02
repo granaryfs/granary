@@ -225,14 +225,14 @@ fn provision(input: &WritableStart<'_>, tree: &PublishedTree, rule: &str) {
         std::fs::set_permissions(seed, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
     if let (Some(cert), Some(key)) = (input.certificate, input.credential_key) {
-        let pair = rcgen::generate_simple_self_signed(vec!["fixture.invalid".to_owned()]).unwrap();
-        std::fs::write(cert, pair.cert.pem()).unwrap();
+        let (certificate, credential_key) = granary_net::http_fixture::client_identity_pem();
+        std::fs::write(cert, certificate).unwrap();
         std::fs::write(
             key,
             if rule == "credential_input" {
                 "synthetic-invalid-key".to_owned()
             } else {
-                pair.signing_key.serialize_pem()
+                credential_key
             },
         )
         .unwrap();
