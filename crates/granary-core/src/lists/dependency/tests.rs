@@ -1,28 +1,40 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
+use super::{DependencyValidationError, PACKAGE_FACTS_CAP, validate_dependencies};
 use crate::encoding::DecodeError;
 use crate::encoding::record::{
-    HEADER_LEN, RecordDecodeError, RecordKind, record_envelope, write_bytes,
+    HEADER_LEN, RecordDecodeError, RecordKind, RecordOperation::Decide, record_envelope,
+    write_bytes,
 };
 use crate::hash::GrainId;
 use crate::lists::build::ListBuildError;
+use crate::lists::build::folder::tests::entry;
+use crate::lists::build::tests::{build as build_file, row};
 use crate::lists::dependency::{
     DependencyList, DependencyRow, DependencyTarget, FactRow, PackageFacts,
 };
 use crate::lists::fetch::ListReadError;
 use crate::lists::file::{FileContent, FileRoot, FileTotals};
-use crate::lists::folder::{FolderContent, FolderRoot, FolderTotals};
+use crate::lists::folder::{
+    FolderContent, FolderEntry, FolderEntryKind, FolderProfile, FolderRoot, FolderTotals,
+};
 use crate::lists::path::{TreePath, tests::build as build_path};
+use crate::lists::rules::{RuleKind, VolumeRules};
 use crate::lists::tests::{
     FAIL_FIELD_RESERVATION, LEAF, Parts, block, child_rows, fetch as source, ordered_leaf, put,
     sink,
 };
+use crate::lists::validate::folder_tests::{
+    build as build_folder, extension, fetch as folder_source,
+};
+use crate::lists::validate::{ListValidationError, ValidatedTree, validate_tree};
 use crate::lists::{ListDecodeError, ListEncodeError};
 use crate::manifest::{Name, SymlinkTarget};
 use crate::sheaf::push_optional_id;
 use std::cell::Cell;
 use std::convert::Infallible;
+use std::error::Error;
 use std::io;
 
 const FACT: &[u8] = b"GRANARY\0\xaf\x03\x07\0\0\0\0\0\0\0\x11\0\0\0\0\0\0\0\x01k\0\0\0\0\0\0\0\0";
@@ -936,4 +948,560 @@ fn descriptor(count: u64, root: Option<GrainId>) -> Vec<u8> {
     let mut bytes = count.to_be_bytes().to_vec();
     push_optional_id(&mut bytes, root.as_ref());
     bytes
+}
+
+const PROFILE: FolderProfile = FolderProfile::WORKING;
+
+/// Creates a folder occurrence with the shared entry defaults.
+fn occurrence(name: &str, kind: FolderEntryKind) -> FolderEntry {
+    FolderEntry {
+        kind,
+        ..entry(Name::new(name.as_bytes().to_vec()).unwrap(), 0)
+    }
+}
+
+/// Supplies candidate list bytes within a fixed fixture read budget.
+fn candidate_source<'a>(
+    parts: &'a Parts,
+    budget: usize,
+) -> impl Fn(GrainId, usize) -> Result<Option<&'a [u8]>, io::Error> {
+    let remaining = Cell::new(budget);
+    move |id, cap| {
+        remaining.set(
+            remaining
+                .get()
+                .checked_sub(1)
+                .ok_or_else(|| io::Error::other("fixture read budget exhausted"))?,
+        );
+        if cap == PROFILE.byte_limit() {
+            return folder_source(PROFILE, parts)(id, cap);
+        }
+        if cap == PACKAGE_FACTS_CAP {
+            let bytes = parts.get(&id).map(Vec::as_slice);
+            assert!(bytes.is_none_or(|bytes| bytes.len() <= cap));
+            return Ok(bytes);
+        }
+        source(parts)(id, cap)
+    }
+}
+
+/// Checks a resulting tree with no file pieces in the fixture.
+fn checked(root: FolderContent, parts: &Parts) -> ValidatedTree {
+    validate_tree(root, PROFILE, Decide, folder_source(PROFILE, parts), |_| {
+        unreachable!("fixture uses no pieces")
+    })
+    .unwrap()
+}
+
+/// Accepts a complete cycle and refuses missing members and targets.
+#[test]
+fn dependency_cycle_uses_one_checked_final_tree() {
+    let regular = FolderEntryKind::File {
+        executable: false,
+        content: FileContent::Empty,
+    };
+    let a = occurrence("a", regular.clone());
+    let b = occurrence("b", regular);
+    let (root, mut parts) = build_folder(PROFILE, [a.clone(), b.clone()]);
+    let (only_a, a_parts) = build_folder(PROFILE, [a.clone()]);
+    let (only_b, b_parts) = build_folder(PROFILE, [b.clone()]);
+    parts.extend(a_parts);
+    parts.extend(b_parts);
+    let deps = DependencyList::build(
+        [
+            ((vec![a.name.clone()], vec![b.name.clone()]), REGULAR, None),
+            ((vec![b.name], vec![a.name]), REGULAR, None),
+        ],
+        sink(&mut parts),
+    )
+    .unwrap();
+    let rules = VolumeRules::default();
+    validate_dependencies(
+        &checked(root, &parts),
+        rules,
+        Some(deps),
+        candidate_source(&parts, 128),
+    )
+    .unwrap();
+    for (root, missing) in [(only_a, b"b"), (only_b, b"a")] {
+        let path = build_path([Name::new(missing.to_vec()).unwrap()], &mut parts);
+        assert!(matches!(
+            validate_dependencies(&checked(root, &parts), rules, Some(deps), candidate_source(&parts, 128)),
+            Err(DependencyValidationError::MissingPath { path: got }) if got == path
+        ));
+    }
+    // A single edge has no reverse edge that could report the same missing path.
+    let a = Name::new(b"a".to_vec()).unwrap();
+    let b = Name::new(b"b".to_vec()).unwrap();
+    let outbound = DependencyList::build(
+        [((vec![a.clone()], vec![b.clone()]), REGULAR, None)],
+        sink(&mut parts),
+    )
+    .unwrap();
+    for (root, missing) in [(only_b, a), (only_a, b)] {
+        let path = build_path([missing], &mut parts);
+        assert!(matches!(
+            validate_dependencies(&checked(root, &parts), rules, Some(outbound), candidate_source(&parts, 64)),
+            Err(DependencyValidationError::MissingPath { path: got }) if got == path
+        ));
+    }
+    validate_dependencies(
+        &checked(FolderContent::Empty, &parts),
+        rules,
+        Some(DependencyList::default()),
+        candidate_source(&parts, 0),
+    )
+    .unwrap();
+}
+
+/// Checks target kind, executable status and content against the final entry.
+#[test]
+fn dependency_targets_match_exact_kind_and_content() {
+    let link = SymlinkTarget::new(b"../missing".to_vec()).unwrap();
+    let file = occurrence(
+        "file",
+        FolderEntryKind::File {
+            executable: true,
+            content: FileContent::Empty,
+        },
+    );
+    let one_byte = |byte| build_file([row(byte)]).0;
+    let data_target = |byte| DependencyTarget::File {
+        executable: false,
+        content: one_byte(byte),
+    };
+    let data = occurrence(
+        "data",
+        FolderEntryKind::File {
+            executable: false,
+            content: one_byte(b'y'),
+        },
+    );
+    let folder = occurrence("folder", FolderEntryKind::Folder(FolderContent::Empty));
+    let link_entry = occurrence("link", FolderEntryKind::Symlink(link.clone()));
+    let data_name = data.name.clone();
+    let link_name = link_entry.name.clone();
+    let file_name = file.name.clone();
+    let folder_name = folder.name.clone();
+    let (root, mut parts) = build_folder(PROFILE, [data, file, folder, link_entry]);
+    let rules = VolumeRules::default();
+    let tree = validate_tree(
+        root,
+        PROFILE,
+        Decide,
+        folder_source(PROFILE, &parts),
+        |_| Ok(1),
+    )
+    .unwrap();
+    for (name, target, matches_tree) in [
+        (data_name.clone(), data_target(b'y'), true),
+        (data_name, data_target(b'x'), false),
+        (
+            file_name.clone(),
+            DependencyTarget::File {
+                executable: true,
+                content: FileContent::Empty,
+            },
+            true,
+        ),
+        (file_name.clone(), REGULAR, false),
+        (
+            file_name.clone(),
+            DependencyTarget::File {
+                executable: true,
+                content: one_byte(b'x'),
+            },
+            false,
+        ),
+        (
+            file_name,
+            DependencyTarget::Folder(FolderContent::Empty),
+            false,
+        ),
+        (
+            folder_name.clone(),
+            DependencyTarget::Folder(FolderContent::Empty),
+            true,
+        ),
+        (folder_name, DependencyTarget::Folder(root), false),
+        (link_name.clone(), DependencyTarget::Symlink(link), true),
+        (
+            link_name,
+            DependencyTarget::Symlink(SymlinkTarget::new(b"../absents".to_vec()).unwrap()),
+            false,
+        ),
+    ] {
+        let path = build_path([name.clone()], &mut parts);
+        let deps = DependencyList::build([((vec![], vec![name]), target, None)], sink(&mut parts))
+            .unwrap();
+        let result = validate_dependencies(&tree, rules, Some(deps), candidate_source(&parts, 64));
+        if matches_tree {
+            result.unwrap();
+        } else {
+            assert!(
+                matches!(result, Err(DependencyValidationError::TargetMismatch { path: got }) if got == path)
+            );
+        }
+    }
+}
+
+/// Walks folders and refuses traversal through files or links and paths naming opaque entries.
+#[test]
+fn dependency_paths_are_checked_without_following_links_or_opaque_entries() {
+    enum PathFailure {
+        NotFolder,
+        OpaquePath,
+    }
+
+    let link = occurrence(
+        "link",
+        FolderEntryKind::Symlink(SymlinkTarget::new(b"real".to_vec()).unwrap()),
+    );
+    let opaque = occurrence("opaque", extension(0));
+    let file = occurrence(
+        "file",
+        FolderEntryKind::File {
+            executable: false,
+            content: FileContent::Empty,
+        },
+    );
+    let (nested, mut parts) = build_folder(PROFILE, [file.clone()]);
+    let real = occurrence("real", FolderEntryKind::Folder(nested));
+    let (root, outer) = build_folder(PROFILE, [link.clone(), opaque.clone(), real.clone()]);
+    parts.extend(outer);
+    let tree = checked(root, &parts);
+    for (names, failure) in [
+        (vec![real.name.clone(), file.name.clone()], None),
+        (
+            vec![real.name, file.name.clone(), file.name.clone()],
+            Some(PathFailure::NotFolder),
+        ),
+        (
+            vec![link.name, file.name.clone()],
+            Some(PathFailure::NotFolder),
+        ),
+        (vec![opaque.name.clone()], Some(PathFailure::OpaquePath)),
+        (vec![opaque.name, file.name], Some(PathFailure::OpaquePath)),
+    ] {
+        let path = build_path(names.clone(), &mut parts);
+        let deps =
+            DependencyList::build([((vec![], names), REGULAR, None)], sink(&mut parts)).unwrap();
+        let result = validate_dependencies(
+            &tree,
+            VolumeRules::default(),
+            Some(deps),
+            candidate_source(&parts, 64),
+        );
+        match failure {
+            None => result.unwrap(),
+            Some(PathFailure::OpaquePath) => assert!(
+                matches!(result, Err(DependencyValidationError::OpaquePath { path: got }) if got == path)
+            ),
+            Some(PathFailure::NotFolder) => assert!(
+                matches!(result, Err(DependencyValidationError::NotFolder { path: got }) if got == path)
+            ),
+        }
+    }
+}
+
+/// Propagates source budget exhaustion and refuses changed bytes under the checked root ID.
+#[test]
+fn dependency_validation_refuses_stale_tree_reads_and_source_budget_exhaustion() {
+    let a = occurrence("a", FolderEntryKind::Folder(FolderContent::Empty));
+    let (root, mut parts) = build_folder(PROFILE, [a.clone()]);
+    let tree = checked(root, &parts);
+    let deps = DependencyList::build(
+        [(
+            (vec![], vec![a.name]),
+            DependencyTarget::Folder(FolderContent::Empty),
+            None,
+        )],
+        sink(&mut parts),
+    )
+    .unwrap();
+    let FolderContent::List(root) = root else {
+        unreachable!()
+    };
+    let (other, mut other_parts) = build_folder(
+        PROFILE,
+        [occurrence(
+            "b",
+            FolderEntryKind::Folder(FolderContent::Empty),
+        )],
+    );
+    let FolderContent::List(other) = other else {
+        unreachable!()
+    };
+    assert!(matches!(
+        validate_dependencies(&tree, VolumeRules::default(), Some(deps), candidate_source(&parts, 0)),
+        Err(DependencyValidationError::Read(ListReadError::Fetch { error, .. }))
+            if error.to_string() == "fixture read budget exhausted"
+    ));
+    parts.insert(root.id, other_parts.remove(&other.id).unwrap());
+    assert!(matches!(
+        validate_dependencies(&tree, VolumeRules::default(), Some(deps), candidate_source(&parts, 64)),
+        Err(DependencyValidationError::Folder(ListValidationError::Read(ListReadError::HashMismatch { expected, actual })))
+            if expected == root.id && actual == other.id
+    ));
+}
+
+/// Requires a list for safe removal even before other rules, and checks later edges in it.
+#[test]
+fn safe_removal_requires_and_validates_dependency_list() {
+    let member = occurrence("member", FolderEntryKind::Folder(FolderContent::Empty));
+    let (root, mut parts) = build_folder(PROFILE, [member.clone()]);
+    let rules = VolumeRules::build(
+        [(vec![], RuleKind::SafeRemovalFolder)],
+        false,
+        sink(&mut parts),
+    )
+    .unwrap();
+    let tree = checked(root, &parts);
+    assert!(matches!(
+        validate_dependencies(&tree, rules, None, candidate_source(&parts, 16)),
+        Err(DependencyValidationError::MissingDependencyList)
+    ));
+    let fixed = (vec![member.name.clone()], RuleKind::FixedMember);
+    let with_later_rule = VolumeRules::build(
+        [(vec![], RuleKind::SafeRemovalFolder), fixed.clone()],
+        false,
+        sink(&mut parts),
+    )
+    .unwrap();
+    assert!(matches!(
+        validate_dependencies(&tree, with_later_rule, None, candidate_source(&parts, 16)),
+        Err(DependencyValidationError::MissingDependencyList)
+    ));
+    let ordinary = VolumeRules::build([fixed], false, sink(&mut parts)).unwrap();
+    validate_dependencies(&tree, ordinary, None, candidate_source(&parts, 16)).unwrap();
+    validate_dependencies(
+        &tree,
+        rules,
+        Some(DependencyList::default()),
+        candidate_source(&parts, 16),
+    )
+    .unwrap();
+    let member_path = build_path([member.name.clone()], &mut parts);
+    let wrong_edge = DependencyList::build(
+        [
+            ((vec![], vec![]), DependencyTarget::Folder(root), None),
+            ((vec![], vec![member.name]), REGULAR, None),
+        ],
+        sink(&mut parts),
+    )
+    .unwrap();
+    assert!(matches!(
+        validate_dependencies(&tree, rules, Some(wrong_edge), candidate_source(&parts, 64)),
+        Err(DependencyValidationError::TargetMismatch { path }) if path == member_path
+    ));
+    validate_dependencies(
+        &tree,
+        VolumeRules::default(),
+        None,
+        candidate_source(&parts, 0),
+    )
+    .unwrap();
+}
+
+/// Checks each rule against each supported entry kind and refuses an absent path.
+#[test]
+fn volume_rules_are_checked_against_the_final_tree() {
+    let link = occurrence(
+        "link",
+        FolderEntryKind::Symlink(SymlinkTarget::new(b"missing".to_vec()).unwrap()),
+    );
+    let file = occurrence(
+        "file",
+        FolderEntryKind::File {
+            executable: false,
+            content: FileContent::Empty,
+        },
+    );
+    let folder = occurrence("folder", FolderEntryKind::Folder(FolderContent::Empty));
+    let link_name = link.name.clone();
+    let cases = [
+        (folder.name.clone(), [true, false, true, true]),
+        (file.name.clone(), [true, false, false, false]),
+        (link.name.clone(), [true, true, false, false]),
+    ];
+    let (root, mut parts) = build_folder(PROFILE, [file, folder, link]);
+    let tree = checked(root, &parts);
+    let kinds = [
+        RuleKind::FixedMember,
+        RuleKind::MovingLink,
+        RuleKind::GrowingFolder,
+        RuleKind::SafeRemovalFolder,
+    ];
+    for (name, expected) in cases {
+        let path = build_path([name.clone()], &mut parts);
+        for (kind, applies) in kinds.into_iter().zip(expected) {
+            let rules =
+                VolumeRules::build([(vec![name.clone()], kind)], false, sink(&mut parts)).unwrap();
+            // Only a safe-removal rule needs a dependency list.
+            let deps = (kind == RuleKind::SafeRemovalFolder).then(DependencyList::default);
+            let result = validate_dependencies(&tree, rules, deps, candidate_source(&parts, 64));
+            if applies {
+                assert!(result.is_ok(), "{kind:?} on {name:?}: {result:?}");
+            } else {
+                assert!(
+                    matches!(result, Err(DependencyValidationError::RuleKindMismatch { path: got, kind: got_kind }) if got == path && got_kind == kind),
+                    "{kind:?} on {name:?}: {result:?}"
+                );
+            }
+        }
+    }
+    let path = build_path([link_name.clone()], &mut parts);
+    let rules = VolumeRules::build(
+        [
+            (vec![], RuleKind::GrowingFolder),
+            (vec![link_name], RuleKind::MovingLink),
+        ],
+        false,
+        sink(&mut parts),
+    )
+    .unwrap();
+    assert!(matches!(
+        validate_dependencies(&checked(FolderContent::Empty, &parts), rules, None, candidate_source(&parts, 64)),
+        Err(DependencyValidationError::MissingPath { path: got }) if got == path
+    ));
+}
+
+/// Checks that a structurally accepted opaque entry cannot satisfy a fixed-member rule.
+#[test]
+fn fixed_member_rule_refuses_opaque_entry() {
+    let opaque = occurrence("opaque", extension(0));
+    let (root, mut parts) = build_folder(PROFILE, [opaque.clone()]);
+    let tree = checked(root, &parts);
+    let path = build_path([opaque.name.clone()], &mut parts);
+    let rules = VolumeRules::build(
+        [(vec![opaque.name], RuleKind::FixedMember)],
+        false,
+        sink(&mut parts),
+    )
+    .unwrap();
+    assert!(matches!(
+        validate_dependencies(&tree, rules, None, candidate_source(&parts, 64)),
+        Err(DependencyValidationError::OpaquePath { path: got }) if got == path
+    ));
+}
+
+/// Refuses a duplicate edge or fact key after a valid first row.
+#[test]
+fn dependency_validation_consumes_duplicate_edges_and_fact_rows() {
+    let mut parts = Parts::new();
+    let tree = checked(FolderContent::Empty, &parts);
+    let row = DependencyRow {
+        member: TreePath::default(),
+        dependency: TreePath::default(),
+        target: DependencyTarget::Folder(FolderContent::Empty),
+        facts: None,
+    };
+    let bytes = row.encode().unwrap();
+    let id = put(&mut parts, ordered_leaf(0x1d, [&bytes, &bytes]));
+    let deps = DependencyList::decode(&descriptor(2, Some(id))).unwrap();
+    assert!(matches!(
+        validate_dependencies(
+            &tree,
+            VolumeRules::default(),
+            Some(deps),
+            candidate_source(&parts, 64)
+        ),
+        Err(DependencyValidationError::Read(ListReadError::Decode(
+            ListDecodeError::Decode(DecodeError::Invalid {
+                what: "duplicate dependency path pair"
+            })
+        )))
+    ));
+    let id = put(&mut parts, ordered_leaf(0xaf, [FACT, FACT]));
+    let facts = frame(0x1e, &descriptor(2, Some(id)));
+    let id = put(&mut parts, facts);
+    let deps = DependencyList::build([((vec![], vec![]), row.target, Some(id))], sink(&mut parts))
+        .unwrap();
+    assert!(matches!(
+        validate_dependencies(
+            &tree,
+            VolumeRules::default(),
+            Some(deps),
+            candidate_source(&parts, 64)
+        ),
+        Err(DependencyValidationError::Read(ListReadError::Decode(
+            ListDecodeError::Decode(DecodeError::Invalid {
+                what: "duplicate fact key"
+            })
+        )))
+    ));
+}
+
+/// Requires each referenced facts record and checks its byte cap and identity.
+#[test]
+fn dependency_validation_requires_facts_and_checks_identity() {
+    let mut parts = Parts::new();
+    let facts = PackageFacts::build(
+        [FactRow::new("pkg".into(), vec![1]).unwrap()],
+        sink(&mut parts),
+    )
+    .unwrap();
+    let bytes = facts.encode().unwrap();
+    let id = GrainId::of(&bytes);
+    let deps = DependencyList::build(
+        [(
+            (vec![], vec![]),
+            DependencyTarget::Folder(FolderContent::Empty),
+            Some(id),
+        )],
+        sink(&mut parts),
+    )
+    .unwrap();
+    let tree = checked(FolderContent::Empty, &parts);
+    let rules = VolumeRules::default();
+    assert!(matches!(
+        validate_dependencies(&tree, rules, Some(deps), candidate_source(&parts, 64)),
+        Err(DependencyValidationError::Read(ListReadError::MissingPart { id: got })) if got == id
+    ));
+    // Undecodable bytes show that identity is checked before decoding.
+    for wrong in [FACTS.to_vec(), vec![0]] {
+        parts.insert(id, wrong);
+        assert!(matches!(
+            validate_dependencies(&tree, rules, Some(deps), candidate_source(&parts, 64)),
+            Err(DependencyValidationError::Read(ListReadError::HashMismatch { expected, .. })) if expected == id
+        ));
+    }
+    {
+        let oversized = [0; FACTS.len() + 1];
+        let bounded = candidate_source(&parts, 64);
+        let fetch = |requested, cap| {
+            if requested == id {
+                assert_eq!(cap, FACTS.len());
+                Ok(Some(oversized.as_slice()))
+            } else {
+                bounded(requested, cap)
+            }
+        };
+        assert!(matches!(
+            validate_dependencies(&tree, rules, Some(deps), fetch),
+            Err(DependencyValidationError::Read(ListReadError::Decode(
+                ListDecodeError::Record(RecordDecodeError::TooLarge)
+            )))
+        ));
+    }
+    parts.insert(id, bytes);
+    validate_dependencies(&tree, rules, Some(deps), candidate_source(&parts, 64)).unwrap();
+}
+
+/// Preserves both typed causes with a distinct message at the dependency boundary.
+#[test]
+fn dependency_validation_errors_add_context_to_their_sources() {
+    let read = DependencyValidationError::<Infallible>::Read(ListReadError::MissingPart {
+        id: GrainId::of(b"missing"),
+    });
+    let folder =
+        DependencyValidationError::<Infallible>::Folder(ListValidationError::FolderMissingCut {
+            height: 0,
+        });
+    let read_cause = read.source().unwrap();
+    let folder_cause = folder.source().unwrap();
+    assert!(read_cause.is::<ListReadError<Infallible>>());
+    assert!(folder_cause.is::<ListValidationError<Infallible>>());
+    assert_ne!(read.to_string(), read_cause.to_string());
+    assert_ne!(folder.to_string(), folder_cause.to_string());
 }

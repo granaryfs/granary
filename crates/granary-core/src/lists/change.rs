@@ -54,6 +54,8 @@ pub enum ListChangeError<E> {
     MissingName(Name),
     UnknownPut(Name),
     UnknownRemove(Name),
+    /// The supplied folder root differs from the canonical result of the edits.
+    FolderChangeMismatch,
 }
 
 impl<E: fmt::Display> fmt::Display for ListChangeError<E> {
@@ -82,6 +84,7 @@ impl<E: fmt::Display> fmt::Display for ListChangeError<E> {
                 "unknown entry '{}' requires understanding to remove",
                 name.as_bytes().escape_ascii()
             ),
+            Self::FolderChangeMismatch => f.write_str("folder root disagrees with the list edits"),
         }
     }
 }
@@ -93,7 +96,10 @@ impl<E: std::error::Error + Send + Sync + 'static> std::error::Error for ListCha
             Self::Input(error) | Self::Sink(error) => Some(error),
             Self::Read(error) => Some(error),
             Self::Value(error) => Some(error),
-            Self::MissingName(_) | Self::UnknownPut(_) | Self::UnknownRemove(_) => None,
+            Self::MissingName(_)
+            | Self::UnknownPut(_)
+            | Self::UnknownRemove(_)
+            | Self::FolderChangeMismatch => None,
         }
     }
 }
@@ -138,7 +144,22 @@ pub fn change_folder<E: std::error::Error + Send + Sync + 'static, B: AsRef<[u8]
     base: &ValidatedFolderList,
     edits: impl IntoIterator<Item = Result<FolderChange, E>>,
     fetch: impl FnMut(GrainId, usize) -> Result<Option<B>, E>,
-    sink: impl FnMut(GrainId, &[u8]) -> Result<(), E>,
+    mut sink: impl FnMut(GrainId, &[u8]) -> Result<(), E>,
+) -> Result<FolderContent, ListChangeError<E>> {
+    change_folder_with_list_error(base, edits, fetch, |id, bytes| {
+        sink(id, bytes).map_err(ListChangeError::Sink)
+    })
+}
+
+/// Applies the same ordered edit stream with a sink that reports list errors directly.
+pub(super) fn change_folder_with_list_error<
+    E: std::error::Error + Send + Sync + 'static,
+    B: AsRef<[u8]>,
+>(
+    base: &ValidatedFolderList,
+    edits: impl IntoIterator<Item = Result<FolderChange, E>>,
+    fetch: impl FnMut(GrainId, usize) -> Result<Option<B>, E>,
+    sink: impl FnMut(GrainId, &[u8]) -> Result<(), ListChangeError<E>>,
 ) -> Result<FolderContent, ListChangeError<E>> {
     let mut previous = None;
     let edits = edits.into_iter().fuse().map(|edit| {

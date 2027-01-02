@@ -8,12 +8,11 @@
 //! A package facts record holds a nonempty list of fact rows (af), sorted by
 //! UTF-8 key bytes. Fact values are opaque.
 //!
-//! Block walks check structure, ordering and referenced path blocks. Checking
-//! whether the paths exist, whether the target agrees with the tree, whether
-//! referenced facts exist, and whether the dependency closure is complete
-//! requires the later tree check.
+//! Block walks check structure, ordering and referenced path blocks.
+//! [`validate_dependencies`] checks the declarations against one final tree.
+//! Establishing that every required edge was declared needs separate evidence.
 
-use std::cmp::Ordering;
+use std::{cmp::Ordering, fmt};
 
 use crate::encoding::record::{HEADER_LEN, RecordKind, take_bounded_bytes, write_bytes};
 use crate::encoding::{Cursor, DecodeError};
@@ -22,11 +21,14 @@ use crate::manifest::{Name, SymlinkTarget};
 use crate::sheaf::{push_optional_id, take_optional_id};
 
 use super::build::ListBuildError;
-use super::fetch::ListReadError;
+use super::fetch::{ListReadError, fetch_part_bytes};
 use super::file::FileContent;
-use super::folder::{FolderContent, take_symlink_target};
+use super::folder::{FolderContent, FolderEntryKind, take_symlink_target};
 use super::ordered::{NeutralRow, OrderedList, OrderedRow, check_order, sort_rows};
 use super::path::TreePath;
+use super::read::lookup;
+use super::rules::{RuleKind, VolumeRules};
+use super::validate::{ListValidationError, ValidatedTree, validate_folder};
 use super::{ListDecodeError, ListEncodeError, copy_bytes, decode_record, write_record_header};
 
 const FACT_KEY_MAX: usize = 255;
@@ -261,6 +263,22 @@ pub enum DependencyTarget {
 }
 
 impl DependencyTarget {
+    /// Converts a supported entry kind into its exact target, or returns `None` for an opaque kind.
+    pub(crate) fn from_entry_kind(kind: FolderEntryKind) -> Option<Self> {
+        match kind {
+            FolderEntryKind::Folder(content) => Some(Self::Folder(content)),
+            FolderEntryKind::File {
+                executable,
+                content,
+            } => Some(Self::File {
+                executable,
+                content,
+            }),
+            FolderEntryKind::Symlink(target) => Some(Self::Symlink(target)),
+            FolderEntryKind::Unknown { .. } => None,
+        }
+    }
+
     /// Takes the dependency tag and the content fields selected by that tag.
     fn take(cursor: &mut Cursor<'_>) -> Result<Self, ListDecodeError> {
         Ok(match cursor.u8()? {
@@ -489,6 +507,211 @@ impl DependencyList {
             Ok(())
         })
     }
+}
+
+/// A declaration or referenced record that could not be validated against the final tree.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum DependencyValidationError<E> {
+    /// A declaration or a referenced record could not be read or verified.
+    Read(ListReadError<E>),
+    /// A folder list on a declared path failed validation.
+    Folder(ListValidationError<E>),
+    /// A safe-removal rule requires a list and the caller supplied none.
+    MissingDependencyList,
+    /// A declared path names a missing entry or passes through one.
+    MissingPath {
+        /// The full declared path.
+        path: TreePath,
+    },
+    /// A declared path requires traversal through a regular file or symlink.
+    NotFolder {
+        /// The full declared path.
+        path: TreePath,
+    },
+    /// A declared path names or passes through an opaque entry.
+    OpaquePath {
+        /// The full declared path.
+        path: TreePath,
+    },
+    /// The resolved entry kind cannot satisfy the declared rule.
+    RuleKindMismatch {
+        /// The path named by the rule.
+        path: TreePath,
+        /// The declared rule kind.
+        kind: RuleKind,
+    },
+    /// The resolved entry kind or content differs from the declared target.
+    TargetMismatch {
+        /// The dependency path named by the edge.
+        path: TreePath,
+    },
+}
+
+impl<E: fmt::Display> fmt::Display for DependencyValidationError<E> {
+    /// Formats the refusal to validate the declarations.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Read(_) => f.write_str("could not read dependency validation input"),
+            Self::Folder(_) => f.write_str("could not validate a folder on a declared path"),
+            Self::MissingDependencyList => {
+                f.write_str("safe-removal rule requires a dependency list")
+            }
+            Self::MissingPath { .. } => f.write_str("declared path is missing from the final tree"),
+            Self::NotFolder { .. } => f.write_str("declared path traverses a non-folder entry"),
+            Self::OpaquePath { .. } => f.write_str("declared path encounters an opaque entry"),
+            Self::RuleKindMismatch { .. } => {
+                f.write_str("rule does not apply to the final entry kind")
+            }
+            Self::TargetMismatch { .. } => {
+                f.write_str("declared dependency differs from the final entry")
+            }
+        }
+    }
+}
+
+impl<E: std::error::Error + Send + Sync + 'static> std::error::Error
+    for DependencyValidationError<E>
+{
+    /// Returns the folder or record validation failure, if present.
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Read(error) => Some(error),
+            Self::Folder(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl<E> From<ListReadError<E>> for DependencyValidationError<E> {
+    /// Preserves a record or path read failure.
+    fn from(error: ListReadError<E>) -> Self {
+        Self::Read(error)
+    }
+}
+
+/// Validates rule paths and dependency edges against one final tree and checks the package facts they name.
+///
+/// The caller supplies the volume's rule descriptor and the candidate's
+/// committed dependency list. `None` means the list is absent. An explicit
+/// empty list satisfies a safe-removal rule. Cyclic edges are checked against
+/// the same tree, so they require neither a traversal order nor recursive signatures.
+///
+/// The source must honor each byte cap and provide a stable view. The checker
+/// streams declarations and path components. At each path component it walks
+/// the entire containing folder list before looking up the name. The same list
+/// can be walked again for other components, rules or edges. Callers must bound
+/// aggregate source work, for example by returning a fetch error when a read or
+/// byte budget is exhausted.
+///
+/// Publication history, policy, completeness of the declared edge set, and
+/// safe removal of previously committed dependencies require separate evidence.
+///
+/// ```
+/// use std::{collections::BTreeMap, convert::Infallible};
+/// use granary_core::encoding::record::RecordOperation;
+/// use granary_core::lists::dependency::{
+///     DependencyList, DependencyValidationError, validate_dependencies,
+/// };
+/// use granary_core::lists::folder::{FolderContent, FolderProfile};
+/// use granary_core::lists::rules::{RuleKind, VolumeRules};
+/// use granary_core::lists::validate::validate_tree;
+///
+/// let mut parts = BTreeMap::new();
+/// let rules = VolumeRules::build([(vec![], RuleKind::SafeRemovalFolder)], false, |id, bytes| {
+///     parts.insert(id, bytes.to_vec());
+///     Ok::<_, Infallible>(())
+/// })?;
+/// let fetch = |id, cap| {
+///     let bytes = parts.get(&id).map(Vec::as_slice);
+///     assert!(bytes.is_none_or(|bytes| bytes.len() <= cap));
+///     Ok::<_, Infallible>(bytes)
+/// };
+/// let tree = validate_tree(FolderContent::Empty, FolderProfile::WORKING,
+///     RecordOperation::Decide, fetch, |_| unreachable!())?;
+/// assert!(matches!(validate_dependencies(&tree, rules, None, fetch),
+///     Err(DependencyValidationError::MissingDependencyList)));
+/// validate_dependencies(&tree, rules, Some(DependencyList::default()), fetch)?;
+/// # Ok::<_, Box<dyn std::error::Error>>(())
+/// ```
+///
+/// # Errors
+/// Refuses invalid or unreadable records, missing or opaque paths, traversal
+/// through a non-folder, mismatched rules or targets, and a missing list when
+/// the rules require one.
+pub fn validate_dependencies<E: std::error::Error + Send + Sync + 'static, B: AsRef<[u8]>>(
+    tree: &ValidatedTree,
+    rules: VolumeRules,
+    dependencies: Option<DependencyList>,
+    fetch: impl Fn(GrainId, usize) -> Result<Option<B>, E>,
+) -> Result<(), DependencyValidationError<E>> {
+    let mut requires_dependencies = false;
+    for row in rules.rows(&fetch) {
+        let row = row?;
+        let target = lookup_target(tree, row.path, &fetch)?;
+        let applies = match row.kind {
+            RuleKind::FixedMember => true,
+            RuleKind::MovingLink => matches!(target, DependencyTarget::Symlink(_)),
+            RuleKind::GrowingFolder | RuleKind::SafeRemovalFolder => {
+                matches!(target, DependencyTarget::Folder(_))
+            }
+        };
+        if !applies {
+            return Err(DependencyValidationError::RuleKindMismatch {
+                path: row.path,
+                kind: row.kind,
+            });
+        }
+        requires_dependencies |= row.kind == RuleKind::SafeRemovalFolder;
+    }
+
+    let Some(dependencies) = dependencies else {
+        return if requires_dependencies {
+            Err(DependencyValidationError::MissingDependencyList)
+        } else {
+            Ok(())
+        };
+    };
+    for row in dependencies.rows(&fetch) {
+        let row = row?;
+        lookup_target(tree, row.member, &fetch)?;
+        if lookup_target(tree, row.dependency, &fetch)? != row.target {
+            return Err(DependencyValidationError::TargetMismatch {
+                path: row.dependency,
+            });
+        }
+        if let Some(id) = row.facts {
+            let facts = fetch_part_bytes(id, PACKAGE_FACTS_CAP, &mut &fetch, |bytes| {
+                PackageFacts::decode(bytes).map_err(ListReadError::Decode)
+            })?;
+            for fact in facts.rows(&fetch) {
+                fact?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Looks up a declared path from the checked root without following symlinks.
+fn lookup_target<E: std::error::Error + Send + Sync + 'static, B: AsRef<[u8]>>(
+    tree: &ValidatedTree,
+    path: TreePath,
+    fetch: impl Fn(GrainId, usize) -> Result<Option<B>, E>,
+) -> Result<DependencyTarget, DependencyValidationError<E>> {
+    let mut target = DependencyTarget::Folder(tree.root());
+    for name in path.names(&fetch) {
+        let name = name?;
+        let DependencyTarget::Folder(content) = target else {
+            return Err(DependencyValidationError::NotFolder { path });
+        };
+        let folder = validate_folder(content, tree.profile(), tree.operation(), &fetch)
+            .map_err(DependencyValidationError::Folder)?;
+        let at = lookup(&folder, &name, &fetch)?
+            .ok_or(DependencyValidationError::MissingPath { path })?;
+        target = DependencyTarget::from_entry_kind(at.entry.kind)
+            .ok_or(DependencyValidationError::OpaquePath { path })?;
+    }
+    Ok(target)
 }
 
 #[cfg(test)]

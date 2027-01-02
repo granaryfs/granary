@@ -98,8 +98,9 @@ fn stretch_key(stretch: &FolderStretch) -> (u8, &Name) {
 /// every change, including a removal or replacement, returns `Validation(InvalidValue(RowCount))`.
 ///
 /// Work is linear in visited bytes and rows plus O((P+C) log(P+1)) per folder with P parent and C
-/// candidate excesses. Shared lists are rescanned at each path. Memory scales with active depth,
-/// the checked part and digest per open scan height, and retained excesses (at most one per new folder).
+/// candidate excesses. An identical parent and candidate folder needs one resident scan at that
+/// path. Shared lists are still checked at each path. Memory scales with active depth, the checked
+/// part and digest per open scan height, and retained excesses (at most one per new folder).
 pub(super) fn check_stretch_limit<E, B: AsRef<[u8]>>(
     volume: &VolumeName,
     profile: FolderProfile,
@@ -211,20 +212,26 @@ struct FolderFrame {
     parent: Scan,
     parent_entry: Option<(Name, FolderEntryKind)>,
     inserted: bool,
+    unchanged: bool,
 }
 
 impl FolderFrame {
-    /// Starts paired scans, with a new folder subject to the full length test.
+    /// Opens the resident scans for a folder, pairing them if its content changed.
     fn new<E>(
         profile: FolderProfile,
         parent: Option<FolderContent>,
         candidate: FolderContent,
     ) -> Result<Self, ListValidationError<E>> {
+        let unchanged = parent == Some(candidate);
+        let parent_content = parent
+            .filter(|_| !unchanged)
+            .unwrap_or(FolderContent::Empty);
         Ok(Self {
             candidate: Scan::new(profile, candidate, parent.is_none())?,
-            parent: Scan::new(profile, parent.unwrap_or(FolderContent::Empty), false)?,
+            parent: Scan::new(profile, parent_content, false)?,
             parent_entry: None,
             inserted: parent.is_none(),
+            unchanged,
         })
     }
 
@@ -235,14 +242,26 @@ impl FolderFrame {
         limit: u64,
         fetch: &mut impl FnMut(GrainId, usize) -> Result<Option<B>, E>,
     ) -> Result<Option<(Name, Self)>, ListValidationError<E>> {
-        while let Some((name, kind)) = self.candidate.next_entry(Some(limit), fetch)? {
-            let old =
-                match_parent_entry(&mut self.parent, &mut self.parent_entry, name, limit, fetch)?;
-            self.inserted |= old.is_none();
+        let candidate_limit = (!self.unchanged).then_some(limit);
+        while let Some((name, kind)) = self.candidate.next_entry(candidate_limit, fetch)? {
+            let old = if self.unchanged {
+                // The same checked rows give the same child reference at this path.
+                None
+            } else {
+                let old = match_parent_entry(
+                    &mut self.parent,
+                    &mut self.parent_entry,
+                    name,
+                    limit,
+                    fetch,
+                )?;
+                self.inserted |= old.is_none();
+                old
+            };
             if let FolderEntryKind::Folder(content) = kind {
                 let parent = match old {
                     Some(FolderEntryKind::Folder(content)) => Some(content),
-                    _ => None,
+                    _ => self.unchanged.then_some(content),
                 };
                 let name = name.try_clone().map_err(allocation_failed)?;
                 return Ok(Some((name, Self::new(profile, parent, content)?)));

@@ -47,6 +47,14 @@
 //! proxy is a deployment decision this module does not take: `object_store`'s
 //! own proxy options are refused like any other it does not reproduce.
 //!
+//! **It states its own TLS settings.** With no configuration given, reqwest
+//! takes its cryptographic provider from the process-wide default, so limits
+//! meant for connections between `GranaryFS` programs could reach object stores.
+//! `tls_config` passes the provider, which prefers the post-quantum exchange
+//! X25519MLKEM768 and keeps the others, and the platform's certificate check.
+//! reqwest sets ALPN only in a configuration it builds itself, so `tls_config`
+//! sets it from the same HTTP/1-only option.
+//!
 //! `ClientOptions::with_root_certificate` and `with_default_headers` are not applied here.
 //! `object_store` itself adds default headers to some requests, an object PUT among them, so
 //! the single-send connector refuses them.
@@ -58,6 +66,7 @@
 
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::{error::Error, time::Duration};
 
 use object_store::client::{
@@ -66,6 +75,7 @@ use object_store::client::{
 use object_store::{ClientConfigKey, ClientOptions};
 use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE, RANGE, TRANSFER_ENCODING};
 use reqwest::{Method, StatusCode};
+use rustls_platform_verifier::BuilderVerifierExt as _;
 
 use crate::backend::{alloc_hint, create_reply_observer};
 
@@ -241,7 +251,8 @@ fn client(options: &ClientOptions, single_send: bool) -> Result<HttpClient, Stri
         .no_zstd()
         .no_deflate()
         .https_only(!flag(ClientConfigKey::AllowHttp)?);
-    if flag(ClientConfigKey::Http1Only)? {
+    let http1_only = flag(ClientConfigKey::Http1Only)?;
+    if http1_only {
         builder = builder.http1_only();
     } else if single_send {
         return Err("HTTP/1-only is required for conditional create".into());
@@ -263,7 +274,29 @@ fn client(options: &ClientOptions, single_send: bool) -> Result<HttpClient, Stri
         builder = builder.pool_max_idle_per_host(0);
         builder = builder.retry(reqwest::retry::never());
     }
+    // Loads the platform's certificates, so every option is checked first.
+    builder = builder.tls_backend_preconfigured(tls_config(http1_only).map_err(|e| e.to_string())?);
     Ok(HttpClient::new(builder.build().map_err(|e| e.to_string())?))
+}
+
+/// Builds the TLS configuration for object stores. It offers HTTP/1.1, and
+/// HTTP/2 before it unless `http1_only` is set.
+///
+/// Stores outside `GranaryFS` may lack the post-quantum exchange or TLS 1.3, so
+/// every exchange, certificate type and version the provider supports by
+/// default stays available.
+fn tls_config(http1_only: bool) -> Result<rustls::ClientConfig, rustls::Error> {
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(rustls::ALL_VERSIONS)?
+        .with_platform_verifier()?
+        .with_no_client_auth();
+    config.alpn_protocols = if http1_only {
+        vec![b"http/1.1".to_vec()]
+    } else {
+        vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+    };
+    Ok(config)
 }
 
 /// The proxy variables reqwest would read from the environment, in the

@@ -234,6 +234,24 @@ left as adopted.
   the exposure is `object_store`'s, which this edge does not change; the
   alternative is a hyper-util `HttpService`, rejected for now as more code and
   a second TLS trust configuration.
+- **`rustls-platform-verifier 0.7.0`** and **`rustls 0.23.46`** (direct edges
+  from `granary-store`'s `backend` feature, 2027-01-01) — object stores get
+  their own TLS settings, so limits for connections between GranaryFS programs
+  cannot reach them. reqwest otherwise takes its provider from the process-wide
+  default. It accepts a finished `rustls::ClientConfig` instead, which must
+  bring its own certificate check. The verifier is the one reqwest installs, so
+  the platform's roots still decide. Its crates.io owners are `djc` (user,
+  Dirkjan Ochtman), `complexspaces` (user, ComplexSpaces) and the team
+  `github:rustls:publishers`, verified 2027-01-01. Repository
+  `github.com/rustls/rustls-platform-verifier`, with no governance document
+  found. Passes 4a: released 2026-04-12, MIT OR Apache-2.0, not yanked, no open
+  advisory. Version 0.7.1 was current at verification. The pin stays at the
+  version reqwest resolves. `rustls` was already a direct dependency of
+  `granary-net`. Both were in the workspace and client fuzz locks at these
+  versions, so the edges add zero packages, no build script and no proc macro.
+  *If the named owners stop:* the exposure is reqwest's, which these edges do
+  not change. `rustls-native-certs` with rustls's own verifier could replace it
+  on Linux, but not the trust settings of macOS.
 - **`zeroize 1.9.0`** (direct edge from `granary-store`'s `crypto` feature,
   2026-12-30) — crates.io owners `tarcieri` (user, Tony Arcieri) and the
   team `github:rustcrypto:utils`, verified 2026-12-30. Repository
@@ -475,6 +493,8 @@ left as adopted.
 The demo promotes the existing `rcgen =0.14.10` pin to a server runtime dependency. It uses AWS-LC and takes DER directly into rustls. The PEM feature remains on the dev edges used by the TLS harnesses. The production graph gains seven packages already present in the workspace lock, including rcgen, yasna and time. The demo needs an in-memory X.509 certificate at each startup, which keeps the install passive and avoids a hand-written certificate encoder or an external process.
 
 The [crates.io owner records](https://crates.io/api/v1/crates/rcgen/owners) name `est31` (user 3941) and `github:rustls:rcgen-publish` (team 8292). The [Rustls repository](https://github.com/rustls/rcgen) is the upstream and publishes the maintenance and contribution policy. If the individual publisher stops, the Rustls publishing team can continue releases. The pinned release is MIT or Apache-2.0. [Release documentation](https://docs.rs/rcgen/0.14.10/rcgen/)
+
+`granary-server` also depends on the workspace's `aws-lc-rs =1.18.0` directly. It makes the certificate's ML-DSA-87 key with it and gives the key to rcgen through rcgen's `SigningKey` trait. `rcgen::KeyPair` can make a key of every type, so using it would also link the code that makes Ed25519, RSA and ECDSA keys into the released server. The direct edge adds no package or version to a lock file: the server already links this version through `granary-net`, `granary-store` and rustls.
 
 ### The FUSE mount dependency event (fuser, nix)
 

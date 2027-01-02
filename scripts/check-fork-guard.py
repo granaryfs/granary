@@ -356,8 +356,10 @@ RELEASE_ENVIRONMENT = {
 RELEASE_NEEDS = {
     "check-ref": None,
     "build-x86_64": "check-ref",
+    "build-arm64": "check-ref",
     "install-packages": ["check-ref", "build-x86_64"],
-    "assemble": ["check-ref", "build-x86_64", "install-packages"],
+    "install-packages-arm64": ["check-ref", "build-arm64"],
+    "assemble": ["check-ref", "build-x86_64", "build-arm64", "install-packages", "install-packages-arm64"],
     "publish": ["check-ref", "assemble"],
 }
 PR_METADATA_JOB = "pr-metadata"
@@ -384,7 +386,7 @@ QUEUE_MESSAGE_COMMAND = (
 REVIEWED_WORKFLOW_PINS = {
     CANARY_WORKFLOW: "beb152a42ef031f16601624926548ffb392cdd5b860aab82ee4dbdaf364f98fc",
     LABEL_SYNC_WORKFLOW: "d1c85f0359df51cc978668fcce60a72170a65c50190292b717e85ade9eb572f2",
-    RELEASE_WORKFLOW: "9c78056ccf7c6012eb92cd636c6991e36553f3066b6f551d308d5ff3d523bc22",
+    RELEASE_WORKFLOW: "d0592a39116fc650321420ffe9b95277f49e98e018a8a3cd4975e230de2ff082",
     PR_METADATA_PATH: "f569578bf04c4366a78400c2aaba28864b118f24ce69e221fd6cf14be86c2970",
 }
 
@@ -904,6 +906,9 @@ def check_release_workflow(header, on, blocks):
 
 def check_release_job(job_id, job, steps):
     """Check the main-only release chain and restrict the approval job."""
+    runner = "ubuntu-24.04-arm" if job_id in ("build-arm64", "install-packages-arm64") else "ubuntu-24.04"
+    if job.get("runs-on") != runner:
+        raise ValueError(f"release.yml: {job_id} expected runner {runner}")
     if job.get("needs") != RELEASE_NEEDS[job_id]:
         raise ValueError("release.yml: expected the release dependencies through check-ref")
     # Only the group from check-ref keeps a run of another branch from replacing a waiting one.
@@ -1087,7 +1092,7 @@ def check_public(name, root, on, blocks, lines, *, text, reviewed=None):
         if label_sync:
             if actual_conditions != [LABEL_SYNC_MAIN_IF]:
                 raise ValueError(f"{name}: sync must use the main-only condition from check-ref")
-        elif release_workflow and job == "build-x86_64":
+        elif release_workflow and job in ("build-x86_64", "build-arm64"):
             if actual_conditions != [RELEASE_MAIN_IF]:
                 raise ValueError(f"{name}: build must use the main-only condition from check-ref")
         elif metadata and job == PR_METADATA_JOB:
@@ -1823,7 +1828,7 @@ def release_self_test():
         copied_path_diagnostic="public workflows cannot use secrets, environments, containers or services",
     )
     # Leave the write permissions as the only part that another path may not have.
-    before, rest = text.replace(f"    if: {RELEASE_MAIN_IF}\n", "", 1).split("    environment:\n", 1)
+    before, rest = text.replace(f"    if: {RELEASE_MAIN_IF}\n", "").split("    environment:\n", 1)
     copied_workflow_self_test(RELEASE_WORKFLOW, before + rest[rest.index("    permissions:\n"):],
                               "public permissions must be explicit and read-only", label="copied write permissions")
 

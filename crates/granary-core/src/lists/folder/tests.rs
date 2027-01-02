@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use crate::lists::build::folder::tests::entry;
 use crate::lists::file::{FileRoot, FileTotals};
 use crate::lists::tests::{COPIED_FIELD_BYTES, FAIL_FIELD_RESERVATION};
 use crate::manifest::NameError;
@@ -12,6 +13,38 @@ const EXACT_FIT: &[u8; 131_072] =
 const UPPER: &[u8; 372] = include_bytes!("../../../fuzz/corpus/list_parts_decode/folder-upper");
 const PROFILES: [FolderProfile; 2] = [FolderProfile::WORKING, FolderProfile::COMPATIBILITY];
 const ID: [u8; 33] = [1; 33];
+
+/// Checks mtime precedence and comparison of otherwise identical occurrences.
+#[test]
+fn effective_mtime_prefers_explicit_then_retained_then_publication() {
+    let mut first = entry(Name::new(b"member".to_vec()).unwrap(), 0);
+    first.kind = FolderEntryKind::File {
+        executable: false,
+        content: FileContent::Empty,
+    };
+    first.mtime = None;
+    let retained = Timestamp { secs: 10, nanos: 0 };
+    let publication = Timestamp { secs: 20, nanos: 0 };
+    let explicit = Timestamp { secs: 30, nanos: 0 };
+    assert_eq!(first.effective_mtime(publication, None), publication);
+    assert_eq!(first.effective_mtime(publication, Some(retained)), retained);
+    let mut next = first.clone();
+    next.mtime = Some(explicit);
+    assert_eq!(next.effective_mtime(publication, Some(retained)), explicit);
+    assert_eq!(next.effective_mtime(publication, None), explicit);
+    let comparable = |mut row: FolderEntry| {
+        row.mtime = Some(row.effective_mtime(publication, Some(retained)));
+        row
+    };
+    assert_ne!(comparable(first.clone()), comparable(next.clone()));
+    next.mtime = Some(retained);
+    assert_eq!(comparable(first.clone()), comparable(next.clone()));
+    next.kind = FolderEntryKind::File {
+        executable: true,
+        content: FileContent::Empty,
+    };
+    assert_ne!(comparable(first), comparable(next));
+}
 
 /// Assembles a fixture from independently specified header values and raw row bytes.
 fn frame(height: u8, totals: [u64; 3], count: u64, rows: &[u8]) -> Vec<u8> {

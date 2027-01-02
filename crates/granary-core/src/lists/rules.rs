@@ -3,11 +3,13 @@
 
 //! Volume-neutral rule declarations. Reading these records confers no permission.
 //!
-//! Growing and safe-removal rules name folders, fixed-member rules name any
-//! entry, and moving-link rules name symlinks. A volume with a safe-removal rule
-//! needs a dependency list for each version, even when that list is empty.
-//! Checks for rule applicability against the tree and for the version dependency
-//! list are pending.
+//! Growing and safe-removal rules name folders, fixed-member rules name
+//! entries of any supported kind, and moving-link rules name symlinks. A
+//! checked tree can preserve opaque entries. Rule paths that name or traverse
+//! an opaque entry are refused. A volume with a safe-removal rule needs a
+//! dependency list for each version, even when that list is empty.
+//! [`super::dependency::validate_dependencies`] checks applicability and the
+//! dependency-list requirement against the final tree.
 //!
 //! Record 1a holds a path descriptor followed by a rule byte. Record 11 holds
 //! a mode byte, the rule-list descriptor and a Boolean byte. An ordinary volume
@@ -212,8 +214,8 @@ impl VolumeRules {
     /// under its complete cap and expected ID. The source must honor the cap.
     /// Pending blocks use memory proportional to height, and the iterator ends
     /// after the first error. A source can enforce a work limit by returning an
-    /// error. Checks for rule applicability against the tree and for the version
-    /// dependency list are pending.
+    /// error. Use [`super::dependency::validate_dependencies`] to check the
+    /// declarations against a final tree.
     pub fn rows<E: std::error::Error + Send + Sync + 'static, B: AsRef<[u8]>>(
         self,
         fetch: impl FnMut(GrainId, usize) -> Result<Option<B>, E>,

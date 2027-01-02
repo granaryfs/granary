@@ -73,6 +73,7 @@ use crate::encoding::{self, Cursor, DecodeError, ObjectType};
 use crate::hash::{GRAIN_ID_BINARY_LEN, GrainId};
 use crate::sheaf::{push_optional_id, push_timestamp, take_id, take_optional_id, take_timestamp};
 
+pub mod alpha;
 mod birth;
 mod control_route;
 mod custody;
@@ -115,6 +116,22 @@ fn list_field_error(
         _ => invalid(field).into(),
     }
 }
+
+/// Wire formats for signed volume roots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum RootFormat {
+    /// The Ed25519 root format.
+    V1 = encoding::VERSION_V1,
+    /// The transitional format with a suite and inline evidence.
+    Alpha = 0x04,
+}
+
+/// The format used by the publication and reading codec.
+pub const ACTIVE_ROOT_FORMAT: RootFormat = RootFormat::V1;
+
+// The active codec uses v1 signature slots and the v1-only envelope reader.
+const _: () = assert!(ACTIVE_ROOT_FORMAT as u8 == encoding::VERSION_V1);
 
 /// Max volume-name length: the DNS-1123 label limit.
 pub const VOLUME_NAME_MAX: usize = 63;
@@ -254,7 +271,7 @@ pub const ROOT_MAX_BYTES: u64 = 64 * 1024;
 /// this module's own field constants, so a widened field bound (a
 /// longer `chunker_spec`, a longer volume name) moves this and everything
 /// derived from it instead of silently drifting apart from it.
-pub(crate) const ROOT_V1_SIGNED_PREFIX_MAX: usize = 10
+pub(crate) const ROOT_V1_SIGNED_PREFIX_MAX: usize = encoding::HASHED_OBJECT_ENVELOPE_LEN
     + (1 + VOLUME_NAME_MAX)
     + 8
     + (1 + GRAIN_ID_BINARY_LEN)
@@ -537,44 +554,20 @@ impl std::error::Error for EncodeRootError {}
 /// NOT inspected here — a doc with no signatures yet is exactly the
 /// writer's state when it calls this).
 pub fn signing_prefix_of(doc: &RootDoc) -> Result<Vec<u8>, EncodeRootError> {
-    if doc.seq == 0 {
-        return Err(EncodeRootError::SeqZero);
-    }
-    if (doc.seq == 1) != doc.parent.is_none() {
-        return Err(EncodeRootError::ParentSeqMismatch {
-            seq: doc.seq,
-            has_parent: doc.parent.is_some(),
-        });
-    }
-    if doc.chunker_spec.is_empty() || doc.chunker_spec.len() > CHUNKER_SPEC_MAX {
-        return Err(EncodeRootError::ChunkerSpecLen {
-            len: doc.chunker_spec.len(),
-        });
-    }
-    if !doc.timestamp.is_valid() {
-        return Err(EncodeRootError::NanosOverflow {
-            nanos: doc.timestamp.nanos,
-        });
-    }
-    let mut out = encoding::envelope(ObjectType::Root);
-    out.push(doc.volume.wire_len());
-    out.extend_from_slice(doc.volume.as_str().as_bytes());
-    out.extend_from_slice(&doc.seq.to_be_bytes());
-    push_optional_id(&mut out, doc.parent.as_ref());
-    out.extend_from_slice(&doc.writer_uuid);
-    out.extend_from_slice(&doc.epoch.to_be_bytes());
-    push_timestamp(&mut out, doc.timestamp);
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "chunker_spec.len() <= CHUNKER_SPEC_MAX = 255 checked above"
-    )]
-    out.push(doc.chunker_spec.len() as u8);
-    out.extend_from_slice(doc.chunker_spec.as_bytes());
-    out.extend_from_slice(&doc.manifest_root.to_bytes());
-    // Reserved metadata-root slot: v1 writes absent, always.
-    out.push(0x00);
-    out.extend_from_slice(&doc.binmap_index.to_bytes());
-    out.extend_from_slice(&doc.sheaf_head.to_bytes());
+    let mut out = encoding::envelope_with_version(ObjectType::Root, ACTIVE_ROOT_FORMAT as u8);
+    let header = RootHeader {
+        volume: &doc.volume,
+        seq: doc.seq,
+        parent: doc.parent,
+        writer_uuid: doc.writer_uuid,
+        epoch: doc.epoch,
+        timestamp: doc.timestamp,
+        chunker_spec: doc.chunker_spec.as_str(),
+        manifest_root: doc.manifest_root,
+        binmap_index: doc.binmap_index,
+        sheaf_head: doc.sheaf_head,
+    };
+    write_header_fields(&header, &mut out)?;
     Ok(out)
 }
 
@@ -617,18 +610,66 @@ pub fn encode_root(doc: &RootDoc) -> Result<Vec<u8>, EncodeRootError> {
     Ok(out)
 }
 
-/// Everything above the signature boundary, decoded once.
-struct RootHeader {
-    volume: VolumeName,
-    seq: u64,
-    parent: Option<GrainId>,
-    writer_uuid: [u8; WRITER_UUID_LEN],
-    epoch: u64,
-    timestamp: Timestamp,
-    chunker_spec: String,
-    manifest_root: GrainId,
-    binmap_index: GrainId,
-    sheaf_head: GrainId,
+/// Fields shared by the v1 and alpha root headers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RootHeader<V = VolumeName, C = String> {
+    pub volume: V,
+    pub seq: u64,
+    pub parent: Option<GrainId>,
+    pub writer_uuid: [u8; WRITER_UUID_LEN],
+    pub epoch: u64,
+    pub timestamp: Timestamp,
+    pub chunker_spec: C,
+    pub manifest_root: GrainId,
+    pub binmap_index: GrainId,
+    pub sheaf_head: GrainId,
+}
+
+/// Validates and appends the common fields after the format envelope.
+fn write_header_fields(
+    doc: &RootHeader<impl std::borrow::Borrow<VolumeName>, impl AsRef<str>>,
+    out: &mut Vec<u8>,
+) -> Result<(), EncodeRootError> {
+    if doc.seq == 0 {
+        return Err(EncodeRootError::SeqZero);
+    }
+    if (doc.seq == 1) != doc.parent.is_none() {
+        return Err(EncodeRootError::ParentSeqMismatch {
+            seq: doc.seq,
+            has_parent: doc.parent.is_some(),
+        });
+    }
+    let chunker_spec = doc.chunker_spec.as_ref();
+    if chunker_spec.is_empty() || chunker_spec.len() > CHUNKER_SPEC_MAX {
+        return Err(EncodeRootError::ChunkerSpecLen {
+            len: chunker_spec.len(),
+        });
+    }
+    if !doc.timestamp.is_valid() {
+        return Err(EncodeRootError::NanosOverflow {
+            nanos: doc.timestamp.nanos,
+        });
+    }
+    let volume = doc.volume.borrow();
+    out.push(volume.wire_len());
+    out.extend_from_slice(volume.as_str().as_bytes());
+    out.extend_from_slice(&doc.seq.to_be_bytes());
+    push_optional_id(out, doc.parent.as_ref());
+    out.extend_from_slice(&doc.writer_uuid);
+    out.extend_from_slice(&doc.epoch.to_be_bytes());
+    push_timestamp(out, doc.timestamp);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "chunker_spec.len() <= CHUNKER_SPEC_MAX = 255 checked above"
+    )]
+    out.push(chunker_spec.len() as u8);
+    out.extend_from_slice(chunker_spec.as_bytes());
+    out.extend_from_slice(&doc.manifest_root.to_bytes());
+    // The reserved metadata-root slot is always absent.
+    out.push(0x00);
+    out.extend_from_slice(&doc.binmap_index.to_bytes());
+    out.extend_from_slice(&doc.sheaf_head.to_bytes());
+    Ok(())
 }
 
 fn volume_err(e: VolumeNameError) -> DecodeError {
@@ -643,18 +684,20 @@ fn volume_err(e: VolumeNameError) -> DecodeError {
     }
 }
 
-/// THE boundary logic. [`signed_prefix`] and [`decode_root`] both go
-/// through this function and nothing else, so the signature domain and
-/// the decoded object can never disagree about where the header ends —
-/// a drifting boundary is a signature-domain break, not a bug you would
-/// notice.
+/// Opens a v1 root and reads its header up to the signature count.
 fn decode_header(bytes: &[u8]) -> Result<(RootHeader, Cursor<'_>), DecodeError> {
-    let (ty, mut c) = encoding::open_envelope(bytes)?;
+    let (ty, c) = encoding::open_envelope(bytes)?;
     if ty != ObjectType::Root {
-        return Err(DecodeError::Invalid {
-            what: "object type (want root)",
-        });
+        return Err(invalid("object type (want root)"));
     }
+    take_header_fields(c, ACTIVE_ROOT_FORMAT)
+}
+
+/// Takes the common fields through the sheaf reference from an open root envelope.
+fn take_header_fields(
+    mut c: Cursor<'_>,
+    format: RootFormat,
+) -> Result<(RootHeader, Cursor<'_>), DecodeError> {
     let name_len = usize::from(c.u8()?);
     let volume = VolumeName::from_bytes(c.take(name_len)?).map_err(volume_err)?;
     let seq = c.u64()?;
@@ -669,10 +712,7 @@ fn decode_header(bytes: &[u8]) -> Result<(RootHeader, Cursor<'_>), DecodeError> 
             what: "root parent/seq cross-rule (parent absent iff seq == 1)",
         });
     }
-    let writer_uuid: [u8; WRITER_UUID_LEN] = c
-        .take(WRITER_UUID_LEN)?
-        .try_into()
-        .map_err(|_| DecodeError::Truncated)?;
+    let writer_uuid = c.array()?;
     let epoch = c.u64()?;
     let timestamp = take_timestamp(&mut c)?;
     let spec_len = usize::from(c.u8()?);
@@ -689,9 +729,10 @@ fn decode_header(bytes: &[u8]) -> Result<(RootHeader, Cursor<'_>), DecodeError> 
     let manifest_root = take_id(&mut c, "root manifest_root grain id")?;
     let metadata_presence = c.u8()?;
     if metadata_presence != 0x00 {
-        return Err(DecodeError::Invalid {
-            what: "metadata_root presence (reserved, v1 accepts only 0x00)",
-        });
+        return Err(invalid(match format {
+            RootFormat::V1 => "metadata_root presence (reserved, v1 accepts only 0x00)",
+            RootFormat::Alpha => "reserved metadata_root presence",
+        }));
     }
     let binmap_index = take_id(&mut c, "root binmap_index grain id")?;
     let sheaf_head = take_id(&mut c, "root sheaf_head grain id")?;
@@ -726,11 +767,7 @@ fn decode_header(bytes: &[u8]) -> Result<(RootHeader, Cursor<'_>), DecodeError> 
 /// The [`DecodeError`] naming the violated header rule.
 pub fn signed_prefix(bytes: &[u8]) -> Result<&[u8], DecodeError> {
     let (_, c) = decode_header(bytes)?;
-    let boundary = bytes
-        .len()
-        .checked_sub(c.remaining())
-        .ok_or(DecodeError::Truncated)?;
-    bytes.get(..boundary).ok_or(DecodeError::Truncated)
+    c.consumed_bytes(bytes)
 }
 
 /// Decode a root from the full object bytes. Strict: exact length,

@@ -518,6 +518,20 @@ impl FolderTotals {
 }
 
 impl FolderEntry {
+    /// Returns the displayed modification time for this occurrence.
+    ///
+    /// Supply a retained first-use time only when it has been checked for this
+    /// occurrence under the applicable fixed-member rule.
+    #[must_use]
+    pub fn effective_mtime(
+        &self,
+        publication_time: Timestamp,
+        fixed_member_first_use: Option<Timestamp>,
+    ) -> Timestamp {
+        self.mtime
+            .unwrap_or(fixed_member_first_use.unwrap_or(publication_time))
+    }
+
     /// Takes one entry. For extensions, borrows the name and reads the kind,
     /// option mask, any policy and mtime, and the grammar before checking
     /// flags. It checks flags before testing the operation bit or copying the

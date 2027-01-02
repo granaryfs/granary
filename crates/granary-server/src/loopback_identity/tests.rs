@@ -6,6 +6,7 @@ use std::net::Ipv4Addr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use aws_lc_rs::signature::{ML_DSA_87, ML_DSA_87_SIGNING, UnparsedPublicKey};
 use granary_net::alpn::ALPN_H2;
 use granary_net::pin::{PinnedServerVerifier, SpkiPin, is_pin_rejection, spki_digest};
 use granary_net::tls::client_tls_config;
@@ -80,6 +81,26 @@ async fn loopback_identity_negotiates_pinned_ml_dsa_87() {
         .unwrap()
         .subject_public_key_info();
     assert!(spki.as_ref().starts_with(&prefix));
+}
+
+#[tokio::test]
+async fn loopback_certificate_carries_its_own_valid_signature() {
+    let (tls, pin) = loopback_identity().unwrap();
+    let stream = tls_handshake(tls, pin).await.unwrap();
+    let leaf = &stream.get_ref().1.peer_certificates().unwrap()[0];
+    let spki = ParsedCertificate::try_from(leaf)
+        .unwrap()
+        .subject_public_key_info();
+
+    // A pinned client does not check this signature. Each length here takes two
+    // bytes: the certificate's header and the signed part's header are four bytes.
+    let (_, body) = leaf.split_at(4);
+    let signed_len = 4 + usize::from(u16::from_be_bytes([body[2], body[3]]));
+    let (signed, rest) = body.split_at(signed_len);
+    let signature = &rest[rest.len() - ML_DSA_87_SIGNING.signature_len()..];
+    UnparsedPublicKey::new(&ML_DSA_87, spki.as_ref())
+        .verify(signed, signature)
+        .unwrap();
 }
 
 #[tokio::test]

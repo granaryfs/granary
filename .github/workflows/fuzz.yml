@@ -53,7 +53,7 @@ jobs:
       - run: cd crates/granary-core && cargo fuzz run manifest_decode --target x86_64-unknown-linux-gnu -- -max_total_time=420 -max_len=20000000
       - run: cd crates/granary-core && cargo fuzz run bin_decode --target x86_64-unknown-linux-gnu -- -max_total_time=420 -max_len=20000000
       - run: cd crates/granary-core && cargo fuzz run binmap_decode --target x86_64-unknown-linux-gnu -- -max_total_time=420 -max_len=9000000
-      - run: cd crates/granary-core && cargo fuzz run root_decode --target x86_64-unknown-linux-gnu -- -max_total_time=420 -max_len=4096
+      - run: cd crates/granary-core && cargo fuzz run root_decode --target x86_64-unknown-linux-gnu -- -max_total_time=420 -max_len=8192
       - run: cd crates/granary-core && cargo fuzz run sheaf_decode --target x86_64-unknown-linux-gnu -- -max_total_time=420 -max_len=65536
       # Shared test-record target, including a selector byte and one byte over the cover cap.
       - run: cd crates/granary-core && cargo fuzz run record_decode --target x86_64-unknown-linux-gnu -- -max_total_time=420 -max_len=1130498

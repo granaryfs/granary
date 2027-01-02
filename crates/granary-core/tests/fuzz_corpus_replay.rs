@@ -200,7 +200,7 @@ fn registry_matches_fuzz_targets_bins_and_corpus() {
     assert_eq!(registry, corpus_dirs, "registry vs fuzz/corpus/ dirs");
 }
 
-/// Checks target registration and pins the shared record target's schedule.
+/// Checks target registration and pins schedules that need complete frames.
 #[test]
 fn fuzz_workflow_runs_every_registered_target() {
     use granary_core::testkit::RECORD_DECODE_MAX_BYTES;
@@ -264,6 +264,16 @@ fn fuzz_workflow_runs_every_registered_target() {
             "--target x86_64-unknown-linux-gnu -- -max_total_time=420 -max_len={RECORD_DECODE_MAX_BYTES}"
         )],
         "one scheduled record decoder with the full input and time bounds"
+    );
+    let root_runs: Vec<_> = ours
+        .iter()
+        .filter_map(|line| line.split_once("cargo fuzz run root_decode "))
+        .map(|(_, args)| args)
+        .collect();
+    assert_eq!(
+        root_runs,
+        ["--target x86_64-unknown-linux-gnu -- -max_total_time=420 -max_len=8192"],
+        "one scheduled root decoder with room for complete alpha frames"
     );
 }
 
