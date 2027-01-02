@@ -263,8 +263,15 @@ fn a_look_by_an_entry_moves_the_timer_and_the_other_way_round() {
         }
         let gap = next[0].saturating_sub(last);
         assert!(gap >= 15 * MINUTE && gap <= 20 * MINUTE + SECOND, "{gap:?}");
+
+        // The look of the timer ends first, so an entry cannot wait for it.
+        let ended = next[0] + SECOND;
+        pass((ended + 59 * SECOND).saturating_sub(server.passed())).await;
         mount.enter().await;
         assert_eq!(server.asked(), NONE, "the timer's look counts for an entry");
+        pass(SECOND).await;
+        mount.enter().await;
+        assert_eq!(server.asked(), [ended + MINUTE]);
         drop(timer);
     });
 }
