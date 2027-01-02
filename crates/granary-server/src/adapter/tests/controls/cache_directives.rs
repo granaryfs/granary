@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 //! `Cache-Control` on every publish, volume status and intent response,
-//! with authority routing configured and without it, beside the two read
-//! directives that must not move.
+//! with authority routing configured and without it, beside the read
+//! directives of a missing object.
 //!
 //! Each row names one case: the target, the phase that answered it
 //! (admission before operation dispatch, the dispatched operation, or a
@@ -15,6 +15,7 @@ use crate::admission::tests::req;
 use crate::authority::intent::tests as fixture;
 use crate::loopback::answers_on_both_legs;
 use granary_core::clock::Clock;
+use granary_core::rootstore::format_hint_body;
 use granary_core::sheaf::Timestamp;
 
 /// Status, `Granary-Error` and `Cache-Control`, as one comparable value.
@@ -404,9 +405,10 @@ async fn unconfigured_authority_targets_are_no_store() {
     table.check();
 }
 
-/// The read directives §6 fixes stay as they are, whichever way the
-/// authority is configured: an empty `max-seq` is `no-store` and a
-/// missing hint is `no-cache`.
+/// A cache never answers from an old miss of an object that a later
+/// publish can create, whichever way the authority is configured: an
+/// empty `max-seq` and a missing root are `no-store`, and a missing hint
+/// is `no-cache`.
 #[tokio::test]
 async fn read_misses_keep_their_directives() {
     async fn reads(table: &mut Table, service: &GrainService<FakeSeam>, mode: &str) {
@@ -424,6 +426,19 @@ async fn read_misses_keep_their_directives() {
                 &format!("{mode}: missing hint"),
                 request(Method::GET, &target("hint"), None, empty()),
                 (404, Some("not-found"), Some("no-cache")),
+            )
+            .await;
+        table
+            .row(
+                service,
+                &format!("{mode}: missing root"),
+                request(
+                    Method::GET,
+                    &target(&format!("root/{}", format_hint_body(2))),
+                    None,
+                    empty(),
+                ),
+                (404, Some("not-found"), Some("no-store")),
             )
             .await;
     }

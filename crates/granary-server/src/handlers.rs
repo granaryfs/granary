@@ -860,7 +860,8 @@ pub(crate) async fn put_root_with<
 ///
 /// `Ok(None)` is `404` + `not-found` and is **not an error**: it is the
 /// cheap negative a forward probe asks for constantly, and §8.1 maps the
-/// token back to `Ok(None)` on the client.
+/// token back to `Ok(None)` on the client. It is `no-store`, so the next
+/// probe reaches the server and finds a root published in between.
 ///
 /// **`ROOT_MAX_BYTES` bounds the relayed body, and the server applies it
 /// even though the seam was not obliged to** — the reason [`get_meta`]
@@ -877,7 +878,7 @@ pub(crate) async fn get_root<R: RootStore + BinStore>(
             contract_violation(SeamContract::OverCap)
         }
         Ok(Some(bytes)) => Outcome::root(bytes),
-        Ok(None) => Outcome::not_found(),
+        Ok(None) => Outcome::root_missing(),
         Err(error) => seam_failure(&error),
     }
 }

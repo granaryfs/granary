@@ -168,7 +168,7 @@ async fn serve_content_target(
     let (builder, bytes) = match target {
         ContentTarget::Root(name, seq) => match store.get_root(name, seq).await {
             Ok(Some(root)) => (Response::builder(), root),
-            Ok(None) => return not_found(),
+            Ok(None) => return not_found_with_cache_control("no-store"),
             Err(_) => return internal(),
         },
         ContentTarget::Meta(name, id) => match store.get_meta(name, &id).await {
