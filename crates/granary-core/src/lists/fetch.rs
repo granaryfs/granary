@@ -137,7 +137,8 @@ pub(super) fn fetch_part<E, B: AsRef<[u8]>, P, T: Copy + Eq>(
     Ok(part)
 }
 
-/// Fetches a complete part under the byte cap and passes the verified slice to the caller.
+/// Fetches a complete part or record under its byte cap and passes the verified
+/// slice to the caller.
 pub(super) fn fetch_part_bytes<E, B: AsRef<[u8]>, P>(
     id: GrainId,
     cap: usize,
