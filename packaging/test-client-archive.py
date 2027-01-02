@@ -550,6 +550,10 @@ RUSTLS = """#![no_std]
     let data = core::hint::black_box(data);
     aws_lc_rs::ec::sign(data) ^ aws_lc_rs::pqdsa::sign(data)
 }
+#[inline(never)] pub fn old_handshake(data: &[u8]) -> u8 {
+    let data = core::hint::black_box(data);
+    aws_lc_rs::rsa::sign(data) ^ u8::from(aws_lc_rs::ed25519::EdDSAParameters.verify_sig(data))
+}
 pub trait Key { fn sign(&self, data: &[u8]) -> u8; }
 pub struct Boxed<T>(pub T);
 impl<T: Key> Key for Boxed<T> { #[inline(never)] fn sign(&self, data: &[u8]) -> u8 { self.0.sign(data) ^ 2 } }
@@ -668,6 +672,10 @@ sys.exit(script["main"](sys.argv[3:]))
                 result = self.check("black_box((rustls::handshake(key), pin::sign(key)));", "mod pin { #[inline(never)] "
                                     f"pub fn sign(key: &[u8]) -> u8 {{ {function}(key) ^ 32 }} }}")
                 self.assert_refused(result, self.new_use("gran::pin::sign", function))
+
+    def test_ed25519_and_rsa_through_the_tls_crates_are_refused(self):
+        result = self.check("black_box(rustls::old_handshake(key));")
+        self.assert_refused(result, self.new_use("gran::main", VERIFY), self.new_use("gran::main", RSA_SIGN))
 
     def test_a_granaryfs_type_inside_library_code_is_refused(self):
         # The library calls the first method through a trait object, so no other GranaryFS function is on the path.
@@ -823,9 +831,14 @@ std::arch::global_asm!(".pushsection signing,\\"ax\\"", ".globl _RNvNtCs1_9aws_l
                 self.assertEqual(result.stderr, f"Could not check the signature code: the map of gran has no section for {name}\n")
 
     def test_a_cancelled_check_puts_the_program_back(self):
-        # The parent of the build's shell is the check.
-        result = self.check(second="{build} && kill -TERM $PPID && exec sleep 1")
-        self.assertEqual(result.returncode, -signal.SIGINT)
+        # The parent of the build's shell is the check, which starts with this test's action for HUP.
+        self.addCleanup(signal.signal, signal.SIGHUP, signal.getsignal(signal.SIGHUP))
+        for name, action, status in (("TERM", signal.SIG_DFL, -signal.SIGINT), ("HUP", signal.SIG_DFL, -signal.SIGINT),
+                                     ("HUP", signal.SIG_IGN, 0)):
+            with self.subTest(name=name, action=action):
+                signal.signal(signal.SIGHUP, action)
+                result = self.check(second=f"{{build}} && kill -{name} $PPID && exec sleep 1")
+                self.assertEqual(result.returncode, status)
 
     def test_an_allowed_caller_may_not_reach_other_signature_code(self):
         # The second name only starts like the allowed one.

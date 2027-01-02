@@ -175,6 +175,7 @@ SYMBOL = re.compile(
 NO_SYMBOL = re.compile(r"\s*|Symbol table '.*' contains \d+ entr(?:y|ies):|\s+Num:\s+Value\s.*")
 REFERENCE = re.compile(r"([0-9a-f]{16})  [0-9a-f]{16} (R_\w+) +([0-9a-f]{16}) (\S+) ([+-]) ([0-9a-f]+)\s*$")
 CODE = (".text", ".init", ".fini")
+CANCELS = (signal.SIGTERM, signal.SIGHUP)
 NO_REFERENCE = re.compile(r"\s*$|\s+Offset\s|[0-9a-f]{16}  [0-9a-f]{16} R_\w+_NONE\s")
 
 
@@ -457,6 +458,9 @@ def link_again(programs, command, scratch):
             links.append((Path(shutil.move(program, scratch / program.name)), found[0]))
         return links
     finally:
+        # Another cancel would end this loop, and then the scratch folder goes with the programs still in it.
+        for cancel in CANCELS:
+            signal.signal(cancel, signal.SIG_IGN)
         for path, place in kept.items():
             if place.exists():
                 shutil.move(place, path)
@@ -470,8 +474,10 @@ def main(arguments):
         return 2
     programs, command = [Path(path).absolute() for path in arguments[:separator]], arguments[separator + 1:]
     problems = []
-    # A cancelled build must also put the released programs back.
-    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    # A cancelled build must also put the released programs back. Under nohup, a closed terminal cancels nothing.
+    for cancel in CANCELS:
+        if signal.getsignal(cancel) != signal.SIG_IGN:
+            signal.signal(cancel, signal.default_int_handler)
     try:
         for program in programs:
             if not program.is_file():

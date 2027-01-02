@@ -18,9 +18,9 @@ Run the build from the repository root.
 sh packaging/build-packages.sh
 ```
 
-The command compiles once, links the programs a second time to
-[check their signature code](#check-the-signature-code-of-the-programs), and
-writes `granary-client.deb`, `granary-client.rpm`, `granary-server.deb` and
+The command compiles the dependencies once. It builds the programs themselves a
+second time to [check their signature code](#check-the-signature-code-of-the-programs).
+It writes `granary-client.deb`, `granary-client.rpm`, `granary-server.deb` and
 `granary-server.rpm` in the directory where you ran it.
 It also writes `granary-client.cdx.json` and `granary-server.cdx.json` beside the
 packages. Each CycloneDX 1.6 SBOM describes the binary and its linked parts.
@@ -183,13 +183,14 @@ steps for installing and removing.
 `build-static-client.sh` links both programs a second time and runs
 `check-signature-code.py` on them. The script finds the GranaryFS functions that
 can reach Ed25519 or RSA code. It also finds those that reach ECDSA, ML-DSA or
-the code that all algorithms share without rustls, rustls-webpki or rcgen. The
-build fails if one is not on its lists. It also fails if an entry no longer has
-a use, so remove the entry together with the use. `ALLOWED` holds the
-`object_store` client, the ML-DSA-87 key of the server's loopback identity and
-the signature checks of Nix narinfo files. Each entry names every signature
-function that it admits. `KNOWN` holds the uses that an open issue removes. Add
-nothing to `KNOWN`.
+the code that all algorithms share without rustls, rustls-webpki or rcgen. A
+path through a generic function of these three with a GranaryFS type still
+counts, because our code can be inlined there. The build fails if one is not on
+its lists. It also fails if an entry no longer has a use, so remove the entry
+together with the use. `ALLOWED` holds the `object_store` client, the ML-DSA-87
+key of the server's loopback identity and the signature checks of Nix narinfo
+files. Each entry names every signature function that it admits. `KNOWN` holds
+the uses that an open issue removes. Add nothing to `KNOWN`.
 
 The script has these limits:
 
