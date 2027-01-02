@@ -125,7 +125,9 @@ KNOWN = {
 NO_CALLER = "no GranaryFS function"
 
 MAP_ENTRY = re.compile(r" (?P<name>\.\S+)?\s+0x(?P<start>[0-9a-f]+)\s+0x(?P<size>[0-9a-f]+) (?P<file>\S.*)")
-SYMBOL = re.compile(r"\s*\d+: ([0-9a-f]+)\s+\S+ (?:FUNC|OBJECT|NOTYPE)\s+\S+\s+\S+\s+\d+ (\S+)")
+# On arm64, symbols such as $x only mark where code or data starts, so they are no names.
+SYMBOL = re.compile(
+    r"\s*\d+: ([0-9a-f]+)\s+\S+ (?:FUNC|OBJECT|NOTYPE)\s+\S+\s+\S+\s+\d+ (?!\$[dx](?:\.|$))(\S+)", re.MULTILINE)
 REFERENCE = re.compile(r"([0-9a-f]{16})  [0-9a-f]{16} (R_\w+) +([0-9a-f]{16}) (\S+) ([+-]) ([0-9a-f]+)")
 
 

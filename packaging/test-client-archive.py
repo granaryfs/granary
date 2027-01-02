@@ -634,6 +634,13 @@ std::arch::global_asm!(
         self.assert_refused(result, self.new_use("gran::main", "aws_lc_rs::ed25519::verify"),
                             self.new_use("gran::pin::check", VERIFY))
 
+    def test_arm64_mapping_symbols_are_not_names(self):
+        # On arm64 the assembler marks the code of each section with a symbol such as $x.
+        result = self.check(library=OBJECT_STORE + """
+core::arch::global_asm!(".set \\"$x.1\\", {fetch}", fetch = sym fetch);
+""")
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+
     def test_an_entry_without_a_use_is_refused(self):
         listed = ("gran::card::check", VERIFY)
         result = self.check(known=(listed, ("gran::pin::check", VERIFY)),
