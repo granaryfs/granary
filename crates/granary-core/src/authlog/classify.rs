@@ -7,7 +7,7 @@
 //! envelope, a log (with its committed records and any tail to
 //! discard), or a typed refusal. Linear in the input; never a panic.
 
-use crate::root::VolumeName;
+use crate::root::{ACTIVE_ROOT_FORMAT, RootFormat, VolumeName};
 
 use super::codec::{
     DecodedMark, DecodedRecord, WholeEnvelope, contains_valid_mark, decode_mark, decode_record,
@@ -15,7 +15,7 @@ use super::codec::{
 };
 use super::grammar::{Grammar, GrammarRule};
 use super::record::Record;
-use super::{ENVELOPE_V1_MAX, Envelope, MARK_LEN, RECORD_V1_MAX};
+use super::{ENVELOPE_V1_MAX, Envelope, MARK_LEN, RECORD_ALPHA_MAX, RECORD_V1_MAX};
 
 /// Where a [`LogError`] occurred: the byte offset into the input
 /// `classify` was handed.
@@ -114,8 +114,13 @@ struct PairAccepted {
 /// a body that fails to decode strictly, an
 /// absent/torn mark, or a mark that does not name this exact record —
 /// and `pos` becomes the tail's start.
-fn try_pair(bytes: &[u8], pos: usize, envelope: &Envelope) -> Option<PairAccepted> {
-    let decoded = tail_leads_with_same_epoch_record(bytes, pos, envelope)?;
+fn try_pair(
+    bytes: &[u8],
+    pos: usize,
+    envelope: &Envelope,
+    format: RootFormat,
+) -> Option<PairAccepted> {
+    let decoded = tail_leads_with_same_epoch_record(bytes, pos, envelope, format)?;
     let mark_start = pos.checked_add(decoded.consumed)?;
     let mark_end = mark_start.checked_add(MARK_LEN)?;
     let mark_bytes = bytes.get(mark_start..mark_end)?;
@@ -148,9 +153,10 @@ fn tail_leads_with_same_epoch_record(
     bytes: &[u8],
     pos: usize,
     envelope: &Envelope,
+    format: RootFormat,
 ) -> Option<DecodedRecord> {
     let rest = bytes.get(pos..)?;
-    let decoded = decode_record(rest, envelope.volume())?;
+    let decoded = decode_record(rest, envelope.volume(), format)?;
     if decoded.version != envelope.version() || decoded.epoch != envelope.epoch() {
         return None;
     }
@@ -169,16 +175,18 @@ fn tail_leads_with_same_epoch_record(
 ///   must be the LEGAL NEXT record under the grammar, and the tail must be no
 ///   longer than that record's own length plus [`MARK_LEN`]. Either
 ///   failing refuses; there is no fallback to the bound below.
-/// - Otherwise the tail must be no longer than [`RECORD_V1_MAX`], the
-///   largest record legal under the v1 grammar.
+/// - Otherwise the tail must be no longer than the largest record legal
+///   under the v1 grammar with roots in `format`: [`RECORD_V1_MAX`] or
+///   [`RECORD_ALPHA_MAX`].
 fn check_tail_bound(
     bytes: &[u8],
     pos: usize,
     envelope: &Envelope,
     state: &Grammar,
+    format: RootFormat,
 ) -> Result<(), LogError> {
     let tail_len = bytes.len().saturating_sub(pos);
-    let bound = match tail_leads_with_same_epoch_record(bytes, pos, envelope) {
+    let bound = match tail_leads_with_same_epoch_record(bytes, pos, envelope, format) {
         Some(decoded) => {
             if state.check(&decoded.record).is_err() {
                 return Err(LogError {
@@ -188,7 +196,10 @@ fn check_tail_bound(
             }
             decoded.consumed.checked_add(MARK_LEN)
         }
-        None => Some(RECORD_V1_MAX),
+        None => Some(match format {
+            RootFormat::V1 => RECORD_V1_MAX,
+            RootFormat::Alpha => RECORD_ALPHA_MAX,
+        }),
     };
     if bound.is_some_and(|bound| tail_len <= bound) {
         Ok(())
@@ -240,6 +251,18 @@ fn parse_envelope(bytes: &[u8], want: &VolumeName) -> Result<Option<(Envelope, u
 /// [`LogError`] naming the violated rule and the byte offset it was
 /// found at.
 pub fn classify(bytes: &[u8], volume: &VolumeName) -> Result<Classified, LogError> {
+    classify_with_format(bytes, volume, ACTIVE_ROOT_FORMAT)
+}
+
+/// Classifies a log like [`classify`], with candidate roots in `format`.
+///
+/// # Errors
+/// As [`classify`].
+pub(crate) fn classify_with_format(
+    bytes: &[u8],
+    volume: &VolumeName,
+    format: RootFormat,
+) -> Result<Classified, LogError> {
     let Some((envelope, env_len)) = parse_envelope(bytes, volume)? else {
         return Ok(Classified::NoEnvelope);
     };
@@ -247,7 +270,7 @@ pub fn classify(bytes: &[u8], volume: &VolumeName) -> Result<Classified, LogErro
     let mut pos = env_len;
     let mut records = Vec::new();
     let mut state = Grammar::new();
-    while let Some(pair) = try_pair(bytes, pos, &envelope) {
+    while let Some(pair) = try_pair(bytes, pos, &envelope, format) {
         state
             .apply(&pair.record)
             .map_err(|rule| grammar_err(pos, rule))?;
@@ -265,7 +288,7 @@ pub fn classify(bytes: &[u8], volume: &VolumeName) -> Result<Classified, LogErro
             reason: LogErrorReason::DamagedCommittedHistory,
         });
     }
-    check_tail_bound(bytes, pos, &envelope, &state)?;
+    check_tail_bound(bytes, pos, &envelope, &state, format)?;
 
     let committed_len = pos;
     // `bytes.len() >= pos` always: `pos` only ever advances by bytes

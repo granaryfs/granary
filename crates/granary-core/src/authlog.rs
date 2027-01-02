@@ -23,6 +23,10 @@
 //! tail                       bytes after the last complete pair, if any
 //! ```
 //!
+//! A log does not name the format of the roots it carries. The public
+//! functions hold them to [`crate::root::ACTIVE_ROOT_FORMAT`]. Inside the
+//! crate, `_with_format` counterparts take the format from the caller.
+//!
 //! [`classify`] is the recovery classifier: `bytes in, verdict out`,
 //! never a panic, linear in the input.
 //!
@@ -47,11 +51,13 @@ mod submission;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use classify::classify_with_format;
 pub use classify::{Classified, LogError, LogErrorReason, classify};
 /// The pieces a hand-built committed pair needs, exposed to the crate's
 /// test kit only: it builds a pair under the reserved tag, which
 /// [`encode_append`] never writes.
 pub(crate) use codec::build_mark;
+pub(crate) use codec::encode_append_with_format;
 pub use codec::{Append, EncodeRecordError, EncodedEnvelope, encode_append, encode_envelope};
 /// The body codec, exposed to the crate's fuzz probe only: random bytes
 /// almost never carry two valid checks and a valid root, so the probe
@@ -96,7 +102,8 @@ pub(crate) const RECORD_FIXED_LEN: usize = 1 + 2 + EPOCH_LEN + 8 + 4 + 32;
 /// (3,107), stored id (33), and final hex32 (4 + 131,072). The grammar
 /// requires final bytes to equal the decision's root candidate, so
 /// [`RECORD_V1_MAX`] bounds the largest grammar-valid whole record at
-/// 4,642 bytes. Neither maximum reaches this defensive cap.
+/// 4,642 bytes with v1 roots, and `RECORD_ALPHA_MAX` at 19,136 bytes
+/// with alpha roots. None of these reaches this defensive cap.
 pub const RECORD_BODY_MAX: usize = 262_144;
 /// A mark's fixed length: magic(8) + epoch(16) + seq(8) + tag(1) +
 /// `record_check(32)` + check(32).
@@ -123,7 +130,8 @@ const IDENTITY_V1_MAX: usize = (2 + 2 * submission::TENANT_MAX)
 /// [`submission::ROOT_BYTES_MAX`] still fits [`RECORD_BODY_MAX`]. This
 /// shape is not field-valid: a decision's candidate must decode as a
 /// root. The largest field-valid body is the 134,216-byte attestation;
-/// [`RECORD_V1_MAX`] bounds the largest grammar-valid whole record.
+/// [`RECORD_V1_MAX`] and [`RECORD_ALPHA_MAX`] bound the largest
+/// grammar-valid whole record.
 const _: () = {
     let decision_extra = 8 // root_seq
         + (1 + GRAIN_ID_BINARY_LEN) // base, present
@@ -133,10 +141,21 @@ const _: () = {
     assert!(max_decision_body <= RECORD_BODY_MAX);
 };
 
-/// The largest record legal under the v1 grammar. [`classify()`] uses
-/// this size to bound a mark-free tail when it cannot decode a complete
-/// record of this version and epoch at the start of the tail. The maximum is a
-/// decision whose identity fields are all at their caps and whose
+/// The length of a decision whose candidate is `root_len` bytes long and
+/// whose other fields are all at their caps.
+const fn max_decision_record_len(root_len: usize) -> usize {
+    RECORD_FIXED_LEN
+        + IDENTITY_V1_MAX
+        + 8 // root_seq
+        + (1 + GRAIN_ID_BINARY_LEN) // base, present
+        + 12 // decided_at
+        + (4 + 2 * root_len) // candidate, hex32
+}
+
+/// The largest record legal under the v1 grammar with v1 roots.
+/// [`classify()`] uses this size to bound a mark-free tail when it cannot
+/// decode a complete record of this version and epoch at the start of the
+/// tail. The maximum is a decision whose identity fields are all at their caps and whose
 /// candidate is the largest bytes a v1 root ever decodes from —
 /// [`crate::root::ROOT_V1_MAX_ENCODABLE`] bytes, as a `hex32` field (a
 /// length plus twice as many hex characters). Every other legal record
@@ -150,14 +169,23 @@ const _: () = {
 /// [`crate::root::ROOT_V1_MAX_ENCODABLE`] and this constant with it — a
 /// reader older than the writer then refuses a crashed tail it cannot
 /// bound rather than discard one it should not.
-pub const RECORD_V1_MAX: usize = RECORD_FIXED_LEN
-    + IDENTITY_V1_MAX
-    + 8 // root_seq
-    + (1 + GRAIN_ID_BINARY_LEN) // base, present
-    + 12 // decided_at
-    + (4 + 2 * crate::root::ROOT_V1_MAX_ENCODABLE); // candidate, hex32
+pub const RECORD_V1_MAX: usize = max_decision_record_len(crate::root::ROOT_V1_MAX_ENCODABLE);
 
 const _: () = assert!(RECORD_V1_MAX == 4642);
+
+/// The largest record legal under the v1 grammar with alpha roots, the
+/// counterpart of [`RECORD_V1_MAX`]. It is a decision carrying the largest
+/// hybrid root, and it also bounds the 18,750-byte maximum with a standard
+/// root, because a log does not name its suite.
+pub(crate) const RECORD_ALPHA_MAX: usize =
+    max_decision_record_len(crate::root::alpha::ROOT_ALPHA_HYBRID_MAX_ENCODABLE);
+
+const _: () = {
+    assert!(
+        max_decision_record_len(crate::root::alpha::ROOT_ALPHA_STANDARD_MAX_ENCODABLE) == 18_750
+    );
+    assert!(RECORD_ALPHA_MAX == 19_136);
+};
 
 /// A 128-bit opaque epoch: "a value naming one continuous life of a
 /// volume's log" (spec §2), drawn from the engine's cryptographic-

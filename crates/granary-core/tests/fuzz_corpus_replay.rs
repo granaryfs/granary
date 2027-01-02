@@ -127,10 +127,9 @@ const REGISTRY: &[(&str, Probe)] = &[
         LAST_ORDERED_BLOCKS_PROBE_OUTCOME.set(Some(outcome));
     }),
     ("manifest_walk", granary_core::testkit::manifest_walk_probe),
-    (
-        "authlog_classify",
-        granary_core::testkit::authlog_classify_probe,
-    ),
+    ("authlog_classify", |data| {
+        let _ = granary_core::testkit::authlog_classify_probe(data);
+    }),
     (
         "runmarker_decode",
         granary_core::testkit::runmarker_decode_probe,
@@ -972,6 +971,35 @@ fn receipt_setup_corpus_reaches_the_registered_decoder() {
         LAST_ORDERED_BLOCKS_PROBE_OUTCOME.take(),
         Some(OrderedBlocksProbeOutcome::default()),
     );
+}
+
+/// Checks that the probe reads the named seeds in the format of their roots
+/// and in no other.
+#[test]
+fn authlog_seeds_reach_the_format_of_their_roots() {
+    use granary_core::root::RootFormat;
+    use granary_core::testkit::authlog_classify_probe;
+
+    let corpus = fuzz_dir().join("corpus/authlog_classify");
+    let vectors = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors/authlog");
+    for (seed, format) in [
+        (corpus.join("seed-body-alpha-standard"), RootFormat::Alpha),
+        (corpus.join("seed-body-alpha-hybrid"), RootFormat::Alpha),
+        (corpus.join("seed-log-alpha-standard"), RootFormat::Alpha),
+        (vectors.join("seed-body-tag01"), RootFormat::V1),
+        // A complete log with three committed records.
+        (
+            corpus.join("92a634bfbe0af27aa5415ebce67af31f091f60e6"),
+            RootFormat::V1,
+        ),
+    ] {
+        assert_eq!(
+            authlog_classify_probe(&std::fs::read(&seed).unwrap()),
+            [format],
+            "{}",
+            seed.display()
+        );
+    }
 }
 
 /// Checks named seeds and malformed variants through the scheduled dispatcher.

@@ -11,10 +11,12 @@ use super::record::{TAG_DECISION, TAG_RESERVED_05};
 use super::*;
 use crate::hash::GrainId;
 use crate::root::{
-    self, ED25519_SIG_LEN, KEY_ID_LEN, ROOT_SIG_SLOT_LEN, ROOT_V1_MAX_ENCODABLE, RootDoc, RootSig,
-    VolumeName,
+    self, ED25519_SIG_LEN, KEY_ID_LEN, ROOT_SIG_SLOT_LEN, ROOT_V1_MAX_ENCODABLE, RootDoc,
+    RootFormat, RootSig, VolumeName,
 };
 use crate::sheaf::Timestamp;
+
+mod alpha;
 
 // ============================================================ fixtures
 
@@ -450,7 +452,7 @@ fn decision_record_golden_vector_is_pinned() {
     let (decision, _) = standard_decision(&envelope, 1);
     let append = encode_append(&envelope, &decision).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(hex_encode(append.record()), DECISION_GOLDEN_HEX);
-    let decoded = decode_record(append.record(), envelope.volume())
+    let decoded = decode_record(append.record(), envelope.volume(), RootFormat::V1)
         .unwrap_or_else(|| panic!("golden decision record must decode"));
     assert_eq!(decoded.record, decision);
     assert_eq!(decoded.consumed, append.record().len());
@@ -463,7 +465,7 @@ fn attestation_record_golden_vector_is_pinned() {
     let attestation = standard_attestation(1, &candidate);
     let append = encode_append(&envelope, &attestation).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(hex_encode(append.record()), ATTESTATION_GOLDEN_HEX);
-    let decoded = decode_record(append.record(), envelope.volume())
+    let decoded = decode_record(append.record(), envelope.volume(), RootFormat::V1)
         .unwrap_or_else(|| panic!("golden attestation record must decode"));
     assert_eq!(decoded.record, attestation);
 }
@@ -475,7 +477,7 @@ fn landed_record_golden_vector_is_pinned() {
     let landed = standard_landed(1, &candidate);
     let append = encode_append(&envelope, &landed).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(hex_encode(append.record()), LANDED_GOLDEN_HEX);
-    let decoded = decode_record(append.record(), envelope.volume())
+    let decoded = decode_record(append.record(), envelope.volume(), RootFormat::V1)
         .unwrap_or_else(|| panic!("golden landed record must decode"));
     assert_eq!(decoded.record, landed);
 }
@@ -487,7 +489,7 @@ fn lost_record_golden_vector_is_pinned() {
     let lost = standard_lost(1, &candidate, GrainId::of(b"occupant"));
     let append = encode_append(&envelope, &lost).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(hex_encode(append.record()), LOST_GOLDEN_HEX);
-    let decoded = decode_record(append.record(), envelope.volume())
+    let decoded = decode_record(append.record(), envelope.volume(), RootFormat::V1)
         .unwrap_or_else(|| panic!("golden lost record must decode"));
     assert_eq!(decoded.record, lost);
 }
@@ -506,12 +508,12 @@ fn a_committed_pair_under_the_reserved_tag_0x05_refuses() {
     assert_eq!(hex_encode(record_bytes), RESERVED_TAG_05_RECORD_HEX);
     assert!(decode_mark(mark).is_some(), "the mark is valid");
     assert!(
-        decode_record(record_bytes, envelope.volume()).is_none(),
+        decode_record(record_bytes, envelope.volume(), RootFormat::V1).is_none(),
         "no v1 record decodes under the reserved tag"
     );
     let body = &record_bytes[RECORD_FIXED_LEN - 32..record_bytes.len() - 32];
     assert_eq!(
-        codec::decode_record_body(TAG_RESERVED_05, body, envelope.volume()),
+        codec::decode_record_body(TAG_RESERVED_05, body, envelope.volume(), RootFormat::V1),
         Err(codec::RecordFieldReason::ReservedTag)
     );
 
@@ -972,6 +974,18 @@ fn largest_legal_decision(seq: u64) -> (Envelope, Record) {
         ROOT_V1_MAX_ENCODABLE,
         "the fixture root must itself be the golden vector for ROOT_V1_MAX_ENCODABLE"
     );
+    largest_decision_of(volume, parent, candidate_bytes, seq)
+}
+
+/// The decision that carries `candidate_bytes`, a root of `volume` at
+/// sequence 2 after `parent`, with every other field at its cap, and the
+/// envelope of its log.
+fn largest_decision_of(
+    volume: VolumeName,
+    parent: GrainId,
+    candidate_bytes: Vec<u8>,
+    seq: u64,
+) -> (Envelope, Record) {
     let candidate_id = GrainId::of(&candidate_bytes);
 
     let identity = SubmissionIdentity::new(
@@ -1232,7 +1246,7 @@ fn a_check_valid_record_of_this_epoch_that_is_not_the_legal_next_record_refuses(
 fn assert_round_trips(envelope: &Envelope, cases: &[Record]) {
     for record in cases {
         let append = encode_append(envelope, record).unwrap_or_else(|e| panic!("{record:?}: {e}"));
-        let decoded = decode_record(append.record(), envelope.volume())
+        let decoded = decode_record(append.record(), envelope.volume(), RootFormat::V1)
             .unwrap_or_else(|| panic!("{record:?}: must decode back"));
         assert_eq!(&decoded.record, record);
         assert_eq!(decoded.consumed, append.record().len());
@@ -2115,11 +2129,11 @@ fn the_fuzz_body_seeds_decode_and_re_encode_exactly() {
         let Some((&tag, body)) = seed.split_first() else {
             panic!("seed {i} is empty");
         };
-        let decoded = codec::decode_record_body(tag, body, &test_volume())
+        let decoded = codec::decode_record_body(tag, body, &test_volume(), RootFormat::V1)
             .unwrap_or_else(|e| panic!("seed {i} (tag {tag:#04x}) must decode: {e:?}"));
         assert_eq!(decoded.tag(), tag, "seed {i} decodes to its own tag");
         let mut re = Vec::new();
-        codec::encode_record_body(&mut re, &decoded, &test_volume())
+        codec::encode_record_body(&mut re, &decoded, &test_volume(), RootFormat::V1)
             .unwrap_or_else(|e| panic!("seed {i} must re-encode: {e}"));
         assert_eq!(re, body, "seed {i} re-encodes to its own bytes");
     }
@@ -2136,13 +2150,13 @@ fn the_fuzz_reserved_tag_seeds_refuse() {
     };
     assert_eq!(tag, TAG_RESERVED_05);
     assert_eq!(
-        codec::decode_record_body(tag, body, &test_volume()),
+        codec::decode_record_body(tag, body, &test_volume(), RootFormat::V1),
         Err(codec::RecordFieldReason::ReservedTag)
     );
 
     let record_seed: &[u8] = include_bytes!("../../tests/vectors/authlog/seed-refusal-record");
     assert_eq!(record_seed.first(), Some(&TAG_RESERVED_05));
-    assert!(decode_record(record_seed, &test_volume()).is_none());
+    assert!(decode_record(record_seed, &test_volume(), RootFormat::V1).is_none());
     assert!(classify(record_seed, &test_volume()).is_err());
 }
 
@@ -2160,7 +2174,7 @@ fn foreign_version_tail_uses_generic_bound() {
     let check = blake3::derive_key(RECORD_CONTEXT, &tail[..covered]);
     tail[covered..].copy_from_slice(&check);
     assert_eq!(
-        decode_record(&tail, envelope.volume()).map(|decoded| (
+        decode_record(&tail, envelope.volume(), RootFormat::V1).map(|decoded| (
             decoded.version,
             decoded.epoch,
             decoded.record.seq()
@@ -2272,15 +2286,17 @@ fn decision_sequence_decode_boundary() {
         let (envelope, record, body, bytes) = decision_sequence_vector(seq);
         if seq == 18_446_744_073_709_551_613 {
             assert_eq!(
-                decode_record(&bytes, envelope.volume()).unwrap().record,
+                decode_record(&bytes, envelope.volume(), RootFormat::V1)
+                    .unwrap()
+                    .record,
                 record
             );
         } else {
             assert_eq!(
-                codec::decode_record_body(TAG_DECISION, &body, envelope.volume()),
+                codec::decode_record_body(TAG_DECISION, &body, envelope.volume(), RootFormat::V1),
                 Err(codec::RecordFieldReason::RootSeqOutOfRange)
             );
-            assert!(decode_record(&bytes, envelope.volume()).is_none());
+            assert!(decode_record(&bytes, envelope.volume(), RootFormat::V1).is_none());
         }
     }
 }

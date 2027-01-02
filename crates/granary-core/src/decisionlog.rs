@@ -10,7 +10,8 @@
 //!
 //! **Values are the codec's types, never raw slices** (spec §8): an
 //! [`append`](DecisionLog::append) takes a [`crate::authlog::Append`],
-//! the opaque value only `crate::authlog::encode_append` builds, and
+//! the opaque value that other crates get only from
+//! `crate::authlog::encode_append`, and
 //! [`initialise`](DecisionLog::initialise) takes a
 //! [`crate::authlog::EncodedEnvelope`] the same way, and
 //! [`write_marker`](DecisionLog::write_marker) takes a
