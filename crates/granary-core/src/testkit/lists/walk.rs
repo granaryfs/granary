@@ -8,6 +8,9 @@ use crate::encoding::record::RecordOperation;
 use crate::hash::GrainId;
 use crate::lists::build::{build_file, build_folder};
 use crate::lists::change::FolderChange;
+use crate::lists::dependency::{
+    DependencyList, DependencyTarget, DependencyValidationError, validate_dependencies,
+};
 use crate::lists::file::{
     FileChild, FileContent, FilePart, FileRoot, FileRow, FileTotals, hash_piece,
 };
@@ -16,18 +19,20 @@ use crate::lists::folder::{
     FolderTotals,
 };
 use crate::lists::read::{ListReadError, PieceAt, entries_from, piece_at};
+use crate::lists::rules::VolumeRules;
 use crate::lists::validate::{
     ListValidationError, validate_file, validate_folder, validate_folder_change, validate_tree,
 };
 use crate::manifest::{Name, SymlinkTarget};
 
-/// Compares bounded list walks with flat oracles and checks rehashed edges in lists and trees.
+/// Compares bounded list walks with flat oracles and checks folder edits, dependencies and rehashed edges.
 ///
 /// # Panics
-/// Panics when a built list fails validation, a read or the totals of the
-/// folder's tree disagree with the oracle, or validation fails to report
-/// the expected error for a rehashed edge (`TotalsMismatch` for files and
-/// `SeparatorMismatch` for folders).
+/// Panics when a built list or its generated dependency cycle fails validation,
+/// folder edits disagree with a rebuild, a read or the folder's tree totals
+/// disagree with the oracle, or validation fails to report `TargetMismatch` for a
+/// wrong dependency target or the expected error for a rehashed edge
+/// (`TotalsMismatch` for files and `SeparatorMismatch` for folders).
 pub fn list_walk_probe(data: &[u8]) {
     match WalkInput::parse(data) {
         Some(WalkInput::File {
@@ -92,11 +97,8 @@ fn check_file_walk(sampled_offset: u8, rehash: bool, data: &[u8]) {
         })
         .collect();
     let mut parts = BTreeMap::<GrainId, Vec<u8>>::new();
-    let content = build_file(rows.iter().copied().map(Ok), |id, bytes| {
-        parts.insert(id, bytes.to_vec());
-        Ok::<_, Infallible>(())
-    })
-    .unwrap_or_else(|error| panic!("bounded input must build: {error}"));
+    let content = build_file(rows.iter().copied().map(Ok), part_sink(&mut parts))
+        .unwrap_or_else(|error| panic!("bounded input must build: {error}"));
 
     let mut points = Vec::new();
     let mut lengths = BTreeMap::new();
@@ -161,7 +163,8 @@ fn check_file_walk(sampled_offset: u8, rehash: bool, data: &[u8]) {
     }
 }
 
-/// Checks folder edits, ordered reads, tree totals and a bad separator in a nested folder.
+/// Checks folder edits, ordered reads, tree totals, dependency declarations and
+/// a bad separator in a nested folder.
 fn check_folder_walk(flags: u8, data: &[u8]) {
     let profile = if flags & 2 == 0 {
         FolderProfile::WORKING
@@ -202,6 +205,7 @@ fn check_folder_walk(flags: u8, data: &[u8]) {
         }]),
         &mut parts,
     );
+    let (dependencies, bad_dependencies) = build_dependency_lists(&rows, &mut parts);
     let fetch = |id, cap| {
         let bytes = parts.get(&id).map(Vec::as_slice);
         assert!(bytes.is_none_or(|bytes| bytes.len() <= cap));
@@ -225,6 +229,12 @@ fn check_folder_walk(flags: u8, data: &[u8]) {
         panic!("folder probe has no pieces")
     })
     .unwrap_or_else(|error| panic!("built tree must validate: {error}"));
+    validate_dependencies(&tree, VolumeRules::default(), Some(dependencies), fetch)
+        .unwrap_or_else(|error| panic!("cycle in the built tree must validate: {error}"));
+    assert!(matches!(
+        validate_dependencies(&tree, VolumeRules::default(), Some(bad_dependencies), fetch),
+        Err(DependencyValidationError::TargetMismatch { path }) if path.root().is_none()
+    ));
     // These rows contain only empty folders and symlinks.
     assert_eq!(
         tree.totals(),
@@ -261,11 +271,48 @@ fn build_folder_parts(
     rows: impl IntoIterator<Item = FolderEntry>,
     parts: &mut BTreeMap<GrainId, Vec<u8>>,
 ) -> FolderContent {
-    build_folder(profile, rows.into_iter().map(Ok), |id, bytes| {
+    build_folder(profile, rows.into_iter().map(Ok), part_sink(parts))
+        .unwrap_or_else(|error| panic!("bounded folder must build: {error}"))
+}
+
+/// Builds a cycle over up to eight root entries and a list with a wrong root target.
+fn build_dependency_lists(
+    rows: &[FolderEntry],
+    parts: &mut BTreeMap<GrainId, Vec<u8>>,
+) -> (DependencyList, DependencyList) {
+    let members = rows.iter().take(8);
+    let edges = members
+        .clone()
+        .zip(members.cycle().skip(1))
+        .map(|(from, to)| {
+            let target = DependencyTarget::from_entry_kind(to.kind.clone())
+                .unwrap_or_else(|| unreachable!("probe entries are folders and symlinks"));
+            (
+                (vec![from.name.clone()], vec![to.name.clone()]),
+                target,
+                None,
+            )
+        });
+    let dependencies = DependencyList::build(edges, part_sink(parts))
+        .unwrap_or_else(|error| panic!("bounded cycle must build: {error}"));
+    let wrong_target = DependencyTarget::File {
+        executable: false,
+        content: FileContent::Empty,
+    };
+    let bad_dependencies =
+        DependencyList::build([((vec![], vec![]), wrong_target, None)], part_sink(parts))
+            .unwrap_or_else(|error| panic!("mismatched edge must build: {error}"));
+    (dependencies, bad_dependencies)
+}
+
+/// Copies emitted record bytes into the probe's in-memory source.
+fn part_sink(
+    parts: &mut BTreeMap<GrainId, Vec<u8>>,
+) -> impl FnMut(GrainId, &[u8]) -> Result<(), Infallible> + '_ {
+    |id, bytes| {
         parts.insert(id, bytes.to_vec());
-        Ok::<_, Infallible>(())
-    })
-    .unwrap_or_else(|error| panic!("bounded folder must build: {error}"))
+        Ok(())
+    }
 }
 
 /// Checks one forged separator both directly and inside a containing folder.

@@ -374,8 +374,8 @@ fn folder_validation_checks_root_before_fetching() {
     }
 }
 
-/// Builds the opaque entry used to exercise each operation bit.
-pub(in crate::lists::validate) fn extension(flags: u8) -> FolderEntryKind {
+/// Builds an opaque entry with the given operation bits.
+pub(in crate::lists) fn extension(flags: u8) -> FolderEntryKind {
     FolderEntryKind::Unknown {
         tag: 0x80,
         grammar: 8,
