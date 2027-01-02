@@ -20,8 +20,8 @@ use granary_core::hash::GrainId;
 use granary_core::manifest::{DirEntry, EntryKind, FileGrains, Name, TreeStats, build_dir};
 use granary_core::sheaf::Timestamp;
 use granary_vfs::{
-    Attr, AttrPolicy, InodeTable, NodeKind, ReaderError, ReservedEntryKind, ServeLimits, Snapshot,
-    SnapshotError, dir_and_parent,
+    Attr, AttrPolicy, FolderListing, InodeTable, NodeKind, ReaderError, ReservedEntryKind,
+    ServeLimits, Snapshot, SnapshotError, VersionId, dir_and_parent,
 };
 use std::collections::BTreeMap;
 
@@ -139,21 +139,41 @@ impl DirSink for CapPlainSink {
 #[test]
 fn plain_readdir_credits_nothing_at_all() {
     let (snap, root) = snapshot(&[file(b"only")]);
-    let mut table = InodeTable::new(root, 1, 1);
+    let mut table = InodeTable::new(VersionId::FIRST.folder(root), 1, 1);
     // Root already carries one credit from `InodeTable::new`. If plain
     // readdir credited anything, a single forget(1) would no longer be
     // enough to reclaim it (root is never reclaimed regardless, so use
     // a non-root fixture instead — see below for the real assertion).
     let (child_ino, _) = table
-        .lookup(vec![b"only".to_vec()], root, NodeKind::File)
+        .lookup(
+            vec![b"only".to_vec()],
+            VersionId::FIRST.folder(root),
+            NodeKind::File,
+        )
         .expect("pre-seed a credit for the file, independent of readdir");
 
     let mut sink = CapPlainSink {
         cap: 10,
         entries: Vec::new(),
     };
-    list_dir(&table, &snap, 1, 0, &mut sink).expect("listing succeeds");
-    list_dir(&table, &snap, 1, 0, &mut sink).expect("second listing succeeds");
+    list_dir(
+        &table,
+        &snap,
+        &mut FolderListing::default(),
+        1,
+        0,
+        &mut sink,
+    )
+    .expect("listing succeeds");
+    list_dir(
+        &table,
+        &snap,
+        &mut FolderListing::default(),
+        1,
+        0,
+        &mut sink,
+    )
+    .expect("second listing succeeds");
 
     // The file's single pre-seeded credit must still be exactly one:
     // one forget(1) reclaims it.
@@ -168,16 +188,28 @@ fn plain_readdir_credits_nothing_at_all() {
 #[test]
 fn plain_readdir_reports_peeked_ino_and_zero_for_unallocated() {
     let (snap, root) = snapshot(&[file(b"known"), file(b"unknown")]);
-    let mut table = InodeTable::new(root, 1, 1);
+    let mut table = InodeTable::new(VersionId::FIRST.folder(root), 1, 1);
     let (known_ino, _) = table
-        .lookup(vec![b"known".to_vec()], root, NodeKind::File)
+        .lookup(
+            vec![b"known".to_vec()],
+            VersionId::FIRST.folder(root),
+            NodeKind::File,
+        )
         .expect("pre-allocate one path");
 
     let mut sink = CapPlainSink {
         cap: 10,
         entries: Vec::new(),
     };
-    list_dir(&table, &snap, 1, 0, &mut sink).expect("listing succeeds");
+    list_dir(
+        &table,
+        &snap,
+        &mut FolderListing::default(),
+        1,
+        0,
+        &mut sink,
+    )
+    .expect("listing succeeds");
 
     let known = sink
         .entries
@@ -207,7 +239,7 @@ fn plain_readdir_cookie_round_trip_across_a_filling_sink() {
     let names = (0_u32..9).map(|n| format!("e{n:02}")).collect::<Vec<_>>();
     let entries = names.iter().map(|n| file(n.as_bytes())).collect::<Vec<_>>();
     let (snap, root) = snapshot(&entries);
-    let table = InodeTable::new(root, 1, 1);
+    let table = InodeTable::new(VersionId::FIRST.folder(root), 1, 1);
 
     let mut collected: Vec<Vec<u8>> = Vec::new();
     let mut offset = 0_u64;
@@ -224,7 +256,15 @@ fn plain_readdir_cookie_round_trip_across_a_filling_sink() {
             cap: 3,
             entries: Vec::new(),
         };
-        list_dir(&table, &snap, 1, offset, &mut sink).expect("listing succeeds");
+        list_dir(
+            &table,
+            &snap,
+            &mut FolderListing::default(),
+            1,
+            offset,
+            &mut sink,
+        )
+        .expect("listing succeeds");
         if sink.entries.is_empty() {
             terminated = true;
             break;
@@ -308,14 +348,18 @@ fn dot_and_dotdot_cost_no_lookup_credit_across_repeated_listings() {
     )
     .expect("snapshot indexes");
 
-    let mut table = InodeTable::new(root_tree.root, 1, 1);
+    let mut table = InodeTable::new(VersionId::FIRST.folder(root_tree.root), 1, 1);
     let (parent_ino, _) = table
-        .lookup(vec![b"parent".to_vec()], root_tree.root, NodeKind::Dir)
+        .lookup(
+            vec![b"parent".to_vec()],
+            VersionId::FIRST.folder(root_tree.root),
+            NodeKind::Dir,
+        )
         .expect("seed exactly one credit on parent");
     let (child_ino, _) = table
         .lookup(
             vec![b"parent".to_vec(), b"child".to_vec()],
-            parent.root,
+            VersionId::FIRST.folder(parent.root),
             NodeKind::Dir,
         )
         .expect("seed exactly one credit on child");
@@ -328,7 +372,15 @@ fn dot_and_dotdot_cost_no_lookup_credit_across_repeated_listings() {
             cap: 10,
             entries: Vec::new(),
         };
-        list_dir_plus(&mut table, &snap, child_ino, 0, &mut sink).expect("listing succeeds");
+        list_dir_plus(
+            &mut table,
+            &snap,
+            &mut FolderListing::default(),
+            child_ino,
+            0,
+            &mut sink,
+        )
+        .expect("listing succeeds");
     }
 
     table.forget(child_ino, 1);
@@ -350,13 +402,21 @@ fn a_full_sink_leaves_no_credit_for_the_rejected_entry() {
     // first), so the walk accepts the two dots and TWO real entries,
     // then FULLs on the third.
     let (snap, root) = three_entry_fixture();
-    let mut table = InodeTable::new(root, 1, 1);
+    let mut table = InodeTable::new(VersionId::FIRST.folder(root), 1, 1);
     let mut sink = CapPlusSink {
         cap: 4, // "." + ".." + two real entries
         entries: Vec::new(),
     };
 
-    list_dir_plus(&mut table, &snap, 1, 0, &mut sink).expect("listing succeeds");
+    list_dir_plus(
+        &mut table,
+        &snap,
+        &mut FolderListing::default(),
+        1,
+        0,
+        &mut sink,
+    )
+    .expect("listing succeeds");
     assert_eq!(sink.entries.len(), 4);
     let accepted_names = sink
         .entries
@@ -393,7 +453,15 @@ fn a_full_sink_leaves_no_credit_for_the_rejected_entry() {
             cap: 4,
             entries: Vec::new(),
         };
-        list_dir_plus(&mut table, &snap, 1, 0, &mut sink).expect("listing succeeds");
+        list_dir_plus(
+            &mut table,
+            &snap,
+            &mut FolderListing::default(),
+            1,
+            0,
+            &mut sink,
+        )
+        .expect("listing succeeds");
     }
     assert_eq!(
         table.peek(&vec![b"charlie".to_vec()]),
@@ -412,7 +480,7 @@ fn readdirplus_cookie_round_trip_across_a_filling_sink() {
     let names = (0_u32..9).map(|n| format!("e{n:02}")).collect::<Vec<_>>();
     let entries = names.iter().map(|n| file(n.as_bytes())).collect::<Vec<_>>();
     let (snap, root) = snapshot(&entries);
-    let mut table = InodeTable::new(root, 1, 1);
+    let mut table = InodeTable::new(VersionId::FIRST.folder(root), 1, 1);
 
     let mut collected: Vec<Vec<u8>> = Vec::new();
     let mut offset = 0_u64;
@@ -425,7 +493,15 @@ fn readdirplus_cookie_round_trip_across_a_filling_sink() {
             cap: 4,
             entries: Vec::new(),
         };
-        list_dir_plus(&mut table, &snap, 1, offset, &mut sink).expect("listing succeeds");
+        list_dir_plus(
+            &mut table,
+            &snap,
+            &mut FolderListing::default(),
+            1,
+            offset,
+            &mut sink,
+        )
+        .expect("listing succeeds");
         if sink.entries.is_empty() {
             terminated = true;
             break;
@@ -541,12 +617,20 @@ fn plain_readdir_reports_the_true_file_type_per_entry_not_a_constant() {
     // `list_dir`'s sink calls: the extracted helper got the test, the
     // call site kept the risk.
     let (snap, root) = root_with_a_real_subdirectory_and_a_file();
-    let table = InodeTable::new(root, 1, 1);
+    let table = InodeTable::new(VersionId::FIRST.folder(root), 1, 1);
     let mut sink = CapPlainSink {
         cap: 10,
         entries: Vec::new(),
     };
-    list_dir(&table, &snap, 1, 0, &mut sink).expect("listing succeeds");
+    list_dir(
+        &table,
+        &snap,
+        &mut FolderListing::default(),
+        1,
+        0,
+        &mut sink,
+    )
+    .expect("listing succeeds");
 
     let dir_record = sink
         .entries
@@ -590,16 +674,28 @@ fn plain_readdir_of_a_non_root_directory_maps_dot_and_dotdot_to_their_own_inos_n
     )
     .expect("snapshot indexes");
 
-    let mut table = InodeTable::new(root_tree.root, 1, 1);
+    let mut table = InodeTable::new(VersionId::FIRST.folder(root_tree.root), 1, 1);
     let (top_ino, _) = table
-        .lookup(vec![b"top".to_vec()], root_tree.root, NodeKind::Dir)
+        .lookup(
+            vec![b"top".to_vec()],
+            VersionId::FIRST.folder(root_tree.root),
+            NodeKind::Dir,
+        )
         .expect("top resolves");
 
     let mut sink = CapPlainSink {
         cap: 10,
         entries: Vec::new(),
     };
-    list_dir(&table, &snap, top_ino, 0, &mut sink).expect("listing succeeds");
+    list_dir(
+        &table,
+        &snap,
+        &mut FolderListing::default(),
+        top_ino,
+        0,
+        &mut sink,
+    )
+    .expect("listing succeeds");
 
     let dot = sink
         .entries
@@ -660,28 +756,46 @@ fn qa_readdirplus_of_a_subdirectory_records_descendable_rows() {
     )
     .expect("snapshot indexes");
 
-    let mut table = InodeTable::new(root_tree.root, 1, 1);
+    let mut table = InodeTable::new(VersionId::FIRST.folder(root_tree.root), 1, 1);
     let (top_ino, _) = table
-        .lookup(vec![b"top".to_vec()], root_tree.root, NodeKind::Dir)
+        .lookup(
+            vec![b"top".to_vec()],
+            VersionId::FIRST.folder(root_tree.root),
+            NodeKind::Dir,
+        )
         .expect("top resolves");
 
     let mut sink = CapPlusSink {
         cap: 10,
         entries: Vec::new(),
     };
-    list_dir_plus(&mut table, &snap, top_ino, 0, &mut sink).expect("listing succeeds");
+    list_dir_plus(
+        &mut table,
+        &snap,
+        &mut FolderListing::default(),
+        top_ino,
+        0,
+        &mut sink,
+    )
+    .expect("listing succeeds");
 
     let sub_ino = table
         .peek(&vec![b"top".to_vec(), b"sub".to_vec()])
         .expect("readdirplus allocated a row for top/sub");
     assert_eq!(
         dir_and_parent(&table, &snap, sub_ino),
-        Ok((deep.root, top.root)),
+        Ok((
+            VersionId::FIRST.folder(deep.root),
+            VersionId::FIRST.folder(top.root)
+        )),
         "a row allocated by readdirplus must record the LISTED directory's node"
     );
     assert_ne!(
         dir_and_parent(&table, &snap, sub_ino),
-        Ok((decoy.root, root_tree.root)),
+        Ok((
+            VersionId::FIRST.folder(decoy.root),
+            VersionId::FIRST.folder(root_tree.root)
+        )),
         "it must not descend into the ROOT's unrelated 'sub'"
     );
 }
@@ -693,12 +807,20 @@ fn readdirplus_reports_the_true_attr_kind_per_entry_not_a_constant() {
     // directories included, would then present as a 0-byte regular
     // file. Same lesson as A29, at the OTHER call site.
     let (snap, root) = root_with_a_real_subdirectory_and_a_file();
-    let mut table = InodeTable::new(root, 1, 1);
+    let mut table = InodeTable::new(VersionId::FIRST.folder(root), 1, 1);
     let mut sink = CapPlusSink {
         cap: 10,
         entries: Vec::new(),
     };
-    list_dir_plus(&mut table, &snap, 1, 0, &mut sink).expect("listing succeeds");
+    list_dir_plus(
+        &mut table,
+        &snap,
+        &mut FolderListing::default(),
+        1,
+        0,
+        &mut sink,
+    )
+    .expect("listing succeeds");
 
     let dir_record = sink
         .entries
@@ -731,12 +853,20 @@ fn readdirplus_reports_the_tables_true_generation_not_a_constant_zero() {
     // inode. Use a generation that is neither 0 nor the default 1, so
     // the mutation cannot coincide with it by accident.
     let (snap, root) = three_entry_fixture();
-    let mut table = InodeTable::new(root, 7, 1);
+    let mut table = InodeTable::new(VersionId::FIRST.folder(root), 7, 1);
     let mut sink = CapPlusSink {
         cap: 10,
         entries: Vec::new(),
     };
-    list_dir_plus(&mut table, &snap, 1, 0, &mut sink).expect("listing succeeds");
+    list_dir_plus(
+        &mut table,
+        &snap,
+        &mut FolderListing::default(),
+        1,
+        0,
+        &mut sink,
+    )
+    .expect("listing succeeds");
 
     let alpha = sink
         .entries
@@ -776,14 +906,18 @@ fn readdirplus_dot_and_dotdot_report_their_own_true_inos_and_true_names() {
     )
     .expect("snapshot indexes");
 
-    let mut table = InodeTable::new(root_tree.root, 1, 1);
+    let mut table = InodeTable::new(VersionId::FIRST.folder(root_tree.root), 1, 1);
     let (parent_ino, _) = table
-        .lookup(vec![b"parent".to_vec()], root_tree.root, NodeKind::Dir)
+        .lookup(
+            vec![b"parent".to_vec()],
+            VersionId::FIRST.folder(root_tree.root),
+            NodeKind::Dir,
+        )
         .expect("seed parent's row");
     let (child_ino, _) = table
         .lookup(
             vec![b"parent".to_vec(), b"child".to_vec()],
-            parent.root,
+            VersionId::FIRST.folder(parent.root),
             NodeKind::Dir,
         )
         .expect("seed child's row");
@@ -792,7 +926,15 @@ fn readdirplus_dot_and_dotdot_report_their_own_true_inos_and_true_names() {
         cap: 10,
         entries: Vec::new(),
     };
-    list_dir_plus(&mut table, &snap, child_ino, 0, &mut sink).expect("listing succeeds");
+    list_dir_plus(
+        &mut table,
+        &snap,
+        &mut FolderListing::default(),
+        child_ino,
+        0,
+        &mut sink,
+    )
+    .expect("listing succeeds");
 
     // `.` and `..` are always emitted FIRST, in that order
     // (`Snapshot::readdir`) -- indexed by POSITION rather than found by
@@ -861,12 +1003,16 @@ fn qa_readdirplus_propagates_a_mid_walk_failure_instead_of_swallowing_it() {
               tree_a.root, so it is absent from the `dirs` index by construction",
     );
 
-    let mut table = InodeTable::new(tree_a.root, 1, 1);
+    let mut table = InodeTable::new(VersionId::FIRST.folder(tree_a.root), 1, 1);
     // Fabricate an inconsistent row: path "target", but its recorded
     // PARENT node is `tree_b.root` rather than `tree_a.root`.
     // `InodeTable::lookup` does not validate the `dir` it is given.
     let (bogus_ino, _) = table
-        .lookup(vec![b"target".to_vec()], tree_b.root, NodeKind::Dir)
+        .lookup(
+            vec![b"target".to_vec()],
+            VersionId::FIRST.folder(tree_b.root),
+            NodeKind::Dir,
+        )
         .expect("lookup does not validate its dir argument");
 
     // `dir_and_parent` still resolves cleanly: `tree_b.root` decodes
@@ -874,14 +1020,24 @@ fn qa_readdirplus_propagates_a_mid_walk_failure_instead_of_swallowing_it() {
     // which IS reachable/indexed.
     assert_eq!(
         dir_and_parent(&table, &snap, bogus_ino),
-        Ok((target.root, tree_b.root))
+        Ok((
+            VersionId::FIRST.folder(target.root),
+            VersionId::FIRST.folder(tree_b.root)
+        ))
     );
 
     let mut sink = CapPlusSink {
         cap: 10,
         entries: Vec::new(),
     };
-    let result = list_dir_plus(&mut table, &snap, bogus_ino, 0, &mut sink);
+    let result = list_dir_plus(
+        &mut table,
+        &snap,
+        &mut FolderListing::default(),
+        bogus_ino,
+        0,
+        &mut sink,
+    );
 
     assert_eq!(
         sink.entries.len(),
@@ -939,7 +1095,7 @@ fn long_name_fixture() -> (Snapshot, GrainId, Vec<u8>) {
 #[test]
 fn qa_plain_readdir_stops_at_a_rejected_entry_rather_than_skipping_it() {
     let (snap, root, long) = long_name_fixture();
-    let table = InodeTable::new(root, 1, 1);
+    let table = InodeTable::new(VersionId::FIRST.folder(root), 1, 1);
     // "." 25 + ".." 26 + "aaa" 27 = 78 used; the 200-byte name costs
     // 224 and cannot fit in 110, but "z" costs 25 and still would.
     let mut sink = ByteBudgetPlainSink {
@@ -947,7 +1103,15 @@ fn qa_plain_readdir_stops_at_a_rejected_entry_rather_than_skipping_it() {
         used: 0,
         entries: Vec::new(),
     };
-    list_dir(&table, &snap, 1, 0, &mut sink).expect("listing succeeds");
+    list_dir(
+        &table,
+        &snap,
+        &mut FolderListing::default(),
+        1,
+        0,
+        &mut sink,
+    )
+    .expect("listing succeeds");
     let names = sink
         .entries
         .iter()
@@ -967,7 +1131,7 @@ fn qa_plain_readdir_stops_at_a_rejected_entry_rather_than_skipping_it() {
 #[test]
 fn qa_plain_readdir_resume_loses_no_entry_to_a_size_rejection() {
     let (snap, root, long) = long_name_fixture();
-    let table = InodeTable::new(root, 1, 1);
+    let table = InodeTable::new(VersionId::FIRST.folder(root), 1, 1);
     let mut collected: Vec<Vec<u8>> = Vec::new();
     let mut offset = 0_u64;
     for _ in 0..10 {
@@ -976,7 +1140,15 @@ fn qa_plain_readdir_resume_loses_no_entry_to_a_size_rejection() {
             used: 0,
             entries: Vec::new(),
         };
-        list_dir(&table, &snap, 1, offset, &mut sink).expect("listing succeeds");
+        list_dir(
+            &table,
+            &snap,
+            &mut FolderListing::default(),
+            1,
+            offset,
+            &mut sink,
+        )
+        .expect("listing succeeds");
         if sink.entries.is_empty() {
             break;
         }
@@ -1047,13 +1219,21 @@ fn qa_readdirplus_stops_at_a_rejected_entry_rather_than_skipping_it() {
     // remaining 238 of a 700 budget, but "z" costs 153 and still would
     // if the walk skipped past the rejection instead of stopping.
     let (snap, root, long) = long_name_fixture();
-    let mut table = InodeTable::new(root, 1, 1);
+    let mut table = InodeTable::new(VersionId::FIRST.folder(root), 1, 1);
     let mut sink = ByteBudgetPlusSink {
         budget: 700,
         used: 0,
         entries: Vec::new(),
     };
-    list_dir_plus(&mut table, &snap, 1, 0, &mut sink).expect("listing succeeds");
+    list_dir_plus(
+        &mut table,
+        &snap,
+        &mut FolderListing::default(),
+        1,
+        0,
+        &mut sink,
+    )
+    .expect("listing succeeds");
     let names = sink
         .entries
         .iter()
@@ -1083,7 +1263,7 @@ fn qa_readdirplus_stops_at_a_rejected_entry_rather_than_skipping_it() {
 #[test]
 fn qa_readdirplus_resume_loses_no_entry_to_a_size_rejection() {
     let (snap, root, long) = long_name_fixture();
-    let mut table = InodeTable::new(root, 1, 1);
+    let mut table = InodeTable::new(VersionId::FIRST.folder(root), 1, 1);
     let mut collected: Vec<Vec<u8>> = Vec::new();
     let mut offset = 0_u64;
     for _ in 0..10 {
@@ -1092,7 +1272,15 @@ fn qa_readdirplus_resume_loses_no_entry_to_a_size_rejection() {
             used: 0,
             entries: Vec::new(),
         };
-        list_dir_plus(&mut table, &snap, 1, offset, &mut sink).expect("listing succeeds");
+        list_dir_plus(
+            &mut table,
+            &snap,
+            &mut FolderListing::default(),
+            1,
+            offset,
+            &mut sink,
+        )
+        .expect("listing succeeds");
         if sink.entries.is_empty() {
             break;
         }

@@ -12,9 +12,13 @@
 
 use granary_core::hash::GrainId;
 
-use crate::NodeKind;
+use crate::{FolderRef, NodeKind, VersionId};
 
 use super::{DETACH_VISITS, InodeTable, subtree_bounds};
+
+fn folder(bytes: &[u8]) -> FolderRef {
+    VersionId::FIRST.folder(GrainId::of(bytes))
+}
 
 fn path(parts: &[&[u8]]) -> Vec<Vec<u8>> {
     parts.iter().map(|part| part.to_vec()).collect()
@@ -37,8 +41,8 @@ fn path(parts: &[&[u8]]) -> Vec<Vec<u8>> {
 /// construct.
 #[test]
 fn the_root_number_is_the_argument_and_not_a_constant() {
-    let root = GrainId::of(b"root");
-    let file = GrainId::of(b"file");
+    let root = folder(b"root");
+    let file = folder(b"file");
     let mut table = InodeTable::new(root, 7, 2);
 
     assert_eq!(table.root_ino(), 2, "the accessor reports what was given");
@@ -74,9 +78,9 @@ fn the_root_number_is_the_argument_and_not_a_constant() {
 
 #[test]
 fn identity_is_per_path_for_shared_directories_and_identical_files() {
-    let root = GrainId::of(b"root");
-    let shared_directory = GrainId::of(b"shared directory bytes");
-    let identical_file = GrainId::of(b"identical file bytes");
+    let root = folder(b"root");
+    let shared_directory = folder(b"shared directory bytes");
+    let identical_file = folder(b"identical file bytes");
     let mut table = InodeTable::new(root, 7, 1);
 
     let (left_dir, _) = table
@@ -98,8 +102,8 @@ fn identity_is_per_path_for_shared_directories_and_identical_files() {
 
 #[test]
 fn same_path_is_stable_while_referenced() {
-    let root = GrainId::of(b"root");
-    let file = GrainId::of(b"file");
+    let root = folder(b"root");
+    let file = folder(b"file");
     let mut table = InodeTable::new(root, 11, 1);
     let key = path(&[b"stable"]);
 
@@ -115,8 +119,8 @@ fn same_path_is_stable_while_referenced() {
 
 #[test]
 fn lookup_after_forget_to_zero_gets_a_fresh_inode() {
-    let root = GrainId::of(b"root");
-    let file = GrainId::of(b"file");
+    let root = folder(b"root");
+    let file = folder(b"file");
     let mut table = InodeTable::new(root, 13, 1);
     let key = path(&[b"fresh"]);
     let (first_ino, first_generation) = table
@@ -134,8 +138,8 @@ fn lookup_after_forget_to_zero_gets_a_fresh_inode() {
 
 #[test]
 fn open_handle_defers_reclamation_until_release() {
-    let root = GrainId::of(b"root");
-    let file = GrainId::of(b"file");
+    let root = folder(b"root");
+    let file = folder(b"file");
     let mut table = InodeTable::new(root, 17, 1);
     let key = path(&[b"held"]);
     let (ino, _) = table
@@ -157,8 +161,8 @@ fn open_handle_defers_reclamation_until_release() {
 
 #[test]
 fn unknown_and_excess_forget_are_safe_and_excess_reclaims() {
-    let root = GrainId::of(b"root");
-    let file = GrainId::of(b"file");
+    let root = folder(b"root");
+    let file = folder(b"file");
     let mut table = InodeTable::new(root, 19, 1);
     let key = path(&[b"over-forgotten"]);
     let (ino, _) = table
@@ -175,8 +179,8 @@ fn unknown_and_excess_forget_are_safe_and_excess_reclaims() {
 #[test]
 fn batch_forget_matches_sequential_forget() {
     fn populated() -> (InodeTable, [(u64, u64); 5]) {
-        let root = GrainId::of(b"root");
-        let file = GrainId::of(b"file");
+        let root = folder(b"root");
+        let file = folder(b"file");
         let mut table = InodeTable::new(root, 23, 1);
         let (twice, _) = table
             .lookup(path(&[b"twice"]), file, NodeKind::File)
@@ -222,7 +226,7 @@ fn batch_forget_matches_sequential_forget() {
 
 #[test]
 fn working_set_is_bounded_but_open_handles_keep_entries_resident() {
-    fn assert_only_root(table: &InodeTable, root: GrainId) {
+    fn assert_only_root(table: &InodeTable, root: FolderRef) {
         let root_ino = 1_u64;
         assert_eq!(table.by_ino.len(), 1, "only the root inode survives");
         assert_eq!(table.by_path.len(), 1, "only the root path survives");
@@ -233,8 +237,8 @@ fn working_set_is_bounded_but_open_handles_keep_entries_resident() {
         assert_eq!(table.by_path.get(&Vec::new()), Some(&root_ino));
     }
 
-    let root = GrainId::of(b"root");
-    let file = GrainId::of(b"file");
+    let root = folder(b"root");
+    let file = folder(b"file");
     let mut reclaimed = InodeTable::new(root, 29, 1);
     let mut reclaimed_inos = Vec::new();
     for number in 0..10_000_u32 {
@@ -270,8 +274,8 @@ fn working_set_is_bounded_but_open_handles_keep_entries_resident() {
 
 #[test]
 fn inode_number_exhaustion_is_a_hard_error_without_wrap() {
-    let root = GrainId::of(b"root");
-    let file = GrainId::of(b"file");
+    let root = folder(b"root");
+    let file = folder(b"file");
     let mut table = InodeTable::new(root, 31, 1);
     table.next = u64::MAX - 1;
 
@@ -288,8 +292,8 @@ fn inode_number_exhaustion_is_a_hard_error_without_wrap() {
 
 #[test]
 fn lookup_count_overflow_is_reported_without_making_an_inode_unforgettable() {
-    let root = GrainId::of(b"root");
-    let file = GrainId::of(b"file");
+    let root = folder(b"root");
+    let file = folder(b"file");
     let mut table = InodeTable::new(root, 37, 1);
     let key = path(&[b"overflow"]);
     let (ino, _) = table
@@ -311,8 +315,8 @@ fn lookup_count_overflow_is_reported_without_making_an_inode_unforgettable() {
 
 #[test]
 fn handle_count_checks_open_overflow_and_release_underflow_is_safe() {
-    let root = GrainId::of(b"root");
-    let file = GrainId::of(b"file");
+    let root = folder(b"root");
+    let file = folder(b"file");
     let mut table = InodeTable::new(root, 41, 1);
     let key = path(&[b"handles"]);
     let (ino, _) = table
@@ -343,7 +347,7 @@ fn handle_count_checks_open_overflow_and_release_underflow_is_safe() {
 
 #[test]
 fn the_root_is_never_reclaimed_and_its_count_is_never_decremented() {
-    let root = GrainId::of(b"root");
+    let root = folder(b"root");
     let mut table = InodeTable::new(root, 43, 1);
     let root_ino = 1_u64;
 
@@ -382,8 +386,8 @@ fn the_root_is_never_reclaimed_and_its_count_is_never_decremented() {
 
 #[test]
 fn resolve_returns_the_recorded_path_dir_and_kind_and_refuses_the_unknown() {
-    let root = GrainId::of(b"root");
-    let parent = GrainId::of(b"parent directory");
+    let root = folder(b"root");
+    let parent = folder(b"parent directory");
     let mut table = InodeTable::new(root, 47, 1);
     let key = path(&[b"a", b"b"]);
     let (ino, _) = table
@@ -414,8 +418,8 @@ fn resolve_returns_the_recorded_path_dir_and_kind_and_refuses_the_unknown() {
 
 #[test]
 fn a_partial_forget_leaves_a_still_referenced_inode_resident() {
-    let root = GrainId::of(b"root");
-    let file = GrainId::of(b"file");
+    let root = folder(b"root");
+    let file = folder(b"file");
     let mut table = InodeTable::new(root, 53, 1);
     let key = path(&[b"three-references"]);
     let (ino, _) = table
@@ -451,8 +455,8 @@ fn a_partial_forget_leaves_a_still_referenced_inode_resident() {
 
 #[test]
 fn batch_forget_applies_each_notification_exactly_once() {
-    let root = GrainId::of(b"root");
-    let file = GrainId::of(b"file");
+    let root = folder(b"root");
+    let file = folder(b"file");
     let mut table = InodeTable::new(root, 71, 1);
     let key = path(&[b"counted"]);
     let (ino, _) = table
@@ -475,8 +479,8 @@ fn batch_forget_applies_each_notification_exactly_once() {
 
 #[test]
 fn releasing_one_of_two_handles_keeps_the_inode_resident() {
-    let root = GrainId::of(b"root");
-    let file = GrainId::of(b"file");
+    let root = folder(b"root");
+    let file = folder(b"file");
     let mut table = InodeTable::new(root, 59, 1);
     let key = path(&[b"two-handles"]);
     let (ino, _) = table
@@ -504,8 +508,8 @@ fn releasing_one_of_two_handles_keeps_the_inode_resident() {
 
 #[test]
 fn a_relookup_while_a_handle_is_open_returns_the_same_inode() {
-    let root = GrainId::of(b"root");
-    let file = GrainId::of(b"file");
+    let root = folder(b"root");
+    let file = folder(b"file");
     let mut table = InodeTable::new(root, 61, 1);
     let key = path(&[b"held-then-relooked"]);
     let (first, _) = table
@@ -533,8 +537,8 @@ fn a_relookup_while_a_handle_is_open_returns_the_same_inode() {
 
 #[test]
 fn structurally_distinct_paths_never_share_an_inode() {
-    let root = GrainId::of(b"root");
-    let file = GrainId::of(b"file");
+    let root = folder(b"root");
+    let file = folder(b"file");
     let mut table = InodeTable::new(root, 67, 1);
 
     // A flattened key — joined with a separator, or concatenated — would
@@ -571,8 +575,8 @@ fn structurally_distinct_paths_never_share_an_inode() {
 
 #[test]
 fn peek_reads_an_allocated_ino_without_crediting_or_allocating() {
-    let root = GrainId::of(b"root");
-    let file = GrainId::of(b"file");
+    let root = folder(b"root");
+    let file = folder(b"file");
     let mut table = InodeTable::new(root, 91, 1);
     let key = path(&[b"peeked"]);
 
@@ -602,8 +606,8 @@ fn peek_reads_an_allocated_ino_without_crediting_or_allocating() {
 
 #[test]
 fn generation_is_the_constant_new_was_given() {
-    let root = GrainId::of(b"root");
-    let file = GrainId::of(b"file");
+    let root = folder(b"root");
+    let file = folder(b"file");
     let mut table = InodeTable::new(root, 12345, 1);
     assert_eq!(table.generation(), 12345);
 
@@ -619,7 +623,7 @@ fn generation_is_the_constant_new_was_given() {
 
 #[test]
 fn open_of_an_unknown_inode_is_refused_and_changes_nothing() {
-    let root = GrainId::of(b"root");
+    let root = folder(b"root");
     let mut table = InodeTable::new(root, 73, 1);
 
     assert_eq!(
@@ -633,7 +637,7 @@ fn open_of_an_unknown_inode_is_refused_and_changes_nothing() {
 
 #[test]
 fn moved_subtree_preserves_identity_and_displaced_target_holds() {
-    let root = GrainId::of(b"root");
+    let root = folder(b"root");
     let mut table = InodeTable::new(root, 7, 1);
     let source = path(&[b"src"]);
     let descendant = path(&[b"src", b"child"]);
@@ -665,7 +669,7 @@ fn moved_subtree_preserves_identity_and_displaced_target_holds() {
 // Selecting resident inodes by recorded path would return `earlier` again.
 #[test]
 fn detach_path_returns_only_the_associations_it_removed() {
-    let root = GrainId::of(b"root");
+    let root = folder(b"root");
     let mut table = InodeTable::new(root, 3, 1);
     let (dir, _) = table.lookup(path(&[b"a"]), root, NodeKind::Dir).unwrap();
     let (earlier, _) = table
@@ -731,7 +735,7 @@ fn path_key_orders_a_subtree_contiguously() {
 // Count candidate rows during removal, with the returned associations as a control.
 #[test]
 fn detach_path_visits_only_the_removed_subtree() {
-    let root = GrainId::of(b"root");
+    let root = folder(b"root");
     let mut table = InodeTable::new(root, 3, 1);
     for index in 0u32..4096 {
         table
@@ -758,7 +762,7 @@ fn detach_path_visits_only_the_removed_subtree() {
 
 #[test]
 fn detached_name_recreation_never_reuses_or_erases_a_live_inode() {
-    let root = GrainId::of(b"root");
+    let root = folder(b"root");
     let name = path(&[b"file"]);
     let mut table = InodeTable::new(root, 3, 1);
     let (old, _) = table.lookup(name.clone(), root, NodeKind::File).unwrap();
@@ -773,7 +777,7 @@ fn detached_name_recreation_never_reuses_or_erases_a_live_inode() {
 
 #[test]
 fn allocation_preflight_refuses_exhaustion_without_consuming_identity() {
-    let root = GrainId::of(b"root");
+    let root = folder(b"root");
     let name = path(&[b"file"]);
     let mut table = InodeTable::new(root, 3, 1);
     table.next = u64::MAX;
@@ -794,16 +798,16 @@ fn allocation_preflight_refuses_exhaustion_without_consuming_identity() {
 
 #[test]
 fn detached_attachment_checks_owner_after_recreate_and_move() {
-    let mut table = InodeTable::new(GrainId::of(b"root"), 17, 1);
+    let mut table = InodeTable::new(folder(b"root"), 17, 1);
     let path = vec![b"name".to_vec()];
     let moved = vec![b"moved".to_vec()];
     let (old, _) = table
-        .lookup(path.clone(), GrainId::of(b"dir"), NodeKind::File)
+        .lookup(path.clone(), folder(b"dir"), NodeKind::File)
         .unwrap();
     table.open(old).unwrap();
     table.detach_path(&path);
     let (replacement, _) = table
-        .lookup(path.clone(), GrainId::of(b"dir"), NodeKind::File)
+        .lookup(path.clone(), folder(b"dir"), NodeKind::File)
         .unwrap();
     assert_eq!(
         (table.attached(old), table.attached(replacement)),
@@ -821,9 +825,9 @@ fn detached_attachment_checks_owner_after_recreate_and_move() {
 
 #[test]
 fn open_preflight_refuses_unknown_and_exhausted_inode_holds_without_mutation() {
-    let mut table = InodeTable::new(GrainId::of(b"root"), 17, 1);
+    let mut table = InodeTable::new(folder(b"root"), 17, 1);
     let (ino, _) = table
-        .lookup(vec![b"file".to_vec()], GrainId::of(b"dir"), NodeKind::File)
+        .lookup(vec![b"file".to_vec()], folder(b"dir"), NodeKind::File)
         .unwrap();
     assert_eq!(table.preflight_open(ino), Ok(()));
     table.by_ino.get_mut(&ino).unwrap().handles = u32::MAX;

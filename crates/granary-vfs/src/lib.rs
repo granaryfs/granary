@@ -46,17 +46,19 @@ mod listing;
 mod read;
 mod snapshot;
 mod source;
+mod version;
 
 pub use attr::{Attr, NodeKind, permission_mode};
 pub use handle::{HandleKind, HandleTable};
 pub use inode::{InodeTable, PathKey, subtree_bounds};
-pub use listing::dir_and_parent;
-pub use read::{GrainSlice, READ_MAX_BYTES, READ_MAX_GRAINS};
+pub use listing::{FolderListing, dir_and_parent};
+pub use read::{GrainSlice, READ_MAX_BYTES, READ_MAX_GRAINS, read_at};
 pub use snapshot::{
     AttrPolicy, Entry, ReaddirEntry, ReaderError, ReservedEntryKind, ServeLimits, Snapshot,
     SnapshotError,
 };
 pub use source::{GrainFetch, GrainUnavailable};
+pub use version::{FolderRef, Version, VersionId};
 
 /// A COMPILE-TIME assertion that the twenty names listed in its own
 /// `use crate::{…}` — which lives in `root_surface_probe.rs` — resolve.

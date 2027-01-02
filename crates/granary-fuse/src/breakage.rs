@@ -25,8 +25,9 @@
 use granary_core::hash::GrainId;
 use granary_core::manifest::EntryKind;
 
+use crate::listing::folders_to_list;
 use crate::{DirPlusSink, SinkOutcome, list_dir_plus};
-use granary_vfs::{Attr, Entry, InodeTable, NodeKind, ReaderError, Snapshot, dir_and_parent};
+use granary_vfs::{Attr, Entry, FolderListing, InodeTable, NodeKind, ReaderError, Version};
 
 /// One of the seven should-fail variants a `conformance-breakage` build
 /// can arm behind `gran mount --breakage <name>` — each variant below names
@@ -134,7 +135,7 @@ pub fn bend_attr(breakage: Breakage, attr: &mut Attr) {
 /// already known to be `Symlink`-kind, but the function does not trust
 /// that from its own signature alone.
 #[must_use]
-pub fn follow_sibling(snapshot: &Snapshot, dir: &GrainId, entry: Entry) -> Entry {
+pub fn follow_sibling(version: &dyn Version, dir: &GrainId, entry: Entry) -> Entry {
     let EntryKind::Symlink { target } = &entry.kind else {
         return entry;
     };
@@ -142,7 +143,7 @@ pub fn follow_sibling(snapshot: &Snapshot, dir: &GrainId, entry: Entry) -> Entry
     if target_bytes.contains(&b'/') {
         return entry;
     }
-    match snapshot.lookup(dir, target_bytes) {
+    match version.lookup(dir, target_bytes) {
         Ok(referent) if matches!(referent.kind, EntryKind::File { .. }) => referent,
         _ => entry,
     }
@@ -169,7 +170,7 @@ pub fn follow_sibling(snapshot: &Snapshot, dir: &GrainId, entry: Entry) -> Entry
 struct BreakageDirPlusSink<'a, S> {
     inner: &'a mut S,
     breakage: Breakage,
-    snapshot: &'a Snapshot,
+    version: &'a dyn Version,
     dir: GrainId,
     /// Credits `list_dir_plus` already took via
     /// `table.lookup` for an entry THIS wrapper's own transform then
@@ -198,11 +199,11 @@ impl<S: DirPlusSink> DirPlusSink for BreakageDirPlusSink<'_, S> {
         if !is_dot
             && self.breakage == Breakage::FollowSymlink
             && attr.kind == NodeKind::Symlink
-            && let Ok(entry) = self.snapshot.lookup(&self.dir, name)
+            && let Ok(entry) = self.version.lookup(&self.dir, name)
         {
-            let substituted = follow_sibling(self.snapshot, &self.dir, entry);
+            let substituted = follow_sibling(self.version, &self.dir, entry);
             if let Ok(new_attr) = self
-                .snapshot
+                .version
                 .attr_for(&substituted, attr.ino, attr.generation)
             {
                 attr = new_attr;
@@ -292,21 +293,22 @@ impl<S: DirPlusSink> DirPlusSink for BreakageDirPlusSink<'_, S> {
 pub fn list_dir_plus_with_breakage<S: DirPlusSink>(
     breakage: Breakage,
     table: &mut InodeTable,
-    snapshot: &Snapshot,
+    version: &dyn Version,
+    listing: &mut FolderListing,
     dir_ino: u64,
     offset: u64,
     sink: &mut S,
 ) -> Result<(), ReaderError> {
-    let (dir, _parent) = dir_and_parent(table, snapshot, dir_ino)?;
+    let (dir, _parent) = folders_to_list(table, version, listing, dir_ino, offset)?;
     let mut wrapped = BreakageDirPlusSink {
         inner: sink,
         breakage,
-        snapshot,
-        dir,
+        version,
+        dir: dir.folder,
         withheld: Vec::new(),
         omitted: false,
     };
-    let result = list_dir_plus(table, snapshot, dir_ino, offset, &mut wrapped);
+    let result = list_dir_plus(table, version, listing, dir_ino, offset, &mut wrapped);
     let withheld = std::mem::take(&mut wrapped.withheld);
     for ino in withheld {
         table.forget(ino, 1);

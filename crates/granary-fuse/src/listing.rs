@@ -17,7 +17,8 @@
 use granary_core::manifest::{EntryKind, Name};
 
 use granary_vfs::{
-    Attr, Entry, InodeTable, NodeKind, PathKey, ReaderError, Snapshot, dir_and_parent,
+    Attr, Entry, FolderListing, FolderRef, InodeTable, NodeKind, PathKey, ReaderError, Version,
+    dir_and_parent,
 };
 
 const DOT: &[u8] = b".";
@@ -49,7 +50,7 @@ pub fn check_name_length(name: &[u8]) -> Result<(), fuser::Errno> {
 }
 
 /// Maps a manifest entry's kind to the FUSE directory-entry type. Total
-/// over all five `EntryKind` variants — unlike [`Snapshot::attr_for`],
+/// over all five `EntryKind` variants — unlike [`Version::attr_for`],
 /// which refuses two of them. `Snapshot::new` now refuses to index any
 /// manifest carrying a FIFO or socket entry at all — a decode-time refusal,
 /// `SnapshotError::ReservedEntry` — so this function's Fifo/Socket arms are
@@ -146,6 +147,21 @@ pub trait DirPlusSink {
     }
 }
 
+/// The directory and its parent that a listing reads from `offset` on: those of
+/// its first entry, or the present ones when it begins.
+pub(crate) fn folders_to_list(
+    table: &InodeTable,
+    version: &dyn Version,
+    listing: &FolderListing,
+    dir_ino: u64,
+    offset: u64,
+) -> Result<(FolderRef, FolderRef), ReaderError> {
+    match listing.folders(offset) {
+        Some(folders) => Ok(folders),
+        None => dir_and_parent(table, version, dir_ino),
+    }
+}
+
 /// Fills `sink` for plain `readdir`, starting at `offset`.
 ///
 /// Takes NO lookup credits at all — plain `READDIR` creates no kernel
@@ -163,24 +179,28 @@ pub trait DirPlusSink {
 /// unconditionally); it remains implemented because the kernel falls back
 /// to it if a READDIRPLUS is ever answered `ENOSYS`.
 ///
+/// `version` is the one that `dir_ino` belongs to, and `listing` is how far
+/// its open handle was listed.
+///
 /// # Errors
 ///
 /// Returns [`ReaderError`] if `dir_ino` does not resolve to a directory,
 /// or if the underlying snapshot walk disagrees with itself.
 pub fn list_dir<S: DirSink>(
     table: &InodeTable,
-    snapshot: &Snapshot,
+    version: &dyn Version,
+    listing: &mut FolderListing,
     dir_ino: u64,
     offset: u64,
     sink: &mut S,
 ) -> Result<(), ReaderError> {
-    let (dir, parent) = dir_and_parent(table, snapshot, dir_ino)?;
+    let folders = folders_to_list(table, version, listing, dir_ino, offset)?;
     let (path, _, _) = table.resolve(dir_ino)?;
     let dir_path: PathKey = path.clone();
     let mut parent_path: PathKey = dir_path.clone();
     parent_path.pop();
 
-    snapshot.readdir(&dir, &parent, offset, |entry| {
+    listing.list(version, folders, offset, |entry| {
         let child_path: PathKey = if entry.name == DOT {
             dir_path.clone()
         } else if entry.name == DOT_DOT {
@@ -241,12 +261,14 @@ pub fn list_dir<S: DirSink>(
 /// `Snapshot`; see this function's doc).
 pub fn list_dir_plus<S: DirPlusSink>(
     table: &mut InodeTable,
-    snapshot: &Snapshot,
+    version: &dyn Version,
+    listing: &mut FolderListing,
     dir_ino: u64,
     offset: u64,
     sink: &mut S,
 ) -> Result<(), ReaderError> {
-    let (dir, parent) = dir_and_parent(table, snapshot, dir_ino)?;
+    let folders = folders_to_list(table, version, listing, dir_ino, offset)?;
+    let (dir, _) = folders;
     let (path, _, _) = table.resolve(dir_ino)?;
     let dir_path: PathKey = path.clone();
     // No root special case: the root's recorded path is empty and stays
@@ -258,7 +280,7 @@ pub fn list_dir_plus<S: DirPlusSink>(
     parent_peek_path.pop();
 
     let mut failure: Option<ReaderError> = None;
-    snapshot.readdir(&dir, &parent, offset, |entry| {
+    listing.list(version, folders, offset, |entry| {
         let is_dot = entry.name == DOT;
         let is_dot_dot = entry.name == DOT_DOT;
 
@@ -278,9 +300,9 @@ pub fn list_dir_plus<S: DirPlusSink>(
             let fabricated = Entry {
                 name,
                 kind: entry.kind.clone(),
-                leaf: dir,
+                leaf: dir.folder,
             };
-            let attr = match snapshot.attr_for(&fabricated, ino, table.generation()) {
+            let attr = match version.attr_for(&fabricated, ino, table.generation()) {
                 Ok(attr) => attr,
                 Err(error) => {
                     failure = Some(error);
@@ -315,7 +337,7 @@ pub fn list_dir_plus<S: DirPlusSink>(
             }
         };
         let Ok(name) = Name::new(entry.name.clone()) else {
-            // A name `Snapshot::readdir` just emitted failing the format's
+            // A name `FolderListing::list` just emitted failing the format's
             // validation disagrees with the caller's completed proof.
             table.forget(ino, 1);
             failure = Some(ReaderError::Inconsistent);
@@ -324,9 +346,9 @@ pub fn list_dir_plus<S: DirPlusSink>(
         let fabricated = Entry {
             name,
             kind: entry.kind.clone(),
-            leaf: dir,
+            leaf: dir.folder,
         };
-        let attr = match snapshot.attr_for(&fabricated, ino, generation) {
+        let attr = match version.attr_for(&fabricated, ino, generation) {
             Ok(attr) => attr,
             Err(error) => {
                 // `node_kind` already excluded the only kinds `attr_for`

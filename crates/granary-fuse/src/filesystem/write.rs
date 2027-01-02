@@ -289,7 +289,7 @@ impl<B: MountBackend> GranaryFs<B> {
             let nlink = metadata.nlink;
             let (ino, _) = inner
                 .inodes
-                .lookup(key, self.snapshot.manifest_root(), NodeKind::Symlink)
+                .lookup(key, self.top, NodeKind::Symlink)
                 .map_err(errno)?;
             Ok(self.node_attr(inner, node, ino, nlink))
         })
@@ -336,10 +336,7 @@ impl<B: MountBackend> GranaryFs<B> {
             };
             // Allocation was preflighted under this same gate; no backend call
             // follows publication of the kernel's credit and handle holds.
-            let (ino, _) = inner
-                .inodes
-                .lookup(key, self.snapshot.manifest_root(), kind)
-                .map_err(errno)?;
+            let (ino, _) = inner.inodes.lookup(key, self.top, kind).map_err(errno)?;
             let fh = if let Some(flags) = flags {
                 inner.inodes.open(ino).map_err(errno)?;
                 let fh = inner.handles.open(ino, HandleKind::File).map_err(errno)?;

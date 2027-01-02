@@ -28,8 +28,8 @@ use granary_core::manifest::{
 };
 use granary_core::sheaf::Timestamp;
 use granary_vfs::{
-    Attr, AttrPolicy, GrainFetch, GrainUnavailable, HandleKind, InodeTable, NodeKind, ServeLimits,
-    Snapshot,
+    Attr, AttrPolicy, GrainFetch, GrainUnavailable, HandleKind, NodeKind, ServeLimits, Snapshot,
+    VersionId,
 };
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -38,6 +38,7 @@ use std::sync::{Arc, Mutex};
 mod concurrency;
 mod sync;
 mod terminal;
+mod versions;
 mod view;
 
 #[derive(Debug, Clone, Default)]
@@ -1007,7 +1008,7 @@ fn list_dir_plus_dispatch_routes_through_the_breakage_wrapper_when_armed() {
     fs.set_breakage(crate::Breakage::OmitEntry);
     let mut sink = FakePlusSink::default();
     let result = fs.with_inner(|inner| {
-        fs.list_dir_plus_dispatch(inner, u64::from(INodeNo::ROOT), 0, &mut sink)
+        fs.list_dir_plus_dispatch(inner, u64::from(INodeNo::ROOT), 0, 0, &mut sink)
     });
     assert!(result.is_ok(), "listing must still succeed: {result:?}");
     let names: Vec<Vec<u8>> = sink.offered.iter().map(|(_, n)| n.clone()).collect();
@@ -1425,15 +1426,12 @@ fn a_clean_destroy_calls_shutdown_once_and_never_drop_closes() {
 #[test]
 fn resolve_own_entry_synthesises_a_dir_entry_for_the_root() {
     let (fs, _) = fixture_fs();
-    // A SEPARATE, freshly-built `InodeTable` over the same
-    // deterministic fixture — `resolve_own_entry` takes `inodes` as
-    // an explicit parameter and does not read `fs`'s own internal
-    // table, so this stays decoupled from `fs`'s bookkeeping while
-    // still matching its `snapshot` (`snapshot_fixture` is a pure
-    // builder: byte-identical output on every call).
+    // `snapshot_fixture` is a pure builder: byte-identical output on every
+    // call, so this is the root that `fs` serves.
     let (_, root) = snapshot_fixture();
-    let inodes = InodeTable::new(root, 1, 1);
-    let entry = fs.resolve_own_entry(&inodes, 1).expect("root resolves");
+    let (_version, entry) = fs
+        .with_inner(|inner| fs.resolve_own_entry(inner, 1))
+        .expect("root resolves");
     assert_eq!(entry.kind, EntryKind::Dir { child: root });
 }
 
@@ -1695,7 +1693,8 @@ fn lookup_entry_records_the_wide_directorys_root_not_the_btree_leaf_it_found_the
         .with_inner(|inner| inner.inodes.resolve(attr.ino).map(|(_, dir, _)| dir))
         .expect("child row exists");
     assert_eq!(
-        recorded_dir, root,
+        recorded_dir,
+        VersionId::FIRST.folder(root),
         "the child's recorded `dir` field must be the wide directory's own root, not \
          the B-tree leaf its entry happened to be found in"
     );
@@ -2679,7 +2678,7 @@ fn callback_control(operation: &str) {
                 );
                 let (ino, _) = inner
                     .inodes
-                    .lookup(vec![b"new".to_vec()], fs.snapshot.manifest_root(), kind)
+                    .lookup(vec![b"new".to_vec()], fs.top, kind)
                     .unwrap();
                 let fh = inner.handles.open(ino, HandleKind::File).unwrap();
                 inner.inodes.open(ino).unwrap();
@@ -3460,11 +3459,7 @@ fn writable_readlink_checks_resolution_then_attachment_then_names() {
     let fs = mutable_adapter(true);
     let path = vec![b".".to_vec()];
     let (ino, _) = fs
-        .with_inner(|inner| {
-            inner
-                .inodes
-                .lookup(path.clone(), fs.snapshot.manifest_root(), NodeKind::Symlink)
-        })
+        .with_inner(|inner| inner.inodes.lookup(path.clone(), fs.top, NodeKind::Symlink))
         .unwrap();
     let readlink = |ino| {
         fs.readlink_bytes(INodeNo(ino))

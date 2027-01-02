@@ -159,11 +159,7 @@ impl<B: MountBackend> GranaryFs<B> {
         }
         let (ino, _) = inner
             .inodes
-            .lookup(
-                super::write::path_key(&child_path),
-                self.snapshot.manifest_root(),
-                node.kind,
-            )
+            .lookup(super::write::path_key(&child_path), self.top, node.kind)
             .map_err(errno)?;
         Ok(self.node_attr(inner, node, ino, metadata.nlink))
     }
@@ -236,7 +232,7 @@ impl<B: MountBackend> GranaryFs<B> {
                 } else {
                     inner
                         .inodes
-                        .lookup(key, self.snapshot.manifest_root(), node.kind)
+                        .lookup(key, self.top, node.kind)
                         .map_err(errno)?
                         .0
                 };

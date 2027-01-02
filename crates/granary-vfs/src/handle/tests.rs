@@ -11,7 +11,7 @@
 //! tests;` — the sibling-directory form.
 
 use super::{HandleKind, HandleTable};
-use crate::{InodeTable, NodeKind, ReaderError};
+use crate::{InodeTable, NodeKind, ReaderError, VersionId};
 use granary_core::hash::GrainId;
 
 fn path(parts: &[&[u8]]) -> Vec<Vec<u8>> {
@@ -25,10 +25,10 @@ fn a_duplicate_release_does_not_reclaim_a_still_open_inode() {
     // must not touch the second, still-open handle's claim on it.
     let root = GrainId::of(b"root");
     let file = GrainId::of(b"file");
-    let mut inodes = InodeTable::new(root, 5, 1);
+    let mut inodes = InodeTable::new(VersionId::FIRST.folder(root), 5, 1);
     let mut handles = HandleTable::new();
     let (ino, _) = inodes
-        .lookup(path(&[b"f"]), file, NodeKind::File)
+        .lookup(path(&[b"f"]), VersionId::FIRST.folder(file), NodeKind::File)
         .expect("lookup succeeds");
     inodes.open(ino).expect("first inode-table open succeeds");
     inodes.open(ino).expect("second inode-table open succeeds");

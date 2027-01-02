@@ -44,6 +44,7 @@ impl ReadContent for Arc<Gate> {
 /// Builds a pinned file description with the grain named by the fixture.
 fn file_with_grain(id: GrainId) -> Arc<ReadFile> {
     Arc::new(ReadFile {
+        version: Arc::new(super::super::tests::read_snapshot(b"grain")),
         grains: FileGrains::Inline(vec![GrainRef {
             id,
             unpacked_len: 5,
@@ -82,7 +83,6 @@ fn eight_downloads_leave_an_uncapped_fifo_for_waiting_reads() {
     });
     let cancel = Arc::clone(&gate);
     let mut pool = ReadPool::new(
-        Arc::new(super::super::tests::read_snapshot(b"grain")),
         Box::new(Arc::clone(&gate)),
         Arc::default(),
         Box::new(move || cancel.release(10_008)),
@@ -240,7 +240,6 @@ fn multigrain_reads_park_once_and_stop_ends_each_request() {
     });
     let cancel = gate.clone();
     let mut pool = ReadPool::new(
-        Arc::new(super::super::tests::read_snapshot(b"grain")),
         Box::new(RefusedContent {
             held: gate.clone(),
             parked,
@@ -250,6 +249,7 @@ fn multigrain_reads_park_once_and_stop_ends_each_request() {
     )
     .unwrap();
     let file = Arc::new(ReadFile {
+        version: Arc::new(super::super::tests::read_snapshot(b"grain")),
         grains: FileGrains::Inline(
             [b"left!".as_slice(), b"shared", b"right"]
                 .into_iter()
@@ -338,7 +338,6 @@ fn a_parked_read_does_not_retry_a_failed_download() {
     let (parked, subscriptions) = mpsc::channel();
     let panic = Arc::<WorkerPanic>::default();
     let mut pool = ReadPool::new(
-        Arc::new(super::super::tests::read_snapshot(b"grain")),
         Box::new(RefusedContent {
             held: Arc::new(Gate {
                 entered,
@@ -385,7 +384,6 @@ impl ReadContent for PanickingContent {
 fn a_panicking_download_marks_the_panic_before_replying() {
     let panic = Arc::<WorkerPanic>::default();
     let mut pool = ReadPool::new(
-        Arc::new(super::super::tests::read_snapshot(b"grain")),
         Box::new(PanickingContent),
         Arc::clone(&panic),
         Box::new(|| {}),
@@ -452,7 +450,6 @@ fn a_joined_download_marks_the_panic_before_replying() {
     let panic = Arc::<WorkerPanic>::default();
     let (woke, waking) = mpsc::channel();
     let mut pool = ReadPool::new(
-        Arc::new(super::super::tests::read_snapshot(b"grain")),
         Box::new(JoinedPanicContent {
             panic_notify: None,
             woke,
@@ -498,7 +495,6 @@ fn a_worker_ending_after_the_deadline_makes_the_drain_late() {
     let delay_stop = Arc::new(AtomicBool::new(true));
     let delay = Arc::clone(&delay_stop);
     let mut pool = ReadPool::new(
-        Arc::new(super::super::tests::read_snapshot(b"grain")),
         Box::new(gate),
         Arc::default(),
         Box::new(move || {
@@ -542,7 +538,6 @@ fn panic_in_a_stop_reply_does_not_wait_for_the_drain_deadline() {
         changed: Condvar::new(),
     });
     let mut pool = ReadPool::new(
-        Arc::new(super::super::tests::read_snapshot(b"grain")),
         Box::new(Arc::clone(&gate)),
         Arc::default(),
         Box::new(move || gate.release(8)),
@@ -576,7 +571,6 @@ fn blocked_stop_reply_leaves_the_caller_free_to_report_a_timeout() {
     let (entered, started) = mpsc::channel();
     let (parked, subscriptions) = mpsc::channel();
     let mut pool = ReadPool::new(
-        Arc::new(super::super::tests::read_snapshot(b"grain")),
         Box::new(RefusedContent {
             held: Arc::new(Gate {
                 entered,

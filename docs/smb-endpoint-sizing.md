@@ -31,12 +31,12 @@ holds the mappings for one hash prefix (`crates/granary-core/src/binmap.rs:6-18`
 | Bound | Value | Where |
 | --- | --- | --- |
 | Read workers | 4 FUSE request workers and 8 download workers per ordinary read-only Linux CLI mount. Writable mounts and touching-range benchmark mounts use 1 FUSE worker and no download pool. | `read_only_session_config`, `writable_session_config`, `ReadPool::new`, `READ_DOWNLOAD_WORKERS` |
-| Grain fetch interface | `Snapshot::read_at` calls synchronous `GrainFetch::grain` through `&mut self`. Each pooled pass uses its own `ReadFetch`, which calls shared `ReadContent::fetch_grain` through `&self`. | `Snapshot::read_at`, `ReadFetch::grain`, `ReadContent::fetch_grain` |
+| Grain fetch interface | `read_at` calls synchronous `GrainFetch::grain` through `&mut self`. Each pooled pass uses its own `ReadFetch`, which calls shared `ReadContent::fetch_grain` through `&self`. | `granary_vfs::read_at`, `ReadFetch::grain`, `ReadContent::fetch_grain` |
 | FUSE adapter lock | One gate protects adapter state, including inodes, handles and the backend slot. The pool has a separate queue lock, and the session shares a separate content cache mutex with the pool. | `GranaryFs::resolve_open_file`, `ReadQueue::line`, `MountSession::clone_read_content` |
 | Lock duration | `dispatch_read` pins the open file under the adapter gate and releases it before the pool probes local content or queues the miss. The content cache lock covers local cache operations and download bookkeeping. Network waits and verification of downloaded grains run outside it. The touching-range benchmark and writable snapshot fallback keep the adapter gate through `read_at` in `read_bytes`. Writable object reads use `read_handle_bytes`. | `GranaryFs::dispatch_read`, `GranaryFs::resolve_open_file`, `ReadQueue::read`, `ReadContent::fetch_grain` (client `Content`), `GranaryFs::read_bytes`, `MountSession::content` |
-| Fetch order | One grain at a time per read by default. The touching-range experiment can fetch two grains in one request if their compressed ranges meet in the same bin and fit the pair limits. | `Snapshot::read_at`, `TouchingPair::new`, `Fetcher::fetch_touching` |
+| Fetch order | One grain at a time per read by default. The touching-range experiment can fetch two grains in one request if their compressed ranges meet in the same bin and fit the pair limits. | `granary_vfs::read_at`, `TouchingPair::new`, `Fetcher::fetch_touching` |
 | Session runtime | One current-thread Tokio runtime per session | `open_with_cache` in `crates/granary-client/src/mount.rs` |
-| Largest read | 16 MiB. Larger requests fail. | `READ_MAX_BYTES`, `Snapshot::read_at` |
+| Largest read | 16 MiB. Larger requests fail. | `READ_MAX_BYTES`, `granary_vfs::read_at` |
 | Grains per read | 4,096 | `READ_MAX_GRAINS` |
 | Grain size (chunker) | 128 KiB minimum setting, 256 KiB target average, 2 MiB maximum. Smaller files can yield smaller grains. | `crates/granary-core/src/thresh.rs:22-29`, `crates/granary-core/src/thresh.rs:110-116` |
 | Grain size (v1 format) | 8 MiB ceiling | `crates/granary-core/src/manifest/mod.rs:51` |

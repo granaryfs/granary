@@ -442,6 +442,63 @@ impl<'a> ManifestCursor<'a> {
         }
     }
 
+    /// Begins at the first entry whose name follows `after`.
+    fn seek_after(
+        snapshot: &'a Snapshot,
+        dir: &GrainId,
+        after: &[u8],
+    ) -> Result<Self, ReaderError> {
+        let mut current = *dir;
+        let mut depth = 1_u32;
+        let mut stack = Vec::new();
+        loop {
+            if depth > manifest::DEPTH_MAX {
+                return Err(ReaderError::Inconsistent);
+            }
+            let bytes = snapshot
+                .nodes
+                .get(&current)
+                .ok_or(ReaderError::Inconsistent)?;
+            let (object_type, cursor) =
+                encoding::open_envelope(bytes).map_err(|_| ReaderError::Inconsistent)?;
+            bump_decode();
+            match object_type {
+                ObjectType::DirLeaf => {
+                    let leaf =
+                        manifest::decode_dir_leaf(cursor).map_err(|_| ReaderError::Inconsistent)?;
+                    let position = leaf.partition_point(|entry| entry.name.as_bytes() <= after);
+                    return Ok(Self {
+                        snapshot,
+                        stack,
+                        leaf,
+                        position,
+                    });
+                }
+                ObjectType::DirInterior => {
+                    let children = manifest::decode_dir_interior(cursor)
+                        .map_err(|_| ReaderError::Inconsistent)?;
+                    // The last child that begins at or before `after`, or the
+                    // first child when the whole folder follows it.
+                    let next_child = children
+                        .partition_point(|child| child.first_key.as_bytes() <= after)
+                        .max(1);
+                    let child = next_child
+                        .checked_sub(1)
+                        .and_then(|position| children.get(position))
+                        .map(|child| child.child)
+                        .ok_or(ReaderError::Inconsistent)?;
+                    stack.push(InteriorFrame {
+                        children,
+                        next_child,
+                    });
+                    current = child;
+                    depth = depth.checked_add(1).ok_or(ReaderError::Inconsistent)?;
+                }
+                _ => return Err(ReaderError::Inconsistent),
+            }
+        }
+    }
+
     fn next_entry(&mut self) -> Result<Option<DirEntry>, ReaderError> {
         loop {
             if let Some(entry) = self.leaf.get(self.position) {
@@ -812,6 +869,36 @@ impl Snapshot {
                 _ => return Err(ReaderError::Inconsistent),
             }
         }
+    }
+
+    /// Streams the entries of a directory in the order of their names,
+    /// beginning after the name `after`, until `emit` returns `true`.
+    ///
+    /// [`Snapshot::readdir`] begins at a position and adds `.` and `..`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReaderError::Inconsistent`] when cursor descent disagrees with
+    /// the caller's completed validation.
+    pub fn entries_from(
+        &self,
+        dir: &GrainId,
+        after: Option<&[u8]>,
+        mut emit: impl FnMut(DirEntry) -> bool,
+    ) -> Result<(), ReaderError> {
+        if self.dir_entries(dir)? == 0 {
+            return Ok(());
+        }
+        let mut cursor = match after {
+            Some(after) => ManifestCursor::seek_after(self, dir, after)?,
+            None => ManifestCursor::seek(self, dir, 0)?,
+        };
+        while let Some(entry) = cursor.next_entry()? {
+            if emit(entry) {
+                return Ok(());
+            }
+        }
+        Ok(())
     }
 
     /// Streams logical directory entries starting at `from`.
