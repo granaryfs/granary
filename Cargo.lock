@@ -891,6 +891,7 @@ dependencies = [
 name = "granary-server"
 version = "0.0.1"
 dependencies = [
+ "aws-lc-rs",
  "futures-core",
  "granary-client",
  "granary-core",

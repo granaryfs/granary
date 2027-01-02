@@ -96,6 +96,8 @@ rustls = { workspace = true }
 # The native loopback demo mints its TLS certificate in memory. Already pinned
 # and used by the server's test harness.
 rcgen = { workspace = true }
+# The key of that certificate. rcgen's own `KeyPair` links code for every key type.
+aws-lc-rs = { workspace = true }
 # The certificate chain and the key arrive as PEM PATHS, and this is the
 # crate that reads them (`std` is the file-reading half of its surface).
 # The chain MUST go through `pem_file_iter`: `from_pem_file` on a
