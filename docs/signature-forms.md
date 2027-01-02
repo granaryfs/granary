@@ -537,9 +537,10 @@ TLS is independent of the volume suite. Proxies will pass TLS through,
 and metrics collectors on that endpoint will need the same exchange.
 The guide will use P-384 certificates and the loopback server ML-DSA-87.
 
-The planned object-store provider will offer X25519MLKEM768 first, allow
-its other supported groups and certificate algorithms, and apply the
-store's usual certificate validation. Ed25519 verification of Nix
+Object-store connections have their own TLS settings. They offer
+X25519MLKEM768 first, allow the provider's other default groups and
+certificate algorithms and TLS 1.2, and apply the platform's certificate
+check. Ed25519 verification of Nix
 `narinfo` stays inside the Nix adapter. APT and RPM verify their own
 package signatures.
 

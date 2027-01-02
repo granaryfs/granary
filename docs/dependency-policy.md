@@ -234,6 +234,24 @@ left as adopted.
   the exposure is `object_store`'s, which this edge does not change; the
   alternative is a hyper-util `HttpService`, rejected for now as more code and
   a second TLS trust configuration.
+- **`rustls-platform-verifier 0.7.0`** and **`rustls 0.23.46`** (direct edges
+  from `granary-store`'s `backend` feature, 2027-01-01) — object stores get
+  their own TLS settings, so limits for connections between GranaryFS programs
+  cannot reach them. reqwest otherwise takes its provider from the process-wide
+  default. It accepts a finished `rustls::ClientConfig` instead, which must
+  bring its own certificate check. The verifier is the one reqwest installs, so
+  the platform's roots still decide. Its crates.io owners are `djc` (user,
+  Dirkjan Ochtman), `complexspaces` (user, ComplexSpaces) and the team
+  `github:rustls:publishers`, verified 2027-01-01. Repository
+  `github.com/rustls/rustls-platform-verifier`, with no governance document
+  found. Passes 4a: released 2026-04-12, MIT OR Apache-2.0, not yanked, no open
+  advisory. Version 0.7.1 was current at verification. The pin stays at the
+  version reqwest resolves. `rustls` was already a direct dependency of
+  `granary-net`. Both were in the workspace and client fuzz locks at these
+  versions, so the edges add zero packages, no build script and no proc macro.
+  *If the named owners stop:* the exposure is reqwest's, which these edges do
+  not change. `rustls-native-certs` with rustls's own verifier could replace it
+  on Linux, but not the trust settings of macOS.
 - **`zeroize 1.9.0`** (direct edge from `granary-store`'s `crypto` feature,
   2026-12-30) — crates.io owners `tarcieri` (user, Tony Arcieri) and the
   team `github:rustcrypto:utils`, verified 2026-12-30. Repository

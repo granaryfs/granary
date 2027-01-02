@@ -18,7 +18,7 @@ description = "object_store adapters: bins, RootStore CAS"
 default = ["codec", "crypto", "backend"]
 codec = ["dep:zstd"]        # grain frames: zstd bulk, level 3
 crypto = ["dep:aws-lc-rs", "dep:zeroize"]  # signature primitives and private key import
-backend = ["dep:object_store", "dep:reqwest", "dep:tokio"]  # bins + RootStore CAS on object stores (async; the RUNTIME belongs to callers), and the no-redirect HTTP client (http_client) every S3 store is built with
+backend = ["dep:object_store", "dep:reqwest", "dep:rustls", "dep:rustls-platform-verifier", "dep:tokio"]  # bins + RootStore CAS on object stores (async; the RUNTIME belongs to callers), and the no-redirect HTTP client (http_client) every S3 store is built with
 # Build-works lane only: GranaryFS makes no FIPS claim about signatures in
 # Phase 1 (the 1.18.0 fips module is submitted, not certified).
 fips = ["crypto", "aws-lc-rs/fips"]
@@ -37,6 +37,11 @@ tokio = { workspace = true, optional = true, features = ["time", "sync"] }
 # redirect policy and has no switch for it, so this crate builds the client.
 # The features are the ones object_store itself enables.
 reqwest = { workspace = true, optional = true, features = ["rustls", "http2"] }
+# `http_client`'s own TLS configuration. Without one, reqwest takes its provider
+# from the process-wide default. rustls's default features keep TLS 1.2 and
+# order X25519MLKEM768 first.
+rustls = { workspace = true, optional = true }
+rustls-platform-verifier = { workspace = true, optional = true }
 
 [dev-dependencies]
 granary-core = { path = "../granary-core", features = ["test-root-decodes"] }
