@@ -177,8 +177,11 @@ impl Party {
     }
 }
 
+/// A P-384 identity, so that a TLS 1.2 client is refused for its version: TLS
+/// 1.2 has no ML-DSA-87.
 fn mint() -> Party {
-    let key = rcgen::KeyPair::generate().unwrap_or_else(|e| panic!("keypair: {e}"));
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384)
+        .unwrap_or_else(|e| panic!("keypair: {e}"));
     let mut params = rcgen::CertificateParams::new(vec![TEST_HOST.to_owned()])
         .unwrap_or_else(|e| panic!("cert params: {e}"));
     params.not_before = rcgen::date_time_ymd(2020, 1, 1);

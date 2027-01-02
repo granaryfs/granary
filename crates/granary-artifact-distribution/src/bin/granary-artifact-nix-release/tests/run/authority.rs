@@ -44,7 +44,7 @@ use super::*;
 
 const VOLUME: &str = "release";
 const OTHER_VOLUME: &str = "tools";
-const KEY: &str = "-newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes";
+const KEY: &str = "-sha384 -newkey ec -pkeyopt ec_paramgen_curve:P-384 -nodes";
 
 fn required_variable(name: &str) -> PathBuf {
     std::env::var_os(name)
@@ -131,7 +131,7 @@ impl Setup {
             "req {KEY} -keyout {client}.key -out {client}.csr -subj /CN={client}"
         ));
         self.openssl(&format!(
-            "x509 -req -in {client}.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 2 \
+            "x509 -req -sha384 -in {client}.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 2 \
              -extfile client.ext -out {client}.crt"
         ));
     }

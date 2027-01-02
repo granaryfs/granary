@@ -12,7 +12,8 @@ pub(super) struct CaSignedLeaf {
 }
 
 pub(super) fn mint_ca_signed_leaf(common_name: &str) -> CaSignedLeaf {
-    let ca_key = rcgen::KeyPair::generate().unwrap_or_else(|error| panic!("ca keypair: {error}"));
+    let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_87)
+        .unwrap_or_else(|error| panic!("ca keypair: {error}"));
     let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new())
         .unwrap_or_else(|error| panic!("ca: {error}"));
     ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
@@ -25,8 +26,8 @@ pub(super) fn mint_ca_signed_leaf(common_name: &str) -> CaSignedLeaf {
         .self_signed(&ca_key)
         .unwrap_or_else(|error| panic!("ca self-sign: {error}"));
 
-    let leaf_key =
-        rcgen::KeyPair::generate().unwrap_or_else(|error| panic!("leaf keypair: {error}"));
+    let leaf_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_87)
+        .unwrap_or_else(|error| panic!("leaf keypair: {error}"));
     let leaf_params = loopback_leaf_params().unwrap_or_else(|error| panic!("leaf: {error}"));
     let issuer = rcgen::Issuer::from_params(&ca_params, &ca_key);
     let leaf = leaf_params

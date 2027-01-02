@@ -66,16 +66,16 @@ const GOLDEN_CERT_DER: &[u8] = include_bytes!("fixtures/golden-cert.der");
 
 /// The output of the pipeline above, transcribed.
 const GOLDEN_SPKI_PIN: SpkiPin = [
-    0x7c, 0xc7, 0x95, 0x04, 0xb5, 0xa6, 0x04, 0x31, 0x28, 0x8b, 0x68, 0x43, 0x64, 0x6b, 0x09, 0xed,
-    0x66, 0xe1, 0x10, 0x34, 0xf1, 0x22, 0x39, 0xd4, 0xd2, 0x08, 0x0f, 0x6f, 0x9a, 0xa9, 0x68, 0x3e,
+    0xc6, 0xb2, 0x39, 0xcd, 0xc9, 0x50, 0x11, 0x14, 0x7d, 0xea, 0x96, 0xd3, 0xd0, 0xef, 0x50, 0x71,
+    0x60, 0x43, 0x94, 0x12, 0x58, 0xd9, 0x0d, 0x75, 0x04, 0x7e, 0x03, 0x91, 0x50, 0xb8, 0xe2, 0x1f,
 ];
 
 /// RFC 5280 says a `SubjectPublicKeyInfo` is a SEQUENCE; RFC 7469 §2.4
-/// hashes it whole. For this fixture's P-256 key that is 91 bytes: `0x30`,
-/// a declared length of 89, then the `AlgorithmIdentifier` and the key
+/// hashes it whole. For this fixture's P-384 key that is 120 bytes: `0x30`,
+/// a declared length of 118, then the `AlgorithmIdentifier` and the key
 /// bits. Asserting the shape keeps "we hash the SPKI" from degrading into
 /// "we hash something 32 bytes wide".
-const GOLDEN_SPKI_LEN: usize = 91;
+const GOLDEN_SPKI_LEN: usize = 120;
 
 /// Seconds from the Unix epoch to 2026-08-16T00:00:00Z, comfortably after
 /// the expired fixture's `not_after` of 2001-01-01.
@@ -124,8 +124,11 @@ fn digest_of(cert: &CertificateDer<'_>) -> SpkiPin {
     spki_digest(cert).unwrap_or_else(|e| panic!("spki digest: {e}"))
 }
 
+/// A P-384 key, so that a TLS 1.2 peer is refused for its version: TLS 1.2
+/// has no ML-DSA-87.
 fn keypair() -> rcgen::KeyPair {
-    rcgen::KeyPair::generate().unwrap_or_else(|e| panic!("keypair: {e}"))
+    rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384)
+        .unwrap_or_else(|e| panic!("keypair: {e}"))
 }
 
 /// Issue a self-signed certificate for [`TEST_HOST`] from `key`.

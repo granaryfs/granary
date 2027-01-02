@@ -29,8 +29,13 @@ struct Fixture {
 
 impl Fixture {
     fn new(endpoint: &str, san: &str) -> Self {
+        let signing_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_87).unwrap();
+        let cert = rcgen::CertificateParams::new(vec![san.to_owned()])
+            .unwrap()
+            .self_signed(&signing_key)
+            .unwrap();
         Self {
-            cert: rcgen::generate_simple_self_signed(vec![san.to_owned()]).unwrap(),
+            cert: CertifiedKey { cert, signing_key },
             endpoint: endpoint.parse().unwrap(),
         }
     }

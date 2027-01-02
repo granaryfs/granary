@@ -357,8 +357,8 @@ cd "$work" || die "no work directory"
 export HOME=$work
 # certificate: a new key for the servers that start next, and its pin.
 certificate() {
-  openssl ecparam -name prime256v1 -genkey -noout -out key.pem 2> tls.log || die "no key: $(cat tls.log)"
-  openssl req -x509 -key key.pem -days 2 -subj /CN=localhost -extensions san -out cert.pem \
+  openssl ecparam -name secp384r1 -genkey -noout -out key.pem 2> tls.log || die "no key: $(cat tls.log)"
+  openssl req -x509 -sha384 -key key.pem -days 2 -subj /CN=localhost -extensions san -out cert.pem \
     -config <(printf '[req]\ndistinguished_name=dn\n[dn]\n[san]\nsubjectAltName=IP:127.0.0.1\n') 2> tls.log ||
     die "no certificate: $(cat tls.log)"
   pin=sha256/$(openssl x509 -in cert.pem -pubkey -noout | openssl pkey -pubin -outform der |

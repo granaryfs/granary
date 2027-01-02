@@ -103,14 +103,9 @@ fn assert_debug_class(value: &impl std::fmt::Debug, class: &str) {
 
 #[test]
 fn credential_debug_retains_no_certified_key_or_file_identity() {
-    let rcgen::CertifiedKey { cert, signing_key } =
-        rcgen::generate_simple_self_signed(vec!["sentinel-principal.invalid".to_owned()])
-            .expect("synthetic certificate");
-    let certified = ClientCertifiedKey::from_pem(
-        cert.pem().as_bytes(),
-        signing_key.serialize_pem().as_bytes(),
-    )
-    .expect("synthetic certified key");
+    let (certificate, key) = granary_net::http_fixture::client_identity_pem();
+    let certified = ClientCertifiedKey::from_pem(certificate.as_bytes(), key.as_bytes())
+        .expect("synthetic certified key");
     let source = File::open(source_path()).expect("source descriptor");
     let credential = ClientCredential {
         certified,
