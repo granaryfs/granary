@@ -823,6 +823,58 @@ fn an_unreadable_timeout_option_refuses_the_client() {
     }
 }
 
+/// Without any platform certificate, valid options fail with a message that
+/// says so, and an invalid option is still reported first. The test runs
+/// itself again in a child process, because `SSL_CERT_FILE` chooses the
+/// platform's certificates.
+#[cfg(target_os = "linux")]
+#[test]
+fn missing_platform_certificates_are_reported_after_invalid_options() {
+    const CHILD: &str = "GRANARY_TEST_WITHOUT_CERTIFICATES";
+    if std::env::var_os(CHILD).is_none() {
+        let name = "missing_platform_certificates_are_reported_after_invalid_options";
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("http_client::tests::{name}")])
+            .env(CHILD, "1")
+            .env("SSL_CERT_FILE", "/dev/null")
+            .env_remove("SSL_CERT_DIR")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && text.contains("1 passed"),
+            "{text}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let reason = |options: &ClientOptions| {
+        client(options, false).expect_err("no platform certificate is available")
+    };
+    let valid = ClientOptions::default();
+    let missing = reason(&valid);
+    assert!(
+        missing.ends_with("No CA certificates were loaded from the system"),
+        "{missing}"
+    );
+    for (key, value, expected) in [
+        (ClientConfigKey::Timeout, "ten seconds", "\"ten seconds\""),
+        (
+            ClientConfigKey::ConnectTimeout,
+            "ten seconds",
+            "\"ten seconds\"",
+        ),
+        (
+            ClientConfigKey::PoolMaxIdlePerHost,
+            "1.5",
+            "PoolMaxIdlePerHost",
+        ),
+    ] {
+        let invalid = reason(&valid.clone().with_config(key, value));
+        assert!(invalid.contains(expected), "{key:?}: {invalid}");
+    }
+}
+
 /// Both zero and a positive idle pool limit build a client.
 #[test]
 fn an_idle_pool_limit_accepts_whole_numbers() {

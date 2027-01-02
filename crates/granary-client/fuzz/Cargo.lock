@@ -542,6 +542,8 @@ dependencies = [
  "granary-core",
  "object_store",
  "reqwest",
+ "rustls",
+ "rustls-platform-verifier",
  "tokio",
  "zeroize",
  "zstd",
