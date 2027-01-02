@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 # SPDX-License-Identifier: Apache-2.0
-"""Check x86_64 release inputs and assemble the files and notes for publication."""
+"""Check release inputs and assemble the files and notes for publication."""
 
 import argparse
 from hashlib import file_digest, sha256
@@ -41,14 +41,18 @@ UNSUPPORTED = {
     "a link definition next to other text": re.compile(
         r"^\[[^\]\n]+\]:.*\n(?!\n|\[[^\]\n]+\]:|\Z)|^(?!\[[^\]\n]+\]:).+\n\[[^\]\n]+\]:", re.MULTILINE),
 }
-PACKAGE_SYSTEMS = {
-    "client-{version}-linux-amd64.deb": "client for Debian and Ubuntu",
-    "server-{version}-linux-amd64.deb": "server for Debian and Ubuntu",
-    "client-{version}-linux-x86_64.rpm": "client for Rocky Linux, Fedora, Amazon Linux and openSUSE",
-    "server-{version}-linux-x86_64.rpm": "server for Rocky Linux, Fedora, Amazon Linux and openSUSE",
-    "client-{version}-el7-x86_64.rpm": "client for CentOS 7 and RHEL 7",
+ARCHITECTURES = {
+    # uname -m: Debian and container name, RPM name, Rust target
+    "x86_64": ("amd64", "x86_64", "x86_64-unknown-linux-musl"),
+    "aarch64": ("arm64", "aarch64", "aarch64-unknown-linux-musl"),
 }
-SBOM_DOWNLOAD = "granary-{product}-{version}-linux-x86_64.cdx.json"
+PACKAGE_SYSTEMS = {
+    "client-{version}-linux-{deb}.deb": "client for Debian and Ubuntu",
+    "server-{version}-linux-{deb}.deb": "server for Debian and Ubuntu",
+    "client-{version}-linux-{rpm}.rpm": "client for Rocky Linux, Fedora, Amazon Linux and openSUSE",
+    "server-{version}-linux-{rpm}.rpm": "server for Rocky Linux, Fedora, Amazon Linux and openSUSE",
+}
+SBOM_DOWNLOAD = "granary-{product}-{version}-linux-{rpm}.cdx.json"
 SBOM_BINARIES = {"client": "gran", "server": "granary-server"}
 
 
@@ -90,6 +94,24 @@ def checksum_line(path, *, relative_to=None):
         return f"{file_digest(source, 'sha256').hexdigest()}  {name}\n"
 
 
+def package_downloads(version, processor):
+    """Return the packages in install order, followed by the SBOMs."""
+    deb, rpm, _ = ARCHITECTURES[processor]
+    downloads = {f"granary-{name.format(version=version, deb=deb, rpm=rpm)}": system
+                 for name, system in PACKAGE_SYSTEMS.items()}
+    if processor == "x86_64":
+        downloads[f"granary-client-{version}-el7-{rpm}.rpm"] = "client for CentOS 7 and RHEL 7"
+    downloads.update({SBOM_DOWNLOAD.format(product=product, version=version, rpm=rpm):
+                      f"CycloneDX SBOM for the {product} binary" for product in SBOM_BINARIES})
+    return downloads
+
+
+def archive_name(version, processor):
+    """Return the download filename for the architecture's static client archive."""
+    _, rpm, _ = ARCHITECTURES[processor]
+    return f"granary-client-{version}-linux-{rpm}.tar.gz"
+
+
 def build_files(bundle, packages, archive):
     """Return the build paths in checksum order after checking the directory layout."""
     check_directory(bundle, ("release-packages", "release-archive"), directories=True)
@@ -119,7 +141,7 @@ def verify_archive_program(path, expected):
         raise ValueError(f"SHA-256 of gran in {path.name} differs from the client SBOM")
 
 
-def release_notes(version, packages, archive):
+def release_notes(version):
     """Render the version's notes, or the Unreleased section for a rehearsal."""
     # The licence comments stand above the title.
     _, title, markdown = (ROOT / "docs/release-notes.md").read_text(encoding="utf-8").partition("# Release notes\n")
@@ -153,10 +175,16 @@ def release_notes(version, packages, archive):
                     "\n".join([text, "", *definitions]).strip())
 
     early = "This is an early version of GranaryFS.\n\n" if "-" in version else ""
-    downloads = "\n".join(f"- `{name}` – {system}." for name, system in packages.items())
-    return (f"{early}### Downloads for x86_64 Linux\n\n{downloads}\n"
-            f"- `{archive}` – static client archive for x86_64 Linux.\n"
-            f"- `{archive}.sha256` – checksum for the static client archive.\n"
+    downloads = []
+    for processor, (deb, _, _) in ARCHITECTURES.items():
+        label = processor if processor == "x86_64" else f"{deb} ({processor})"
+        archive = archive_name(version, processor)
+        downloads.append(f"### Downloads for {label} Linux\n\n")
+        downloads.extend(f"- `{name}` – {system}.\n" for name, system in package_downloads(version, processor).items())
+        downloads.append(f"- `{archive}` – static client archive.\n"
+                         f"- `{archive}.sha256` – checksum for the static client archive.\n\n")
+    return (early + "".join(downloads) +
+            "### Verify downloads\n\n"
             "- `SHA256SUMS` – checksums for all the downloads above.\n\n"
             "Run `sha256sum --check --ignore-missing SHA256SUMS` to check that your downloads "
             "match the release checksums. Run `gh attestation verify FILE --repo granaryfs/granary` "
@@ -168,11 +196,27 @@ def release_notes(version, packages, archive):
             f"{body}\n"), versioned
 
 
-def assemble_release(bundle, output, version, packages, archive):
-    """Verify the build bundle and write the publication bundle and job outputs."""
+def verify_build_descriptions(files, checksums, version, processor, read_application):
+    """Check one build's archive checksum, SBOM targets and client program digest."""
+    archive = archive_name(version, processor)
     sidecar = f"{archive}.sha256"
-    sources = build_files(bundle, packages, archive)
-    notes, versioned = release_notes(version, packages, archive)
+    if (files / sidecar).read_bytes() != checksums[archive].encode("ascii"):
+        raise ValueError(f"{sidecar} does not match the archive")
+    _, rpm, target = ARCHITECTURES[processor]
+    hashes = {}
+    for product, binary in SBOM_BINARIES.items():
+        sbom = files / SBOM_DOWNLOAD.format(product=product, version=version, rpm=rpm)
+        hashes[binary] = read_application(sbom, name=binary, version=version, target=target)
+    verify_archive_program(files / archive, hashes["gran"])
+
+
+def assemble_release(bundle, output, version):
+    """Verify both builds and write the publication bundle and job outputs."""
+    check_directory(bundle, ARCHITECTURES, directories=True)
+    sources = [path for processor in ARCHITECTURES
+               for path in build_files(bundle / processor, package_downloads(version, processor),
+                                       archive_name(version, processor))]
+    notes, versioned = release_notes(version)
     files = output / "files"
     output.mkdir()
     files.mkdir()
@@ -182,14 +226,9 @@ def assemble_release(bundle, output, version, packages, archive):
         if checksum_line(copy) != checksum_line(source):
             raise ValueError(f"the copy of {source.name} differs from the built file")
     checksums = {path.name: checksum_line(path) for path in sorted(files.iterdir(), key=lambda p: os.fsencode(p.name))}
-    if (files / sidecar).read_bytes() != checksums[archive].encode("ascii"):
-        raise ValueError(f"{sidecar} does not match the archive")
     read_application = run_path(str(Path(__file__).resolve().with_name("sbom.py")))["read_application"]
-    hashes = {}
-    for product, binary in SBOM_BINARIES.items():
-        sbom = files / SBOM_DOWNLOAD.format(product=product, version=version)
-        hashes[binary] = read_application(sbom, name=binary, version=version, target="x86_64-unknown-linux-musl")
-    verify_archive_program(files / archive, hashes["gran"])
+    for processor in ARCHITECTURES:
+        verify_build_descriptions(files, checksums, version, processor, read_application)
     sums = "".join(checksums.values()).encode("ascii")
     notes = notes.encode("utf-8")
     (files / "SHA256SUMS").write_bytes(sums)
@@ -220,6 +259,7 @@ def main():
     assemble.add_argument("output", type=Path)
     check = commands.add_parser("check-packages", help="validate the package folder for the install test")
     check.add_argument("directory", type=Path)
+    check.add_argument("architecture", choices=ARCHITECTURES)
     for command, help_text in (
         ("build-sums", "write the SHA-256 records of the kept build files"),
         ("verify-build", "verify downloaded build files against BUILD_SUMS"),
@@ -228,17 +268,22 @@ def main():
     args = parser.parse_args()
     try:
         version = release_version()
-        packages = {f"granary-{name.format(version=version)}": system for name, system in PACKAGE_SYSTEMS.items()}
-        packages.update({SBOM_DOWNLOAD.format(product=product, version=version): f"CycloneDX SBOM for the {product} binary"
-                         for product in SBOM_BINARIES})
-        archive = f"granary-client-{version}-linux-x86_64.tar.gz"
         if args.command == "check-packages":
+            packages = package_downloads(version, args.architecture)
             check_directory(args.directory, packages)
-            print(version)
+            deb, _, _ = ARCHITECTURES[args.architecture]
+            print(version, deb, *(f"/packages/{name}" for name in packages if not name.endswith(".cdx.json")))
         elif args.command == "assemble":
-            assemble_release(args.bundle, args.output, version, packages, archive)
+            assemble_release(args.bundle, args.output, version)
         else:
-            files = build_files(args.bundle, packages, archive)
+            # The assemble runner verifies both builds, so the host cannot select their architectures.
+            archives = {processor: archive_name(version, processor) for processor in ARCHITECTURES}
+            found = [processor for processor, name in archives.items()
+                     if (args.bundle / "release-archive" / name).is_file()]
+            if len(found) != 1:
+                raise ValueError(f"{args.bundle} must contain one of {', '.join(archives.values())} in release-archive")
+            processor, = found
+            files = build_files(args.bundle, package_downloads(version, processor), archives[processor])
             if args.command == "build-sums":
                 sys.stdout.writelines(checksum_line(path, relative_to=args.bundle) for path in files)
             else:

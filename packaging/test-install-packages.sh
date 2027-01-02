@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 # SPDX-License-Identifier: Apache-2.0
 #
-# Installs the verified x86_64 release packages in disposable containers.
+# Installs the verified release packages for this machine in disposable containers.
 set -eu
 
 if [ "$#" -ne 1 ]; then
@@ -11,23 +11,21 @@ if [ "$#" -ne 1 ]; then
 fi
 
 # Validate the entire directory before starting any containers. The checker
-# checks the package and SBOM names and prints their common release version.
+# prints the release version, container platform and paths to install.
 package_dir=$1
 script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
-version=$(python3 -I "$script_dir/assemble-release.py" check-packages "$package_dir")
+files=$(python3 -I "$script_dir/assemble-release.py" check-packages "$package_dir" "$(uname -m)")
+IFS=' ' read -r version deb_arch client_deb server_deb client_rpm server_rpm el7_rpm <<EOF
+$files
+EOF
 package_dir=$(CDPATH='' cd -- "$package_dir" && pwd -P)
-client_deb=/packages/granary-client-$version-linux-amd64.deb
-server_deb=/packages/granary-server-$version-linux-amd64.deb
-client_rpm=/packages/granary-client-$version-linux-x86_64.rpm
-server_rpm=/packages/granary-server-$version-linux-x86_64.rpm
-el7_rpm=/packages/granary-client-$version-el7-x86_64.rpm
 
 # Pass only the required package paths to each system. The mount is read-only.
 run_container() {
     image=$1
     manager=$2
     shift 2
-    docker run --rm -i --platform linux/amd64 --volume "$package_dir:/packages:ro" \
+    docker run --rm -i --platform "linux/$deb_arch" --volume "$package_dir:/packages:ro" \
         --entrypoint /bin/sh "$image" -eu -s -- "$version" "$manager" "$@" <<'CONTAINER'
 version=$1
 manager=$2
@@ -120,13 +118,16 @@ for image in docker.io/library/debian:12 docker.io/library/debian:13 \
         quay.io/rockylinux/rockylinux:8 quay.io/rockylinux/rockylinux:9 quay.io/rockylinux/rockylinux:10 \
         docker.io/library/fedora:45 docker.io/library/amazonlinux:2023 docker.io/opensuse/leap:16.0 \
         quay.io/centos/centos:7; do
-    printf 'Testing %s\n' "$image"
     case "$image" in
         */debian:* | */ubuntu:*) set -- apt "$client_deb" "$server_deb" ;;
         */opensuse/*) set -- zypper "$client_rpm" "$server_rpm" ;;
-        */centos:*) set -- yum "$el7_rpm" ;;
+        */centos:*)
+            [ -n "$el7_rpm" ] || continue
+            set -- yum "$el7_rpm"
+            ;;
         *) set -- dnf "$client_rpm" "$server_rpm" ;;
     esac
+    printf 'Testing %s\n' "$image"
     if ! run_container "$image" "$@"; then
         failed="${failed}${failed:+, }$image"
     fi
