@@ -14,11 +14,11 @@ use crate::crypto::SigningKey;
 
 const VOL: &str = "check-vol";
 
-fn key(byte: u8) -> SigningKey {
+pub(super) fn key(byte: u8) -> SigningKey {
     SigningKey::from_seed(&[byte; 32]).unwrap_or_else(|e| panic!("{e}"))
 }
 
-fn keys_of(signers: &[&SigningKey]) -> TrustedKeys {
+pub(super) fn keys_of(signers: &[&SigningKey]) -> TrustedKeys {
     TrustedKeys::new(signers.iter().map(|k| *k.public_key())).unwrap_or_else(|e| panic!("{e}"))
 }
 
@@ -55,7 +55,7 @@ pub(crate) fn signed_root(mut doc: RootDoc, signers: &[&SigningKey]) -> Vec<u8> 
 }
 
 /// A seq-1 root, the simplest valid head.
-fn first_root(signers: &[&SigningKey]) -> Vec<u8> {
+pub(super) fn first_root(signers: &[&SigningKey]) -> Vec<u8> {
     signed_root(draft(VOL, 1, None), signers)
 }
 

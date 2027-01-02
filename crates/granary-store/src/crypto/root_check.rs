@@ -311,6 +311,8 @@ pub fn compare_signed_roots(
     Ok(missing.map_or(RootComparison::Same, RootComparison::Unknown))
 }
 
+pub mod alpha;
+
 #[cfg(test)]
 mod tests;
 

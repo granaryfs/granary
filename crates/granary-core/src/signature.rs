@@ -49,6 +49,9 @@ pub enum SignatureSuite {
 }
 
 impl SignatureSuite {
+    /// Every supported signing suite, in wire ID order.
+    pub const ALL: &'static [Self] = &[Self::Mldsa87, Self::Mldsa87P384];
+
     /// The exact stored name of this suite.
     #[must_use]
     pub const fn name(self) -> &'static str {
@@ -61,9 +64,7 @@ impl SignatureSuite {
     /// Resolves an exact stored suite name.
     #[must_use]
     pub fn from_name(name: &str) -> Option<Self> {
-        [Self::Mldsa87, Self::Mldsa87P384]
-            .into_iter()
-            .find(|suite| suite.name() == name)
+        Self::ALL.iter().copied().find(|suite| suite.name() == name)
     }
 
     /// The everyday signing algorithm for this suite.
@@ -73,6 +74,73 @@ impl SignatureSuite {
             Self::Mldsa87 => SignatureAlgorithm::Mldsa87,
             Self::Mldsa87P384 => SignatureAlgorithm::Mldsa87P384,
         }
+    }
+}
+
+/// Why an allowed signature suite set was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AllowedSignatureSuitesError {
+    /// No suite was supplied.
+    Empty,
+    /// A suite appeared more than once.
+    Duplicate,
+}
+
+impl fmt::Display for AllowedSignatureSuitesError {
+    /// Describes the refused suite set.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Empty => "allowed signature suite set is empty",
+            Self::Duplicate => "duplicate allowed signature suite",
+        })
+    }
+}
+
+impl std::error::Error for AllowedSignatureSuitesError {}
+
+/// A nonempty set of supported signature suites.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AllowedSignatureSuites(u8);
+
+impl AllowedSignatureSuites {
+    /// Maps each supported suite to its bit in the mask.
+    const fn bit(suite: SignatureSuite) -> u8 {
+        match suite {
+            SignatureSuite::Mldsa87 => 1 << 0,
+            SignatureSuite::Mldsa87P384 => 1 << 1,
+        }
+    }
+
+    /// Allows every supported signature suite.
+    #[must_use]
+    pub const fn all() -> Self {
+        Self(Self::bit(SignatureSuite::Mldsa87) | Self::bit(SignatureSuite::Mldsa87P384))
+    }
+
+    /// Builds a nonempty set from distinct supported suites.
+    ///
+    /// # Errors
+    /// Returns [`AllowedSignatureSuitesError::Empty`] for an empty slice and
+    /// [`AllowedSignatureSuitesError::Duplicate`] if any suite repeats.
+    pub fn new(suites: &[SignatureSuite]) -> Result<Self, AllowedSignatureSuitesError> {
+        if suites.is_empty() {
+            return Err(AllowedSignatureSuitesError::Empty);
+        }
+        let mut mask = 0_u8;
+        for &suite in suites {
+            let bit = Self::bit(suite);
+            if mask & bit != 0 {
+                return Err(AllowedSignatureSuitesError::Duplicate);
+            }
+            mask |= bit;
+        }
+        Ok(Self(mask))
+    }
+
+    /// Checks whether `suite` is in this allowed set.
+    #[must_use]
+    pub const fn contains(self, suite: SignatureSuite) -> bool {
+        self.0 & Self::bit(suite) != 0
     }
 }
 
@@ -358,23 +426,19 @@ impl std::error::Error for ParseKeyFingerprintError {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "no runtime publisher trust caller uses this set yet"
-    )
-)]
 mod publisher_fingerprints {
     use super::{KeyFingerprint, fmt};
 
     const MAX_PUBLISHER_FINGERPRINTS: usize = 8;
 
     /// Why a publisher fingerprint set was refused.
-    #[derive(Debug, PartialEq, Eq)]
-    pub(super) enum PublisherFingerprintSetError {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum PublisherFingerprintSetError {
+        /// No fingerprint was supplied.
         Empty,
+        /// More than eight fingerprints were supplied.
         TooMany,
+        /// A fingerprint appeared more than once.
         Duplicate,
     }
 
@@ -389,15 +453,20 @@ mod publisher_fingerprints {
         }
     }
 
+    impl std::error::Error for PublisherFingerprintSetError {}
+
     /// One to eight distinct publisher fingerprints in input order.
-    #[derive(Debug)]
-    pub(super) struct PublisherFingerprints(Vec<KeyFingerprint>);
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct PublisherFingerprints(Vec<KeyFingerprint>);
 
     impl PublisherFingerprints {
         /// Copies a nonempty, bounded list after checking each fingerprint for repeats.
-        pub(super) fn new(
-            fingerprints: &[KeyFingerprint],
-        ) -> Result<Self, PublisherFingerprintSetError> {
+        ///
+        /// # Errors
+        /// Returns [`PublisherFingerprintSetError::Empty`] for no entries,
+        /// [`PublisherFingerprintSetError::TooMany`] above eight entries, and
+        /// [`PublisherFingerprintSetError::Duplicate`] if any entry repeats.
+        pub fn new(fingerprints: &[KeyFingerprint]) -> Result<Self, PublisherFingerprintSetError> {
             if fingerprints.is_empty() {
                 return Err(PublisherFingerprintSetError::Empty);
             }
@@ -416,11 +485,20 @@ mod publisher_fingerprints {
         }
 
         /// The validated fingerprints in input order.
-        pub(super) fn as_slice(&self) -> &[KeyFingerprint] {
+        #[must_use]
+        pub fn as_slice(&self) -> &[KeyFingerprint] {
             &self.0
+        }
+
+        /// Checks whether `fingerprint` is in this publisher fingerprint set.
+        #[must_use]
+        pub fn contains(&self, fingerprint: KeyFingerprint) -> bool {
+            self.0.contains(&fingerprint)
         }
     }
 }
+
+pub use publisher_fingerprints::{PublisherFingerprintSetError, PublisherFingerprints};
 
 #[cfg(test)]
 mod tests;

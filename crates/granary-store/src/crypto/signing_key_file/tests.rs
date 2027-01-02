@@ -5,6 +5,20 @@ use super::*;
 use crate::crypto::tests::signed_bytes;
 use granary_core::secure_random::EntropyUnavailable;
 
+/// Builds a deterministic test signer for either suite using the file-key backend.
+#[track_caller]
+pub(in crate::crypto) fn test_signer(suite: SignatureSuite, seed: u8) -> Signer {
+    let key = match suite {
+        SignatureSuite::Mldsa87 => {
+            FileKey::Standard(mldsa87::SigningKey::from_seed(&[seed; 32]).unwrap())
+        }
+        SignatureSuite::Mldsa87P384 => {
+            FileKey::Hybrid(Box::new(mldsa87_p384::tests::imported_key(seed, seed)))
+        }
+    };
+    Signer::new(suite, key).unwrap()
+}
+
 struct TestRandom(u8);
 
 impl SecureRandom for TestRandom {

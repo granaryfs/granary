@@ -892,6 +892,78 @@ impl std::fmt::Display for RootIdentityError {
 
 impl std::error::Error for RootIdentityError {}
 
+/// Why a decoded root disagreed with the volume or sequence a caller expected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RootLocationError {
+    /// The root names another volume than the one it was read from.
+    VolumeMismatch {
+        /// The volume the caller asked for.
+        expected: String,
+        /// The volume the root names.
+        found: String,
+    },
+    /// The root carries another sequence than the one it was read at.
+    SeqMismatch {
+        /// The sequence the caller asked for.
+        expected: u64,
+        /// The sequence the root carries.
+        found: u64,
+    },
+}
+
+impl std::fmt::Display for RootLocationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::VolumeMismatch { expected, found } => {
+                write!(f, "root names volume {found}, expected {expected}")
+            }
+            Self::SeqMismatch { expected, found } => {
+                write!(f, "root carries seq {found}, expected {expected}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for RootLocationError {}
+
+impl From<RootLocationError> for RootIdentityError {
+    fn from(error: RootLocationError) -> Self {
+        match error {
+            RootLocationError::VolumeMismatch { expected, found } => {
+                Self::VolumeMismatch { expected, found }
+            }
+            RootLocationError::SeqMismatch { expected, found } => {
+                Self::SeqMismatch { expected, found }
+            }
+        }
+    }
+}
+
+/// Checks that a decoded root names the expected volume and sequence, in that order.
+///
+/// # Errors
+/// Returns [`RootLocationError::VolumeMismatch`] before [`RootLocationError::SeqMismatch`].
+pub fn check_expected_location(
+    found_volume: &VolumeName,
+    found_seq: u64,
+    expected_volume: &str,
+    expected_seq: u64,
+) -> Result<(), RootLocationError> {
+    if found_volume.as_str() != expected_volume {
+        return Err(RootLocationError::VolumeMismatch {
+            expected: expected_volume.to_owned(),
+            found: found_volume.as_str().to_owned(),
+        });
+    }
+    if found_seq != expected_seq {
+        return Err(RootLocationError::SeqMismatch {
+            expected: expected_seq,
+            found: found_seq,
+        });
+    }
+    Ok(())
+}
+
 /// Decode `bytes` strictly as the root of `volume` at `seq`.
 ///
 /// A signature or a hash link proves which BYTES were committed to, never
@@ -903,18 +975,7 @@ impl std::error::Error for RootIdentityError {}
 /// decode, volume, seq.
 pub fn decode_expected(bytes: &[u8], volume: &str, seq: u64) -> Result<RootDoc, RootIdentityError> {
     let doc = decode_root(bytes).map_err(RootIdentityError::Decode)?;
-    if doc.volume.as_str() != volume {
-        return Err(RootIdentityError::VolumeMismatch {
-            expected: volume.to_owned(),
-            found: doc.volume.as_str().to_owned(),
-        });
-    }
-    if doc.seq != seq {
-        return Err(RootIdentityError::SeqMismatch {
-            expected: seq,
-            found: doc.seq,
-        });
-    }
+    check_expected_location(&doc.volume, doc.seq, volume, seq)?;
     Ok(doc)
 }
 
