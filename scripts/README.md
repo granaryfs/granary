@@ -94,6 +94,11 @@ does not drive `cmd_unit`; the unit check runs only through `linux-container.sh 
 - **[`shield-benchmark.py`](shield-benchmark.py)** — the [benchmark of the origin shield](../docs/origin-shield-benchmark.md),
   with [`fleet-loadgen.py`](fleet-loadgen.py) as its clients. CI runs only its [tests](test-shield-benchmark.py),
   which also check the committed result again.
+- **[`measure-version-pickup.py`](measure-version-pickup.py)** — measures what a mount asks for the newest
+  version, and how long a new one takes to reach a reader. The [plan for moving mounts](../docs/moving-mounts-plan.md)
+  has the results. Needs root on Linux. CI does not run it or its [tests](test-version-pickup.py).
+  [`probes/fuse-version-switch.py`](probes/fuse-version-switch.py) shows what the kernel does when files change
+  under a mount.
 - **[`ci-mounts.sh`](ci-mounts.sh)** — lists, checks or reaps the CI FUSE lane's mounts.
 - **[`client-archive-mount.py`](client-archive-mount.py)** — checks the native static
   client archive with a local server and real Linux FUSE as an ordinary user.
