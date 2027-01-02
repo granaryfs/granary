@@ -14,7 +14,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use granary_client::publication_config::CredentialContext;
-use granary_client::{InstantClock, MonotonicClock as _};
+use granary_client::{HANDSHAKE_REFUSED_REMEDY, InstantClock, MonotonicClock as _};
 pub(crate) use granary_core::terminal_text::{one_line, shell_quote, shell_word};
 use granary_net::pin::SpkiPin;
 
@@ -155,7 +155,12 @@ pub(crate) fn recovery_remedy(error: &str, reason: Option<&str>) -> Option<(Stri
     } else {
         name
     };
-    Some((named_refusal_sentence(sentence, name), can_retry))
+    let mut sentence = named_refusal_sentence(sentence, name);
+    if reason == Some(HANDSHAKE_REFUSED_REMEDY) {
+        sentence.push(' ');
+        sentence.push_str(HANDSHAKE_REFUSED_REMEDY);
+    }
+    Some((sentence, can_retry))
 }
 
 /// Names the refused publication whose changes are missing from the mount state.

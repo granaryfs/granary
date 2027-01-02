@@ -10,8 +10,9 @@ and it does not show how many clients a server can carry.
 
 ## Run it
 
-You need Linux, the [Rust toolchain](dev-environment.md), Python 3.11 or newer, `curl`,
-`openssl`, `git` and `shasum`. You do not need root. From a clean checkout:
+You need Linux, the [Rust toolchain](dev-environment.md), Python 3.11 or newer with
+OpenSSL 3.5 or later, `curl`, `openssl`, `git` and `shasum`. You do not need root.
+From a clean checkout:
 
 ```sh
 python3 scripts/shield-benchmark.py run --results ~/shield-benchmark

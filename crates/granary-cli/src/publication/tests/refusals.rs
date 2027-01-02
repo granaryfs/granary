@@ -902,6 +902,71 @@ fn direct_error_categories_use_typed_variants() {
     }
 }
 
+/// Every fixed phrase for a store or authority error keeps its text and outcome
+/// after a refused handshake, adds what `GranaryFS` needs once, and leaves out
+/// the server's text.
+#[test]
+fn a_refused_handshake_adds_the_needed_key_exchange_to_fixed_phrases() {
+    let refused = || RootStoreError::HandshakeRefused("TEST_SENTINEL".into());
+    let other = || RootStoreError::Backend("TEST_SENTINEL".into());
+    for errors in [
+        [refused(), other()].map(|error| RecoveryError::Preparation(PublishError::Remote(error))),
+        [refused(), other()]
+            .map(|put_error| RecoveryError::Preparation(PublishError::Unresolved { put_error })),
+        [(refused(), other()), (other(), other())].map(|(put_error, probe_error)| {
+            RecoveryError::Preparation(PublishError::ProbeUnresolved {
+                put_error,
+                probe_error,
+            })
+        }),
+        [(other(), refused()), (other(), other())].map(|(put_error, probe_error)| {
+            RecoveryError::Preparation(PublishError::ProbeUnresolved {
+                put_error,
+                probe_error,
+            })
+        }),
+        [refused(), other()].map(RecoveryError::Remote),
+    ] {
+        let [(outcome, text), (other_outcome, other_text)] = errors.map(|error| {
+            let mut report = InvocationReport::new(None);
+            recovery_error(&mut report, &args(Path::new("/unit")), &error);
+            assert!(!report.json().contains("TEST_SENTINEL"));
+            (report.outcome, report.diagnostic.unwrap())
+        });
+        assert_eq!(outcome, other_outcome);
+        assert_eq!(text, format!("{other_text}. {HANDSHAKE_REFUSED_REMEDY}"));
+    }
+}
+
+/// A refused handshake leaves the newest version as unavailable as any other
+/// failed store call does, so `--expect-root` gets the same outcome and next
+/// step, and the phrase adds what `GranaryFS` needs.
+#[tokio::test]
+async fn an_expected_root_behind_a_refused_handshake_is_unavailable() {
+    let (_dir, mut args, _store, key, _protected) = setup();
+    args.replace = Replace::Expected(None);
+    let trust = TrustedKeys::new([*key.public_key()]).unwrap();
+    let mut reports = Vec::new();
+    for error in [
+        RootStoreError::HandshakeRefused("TEST_SENTINEL".into()),
+        RootStoreError::Backend("TEST_SENTINEL".into()),
+    ] {
+        let mut report = InvocationReport::new(None);
+        let start = ready(Err::<Option<VerifiedHead>, _>(HeadReadError::Read(
+            PublishError::Remote(error),
+        )));
+        let head = read_head_before_source(&args, start, &mut report, Some(&trust)).await;
+        assert!(head.is_err());
+        assert!(!report.json().contains("TEST_SENTINEL"));
+        reports.push((report.outcome, report.diagnostic.unwrap(), report.next_step));
+    }
+    let [refused, other] = reports.try_into().unwrap();
+    assert!(other.1.contains("--expect-root could not be checked"));
+    assert!(other.2.is_some());
+    let text = format!("{}. {HANDSHAKE_REFUSED_REMEDY}", other.1);
+    assert_eq!(refused, (other.0, text, other.2));
+}
+
 /// A failed remote store call is a backend error (exit 6), the same class as
 /// a failed remote call during recovery, and names the call and its status.
 #[test]

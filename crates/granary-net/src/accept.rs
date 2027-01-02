@@ -47,6 +47,7 @@ use tokio::time::timeout;
 
 use crate::alpn::Protocol;
 use crate::identity::{ConnectionIdentity, Identified};
+use crate::pin::is_key_exchange_mismatch;
 use crate::preface::{PrefaceDeadline, PrefaceTimeout};
 use crate::shutdown_ack::ShutdownAck;
 
@@ -668,7 +669,9 @@ async fn connection<IO, S, B>(
     let stream = match until_shutdown(&mut shutdown, handshake).await {
         Some(Ok(Ok(stream))) => stream,
         Some(Ok(Err(error))) => {
-            tracing::warn!(%error, "tls handshake failed");
+            let reason = is_key_exchange_mismatch(&error)
+                .then_some("the client does not offer the X25519MLKEM768 key exchange");
+            tracing::warn!(%error, reason, "tls handshake failed");
             return;
         }
         Some(Err(_expired)) => {

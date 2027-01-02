@@ -527,14 +527,15 @@ for the two sequential operations.
 | ML-DSA-87 | 6,327 / 15,854 | 11,400 / 27,900 |
 | ML-DSA-87 + P-384 (calculated) | 4,416 / 4,511 | 7,097 / 6,456 |
 
-The planned GranaryFS TLS policy will restrict TLS 1.3 to the
-X25519MLKEM768 group. Certificate keys and handshake signatures will be
-limited to ECDSA P-384 with SHA-384 and ML-DSA-87. The same list will
+GranaryFS clients, servers and metrics listeners use TLS 1.3 with the
+X25519MLKEM768 key exchange and refuse a peer that does not offer it.
+The planned policy will also limit certificate keys and handshake
+signatures to ECDSA P-384 with SHA-384 and ML-DSA-87. The same list will
 apply to client certificates and their certification chains. Server
 authentication will use the pinned SPKI and its handshake proof without
 chain validation. A P-384 certificate gives classical identity assurance.
-TLS is independent of the volume suite. Proxies will pass TLS through,
-and metrics collectors on that endpoint will need the same exchange.
+TLS is independent of the volume suite. Proxies must pass TLS through,
+and metrics collectors need the same key exchange.
 The guide will use P-384 certificates and the loopback server ML-DSA-87.
 
 Object-store connections have their own TLS settings. They offer

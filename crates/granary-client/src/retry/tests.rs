@@ -103,10 +103,11 @@ impl tower_service::Service<hyper::Uri> for AlertConnector {
 
 #[tokio::test]
 async fn tls_refusals_stop_resends_only_during_startup() {
-    use rustls::AlertDescription::{InternalError, UnknownCA};
+    use rustls::AlertDescription::{HandshakeFailure, InternalError, UnknownCA};
 
     for (alert, startup_decision) in [
         (UnknownCA, None),
+        (HandshakeFailure, None),
         (InternalError, Some((RetryClass::Unsent, false))),
     ] {
         let client = crate::http_store::pooled_client_builder()

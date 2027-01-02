@@ -147,6 +147,9 @@ class Q3Controls(unittest.TestCase):
             runner.validate(document)
 
     def setUp(self):
+        openssl = patch.object(runner.ssl, "OPENSSL_VERSION", "OpenSSL 3.5.0")
+        openssl.start()
+        self.addCleanup(openssl.stop)
         self.temporary = tempfile.TemporaryDirectory(prefix="q3-schema-")
         root = Path(self.temporary.name).resolve()
         self.log = root / "cell.log"
@@ -5432,6 +5435,32 @@ generic-receive-offload: off
                    for i in range(0, 20_000, 200)]
         path.write_text(header + "".join(samples))
         return path, header, samples
+
+    def test_old_openssl_refuses_the_modes_that_connect(self):
+        """Stop before the work directory exists, except for the pivot, which sends no request."""
+        children = ["--work", "unused", "--server-child", "server", "--client-child", "client", "--gran", "gran"]
+        for mode, connects in (
+            ("--loopback-smoke", True),
+            ("--network-measurement", True),
+            ("--recovery-measurement", True),
+            ("--pivot-measurement", False),
+        ):
+            with (
+                self.subTest(mode=mode),
+                patch.object(sys, "argv", ["q3-measurement.py", mode, *children]),
+                patch.object(runner.ssl, "OPENSSL_VERSION", "OpenSSL 3.0.13 30 Jan 2024"),
+                patch.object(runner, "new_work") as new_work,
+                patch.object(runner, "run_pivot_measurement", return_value={}),
+                patch("sys.stdout", new_callable=io.StringIO),
+                patch("sys.stderr", new_callable=io.StringIO) as stderr,
+            ):
+                self.assertEqual(runner.main(), int(connects))
+                self.assertEqual(new_work.called, not connects)
+                if connects:
+                    self.assertRegex(
+                        json.loads(stderr.getvalue())["reason"],
+                        "^tls-key-exchange-missing: this Python uses OpenSSL 3.0.13, .*OpenSSL 3.5 or later$",
+                    )
 
     def test_cross_volume_export_and_refusals(self):
         path, header, samples = self.cross_volume_fixture()

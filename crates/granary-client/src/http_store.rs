@@ -30,7 +30,8 @@
 //! The seams return it, the shared conformance bodies assert its variants,
 //! and a parallel enum would split the surface at the one boundary that
 //! must not lose information. Proven connection failures are `Transport`.
-//! Pin refusals are `PeerRefused`, and unclassified failures are `Backend`.
+//! Pin refusals are `PeerRefused`, a handshake that the server refuses without
+//! a reason is `HandshakeRefused`, and unclassified failures are `Backend`.
 //! Responses the client refuses, such as a body over its cap or
 //! an extent the request could not have produced, are `RefusedResponse`.
 //! The resend policy uses the outcome of the wire attempt independently of
@@ -54,7 +55,9 @@ use granary_core::rootstore::{
     HintRead, HintToken, RefusalKind, RootStore, RootStoreError, SEQ_KEY_DIGITS, filter_above,
     format_hint_body, parse_hint_body,
 };
-use granary_net::pin::{PinSetError, PinnedServerVerifier, SpkiPin, is_pin_rejection};
+use granary_net::pin::{
+    PinSetError, PinnedServerVerifier, SpkiPin, is_handshake_failure_alert, is_pin_rejection,
+};
 use granary_net::tls::client_tls_config;
 use granary_store::bounds::{META_MAX_BYTES, ROOT_MAX_BYTES};
 use http_body_util::{BodyExt, Full};
@@ -109,6 +112,14 @@ const TOKEN_NOT_FOUND: &str = "not-found";
 /// shipped connector produces, and truncating a pathological chain
 /// costs a diagnostic rather than the process.
 const CHAIN_MAX: usize = 16;
+
+/// What a command says after the server refused the TLS handshake without a
+/// reason ([`RootStoreError::HandshakeRefused`]).
+///
+/// It names what `GranaryFS` needs and no cause, because the alert can have
+/// other causes than a missing key exchange.
+pub const HANDSHAKE_REFUSED_REMEDY: &str = "The server refused the TLS handshake. \
+    GranaryFS needs a server that supports the X25519MLKEM768 key exchange.";
 
 /// Render `error`'s whole `source()` chain onto the END of `text`, one
 /// link's `Display` per step, bounded at [`CHAIN_MAX`] links — no prefix,
@@ -1127,7 +1138,9 @@ impl HttpStore {
     /// Preserves a connect or send failure's evidence and renders the last attempt.
     ///
     /// The typed pin check appends the configured pin values to a final
-    /// pin refusal. When a resend retains evidence of an earlier TLS error,
+    /// pin refusal. A `handshake_failure` alert gets
+    /// [`HANDSHAKE_REFUSED_REMEDY`] while the client connects. On an open
+    /// connection the same alert refuses no handshake. When a resend retains evidence of an earlier TLS error,
     /// that evidence constrains classification. The last attempt's bounded
     /// error chain supplies the diagnostic.
     fn transport_failure(
@@ -1143,6 +1156,13 @@ impl HttpStore {
             self.pin_rejected.store(true, Ordering::Relaxed);
             let _ = write!(text, " — pin mismatch: {}", self.rendered_pins());
             return RootStoreError::PeerRefused(text);
+        }
+        let connecting = error
+            .downcast_ref::<hyper_util::client::legacy::Error>()
+            .is_some_and(hyper_util::client::legacy::Error::is_connect);
+        if connecting && is_handshake_failure_alert(error) {
+            let _ = write!(text, ". {HANDSHAKE_REFUSED_REMEDY}");
+            return RootStoreError::HandshakeRefused(text);
         }
         store_failure(error, text, prior_tls_error)
     }

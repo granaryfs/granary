@@ -366,6 +366,14 @@ pub enum RootStoreError {
     /// typed so that the error of one call can say why it failed, without a look
     /// at the store, which other calls use at the same time.
     PeerRefused(String),
+    /// The peer ended the TLS handshake of the last attempt with the
+    /// `handshake_failure` alert, so that attempt sent no request. An earlier
+    /// attempt of the same call may have reached the peer. The alert does not
+    /// say why. The text is a message like the one of [`Self::Backend`].
+    ///
+    /// For every caller this is a call without an answer, as `Backend` is. It is
+    /// typed for the same reason as [`Self::PeerRefused`].
+    HandshakeRefused(String),
     /// A connection could not be made or could not deliver a complete answer.
     Transport {
         /// Evidence the transport exposed for this failure.
@@ -398,6 +406,7 @@ impl RootStoreError {
             Self::Elapsed { .. } => "elapsed",
             Self::UnexpectedStatus { .. } => "unexpected-status",
             Self::PeerRefused(_) => "peer-refused",
+            Self::HandshakeRefused(_) => "handshake-refused",
             Self::Transport { .. } | Self::Backend(_) => "backend",
         }
     }
@@ -459,7 +468,10 @@ impl std::fmt::Display for RootStoreError {
             // `granary-client`'s `RouteError::Store` keeps `object
             // store:` and is CORRECT: it renders an `object_store`
             // builder failure, on the one route that really has one.
-            Self::PeerRefused(msg) | Self::Transport { message: msg, .. } | Self::Backend(msg) => {
+            Self::PeerRefused(msg)
+            | Self::HandshakeRefused(msg)
+            | Self::Transport { message: msg, .. }
+            | Self::Backend(msg) => {
                 write!(f, "store: {msg}")
             }
         }

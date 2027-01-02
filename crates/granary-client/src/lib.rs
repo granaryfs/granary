@@ -231,8 +231,8 @@ pub use harvest::{
 };
 pub use head::HeadContext;
 pub use http_store::{
-    CONNECT_TIMEOUT, HttpStore, HttpStoreError, SEAM_DEADLINE_BASE, SEAM_FLOOR_RATE_BYTES_PER_SEC,
-    UPLOAD_PROGRESS_BUDGET, WireByteHandle,
+    CONNECT_TIMEOUT, HANDSHAKE_REFUSED_REMEDY, HttpStore, HttpStoreError, SEAM_DEADLINE_BASE,
+    SEAM_FLOOR_RATE_BYTES_PER_SEC, UPLOAD_PROGRESS_BUDGET, WireByteHandle,
 };
 #[doc(hidden)]
 pub use http_store::{content_range_of, pooled_client_builder, tcp_connector};

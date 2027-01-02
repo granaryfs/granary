@@ -10,7 +10,8 @@ use std::future::{Ready, pending, ready};
 use std::sync::atomic::AtomicUsize;
 
 use rcgen::CertifiedKey;
-use rustls::{ClientConfig, RootCertStore};
+use rustls::crypto::{CryptoProvider, SupportedKxGroup, aws_lc_rs};
+use rustls::{ClientConfig, NamedGroup, RootCertStore};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadBuf, duplex};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio_rustls::{TlsConnector, client::TlsStream};
@@ -51,9 +52,13 @@ impl Fixture {
     }
 
     fn client(&self, offer: Option<&[u8]>) -> TlsConnector {
+        self.client_from(crate::crypto_provider(), offer)
+    }
+
+    fn client_from(&self, provider: CryptoProvider, offer: Option<&[u8]>) -> TlsConnector {
         let mut roots = RootCertStore::empty();
         roots.add(self.cert.cert.der().clone()).unwrap();
-        let mut client = ClientConfig::builder_with_provider(Arc::new(crate::crypto_provider()))
+        let mut client = ClientConfig::builder_with_provider(Arc::new(provider))
             .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
             .with_root_certificates(roots)
@@ -862,6 +867,73 @@ async fn metrics_linux_tls_head_byte_cap_with_controlled_reads() {
             let (server, _) = listener.accept().await.unwrap();
             measure_head(&f, client, server, len, split).await;
         }
+    }
+}
+
+/// A collector with only a classical key exchange gets no page from either
+/// listener, and the listener reports nothing, as for every failed handshake.
+/// A collector with rustls's defaults uses X25519MLKEM768.
+#[tokio::test]
+async fn collector_needs_the_hybrid_key_exchange_in_both_profiles() {
+    let f = fixture();
+    let cert = f.cert.cert.pem();
+    let key = f.cert.signing_key.serialize_pem();
+    let server_profile =
+        || Configuration::for_server(f.endpoint, &TOKEN, cert.as_bytes(), key.as_bytes()).unwrap();
+    let with_groups = |kx_groups| CryptoProvider {
+        kx_groups,
+        ..aws_lc_rs::default_provider()
+    };
+    for (profile, config) in [
+        ("client", &(|| f.config()) as &dyn Fn() -> Configuration),
+        ("server", &server_profile),
+    ] {
+        for group in [
+            aws_lc_rs::kx_group::X25519,
+            aws_lc_rs::kx_group::SECP256R1,
+            aws_lc_rs::kx_group::SECP384R1,
+        ] {
+            let (_stop, shutdown) = watch::channel(false);
+            let (tx, mut events) = unbounded_channel();
+            let service = Arc::new(Service::new(config(), render, report(tx)));
+            let (client, server) = duplex(32_768);
+            let worker = tokio::spawn(connection(server, service, shutdown));
+            let collector = f.client_from(with_groups(vec![group]), None);
+            let error = timeout(WATCHDOG, connect(&collector, f.endpoint, client))
+                .await
+                .unwrap()
+                .expect_err("a classical key exchange must be refused");
+            assert!(
+                crate::pin::is_handshake_failure_alert(&error),
+                "{profile}, {:?}: {error:?}",
+                group.name()
+            );
+            timeout(WATCHDOG, worker).await.unwrap().unwrap();
+            assert!(events.try_recv().is_err(), "{profile} reported a handshake");
+        }
+
+        let (client, server) = duplex(32_768);
+        let acceptor = config().acceptor;
+        let collector = f.client_from(aws_lc_rs::default_provider(), None);
+        let accepting = tokio::spawn(async move { acceptor.accept(server).await });
+        let client = timeout(WATCHDOG, connect(&collector, f.endpoint, client))
+            .await
+            .unwrap()
+            .unwrap();
+        let _server = timeout(WATCHDOG, accepting)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            client
+                .get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .map(SupportedKxGroup::name),
+            Some(NamedGroup::X25519MLKEM768),
+            "{profile}"
+        );
     }
 }
 

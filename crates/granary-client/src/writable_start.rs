@@ -11,9 +11,10 @@ use crate::mount::MountMetrics;
 use crate::observe::{self, FailureClass, OperationKind};
 use crate::publication_store::StoreOpenError;
 use crate::{
-    Cache, CacheOrigin, CoordinationError, FaultControl, HttpStore, IntentCompletion, IntentReply,
-    IntentTransportError, MountError, MountOptions, MountSession, OverlayConfig, OverlayEntry,
-    OverlayError, OverlayIo, OverlayKind, PendingIntent, SharedWritableStore, Store, WritableStore,
+    Cache, CacheOrigin, CoordinationError, FaultControl, HANDSHAKE_REFUSED_REMEDY, HttpStore,
+    IntentCompletion, IntentReply, IntentTransportError, MountError, MountOptions, MountSession,
+    OverlayConfig, OverlayEntry, OverlayError, OverlayIo, OverlayKind, PendingIntent,
+    SharedWritableStore, Store, WritableStore,
 };
 use granary_core::{
     binstore::BinStore,
@@ -427,8 +428,8 @@ fn coordination_cause(error: &CoordinationError) -> String {
     };
     match recovery {
         crate::RecoveryError::Remote(error) => remote_cause(error),
-        crate::RecoveryError::Authority(AuthorityError::Transport(_)) => {
-            format!("authority: {SERVER_CAUSE}")
+        crate::RecoveryError::Authority(AuthorityError::Transport(error)) => {
+            format!("authority: {}", server_cause(error.is_handshake_refused()))
         }
         crate::RecoveryError::Authority(AuthorityError::Elapsed) => {
             "authority: the server did not answer in time".to_owned()
@@ -459,6 +460,16 @@ fn coordination_cause(error: &CoordinationError) -> String {
     }
 }
 
+/// [`SERVER_CAUSE`], with [`HANDSHAKE_REFUSED_REMEDY`] after a refused
+/// handshake.
+fn server_cause(handshake_refused: bool) -> String {
+    if handshake_refused {
+        format!("{SERVER_CAUSE}. {HANDSHAKE_REFUSED_REMEDY}")
+    } else {
+        SERVER_CAUSE.to_owned()
+    }
+}
+
 /// The cause of a failed read from the server.
 fn remote_cause(error: &granary_core::rootstore::RootStoreError) -> String {
     use granary_core::rootstore::RootStoreError;
@@ -466,8 +477,9 @@ fn remote_cause(error: &granary_core::rootstore::RootStoreError) -> String {
         RootStoreError::PeerRefused(_)
         | RootStoreError::Transport { .. }
         | RootStoreError::Backend(_) => {
-            format!("remote: {SERVER_CAUSE}")
+            format!("remote: {}", server_cause(false))
         }
+        RootStoreError::HandshakeRefused(_) => format!("remote: {}", server_cause(true)),
         RootStoreError::Elapsed { operation, after } => format!(
             "remote: the server did not answer {operation} within {} seconds",
             after.as_secs()
@@ -2177,6 +2189,13 @@ where
         }
         Ok(StatusResponse::Refused(StatusRefusal::NoLog)) => {
             return Err(refusal("WritableAuthorityUninitialised"));
+        }
+        Err(AuthorityError::Transport(error)) if error.is_handshake_refused() => {
+            return Err(WritableStartError::RefusedBecause {
+                name: "WritableAuthorityUnavailable",
+                class: FailureClass::Unavailable,
+                reason: HANDSHAKE_REFUSED_REMEDY.to_owned(),
+            });
         }
         Ok(StatusResponse::ServiceUnavailable(_) | StatusResponse::Internal)
         | Err(AuthorityError::Transport(_) | AuthorityError::Elapsed) => {

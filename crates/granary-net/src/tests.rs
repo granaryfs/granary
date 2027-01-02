@@ -16,3 +16,13 @@
 fn provider_has_suites() {
     assert!(!super::crypto_provider().cipher_suites.is_empty());
 }
+
+#[test]
+fn provider_has_only_the_hybrid_key_exchange() {
+    let groups: Vec<_> = super::crypto_provider()
+        .kx_groups
+        .iter()
+        .map(|group| group.name())
+        .collect();
+    assert_eq!(groups, [rustls::NamedGroup::X25519MLKEM768]);
+}

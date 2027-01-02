@@ -30,20 +30,22 @@ use std::time::Duration;
 use granary_net::alpn::{self, ALPN_H2, ALPN_HTTP11, GRANARY_ALPN};
 use granary_net::config::parse_pin_set;
 use granary_net::pin::{
-    PIN_LEN, PIN_SET_MAX, PinSetError, PinnedServerVerifier, SpkiPin, spki_digest,
+    PIN_LEN, PIN_SET_MAX, PinSetError, PinnedServerVerifier, SpkiPin, is_handshake_failure_alert,
+    is_key_exchange_mismatch, spki_digest,
 };
-use granary_net::tls::client_tls_config;
+use granary_net::tls::{ClientAuth, client_tls_config, server_tls_config};
 use proptest::prelude::*;
 use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::CryptoProvider;
+use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
+use rustls::crypto::{CryptoProvider, SupportedKxGroup};
 use rustls::internal::msgs::codec::{Codec, Reader};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::sign::{CertifiedKey, SingleCertAndKey};
 use rustls::{
-    CertificateError, ClientConfig, ClientConnection, ConnectionCommon, DigitallySignedStruct,
-    Error, PeerIncompatible, RootCertStore, ServerConfig, ServerConnection, SideData,
-    SignatureScheme,
+    AlertDescription, CertificateError, ClientConfig, ClientConnection, ConnectionCommon,
+    DigitallySignedStruct, Error, HandshakeKind, NamedGroup, PeerIncompatible, RootCertStore,
+    ServerConfig, ServerConnection, SideData, SignatureScheme,
 };
 
 // ---------------------------------------------------------------- fixtures
@@ -184,8 +186,12 @@ fn client_with(verifier: Arc<dyn ServerCertVerifier>, alpn: &[&[u8]]) -> ClientC
 /// by default, so the *default* config would negotiate TLS 1.2 happily.
 /// Production configs must explicitly restrict negotiation to TLS 1.3;
 /// this harness proves the mechanism.
+///
+/// It uses rustls's default provider. A TLS 1.2 client with `GranaryFS`'s
+/// provider names no key exchange group at all, so a server refuses that
+/// message and not the version.
 fn tls12_client(verifier: Arc<dyn ServerCertVerifier>) -> ClientConfig {
-    let mut config = ClientConfig::builder_with_provider(provider())
+    let mut config = ClientConfig::builder_with_provider(Arc::new(default_provider()))
         .with_protocol_versions(&[&rustls::version::TLS12])
         .unwrap_or_else(|e| panic!("client versions: {e}"))
         .dangerous()
@@ -207,9 +213,11 @@ fn production_client(pins: Vec<SpkiPin>) -> ClientConfig {
 
 /// A TLS-1.2-only SERVER. The mirror of [`tls12_client`], and the peer
 /// the production client's TLS-1.3-only configuration must refuse: TLS 1.2
-/// is offered by the far end, not by the client itself.
+/// is offered by the far end, not by the client itself. It uses rustls's
+/// default provider, with which it serves a TLS 1.2 client, so only its
+/// version is in the way.
 fn tls12_server(party: &Party, alpn: &[&[u8]]) -> ServerConfig {
-    let mut config = ServerConfig::builder_with_provider(provider())
+    let mut config = ServerConfig::builder_with_provider(Arc::new(default_provider()))
         .with_protocol_versions(&[&rustls::version::TLS12])
         .unwrap_or_else(|e| panic!("server versions: {e}"))
         .with_no_client_auth()
@@ -1139,4 +1147,165 @@ fn production_client_config_leaves_alpn_empty() {
         "the connector populates ALPN and panics on a pre-filled list, got {:?}",
         config.alpn_protocols
     );
+}
+
+// ------------------------------------------------------- the key exchange
+
+/// The classical groups that rustls's default provider offers.
+const CLASSICAL_GROUPS: [&dyn SupportedKxGroup; 3] =
+    [kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1];
+
+/// rustls's default provider with `groups` as its key exchanges, in order.
+fn offering(groups: &[&'static dyn SupportedKxGroup]) -> Arc<CryptoProvider> {
+    Arc::new(CryptoProvider {
+        kx_groups: groups.to_vec(),
+        ..default_provider()
+    })
+}
+
+/// A TLS 1.3 client that pins `party` and is not a `GranaryFS` client.
+fn foreign_client(provider: Arc<CryptoProvider>, party: &Party) -> ClientConfig {
+    ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap_or_else(|e| panic!("client versions: {e}"))
+        .dangerous()
+        .with_custom_certificate_verifier(pin_verifier(vec![party.pin()]))
+        .with_no_client_auth()
+}
+
+/// A TLS 1.3 server that is not a `GranaryFS` server.
+fn foreign_server(provider: Arc<CryptoProvider>, party: &Party) -> ServerConfig {
+    ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap_or_else(|e| panic!("server versions: {e}"))
+        .with_no_client_auth()
+        .with_single_cert(vec![party.cert.clone()], party.key())
+        .unwrap_or_else(|e| panic!("server cert: {e}"))
+}
+
+fn production_server(party: &Party) -> ServerConfig {
+    server_tls_config(vec![party.cert.clone()], party.key(), ClientAuth::None)
+        .unwrap_or_else(|e| panic!("server config: {e}"))
+}
+
+/// Checks that the server proves the missing key exchange and that the client
+/// learns only that the handshake failed.
+#[track_caller]
+fn assert_no_common_group(client: ClientConfig, server: ServerConfig, peer: NamedGroup) {
+    let mut client = ClientConnection::new(Arc::new(client), server_name())
+        .unwrap_or_else(|e| panic!("client connection: {e}"));
+    let mut server = ServerConnection::new(Arc::new(server))
+        .unwrap_or_else(|e| panic!("server connection: {e}"));
+
+    let refusal = transfer(&mut client, &mut server).err();
+    assert_eq!(
+        refusal,
+        Some(Error::PeerIncompatible(
+            PeerIncompatible::NoKxGroupsInCommon
+        )),
+        "the server's error with a peer that offers only {peer:?}"
+    );
+    let alert = transfer(&mut server, &mut client).err();
+    assert_eq!(
+        alert,
+        Some(Error::AlertReceived(AlertDescription::HandshakeFailure)),
+        "the client's error with a peer that offers only {peer:?}"
+    );
+
+    let (refusal, alert) = refusal.zip(alert).unwrap_or_else(|| unreachable!());
+    assert!(is_key_exchange_mismatch(&refusal) && !is_key_exchange_mismatch(&alert));
+    assert!(is_handshake_failure_alert(&alert) && !is_handshake_failure_alert(&refusal));
+}
+
+#[test]
+fn client_with_only_a_classical_key_exchange_is_refused() {
+    let real = mint(15);
+    for group in CLASSICAL_GROUPS {
+        assert_no_common_group(
+            foreign_client(offering(&[group]), &real),
+            production_server(&real),
+            group.name(),
+        );
+    }
+}
+
+#[test]
+fn server_with_only_a_classical_key_exchange_is_refused() {
+    let real = mint(16);
+    for group in CLASSICAL_GROUPS {
+        assert_no_common_group(
+            production_client(vec![real.pin()]),
+            foreign_server(offering(&[group]), &real),
+            group.name(),
+        );
+    }
+}
+
+/// Every connection with a `GranaryFS` side uses X25519MLKEM768, also when
+/// the peer prefers a classical group.
+#[test]
+fn every_connection_uses_the_hybrid_key_exchange() {
+    let real = mint(17);
+    let prefers_x25519 = || offering(&[kx_group::X25519, kx_group::X25519MLKEM768]);
+    let ours = || production_client(vec![real.pin()]);
+    for (what, client, server) in [
+        ("both sides are GranaryFS", ours(), production_server(&real)),
+        (
+            "the client has rustls's defaults",
+            foreign_client(Arc::new(default_provider()), &real),
+            production_server(&real),
+        ),
+        (
+            "the server has rustls's defaults",
+            ours(),
+            foreign_server(Arc::new(default_provider()), &real),
+        ),
+        (
+            "the client prefers X25519",
+            foreign_client(prefers_x25519(), &real),
+            production_server(&real),
+        ),
+        (
+            "the server prefers X25519",
+            ours(),
+            foreign_server(prefers_x25519(), &real),
+        ),
+    ] {
+        let (client, server) = expect_handshake(client, server);
+        let groups = [
+            client.negotiated_key_exchange_group(),
+            server.negotiated_key_exchange_group(),
+        ]
+        .map(|group| group.map(SupportedKxGroup::name));
+        assert_eq!(groups, [Some(NamedGroup::X25519MLKEM768); 2], "{what}");
+    }
+}
+
+/// A resumed connection makes a new key exchange, so the limit holds there
+/// too. `GranaryFS` clients resume nothing, so the client here is a foreign one.
+/// It prefers X25519, so the server asks it once for another key share.
+#[test]
+fn resumed_connection_uses_the_hybrid_key_exchange() {
+    let real = mint(18);
+    let prefers_x25519 = offering(&[kx_group::X25519, kx_group::X25519MLKEM768]);
+    let client = Arc::new(foreign_client(prefers_x25519, &real));
+    let server = Arc::new(production_server(&real));
+    for kind in [
+        HandshakeKind::FullWithHelloRetryRequest,
+        HandshakeKind::Resumed,
+    ] {
+        let mut client = ClientConnection::new(Arc::clone(&client), server_name()).unwrap();
+        let mut server = ServerConnection::new(Arc::clone(&server)).unwrap();
+        pump(&mut client, &mut server).unwrap();
+        // The server sends its tickets after the handshake.
+        transfer(&mut server, &mut client).unwrap();
+        assert_eq!(server.handshake_kind(), Some(kind));
+        assert_eq!(
+            server
+                .negotiated_key_exchange_group()
+                .map(SupportedKxGroup::name),
+            Some(NamedGroup::X25519MLKEM768),
+            "{kind:?}"
+        );
+    }
 }

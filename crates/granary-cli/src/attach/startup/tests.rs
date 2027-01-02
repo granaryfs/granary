@@ -223,6 +223,7 @@ enum Connection {
     Serve,
     WrongPin,
     UnknownIssuer,
+    HandshakeFailure,
     InternalError,
     CutHandshake,
     Unavailable,
@@ -383,10 +384,14 @@ impl StartupPeer {
 /// Relay a connection or supply a handshake result before HTTP.
 async fn relay_connection(mut client: tokio::net::TcpStream, step: Connection, target: String) {
     match step {
-        Connection::UnknownIssuer | Connection::InternalError | Connection::CutHandshake => {
+        Connection::UnknownIssuer
+        | Connection::HandshakeFailure
+        | Connection::InternalError
+        | Connection::CutHandshake => {
             let alert = match step {
-                Connection::UnknownIssuer => Some(48), // unknown_ca
-                Connection::InternalError => Some(80), // internal_error
+                Connection::UnknownIssuer => Some(48),    // unknown_ca
+                Connection::HandshakeFailure => Some(40), // handshake_failure
+                Connection::InternalError => Some(80),    // internal_error
                 _ => None,
             };
             // Read the ClientHello's record header before sending a fatal alert.
@@ -457,6 +462,7 @@ fn assert_startup_refusal(
     let refusal_text = match refusal {
         Connection::WrongPin => "pin mismatch",
         Connection::UnknownIssuer => "UnknownCA",
+        Connection::HandshakeFailure => granary_client::HANDSHAKE_REFUSED_REMEDY,
         _ => unreachable!(),
     };
     assert_eq!(
@@ -478,7 +484,11 @@ fn assert_startup_refusal(
 
 #[test]
 fn startup_wait_ends_on_the_first_refusal_during_discovery() {
-    for refusal in [Connection::WrongPin, Connection::UnknownIssuer] {
+    for refusal in [
+        Connection::WrongPin,
+        Connection::UnknownIssuer,
+        Connection::HandshakeFailure,
+    ] {
         for resend in [Connection::Unavailable, Connection::Stall] {
             assert_startup_refusal(&[], &[], refusal, resend, 0);
         }

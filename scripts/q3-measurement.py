@@ -18,6 +18,7 @@ import math
 import os
 from pathlib import Path
 import re
+import runpy
 import signal
 import socket
 import ssl
@@ -311,6 +312,11 @@ SAMPLE_FIELDS = frozenset(
     + DURABLE_COUNT_FIELDS
     + PUBLISHED_COUNT_FIELDS
 )
+
+
+MISSING_KEY_EXCHANGE = runpy.run_path(
+    str(Path(__file__).with_name("fleet-loadgen.py"))
+)["missing_key_exchange"]
 
 
 class Refused(ValueError):
@@ -7721,6 +7727,9 @@ def main():
                 not args.recovery_measurement or args.gran is not None,
                 "schema-missing: gran",
             )
+            # The pivot sends no request of its own, so it needs no TLS client.
+            missing = None if args.pivot_measurement else MISSING_KEY_EXCHANGE()
+            require(missing is None, f"tls-key-exchange-missing: {missing}")
             work = new_work(args.work)
             if args.pivot_measurement:
                 print(json.dumps(run_pivot_measurement(args.server_child, work), sort_keys=True))

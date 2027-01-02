@@ -39,10 +39,19 @@ pub mod settings;
 mod shutdown_ack;
 pub mod tls;
 
-/// The process-wide TLS provider: aws-lc-rs, always.
+/// The TLS provider of `GranaryFS` clients, servers and metrics listeners:
+/// aws-lc-rs with X25519MLKEM768 as its only key exchange.
+///
+/// A peer without X25519MLKEM768 is refused, so no connection falls back to a
+/// classical key exchange. The limit to TLS 1.3 is not here but in the
+/// configurations of [`tls`]. Connections to object stores have their own
+/// provider in `granary-store`.
 #[must_use]
 pub fn crypto_provider() -> rustls::crypto::CryptoProvider {
-    rustls::crypto::aws_lc_rs::default_provider()
+    rustls::crypto::CryptoProvider {
+        kx_groups: vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768],
+        ..rustls::crypto::aws_lc_rs::default_provider()
+    }
 }
 
 #[cfg(test)]

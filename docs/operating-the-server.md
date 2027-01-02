@@ -347,7 +347,9 @@ Set `GRANARY_METRICS_LISTEN=on` in the unit's existing environment file (or
 `Environment=GRANARY_METRICS_LISTEN=on` in a systemd drop-in). Run
 `sudo systemctl daemon-reload` after editing the unit or a drop-in, then run
 `sudo systemctl restart granary-server`. Verify the endpoint from the collector
-host with curl 8.3 or later. The bearer comes from a file.
+host with curl 8.3 or later. GranaryFS accepts only the X25519MLKEM768 key
+exchange, so curl and the collector need a TLS library that has it, such as
+OpenSSL 3.5 or later. The bearer comes from a file.
 
 ```sh
 sudo -u prometheus curl --fail --silent --show-error --cacert /etc/prometheus/granary/tls.crt --variable bearer@/etc/prometheus/granary/token --expand-header 'Authorization: Bearer {{bearer:trim}}' https://127.0.0.1:9843/metrics

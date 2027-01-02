@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::{
-    CoordinationError, FailureClass, MountError, OverlayError, WritableStartError,
-    check_mount_table_in, invalid, refusal,
+    CoordinationError, FailureClass, HANDSHAKE_REFUSED_REMEDY, MountError, OverlayError,
+    SERVER_CAUSE, WritableStartError, check_mount_table_in, invalid, refusal,
 };
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt as _;
@@ -325,6 +325,38 @@ fn start_errors_print_the_error_they_hold() {
         ),
     ] {
         assert_eq!((error.name(), error.to_string()), (name, expected));
+    }
+}
+
+/// Every start error that hides a refused handshake behind a fixed sentence
+/// adds what `GranaryFS` needs, without the server's text.
+#[test]
+fn start_errors_name_the_key_exchange_after_a_refused_handshake() {
+    use crate::{RecoveryError, ResolveError};
+    use granary_core::rootstore::RootStoreError;
+
+    let refused = || RootStoreError::HandshakeRefused("private-sentinel".to_owned());
+    for (error, origin) in [
+        (
+            WritableStartError::ReadView(MountError::Resolve(ResolveError::Remote(refused()))),
+            "remote",
+        ),
+        (
+            CoordinationError::Recovery(RecoveryError::Remote(refused())).into(),
+            "remote",
+        ),
+        (
+            CoordinationError::Recovery(RecoveryError::Authority(
+                crate::AuthorityError::Transport(crate::TransportError::new(&refused())),
+            ))
+            .into(),
+            "authority",
+        ),
+    ] {
+        let text = error.to_string();
+        let expected = format!("{origin}: {SERVER_CAUSE}. {HANDSHAKE_REFUSED_REMEDY}");
+        assert!(text.ends_with(&expected), "{text}");
+        assert!(!text.contains("private-sentinel"), "{text}");
     }
 }
 
