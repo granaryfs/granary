@@ -773,13 +773,15 @@ unsafe extern "C" {{ fn hook(); }}
     def test_a_table_of_functions_counts_and_a_jump_table_does_not(self):
         # An entry holds the distance from the start of its table or from itself. A table of functions names the
         # start of hook, and a jump table names places inside it. By chance, the last entry of the last table would
-        # also name the start if it counted from itself.
+        # also name the start if it counted from itself. The place 8 is data without a name that points to hook.
         for entries, callers in (("other - table, here - table", ["gran::main"]), ("other - ., here - .", ["gran::main"]),
+                                 ("here + 6 - table, 8b - table", ["gran::main"]),
                                  ("here + 6 - table, here + 4 - table", []), ("here + 6 - table, here - .", [])):
             with self.subTest(entries=entries):
                 library = f"""{OBJECT_STORE}
 core::arch::global_asm!(".pushsection .text.hook,\\"ax\\"", ".globl hook", "hook: here: .long {{sign}} - .", ".skip 8", ".popsection",
     ".pushsection .text.other,\\"ax\\"", "other: .skip 8", ".popsection",
+    ".pushsection .data.rel.ro.pointer,\\"aw\\"", ".balign 8", "8: .quad hook", ".popsection",
     ".pushsection .rodata.table,\\"a\\"", ".globl table", "table: .long {entries}", ".popsection", sign = sym aws_lc_rs::rsa::sign);
 unsafe extern "C" {{ fn hook(); static table: u8; }}
 #[inline(never)] pub fn put() -> bool {{ core::hint::black_box(hook as *const ()).is_null() }}
@@ -789,6 +791,22 @@ unsafe extern "C" {{ fn hook(); static table: u8; }}
                     "object_store::fetch(", "u8::from(object_store::put()) ^ object_store::fetch("))
                 self.assertEqual(result.stderr.splitlines(), [f"gran: {self.new_use(caller, RSA_SIGN)}" for caller in callers])
                 self.assertEqual(result.returncode, int(bool(callers)))
+
+    def test_an_arm64_table_of_functions_counts(self):
+        # LLVM writes such a table with this type. The second entry also holds its own place, which is four.
+        references = object.__new__(SIGNATURES["References"])
+        references.sections = [(0x1000, 0x1004), (0x1010, 0x1014), (0x2000, 0x2008)]
+        references.starts, references.named = [0x1000, 0x1010, 0x2000], {0x1000, 0x1010}
+        lines = """Relocation section '.rela.rodata' at offset 0x40 contains 2 entries:
+    Offset             Info             Type               Symbol's Value  Symbol's Name + Addend
+0000000000002000  000000010000013a R_AARCH64_PLT32        0000000000001000 .text + 0
+0000000000002004  000000010000013a R_AARCH64_PLT32        0000000000001000 .text + 14
+
+Relocation section '.rela.text' at offset 0x70 contains 1 entry:
+0000000000001000  000000010000011b R_AARCH64_CALL26       0000000000001000 .text + 10
+"""
+        with mock.patch.dict(references.read_references.__globals__, run_tool=lambda *_: lines):
+            self.assertEqual(references.read_references(Path("gran")), {0: {2}, 1: {0, 2}})
 
     def test_a_function_outside_the_known_sections_is_refused(self):
         # The linker's map lists a section without a dot in another form.

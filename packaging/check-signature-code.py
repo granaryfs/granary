@@ -174,6 +174,7 @@ SYMBOL = re.compile(
     r"(\d+|UND|ABS)(?: (\S*)(?: \(\d+\))?)?\s*")
 NO_SYMBOL = re.compile(r"\s*|Symbol table '.*' contains \d+ entr(?:y|ies):|\s+Num:\s+Value\s.*")
 REFERENCE = re.compile(r"([0-9a-f]{16})  [0-9a-f]{16} (R_\w+) +([0-9a-f]{16}) (\S+) ([+-]) ([0-9a-f]+)\s*$")
+CODE = (".text", ".init", ".fini")
 NO_REFERENCE = re.compile(r"\s*$|\s+Offset\s|[0-9a-f]{16}  [0-9a-f]{16} R_\w+_NONE\s")
 
 
@@ -296,7 +297,7 @@ class References:
             if line.startswith("Relocation section"):
                 table = line.split("'")[1]
                 in_code = None if re.match(r"\.rela\.(dyn|plt|eh_frame|gcc_except_table|debug)", table) else (
-                    table in (".rela.text", ".rela.init", ".rela.fini"))
+                    table.removeprefix(".rela") in CODE)
                 continue
             if in_code is None or NO_REFERENCE.match(line):
                 continue
@@ -315,18 +316,21 @@ class References:
             if by_section:
                 target += int(sign + addend, 16)
             targets = {target}
-            relative = kind in ("R_X86_64_PC32", "R_X86_64_PLT32", "R_AARCH64_PREL32")
+            relative = kind in ("R_X86_64_PC32", "R_X86_64_PLT32", "R_AARCH64_PREL32", "R_AARCH64_PLT32")
             if relative and table == ".rela.rodata":
                 # A table of functions names their starts, and a jump table names places inside one. An entry
                 # counts from the start of its table, and then its addend also holds its own place there, or
                 # from itself. The compiler gives each table a section. Some entries of a jump table would name
-                # a start by chance if they counted from themselves, but never the first one.
+                # a start by chance if they counted from themselves, but never the first one. So the first entry
+                # must come before the others in the output of readelf, and GNU ld writes them in that order.
                 start = self.starts[source]
                 if place == start and target in self.named:
                     function_tables.add(source)
-                if by_section:
-                    from_start = {target - place + start}
-                    targets = (targets | from_start if source in function_tables else from_start) & self.named
+                from_start = target - place + start
+                if by_section and symbol not in CODE:
+                    targets = {target, from_start}  # Data can have no name, and no jump table points to it.
+                elif by_section:
+                    targets = ({target, from_start} if source in function_tables else {from_start}) & self.named
             elif relative and by_section and kind.startswith("R_X86_64"):
                 # x86-64 counts from the end of the instruction, which is the end of the four address
                 # bytes unless a constant follows, as in a comparison. Such an instruction only reads or
