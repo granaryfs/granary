@@ -183,14 +183,19 @@ def run_tool(*command, **options):
                           env={**os.environ, "LC_ALL": "C"}, **options).stdout
 
 
+def full_name(symbol):
+    """Return a demangled name without crate hashes and closures."""
+    return re.sub(r"\[[0-9a-f]+\]|::\{[^{}]*\}", "", symbol).replace("->", "")
+
+
 def plain_name(symbol):
     """Return a demangled name without crate hashes, closures and generic arguments.
 
     The type at the start keeps its arguments if only they name a GranaryFS crate.
     """
-    name = re.sub(r"\[[0-9a-f]+\]|::\{[^{}]*\}", "", symbol).replace("->", "")
-    # Only a leading <Type> or <Type as Trait> stays, without its own arguments.
-    kept, depth, allowed, leading = [], 0, int(name.startswith("<")), 0
+    name = full_name(symbol)
+    # Only a leading <Type>, <Type as Trait> or <<Type as Trait>::Type> stays, without its own arguments.
+    kept, depth, allowed, leading = [], 0, len(re.match("<*", name)[0]), 0
     for index, char in enumerate(name):
         depth += char == "<"
         if depth <= allowed:
@@ -269,10 +274,13 @@ class References:
         if len(plain) != len(symbols):
             raise ValueError(f"c++filt returned {len(plain)} names for {len(symbols)} symbols")
         names = defaultdict(set)
-        for (address, _), name in zip(symbols, map(plain_name, plain)):
-            section = self.section_at(int(address, 16))
+        self.with_our_types = set()
+        for (address, _), symbol in zip(symbols, plain):
+            name, section = plain_name(symbol), self.section_at(int(address, 16))
             if section is not None:
                 names[section].add(name)
+                if is_granaryfs(full_name(symbol)):
+                    self.with_our_types.add(section)
             elif is_granaryfs(name) or SIGNATURE_CODE.match(name):
                 raise ValueError(f"the map of {program.name} has no section for {name}")
         self.named = {int(address, 16) for address, _ in symbols}
@@ -281,6 +289,7 @@ class References:
     def read_references(self, program):
         """Return the sections that refer to each section."""
         sources = defaultdict(set)
+        function_tables = set()
         in_code = None
         from_code = from_data = False
         for line in run_tool("readelf", "--relocs", "--wide", program).splitlines():
@@ -295,33 +304,39 @@ class References:
             if reference is None:
                 raise ValueError(f"{program.name} has a reference that this script cannot read: {line.strip()}")
             address, kind, value, symbol, sign, addend = reference.groups()
-            target = int(value, 16)
+            target, place = int(value, 16), int(address, 16)
             if not target:
                 continue
-            source = self.section_at(int(address, 16))
+            source = self.section_at(place)
             if source is None:
                 raise ValueError(f"the map of {program.name} has no section at {address}")
-            if symbol.startswith("."):
-                # The symbol is an output section, so the addend selects the place in it.
-                relative = kind in ("R_X86_64_PC32", "R_X86_64_PLT32", "R_AARCH64_PREL32")
+            # A symbol with a dot is an output section, so the addend selects the place in it.
+            by_section = symbol.startswith(".")
+            if by_section:
                 target += int(sign + addend, 16)
-                if relative and table == ".rela.rodata":
-                    # An entry of a table counts from the start of the table, so its addend also holds its own
-                    # place there. The compiler gives each table a section. A table of functions names their
-                    # starts, and a jump table names places inside one.
-                    target -= int(address, 16) - self.starts[source]
-                    if target not in self.named:
-                        continue
-                elif relative and kind.startswith("R_X86_64"):
-                    # x86-64 counts from the end of the instruction, which is the end of the four address
-                    # bytes unless a constant follows, as in a comparison. Such an instruction only reads or
-                    # writes data there. It cannot call a function or load its address, so it hides no path.
-                    target += 4
-            target = self.section_at(target)
-            if target is not None and target != source:
-                sources[target].add(source)
-                from_code = from_code or in_code
-                from_data = from_data or not in_code
+            targets = {target}
+            relative = kind in ("R_X86_64_PC32", "R_X86_64_PLT32", "R_AARCH64_PREL32")
+            if relative and table == ".rela.rodata":
+                # A table of functions names their starts, and a jump table names places inside one. An entry
+                # counts from the start of its table, and then its addend also holds its own place there, or
+                # from itself. The compiler gives each table a section. Some entries of a jump table would name
+                # a start by chance if they counted from themselves, but never the first one.
+                start = self.starts[source]
+                if place == start and target in self.named:
+                    function_tables.add(source)
+                if by_section:
+                    from_start = {target - place + start}
+                    targets = (targets | from_start if source in function_tables else from_start) & self.named
+            elif relative and by_section and kind.startswith("R_X86_64"):
+                # x86-64 counts from the end of the instruction, which is the end of the four address
+                # bytes unless a constant follows, as in a comparison. Such an instruction only reads or
+                # writes data there. It cannot call a function or load its address, so it hides no path.
+                targets = {target + 4}
+            for target in map(self.section_at, targets):
+                if target is not None and target != source:
+                    sources[target].add(source)
+                    from_code = from_code or in_code
+                    from_data = from_data or not in_code
         for part, found in (("code", from_code), ("data", from_data)):
             if not found:
                 raise ValueError(f"{program.name} has no references from {part}, "
@@ -333,7 +348,11 @@ class References:
 
         A path ends at another signature function, which has callers of its own.
         A path that starts without a GranaryFS function, such as in .init_array,
-        has the caller NO_CALLER. Leave out the paths through the crates in avoid.
+        has the caller NO_CALLER. Leave out the paths through the crates in avoid,
+        but not those through a generic function of such a crate with a GranaryFS
+        type, since our code can be inlined there. The result is empty if only the
+        crates in avoid reach the function, or if it is only in a cycle that
+        nothing enters.
         """
         found, seen, pending = set(), {function}, [function]
         while pending:
@@ -348,7 +367,8 @@ class References:
                     continue
                 if own:
                     found |= own
-                elif not self.names[source] or any(avoid.isdisjoint(crates_of(name)) for name in self.names[source]):
+                elif source in self.with_our_types or not self.names[source] or any(
+                        avoid.isdisjoint(crates_of(name)) for name in self.names[source]):
                     pending.append(source)
         return found
 

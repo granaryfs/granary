@@ -204,6 +204,12 @@ The script has these limits:
   given, the check names the function that chose the target, not the caller.
 - It knows four functions of AWS-LC that sign and verify, and does not look
   further into that C code, which names every algorithm.
+- It gives no line for a signature function that only rustls, rustls-webpki or
+  rcgen reach, if only a path around them counts, or for functions that only call
+  each other.
+- It misses a table of functions that starts in the middle of a section. The
+  compiler gives each table a section of its own. It also misses an entry that
+  counts from itself if the first entry of its table names no function.
 - It does not notice signature code that it has no name for, such as our own or
   that of a new package. Only review finds that.
 - The second link must load the same code and data as the released program. That

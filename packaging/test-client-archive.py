@@ -553,6 +553,7 @@ RUSTLS = """#![no_std]
 pub trait Key { fn sign(&self, data: &[u8]) -> u8; }
 pub struct Boxed<T>(pub T);
 impl<T: Key> Key for Boxed<T> { #[inline(never)] fn sign(&self, data: &[u8]) -> u8 { self.0.sign(data) ^ 2 } }
+#[inline(never)] pub fn use_key<T: Key>(key: &T, data: &[u8]) -> u8 { key.sign(core::hint::black_box(data)) ^ 6 }
 """
 GRAN = """
 use std::hint::black_box;
@@ -668,15 +669,25 @@ sys.exit(script["main"](sys.argv[3:]))
                                     f"pub fn sign(key: &[u8]) -> u8 {{ {function}(key) ^ 32 }} }}")
                 self.assert_refused(result, self.new_use("gran::pin::sign", function))
 
-    def test_a_granaryfs_type_inside_a_library_type_is_refused(self):
-        # The library calls the method through a trait object, so no other GranaryFS function is on the path.
-        result = self.check("black_box(&rustls::Boxed(pin::Key) as &dyn rustls::Key).sign(key);", """
+    def test_a_granaryfs_type_inside_library_code_is_refused(self):
+        # The library calls the first method through a trait object, so no other GranaryFS function is on the path.
+        # The second is inlined into a generic function of the library, so its caller counts.
+        for call, caller in (("black_box(&rustls::Boxed(pin::Key) as &dyn rustls::Key).sign(key)",
+                              "<rustls::Boxed<gran::pin::Key> as rustls::Key>::sign"),
+                             ("rustls::use_key(&pin::Key, key)", "gran::main")):
+            with self.subTest(call=call):
+                result = self.check(f"black_box({call});", """
 mod pin {
     pub struct Key;
     impl rustls::Key for Key { #[inline(always)] fn sign(&self, data: &[u8]) -> u8 { aws_lc_rs::ec::sign(data) ^ 32 } }
 }
 """)
-        self.assert_refused(result, self.new_use("<rustls::Boxed<gran::pin::Key> as rustls::Key>::sign", EC_SIGN))
+                self.assert_refused(result, self.new_use(caller, EC_SIGN))
+
+    def test_a_projected_type_keeps_its_crate(self):
+        name = SIGNATURES["plain_name"]("<<rustls[1a]::A<u8> as core[2b]::ops::Deref>::Target>::method::<<u8 as core[2b]::ops::Add>::Output>")
+        self.assertEqual(name, "<<rustls::A as core::ops::Deref>::Target>::method")
+        self.assertIn("rustls", SIGNATURES["crates_of"](name))
 
     def test_the_shared_functions_are_signature_code(self):
         # These are the names in the real programs, with their versions and hashes.
@@ -760,13 +771,16 @@ unsafe extern "C" {{ fn hook(); }}
         self.assert_refused(result, self.new_use("no GranaryFS function", RSA_SIGN))
 
     def test_a_table_of_functions_counts_and_a_jump_table_does_not(self):
-        # Both hold distances from their own start. The first names the start of hook, the second a place inside it.
-        for place, callers in (("here", ["gran::main"]), ("here + 4", [])):
-            with self.subTest(place=place):
+        # An entry holds the distance from the start of its table or from itself. A table of functions names the
+        # start of hook, and a jump table names places inside it. By chance, the last entry of the last table would
+        # also name the start if it counted from itself.
+        for entries, callers in (("other - table, here - table", ["gran::main"]), ("other - ., here - .", ["gran::main"]),
+                                 ("here + 6 - table, here + 4 - table", []), ("here + 6 - table, here - .", [])):
+            with self.subTest(entries=entries):
                 library = f"""{OBJECT_STORE}
 core::arch::global_asm!(".pushsection .text.hook,\\"ax\\"", ".globl hook", "hook: here: .long {{sign}} - .", ".skip 8", ".popsection",
-    ".pushsection .rodata.table,\\"a\\"", ".globl table", "table: .long here + 6 - table, {place} - table", ".popsection",
-    sign = sym aws_lc_rs::rsa::sign);
+    ".pushsection .text.other,\\"ax\\"", "other: .skip 8", ".popsection",
+    ".pushsection .rodata.table,\\"a\\"", ".globl table", "table: .long {entries}", ".popsection", sign = sym aws_lc_rs::rsa::sign);
 unsafe extern "C" {{ fn hook(); static table: u8; }}
 #[inline(never)] pub fn put() -> bool {{ core::hint::black_box(hook as *const ()).is_null() }}
 #[inline(never)] pub fn pick() -> bool {{ core::hint::black_box(&raw const table).is_null() }}
