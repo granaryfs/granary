@@ -28,6 +28,7 @@ from unittest import mock
 PACKAGING = Path(__file__).resolve().parent
 CHECKER = run_path(str(PACKAGING / "check-client-archive.py"))
 NOTICES = CHECKER["NOTICES"]
+SIGNATURES = run_path(str(PACKAGING / "check-signature-code.py"))
 DEBIAN = run_path(str(PACKAGING / "test-descriptions.py"))
 TARGET = NOTICES["TARGET"]
 TOP = "granary-client-0.0.1-alpha.1-linux-x86_64"
@@ -476,7 +477,15 @@ class StaticClientBuildTest(ScratchTest):
         for name, command in (("cargo", cargo),
                               ("rustc", DEBIAN["rustc_stand_in"](build.sysroot).replace("aarch64-unknown-linux-gnu", host))):
             write(tools / name, f"#!/bin/sh\n{command}\n").chmod(0o755)
-        (tools / "python3").symlink_to(sys.executable)
+        # The stand-in programs hold no Rust code, and SignatureCodeTests covers this script.
+        write(tools / "python3", f"""#!/bin/sh
+case "$2" in
+    packaging/check-signature-code.py)
+        printf '%s\\n' "$CARGO_ENCODED_RUSTFLAGS" "$@" > {shlex.quote(str(build.scratch / "signature-code"))}
+        exit "${{SIGNATURE_CODE_STATUS:-0}}" ;;
+    *) exec {shlex.quote(sys.executable)} "$@" ;;
+esac
+""").chmod(0o755)
         work = build.scratch / "work"
         work.mkdir(exist_ok=True)
         env = {
@@ -488,6 +497,161 @@ class StaticClientBuildTest(ScratchTest):
         result = subprocess.run(["/bin/sh", str((source or PACKAGING.parent) / "packaging" / script), *arguments], cwd=work, env=env,
                                 stdout=stdout, stderr=subprocess.PIPE, text=True, timeout=60)
         return build, work / ARCHIVE, result
+
+
+# Small crates with the names and layers of the real ones, which link in a second.
+AWS_LC_RS = """#![no_std]
+pub mod ed25519 {
+    pub struct EdDSAParameters;
+    impl EdDSAParameters {
+        #[inline(never)] pub fn verify_sig(&self, key: &[u8]) -> bool { core::hint::black_box(key).len() == 32 }
+    }
+}
+pub mod rsa { #[inline(never)] pub fn sign(data: &[u8]) -> u8 { core::hint::black_box(data)[0] ^ 1 } }
+pub mod signature {
+    pub struct UnparsedPublicKey<'a>(pub &'a [u8]);
+    impl UnparsedPublicKey<'_> {
+        #[inline(always)] pub fn verify(&self) -> bool { crate::ed25519::EdDSAParameters.verify_sig(self.0) }
+    }
+}
+"""
+OBJECT_STORE = """#![no_std]
+#[inline(never)] pub fn fetch(data: &[u8]) -> u8 { aws_lc_rs::rsa::sign(core::hint::black_box(data)) ^ 4 }
+pub trait Signer { fn sign(&self, data: &[u8]) -> u8; }
+pub struct Rsa;
+impl Signer for Rsa { fn sign(&self, data: &[u8]) -> u8 { aws_lc_rs::rsa::sign(data) ^ 16 } }
+"""
+GRAN = """
+use std::hint::black_box;
+mod card {
+    #[inline(never)] pub fn check(key: &[u8]) -> bool { aws_lc_rs::signature::UnparsedPublicKey(key).verify() }
+}
+mod store {
+    #[inline(never)] pub fn load(key: &[u8]) -> u8 { object_store::fetch(std::hint::black_box(key)) ^ 8 }
+}
+fn main() {
+    let key = black_box(b"key".as_slice());
+    black_box((card::check(key), store::load(key)));
+"""
+VERIFY = "<aws_lc_rs::ed25519::EdDSAParameters>::verify_sig"
+RSA_SIGN = "aws_lc_rs::rsa::sign"
+
+
+@unittest.skipUnless(sys.platform == "linux", "check-signature-code.py reads ELF programs linked by GNU ld")
+class SignatureCodeTests(ScratchTest):
+    """Check programs made from crates that have the names of the real ones."""
+
+    def check(self, calls="", items="", *, program=GRAN, library=OBJECT_STORE, second="",
+              allowed=(("gran::store::", "object_store", ""),), known=(("gran::card::check", VERIFY),)):
+        """Link gran from the template with more calls and items, then check it against the lists."""
+        scratch = self.scratch()
+        gran = scratch / "release/gran"
+        gran.parent.mkdir()
+        rustc = "rustc --edition 2024 -O -C link-arg=-fuse-ld=bfd -C codegen-units=1 -C symbol-mangling-version=v0 -L ."
+        uses = "--extern aws_lc_rs --extern object_store"
+        build = f"{rustc} --crate-name gran {uses} -o release/gran gran.rs"
+        for name, source, command in (
+            ("aws_lc_rs", AWS_LC_RS, f"{rustc} --crate-type rlib aws_lc_rs.rs"),
+            ("object_store", library, f"{rustc} --crate-type rlib --extern aws_lc_rs object_store.rs"),
+            ("gran", f"{program}{calls}}}\n{items}", build),
+        ):
+            write(scratch / f"{name}.rs", source)
+            result = subprocess.run(shlex.split(command), cwd=scratch, capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        released = gran.read_bytes()
+        lists = {"ALLOWED": {"gran": allowed}, "KNOWN": {"gran": dict.fromkeys(known, "#1")}}
+        result = subprocess.run(
+            [sys.executable, "-I", "-c", """
+from ast import literal_eval
+from runpy import run_path
+import sys
+script = run_path(sys.argv[1])
+script["main"].__globals__.update(literal_eval(sys.argv[2]))
+sys.exit(script["main"](sys.argv[3:]))
+""", PACKAGING / "check-signature-code.py", repr(lists), gran, "--", *shlex.split(f"{second} {build}")],
+            cwd=scratch, capture_output=True, text=True, timeout=60)
+        # The released program stays as it was, and nothing else stays beside it.
+        self.assertEqual(gran.read_bytes(), released)
+        self.assertEqual(list(gran.parent.iterdir()), [gran])
+        return result
+
+    def assert_refused(self, result, *problems):
+        """Expect a failed check with exactly these lines."""
+        self.assertEqual(result.stderr.splitlines(), [f"gran: {problem}" for problem in problems])
+        self.assertEqual(result.returncode, 1)
+
+    @staticmethod
+    def new_use(caller, function):
+        """Return the line for a caller without an entry."""
+        return f"{caller} reaches {function}, which GranaryFS code must not use"
+
+    def test_a_program_with_only_listed_callers_passes(self):
+        result = self.check()
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(result.stdout, "Signature code in gran: 1 allowed uses, 1 to remove\n")
+
+    def test_an_inlined_wrapper_is_noticed_by_the_function_below_it(self):
+        self.assert_refused(self.check(known=()), self.new_use("gran::card::check", VERIFY))
+
+    def test_a_second_caller_of_a_listed_function_is_refused(self):
+        result = self.check("black_box(pin::check(key));", "mod pin { #[inline(never)] pub fn check(key: &[u8]) -> bool "
+                            "{ !aws_lc_rs::signature::UnparsedPublicKey(key).verify() } }")
+        self.assert_refused(result, self.new_use("gran::pin::check", VERIFY))
+
+    def test_a_path_through_only_a_trait_object_is_refused(self):
+        # main names only the table of the trait object, which names the function that signs.
+        result = self.check("black_box(&object_store::Rsa as &dyn object_store::Signer).sign(key);")
+        self.assert_refused(result, self.new_use("gran::main", RSA_SIGN))
+
+    def test_a_new_caller_of_an_allowed_library_is_refused(self):
+        result = self.check("black_box(config::open(key));", "mod config { #[inline(never)] "
+                            "pub fn open(key: &[u8]) -> u8 { object_store::fetch(key) ^ 32 } }")
+        self.assert_refused(result, self.new_use("gran::config::open", RSA_SIGN))
+
+    def test_an_allowed_caller_may_not_go_around_its_library(self):
+        result = self.check(program=GRAN.replace("object_store::fetch(", "aws_lc_rs::rsa::sign("))
+        self.assert_refused(result, self.new_use("gran::store::load", RSA_SIGN),
+                            "nothing matches the allowed caller gran::store::, so remove it from ALLOWED, "
+                            "or correct it if a name changed")
+
+    def test_signature_code_without_a_granaryfs_caller_is_refused(self):
+        # The C library calls every function of .init_array before main.
+        result = self.check(library=f"""{OBJECT_STORE}
+extern "C" fn start() {{ core::hint::black_box(aws_lc_rs::ed25519::EdDSAParameters.verify_sig(&[1])); }}
+#[used] #[unsafe(link_section = ".init_array")] static START: extern "C" fn() = start;
+""", program=GRAN.replace("aws_lc_rs::signature::UnparsedPublicKey(key).verify()", "key.len() == 32"), known=())
+        self.assert_refused(result, self.new_use("no GranaryFS function", VERIFY))
+
+    def test_every_name_of_one_address_counts(self):
+        # The linker may give functions with equal code one address.
+        result = self.check("black_box(sums::add(key));", """
+mod sums { #[inline(never)] pub fn add(key: &[u8]) -> usize { std::hint::black_box(key).len() } }
+std::arch::global_asm!(
+    ".globl _RNvNtCs1_4gran3pin5check", ".set _RNvNtCs1_4gran3pin5check, {check}",
+    ".globl _RNvNtCs1_9aws_lc_rs7ed255196verify", ".set _RNvNtCs1_9aws_lc_rs7ed255196verify, {add}",
+    check = sym card::check, add = sym sums::add);
+""")
+        self.assert_refused(result, self.new_use("gran::main", "aws_lc_rs::ed25519::verify"),
+                            self.new_use("gran::pin::check", VERIFY))
+
+    def test_an_entry_without_a_use_is_refused(self):
+        listed = ("gran::card::check", VERIFY)
+        result = self.check(known=(listed, ("gran::pin::check", VERIFY)),
+                            allowed=(("gran::store::", "object_store", ""), ("gran::config::open", "", "")))
+        self.assert_refused(result, f"gran::pin::check no longer reaches {VERIFY}, so remove this entry of #1 from KNOWN, "
+                            "or correct it if a name changed",
+                            "nothing matches the allowed caller gran::config::open, so remove it from ALLOWED, "
+                            "or correct it if a name changed")
+
+    def test_a_second_link_with_other_code_or_data_is_refused(self):
+        changed = 'option_env!("CHANGED").is_some()'
+        for part, call in (("code", f"if {changed} {{ black_box(card::check(key)); }}"),
+                           ("data", f"static TABLE: u64 = if {changed} {{ 1 }} else {{ 2 }}; black_box(&TABLE);")):
+            with self.subTest(part=part):
+                result = self.check(call, second="env CHANGED=1")
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stderr, "Could not check the signature code: the second link of gran "
+                                 "has other code or data than the program\n")
 
 
 class ArchiveBuildInputTests(StaticClientBuildTest):
@@ -858,6 +1022,17 @@ class ClientArchiveTests(StaticClientBuildTest):
         arguments = (build.scratch / "cargo-arguments").read_text(encoding="utf-8")
         self.assertIn("-p granary-cli -p granary-client -p granary-server", arguments)
         self.assertIn(f"--locked --release --target {TARGET} ", arguments)
+        # The signature check gets both programs and repeats the same build.
+        flags, *check = (build.scratch / "signature-code").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(flags, (build.scratch / "rustflags").read_text(encoding="utf-8"))
+        separator = check.index("--")
+        self.assertEqual([Path(path).name for path in check[2:separator]], ["gran", "granary-server"])
+        self.assertEqual(check[separator + 1:], ["cargo", *arguments.split()])
+
+    def test_a_failed_signature_check_leaves_no_archive(self):
+        _, archive, result = self.build(environment={"SIGNATURE_CODE_STATUS": "1"})
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(list(archive.parent.iterdir()), [])
 
     def test_other_hosts_and_caller_flags_are_refused(self):
         for options, reason in (({"host": "riscv64gc-unknown-linux-gnu"}, "Found riscv64gc-unknown-linux-gnu"),

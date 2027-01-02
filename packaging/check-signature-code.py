@@ -1,0 +1,372 @@
+#!/usr/bin/env python3
+# SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
+# SPDX-License-Identifier: Apache-2.0
+"""Check which GranaryFS functions of a built program can reach Ed25519, RSA or P-256 signature code.
+
+  python3 -I packaging/check-signature-code.py PROGRAM... -- COMMAND...
+
+COMMAND is the build that made the programs. It runs once more with two more
+linker options, which keep the linker's references and its map of the program.
+The program of that second link must have the same code and data. Afterwards the
+released programs are back in their place.
+
+From each signature function, the check follows the references backwards and
+stops at the first GranaryFS function on each path. ALLOWED and KNOWN below hold
+the callers. Any other caller fails, and so does an entry without a caller.
+
+References from data count as much as calls. A trait object names its functions
+in a table, and rustls names its algorithms in lists, so a path may lead through
+data that has no name. Two kinds of references are left out. The unwinder's
+tables name nearly every function. A jump table names places inside the function
+that reads it.
+
+A function that the compiler inlined counts as a part of its caller, so a listed
+caller also covers the functions inside it.
+
+The check cannot tell P-256 from P-384 below rustls and rcgen, because
+aws-lc-rs uses the same functions for both curves. It does not look into the C
+code of AWS-LC, whose shared tables name every algorithm.
+"""
+
+from bisect import bisect_right
+from collections import defaultdict
+from filecmp import cmp
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+# Ed25519, RSA and the functions that accept or make keys of several types. A
+# wrapper can be inlined into its caller, so most rows name a whole module.
+SIGNATURE_CODE = re.compile(r"""[<&]*(?:
+    aws_lc_rs::(?:ed25519|rsa)::
+    | aws_lc_rs::signature::parse_public_key$
+    | rcgen::key_pair::KeyPair>::(?:from_|generate)
+    | rustls::crypto::aws_lc_rs::(?:default_provider$|SUPPORTED_SIG_ALGS$|sign::(?:any_|Ed25519|Rsa))
+    | rustls::crypto::ring::(?:default_provider$|SUPPORTED_SIG_ALGS$|sign::)
+    | (?:ring::(?:ec|ed25519|rsa|signature)|webpki::ring_algs)::
+)""", re.VERBOSE)
+
+CHECK = "<aws_lc_rs::ed25519::EdDSAParameters as aws_lc_rs::signature::VerificationAlgorithm>::verify_sig"
+CHECK_DIGEST = "<aws_lc_rs::ed25519::EdDSAParameters as aws_lc_rs::signature::VerificationAlgorithm>::verify_digest_sig"
+KEY = "<aws_lc_rs::ed25519::Ed25519KeyPair>::"
+SEED = "<aws_lc_rs::ed25519::Seed as aws_lc_rs::encoding::AsBigEndian>::as_be_bytes"
+ANY_KEY = "aws_lc_rs::signature::parse_public_key"
+PROVIDER = "rustls::crypto::aws_lc_rs::default_provider"
+# An allowed caller is a function, or a module that ends in ::, then the crate
+# that all its paths must go through and the start of the signature function.
+# The first use is TLS to object stores.
+STORE_MODULES = (
+    ("granary_store::backend::", "object_store", ""),
+    ("granary_store::http_client::", "", PROVIDER),
+)
+# The second use is the Ed25519 check of a Nix narinfo signature.
+NARINFO_CHECK = (
+    ("<granary_artifact_distribution::nix_release::narinfo::NarInfo>::has_trusted_signature", "",
+     "<aws_lc_rs::ed25519::EdDSAParameters "),
+)
+ALLOWED = {
+    "gran": (
+        *STORE_MODULES,
+        ("gran::publication::direct", "object_store", ""),
+        ("<granary_client::direct_deadline::DirectStoreDeadline as granary_core::rootstore::RootStore>::max_seq",
+         "object_store", ""),
+        ("granary_client::route::open_publish_route_with_client_credential", "object_store", ""),
+    ),
+    "granary-server": (
+        *STORE_MODULES,
+        ("granary_server::authority::content::store::fetch", "object_store", ""),
+        ("granary_server::authority::content::store::scan_pages", "object_store", ""),
+        ("granary_server::config::store_from_env", "object_store", ""),
+        ("granary_server::config::store_from_with", "object_store", ""),
+    ),
+    "granary-artifact-nix-check": NARINFO_CHECK,
+    "granary-artifact-nix-release": NARINFO_CHECK,
+}
+# The callers of today that must go: caller, signature function and the issue
+# that removes the use. Remove an entry together with its use. Add none.
+KNOWN = {
+    "gran": {
+        ("<granary_net::credential::ClientCertifiedKey>::from_pem", PROVIDER): "#684",
+        ("granary_net::crypto_provider", PROVIDER): "#684",
+        ("granary_net::tls::client_tls_config", PROVIDER): "#684",
+        ("granary_net::tls::server_tls_config", PROVIDER): "#684",
+        ("granary_net::connection_card::check_publisher_key", ANY_KEY): "#682",
+        ("granary_net::connection_card::check_publisher_key", CHECK): "#682",
+        ("granary_net::connection_card::check_publisher_key", CHECK_DIGEST): "#682",
+        ("<granary_store::crypto::SigningKey>::from_seed", f"{KEY}from_seed_unchecked"): "#682",
+        ("<granary_store::crypto::SigningKey>::from_seed_and_public_key", f"{KEY}from_seed_and_public_key"): "#682",
+        ("<granary_store::crypto::SigningKey>::generate", f"{KEY}generate"): "#682",
+        ("<granary_store::crypto::SigningKey>::generate", f"{KEY}seed"): "#682",
+        ("<granary_store::crypto::SigningKey>::generate", SEED): "#682",
+        ("granary_store::crypto::root_check::check_head", CHECK): "#682",
+        ("granary_store::crypto::root_check::check_signatures", CHECK): "#682",
+        ("granary_store::crypto::verify", CHECK): "#682",
+    },
+    "granary-server": {
+        ("granary_net::tls::server_tls_config", PROVIDER): "#684",
+        # loopback_identity, inlined into its caller.
+        ("granary_server::command_line", "<rcgen::key_pair::KeyPair>::generate_for"): "#684",
+        ("granary_server::command_line", "<aws_lc_rs::rsa::key::KeyPair>::public_modulus_len"): "#684",
+        ("granary_server::command_line", "<aws_lc_rs::rsa::key::KeyPair>::sign"): "#684",
+        ("granary_net::connection_card::check_publisher_key", ANY_KEY): "#682",
+        ("granary_net::connection_card::check_publisher_key", CHECK): "#682",
+        ("granary_net::connection_card::check_publisher_key", CHECK_DIGEST): "#682",
+        ("<granary_store::crypto::SigningKey>::generate", f"{KEY}generate"): "#682",
+        ("<granary_store::crypto::SigningKey>::generate", f"{KEY}seed"): "#682",
+        ("<granary_store::crypto::SigningKey>::generate", SEED): "#682",
+        ("granary_store::crypto::root_check::check_head", CHECK): "#682",
+        ("granary_store::crypto::root_check::check_signatures", CHECK): "#682",
+    },
+}
+NO_CALLER = "no GranaryFS function"
+
+MAP_ENTRY = re.compile(r" (?P<name>\.\S+)?\s+0x(?P<start>[0-9a-f]+)\s+0x(?P<size>[0-9a-f]+) (?P<file>\S.*)")
+SYMBOL = re.compile(r"\s*\d+: ([0-9a-f]+)\s+\S+ (?:FUNC|OBJECT|NOTYPE)\s+\S+\s+\S+\s+\d+ (\S+)")
+REFERENCE = re.compile(r"([0-9a-f]{16})  [0-9a-f]{16} (R_\w+) +([0-9a-f]{16}) (\S+) ([+-]) ([0-9a-f]+)")
+
+
+def run_tool(*command, **options):
+    """Return the output of a binutils command."""
+    return subprocess.run(command, check=True, stdout=subprocess.PIPE, text=True, errors="backslashreplace",
+                          env={**os.environ, "LC_ALL": "C"}, **options).stdout
+
+
+def plain_name(symbol):
+    """Return a demangled name without crate hashes, closures and generic arguments."""
+    name = re.sub(r"\[[0-9a-f]+\]|::\{[^{}]*\}", "", symbol).replace("->", "")
+    # Only a leading <Type> or <Type as Trait> stays, without its own arguments.
+    kept, depth, allowed = [], 0, int(name.startswith("<"))
+    for char in name:
+        depth += char == "<"
+        if depth <= allowed:
+            kept.append(char)
+        if char == ">":
+            depth -= 1
+            allowed = min(allowed, depth)
+    return re.sub(r"(::)+", "::", "".join(kept)).rstrip(":")
+
+
+def crates_of(name):
+    """Return the crates of a plain name, which for a trait method are those of its type and of the trait."""
+    return re.findall(r"(?:^[<&*(]*| as )(?:(?:mut|dyn|const) )*(\w+)::", name)
+
+
+def is_granaryfs(name):
+    """Check whether a plain name belongs to gran or to a granary_* crate."""
+    return any(re.fullmatch(r"gran|granary_\w+", crate) for crate in crates_of(name))
+
+
+class References:
+    """The sections that the linker kept in a program, their names and the references between them."""
+
+    def __init__(self, program, link_map):
+        self.sections = self.read_map(link_map)
+        self.starts = [start for start, _ in self.sections]
+        self.names = self.read_names(program)
+        self.sources = self.read_references(program)
+        if not any(map(is_granaryfs, (name for names in self.names.values() for name in names))):
+            raise ValueError(f"{program.name} names no GranaryFS function")
+
+    @staticmethod
+    def read_map(link_map):
+        """Return the sorted addresses and ends of the input sections in the linker's map."""
+        _, found, text = link_map.read_text(errors="backslashreplace").partition("\nLinker script and memory map\n")
+        if not found:
+            raise ValueError(f"{link_map.name} is not a linker map")
+        sections = set()
+        # The linker puts the address of a section with a long name on the next line.
+        for entry in MAP_ENTRY.finditer(re.sub(r"^( \.\S+)\n +", r"\1 ", text, flags=re.MULTILINE)):
+            start, size = int(entry["start"], 16), int(entry["size"], 16)
+            # These sections take no address space, so their addresses belong to other sections too.
+            if entry["name"] and start and size and not entry["name"].startswith((".tbss", ".debug", ".comment")):
+                sections.add((start, start + size))
+        return sorted(sections)
+
+    def section_at(self, address):
+        """Return the index of the section that holds an address, or None."""
+        index = bisect_right(self.starts, address) - 1
+        return index if index >= 0 and address < self.sections[index][1] else None
+
+    def read_names(self, program):
+        """Return every plain name of each section, since several names can share an address."""
+        symbols = SYMBOL.findall(run_tool("readelf", "--symbols", "--wide", program))
+        plain = run_tool("c++filt", input="".join(f"{symbol}\n" for _, symbol in symbols)).splitlines()
+        if len(plain) != len(symbols):
+            raise ValueError(f"c++filt returned {len(plain)} names for {len(symbols)} symbols")
+        names = defaultdict(set)
+        for (address, _), name in zip(symbols, plain):
+            names[self.section_at(int(address, 16))].add(plain_name(name))
+        names.pop(None, None)
+        return names
+
+    def read_references(self, program):
+        """Return the sections that refer to each section."""
+        sources = defaultdict(set)
+        in_code = None
+        for line in run_tool("readelf", "--relocs", "--wide", program).splitlines():
+            if line.startswith("Relocation section"):
+                table = line.split("'")[1]
+                in_code = None if re.match(r"\.rela\.(dyn|plt|eh_frame|gcc_except_table|debug)", table) else (
+                    table == ".rela.text")
+                continue
+            reference = REFERENCE.match(line)
+            if reference is None or in_code is None:
+                continue
+            address, kind, value, symbol, sign, addend = reference.groups()
+            target = int(value, 16)
+            if not target or kind.endswith("_NONE"):
+                continue
+            if symbol.startswith("."):
+                # The symbol is an output section, so the addend selects the place in it.
+                relative = kind in ("R_X86_64_PC32", "R_X86_64_PLT32", "R_AARCH64_PREL32")
+                if relative and not in_code:
+                    continue  # A jump table.
+                target += int(sign + addend, 16)
+                if relative and kind.startswith("R_X86_64"):
+                    target += 4  # x86-64 counts from the end of the four address bytes.
+            source = self.section_at(int(address, 16))
+            if source is None:
+                raise ValueError(f"the map of {program.name} has no section at {address}")
+            target = self.section_at(target)
+            if target is not None and target != source:
+                sources[target].add(source)
+        if not sources:
+            raise ValueError(f"{program.name} has no references, so link it with --emit-relocs")
+        return sources
+
+    def callers(self, function, signature_functions, avoid=""):
+        """Return the first GranaryFS functions on the paths to a signature function.
+
+        A path ends at another signature function, which has callers of its own.
+        With avoid, leave out the paths through that crate.
+        """
+        found, seen, pending = set(), {function}, [function]
+        while pending:
+            for source in self.sources[pending.pop()] - seen:
+                seen.add(source)
+                own = {name for name in self.names[source] if is_granaryfs(name)}
+                if source in signature_functions:
+                    found.add(None)
+                elif own:
+                    found |= own
+                elif not avoid or not self.names[source] or not all(
+                        avoid in crates_of(name) for name in self.names[source]):
+                    pending.append(source)
+        return found
+
+    def uses(self, crates):
+        """Map each caller and signature function to the crates that all their paths go through."""
+        functions = {section: {name for name in names if SIGNATURE_CODE.match(name) and " as core::" not in name}
+                     for section, names in self.names.items()}
+        functions = {section: names for section, names in functions.items() if names}
+        uses = {}
+        for section, names in functions.items():
+            callers = self.callers(section, functions)
+            direct = {crate: self.callers(section, functions, avoid=crate) for crate in crates}
+            for caller in callers - {None} or ({NO_CALLER} if not callers else ()):
+                through = {crate for crate in crates if caller not in direct[crate]}
+                uses.update({(caller, name): through for name in names})
+        return uses
+
+
+def find_problems(program, uses, allowed, known):
+    """Return a line for each use without an entry and for each entry without a use."""
+    unused, known = list(allowed), dict(known)
+    problems = []
+    for (caller, function), through in sorted(uses.items()):
+        rows = [row for row in allowed
+                if (caller.lstrip("<").startswith(row[0]) if row[0].endswith("::") else caller == row[0])
+                and (not row[1] or row[1] in through) and function.startswith(row[2])]
+        unused = [row for row in unused if row not in rows]
+        if not rows and known.pop((caller, function), None) is None:
+            problems.append(f"{program}: {caller} reaches {function}, which GranaryFS code must not use")
+    problems += [f"{program}: {caller} no longer reaches {function}, so remove this entry of {issue} from KNOWN, "
+                 "or correct it if a name changed" for (caller, function), issue in known.items()]
+    problems += [f"{program}: nothing matches the allowed caller {row[0]}, so remove it from ALLOWED, "
+                 "or correct it if a name changed" for row in unused]
+    return problems
+
+
+def check_same_contents(program, second, scratch):
+    """Refuse a second link whose code or data differs from the program's."""
+    images = scratch / "first-image", scratch / "second-image"
+    for path, image in zip((program, second), images):
+        # The image holds what the program loads. Only the build ID also depends on the references.
+        run_tool("objcopy", "--output-target=binary", "--remove-section=.note.gnu.build-id", path, image)
+    if not cmp(*images, shallow=False):
+        raise ValueError(f"the second link of {program.name} has other code or data than the program")
+
+
+def link_again(programs, command, scratch):
+    """Run the build again and return each program's second link and its map, with the released programs put back."""
+    compiler = shutil.which("cc")
+    if compiler is None:
+        raise ValueError("cc is not installed")
+    maps, tools = scratch / "maps", scratch / "bin"
+    maps.mkdir()
+    tools.mkdir()
+    # rustc finds its linker as cc in PATH, so cargo sees no changed option and keeps the other crates.
+    linker = tools / "cc"
+    linker.write_text('#!/bin/sh\nexec "$SIGNATURE_CODE_CC" "$@" -Wl,--emit-relocs "-Wl,-Map=$SIGNATURE_CODE_MAPS/"\n')
+    linker.chmod(0o755)
+    # cargo links again when its own copy in deps is missing.
+    kept = {path: scratch / f"kept-{path.name}" for program in programs for path in (
+        *(program.parent / "deps").glob(f"{program.name.replace('-', '_')}-{'[0-9a-f]' * 16}"), program)}
+    try:
+        for path, place in kept.items():
+            shutil.move(path, place)
+        with (scratch / "build-output").open("wb") as output:
+            subprocess.run(command, check=True, stdout=output, env={
+                **os.environ, "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}",
+                "SIGNATURE_CODE_CC": compiler, "SIGNATURE_CODE_MAPS": str(maps)})
+        links = []
+        for program in programs:
+            name = re.escape(program.name.replace("-", "_"))
+            found = [path for path in maps.iterdir() if re.fullmatch(rf"{name}(-[0-9a-f]{{16}})?\.map", path.name)]
+            if len(found) != 1:
+                raise ValueError(f"the second build linked {program.name} {len(found)} times, expected once")
+            links.append((Path(shutil.move(program, scratch / program.name)), found[0]))
+        return links
+    finally:
+        for path, place in kept.items():
+            if place.exists():
+                shutil.move(place, path)
+
+
+def main(arguments):
+    """Check the programs and print every problem."""
+    if "--" not in arguments[1:-1]:
+        print("Usage: python3 -I packaging/check-signature-code.py PROGRAM... -- COMMAND...", file=sys.stderr)
+        return 2
+    separator = arguments.index("--")
+    programs, command = [Path(path).absolute() for path in arguments[:separator]], arguments[separator + 1:]
+    problems = []
+    try:
+        for program in programs:
+            if not program.is_file():
+                raise ValueError(f"{program} is missing, so build it first")
+        # The kept programs move back with a rename, so stay on their file system.
+        with tempfile.TemporaryDirectory(prefix=".signature-code.", dir=programs[0].parent) as directory:
+            scratch = Path(directory)
+            for program, (second, link_map) in zip(programs, link_again(programs, command, scratch)):
+                check_same_contents(program, second, scratch)
+                allowed, known = ALLOWED.get(program.name, ()), KNOWN.get(program.name, {})
+                uses = References(second, link_map).uses({row[1] for row in allowed} - {""})
+                found = find_problems(program.name, uses, allowed, known)
+                if not found:
+                    print(f"Signature code in {program.name}: {len(uses) - len(known)} allowed uses, {len(known)} to remove")
+                problems += found
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        print(f"Could not check the signature code: {error}", file=sys.stderr)
+        return 2
+    for problem in problems:
+        print(problem, file=sys.stderr)
+    return int(bool(problems))
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -44,6 +44,14 @@ ignore = [
 
 [bans]
 multiple-versions = "warn"
+# GranaryFS signs and checks with aws-lc-rs. The first four crates are other
+# implementations of Ed25519, ECDSA and RSA, so no feature may bring them into
+# the graph. Only aws-lc-rs may call the C code of AWS-LC, because
+# packaging/check-signature-code.py looks at its callers in the built programs.
+deny = [
+    { name = "ring" }, { name = "ed25519-dalek" }, { name = "p256" }, { name = "rsa" },
+    { name = "aws-lc-sys", wrappers = ["aws-lc-rs"] },
+]
 [bans.build]
 include-workspace = true        # without this, members' own build.rs are skipped
 # Grow ONLY with a written justification per dependency-policy rule 3 —

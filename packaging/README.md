@@ -4,7 +4,7 @@
 
 Use native x86_64 or arm64 GNU/Linux, the Rust toolchain pinned in
 `rust-toolchain.toml` with `rust-src`, a C compiler, musl tools, CMake,
-pkg-config, Python 3.11 or newer, `readelf`, curl and `shasum`. Install the musl
+pkg-config, Python 3.11 or newer, GNU binutils, curl and `shasum`. Install the musl
 target for the build machine.
 
 | Build machine | Command |
@@ -175,6 +175,19 @@ To add a file to the archive, install it in `build-client-archive.sh`, list it
 in `FILES` in `check-client-archive.py` and in the expected list in
 `test-client-archive.py`. In the mount guide, add it to the table and to the
 steps for installing and removing.
+
+## Check the signature code of the programs
+
+`build-static-client.sh` links both programs a second time and runs
+`check-signature-code.py` on them. The script finds the GranaryFS functions that
+can reach Ed25519, RSA or P-256 signature code, and the build fails if one is not
+on its lists. It also fails if an entry no longer has a use, so remove the entry
+together with the use. `ALLOWED` holds TLS to object stores and the signature
+checks of Nix narinfo files. `KNOWN` holds the uses that an open issue removes.
+Add nothing to `KNOWN`.
+
+The script also accepts other programs and the command that builds them. Its
+description says what it cannot see.
 
 ## Software bills of materials
 
