@@ -139,6 +139,11 @@ pub(crate) mod harvest;
 pub(crate) mod head;
 pub(crate) mod http_store;
 pub(crate) mod lock;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "no mount looks for a newer version yet")
+)]
+mod looks;
 pub(crate) mod metrics;
 pub(crate) mod mount;
 mod mount_facts;
