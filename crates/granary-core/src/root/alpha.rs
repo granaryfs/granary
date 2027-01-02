@@ -207,4 +207,4 @@ pub fn decode_root(bytes: &[u8]) -> Result<DecodedAlphaRoot<'_>, DecodeAlphaRoot
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

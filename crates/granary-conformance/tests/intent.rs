@@ -12,7 +12,11 @@
 use granary_core::hash::GrainId;
 use granary_core::intent::*;
 use granary_core::root::{
-    ED25519_SIG_LEN, KEY_ID_LEN, RootDoc, RootSig, Timestamp, VolumeName, encode_root,
+    ED25519_SIG_LEN, KEY_ID_LEN, RootDoc, RootHeader, RootSig, Timestamp, VolumeName,
+    alpha::AlphaRootDoc, encode_root,
+};
+use granary_core::signature::{
+    KeyFingerprint, MLDSA87_PUBLIC_KEY_LEN, MLDSA87_SIG_LEN, SignatureSuite,
 };
 use proptest::prelude::*;
 use std::collections::BTreeSet;
@@ -37,6 +41,31 @@ fn root_of(seed: [u8; 8]) -> Vec<u8> {
             key_id: [seed[1]; KEY_ID_LEN],
             sig: [seed[2]; ED25519_SIG_LEN],
         }],
+    })
+    .unwrap()
+}
+
+/// The alpha counterpart of [`root_of`], in the standard suite.
+fn alpha_root_of(seed: [u8; 8]) -> Vec<u8> {
+    let suite = SignatureSuite::Mldsa87;
+    granary_core::root::alpha::encode_root(&AlphaRootDoc {
+        header: RootHeader {
+            volume: volume(),
+            seq: 1,
+            parent: None,
+            writer_uuid: [seed[0]; 16],
+            epoch: u64::from_be_bytes(seed),
+            timestamp: Timestamp { secs: 1, nanos: 0 },
+            chunker_spec: granary_core::thresh::CHUNKER_SPEC.to_string(),
+            manifest_root: GrainId::of(&seed),
+            binmap_index: GrainId::of(&[seed.as_slice(), &[1]].concat()),
+            sheaf_head: GrainId::of(&[seed.as_slice(), &[2]].concat()),
+        },
+        suite,
+        fingerprint: KeyFingerprint::from_parts(suite.algorithm(), [seed[1] | 1; KEY_ID_LEN])
+            .unwrap(),
+        public_key: &[seed[2]; MLDSA87_PUBLIC_KEY_LEN],
+        signature: &[seed[3]; MLDSA87_SIG_LEN],
     })
     .unwrap()
 }
@@ -147,6 +176,37 @@ proptest! {
         prop_assert_eq!(&got.rows, &rows);
         prop_assert_eq!(encode_readback(got.cursor, &got.rows).unwrap(), bytes.clone());
         prop_assert!(prefixes_refuse(&bytes, |b| decode_readback(b, &volume(), accept).is_ok()));
+    }
+
+    #[test]
+    fn alpha_register_round_trip(w in any::<[u8; 16]>(), i in any::<[u8; 16]>(), epoch in 1..=u64::MAX, generation in 1..u64::MAX, seed in any::<[u8; 8]>(), cut in any::<prop::sample::Index>()) {
+        let root = alpha_root_of(seed);
+        let bytes = alpha::encode_register(&w, epoch, &i, generation, &root).unwrap();
+        prop_assert!(bytes.len() <= REGISTER_MAX_BYTES);
+        let got = alpha::decode_register(&bytes, &volume(), |_| true).unwrap();
+        prop_assert_eq!((got.writer, got.epoch, got.instance, got.generation, got.root), (w, epoch, i, generation, root.as_slice()));
+        prop_assert!(alpha::decode_register(&bytes[..cut.index(bytes.len())], &volume(), |_| true).is_err());
+    }
+
+    #[test]
+    fn alpha_readback_round_trip(
+        cursor in 1..=u64::MAX,
+        writers in prop::collection::btree_set(any::<[u8; 16]>(), 0..=MAX_LIVE_ROWS),
+        generations in prop::collection::btree_set(1..u64::MAX, MAX_LIVE_ROWS..=MAX_LIVE_ROWS),
+        seeds in prop::collection::btree_set(any::<[u8; 8]>(), MAX_LIVE_ROWS..=MAX_LIVE_ROWS),
+        cut in any::<prop::sample::Index>(),
+    ) {
+        let roots: Vec<Vec<u8>> = seeds.iter().map(|s| alpha_root_of(*s)).collect();
+        let rows: Vec<ReadbackRow<'_>> = readback_rows(&writers, &generations, &roots)
+            .into_iter()
+            .map(|((writer, generation), n)| ReadbackRow { epoch: 1 + generation % cursor, writer, generation, root: &roots[n] })
+            .collect();
+        let bytes = alpha::encode_readback(cursor, &rows).unwrap();
+        prop_assert!(bytes.len() <= READBACK_MAX_BYTES);
+        let got = alpha::decode_readback(&bytes, &volume(), |_| true).unwrap();
+        prop_assert_eq!(got.cursor, cursor);
+        prop_assert_eq!(&got.rows, &rows);
+        prop_assert!(alpha::decode_readback(&bytes[..cut.index(bytes.len())], &volume(), |_| true).is_err());
     }
 
     /// Whatever a decoder accepts, its encoder reproduces byte for byte.

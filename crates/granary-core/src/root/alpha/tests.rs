@@ -13,7 +13,7 @@ const ALPHA_CASES: [(SignatureSuite, u8, u8, usize, usize, usize); 2] = [
 ];
 
 /// Returns a fixed first-version vector with synthetic evidence.
-fn alpha_vector(suite: u8) -> Vec<u8> {
+pub(crate) fn alpha_vector(suite: u8) -> Vec<u8> {
     match suite {
         1 => include_bytes!("../../../fuzz/corpus/root_decode/seed-alpha-standard").to_vec(),
         2 => include_bytes!("../../../fuzz/corpus/root_decode/seed-alpha-hybrid").to_vec(),

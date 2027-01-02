@@ -7,6 +7,7 @@ use crate::root::{
     ED25519_SIG_LEN, KEY_ID_LEN, RootDoc, RootSig, Timestamp, WRITER_UUID_LEN, encode_root,
 };
 
+mod alpha;
 mod epoch;
 mod judge;
 
@@ -117,6 +118,8 @@ enum Kind {
     Readback,
     Ownership,
     Grant,
+    AlphaRegister,
+    AlphaReadback,
 }
 
 impl Kind {
@@ -128,6 +131,8 @@ impl Kind {
             Self::Readback => "readback",
             Self::Ownership => "ownership",
             Self::Grant => "grant",
+            Self::AlphaRegister => "alpha_register",
+            Self::AlphaReadback => "alpha_readback",
         }
     }
 }
@@ -150,6 +155,12 @@ fn refusal(kind: Kind, bytes: &[u8], volume: &str, reject_signature: bool) -> Op
         Kind::Readback => decode_readback(bytes, &volume, verify).err(),
         Kind::Ownership => decode_ownership(bytes).err(),
         Kind::Grant => decode_grant(bytes).err(),
+        Kind::AlphaRegister => {
+            super::alpha::decode_register(bytes, &volume, |_| !reject_signature).err()
+        }
+        Kind::AlphaReadback => {
+            super::alpha::decode_readback(bytes, &volume, |_| !reject_signature).err()
+        }
     }
     .map(|e| e.name())
 }
@@ -158,7 +169,7 @@ fn refusal(kind: Kind, bytes: &[u8], volume: &str, reject_signature: bool) -> Op
 /// where the layout is short enough to transcribe by hand.
 #[expect(
     clippy::too_many_lines,
-    reason = "flat table of six carrier golden vectors"
+    reason = "flat table of carrier golden vectors"
 )]
 fn goldens() -> Vec<(&'static str, Kind, Vec<u8>)> {
     let r1 = root(1);
@@ -283,6 +294,27 @@ fn goldens() -> Vec<(&'static str, Kind, Vec<u8>)> {
             "readback-three",
             Kind::Readback,
             readback_of(VOLUME, &[2, 5, 9]),
+        ),
+        (
+            "alpha-register-standard",
+            Kind::AlphaRegister,
+            [
+                envelope(REGISTER_MAGIC, 1, 0xA1, HIGH),
+                alpha::root_for(VOLUME, 1, 1),
+            ]
+            .concat(),
+        ),
+        (
+            "alpha-readback-both-suites",
+            Kind::AlphaReadback,
+            with_header(
+                2,
+                &[
+                    (2, alpha::root_for(VOLUME, 1, 2)),
+                    (5, alpha::root_for(VOLUME, 2, 5)),
+                ]
+                .map(|(w, root)| raw_row(w, 1, u32::try_from(root.len()).unwrap(), &root)),
+            ),
         ),
     ]
 }
@@ -597,6 +629,12 @@ fn rejects() -> Vec<(String, Kind, Vec<u8>)> {
         b[10..18].fill(0);
         b
     });
+    add("root-legacy-format", Kind::AlphaRegister, reg(1, &r1));
+    add(
+        "root-legacy-format",
+        Kind::AlphaReadback,
+        readback_of(VOLUME, &[3]),
+    );
     v
 }
 
@@ -618,7 +656,7 @@ fn expected_refusal(file: &str) -> &'static str {
         .unwrap_or_else(|| panic!("{file} names no refusal"))
 }
 
-const ALL_REFUSALS: [&str; 24] = [
+const ALL_REFUSALS: [&str; 25] = [
     "over-bound",
     "short-input",
     "bad-magic",
@@ -635,6 +673,7 @@ const ALL_REFUSALS: [&str; 24] = [
     "bad-state",
     "bad-grain-id-tag",
     "root-invalid",
+    "root-legacy-format",
     "root-too-long",
     "root-empty",
     "count-over-ceiling",
@@ -770,6 +809,15 @@ fn goldens_match_the_committed_vectors_and_round_trip() {
                 let r = decode_readback(bytes, &vol(VOLUME), accept).unwrap();
                 encode_readback(r.cursor, &r.rows).unwrap()
             }
+            Kind::AlphaRegister => {
+                let r = super::alpha::decode_register(bytes, &vol(VOLUME), |_| true).unwrap();
+                super::alpha::encode_register(&r.writer, r.epoch, &r.instance, r.generation, r.root)
+                    .unwrap()
+            }
+            Kind::AlphaReadback => {
+                let r = super::alpha::decode_readback(bytes, &vol(VOLUME), |_| true).unwrap();
+                super::alpha::encode_readback(r.cursor, &r.rows).unwrap()
+            }
         };
         assert_eq!(&again, bytes, "{name}: canonical re-encode");
         for n in 0..bytes.len() {
@@ -872,6 +920,7 @@ fn error_names_are_unique_and_listed() {
         Error::BadState(0),
         Error::BadGrainIdTag,
         Error::RootInvalid(DecodeError::Truncated),
+        Error::RootLegacyFormat,
         Error::RootTooLong,
         Error::RootEmpty,
         Error::CountOverCeiling,
@@ -1224,17 +1273,18 @@ fn the_receipt_state_and_the_root_id_travel_together() {
 #[test]
 fn every_body_refuses_every_other_bodys_magic() {
     let goldens = goldens();
-    for (name_a, kind_a, bytes_a) in &goldens {
-        for (name_b, kind_b, _) in &goldens {
-            if kind_a == kind_b {
+    for (name_a, _, bytes_a) in &goldens {
+        for (name_b, kind_b, bytes_b) in &goldens {
+            // The alpha bodies differ from the v1 ones in their roots only.
+            if bytes_a[..8] == bytes_b[..8] {
                 continue;
             }
             // Present `a`'s bytes to `b`'s decoder: the bound comes first, then the magic.
             let max = match kind_b {
-                Kind::Register => REGISTER_MAX_BYTES,
+                Kind::Register | Kind::AlphaRegister => REGISTER_MAX_BYTES,
                 Kind::Release => RELEASE_BYTES,
                 Kind::Receipt => RECEIPT_MAX_BYTES,
-                Kind::Readback => READBACK_MAX_BYTES,
+                Kind::Readback | Kind::AlphaReadback => READBACK_MAX_BYTES,
                 Kind::Ownership => OWNERSHIP_MAX_BYTES,
                 Kind::Grant => GRANT_MAX_BYTES,
             };

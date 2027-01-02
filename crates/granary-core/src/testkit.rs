@@ -2309,8 +2309,8 @@ pub fn authority_answer_decode_probe(data: &[u8]) {
 
 /// Strict intent-body totality and canonical re-encoding probe: every input
 /// either refuses or decodes to a value that re-encodes to the same bytes, for
-/// each of the four bodies. The signature step accepts, so the structural
-/// rules are what the input exercises.
+/// each body, with v1 and with alpha prepared roots. The signature step
+/// accepts, so the structural rules are what the input exercises.
 pub fn intent_decode_probe(data: &[u8]) {
     use crate::intent as i;
     let Ok(volume) = crate::root::VolumeName::new("granary-test".to_owned()) else {
@@ -2337,6 +2337,19 @@ pub fn intent_decode_probe(data: &[u8]) {
     }
     if let Ok(r) = i::decode_readback(data, &volume, accept) {
         assert_eq!(i::encode_readback(r.cursor, &r.rows).as_deref(), Ok(data));
+    }
+    if let Ok(r) = i::alpha::decode_register(data, &volume, |_| true) {
+        assert_eq!(
+            i::alpha::encode_register(&r.writer, r.epoch, &r.instance, r.generation, r.root)
+                .as_deref(),
+            Ok(data)
+        );
+    }
+    if let Ok(r) = i::alpha::decode_readback(data, &volume, |_| true) {
+        assert_eq!(
+            i::alpha::encode_readback(r.cursor, &r.rows).as_deref(),
+            Ok(data)
+        );
     }
 }
 
