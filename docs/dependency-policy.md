@@ -476,6 +476,8 @@ The demo promotes the existing `rcgen =0.14.10` pin to a server runtime dependen
 
 The [crates.io owner records](https://crates.io/api/v1/crates/rcgen/owners) name `est31` (user 3941) and `github:rustls:rcgen-publish` (team 8292). The [Rustls repository](https://github.com/rustls/rcgen) is the upstream and publishes the maintenance and contribution policy. If the individual publisher stops, the Rustls publishing team can continue releases. The pinned release is MIT or Apache-2.0. [Release documentation](https://docs.rs/rcgen/0.14.10/rcgen/)
 
+`granary-server` also depends on the workspace's `aws-lc-rs =1.18.0` directly. It makes the certificate's ML-DSA-87 key with it and gives the key to rcgen through rcgen's `SigningKey` trait. `rcgen::KeyPair` can make a key of every type, so using it would also link the code that makes Ed25519, RSA and ECDSA keys into the released server. The direct edge adds no package or version to a lock file: the server already links this version through `granary-net`, `granary-store` and rustls.
+
 ### The FUSE mount dependency event (fuser, nix)
 
 Landed in one commit: `cargo-shear` fails a `[workspace.dependencies]`
