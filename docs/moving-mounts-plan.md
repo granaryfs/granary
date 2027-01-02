@@ -303,7 +303,7 @@ Before anything is visible, in this order:
 
 `versions/N` skips the minimums and step 3, and never raises a minimum. `--seq N` skips the
 comparison too, but raises the minimum if N is higher. With a [channel](remote-control-plan.md),
-the saved revision of the record takes the place of the minimums and of step 3. Otherwise a mount
+the saved records take the place of the minimums and of step 3. Otherwise a mount
 could never go back. The lowest version and the withdrawals still count. Steps 1 to 5 get 5 minutes
 together and their own share of the connections, so they do not delay reads.
 
@@ -580,7 +580,7 @@ newest version. So compare with the number from your own release record.
 ```sh
 gran publish ~/store /gran/example.com/tools/versions/41 tools --endpoint "$ENDPOINT" \
   --pin "$PIN" --key-seed publisher.seed --replace     # works as soon as versions/41 exists
-gran channel back example.com/tools stable             # new, with a channel
+gran channel back example.com/tools stable --everyone  # new, with a channel
 ```
 
 | Way | Who can do it | How long | What remains |
