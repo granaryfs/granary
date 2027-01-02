@@ -5,13 +5,14 @@
 
 use std::ffi::OsString;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use granary_core::authlog::encode_envelope;
 use granary_core::decisionlog::{DecisionLog, LogIoError};
 use granary_core::root::VolumeName;
 use granary_core::runmarker::{BootId, MarkerDecodeError, RunMarker, encode_marker};
 use granary_core::secure_random::SecureRandom;
+use granary_core::terminal_text::shell_word;
 
 use crate::authority::initialise::{Prepared, prepare};
 use crate::authority::{FileLog, InitialiseError, Initialised, StartRefused, marker_admits};
@@ -279,6 +280,23 @@ fn epoch_text(epoch: granary_core::authlog::Epoch) -> String {
 }
 
 const USAGE: &str = "usage: granary-server initialise --state-dir D --volume V\n       granary-server unfence --state-dir D\n  D must be absolute. Both accept --accept-unsupported-filesystem.\n  init and initialize are aliases of initialise.\n";
+
+/// How to unfence `state_dir`, as a part of a sentence that starts with
+/// "run": the complete command if one line can hold the path, and the
+/// command without the path otherwise. `accept_unsupported_filesystem` is
+/// the server's own setting, which the command then needs too.
+#[must_use]
+pub fn unfence_step(state_dir: &Path, accept_unsupported_filesystem: bool) -> String {
+    let accept = if accept_unsupported_filesystem {
+        " --accept-unsupported-filesystem"
+    } else {
+        ""
+    };
+    shell_word(state_dir.as_os_str()).map_or_else(
+        || format!("run `granary-server unfence{accept}` with your state directory"),
+        |dir| format!("run `granary-server unfence --state-dir {dir}{accept}`"),
+    )
+}
 
 struct Args {
     initialise: bool,

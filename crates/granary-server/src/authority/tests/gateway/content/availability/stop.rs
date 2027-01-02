@@ -65,6 +65,7 @@ async fn a_stop_during_a_content_read_leaves_a_clean_marker() {
         },
         async move { signalled.await.unwrap() },
         SHUTDOWN_DEADLINE,
+        crate::unfence_step(&fx.state_dir, fx.config.accept_unsupported_filesystem),
     );
     let client = async {
         let handle = handle.await.unwrap();

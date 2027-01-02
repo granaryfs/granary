@@ -44,6 +44,8 @@ const BUDGET: Duration = Duration::from_millis(400);
 /// What a host exiting "by the deadline" may take past the budget: room
 /// for a loaded machine's scheduling, far below a hang.
 const SLACK: Duration = Duration::from_secs(3);
+/// How the message after a fence says to unfence.
+const UNFENCE: &str = "run `unfence`";
 /// How long a test waits for something that should happen promptly.
 const BOUND: Duration = Duration::from_secs(20);
 /// How long a held log call waits for its release before going on by
@@ -460,8 +462,14 @@ impl Host {
                         std::future::pending::<()>().await;
                     }
                 };
-                let ended =
-                    runtime.block_on(run_authority_host(boot(), engine, serve, trigger, BUDGET));
+                let ended = runtime.block_on(run_authority_host(
+                    boot(),
+                    engine,
+                    serve,
+                    trigger,
+                    BUDGET,
+                    UNFENCE.to_owned(),
+                ));
                 let _sent = exited.send(ended);
             })
             .unwrap();
@@ -847,11 +855,12 @@ fn finished_cleanly<B>(
         shutdown,
         handle: None,
         stop: Stop::Answered(StopObserved::Stopped),
-        fenced: false,
+        fenced: None,
         cause: Some(ShutdownCause::Signal),
         drain: Drain::Done,
         ended_unasked: false,
         reason: None,
+        unfence: UNFENCE.to_owned(),
     }
 }
 
@@ -868,6 +877,81 @@ fn a_fence_set_after_its_poll_and_before_the_decision_exits_four() {
         cause: crate::authority::FenceCause::Failed(LogIoError::SyncFailed),
     }));
     assert_eq!(lifecycle.decide().code, EXIT_FENCED);
+}
+
+/// A fence that the disk cannot have caused never sends the reader to the
+/// file system: it is a fault in the server.
+#[test]
+fn a_fence_names_the_file_system_only_where_it_can_be_at_fault() {
+    use crate::authority::{ApplyError, FenceCause, LogCall, RecordRefusal};
+    use granary_core::authlog::GrammarRule;
+    use granary_core::decisionlog::IoErrorKind;
+    let disk = "check the state directory's file system";
+    let server = "this is a fault in the server, so report it";
+    let refused = ApplyError {
+        seq: 7,
+        rule: GrammarRule::Rule2ConcurrentEntry,
+    };
+    for (cause, named, first) in [
+        (
+            FenceCause::Failed(LogIoError::Io(IoErrorKind::Other)),
+            "log i/o failed: other",
+            disk,
+        ),
+        (
+            FenceCause::Failed(LogIoError::NotFound),
+            "no log at that name",
+            disk,
+        ),
+        (
+            FenceCause::Failed(LogIoError::AlreadyExists),
+            "a log already exists at that name",
+            disk,
+        ),
+        (
+            FenceCause::Failed(LogIoError::OutOfRange),
+            "truncate length is past the log's current end",
+            server,
+        ),
+        (
+            FenceCause::Dropped,
+            "the call was dropped mid-flight",
+            server,
+        ),
+        (
+            FenceCause::AttestationRefused(RecordRefusal::NoLog),
+            "the owed attestation was refused: the volume has no log",
+            server,
+        ),
+        (
+            FenceCause::RecordRefused(RecordRefusal::NoLog),
+            "a record was refused: the volume has no log",
+            server,
+        ),
+        (
+            FenceCause::CommittedRecordRefused(refused),
+            "the state refused a committed record: record 7 breaks the committed log's grammar: \
+             rule 2",
+            server,
+        ),
+    ] {
+        let (fence, _) = watch::channel(Some(Fence {
+            call: LogCall::Append,
+            volume: Some(a()),
+            cause,
+        }));
+        let exit = finished_cleanly(&fence, None::<NoServe>).decide();
+        assert_eq!(
+            exit,
+            HostExit {
+                code: EXIT_FENCED,
+                reason: Some(format!(
+                    "the publication authority fenced by append on volume vol-a: {named}; \
+                     {first}, then reboot the host and run `unfence` before the next start"
+                )),
+            }
+        );
+    }
 }
 
 /// A budget that expired after the pass checked it, and before the exit

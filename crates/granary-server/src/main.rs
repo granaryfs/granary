@@ -543,6 +543,7 @@ fn main() {
         let engine_reader = reader.clone();
         let state_dir = config.state_dir.clone();
         let accept_unsupported = config.accept_unsupported_filesystem;
+        let unfence = granary_server::unfence_step(&state_dir, accept_unsupported);
         let engine_store = ObservedStore::new(
             GranaryStore::new(Arc::clone(&store_config.store)),
             metrics.clone(),
@@ -684,6 +685,7 @@ fn main() {
             },
             signalled,
             budget,
+            unfence,
         ));
         if let Some(reason) = &exit.reason {
             tracing::error!(reason, "authority host stopped");

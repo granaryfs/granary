@@ -6,9 +6,9 @@
 //!
 //! [`run_authority_host`] takes its collaborators as parameters: the
 //! boot id, the closure that builds and starts the
-//! engine, the step that binds and serves, the shutdown trigger and the
-//! shutdown budget. It answers the exit code and its reason
-//! ([`HostExit`]).
+//! engine, the step that binds and serves, the shutdown trigger, the
+//! shutdown budget and how the administrator unfences the state
+//! directory. It answers the exit code and its reason ([`HostExit`]).
 //!
 //! # The engine runs on a thread of its own
 //!
@@ -216,6 +216,8 @@ impl AuthoritySeat {
 /// - `trigger`: the shutdown signal, registered by the caller before this
 ///   call ([`crate::shutdown_trigger`] registers eagerly).
 /// - `budget`: the shutdown budget, started at the first cause.
+/// - `unfence`: how the administrator unfences this state directory
+///   ([`crate::unfence_step`]), for the reason a fence gives.
 ///
 /// Drive it with `Runtime::block_on` on a runtime with the time and I/O
 /// drivers, from a thread of its own, and end the process with
@@ -226,6 +228,7 @@ pub async fn run_authority_host<F, Fut, B, BE, SF, T>(
     serve: B,
     trigger: T,
     budget: Duration,
+    unfence: String,
 ) -> HostExit
 where
     F: FnOnce(AuthoritySeat) -> Fut + Send + 'static,
@@ -269,11 +272,12 @@ where
         shutdown,
         handle: None,
         stop: Stop::NotAsked,
-        fenced: false,
+        fenced: None,
         cause: None,
         drain: Drain::Owed,
         ended_unasked: false,
         reason: None,
+        unfence,
     };
     // Repeat each poll until a pass moves nothing: a change in one pass
     // (the handle arriving, a stop asked for) can make a future to poll in
@@ -481,11 +485,14 @@ struct Lifecycle<B, SF, T> {
     shutdown: watch::Sender<bool>,
     handle: Option<AuthorityHandle>,
     stop: Stop,
-    fenced: bool,
+    /// The first fence observed, kept to name its cause in the last message.
+    fenced: Option<Fence>,
     cause: Option<ShutdownCause>,
     drain: Drain,
     ended_unasked: bool,
     reason: Option<String>,
+    /// How to unfence, for the last message after a fence.
+    unfence: String,
 }
 
 impl<B, BE, SF, T> Lifecycle<B, SF, T>
@@ -517,6 +524,11 @@ where
         }
     }
 
+    /// Keep `fence` unless one is kept already: the first is the cause.
+    fn note_fence(&mut self, fence: Fence) {
+        self.fenced.get_or_insert(fence);
+    }
+
     fn note_reason(&mut self, reason: String) {
         if self.reason.is_none() {
             self.reason = Some(reason);
@@ -529,11 +541,12 @@ where
     /// still counts, so a run that finished as the deadline passed is
     /// [`EXIT_DEADLINE_EXPIRED`] and a fence is never lost to the race.
     fn decide(&mut self) -> HostExit {
-        if self.fence_now.borrow().is_some() {
-            self.fenced = true;
+        let now = self.fence_now.borrow().clone();
+        if let Some(fence) = now {
+            self.note_fence(fence);
         }
         let observed = ShutdownObserved {
-            fenced: self.fenced,
+            fenced: self.fenced.is_some(),
             budget_expired: self.watchdog.has_expired() || self.drain == Drain::Expired,
             stop: match self.stop {
                 _ if self.ended_unasked => StopObserved::DriverEndedUnexpectedly,
@@ -546,7 +559,18 @@ where
         let code = shutdown_exit_code(&observed);
         let reason = match code {
             EXIT_DRAINED => None,
-            EXIT_FENCED => Some("the publication authority fenced".to_owned()),
+            EXIT_FENCED => self.fenced.take().map(|fence| {
+                let first = if fence.cause.is_storage() {
+                    "check the state directory's file system"
+                } else {
+                    "this is a fault in the server, so report it"
+                };
+                format!(
+                    "the publication authority {fence}; {first}, then reboot the host and {} \
+                     before the next start",
+                    self.unfence
+                )
+            }),
             EXIT_DEADLINE_EXPIRED => Some("the shutdown budget expired".to_owned()),
             _ => self.reason.take(),
         };
@@ -571,8 +595,8 @@ where
                 self.note_reason(refused.to_string());
                 Some(self.decide())
             }
-            Ok(Started::Refused(StartRefused::Fenced(_))) => {
-                self.fenced = true;
+            Ok(Started::Refused(StartRefused::Fenced(fence))) => {
+                self.note_fence(fence);
                 Some(self.decide())
             }
             Ok(Started::Refused(refused)) => Some(HostExit::refused(refused.to_string())),
@@ -612,8 +636,8 @@ where
         {
             self.fence = None;
             moved = true;
-            if seen.is_some() {
-                self.fenced = true;
+            if let Some(fence) = seen {
+                self.note_fence(fence);
                 self.begin(ShutdownCause::Signal);
             }
         }
@@ -680,8 +704,8 @@ where
             self.stop = Stop::Answered(match end {
                 RunEnd::Stopped => StopObserved::Stopped,
                 // The fence decides the code; the stop did answer.
-                RunEnd::Fenced(_) => {
-                    self.fenced = true;
+                RunEnd::Fenced(fence) => {
+                    self.note_fence(fence);
                     StopObserved::Stopped
                 }
                 RunEnd::Abandoned => {
