@@ -9,7 +9,7 @@ use granary_core::encoding::{self, ObjectType};
 use granary_core::hash::GrainId;
 use granary_core::manifest::{self, FileGrains, GrainListIndexChild, GrainRef};
 
-use crate::{GrainFetch, ReaderError, Snapshot};
+use crate::{GrainFetch, ReaderError, Snapshot, Version};
 
 /// One grain's contribution to one `read`: fetch `id`, then copy
 /// `[skip, skip + take)` of its decompressed bytes.
@@ -470,12 +470,11 @@ impl Snapshot {
         }
     }
 
-    /// Reads one complete byte range through a synchronous grain source.
+    /// Reads one complete byte range, as [`read_at`] does.
     ///
     /// # Errors
     ///
-    /// Returns [`ReaderError`] if planning fails, a grain is unavailable, or
-    /// fetched bytes disagree with the manifest declaration.
+    /// The errors of [`read_at`].
     pub fn read_at(
         &self,
         fetch: &mut dyn GrainFetch,
@@ -484,46 +483,64 @@ impl Snapshot {
         offset: u64,
         size: u32,
     ) -> Result<Vec<u8>, ReaderError> {
-        // BEFORE the allocation, and before `offset >= declared_size` can
-        // make this look harmless: an oversized `size` is refused outright
-        // rather than clamped, because clamping would answer a read SHORT
-        // and the kernel zero-fills the remainder.
-        if size > READ_MAX_BYTES {
-            return Err(ReaderError::ReadTooLarge);
-        }
-        if offset >= declared_size {
-            return Ok(Vec::new());
-        }
-        let want = u64::from(size).min(
-            declared_size
-                .checked_sub(offset)
-                .ok_or(ReaderError::Inconsistent)?,
-        );
-        let plan = self.read_plan(grains, declared_size, offset, size)?;
-        let capacity = usize::try_from(want).map_err(|_| ReaderError::Inconsistent)?;
-        let mut output = vec![0_u8; capacity];
-        let mut written = 0_usize;
-        let mut remaining = plan.into_iter().peekable();
-        while let Some(slice) = remaining.next() {
-            if let Some(&next) = remaining.peek()
-                && let Some(pair) = fetch.grain_pair(slice, next)
-            {
-                let [first, second] = pair.map_err(|_| ReaderError::GrainUnavailable)?;
-                copy_grain(slice, &first, &mut output, &mut written)?;
-                copy_grain(next, &second, &mut output, &mut written)?;
-                remaining.next();
-            } else {
-                let grain = fetch
-                    .grain(&slice.id, slice.unpacked_len)
-                    .map_err(|_| ReaderError::GrainUnavailable)?;
-                copy_grain(slice, &grain, &mut output, &mut written)?;
-            }
-        }
-        if written != capacity {
-            return Err(ReaderError::Inconsistent);
-        }
-        Ok(output)
+        read_at(self, fetch, grains, declared_size, offset, size)
     }
+}
+
+/// Reads one complete byte range of a version's file through a synchronous
+/// grain source.
+///
+/// # Errors
+///
+/// Returns [`ReaderError`] if planning fails, a grain is unavailable, or
+/// fetched bytes disagree with the manifest declaration.
+pub fn read_at(
+    version: &dyn Version,
+    fetch: &mut dyn GrainFetch,
+    grains: &FileGrains,
+    declared_size: u64,
+    offset: u64,
+    size: u32,
+) -> Result<Vec<u8>, ReaderError> {
+    // BEFORE the allocation, and before `offset >= declared_size` can
+    // make this look harmless: an oversized `size` is refused outright
+    // rather than clamped, because clamping would answer a read SHORT
+    // and the kernel zero-fills the remainder.
+    if size > READ_MAX_BYTES {
+        return Err(ReaderError::ReadTooLarge);
+    }
+    if offset >= declared_size {
+        return Ok(Vec::new());
+    }
+    let want = u64::from(size).min(
+        declared_size
+            .checked_sub(offset)
+            .ok_or(ReaderError::Inconsistent)?,
+    );
+    let plan = version.read_plan(grains, declared_size, offset, size)?;
+    let capacity = usize::try_from(want).map_err(|_| ReaderError::Inconsistent)?;
+    let mut output = vec![0_u8; capacity];
+    let mut written = 0_usize;
+    let mut remaining = plan.into_iter().peekable();
+    while let Some(slice) = remaining.next() {
+        if let Some(&next) = remaining.peek()
+            && let Some(pair) = fetch.grain_pair(slice, next)
+        {
+            let [first, second] = pair.map_err(|_| ReaderError::GrainUnavailable)?;
+            copy_grain(slice, &first, &mut output, &mut written)?;
+            copy_grain(next, &second, &mut output, &mut written)?;
+            remaining.next();
+        } else {
+            let grain = fetch
+                .grain(&slice.id, slice.unpacked_len)
+                .map_err(|_| ReaderError::GrainUnavailable)?;
+            copy_grain(slice, &grain, &mut output, &mut written)?;
+        }
+    }
+    if written != capacity {
+        return Err(ReaderError::Inconsistent);
+    }
+    Ok(output)
 }
 
 #[cfg(test)]

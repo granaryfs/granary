@@ -111,8 +111,9 @@ use crate::{
     list_dir_plus,
 };
 use granary_vfs::{
-    Attr, AttrPolicy, Entry, GrainFetch, GrainUnavailable, HandleKind, HandleTable, InodeTable,
-    NodeKind, PathKey, READ_MAX_GRAINS, ReaderError, Snapshot, dir_and_parent,
+    Attr, AttrPolicy, Entry, FolderListing, FolderRef, GrainFetch, GrainUnavailable, HandleKind,
+    HandleTable, InodeTable, NodeKind, PathKey, READ_MAX_GRAINS, ReaderError, Snapshot, VersionId,
+    dir_and_parent,
 };
 
 mod session_guard;
@@ -1531,7 +1532,7 @@ impl<B: MountBackend> ReferenceFs<B> {
         obs: Arc<Obs>,
     ) -> Self {
         let inodes = InodeTable::new(
-            snapshot.manifest_root(),
+            VersionId::FIRST.folder(snapshot.manifest_root()),
             generation,
             u64::from(INodeNo::ROOT),
         );
@@ -1558,7 +1559,7 @@ impl<B: MountBackend> ReferenceFs<B> {
     }
 
     fn resolve_own_entry(&self, inodes: &InodeTable, ino: u64) -> Result<Entry, ReaderError> {
-        let (path, dir, _kind) = inodes.resolve(ino)?;
+        let (path, FolderRef { folder: dir, .. }, _kind) = inodes.resolve(ino)?;
         if ino == inodes.root_ino() {
             return Ok(Entry {
                 name: ref_inert_name()?,
@@ -1607,7 +1608,7 @@ impl<B: MountBackend> ReferenceFs<B> {
         check_name_length(name).map_err(|refusal| self.overlong_errno_if_armed(refusal))?;
         self.with_inner(|inner| {
             let (dir, _parent_of_parent) = dir_and_parent(&inner.inodes, &self.snapshot, parent)?;
-            let entry = self.snapshot.lookup(&dir, name)?;
+            let entry = self.snapshot.lookup(&dir.folder, name)?;
             let node_kind = ref_node_kind_of(&self.snapshot, &entry)?;
             let (parent_path, _, _) = inner.inodes.resolve(parent)?;
             let mut child_path: PathKey = parent_path.clone();
@@ -1675,11 +1676,18 @@ impl<B: MountBackend> ReferenceFs<B> {
             inner: sink,
             fault: self.fault,
             snapshot: &self.snapshot,
-            dir,
+            dir: dir.folder,
             skip_armed: armed,
             withheld: Vec::new(),
         };
-        let result = list_dir_plus(&mut inner.inodes, &self.snapshot, ino, offset, &mut wrapped);
+        let result = list_dir_plus(
+            &mut inner.inodes,
+            &self.snapshot,
+            &mut FolderListing::default(),
+            ino,
+            offset,
+            &mut wrapped,
+        );
         let cursor_dropped = armed && !wrapped.skip_armed;
         let withheld = std::mem::take(&mut wrapped.withheld);
         for repaid in withheld {

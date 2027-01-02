@@ -19,7 +19,9 @@ use granary_core::manifest::{
 use granary_core::sheaf::Timestamp;
 
 use crate::FUSE_SERVE_LIMITS;
-use granary_vfs::{Attr, AttrPolicy, InodeTable, NodeKind, PathKey, Snapshot};
+use granary_vfs::{
+    Attr, AttrPolicy, FolderListing, InodeTable, NodeKind, PathKey, Snapshot, VersionId,
+};
 
 use super::{
     Breakage, DirPlusSink, SinkOutcome, bend_attr, follow_sibling, list_dir_plus_with_breakage,
@@ -279,13 +281,21 @@ fn offered_names(sink: &RecordingSink) -> Vec<Vec<u8>> {
 #[test]
 fn omit_entry_withholds_only_the_first_non_dot_entry() {
     let (snap, root) = snapshot(&[file(b"a", 0), file(b"b", 0)]);
-    let mut table = InodeTable::new(root, 1, 1);
+    let mut table = InodeTable::new(VersionId::FIRST.folder(root), 1, 1);
     let mut sink = RecordingSink {
         cap: usize::MAX,
         offered: Vec::new(),
     };
-    list_dir_plus_with_breakage(Breakage::OmitEntry, &mut table, &snap, 1, 0, &mut sink)
-        .expect("listing succeeds");
+    list_dir_plus_with_breakage(
+        Breakage::OmitEntry,
+        &mut table,
+        &snap,
+        &mut FolderListing::default(),
+        1,
+        0,
+        &mut sink,
+    )
+    .expect("listing succeeds");
     assert_eq!(
         offered_names(&sink),
         vec![b".".to_vec(), b"..".to_vec(), b"b".to_vec()],
@@ -297,14 +307,22 @@ fn omit_entry_withholds_only_the_first_non_dot_entry() {
 #[test]
 fn list_dir_plus_with_breakage_drains_its_ledger_leaving_resident_count_unchanged() {
     let (snap, root) = snapshot(&[file(b"a", 0)]);
-    let mut table = InodeTable::new(root, 1, 1);
+    let mut table = InodeTable::new(VersionId::FIRST.folder(root), 1, 1);
     let baseline = table.resident_count();
     let mut sink = RecordingSink {
         cap: usize::MAX,
         offered: Vec::new(),
     };
-    list_dir_plus_with_breakage(Breakage::OmitEntry, &mut table, &snap, 1, 0, &mut sink)
-        .expect("listing succeeds");
+    list_dir_plus_with_breakage(
+        Breakage::OmitEntry,
+        &mut table,
+        &snap,
+        &mut FolderListing::default(),
+        1,
+        0,
+        &mut sink,
+    )
+    .expect("listing succeeds");
     assert_eq!(
         table.resident_count(),
         baseline,
@@ -328,13 +346,17 @@ fn list_dir_plus_with_breakage_does_not_double_forget_a_full_rejected_entry() {
         FUSE_SERVE_LIMITS,
     )
     .expect("fixture snapshot indexes");
-    let mut table = InodeTable::new(built.root, 1, 1);
+    let mut table = InodeTable::new(VersionId::FIRST.folder(built.root), 1, 1);
 
     // A LIVE reference from an earlier, unrelated kernel `lookup` on
     // this exact path — this is the credit the double-forget bug
     // would destroy.
     let (pre_ino, _gen) = table
-        .lookup(path(b"d"), built.root, NodeKind::Dir)
+        .lookup(
+            path(b"d"),
+            VersionId::FIRST.folder(built.root),
+            NodeKind::Dir,
+        )
         .expect("pre-credit lookup");
 
     // `cap: 2` accepts the two dot entries (which cost no credit,
@@ -347,8 +369,16 @@ fn list_dir_plus_with_breakage_does_not_double_forget_a_full_rejected_entry() {
         cap: 2,
         offered: Vec::new(),
     };
-    list_dir_plus_with_breakage(Breakage::DirentTypeLie, &mut table, &snap, 1, 0, &mut sink)
-        .expect("listing succeeds even when every entry is rejected");
+    list_dir_plus_with_breakage(
+        Breakage::DirentTypeLie,
+        &mut table,
+        &snap,
+        &mut FolderListing::default(),
+        1,
+        0,
+        &mut sink,
+    )
+    .expect("listing succeeds even when every entry is rejected");
 
     assert_eq!(
         table.peek(&path(b"d")),
@@ -373,13 +403,21 @@ fn dirent_type_lie_zeroes_ino_and_lies_kind_for_a_directory_entry_only() {
         FUSE_SERVE_LIMITS,
     )
     .expect("fixture snapshot indexes");
-    let mut table = InodeTable::new(built.root, 1, 1);
+    let mut table = InodeTable::new(VersionId::FIRST.folder(built.root), 1, 1);
     let mut sink = RecordingSink {
         cap: usize::MAX,
         offered: Vec::new(),
     };
-    list_dir_plus_with_breakage(Breakage::DirentTypeLie, &mut table, &snap, 1, 0, &mut sink)
-        .expect("listing succeeds");
+    list_dir_plus_with_breakage(
+        Breakage::DirentTypeLie,
+        &mut table,
+        &snap,
+        &mut FolderListing::default(),
+        1,
+        0,
+        &mut sink,
+    )
+    .expect("listing succeeds");
 
     let by_name = |name: &[u8]| {
         sink.offered
@@ -431,13 +469,21 @@ fn exec_everywhere_and_misreport_size_are_not_the_wrappers_job_attrs_pass_throug
     )
     .expect("fixture snapshot indexes");
 
-    let mut table = InodeTable::new(built.root, 1, 1);
+    let mut table = InodeTable::new(VersionId::FIRST.folder(built.root), 1, 1);
     let mut sink = RecordingSink {
         cap: usize::MAX,
         offered: Vec::new(),
     };
-    list_dir_plus_with_breakage(Breakage::MisreportSize, &mut table, &snap, 1, 0, &mut sink)
-        .expect("listing succeeds");
+    list_dir_plus_with_breakage(
+        Breakage::MisreportSize,
+        &mut table,
+        &snap,
+        &mut FolderListing::default(),
+        1,
+        0,
+        &mut sink,
+    )
+    .expect("listing succeeds");
     let by_name = |sink: &RecordingSink, name: &[u8]| {
         sink.offered
             .iter()
@@ -460,13 +506,21 @@ fn exec_everywhere_and_misreport_size_are_not_the_wrappers_job_attrs_pass_throug
 #[test]
 fn follow_symlink_at_the_wrapper_reports_the_referents_kind_and_size_under_the_links_own_ino() {
     let (snap, root) = snapshot(&[file(b"f", 4), symlink(b"s", b"f")]);
-    let mut table = InodeTable::new(root, 1, 1);
+    let mut table = InodeTable::new(VersionId::FIRST.folder(root), 1, 1);
     let mut sink = RecordingSink {
         cap: usize::MAX,
         offered: Vec::new(),
     };
-    list_dir_plus_with_breakage(Breakage::FollowSymlink, &mut table, &snap, 1, 0, &mut sink)
-        .expect("listing succeeds");
+    list_dir_plus_with_breakage(
+        Breakage::FollowSymlink,
+        &mut table,
+        &snap,
+        &mut FolderListing::default(),
+        1,
+        0,
+        &mut sink,
+    )
+    .expect("listing succeeds");
     let by_name = |sink: &RecordingSink, name: &[u8]| {
         sink.offered
             .iter()

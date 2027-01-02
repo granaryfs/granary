@@ -49,8 +49,8 @@ use crate::{
     list_dir_plus, negotiate,
 };
 use granary_vfs::{
-    Attr, Entry, GrainFetch, HandleKind, HandleTable, InodeTable, NodeKind, PathKey, ReaderError,
-    Snapshot, dir_and_parent,
+    Attr, Entry, FolderListing, FolderRef, GrainFetch, HandleKind, HandleTable, InodeTable,
+    NodeKind, PathKey, ReaderError, Snapshot, Version, dir_and_parent, read_at,
 };
 
 /// The snapshot is immutable for the whole life of the mount,
@@ -66,6 +66,9 @@ const ENTRY_TTL: Duration = Duration::from_mins(1);
 
 /// The `fuser::Filesystem` adapter over an already-validated, immutable
 /// [`Snapshot`], generic over the mutable backend `B`.
+///
+/// A read-only callback reads through the version of the inode, handle or
+/// listing that it is about. The mount serves one version today.
 ///
 /// The immutable snapshot stays outside the adapter gate. The CLI uses four
 /// fuser workers for read-only mounts and one for writable mounts. Workers
@@ -89,7 +92,12 @@ const ENTRY_TTL: Duration = Duration::from_mins(1);
 /// and CI denies warnings.
 #[derive(Debug)]
 pub struct GranaryFs<B: MountBackend> {
+    /// The version at the start of the mount, for the writable view over it and
+    /// for `statfs`. `readlink` also calls it, but only looks at the entry that
+    /// it gets, which comes from the inode's own version.
     snapshot: Arc<Snapshot>,
+    /// The top folder of that version.
+    top: FolderRef,
     writability: crate::MountWritability,
     observer: Option<Arc<dyn crate::CallbackObserver>>,
     /// Where a writable mount looks for another writer's head.
@@ -99,7 +107,8 @@ pub struct GranaryFs<B: MountBackend> {
     /// timestamp type exactly ONCE, here at construction, and never a
     /// per-callback decision. [`to_file_attr`]
     /// reads the instant its [`Bent`] carries rather than converting — it
-    /// cannot convert, having no route back to a `Snapshot` at all. A writable
+    /// cannot convert, having no route back to a `Snapshot` at all. Read-only
+    /// callbacks take the same instant from the [`ServedVersion`]. A writable
     /// view reports this time for every path no install has moved.
     mount_time: SystemTime,
     inner: Arc<Mutex<Option<MountInner<B>>>>,
@@ -120,18 +129,26 @@ pub struct GranaryFs<B: MountBackend> {
 /// A read either done under the adapter's lock or planned to run after it.
 enum PlannedRead {
     Done(Vec<u8>),
-    Released(Box<dyn GrainFetch>, granary_core::manifest::FileGrains),
+    Released(
+        Box<dyn GrainFetch>,
+        Arc<dyn Version>,
+        granary_core::manifest::FileGrains,
+    ),
 }
 
 #[derive(Debug)]
 struct MountInner<B> {
     backend: B,
+    versions: Versions,
     inodes: InodeTable,
     handles: HandleTable,
     write_handles: std::collections::BTreeMap<u64, OpenFlags>,
     object_handles: std::collections::BTreeMap<u64, u64>,
     view: view::WritableView,
     directory_cursors: std::collections::BTreeMap<u64, live::DirectoryListing>,
+    /// How far each open directory has been listed. A writable mount lists
+    /// through `directory_cursors`.
+    folder_listings: std::collections::BTreeMap<u64, FolderListing>,
     read_files: std::collections::BTreeMap<u64, std::sync::Weak<read_pool::ReadFile>>,
 }
 
@@ -295,16 +312,18 @@ impl<B: MountBackend> GranaryFs<B> {
             kernel_time(snapshot.shown_time()).ok_or(MountRefused::UnrepresentableTimestamp {
                 timestamp: snapshot.shown_time(),
             })?;
-        let inodes = InodeTable::new(
-            snapshot.manifest_root(),
-            generation,
-            u64::from(fuser::INodeNo::ROOT),
-        );
+        let snapshot = Arc::new(snapshot);
+        let (versions, top) = Versions::new(ServedVersion {
+            reader: snapshot.clone(),
+            time: mount_time,
+        });
+        let inodes = InodeTable::new(top, generation, u64::from(fuser::INodeNo::ROOT));
         let observer = backend.callback_observer();
         let view_boundary = backend.view_boundary();
         let snapshot_fixture = backend.snapshot_fixture();
         Ok(Self {
-            snapshot: Arc::new(snapshot),
+            snapshot,
+            top,
             writability,
             observer,
             view_boundary,
@@ -312,12 +331,14 @@ impl<B: MountBackend> GranaryFs<B> {
             mount_time,
             inner: Arc::new(Mutex::new(Some(MountInner {
                 backend,
+                versions,
                 inodes,
                 handles: HandleTable::new(),
                 write_handles: std::collections::BTreeMap::new(),
                 object_handles: std::collections::BTreeMap::new(),
                 view: view::WritableView::new(mount_time),
                 directory_cursors: std::collections::BTreeMap::new(),
+                folder_listings: std::collections::BTreeMap::new(),
                 read_files: std::collections::BTreeMap::new(),
             }))),
             worker_panic: Arc::default(),
@@ -358,12 +379,7 @@ impl<B: MountBackend> GranaryFs<B> {
                 "download workers require a read-only mount without a pool",
             ));
         }
-        let pool = read_pool::ReadPool::new(
-            self.snapshot.clone(),
-            content,
-            self.worker_panic.clone(),
-            stop_downloads,
-        )?;
+        let pool = read_pool::ReadPool::new(content, self.worker_panic.clone(), stop_downloads)?;
         let stop = pool.stop_hook();
         self.read_pool = Some(pool);
         Ok(stop)
@@ -557,11 +573,9 @@ impl<B: MountBackend> GranaryFs<B> {
     /// otherwise. `dir` is the directory `entry` was resolved from —
     /// `follow_sibling` needs it to look the target up as a SIBLING.
     #[cfg(feature = "conformance-breakage")]
-    fn follow_symlink_if_armed(&self, dir: &GrainId, entry: Entry) -> Entry {
+    fn follow_symlink_if_armed(&self, version: &dyn Version, dir: &GrainId, entry: Entry) -> Entry {
         match self.breakage {
-            Some(crate::Breakage::FollowSymlink) => {
-                crate::follow_sibling(&self.snapshot, dir, entry)
-            }
+            Some(crate::Breakage::FollowSymlink) => crate::follow_sibling(version, dir, entry),
             _ => entry,
         }
     }
@@ -571,7 +585,12 @@ impl<B: MountBackend> GranaryFs<B> {
         clippy::unused_self,
         reason = "identity form of the same method — see `bend`'s identical note just above"
     )]
-    fn follow_symlink_if_armed(&self, _dir: &GrainId, entry: Entry) -> Entry {
+    fn follow_symlink_if_armed(
+        &self,
+        _version: &dyn Version,
+        _dir: &GrainId,
+        entry: Entry,
+    ) -> Entry {
         entry
     }
 
@@ -731,9 +750,12 @@ impl<B: MountBackend> GranaryFs<B> {
     /// function of the same name it replaced, purely so it can
     /// reach `self.breakage` — [`Self::follow_symlink_if_armed`]
     /// is called right after this function's own
-    /// `Snapshot::lookup`, unconditional on the feature (its own
+    /// `Version::lookup`, unconditional on the feature (its own
     /// cfg'd/non-cfg'd pair is the no-op when the feature is off).
     /// Every other line is unchanged from that free function.
+    ///
+    /// Also answers the version in which the inode's path was found, which
+    /// is the one to read the entry from.
     ///
     /// # Errors
     ///
@@ -741,18 +763,25 @@ impl<B: MountBackend> GranaryFs<B> {
     /// its recorded path is empty but it is not the root, or when the
     /// resolved name does not exist in its parent (an inode table entry
     /// the snapshot disagrees with).
-    fn resolve_own_entry(&self, inodes: &InodeTable, ino: u64) -> Result<Entry, ReaderError> {
-        let (path, dir, _kind) = inodes.resolve(ino)?;
-        if ino == inodes.root_ino() {
-            return Ok(Entry {
+    fn resolve_own_entry(
+        &self,
+        inner: &MountInner<B>,
+        ino: u64,
+    ) -> Result<(ServedVersion, Entry), ReaderError> {
+        let (path, FolderRef { version, folder }, _kind) = inner.inodes.resolve(ino)?;
+        let version = inner.versions.get(version)?.clone();
+        if ino == inner.inodes.root_ino() {
+            let entry = Entry {
                 name: inert_name()?,
-                kind: EntryKind::Dir { child: dir },
-                leaf: dir,
-            });
+                kind: EntryKind::Dir { child: folder },
+                leaf: folder,
+            };
+            return Ok((version, entry));
         }
         let last = path.last().ok_or(ReaderError::Inconsistent)?;
-        let entry = self.snapshot.lookup(&dir, last)?;
-        Ok(self.follow_symlink_if_armed(&dir, entry))
+        let entry = version.reader.lookup(&folder, last)?;
+        let entry = self.follow_symlink_if_armed(&*version.reader, &folder, entry);
+        Ok((version, entry))
     }
 
     /// The reply-FREE half of
@@ -820,13 +849,28 @@ impl<B: MountBackend> GranaryFs<B> {
     /// # Errors
     ///
     /// Whatever `list_dir_plus`/`list_dir_plus_with_breakage` return.
+    #[cfg_attr(
+        not(feature = "conformance-breakage"),
+        expect(
+            clippy::unused_self,
+            reason = "only a build with the feature holds an armed breakage to read"
+        )
+    )]
     fn list_dir_plus_dispatch<S: DirPlusSink>(
         &self,
         inner: &mut MountInner<B>,
         ino: u64,
+        fh: u64,
         offset: u64,
         sink: &mut S,
     ) -> Result<(), ReaderError> {
+        let mut unlisted = FolderListing::default();
+        let listing = inner.folder_listings.get_mut(&fh).unwrap_or(&mut unlisted);
+        let version = inner.versions.listed(&inner.inodes, listing, ino, offset)?;
+        let mut sink = TimedSink {
+            inner: sink,
+            time: version.time,
+        };
         // When a breakage is armed, every reply this
         // call makes runs through the cfg'd sink wrapper instead
         // — see `breakage.rs` for the seven variants and the
@@ -841,13 +885,21 @@ impl<B: MountBackend> GranaryFs<B> {
             return crate::list_dir_plus_with_breakage(
                 breakage,
                 &mut inner.inodes,
-                &self.snapshot,
+                &*version.reader,
+                listing,
                 ino,
                 offset,
-                sink,
+                &mut sink,
             );
         }
-        list_dir_plus(&mut inner.inodes, &self.snapshot, ino, offset, sink)
+        list_dir_plus(
+            &mut inner.inodes,
+            &*version.reader,
+            listing,
+            ino,
+            offset,
+            &mut sink,
+        )
     }
 
     /// Locks `inner` for the duration of `f`, then releases the lock
@@ -924,18 +976,20 @@ impl<B: MountBackend> GranaryFs<B> {
             return found;
         }
         self.with_inner(|inner| {
+            let version = inner.versions.of_inode(&inner.inodes, u64::from(parent))?;
+            let reader = &*version.reader;
             let (dir, _parent_of_parent) =
-                dir_and_parent(&inner.inodes, &self.snapshot, u64::from(parent))?;
-            let entry = self.snapshot.lookup(&dir, name)?;
-            let entry = self.follow_symlink_if_armed(&dir, entry);
-            let node_kind = node_kind_of(&self.snapshot, &entry)?;
+                dir_and_parent(&inner.inodes, reader, u64::from(parent))?;
+            let entry = reader.lookup(&dir.folder, name)?;
+            let entry = self.follow_symlink_if_armed(reader, &dir.folder, entry);
+            let node_kind = node_kind_of(reader, &entry)?;
             let (parent_path, _, _) = inner.inodes.resolve(u64::from(parent))?;
             let mut child_path: PathKey = parent_path.clone();
             child_path.push(name.to_vec());
             let (ino, generation) = inner.inodes.lookup(child_path, dir, node_kind)?;
-            self.snapshot
+            reader
                 .attr_for(&entry, ino, generation)
-                .map(|attr| self.bend(attr, self.mount_time))
+                .map(|attr| self.bend(attr, version.time))
         })
         .map_err(|error| ReplyError::from(errno(error)))
     }
@@ -946,10 +1000,11 @@ impl<B: MountBackend> GranaryFs<B> {
             return self.write_inner(|inner| self.overlay_attr(inner, u64::from(ino)));
         }
         self.with_inner(|inner| {
-            let entry = self.resolve_own_entry(&inner.inodes, u64::from(ino))?;
-            self.snapshot
+            let (version, entry) = self.resolve_own_entry(inner, u64::from(ino))?;
+            version
+                .reader
                 .attr_for(&entry, u64::from(ino), inner.inodes.generation())
-                .map(|attr| self.bend(attr, self.mount_time))
+                .map(|attr| self.bend(attr, version.time))
         })
         .map_err(|error| ReplyError::from(errno(error)))
     }
@@ -969,7 +1024,7 @@ impl<B: MountBackend> GranaryFs<B> {
             });
         }
         self.with_inner(|inner| {
-            let entry = self.resolve_own_entry(&inner.inodes, u64::from(ino))?;
+            let (_version, entry) = self.resolve_own_entry(inner, u64::from(ino))?;
             let target = self.snapshot.readlink(&entry)?;
             Ok(self.mangle_symlink_target_if_armed(target.to_vec()))
         })
@@ -1029,7 +1084,17 @@ impl<B: MountBackend> GranaryFs<B> {
             if self.writability == crate::MountWritability::Writable && !self.snapshot_fixture {
                 return Self::list_overlay(inner, ino, u64::from(fh), offset, sink);
             }
-            list_dir(&inner.inodes, &self.snapshot, ino, offset, sink)
+            let mut unlisted = FolderListing::default();
+            let listing = inner
+                .folder_listings
+                .get_mut(&u64::from(fh))
+                .unwrap_or(&mut unlisted);
+            inner
+                .versions
+                .listed(&inner.inodes, listing, ino, offset)
+                .and_then(|version| {
+                    list_dir(&inner.inodes, &*version.reader, listing, ino, offset, sink)
+                })
                 .map_err(|error| ReplyError::from(errno(error)))
         })
     }
@@ -1046,7 +1111,7 @@ impl<B: MountBackend> GranaryFs<B> {
             if self.writability == crate::MountWritability::Writable && !self.snapshot_fixture {
                 return self.list_overlay_plus(inner, ino, u64::from(fh), offset, sink);
             }
-            self.list_dir_plus_dispatch(inner, ino, offset, sink)
+            self.list_dir_plus_dispatch(inner, ino, u64::from(fh), offset, sink)
                 .map_err(|error| ReplyError::from(errno(error)))
         })
     }
@@ -1092,13 +1157,18 @@ impl<B: MountBackend> GranaryFs<B> {
             inner
                 .directory_cursors
                 .insert(handle, live::DirectoryListing::default());
+            if self.writability == crate::MountWritability::ReadOnly || self.snapshot_fixture {
+                inner
+                    .folder_listings
+                    .insert(handle, FolderListing::default());
+            }
             Ok(handle)
         })
         .map(FileHandle)
         .map_err(|error| ReplyError::from(errno(error)))
     }
 
-    /// `read`'s logic. Trap T7: never reply short. `Snapshot::read_at`
+    /// `read`'s logic. Trap T7: never reply short. [`read_at`]
     /// already returns exactly `min(size, declared_size - offset)` bytes
     /// or an error; this passes the ORIGINAL `size` through unchanged and
     /// sends whatever comes back unchanged, so there is no truncation
@@ -1111,7 +1181,7 @@ impl<B: MountBackend> GranaryFs<B> {
     /// snapshot fixtures), takes the locked fallback.
     fn read_bytes(&self, ino: INodeNo, offset: u64, size: u32) -> Result<Vec<u8>, ReplyError> {
         self.with_inner(|inner| {
-            let entry = self.resolve_own_entry(&inner.inodes, u64::from(ino))?;
+            let (version, entry) = self.resolve_own_entry(inner, u64::from(ino))?;
             let EntryKind::File {
                 size: declared_size,
                 grains,
@@ -1126,8 +1196,9 @@ impl<B: MountBackend> GranaryFs<B> {
                 None
             };
             let read = match content {
-                Some(content) => PlannedRead::Released(content, grains),
-                None => PlannedRead::Done(self.snapshot.read_at(
+                Some(content) => PlannedRead::Released(content, version.reader, grains),
+                None => PlannedRead::Done(read_at(
+                    &*version.reader,
                     &mut inner.backend,
                     &grains,
                     declared_size,
@@ -1140,8 +1211,9 @@ impl<B: MountBackend> GranaryFs<B> {
         .and_then(|(read, declared_size)| {
             let bytes = match read {
                 PlannedRead::Done(bytes) => bytes,
-                PlannedRead::Released(mut content, grains) => {
-                    let bytes = self.snapshot.read_at(
+                PlannedRead::Released(mut content, version, grains) => {
+                    let bytes = read_at(
+                        &*version,
                         &mut *content,
                         &grains,
                         declared_size,
@@ -1191,6 +1263,7 @@ impl<B: MountBackend> GranaryFs<B> {
             if let Some(released_ino) = inner.handles.release(u64::from(fh), kind) {
                 inner.write_handles.remove(&u64::from(fh));
                 inner.directory_cursors.remove(&u64::from(fh));
+                inner.folder_listings.remove(&u64::from(fh));
                 let result = if let Some(object) = inner.object_handles.remove(&u64::from(fh)) {
                     if !inner.inodes.attached(released_ino)
                         && let Ok(node) = inner.backend.overlay_object(object)
@@ -1240,7 +1313,7 @@ pub(super) fn synchronous_datasync(flags: OpenFlags) -> Option<bool> {
 /// A [`Name`] used only to satisfy [`Entry`]'s shape when there is no
 /// real manifest name to carry — the root's own `getattr`/`readlink`/
 /// `read`, which has no parent to look itself up BY name in.
-/// `Snapshot::attr_for`/`readlink` read only `entry.kind`
+/// `Version::attr_for` and `Snapshot::readlink` read only `entry.kind`
 /// (`listing.rs`'s own `placeholder_name` exists for the identical
 /// reason inside `.`/`..` synthesis, and is verified there by inspection
 /// and by that module's own mutation pass), so the exact bytes here are
@@ -1250,7 +1323,7 @@ fn inert_name() -> Result<Name, ReaderError> {
 }
 
 /// The [`NodeKind`] `InodeTable::lookup` needs before an ino exists to
-/// build a full [`Attr`] with. Reuses `Snapshot::attr_for`'s own kind
+/// build a full [`Attr`] with. Reuses [`Version::attr_for`]'s own kind
 /// decision — which already refuses Fifo/Socket with
 /// `ReaderError::UnsupportedEntry` — rather than re-deriving which
 /// `EntryKind`s the inode table can represent; that decision belongs to
@@ -1258,8 +1331,8 @@ fn inert_name() -> Result<Name, ReaderError> {
 /// `generation` passed to the probe call are discarded: they are pure
 /// output fields on `Attr` and do not affect whether `attr_for` errors or
 /// what `kind` it reports.
-fn node_kind_of(snapshot: &Snapshot, entry: &Entry) -> Result<NodeKind, ReaderError> {
-    Ok(snapshot.attr_for(entry, 0, 0)?.kind)
+fn node_kind_of(version: &dyn Version, entry: &Entry) -> Result<NodeKind, ReaderError> {
+    Ok(version.attr_for(entry, 0, 0)?.kind)
 }
 
 fn to_file_type(kind: NodeKind) -> fuser::FileType {
@@ -1343,9 +1416,11 @@ use bent::Bent;
 mod live;
 mod read_pool;
 mod sync;
+mod versions;
 mod view;
 mod worker_panic;
 mod write;
+use versions::{ServedVersion, TimedSink, Versions};
 pub use view::{SlotBusy, ViewAdapter, ViewHandle, ViewNotifier};
 use worker_panic::{CallbackGuard, WorkerPanic};
 

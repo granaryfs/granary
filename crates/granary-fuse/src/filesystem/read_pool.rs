@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use granary_core::hash::GrainId;
 use granary_core::manifest::FileGrains;
-use granary_vfs::{GrainFetch, GrainUnavailable, Snapshot};
+use granary_vfs::{GrainFetch, GrainUnavailable, Version, read_at};
 
 use super::{ReplyError, WorkerPanic, errno};
 use crate::{READ_DOWNLOAD_WORKERS, ReadContent, ReadGrain, ReadPass};
@@ -22,6 +22,7 @@ type Reply = Box<dyn FnOnce(Result<Vec<u8>, ReplyError>) + Send>;
 
 #[derive(Debug)]
 pub(super) struct ReadFile {
+    version: Arc<dyn Version>,
     grains: FileGrains,
     size: u64,
 }
@@ -99,7 +100,6 @@ struct ReadQueue {
     line: Mutex<Line>,
     changed: Condvar,
     stopping: Condvar,
-    snapshot: Arc<Snapshot>,
     content: Box<dyn ReadContent>,
     panic: Arc<WorkerPanic>,
     stop_downloads: Box<dyn Fn() + Send + Sync>,
@@ -198,7 +198,8 @@ impl ReadQueue {
             accounted: read.accounted,
             incomplete: None,
         };
-        let result = self.snapshot.read_at(
+        let result = read_at(
+            &*read.file.version,
             &mut fetch,
             &read.file.grains,
             read.file.size,
@@ -268,7 +269,6 @@ impl std::fmt::Debug for ReadPool {
 impl ReadPool {
     /// Starts the download and waiting-reply threads before FUSE accepts reads.
     pub(super) fn new(
-        snapshot: Arc<Snapshot>,
         mut content: Box<dyn ReadContent>,
         panic: Arc<WorkerPanic>,
         stop_downloads: Box<dyn Fn() + Send + Sync>,
@@ -280,7 +280,6 @@ impl ReadPool {
                 line: Mutex::new(Line::default()),
                 changed: Condvar::new(),
                 stopping: Condvar::new(),
-                snapshot,
                 content,
                 panic,
                 stop_downloads,
@@ -367,11 +366,15 @@ impl<B: super::MountBackend> super::GranaryFs<B> {
             if let Some(file) = inner.read_files.get(&key).and_then(Weak::upgrade) {
                 return Ok(file);
             }
-            let entry = self.resolve_own_entry(&inner.inodes, key).map_err(errno)?;
+            let (version, entry) = self.resolve_own_entry(inner, key).map_err(errno)?;
             let granary_core::manifest::EntryKind::File { size, grains, .. } = entry.kind else {
                 return Err(fuser::Errno::EIO.into());
             };
-            let file = Arc::new(ReadFile { grains, size });
+            let file = Arc::new(ReadFile {
+                version: version.reader,
+                grains,
+                size,
+            });
             inner.read_files.insert(key, Arc::downgrade(&file));
             Ok(file)
         })

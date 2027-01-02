@@ -7,9 +7,7 @@ use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::ops::Bound::{self, Excluded, Included, Unbounded};
 
-use granary_core::hash::GrainId;
-
-use crate::{NodeKind, ReaderError};
+use crate::{FolderRef, NodeKind, ReaderError};
 
 /// The path a mount uses as an inode's identity: the sequence of
 /// directory-entry names from the manifest root. Owned bytes, because
@@ -63,7 +61,8 @@ struct InodeEntry {
     /// its own parent; for every other inode they do not, and an adapter
     /// that resolves an inode and then lists `dir` would list the parent's
     /// entries. Listing a directory means descending to its own node first.
-    dir: GrainId,
+    /// It also says which version the path was found in.
+    dir: FolderRef,
     kind: NodeKind,
     /// The kernel's lookup count. `FORGET` carries the amount to
     /// subtract; `BATCH_FORGET` fans out to the same path.
@@ -116,7 +115,7 @@ impl InodeTable {
     /// outside this workspace as of this crate's first commit, and the
     /// newtype remains undone.
     #[must_use]
-    pub fn new(root: GrainId, generation: u64, root_ino: u64) -> Self {
+    pub fn new(root: FolderRef, generation: u64, root_ino: u64) -> Self {
         let root_path = PathKey::new();
         let root_entry = InodeEntry {
             path: root_path.clone(),
@@ -148,6 +147,10 @@ impl InodeTable {
 
     /// Registers one kernel lookup, allocating a per-path inode on a miss.
     ///
+    /// An inode that exists keeps the `dir` and the `kind` it was made with,
+    /// also when they differ from these. So the same path cannot belong to two
+    /// versions at once.
+    ///
     /// # Errors
     ///
     /// Returns a hard error if the lookup count or monotonic inode space is
@@ -155,7 +158,7 @@ impl InodeTable {
     pub fn lookup(
         &mut self,
         path: PathKey,
-        dir: GrainId,
+        dir: FolderRef,
         kind: NodeKind,
     ) -> Result<(u64, u64), ReaderError> {
         if let Some(ino) = self.by_path.get(&path).copied() {
@@ -185,13 +188,13 @@ impl InodeTable {
         Ok((ino, self.generation))
     }
 
-    /// Returns the path, resident directory node, and type recorded for an
-    /// inode.
+    /// Returns the path, the folder that holds it with its version, and the
+    /// type recorded for an inode.
     ///
     /// # Errors
     ///
     /// Returns [`ReaderError::Inconsistent`] if the inode is unknown.
-    pub fn resolve(&self, ino: u64) -> Result<(&PathKey, GrainId, NodeKind), ReaderError> {
+    pub fn resolve(&self, ino: u64) -> Result<(&PathKey, FolderRef, NodeKind), ReaderError> {
         self.by_ino
             .get(&ino)
             .map(|entry| (&entry.path, entry.dir, entry.kind))
