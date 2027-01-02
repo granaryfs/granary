@@ -284,10 +284,15 @@ pub(crate) fn write_optional<T>(
 /// Encode-side helper: the envelope prefix for an object body.
 #[must_use]
 pub fn envelope(object_type: ObjectType) -> Vec<u8> {
+    envelope_with_version(object_type, VERSION_V1)
+}
+
+/// Writes the common magic and kind followed by the supplied format version.
+pub(crate) fn envelope_with_version(object_type: ObjectType, version: u8) -> Vec<u8> {
     let mut out = Vec::with_capacity(HASHED_OBJECT_ENVELOPE_LEN);
     out.extend_from_slice(&MAGIC);
     out.push(object_type.tag());
-    out.push(VERSION_V1);
+    out.push(version);
     out
 }
 
@@ -298,16 +303,24 @@ pub fn envelope(object_type: ObjectType) -> Vec<u8> {
 /// [`DecodeError::BadMagic`], [`DecodeError::UnknownObjectType`], or
 /// [`DecodeError::UnknownVersion`] when the respective field is wrong.
 pub fn open_envelope(bytes: &[u8]) -> Result<(ObjectType, Cursor<'_>), DecodeError> {
-    let mut c = Cursor::new(bytes);
-    if c.take(8)? != MAGIC {
-        return Err(DecodeError::BadMagic);
-    }
-    let ty = ObjectType::from_tag(c.u8()?)?;
-    let version = c.u8()?;
+    let (ty, version, c) = open_envelope_prefix(bytes)?;
     if version != VERSION_V1 {
         return Err(DecodeError::UnknownVersion { version });
     }
     Ok((ty, c))
+}
+
+/// Reads the common envelope and leaves version dispatch to the caller.
+pub(crate) fn open_envelope_prefix(
+    bytes: &[u8],
+) -> Result<(ObjectType, u8, Cursor<'_>), DecodeError> {
+    let mut c = Cursor::new(bytes);
+    if c.take(MAGIC.len())? != MAGIC {
+        return Err(DecodeError::BadMagic);
+    }
+    let ty = ObjectType::from_tag(c.u8()?)?;
+    let version = c.u8()?;
+    Ok((ty, version, c))
 }
 
 /// Render two lowercase hexadecimal digits per byte, without a prefix.

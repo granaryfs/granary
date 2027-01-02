@@ -1,13 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-//! Unit tests for `crate::root` — the root format v1 — the one signed object type.
-//!
-//! Out-of-line: `granary-core`'s non-test artifact has workspace consumers
-//! (`granary-bench`, `granary-cli`, `granary-client`, `granary-conformance`,
-//! `granary-fuse`, `granary-server`, `granary-sim`, `granary-store`, `granary-vfs`),
-//! so the module's own tests move out of the parent file while it keeps its path and
-//! declares `#[cfg(test)] mod tests;` — the sibling-directory form.
+//! Tests for v1 roots, root chain rules and wire-format separation.
 
 use super::*;
 use crate::encoding::{DecodeError, ObjectType, envelope};
@@ -867,4 +861,55 @@ fn link_refuses_an_ancestor_at_another_seq() {
             found: 2,
         }))
     );
+}
+
+#[test]
+fn alpha_is_separate_from_v1_and_other_object_envelopes() {
+    assert_eq!(ACTIVE_ROOT_FORMAT, RootFormat::V1);
+    let doc = seq1();
+    let v1 = enc(&doc);
+    assert_eq!(&v1[..10], b"GRANARY\0\x09\x01");
+    assert_eq!(decode_root(&v1).unwrap(), doc);
+    for legacy in [&v1[..10], v1.as_slice()] {
+        assert_eq!(
+            alpha::decode_root(legacy).unwrap_err(),
+            alpha::DecodeAlphaRootError::LegacyFormat
+        );
+    }
+    let alpha = include_bytes!("../../fuzz/corpus/root_decode/seed-alpha-standard");
+    assert_eq!(
+        decode_root(alpha),
+        Err(DecodeError::UnknownVersion { version: 4 })
+    );
+
+    let mut unrelated = envelope(ObjectType::Bin);
+    assert_eq!(&unrelated, b"GRANARY\0\x05\x01");
+    assert_eq!(
+        encoding::open_envelope(&unrelated).unwrap().0,
+        ObjectType::Bin
+    );
+    assert!(matches!(
+        alpha::decode_root(&unrelated),
+        Err(alpha::DecodeAlphaRootError::Decode(
+            DecodeError::Invalid { .. }
+        ))
+    ));
+    unrelated[9] = 4;
+    assert!(matches!(
+        encoding::open_envelope(&unrelated),
+        Err(DecodeError::UnknownVersion { version: 4 })
+    ));
+    assert!(matches!(
+        alpha::decode_root(&unrelated),
+        Err(alpha::DecodeAlphaRootError::Decode(
+            DecodeError::Invalid { .. }
+        ))
+    ));
+    for version in [0, 2, 3, 5, 255] {
+        let mut bytes = *alpha;
+        bytes[9] = version;
+        assert!(
+            matches!(alpha::decode_root(&bytes), Err(alpha::DecodeAlphaRootError::Decode(DecodeError::UnknownVersion { version: got })) if got == version)
+        );
+    }
 }

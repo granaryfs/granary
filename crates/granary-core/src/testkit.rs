@@ -458,10 +458,9 @@ pub fn binmap_decode_probe(data: &[u8]) {
     }
 }
 
-/// Fuzz probe: root decode totality + canonical form + the
-/// signature-domain identity (writer-side prefix == received-bytes
-/// prefix), plus hint-body parse totality over the same input
-/// reinterpreted as text (the CURRENT body is untrusted input).
+/// Checks v1 and alpha root decode totality, canonical form and agreement
+/// between the writer and received signing prefixes. Also exercises CURRENT
+/// hint decoding on UTF-8 inputs.
 pub fn root_decode_probe(data: &[u8]) {
     use crate::{root, rootstore};
     if let Ok(doc) = root::decode_root(data) {
@@ -473,6 +472,18 @@ pub fn root_decode_probe(data: &[u8]) {
         let writer = root::signing_prefix_of(&doc)
             .unwrap_or_else(|err| panic!("decoded implies prefixable: {err}"));
         assert_eq!(received, writer, "signature-domain divergence");
+    }
+    if let Ok(decoded) = root::alpha::decode_root(data) {
+        let doc = &decoded.doc;
+        let re = root::alpha::encode_root(doc)
+            .unwrap_or_else(|err| panic!("decoded implies encodable: {err}"));
+        assert_eq!(re, data, "canonical-form violation (alpha root)");
+        let writer = root::alpha::signing_prefix_of(&doc.header, doc.suite, doc.fingerprint)
+            .unwrap_or_else(|err| panic!("decoded implies prefixable: {err}"));
+        assert_eq!(
+            decoded.signed_prefix, writer,
+            "alpha signature-domain divergence"
+        );
     }
     if let Ok(s) = core::str::from_utf8(data) {
         let _ = rootstore::parse_hint_body(s); // must never panic
