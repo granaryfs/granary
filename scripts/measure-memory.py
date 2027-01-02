@@ -20,6 +20,7 @@ import shlex
 import shutil
 import signal
 import socket
+import socketserver
 import ssl
 import stat
 import statistics
@@ -28,11 +29,14 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
+import xml.etree.ElementTree as ElementTree
 from collections import Counter
 from contextlib import ExitStack, closing, contextmanager, suppress
 from pathlib import Path
 from time import monotonic, sleep
 from types import SimpleNamespace
+from urllib.parse import quote
 
 SCRIPTS = Path(__file__).resolve().parent
 ROOT = SCRIPTS.parent
@@ -98,6 +102,12 @@ PROBE_BYTES = 4096
 SAMPLE_INTERVAL = 0.05
 SHORT_PHASE_INTERVAL = 0.001
 SUITE_REPETITIONS = 5
+SUITE_SAMPLES = 20
+SUITE_OPENS = 10
+# The TLS numbers of the key exchanges that a GranaryFS server can choose.
+KEY_EXCHANGES = {0x0017: "secp256r1", 0x0018: "secp384r1", 0x001D: "x25519", 0x11EC: "X25519MLKEM768"}
+MINIO_LIMITS = ("The traffic between the server and MinIO is not in the received bytes. The time of a publication "
+                "includes MinIO, and the server peak does not.")
 BODY_BUDGETS = ("counted_upload_bytes", "counted_answer_bytes")
 RECEIVED_BYTES = 'transport_body_bytes_total{direction="up"}'
 READ_REQUESTS = {
@@ -148,6 +158,31 @@ def check_scratch_permissions(scratch):
             who = {stat.S_IWGRP: "g", stat.S_IWOTH: "o", stat.S_IWGRP | stat.S_IWOTH: "go"}[writable]
             raise ValueError(f"{path}: mode {mode:04o} lets group or other write, and it is not sticky, "
                              f"run chmod {who}-w {shlex.quote(str(path))}")
+
+
+def drop_from_file_cache(path):
+    """Write a file's pages to storage and ask the kernel to drop them from its file cache."""
+    with path.open("rb") as stream:
+        os.fsync(stream.fileno())
+        os.posix_fadvise(stream.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+
+
+def storage_read_bytes(pid):
+    """Read how many bytes the kernel fetched from storage for a process."""
+    return int(STATUS(Path("/proc") / str(pid) / "io")["read_bytes"])
+
+
+def check_scratch_storage(scratch):
+    """Refuse a folder whose files cannot leave memory, because uncached-open would measure nothing."""
+    with tempfile.NamedTemporaryFile(dir=scratch) as probe:
+        path = Path(probe.name)
+        path.write_bytes(os.urandom(MIB))
+        drop_from_file_cache(path)
+        before = storage_read_bytes("self")
+        path.read_bytes()
+        if storage_read_bytes("self") - before < MIB:
+            raise ValueError(f"the files in {scratch} stay in memory, as on tmpfs, so uncached-open cannot read "
+                             "the log from storage. Use a checkout in a folder on a disk, such as /var/tmp")
 
 
 def memory_cgroups():
@@ -373,10 +408,10 @@ def publisher_fixture(work):
     return LAB["publisher_key"](work)
 
 
-def read_command(cache, root_key, connection):
-    """Build the pinned read used to initialize or open the fixture cache."""
+def read_command(cache, root_key, connection, gran=None):
+    """Build the pinned read used to initialize or open the fixture cache, with this checkout's gran by default."""
     trust = ["--root-key", root_key] if root_key else []
-    return [GRAN, "cat", VOLUME, "sentinel", "--cache-dir", cache, "--seq", "1", *trust, *connection]
+    return [gran or GRAN, "cat", VOLUME, "sentinel", "--cache-dir", cache, "--seq", "1", *trust, *connection]
 
 
 def listening_address(log):
@@ -419,8 +454,11 @@ def count_log_records(log):
     return count
 
 
-def authority_fixture(work, env, root_key):
-    """Prepare an authority volume and return its server settings, TLS files, pin and writer options."""
+def authority_fixture(work, env, root_key, server):
+    """Prepare an authority volume with a server program.
+
+    Return its server settings, TLS files, pin and writer options.
+    """
     cert, key, pin = LAB["tls_keys"](work)
     # The fixture CA and the client identity are confined to this scratch directory.
     RUN("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt",
@@ -433,9 +471,9 @@ def authority_fixture(work, env, root_key):
     for directory in (state, enrollment, source):
         directory.mkdir(mode=0o700)
     with LAB["command_step"]("initialise fixture authority"):
-        CAPTURE([SERVER, "initialise", "--state-dir", state, "--volume", VOLUME], env=env)
+        CAPTURE([server, "initialise", "--state-dir", state, "--volume", VOLUME], env=env)
     with LAB["command_step"]("mint fixture enrollment"):
-        CAPTURE([SERVER, "enrollment", "mint", "--dir", enrollment,
+        CAPTURE([server, "enrollment", "mint", "--dir", enrollment,
                  "--tenant", "memory", "--credential", work / "client.pem"], env=env)
     settings = env | {
         "GRANARY_AUTHORITY": "single-process",
@@ -453,10 +491,10 @@ def authority_fixture(work, env, root_key):
 
 
 @contextmanager
-def authority_history(work, count, settings, tls, pin, writer):
+def authority_history(work, count, settings, tls, pin, writer, programs):
     """Publish a real decision history, then yield its live server and a reader's connection options."""
-    args = SimpleNamespace(gran=GRAN, results=work)
-    with LAB["granary_server"](SERVER, work / "prepare.log", settings, *tls) as (child, addr):
+    args = SimpleNamespace(gran=programs.gran, results=work)
+    with LAB["granary_server"](programs.server, work / "prepare.log", settings, *tls) as (child, addr):
         connection = ["--endpoint", "https://" + addr, "--pin", pin]
         for seq in range(1, count + 1):
             (work / "source/sentinel").write_text(f"version {seq}\n")
@@ -466,23 +504,58 @@ def authority_history(work, count, settings, tls, pin, writer):
         stop_server(child)
 
 
-def log_opens(work, publications, settings, groups, start, *, interval=SAMPLE_INTERVAL):
-    """Measure two clean starts from the finished decision log."""
+def pooled_samples(samples):
+    """Report the middle sample of each number, the range of a count that differs, and every sample."""
+    columns = {name: [sample[name] for sample in samples] for name in samples[0]}
+    times = columns.pop("waiting_ms")
+    return {name: statistics.median_low(values) for name, values in columns.items()} | {
+        "waiting_ms": statistics.median(times),
+        "count_ranges": {name: [min(values), max(values)]
+                         for name, values in columns.items() if len(set(values)) > 1},
+        "samples": samples,
+    }
+
+
+def log_opens(work, publications, settings, groups, start, server, *, interval=SAMPLE_INTERVAL, repeats=None):
+    """Measure two clean starts from the finished decision log.
+
+    With repeats, time the second start that many times, and then as many starts after the log
+    has left the kernel's file cache. Report how much each start read from storage.
+    """
     log_path = work / "state" / f"{VOLUME}.log"
     log_bytes = log_path.stat().st_size
     log_records = count_log_records(log_path)
     log_digest = LAB["file_hash"](log_path)
     prep_seconds = monotonic() - start
-    for phase in ("first-open", "second-open"):
-        log = work / f"{phase}.log"
-        observation = Observation(groups)
-        observation.start = monotonic()
-        with LAB["process"]([SERVER], log, settings) as child:
-            finished = observation.wait([(child, log)], lambda: listening_address(log), interval=interval)
-            stop_server(child)
-        REQUIRE(LAB["file_hash"](log_path) == log_digest,
-                "the authority rewrote the decision log during replay")
-        yield observation.result(finished, log_records, "records") | {
+    phases = {"first-open": 1, "second-open": repeats or 1} | ({"uncached-open": repeats} if repeats else {})
+    for phase, starts in phases.items():
+        observation, samples = None, []
+        for number in range(1, starts + 1):
+            log = work / f"{phase}-{number}.log"
+            if phase == "uncached-open":
+                drop_from_file_cache(log_path)
+            # The file-cache baseline of uncached-open is taken without the log.
+            observation = observation or Observation(groups)
+            observation.start = monotonic()
+            with LAB["process"]([server], log, settings) as child:
+                finished = observation.wait([(child, log)], lambda: listening_address(log), interval=interval)
+                storage = storage_read_bytes(child.pid) if repeats else None
+                stop_server(child)
+            REQUIRE(LAB["file_hash"](log_path) == log_digest,
+                    "the authority rewrote the decision log during replay")
+            samples.append({"waiting_ms": (finished - observation.start) * 1000, "storage_read_bytes": storage})
+            if phase == "second-open" and repeats:
+                REQUIRE(storage < log_bytes,
+                        f"second-open read {storage} bytes from storage, and the log has {log_bytes}, so the log may "
+                        "not have come from the kernel's file cache. The machine may be short of memory, so free some "
+                        "and run the case again")
+            if phase == "uncached-open":
+                REQUIRE(storage >= log_bytes,
+                        f"uncached-open read only {storage} of {log_bytes} log bytes from storage")
+        # The clock ran only while a server started.
+        finished = observation.start + sum(sample["waiting_ms"] for sample in samples) / 1000
+        yield observation.result(finished, log_records * starts, "records") | (
+            pooled_samples(samples) if repeats else {}) | {
             "phase": phase, "fixture_seconds": prep_seconds, "publications": publications,
             "log_bytes": log_bytes, "log_unchanged": True,
         }
@@ -491,15 +564,40 @@ def log_opens(work, publications, settings, groups, start, *, interval=SAMPLE_IN
 def server_start(work, count, env, groups):
     """Publish a real decision history, then measure two clean starts from it."""
     start = monotonic()
-    settings, tls, pin, writer = authority_fixture(work, env, publisher_fixture(work))
-    with authority_history(work, count, settings, tls, pin, writer):
+    settings, tls, pin, writer = authority_fixture(work, env, publisher_fixture(work), SERVER)
+    with authority_history(work, count, settings, tls, pin, writer, SimpleNamespace(gran=GRAN, server=SERVER)):
         pass
-    yield from log_opens(work, count, settings, groups, start)
+    yield from log_opens(work, count, settings, groups, start, SERVER)
 
 
 # Each suite's name, with the function that writes its publisher key and returns the trust text
 # for --root-key. Add a suite here once the release programs sign and check its versions.
 SIGNATURE_SUITES = {"ed25519": publisher_fixture}
+# The one suite of a --baseline checkout, which signs as the programs did before the new suites.
+BASELINE_SUITE = ("ed25519", publisher_fixture)
+
+
+def program_identity(checkout, programs):
+    """Name the commit of a checkout and the hashes of the programs in it."""
+    return {
+        "commit": CAPTURE(["git", "-c", f"safe.directory={checkout}", "rev-parse", "HEAD"],
+                          cwd=checkout).decode().strip(),
+        "binary_sha256": {path.name: LAB["file_hash"](path) for path in programs},
+    }
+
+
+def measured_builds(baseline):
+    """List what signature-suites measures: each suite of this checkout, and the baseline's one."""
+    builds = [SimpleNamespace(name="current", suite=suite, make_key=make_key, checkout=ROOT,
+                              gran=GRAN, server=SERVER, command=BUILD)
+              for suite, make_key in SIGNATURE_SUITES.items()]
+    if baseline is not None:
+        suite, make_key = BASELINE_SUITE
+        release = baseline / "target/release"
+        builds.insert(0, SimpleNamespace(
+            name="baseline", suite=suite, make_key=make_key, checkout=baseline, gran=release / GRAN.name,
+            server=release / SERVER.name, command=f"(cd {shlex.quote(str(baseline))} && {BUILD})"))
+    return builds
 
 
 def counter_growth(before, after):
@@ -526,107 +624,282 @@ def tree_bytes(root):
                for directory, _, files in os.walk(root, onerror=raise_walk_error) for name in files)
 
 
-def measure_client(phase, command, work, env, groups, server, read_counters, *, show_failure_stdout=False):
-    """Run one client to its end and return its stdout and its row, with each program's own peak."""
-    child, _ = server
-    client_peaks = MemoryPeaks()
-    log, snapshot = work / f"{phase}.log", work / f"{phase}.wire.json"
-    command = [*command, "--wire-snapshot", snapshot, "--wire-run-id", phase,
-               "--wire-role", "publisher" if phase == "publish" else "client-1"]
-    finished = None
-    before = read_counters()
-    RESET_PEAK_MEMORY(child.pid)
-    observation = Observation(groups)
-    observation.start = monotonic()
-    with LAB["process"](command, log, env, pipe_stdout=True) as client:
-        def ready():
-            """Note the client's exit, or read its memory while it still runs."""
-            nonlocal finished
-            if client.poll() is None:
-                try:
-                    client_peaks.record({client.pid: sample_process(client)})
-                    return False
-                except (MemoryReleased, ProcessLookupError):
-                    # The kernel drops all memory counters of an ending client before wait reports its
-                    # status. The rollup then fails with ESRCH. Every other error stops the run.
-                    with suppress(subprocess.TimeoutExpired):
-                        client.wait(timeout=1)
-                    if client.poll() is None:
-                        raise
-            finished = monotonic()
-            return True
-
-        observation.wait([server], ready, interval=SHORT_PHASE_INTERVAL)
-        output = client.stdout.read()
-        if client.returncode != 0:
-            failure = LAB["command_failure"](
-                phase, subprocess.CalledProcessError(client.returncode, command, stderr=log.read_bytes()))
-            if show_failure_stdout:
-                raise RuntimeError(f"{failure}\n{output.decode(errors='replace').rstrip()}")
-            raise failure
-    REQUIRE(client_peaks.samples, f"{phase}: the client exited before its memory was read")
-    growth = counter_growth(before, read_counters())
-    row = observation.result(finished, 1, "publications" if phase == "publish" else "reads") | {
-        "phase": phase,
-        "body_bytes_received_by_server": growth[RECEIVED_BYTES],
-        "body_bytes_received_by_client": received_body_bytes(snapshot),
-        "read_requests": {operation: sum(growth[name] for name in names)
-                          for operation, names in READ_REQUESTS.items()},
-        "client_peak_rss_kib": client_peaks.processes[client.pid]["VmHWM"],
-        "client_sample_count": client_peaks.samples,
-        "server_peak_rss_kib": observation.peaks.processes[child.pid]["VmHWM"],
-    }
-    return output, row
+def chosen_key_exchange(answer):
+    """Name the key exchange in the ServerHello that starts a TLS 1.3 server's answer."""
+    # RFC 8446 sections 4.1.3, 4.2.8 and 5.1. The ServerHello is the one readable answer.
+    REQUIRE(len(answer) > 44 and answer[0] == 22 and answer[5] == 2, "the server did not answer with a ServerHello")
+    offset = 44 + answer[43] + 3
+    end = offset + 2 + int.from_bytes(answer[offset:offset + 2], "big")
+    offset += 2
+    while offset + 4 <= end <= len(answer):
+        kind, length = struct.unpack_from(">HH", answer, offset)
+        if kind == 51 and length >= 2 and offset + 4 + length <= end:
+            group = int.from_bytes(answer[offset + 4:offset + 6], "big")
+            return KEY_EXCHANGES.get(group, f"0x{group:04x}")
+        offset += 4 + length
+    raise RuntimeError("the server's ServerHello names no key exchange")
 
 
-def signature_suite(work, count, env, groups, publisher):
-    """Measure a publication, a fresh and a warm verified read, and two log opens for one key."""
+@contextmanager
+def handshake_relay(address):
+    """Forward loopback connections to address, and yield the relay's address and each answer's first bytes."""
+    host, _, port = address.partition(":")
+    answers = []
+
+    class Relay(socketserver.BaseRequestHandler):
+        """Copy one connection in both directions until either side closes it."""
+
+        def handle(self):
+            """Keep the first 16 KiB of the server's answer, which hold its ServerHello."""
+            answer = bytearray()
+            answers.append(answer)
+            with suppress(ConnectionError), socket.create_connection((host, int(port))) as server:
+                peers = {self.request: server, server: self.request}
+                while True:
+                    for source in select.select(list(peers), [], [])[0]:
+                        if not (data := source.recv(65_536)):
+                            return
+                        if source is server and len(answer) < 16_384:
+                            answer += data
+                        peers[source].sendall(data)
+
+    class Server(socketserver.ThreadingTCPServer):
+        """Close without waiting for a connection that stays open."""
+        daemon_threads = True
+
+    with Server(("127.0.0.1", 0), Relay) as relay:
+        thread = threading.Thread(target=relay.serve_forever)
+        try:
+            # Defer signals until start has either assigned an ident or failed.
+            mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
+            try:
+                thread.start()
+            finally:
+                signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+            yield f"127.0.0.1:{relay.server_address[1]}", answers
+        finally:
+            # Without its thread, shutdown would wait forever.
+            if thread.ident is not None:
+                relay.shutdown()
+                thread.join()
+
+
+def certificate_key(cert):
+    """Name the curve of a certificate's key, or its algorithm when it has no curve."""
+    text = RUN("openssl", "x509", "-in", cert, "-noout", "-text", step="read a fixture certificate").decode()
+    return (re.search(r"ASN1 OID: (\S+)", text) or re.search(r"Public Key Algorithm: (\S+)", text))[1]
+
+
+def tls_settings(work, root_key, cert, connection, gran):
+    """Observe the key exchange of one untimed read, and name the keys of the two certificates."""
+    endpoint, *pin = connection[1:]
+    with handshake_relay(endpoint.removeprefix("https://")) as (address, answers):
+        output = RUN(*read_command(work / "tls-cache", root_key, ["--endpoint", f"https://{address}", *pin], gran),
+                     step="read through the TLS relay")
+    REQUIRE(output == b"version 1\n", "the read through the TLS relay did not return the published version")
+    exchange, *others = {chosen_key_exchange(answer) for answer in answers}
+    REQUIRE(not others, f"one read used several key exchanges: {[exchange, *others]}")
+    return {"key_exchange": exchange, "server_certificate_key": certificate_key(cert),
+            "client_certificate_key": certificate_key(work / "client.pem")}
+
+
+def stored_objects(store):
+    """List every object in the fixture's bucket with its size."""
+    # The signature covers the parameters in sorted order, and not every curl sorts them.
+    sizes, page = {}, ""
+    while True:
+        listing = ElementTree.fromstring(LAB["bucket_request"](store, f"?{page}list-type=2"))
+        for entry in listing.iterfind("{*}Contents"):
+            sizes[entry.findtext("{*}Key")] = int(entry.findtext("{*}Size"))
+        truncated = listing.findtext("{*}IsTruncated")
+        REQUIRE(truncated in ("true", "false"),
+                f"the store's listing does not say whether it is complete: IsTruncated is {truncated!r}")
+        if truncated == "false":
+            return sizes
+        token = listing.findtext("{*}NextContinuationToken")
+        REQUIRE(token, "the store's listing is incomplete and gives no token for its next page")
+        page = f"continuation-token={quote(token, safe='')}&"
+
+
+def added_objects(before, after):
+    """Add up the objects that one publication stored, and give its version record on its own."""
+    REQUIRE(before.items() <= after.items(), "the store lost or changed an object during a publication")
+    added = {key: size for key, size in after.items() if key not in before}
+    records = [size for key, size in added.items() if key.startswith(f"root/{VOLUME}/")]
+    REQUIRE(len(records) == 1, f"one publication stored {len(records)} version records")
+    return {"store_bytes_added": sum(added.values()), "version_record_bytes": records[0]}
+
+
+class ClientGroup:
+    """Clients of one phase that run one after the other, with both programs' peaks over all of them."""
+
+    def __init__(self, phase, work, env, groups, server, read_counters):
+        """Start new peaks for the clients and for the serving process."""
+        self.phase, self.work, self.env, self.server = phase, work, env, server
+        self.read_counters = read_counters
+        self.client_peaks = MemoryPeaks()
+        self.samples = []
+        RESET_PEAK_MEMORY(server[0].pid)
+        self.observation = Observation(groups)
+
+    def run(self, command, *, show_failure_stdout=False):
+        """Run one client to its end, and return its stdout and its sample for the caller to complete."""
+        name = f"{self.phase}-{len(self.samples) + 1}"
+        log, snapshot = self.work / f"{name}.log", self.work / f"{name}.wire.json"
+        command = [*command, "--wire-snapshot", snapshot, "--wire-run-id", self.phase,
+                   "--wire-role", "publisher" if self.phase == "publish" else "client-1"]
+        finished = None
+        sampled = self.client_peaks.samples
+        before = self.read_counters()
+        self.observation.start = monotonic()
+        with LAB["process"](command, log, self.env, pipe_stdout=True) as client:
+            def ready():
+                """Note the client's exit, or read its memory while it still runs."""
+                nonlocal finished
+                if client.poll() is None:
+                    try:
+                        self.client_peaks.record({client.pid: sample_process(client)})
+                        return False
+                    except (MemoryReleased, ProcessLookupError):
+                        # The kernel drops all memory counters of an ending client before wait reports its
+                        # status. The rollup then fails with ESRCH. Every other error stops the run.
+                        with suppress(subprocess.TimeoutExpired):
+                            client.wait(timeout=1)
+                        if client.poll() is None:
+                            raise
+                finished = monotonic()
+                return True
+
+            self.observation.wait([self.server], ready, interval=SHORT_PHASE_INTERVAL)
+            output = client.stdout.read()
+            if client.returncode != 0:
+                failure = LAB["command_failure"](
+                    self.phase, subprocess.CalledProcessError(client.returncode, command, stderr=log.read_bytes()))
+                if show_failure_stdout:
+                    raise RuntimeError(f"{failure}\n{output.decode(errors='replace').rstrip()}")
+                raise failure
+        REQUIRE(self.client_peaks.samples > sampled, f"{self.phase}: the client exited before its memory was read")
+        growth = counter_growth(before, self.read_counters())
+        self.samples.append({
+            "waiting_ms": (finished - self.observation.start) * 1000,
+            "body_bytes_received_by_server": growth[RECEIVED_BYTES],
+            "body_bytes_received_by_client": received_body_bytes(snapshot),
+            "read_requests": {operation: sum(growth[name] for name in names)
+                              for operation, names in READ_REQUESTS.items()},
+        })
+        return output, self.samples[-1]
+
+    def row(self):
+        """Report the samples with the memory peaks over the whole group."""
+        requests = [sample["read_requests"] for sample in self.samples]
+        # The clock ran only while a client did.
+        finished = self.observation.start + sum(sample["waiting_ms"] for sample in self.samples) / 1000
+        unit = "publications" if self.phase == "publish" else "reads"
+        return self.observation.result(finished, len(self.samples), unit) | pooled_samples(
+            [{name: value for name, value in sample.items() if name != "read_requests"} for sample in self.samples]
+        ) | {
+            "phase": self.phase,
+            "read_requests": {operation: sum(row[operation] for row in requests) for operation in READ_REQUESTS},
+            "samples": self.samples,
+            "client_peak_rss_kib": max(row["VmHWM"] for row in self.client_peaks.processes.values()),
+            "client_sample_count": self.client_peaks.samples,
+            "server_peak_rss_kib": self.observation.peaks.processes[self.server[0].pid]["VmHWM"],
+        }
+
+
+def signature_suite(work, count, env, groups, build, samples, opens, minio):
+    """Measure publications, fresh and warm verified reads, and three kinds of log opens for one build and key."""
     start = monotonic()
-    root_key = publisher(work)
-    settings, tls, pin, writer = authority_fixture(work, env, root_key)
-    scraped, read_counters = server_metrics_reader(work, settings, *tls, CLIENT_COUNTERS, BUILD)
-    log_path = work / "state" / f"{VOLUME}.log"
-    with authority_history(work, count, scraped, tls, pin, writer) as (child, connection):
-        fixture = {"fixture_seconds": monotonic() - start, "publications": count}
-        server = (child, work / "prepare.log")
-        log_bytes = log_path.stat().st_size
-        (work / "source/sentinel").write_text(f"version {count + 1}\n")
-        command = LAB["publish_command"](SimpleNamespace(gran=GRAN, results=work), work, work / "source",
-                                         count + 1, [*connection, *writer], mode="authority")
-        output, row = measure_client("publish", command, work, env, groups, server, read_counters,
-                                     show_failure_stdout=True)
-        LAB["landed_report"](output, count + 1)
-        yield row | fixture | {"log_bytes_added": log_path.stat().st_size - log_bytes}
-        cache = work / "cache"
-        REQUIRE(not cache.exists(), "the client cache exists before the first read")
-        command = read_command(cache, root_key, connection)
-        for phase in ("read-fresh-cache", "read-warm-cache"):
-            output, row = measure_client(phase, command, work, env, groups, server, read_counters)
-            REQUIRE(output == b"version 1\n", f"{phase} did not return the published version")
-            # A read of a fixed version always asks for its record. A full cache holds all the rest.
-            requests = row["read_requests"]
-            REQUIRE(requests["get_root"] > 0
-                    and all((requests[name] > 0) == (phase == "read-fresh-cache")
-                            for name in ("get_meta", "get_bin_range")),
-                    f"{phase} made unexpected requests for its cache state: {requests}")
-            record, = (cache / "roots" / VOLUME).iterdir()
-            yield row | fixture | {
-                "version_record_bytes": record.stat().st_size, "client_cache_bytes": tree_bytes(cache),
-            }
-    # These servers run without metrics, as in server-start.
-    with closing(log_opens(work, count + 1, settings, groups, start, interval=SHORT_PHASE_INTERVAL)) as rows:
-        for row in rows:
-            yield row | {"server_peak_rss_kib": row["process_kernel_peak_rss_kib"]}
+    with ExitStack() as venue:
+        store, minio_process = measured_store(venue, work, env) if minio else (env, None)
 
+        def checked(row):
+            """Give a row only while the measured MinIO still runs."""
+            if minio:
+                check_measured_store(minio_process)
+            return row
 
-def signature_suites(work, count, env, groups):
-    """Measure every suite in turn, each with its own key, volume, history and client cache."""
-    for suite, publisher in SIGNATURE_SUITES.items():
-        suite_work = work / suite
-        suite_work.mkdir(mode=0o700)
-        with closing(signature_suite(suite_work, count, env, groups, publisher)) as rows:
+        root_key = build.make_key(work)
+        settings, tls, pin, writer = authority_fixture(work, store, root_key, build.server)
+        scraped, read_counters = server_metrics_reader(work, settings, *tls, CLIENT_COUNTERS, build.command)
+        log_path = work / "state" / f"{VOLUME}.log"
+        with authority_history(work, count, scraped, tls, pin, writer, build) as (child, connection):
+            common = {"tls": tls_settings(work, root_key, tls[0], connection, build.gran)}
+            clients = common | {"fixture_seconds": monotonic() - start, "publications": count}
+            venue_args = (work, env, groups, (child, work / "prepare.log"), read_counters)
+            args = SimpleNamespace(gran=build.gran, results=work)
+            group = ClientGroup("publish", *venue_args)
+            objects = stored_objects(store) if minio else {}
+            for seq in range(count + 1, count + samples + 1):
+                (work / "source/sentinel").write_text(f"version {seq}\n")
+                log_bytes = log_path.stat().st_size
+                output, sample = group.run(
+                    LAB["publish_command"](args, work, work / "source", seq, [*connection, *writer], mode="authority"),
+                    show_failure_stdout=True)
+                # The next publication reads its parent from this report.
+                (work / f"publish-{seq}.json").write_text(json.dumps(LAB["landed_report"](output, seq)))
+                sample["log_bytes_added"] = log_path.stat().st_size - log_bytes
+                if minio:
+                    before, objects = objects, stored_objects(store)
+                    sample.update(added_objects(before, objects))
+            yield checked(group.row() | clients)
+            for phase in ("read-fresh-cache", "read-warm-cache"):
+                group = ClientGroup(phase, *venue_args)
+                for number in range(1, samples + 1):
+                    cache = work / f"cache-{number}"
+                    REQUIRE(phase == "read-warm-cache" or not cache.exists(),
+                            "the client cache exists before the first read")
+                    output, sample = group.run(read_command(cache, root_key, connection, build.gran))
+                    REQUIRE(output == b"version 1\n", f"{phase} did not return the published version")
+                    # A read of a fixed version always asks for its record. A full cache holds all the rest.
+                    requests = sample["read_requests"]
+                    REQUIRE(requests["get_root"] > 0
+                            and all((requests[name] > 0) == (phase == "read-fresh-cache")
+                                    for name in ("get_meta", "get_bin_range")),
+                            f"{phase} made unexpected requests for its cache state: {requests}")
+                    record, = (cache / "roots" / VOLUME).iterdir()
+                    sample.update(version_record_bytes=record.stat().st_size, client_cache_bytes=tree_bytes(cache))
+                yield checked(group.row() | clients)
+        # These servers run without metrics, as in server-start.
+        with closing(log_opens(work, count + samples, settings, groups, start, build.server,
+                               interval=SHORT_PHASE_INTERVAL, repeats=opens)) as rows:
             for row in rows:
-                yield row | {"signature_suite": suite}
+                yield checked(row | common | {"server_peak_rss_kib": row["process_kernel_peak_rss_kib"]})
+
+
+def signature_suites(work, count, env, groups, builds, repeat, *, minio=False):
+    """Measure every build in turn, each with its own key, volume, history, store and client caches.
+
+    The first repetition first tries the whole case with a history of one version on each build,
+    so that a command which does not fit a build fails before any long history starts.
+    Each repetition starts with another build.
+    """
+    tls = []
+
+    def measure(folder, build, history, samples, opens):
+        """Measure one build in its own folder, and require the TLS settings of the first one."""
+        suite_work = work / folder
+        suite_work.mkdir(mode=0o700)
+        with closing(signature_suite(suite_work, history, env, groups, build, samples, opens, minio)) as rows:
+            for row in rows:
+                tls.append(row["tls"])
+                REQUIRE(row["tls"] == tls[0], f"the builds use different TLS settings: {tls[0]} and {row['tls']}")
+                yield row | build.identity | {"build": build.name, "signature_suite": build.suite,
+                                              "store": "minio" if minio else "memory"}
+        shutil.rmtree(suite_work)
+
+    if repeat == 1:
+        for build in builds:
+            label = f"{build.name}-{build.suite}"
+            try:
+                with closing(measure(f"trial-{label}", build, 1, 1, 1)) as rows:
+                    for _ in rows:
+                        pass
+            except (OSError, RuntimeError, ValueError) as error:
+                raise RuntimeError(f"the trial run of {label} failed before any history: {error}") from error
+    first = (repeat - 1) % len(builds)
+    for build in builds[first:] + builds[:first]:
+        yield from measure(f"{build.name}-{build.suite}", build, count, SUITE_SAMPLES, SUITE_OPENS)
 
 
 def cache_start(work, count, env, groups):
@@ -1453,15 +1726,20 @@ def write_suite_summary(stream, size, rows):
     """Print one line per suite and phase, with a dash for a metric that the phase does not have."""
     width = max(len(phase) for phase in (*rows, "suite and phase"))
     print(f"{'suite and phase':<{width}} size  runs   {'time ms':>28}   {'server received (bytes)':>30}   "
-          f"{'client received (bytes)':>30}   {'stored bytes':>34}   {'client peak (KiB)':>31}   "
-          f"{'server peak (KiB)':>31}", file=stream)
+          f"{'client received (bytes)':>30}   {'stored bytes':>34}   {'new objects (bytes)':>30}   "
+          f"{'client peak (KiB)':>31}   {'server peak (KiB)':>31}", file=stream)
     for phase, runs in rows.items():
+        # A count covers every single sample, and a time or a peak is one value of each run.
+        clients = [run | sample for run in runs for sample in run["samples"]]
         stored, = {"log_bytes_added", "client_cache_bytes", "log_bytes"} & runs[0].keys()
-        columns = [summary_cell([run[key] for run in runs]) if key in runs[0] else "-"
-                   for key in ("waiting_ms", "body_bytes_received_by_server", "body_bytes_received_by_client",
-                               stored, "client_peak_rss_kib", "server_peak_rss_kib")]
+        columns = [summary_cell([row[key] for row in group]) if key in runs[0] else "-"
+                   for key, group in (("waiting_ms", runs), ("body_bytes_received_by_server", clients),
+                                      ("body_bytes_received_by_client", clients), (stored, clients),
+                                      ("store_bytes_added", clients), ("client_peak_rss_kib", runs),
+                                      ("server_peak_rss_kib", runs))]
         print(f"{phase:<{width}} {size:<5} {len(runs):>4}   {columns[0]:>28}   {columns[1]:>30}   "
-              f"{columns[2]:>30}   {columns[3]:>34}   {columns[4]:>31}   {columns[5]:>31}", file=stream)
+              f"{columns[2]:>30}   {columns[3]:>34}   {columns[4]:>30}   {columns[5]:>31}   {columns[6]:>31}",
+              file=stream)
 
 
 def write_summary(stream, phase, size, rows, phase_width):
@@ -1506,7 +1784,7 @@ def run_case(args, metadata, groups, scratch):
             if args.case == "server-start":
                 runs = server_start(work, count, env, groups)
             elif args.case == "signature-suites":
-                runs = signature_suites(work, count, env, groups)
+                runs = signature_suites(work, count, env, groups, args.builds, repeat, minio=minio)
             elif args.case == "cache-start":
                 runs = cache_start(work, count, env, groups)
             elif args.case in HTTP_CASES:
@@ -1516,7 +1794,8 @@ def run_case(args, metadata, groups, scratch):
             with ExitStack() as cleanup:
                 cleanup.callback(runs.close)
                 for run in runs:
-                    phase = " ".join(filter(None, (run.get("signature_suite"), run["phase"])))
+                    build = run.get("build") if getattr(args, "baseline", None) else None
+                    phase = " ".join(filter(None, (build, run.get("signature_suite"), run["phase"])))
                     rows.setdefault(phase, []).append(run)
                     write_run(sys.stdout, metadata | run | {
                         "case": args.case, "size": args.size, "repetition": repeat,
@@ -1529,10 +1808,17 @@ def run_case(args, metadata, groups, scratch):
 
     if args.case == "signature-suites":
         write_suite_summary(sys.stderr, args.size, rows)
-        print("Each cell shows the median [min, max]. A publication stores its growth of the authority log, a "
-              "read its client cache, and an open replays the whole log. Each program counts the HTTP body bytes "
-              "that it received, without headers and TLS. The server peak is the kernel's. The client peak is the "
-              f"last one read before it exits, about every {SHORT_PHASE_INTERVAL * 1000:g} ms.", file=sys.stderr)
+        print("Each cell shows the median [min, max]. Each run times "
+              f"{SUITE_SAMPLES} publications, {SUITE_SAMPLES} reads with a fresh cache and {SUITE_SAMPLES} with a warm "
+              f"one, one first open, and {SUITE_OPENS} second and {SUITE_OPENS} uncached opens, one after the other. "
+              "Their time is the median of each run, their bytes cover every single one, and their peaks cover the "
+              "whole group. "
+              "A publication stores its growth of the authority log, a read its client cache, and an open replays "
+              "the whole log. Each program counts the HTTP body bytes that it received, without headers and TLS. "
+              "The server peak is the kernel's. The client peak is the last one read before it exits, about every "
+              f"{SHORT_PHASE_INTERVAL * 1000:g} ms.", file=sys.stderr)
+        if minio:
+            print(MINIO_LIMITS, file=sys.stderr)
         return
     width = max(len(phase) for phase in (*rows, "phase"))
     print(f"{'phase':<{width}} size  runs   "
@@ -1560,23 +1846,35 @@ def main(argv=None, *, private_mounts=False):
         epilog=f"Build the release programs first with\n  {BUILD}\n"
                f"For the HTTP cases, also run\n  {BUILD_BIN}\n"
                "All HTTP cases need curl 8.3 or later with HTTP/2 support.\n"
-               f"MinIO measurements use a cached pinned binary and need\n  {BUILD_MEASURED}\n"
-               f"signature-suites compares {', '.join(SIGNATURE_SUITES)}, the suites that these programs sign with.")
+               "MinIO measurements use a cached pinned binary. signature-suites needs only\n"
+               f"the first build for them, and the HTTP cases need\n  {BUILD_MEASURED}\n"
+               f"signature-suites compares {', '.join(SIGNATURE_SUITES)}, the suites that these programs sign with.\n"
+               f"With --store minio it also counts stored objects.\n{MINIO_LIMITS}")
     parser.add_argument("case", nargs="?", choices=CASES, default="server-start")
     parser.add_argument("--size", choices=("small", "large"), default="small")
     parser.add_argument("--repetitions", type=FLEET["positive_count"],
                         help=f"default: {SUITE_REPETITIONS} for signature-suites, 1 for the other cases")
     parser.add_argument("--store", choices=("memory", "minio"),
-                        help="HTTP fixture store. MinIO is implicit for\n"
-                             "large-answer, upload-growth, and half-answer.")
+                        help="store of the HTTP cases and of signature-suites.\n"
+                             "MinIO is implicit for large-answer, upload-growth,\nand half-answer.")
+    parser.add_argument("--baseline", type=Path, metavar="CHECKOUT",
+                        help=f"with signature-suites, also measure the {BASELINE_SUITE[0]} programs\n"
+                             "built in this other checkout, in the same run")
     args = parser.parse_args(argv)
     if args.repetitions is None:
         args.repetitions = SUITE_REPETITIONS if args.case == "signature-suites" else 1
-    if ((args.store is not None and args.case not in HTTP_CASES)
+    case_command = (f"python3 -I scripts/measure-memory.py {args.case} --size {args.size} "
+                    f"--repetitions {args.repetitions}")
+    if ((args.store is not None and args.case not in HTTP_CASES | {"signature-suites"})
             or (args.case in MINIO_CASES and args.store == "memory")):
-        reason = f"{args.case} requires MinIO" if args.case in MINIO_CASES else "--store applies to HTTP cases"
-        parser.error(f"{reason}, so run python3 -I scripts/measure-memory.py {args.case} "
-                     f"--size {args.size} --repetitions {args.repetitions}")
+        reason = (f"{args.case} requires MinIO" if args.case in MINIO_CASES
+                  else "--store applies to HTTP cases and signature-suites")
+        parser.error(f"{reason}, so run {case_command}")
+    if args.baseline is not None:
+        if args.case != "signature-suites":
+            store = f" --store {args.store}" if args.store else ""
+            parser.error(f"--baseline applies to signature-suites, so run {case_command}{store}")
+        args.baseline = args.baseline.resolve()
     if args.case in MINIO_CASES:
         args.store = "minio"
     measuring_http = False
@@ -1602,8 +1900,12 @@ def main(argv=None, *, private_mounts=False):
                 raise ValueError(f"the driver needs RLIMIT_NOFILE of {required} and the ceiling is {hard}, "
                                  f"so run {command}")
         if not all(os.access(path, os.X_OK) for path in (GRAN, SERVER)):
-            build = BUILD_MEASURED if args.store == "minio" else BUILD
+            build = BUILD_MEASURED if args.store == "minio" and args.case in HTTP_CASES else BUILD
             raise ValueError(f"the release programs are missing; run {build}")
+        args.builds = measured_builds(args.baseline) if args.case == "signature-suites" else []
+        for build in args.builds:
+            if not all(os.access(path, os.X_OK) for path in (build.gran, build.server)):
+                raise ValueError(f"the release programs of the {build.name} build are missing; run {build.command}")
         if args.case in HTTP_CASES and not os.access(BIN_FIXTURE, os.X_OK):
             raise ValueError(f"the release bin fixture is missing, so run {BUILD_BIN}")
         if args.case in MOUNT_CASES and not Path("/dev/fuse").exists():
@@ -1631,18 +1933,19 @@ def main(argv=None, *, private_mounts=False):
         scratch.mkdir(parents=True, exist_ok=True)
         if args.case in ("server-start", "signature-suites"):
             check_scratch_permissions(scratch)
+        if args.case == "signature-suites":
+            check_scratch_storage(scratch)
         if private_mounts:
             RUN("mount", "-t", "tmpfs", "-o", "mode=0755,nodev,nosuid", "tmpfs", "/run",
                 step="prepare private mount namespace")
-        metadata = {
-            "commit": CAPTURE(["git", "-c", f"safe.directory={ROOT}", "rev-parse", "HEAD"],
-                              cwd=ROOT).decode().strip(),
+        metadata = program_identity(ROOT, (GRAN, SERVER)) | {
             "build_kind": "release",
             "kernel": platform.release(),
             "cpu_count": os.cpu_count(),
             "ram_kib": memory_fields(STATUS(Path("/proc/meminfo")), ("MemTotal",))["MemTotal"],
-            "binary_sha256": {path.name: LAB["file_hash"](path) for path in (GRAN, SERVER)},
         }
+        for build in args.builds:
+            build.identity = program_identity(build.checkout, (build.gran, build.server))
         if measuring_http:
             metadata["binary_sha256"][BIN_FIXTURE.name] = LAB["file_hash"](BIN_FIXTURE)
         run_case(args, metadata, memory_cgroups(), scratch)

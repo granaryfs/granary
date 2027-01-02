@@ -8,14 +8,17 @@ import hashlib
 import io
 import json
 import os
+import queue
 import re
 import runpy
 import select
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
+import threading
 import time
 import unittest
 from collections import Counter
@@ -397,14 +400,17 @@ class DecisionLogTest(unittest.TestCase):
                 log.write_bytes(envelope + (frame + b"GRNCOMIT" + bytes(89)) * 2)
 
             observation = Mock()
+            observation.wait.return_value = 0
             observation.result = lambda finished, count, unit: {"work_count": count}
             with (patch.dict(GLOBALS, publisher_fixture=lambda work: "root", RUN=Mock(),
                              CAPTURE=Mock(), Observation=lambda groups: observation, stop_server=Mock()),
                   patch.dict(BENCH["POSIX"], certificate=Mock()),
                   patch.dict(BENCH["LAB"], tls_keys=lambda work: (None, None, "pin"),
                              granary_server=server, process=server, publish=publish)):
-                self.assertEqual([row["work_count"] for row in BENCH["server_start"](work, 1, {}, [])],
-                                 [2, 2])
+                rows = list(BENCH["server_start"](work, 1, {}, []))
+                self.assertEqual([(row["phase"], row["work_count"]) for row in rows],
+                                 [("first-open", 2), ("second-open", 2)])
+                self.assertNotIn("storage_read_bytes", rows[0])
             log = work / "state" / "artifact-releases.log"
             log.write_bytes(log.read_bytes()[:-1])
             with self.assertRaisesRegex(ValueError, "decision log"):
@@ -869,7 +875,7 @@ class ServerLoadTest(unittest.TestCase):
         with redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit) as failed:
             BENCH["main"](["cache-start", "--store", "minio"])
         self.assertEqual(failed.exception.code, 2)
-        self.assertIn("--store applies to HTTP cases", stderr.getvalue())
+        self.assertIn("--store applies to HTTP cases and signature-suites", stderr.getvalue())
         for case in ("large-answer", "upload-growth", "half-answer"):
             with self.subTest(case=case), redirect_stderr(io.StringIO()) as stderr, self.assertRaises(SystemExit):
                 BENCH["main"]([case, "--store", "memory"])
@@ -1303,6 +1309,8 @@ else:
         self.assertEqual(refused.exception.code, 1)
         self.assertTrue(diagnostic.getvalue().rstrip().endswith(BENCH["BUILD_BIN"]))
         self.assertIn(BENCH["BUILD_BIN"], " ".join(output.getvalue().split()))
+        self.assertIn("MinIO measurements use a cached pinned binary. signature-suites needs only the first build for "
+                      f"them, and the HTTP cases need {BENCH['BUILD_MEASURED']} ", " ".join(output.getvalue().split()))
         self.assertIn("MinIO is implicit for large-answer, upload-growth, and half-answer",
                       " ".join(output.getvalue().split()))
         self.assertIn("need curl 8.3 or later with HTTP/2 support", output.getvalue())
@@ -1866,7 +1874,7 @@ else:
     cache = pathlib.Path(option("--cache-dir"))
     if option("--root-key") != f"{cache.parent.name}:key":
         sys.exit("wrong trust key")
-    first = programs / f"cached-{cache.parent.name}"
+    first = programs / f"cached-{cache.parent.name}-{cache.name}"
     if phase == "read-fresh-cache":
         record = cache / "roots/artifact-releases/00000000000000000001"
         record.parent.mkdir(parents=True)
@@ -1877,19 +1885,21 @@ else:
         sys.exit("the cached files are not those of the first read")
     print("version 1")
 if phase:
-    received = {"publish": 400, "read-fresh-cache": 750, "read-warm-cache": 332}[phase]
+    received = {"read-fresh-cache": 750, "read-warm-cache": 332}.get(phase) or 400 + log.stat().st_size // 160
     pathlib.Path(option("--wire-snapshot")).write_text(json.dumps({"response_bytes": received}))
 """
 SERVER_STAND_IN = f"#!{sys.executable} -I\n" + r"""
-import os, pathlib, signal, sys, time
+import os, pathlib, signal, sys
 
-signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
-with (pathlib.Path(sys.argv[0]).parent / "starts").open("a") as starts:
-    print(os.getpid(), os.environ["GRANARY_AUTHORITY_STATE_DIR"], file=starts)
+# A blocked signal stays pending, so one that arrives before the wait is not lost.
+signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+with (pathlib.Path(sys.argv[0]).parents[1] / "starts").open("a") as starts:
+    print(os.getpid(), os.environ["GRANARY_AUTHORITY_STATE_DIR"], pathlib.Path(sys.argv[0]).parent.name,
+          os.environ.get("STORE", "memory"), file=starts)
 print('"addr":"127.0.0.1:12345"', flush=True)
-time.sleep(60)
+signal.sigtimedwait({signal.SIGTERM}, 60)
 """
-SUITE_PHASES = ["publish", "read-fresh-cache", "read-warm-cache", "first-open", "second-open"]
+SUITE_PHASES = ["publish", "read-fresh-cache", "read-warm-cache", "first-open", "second-open", "uncached-open"]
 SUITE_REQUESTS = {"publish": {"get_root": 5, "get_meta": 4}, "read-warm-cache": {"get_root": 1},
                   "read-fresh-cache": {"get_root": 1, "get_meta": 4, "get_bin_range": 2}}
 
@@ -1919,30 +1929,35 @@ def scrape_fixture():
 
 class SignatureSuiteTest(unittest.TestCase):
     @contextmanager
-    def suite_fixture(self, *, suites=("one",), gran=GRAN_STAND_IN, requests=SUITE_REQUESTS, sample=None):
+    def suite_fixture(self, *, suites=("one",), baseline=False, gran=GRAN_STAND_IN, baseline_gran=None, repeat=None,
+                      requests=SUITE_REQUESTS, sample=None, storage=None, tls=None, listings=None):
         """Run the case with stand-in programs, a clock that only the fixture moves, and recorded events.
 
-        SAMPLE can replace the memory read of a measured client.
+        SAMPLE can replace the memory read of a measured client. STORAGE gives the bytes that each log
+        open reads from storage, TLS the settings of each build, and LISTINGS the objects in the store
+        before the first and after each publication. Without REPEAT the builds keep their order and
+        no trial runs.
         """
         clock = SimpleNamespace(now=0, launched=0)
         venue = SimpleNamespace(keys=[], events=[], children=[], starts=lambda: [
-            line.split() for line in (programs / "starts").read_text().splitlines()])
+            line.split() for line in (root / "starts").read_text().splitlines()])
         totals = Counter()
-        scrapes = iter([step for _ in suites for phase in SUITE_PHASES[:3] for step in (None, phase)])
+        pending = []
         reads = Counter()
 
-        def publisher(name):
+        def publisher(suite):
             """Record the directory in which the case asks for this suite's key."""
             def create(work):
-                """Take a long time, and return trust text that names the suite."""
+                """Take a long time, and return trust text that names the folder of the suite."""
                 clock.now += 1000
-                venue.keys.append((name, work))
-                return f"{name}:key"
+                venue.keys.append((suite, work))
+                return f"{work.name}:key"
             return create
 
         def initialise(command, **kwargs):
             """Leave the log envelope that the server's initialise command writes."""
             if "initialise" in command:
+                venue.events.append(("initialise", str(command[0].parent.name)))
                 state = command[command.index("--state-dir") + 1]
                 (state / "artifact-releases.log").write_bytes(b"GRNALOG\0\x00\x01\x00\x3e" + bytes(50))
 
@@ -1955,6 +1970,9 @@ class SignatureSuiteTest(unittest.TestCase):
                 clock.launched = clock.now
                 venue.children.append(child)
                 venue.events.append((log.stem, child.pid))
+                phase, _, number = log.stem.rpartition("-")
+                if phase in SUITE_PHASES[:3]:
+                    pending.append((phase, int(number)))
                 yield child
 
         def reset(pid):
@@ -1963,9 +1981,10 @@ class SignatureSuiteTest(unittest.TestCase):
             venue.events.append(("reset", pid))
 
         def scrape():
-            """Count the requests of the phase that has just ended."""
+            """Count the requests of the client that has just ended."""
             clock.now += 6
-            if (phase := next(scrapes)) is not None:
+            if pending:
+                phase, _ = pending.pop()
                 totals[BENCH["RECEIVED_BYTES"]] += 900 if phase == "publish" else 0
                 for name, count in requests[phase].items():
                     operation, _, result = name.partition(" ")
@@ -1973,41 +1992,73 @@ class SignatureSuiteTest(unittest.TestCase):
             return {name: totals[name] for name in BENCH["CLIENT_COUNTERS"]}
 
         def read_memory(child):
-            """Give every phase its own changing counters, and move the clock once per sweep."""
+            """Give every client its own changing counters, and move the clock once per sweep."""
             stem = next(stem for stem, pid in venue.events if pid == child.pid and stem != "reset")
-            if stem in SUITE_PHASES[:3]:
-                if sample is not None:
-                    return sample(child, reads[child.pid])
-                clock.now = clock.launched + 7
-                reads[child.pid] += 1
-                if reads[child.pid] == 2:
-                    (programs / f"sampled-{child.pid}").touch()
-                peak = 15 if reads[child.pid] == 1 else 20 + SUITE_PHASES.index(stem)
-            elif stem == "prepare":
+            if pending:
+                phase, number = pending[-1]
+                if stem == f"{phase}-{number}":
+                    if sample is not None:
+                        return sample(child, reads[child.pid])
+                    clock.now = clock.launched + 5 + 2 * number
+                    reads[child.pid] += 1
+                    if reads[child.pid] == 2:
+                        (Path(child.args[0]).parent / f"sampled-{child.pid}").touch()
+                    peak = 15 if reads[child.pid] == 1 else 20 + 10 * SUITE_PHASES.index(phase) + number
+                    return {"VmHWM": peak, "VmRSS": peak, "smaps_rollup_Pss": peak}
+            if stem == "prepare":
                 clock.now += 3
                 peak = 300 + 10 * sum(event == ("reset", child.pid) for event in venue.events)
             else:
-                clock.now = clock.launched + 4
-                peak = 250 + SUITE_PHASES.index(stem)
+                phase, _, number = stem.rpartition("-")
+                clock.now = clock.launched + 3 + int(number)
+                peak = 250 + 10 * SUITE_PHASES.index(phase) + int(number)
             return {"VmHWM": peak, "VmRSS": peak, "smaps_rollup_Pss": peak}
 
+        def drop(path):
+            """Record the state of the children when the log leaves the file cache."""
+            clock.now += 50
+            venue.events.append((f"drop {path.name}", all(child.poll() is not None for child in venue.children)))
+
+        def storage_bytes(pid):
+            """Read all of the log only when it is uncached, unless the test says otherwise."""
+            stem = next(stem for stem, child in venue.events if child == pid)
+            log = venue.keys[-1][1] / "state/artifact-releases.log"
+            return (storage or {}).get(stem, log.stat().st_size if stem.startswith("uncached-open") else 0)
+
         with TemporaryDirectory() as directory:
-            programs, venue.scratch = Path(directory) / "programs", Path(directory) / "scratch"
-            work = Path(directory) / "work"
-            for folder in (programs, venue.scratch, work):
+            root, venue.scratch = Path(directory), Path(directory) / "scratch"
+            work = root / "work"
+            for folder in (venue.scratch, work):
                 folder.mkdir()
-            WRITE_EXECUTABLE(programs / "gran", gran, 0o755)
-            WRITE_EXECUTABLE(programs / "granary-server", SERVER_STAND_IN, 0o755)
-            with (patch.dict(GLOBALS, GRAN=programs / "gran", SERVER=programs / "granary-server",
-                             SIGNATURE_SUITES={name: publisher(name) for name in suites},
-                             RUN=Mock(), CAPTURE=initialise, sample_process=read_memory,
-                             page_cache_sample=lambda groups: {}, RESET_PEAK_MEMORY=reset,
+            venue.builds = []
+            for name, suite, program in ((("baseline", "one", baseline_gran or gran),) if baseline else ()) + tuple(
+                    ("current", suite, gran) for suite in suites):
+                programs = root / name
+                programs.mkdir(exist_ok=True)
+                WRITE_EXECUTABLE(programs / "gran", program, 0o755)
+                WRITE_EXECUTABLE(programs / "granary-server", SERVER_STAND_IN, 0o755)
+                venue.builds.append(SimpleNamespace(
+                    name=name, suite=suite, make_key=publisher(suite), gran=programs / "gran",
+                    server=programs / "granary-server", command="build", identity={"commit": f"{name} commit"}))
+            settings = {build.gran: {"key_exchange": "group"} for build in venue.builds} | (
+                {venue.builds[0].gran: tls} if tls else {})
+            listed = iter(listings or ())
+            with (patch.dict(GLOBALS, RUN=Mock(), CAPTURE=initialise, sample_process=read_memory, SUITE_SAMPLES=2,
+                             SUITE_OPENS=3, page_cache_sample=lambda groups: {}, RESET_PEAK_MEMORY=reset,
                              monotonic=lambda: clock.now, sleep=lambda seconds: time.sleep(0.001),
+                             drop_from_file_cache=drop, storage_read_bytes=storage_bytes,
+                             tls_settings=lambda work, root_key, cert, connection, gran: settings[gran],
+                             measured_store=lambda processes, work, env: (
+                                 env | {"STORE": "minio"}, "minio process"),
+                             check_measured_store=Mock(),
+                             stored_objects=lambda store: next(listed),
                              server_metrics_reader=lambda work, env, *args: (env, scrape)),
                   patch.dict(BENCH["POSIX"], certificate=Mock()),
                   patch.dict(BENCH["LAB"], tls_keys=lambda work: (None, None, "pin"), process=process),
                   patch.dict(BENCH["LAB"]["granary_server"].__wrapped__.__globals__, process=process),
-                  closing(BENCH["signature_suites"](work, 2, dict(os.environ), [])) as venue.runs):
+                  closing(BENCH["signature_suites"](
+                      work, 2, dict(os.environ), [], venue.builds, repeat or len(venue.builds) + 1,
+                      minio=listings is not None)) as venue.runs):
                 yield venue
 
     def test_every_suite_reports_each_phase_from_its_own_fixture(self):
@@ -2018,44 +2069,431 @@ class SignatureSuiteTest(unittest.TestCase):
                          [(suite, phase) for suite in ("one", "two") for phase in SUITE_PHASES])
         self.assertEqual([name for name, _ in venue.keys], ["one", "two"])
         self.assertNotEqual(venue.keys[0][1], venue.keys[1][1])
-        for publish, fresh, warm, first, second in (rows[:5], rows[5:]):
+        for publish, fresh, warm, *opened in (rows[:6], rows[6:]):
             clients = (publish, fresh, warm)
-            self.assertEqual([(row["body_bytes_received_by_server"], row["body_bytes_received_by_client"])
-                              for row in clients], [(900, 400), (0, 750), (0, 332)])
+            self.assertEqual([[(sample["body_bytes_received_by_server"], sample["body_bytes_received_by_client"])
+                               for sample in row["samples"]] for row in clients],
+                             [[(900, 403), (900, 404)], [(0, 750)] * 2, [(0, 332)] * 2])
             self.assertEqual([row["read_requests"] for row in clients], [
-                {"get_root": 5, "get_meta": 4, "get_bin_range": 0},
-                {"get_root": 1, "get_meta": 4, "get_bin_range": 2},
-                {"get_root": 1, "get_meta": 0, "get_bin_range": 0}])
+                {"get_root": 10, "get_meta": 8, "get_bin_range": 0},
+                {"get_root": 2, "get_meta": 8, "get_bin_range": 4},
+                {"get_root": 2, "get_meta": 0, "get_bin_range": 0}])
+            self.assertEqual([[sample["read_requests"]["get_root"] for sample in row["samples"]] for row in clients],
+                             [[5, 5], [1, 1], [1, 1]])
             self.assertEqual([(row["client_peak_rss_kib"], row["server_peak_rss_kib"]) for row in clients],
-                             [(20, 310), (21, 320), (22, 330)])
+                             [(22, 310), (32, 320), (42, 330)])
             self.assertEqual(publish["log_bytes_added"], 160)
             self.assertEqual([(row["version_record_bytes"], row["client_cache_bytes"]) for row in (fresh, warm)],
                              [(332, 432)] * 2)
-            self.assertEqual([(row["work_count"], row["publications"], row["log_bytes"])
-                              for row in (first, second)], [(3, 3, 62 + 3 * 160)] * 2)
+            self.assertEqual([(row["work_count"], row["publications"], row["log_bytes"], row["storage_read_bytes"])
+                              for row in opened], [(4, 4, 62 + 4 * 160, 0), (3 * 4, 4, 62 + 4 * 160, 0),
+                                                   (3 * 4, 4, 62 + 4 * 160, 62 + 4 * 160)])
+            self.assertEqual({(row["build"], row["commit"], row["store"], row["tls"]["key_exchange"])
+                              for row in (*clients, *opened)}, {("current", "current commit", "memory", "group")})
+
+    def test_a_group_reports_its_middle_time_and_the_range_of_an_unequal_count(self):
+        """Keep every sample, and show which counts were not the same for each client."""
+        with self.suite_fixture() as venue:
+            publish, fresh, warm = (next(venue.runs) for _ in range(3))
+        self.assertEqual([sample["waiting_ms"] for sample in publish["samples"]], [10_000, 12_000])
+        self.assertEqual([(row["work_count"], row["waiting_ms"]) for row in (publish, fresh, warm)],
+                         [(2, 11_000)] * 3)
+        self.assertEqual(publish["throughput_per_s"], 2 / 22)
+        self.assertEqual(publish["count_ranges"], {"body_bytes_received_by_client": [403, 404]})
+        self.assertEqual(publish["body_bytes_received_by_client"], 403)
+        self.assertEqual([row["count_ranges"] for row in (fresh, warm)], [{}, {}])
 
     def test_times_leave_out_the_fixture_and_the_last_sweep(self):
         """Time a client from its launch to its exit, and an open to its last live sample."""
         with self.suite_fixture() as venue:
-            self.assertEqual([row["waiting_ms"] for row in venue.runs], [10_000] * 3 + [4_000] * 2)
+            self.assertEqual([row["waiting_ms"] for row in venue.runs], [11_000] * 3 + [4_000] + [5_000] * 2)
 
-    def test_opens_are_two_servers_on_the_log_of_the_measured_server(self):
-        """Tell the three servers apart, and start each client phase with a new peak of the serving one."""
+    def test_opens_are_new_servers_on_the_log_of_the_measured_server(self):
+        """Tell the servers apart, and start each client phase with a new peak of the serving one."""
         with self.suite_fixture() as venue:
-            *clients, first, second = venue.runs
+            *clients, first, second, uncached = venue.runs
             starts = venue.starts()
-        serving, *opened = [int(pid) for pid, _ in starts]
-        self.assertEqual(len({serving, *opened}), 3)
-        self.assertEqual({state for _, state in starts}, {str(venue.keys[0][1] / "state")})
-        self.assertEqual([list(row["processes"]) for row in (*clients, first, second)],
-                         [[serving]] * 3 + [[pid] for pid in opened])
-        self.assertEqual([row["server_peak_rss_kib"] for row in (first, second)], [253, 254])
-        for row in (first, second):
+        serving, *opened = [int(pid) for pid, *_ in starts]
+        self.assertEqual(len({serving, *opened}), 1 + 1 + 3 + 3)
+        self.assertEqual({state for _, state, *_ in starts}, {str(venue.keys[0][1] / "state")})
+        self.assertEqual([list(row["processes"]) for row in (*clients, first, second, uncached)],
+                         [[serving]] * 3 + [opened[:1], opened[1:4], opened[4:]])
+        self.assertEqual([row["server_peak_rss_kib"] for row in (first, second, uncached)], [281, 293, 303])
+        for row in (first, second, uncached):
             self.assertNotIn("client_peak_rss_kib", row)
-        self.assertEqual([name for name, _ in venue.events],
-                         ["prepare", "reset", "publish", "reset", "read-fresh-cache",
-                          "reset", "read-warm-cache", "first-open", "second-open"])
-        self.assertEqual([pid for name, pid in venue.events if name == "reset"], [serving] * 3)
+        self.assertEqual([event[0] for event in venue.events],
+                         ["initialise", "prepare", "reset", "publish-1", "publish-2", "reset", "read-fresh-cache-1",
+                          "read-fresh-cache-2", "reset", "read-warm-cache-1", "read-warm-cache-2", "first-open-1",
+                          "second-open-1", "second-open-2", "second-open-3",
+                          *(event for number in range(1, 4)
+                            for event in ("drop artifact-releases.log", f"uncached-open-{number}"))])
+        self.assertEqual([event[1] for event in venue.events if event[0] == "reset"], [serving] * 3)
+        self.assertEqual([event[1] for event in venue.events if event[0].startswith("drop")], [True] * 3)
+
+    def test_repeated_opens_report_their_middle_and_every_start(self):
+        """Keep the time and the storage reads of each start, and show a count that differs."""
+        size = 62 + 4 * 160
+        with self.suite_fixture(storage={"second-open-3": 5, "uncached-open-1": size + 9}) as venue:
+            *_, first, second, uncached = venue.runs
+        self.assertEqual([[(sample["waiting_ms"], sample["storage_read_bytes"]) for sample in row["samples"]]
+                          for row in (first, second, uncached)],
+                         [[(4_000, 0)], [(4_000, 0), (5_000, 0), (6_000, 5)],
+                          [(4_000, size + 9), (5_000, size), (6_000, size)]])
+        self.assertEqual([(row["waiting_ms"], row["storage_read_bytes"], row["count_ranges"])
+                          for row in (first, second, uncached)],
+                         [(4_000, 0, {}), (5_000, 0, {"storage_read_bytes": [0, 5]}),
+                          (5_000, size, {"storage_read_bytes": [size, size + 9]})])
+        self.assertEqual(second["throughput_per_s"], 3 * 4 / 15)
+
+    def test_log_opens_must_match_the_state_of_the_file_cache(self):
+        """Refuse an uncached open that found the log in memory, and a second one that did not."""
+        size = 62 + 4 * 160
+        for storage, printed, message in (
+            ({"uncached-open-2": size - 1}, 5, f"uncached-open read only {size - 1} of {size} log bytes from storage"),
+            ({"second-open-3": size}, 4, f"second-open read {size} bytes from storage, and the log has {size}, "
+                                         ".* The machine may be short of memory, so free some"),
+        ):
+            with self.subTest(storage=storage), self.suite_fixture(storage=storage) as venue:
+                error, phases = self.run_failing_case(venue)
+                self.assertRegex(error, message)
+                self.assertEqual(phases, SUITE_PHASES[:printed])
+
+    def test_each_build_runs_its_own_programs_and_each_repetition_starts_with_another(self):
+        """Name the commit of each build in its rows, and never use the programs of the other one."""
+        for repeat, order in ((3, ["baseline", "current"]), (4, ["current", "baseline"])):
+            with self.subTest(repeat=repeat), self.suite_fixture(baseline=True, repeat=repeat) as venue:
+                rows = list(venue.runs)
+                self.assertEqual([row["build"] for row in rows[::len(SUITE_PHASES)]], order)
+                self.assertEqual([(row["build"], row["commit"]) for row in rows],
+                                 [(name, f"{name} commit") for name in order for _ in SUITE_PHASES])
+                half = len(venue.children) // 2
+                self.assertEqual([{Path(child.args[0]).parent.name for child in children}
+                                  for children in (venue.children[:half], venue.children[half:])],
+                                 [{name} for name in order])
+                self.assertEqual([name for event, name in venue.events if event == "initialise"], order)
+                self.assertEqual([program for _, _, program, _ in venue.starts()],
+                                 [name for name in order for _ in range(8)])
+
+    def test_a_build_that_fails_its_trial_stops_the_run_before_any_history(self):
+        """Try each build once, and name the one whose command no longer fits."""
+        refuse = GRAN_STAND_IN.replace('if sys.argv[1] == "publish":',
+                                       'if sys.argv[1] == "publish" and phase:\n    sys.exit("unknown flag")\nelif 1:')
+        for name, options in (("baseline-one", {"baseline_gran": refuse}),
+                              ("current-one", {"baseline_gran": GRAN_STAND_IN, "gran": refuse})):
+            with self.subTest(name), self.suite_fixture(baseline=True, repeat=1, **options) as venue:
+                with self.assertRaisesRegex(
+                        RuntimeError, f"(?s)the trial run of {name} failed before any history: .*unknown flag"):
+                    next(venue.runs)
+                self.assertTrue(all(work.name.startswith("trial-") for _, work in venue.keys))
+        with (self.suite_fixture(baseline=True, repeat=1, sample=Mock(side_effect=PermissionError(13, "no smaps")))
+              as venue, self.assertRaisesRegex(
+                  RuntimeError, "the trial run of baseline-one failed before any history: .*no smaps")):
+            next(venue.runs)
+        with self.suite_fixture(baseline=True, repeat=1) as venue:
+            next(venue.runs)
+            self.assertEqual([work.name for _, work in venue.keys],
+                             ["trial-baseline-one", "trial-current-one", "baseline-one"])
+
+    def test_builds_with_different_tls_settings_are_refused(self):
+        """Compare only builds that made the same key exchange with the same kind of certificate."""
+        with self.suite_fixture(baseline=True, repeat=1, tls={"key_exchange": "other"}) as venue:
+            with self.assertRaisesRegex(RuntimeError, "the builds use different TLS settings: .*other.*group"):
+                next(venue.runs)
+            self.assertTrue(all(work.name.startswith("trial-") for _, work in venue.keys))
+
+    def test_stored_objects_belong_to_their_publication(self):
+        """Count the new objects of each publication, and refuse a store that lost one."""
+        record = "root/artifact-releases/"
+        before = {"meta/a": 7, record + "2": 365}
+        first = before | {"meta/b": 20, record + "3": 365}
+        second = first | {"meta/c": 21, "bins/d": 9, record + "4": 366}
+        with self.suite_fixture(listings=[before, first, second]) as venue:
+            row = next(venue.runs)
+        self.assertEqual([(sample["store_bytes_added"], sample["version_record_bytes"]) for sample in row["samples"]],
+                         [(385, 365), (396, 366)])
+        self.assertEqual(row["count_ranges"]["store_bytes_added"], [385, 396])
+        self.assertEqual(row["store"], "minio")
+        for changed, message in ((first | {"meta/a": 8}, "lost or changed an object"),
+                                 ({key: size for key, size in first.items() if key != "meta/a"}, "lost or changed"),
+                                 (before | {"meta/b": 20}, "stored 0 version records")):
+            with self.subTest(message=message), self.suite_fixture(listings=[before, changed]) as venue:
+                with self.assertRaisesRegex(RuntimeError, message):
+                    next(venue.runs)
+
+    def test_output_names_the_builds_and_the_limits_of_the_store(self):
+        """Label each build only beside a baseline, and say what the numbers with MinIO leave out."""
+        records = [{f"root/artifact-releases/{seq}": 365 for seq in range(last + 1)} for last in range(3)]
+        for baseline, minio in ((True, True), (False, False)):
+            with (self.subTest(baseline=baseline), self.suite_fixture(
+                      baseline=baseline, repeat=1,
+                      listings=[*records[:2] * 2, *records * 2] if minio else None) as venue,
+                  patch.dict(GLOBALS, check_resources=Mock(), available_ram_bytes=Mock(), STATUS=Mock(),
+                             signature_suites=Mock(return_value=venue.runs)),
+                  patch.dict(os.environ), redirect_stdout(io.StringIO()) as output,
+                  redirect_stderr(io.StringIO()) as table):
+                BENCH["run_case"](SimpleNamespace(
+                    case="signature-suites", size="small", repetitions=1, builds=venue.builds,
+                    baseline=Path("other") if baseline else None, store="minio" if minio else None),
+                    {}, [], venue.scratch)
+                case = GLOBALS["signature_suites"].call_args
+                starts = venue.starts()
+            self.assertEqual((case.args[-2:], case.kwargs), ((venue.builds, 1), {"minio": minio}))
+            self.assertEqual({store for *_, store in starts}, {"minio" if minio else "memory"})
+            labels = [line.split("  ")[0].split(" small")[0] for line in table.getvalue().splitlines()[1:]]
+            expected = [f"{name} one {phase}" for name in ("baseline", "current") for phase in SUITE_PHASES]
+            self.assertEqual(labels[:len(expected)] if baseline else labels[:len(SUITE_PHASES)],
+                             expected if baseline else [f"one {phase}" for phase in SUITE_PHASES])
+            self.assertEqual(BENCH["MINIO_LIMITS"] in table.getvalue(), minio)
+            self.assertEqual(len(output.getvalue().splitlines()), len(SUITE_PHASES) * len(venue.builds))
+
+    def test_a_listing_is_read_to_its_last_page(self):
+        """Ask for each page with sorted parameters, as the signature needs, and keep every object once."""
+        def page(keys, token):
+            """Write one page of an S3 listing."""
+            entries = "".join(f"<Contents><Key>{key}</Key><Size>{size}</Size></Contents>" for key, size in keys)
+            more = f"<IsTruncated>true</IsTruncated><NextContinuationToken>{token}</NextContinuationToken>"
+            return (f'<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">{entries}'
+                    f'{more if token else "<IsTruncated>false</IsTruncated>"}</ListBucketResult>').encode()
+
+        request = Mock(side_effect=[page([("a", 1), ("b", 2)], "x+/="), page([("c", 3)], "")])
+        with patch.dict(BENCH["LAB"], bucket_request=request):
+            self.assertEqual(BENCH["stored_objects"]("store"), {"a": 1, "b": 2, "c": 3})
+        self.assertEqual([call.args for call in request.call_args_list],
+                         [("store", "?list-type=2"), ("store", "?continuation-token=x%2B%2F%3D&list-type=2")])
+        complete = page([("a", 1)], "")
+        for answer, value in ((complete.replace(b"false", b"True"), "'True'"), (complete.replace(b"false", b""), "''"),
+                              (complete.replace(b"<IsTruncated>false</IsTruncated>", b""), "None")):
+            with (self.subTest(value=value), patch.dict(BENCH["LAB"], bucket_request=Mock(return_value=answer)),
+                  self.assertRaisesRegex(RuntimeError, f"does not say whether it is complete: IsTruncated is {value}")):
+                BENCH["stored_objects"]("store")
+        token = b"<NextContinuationToken>x+/=</NextContinuationToken>"
+        for name, text in (("no token", b""), ("empty token", token.replace(b"x+/=", b""))):
+            request = Mock(side_effect=[page([("a", 1)], "x+/=").replace(token, text)])
+            with (self.subTest(name), patch.dict(BENCH["LAB"], bucket_request=request),
+                  self.assertRaisesRegex(RuntimeError, "is incomplete and gives no token for its next page")):
+                BENCH["stored_objects"]("store")
+
+    def test_key_exchange_comes_from_the_servers_own_answer(self):
+        """Read the chosen group of a ServerHello, and refuse an answer that names none."""
+        def hello(extensions, session=b"s" * 32, outside=0):
+            """Write the record of a ServerHello whose last OUTSIDE bytes follow its block of extensions."""
+            body = b"\x03\x03" + bytes(32) + bytes([len(session)]) + session + b"\x13\x02\x00"
+            packed = b"".join(kind.to_bytes(2, "big") + len(data).to_bytes(2, "big") + data
+                              for kind, data in extensions)
+            body += (len(packed) - outside).to_bytes(2, "big") + packed
+            return b"\x16\x03\x03" + (len(body) + 4).to_bytes(2, "big") + b"\x02" + len(body).to_bytes(3, "big") + body
+
+        version = (43, b"\x03\x04")
+        for group, name in ((b"\x11\xec", "X25519MLKEM768"), (b"\x00\x1d", "x25519"), (b"\x12\x34", "0x1234")):
+            for session in (b"", b"s" * 32):
+                share = (51, group + b"\x00\x02kk")
+                with self.subTest(name=name, session=session):
+                    self.assertEqual(BENCH["chosen_key_exchange"](hello([version, share], session)), name)
+        for answer in (b"", b"\x15\x03\x03\x00\x02\x02\x28", b"\x15" + hello([version])[1:]):
+            with self.subTest(answer=answer), self.assertRaisesRegex(RuntimeError, "did not answer with a ServerHello"):
+                BENCH["chosen_key_exchange"](answer)
+        share = (51, b"\x11\xec" + bytes(20))
+        for answer in (hello([version]), hello([version, share])[:-8], hello([version, share], outside=22),
+                       hello([version, share], outside=1)):
+            with self.subTest(answer=answer), self.assertRaisesRegex(RuntimeError, "names no key exchange"):
+                BENCH["chosen_key_exchange"](answer)
+
+    def test_relay_copies_both_directions_and_keeps_the_answer(self):
+        """Carry a connection to the server and back, and keep what the server said first."""
+        with socket.create_server(("127.0.0.1", 0)) as server:
+            server.settimeout(20)
+
+            def answer():
+                """Repeat one request in capitals."""
+                peer, _ = server.accept()
+                with peer:
+                    peer.sendall(peer.recv(100).upper())
+
+            thread = threading.Thread(target=answer, daemon=True)
+            thread.start()
+            with BENCH["handshake_relay"](f"127.0.0.1:{server.getsockname()[1]}") as (address, answers):
+                host, port = address.split(":")
+                with socket.create_connection((host, int(port)), timeout=20) as client:
+                    client.sendall(b"hello")
+                    self.assertEqual(client.recv(100), b"HELLO")
+                    self.assertEqual(client.recv(100), b"")
+            thread.join()
+        self.assertEqual([bytes(data) for data in answers], [b"HELLO"])
+
+    def test_relay_does_not_wait_for_an_open_connection(self):
+        """Leave the relay while both ends of a connection stay open."""
+        addresses, leave = queue.SimpleQueue(), threading.Event()
+
+        def relay(address):
+            """Hold the relay until the test has opened its connection."""
+            with BENCH["handshake_relay"](address) as (relayed, _):
+                addresses.put(relayed)
+                leave.wait(20)
+
+        with socket.create_server(("127.0.0.1", 0)) as server:
+            server.settimeout(20)
+            holder = threading.Thread(target=relay, args=(f"127.0.0.1:{server.getsockname()[1]}",), daemon=True)
+            holder.start()
+            host, port = addresses.get(timeout=20).split(":")
+            with socket.create_connection((host, int(port)), timeout=20) as client:
+                peer, _ = server.accept()
+                with peer:
+                    client.sendall(b"hello")
+                    self.assertEqual(peer.recv(100), b"hello")
+                    leave.set()
+                    holder.join(10)
+                    self.assertFalse(holder.is_alive(), "the relay waited for the open connection")
+
+    def test_relay_defers_signals_until_its_thread_has_started(self):
+        """Start the accepting thread without signals, and close a relay whose thread could not start."""
+        masks, errors = [], []
+        start = threading.Thread.start
+
+        def started(worker):
+            """Note which signals wait during the start."""
+            masks.append(signal.pthread_sigmask(signal.SIG_BLOCK, ()))
+            start(worker)
+
+        before = {signal.SIGUSR1}
+        self.addCleanup(signal.pthread_sigmask, signal.SIG_SETMASK, signal.pthread_sigmask(signal.SIG_SETMASK, before))
+        with patch.object(threading.Thread, "start", started), BENCH["handshake_relay"]("127.0.0.1:1"):
+            self.assertEqual(signal.pthread_sigmask(signal.SIG_BLOCK, ()), before)
+        self.assertEqual(masks, [before | {signal.SIGINT, signal.SIGTERM}])
+
+        def refused():
+            """Enter a relay when the system gives no more threads."""
+            try:
+                with patch.object(threading.Thread, "start", side_effect=RuntimeError("can't start new thread")):
+                    with BENCH["handshake_relay"]("127.0.0.1:1"):
+                        errors.append("the relay was yielded")
+            except RuntimeError as error:
+                errors.append(str(error))
+            errors.append(signal.pthread_sigmask(signal.SIG_BLOCK, ()))
+
+        holder = threading.Thread(target=refused, daemon=True)
+        holder.start()
+        holder.join(10)
+        self.assertEqual(errors, ["can't start new thread", before])
+
+    def test_a_dead_store_gives_no_further_row(self):
+        """Check MinIO's own process before each row, and only when it is the store."""
+        listings = [{f"root/artifact-releases/{seq}": 365 for seq in range(last + 1)} for last in range(3)]
+        for printed in range(len(SUITE_PHASES)):
+            check = Mock(side_effect=[None] * printed + [RuntimeError("MinIO exited during the server measurement")])
+            with (self.subTest(printed=printed), self.suite_fixture(listings=listings) as venue,
+                  patch.dict(GLOBALS, check_measured_store=check)):
+                rows = []
+                with self.assertRaisesRegex(RuntimeError, "MinIO exited"):
+                    for row in venue.runs:
+                        rows.append(row["phase"])
+                self.assertEqual(rows, SUITE_PHASES[:printed])
+                self.assertEqual(check.call_args.args, ("minio process",))
+        with (self.suite_fixture() as venue, patch.dict(GLOBALS, check_measured_store=Mock())):
+            list(venue.runs)
+            GLOBALS["check_measured_store"].assert_not_called()
+
+    def test_tls_settings_name_the_exchange_and_the_keys_of_one_read(self):
+        """Read through the relay with the build's own program, and accept one exchange only."""
+        texts = {"cert": b"Public Key Algorithm: id-ecPublicKey\n ASN1 OID: secp384r1\n",
+                 "client.pem": b"Public Key Algorithm: ML-DSA-87\n"}
+        commands = []
+
+        def run(*command, step):
+            """Answer the read and the two certificate commands."""
+            commands.append(command)
+            return output if command[0] == "gran" else texts[Path(command[command.index("-in") + 1]).name]
+
+        @contextmanager
+        def relay(address):
+            """Give the address of a relay, and the answers that the read leaves."""
+            self.assertEqual(address, "127.0.0.1:5")
+            yield "127.0.0.1:6", ["a", "b"]
+
+        connection = ["--endpoint", "https://127.0.0.1:5", "--pin", "pin"]
+        for output, names, message in ((b"version 1\n", "gg", None), (b"version 1\n", "gh", "several key exchanges"),
+                                       (b"version 2\n", "gg", "did not return the published version")):
+            exchanges = dict(zip("ab", names))
+            with (self.subTest(message=message),
+                  patch.dict(GLOBALS, RUN=run, handshake_relay=relay, chosen_key_exchange=exchanges.get)):
+                measure = lambda: BENCH["tls_settings"](Path("work"), "root", Path("cert"), connection, "gran")
+                if message:
+                    with self.assertRaisesRegex(RuntimeError, message):
+                        measure()
+                else:
+                    self.assertEqual(measure(), {"key_exchange": "g", "server_certificate_key": "secp384r1",
+                                                 "client_certificate_key": "ML-DSA-87"})
+        self.assertEqual(commands[0][-4:], ("--endpoint", "https://127.0.0.1:6", "--pin", "pin"))
+
+    def test_a_folder_that_stays_in_memory_is_refused_before_the_run(self):
+        """Name a next step for tmpfs, and let a folder on a disk through."""
+        for reads, refused in (([0, 0], True), ([5, 5 + (1 << 20) - 1], True), ([5, 5 + (1 << 20)], False)):
+            with (self.subTest(reads=reads), TemporaryDirectory() as directory,
+                  self.main_fixture(Path(directory), storage_read_bytes=Mock(side_effect=reads)) as (run, output)):
+                if refused:
+                    with self.assertRaises(SystemExit):
+                        BENCH["main"](["signature-suites"])
+                    self.assertIn("stay in memory", output.getvalue())
+                    self.assertIn("a folder on a disk, such as /var/tmp", output.getvalue())
+                    run.assert_not_called()
+                else:
+                    BENCH["main"](["signature-suites"])
+                    run.assert_called_once()
+                self.assertEqual(list(Path(directory).iterdir()), [])
+
+    @contextmanager
+    def main_fixture(self, scratch, **changed):
+        """Run the command line with fixture programs, and yield the mocked run_case and its diagnostics."""
+        with (patch.object(sys, "platform", "linux"), patch.dict(os.environ),
+              patch.object(os, "access", return_value=True), patch.object(os, "umask"),
+              patch.object(signal, "signal"), patch.dict(BENCH["LAB"], file_hash=lambda path: f"hash of {path}"),
+              patch.dict(GLOBALS, **{"SCRATCH": scratch, "CAPTURE": lambda command, cwd: f"commit of {cwd}".encode(),
+                                     "STATUS": lambda path: {"MemTotal": "8192 kB"}, "memory_cgroups": lambda: (),
+                                     "check_scratch_permissions": Mock(), "check_scratch_storage":
+                                     GLOBALS["check_scratch_storage"] if changed else Mock(),
+                                     "run_case": (run := Mock())} | changed),
+              redirect_stderr(io.StringIO()) as output):
+            yield run, output
+
+    def test_baseline_names_its_own_commit_programs_and_build_command(self):
+        """Measure the older checkout first, and refuse the option or its programs where they do not fit."""
+        with TemporaryDirectory() as directory:
+            scratch, other = Path(directory).resolve() / "scratch", Path(directory).resolve() / "other checkout"
+            scratch.mkdir()
+            release = other / "target/release"
+            with self.main_fixture(scratch) as (run, output):
+                BENCH["main"](["signature-suites", "--baseline", str(other), "--store", "minio"])
+                args, metadata, *_ = run.call_args.args
+                self.assertEqual(args.store, "minio")
+                baseline, current = args.builds
+                self.assertEqual((baseline.name, baseline.suite, baseline.gran, baseline.server),
+                                 ("baseline", "ed25519", release / "gran", release / "granary-server"))
+                self.assertIs(baseline.make_key, BENCH["publisher_fixture"])
+                self.assertEqual(baseline.identity, {"commit": f"commit of {other}", "binary_sha256": {
+                    name: f"hash of {release / name}" for name in ("gran", "granary-server")}})
+                self.assertEqual((current.name, current.gran, current.identity["commit"]),
+                                 ("current", BENCH["GRAN"], metadata["commit"]))
+                BENCH["main"](["signature-suites"])
+                self.assertEqual([build.name for build in run.call_args.args[0].builds], ["current"])
+                run.reset_mock()
+                with (patch.object(os, "access", side_effect=lambda path, mode: release not in Path(path).parents),
+                      self.assertRaises(SystemExit)):
+                    BENCH["main"](["signature-suites", "--baseline", str(other)])
+                self.assertTrue(output.getvalue().rstrip().endswith(
+                    f"the release programs of the baseline build are missing; run (cd '{other}' && {BENCH['BUILD']})"))
+                with patch.object(os, "access", return_value=False), self.assertRaises(SystemExit):
+                    BENCH["main"](["signature-suites", "--store", "minio"])
+                self.assertTrue(output.getvalue().rstrip().endswith(
+                    f"the release programs are missing; run {BENCH['BUILD']}"))
+                with self.assertRaises(SystemExit):
+                    BENCH["main"](["server-start", "--baseline", str(other)])
+                self.assertTrue(output.getvalue().rstrip().endswith(
+                    "--baseline applies to signature-suites, so run python3 -I scripts/measure-memory.py server-start "
+                    "--size small --repetitions 1"))
+                with self.assertRaises(SystemExit):
+                    BENCH["main"](["uploads", "--size", "large", "--store", "minio", "--baseline", str(other)])
+                self.assertTrue(output.getvalue().rstrip().endswith(
+                    "uploads --size large --repetitions 1 --store minio"))
+                run.assert_not_called()
 
     def test_requests_must_match_the_cache_state(self):
         """Refuse a partial miss as warm, a full cache as fresh, and a read that asks for no record."""
@@ -2078,7 +2516,7 @@ class SignatureSuiteTest(unittest.TestCase):
         """Check the cache folder itself before the first read."""
         with self.suite_fixture() as venue:
             self.assertEqual(next(venue.runs)["phase"], "publish")
-            (venue.keys[0][1] / "cache").mkdir()
+            (venue.keys[0][1] / "cache-1").mkdir()
             with self.assertRaisesRegex(RuntimeError, "the client cache exists before the first read"):
                 next(venue.runs)
 
@@ -2098,8 +2536,15 @@ class SignatureSuiteTest(unittest.TestCase):
 
     def run_failing_case(self, venue):
         """Drive the case through run_case, and return its error and the phases that it printed."""
-        args = SimpleNamespace(case="signature-suites", size="small", repetitions=1)
-        with (patch.dict(GLOBALS, check_resources=Mock(), available_ram_bytes=Mock(), STATUS=Mock()),
+        args = SimpleNamespace(case="signature-suites", size="small", repetitions=1, builds=venue.builds)
+        suites = BENCH["signature_suites"]
+
+        def measure(*given, **options):
+            """Leave out the trial of the first repetition, so that the measured phases fail."""
+            return suites(*given[:-1], given[-1] + len(venue.builds), **options)
+
+        with (patch.dict(GLOBALS, check_resources=Mock(), available_ram_bytes=Mock(), STATUS=Mock(),
+                         signature_suites=measure),
               patch.dict(BENCH["SIZES"], {"signature-suites": (2, 2)}), patch.dict(os.environ),
               redirect_stdout(io.StringIO()) as output):
             with self.assertRaises((OSError, RuntimeError, ValueError, KeyboardInterrupt)) as failed:
@@ -2143,7 +2588,7 @@ class SignatureSuiteTest(unittest.TestCase):
                 rows = list(venue.runs)
                 self.assertEqual([row["phase"] for row in rows], SUITE_PHASES)
                 self.assertEqual([(row["client_peak_rss_kib"], row["client_sample_count"]) for row in rows[:3]],
-                                 [(20, 1)] * 3)
+                                 [(20, 2), (20, 2), (20, 2)])
 
     def test_an_unreadable_cache_folder_stops_the_run(self):
         """Refuse a cache size that leaves out a folder."""
@@ -2151,7 +2596,7 @@ class SignatureSuiteTest(unittest.TestCase):
 
         def refuse_once(path="."):
             """Fail the first listing of the folder of version records, and let the clean-up list it."""
-            if str(path).endswith("cache/roots") and not refused:
+            if str(path).endswith("cache-1/roots") and not refused:
                 refused.append(path)
                 raise PermissionError(13, "Permission denied", str(path))
             return scan(path)
@@ -2182,7 +2627,7 @@ class SignatureSuiteTest(unittest.TestCase):
             ("partial miss", {"requests": SUITE_REQUESTS | {"read-warm-cache": {"get_root": 1, "get_meta": 1}}},
              "read-warm-cache made unexpected requests", 2),
             ("reversed counter", {"requests": SUITE_REQUESTS | {"read-fresh-cache": {"get_root": -2}}},
-             "get_root.* went down from 5 to 3", 1),
+             "get_root.* went down from 10 to 8", 1),
             ("malformed counter", {"sample": self.second_read(VmHWM="21 MB")},
              "missing or invalid kernel memory counter VmHWM", 0),
             ("missing counter", {"sample": self.second_read(VmHWM=None)},
@@ -2232,7 +2677,8 @@ class SignatureSuiteTest(unittest.TestCase):
                   patch.object(signal, "signal"), patch.dict(BENCH["LAB"], file_hash=lambda path: "hash"),
                   patch.dict(GLOBALS, SCRATCH=Path(directory), CAPTURE=Mock(return_value=b"commit"),
                              STATUS=lambda path: {"MemTotal": "8192 kB"}, memory_cgroups=lambda: (),
-                             check_scratch_permissions=Mock(), run_case=(run := Mock()))):
+                             check_scratch_permissions=Mock(), check_scratch_storage=Mock(),
+                             run_case=(run := Mock()))):
                 BENCH["main"](args)
                 self.assertEqual(run.call_args.args[0].repetitions, expected)
 
@@ -2253,8 +2699,11 @@ class SignatureSuiteTest(unittest.TestCase):
     def test_summary_keeps_the_client_and_the_server_in_their_own_columns(self):
         """Show a median and range per suite and phase, and a dash where a phase has no client."""
         publish = {"waiting_ms": 8, "body_bytes_received_by_server": 900, "body_bytes_received_by_client": 400,
-                   "client_peak_rss_kib": 20, "server_peak_rss_kib": 300, "log_bytes_added": 160}
-        opened = {"waiting_ms": 4, "server_peak_rss_kib": 250, "log_bytes": 542}
+                   "client_peak_rss_kib": 20, "server_peak_rss_kib": 300, "log_bytes_added": 160,
+                   "store_bytes_added": 385}
+        publish["samples"] = [publish | {"waiting_ms": 1}, publish | {"waiting_ms": 9, "store_bytes_added": 395}]
+        opened = {"waiting_ms": 4, "server_peak_rss_kib": 250, "log_bytes": 542,
+                  "samples": [{"waiting_ms": 3}, {"waiting_ms": 9}]}
         output = io.StringIO()
         BENCH["write_suite_summary"](output, "small", {
             "a publish": [publish, publish | {"client_peak_rss_kib": 40}], "a first-open": [opened]})
@@ -2262,15 +2711,16 @@ class SignatureSuiteTest(unittest.TestCase):
         self.assertEqual(
             [header.index("size"), *(header.index(label) + len(label) for label in (
                 "time ms", "server received (bytes)", "client received (bytes)", "stored bytes",
-                "client peak (KiB)", "server peak (KiB)"))],
+                "new objects (bytes)", "client peak (KiB)", "server peak (KiB)"))],
             [first.index("small"), *(first.index(cell) + len(cell) for cell in (
                 "8.00 [8.00, 8.00]", "900.00 [900.00, 900.00]", "400.00 [400.00, 400.00]",
-                "160.00 [160.00, 160.00]", "30.00 [20.00, 40.00]", "300.00 [300.00, 300.00]"))])
+                "160.00 [160.00, 160.00]", "390.00 [385.00, 395.00]", "30.00 [20.00, 40.00]",
+                "300.00 [300.00, 300.00]"))])
         self.assertEqual(" ".join(first.split()), "a publish small 2 8.00 [8.00, 8.00] 900.00 [900.00, 900.00] "
-                         "400.00 [400.00, 400.00] 160.00 [160.00, 160.00] 30.00 [20.00, 40.00] "
+                         "400.00 [400.00, 400.00] 160.00 [160.00, 160.00] 390.00 [385.00, 395.00] 30.00 [20.00, 40.00] "
                          "300.00 [300.00, 300.00]")
         self.assertEqual(" ".join(second.split()), "a first-open small 1 4.00 [4.00, 4.00] - - "
-                         "542.00 [542.00, 542.00] - 250.00 [250.00, 250.00]")
+                         "542.00 [542.00, 542.00] - - 250.00 [250.00, 250.00]")
 
 
 class PublicationTest(unittest.TestCase):
