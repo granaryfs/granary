@@ -281,4 +281,5 @@ pub use authority::crash::{
 pub use host::boot_start::{host_boot_start, parse_boot_start};
 pub use lifecycle::{
     LifecycleError, StateTimes, initialise_log, run_lifecycle_command_line, unfence_log,
+    unfence_step,
 };

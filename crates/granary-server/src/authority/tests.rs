@@ -50,6 +50,7 @@ mod baseline;
 mod crash;
 mod epoch;
 mod epoch_guard;
+mod fence_reason;
 mod gateway;
 pub(crate) mod intents;
 mod measurements;

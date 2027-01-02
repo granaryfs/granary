@@ -3,6 +3,7 @@
 
 //! Intent snapshots persisted through the authority's held state directory.
 
+use super::super::file_log::io_error;
 use super::super::file_ops::{FileOps, Held, Kind};
 use super::{Snapshot, codec};
 use granary_core::authlog::Epoch;
@@ -63,9 +64,6 @@ fn names(volume: &VolumeName) -> (String, String) {
         format!("{}.intent", volume.as_str()),
         format!("{}.intent.tmp", volume.as_str()),
     )
-}
-fn io_error(_: io::Error) -> LogIoError {
-    LogIoError::Io(IoErrorKind::Other)
 }
 struct Positioned<'a, O: FileOps> {
     ops: &'a O,
@@ -154,7 +152,7 @@ impl<O: FileOps<File = File>> Persistence for FileIntent<O> {
         .map(Some)
     }
     fn ready(&self, volume: &VolumeName) -> Result<(), LogIoError> {
-        self.ops.check_state().map_err(io_error)?;
+        self.ops.check_state().map_err(|e| io_error(&e))?;
         let held = self
             .installed
             .lock()
@@ -166,11 +164,11 @@ impl<O: FileOps<File = File>> Persistence for FileIntent<O> {
             .sync_file(&held)
             .map_err(|_| LogIoError::SyncFailed)?;
         let (_, temporary) = names(volume);
-        match self.ops.stat_at(&temporary).map_err(io_error)? {
+        match self.ops.stat_at(&temporary).map_err(|e| io_error(&e))? {
             Some(Kind::File) => {
                 // Open and judge custody before unlink; no temporary is promoted.
-                let _held = self.ops.open_rw(&temporary).map_err(io_error)?;
-                self.ops.unlink(&temporary).map_err(io_error)?;
+                let _held = self.ops.open_rw(&temporary).map_err(|e| io_error(&e))?;
+                self.ops.unlink(&temporary).map_err(|e| io_error(&e))?;
             }
             Some(_) => return Err(LogIoError::Io(IoErrorKind::Other)),
             None => {}
@@ -180,12 +178,12 @@ impl<O: FileOps<File = File>> Persistence for FileIntent<O> {
             .map_err(|_| LogIoError::SyncFailed)
     }
     fn commit(&self, snapshot: &Snapshot) -> Result<(), LogIoError> {
-        self.ops.check_state().map_err(io_error)?;
+        self.ops.check_state().map_err(|e| io_error(&e))?;
         let (name, temporary) = names(&snapshot.volume);
-        match self.ops.stat_at(&temporary).map_err(io_error)? {
+        match self.ops.stat_at(&temporary).map_err(|e| io_error(&e))? {
             Some(Kind::File) => {
-                let _held = self.ops.open_rw(&temporary).map_err(io_error)?;
-                self.ops.unlink(&temporary).map_err(io_error)?;
+                let _held = self.ops.open_rw(&temporary).map_err(|e| io_error(&e))?;
+                self.ops.unlink(&temporary).map_err(|e| io_error(&e))?;
                 self.ops
                     .sync_dir(Held::State)
                     .map_err(|_| LogIoError::SyncFailed)?;
@@ -194,7 +192,7 @@ impl<O: FileOps<File = File>> Persistence for FileIntent<O> {
             None => {}
         }
         crash_point!(IntentBeforeTemporary);
-        let file = Arc::new(self.ops.create_new(&temporary).map_err(io_error)?);
+        let file = Arc::new(self.ops.create_new(&temporary).map_err(|e| io_error(&e))?);
         crash_point!(IntentTemporaryCreated);
         // Bounded write aggregation, with an explicit flush before the file barrier.
         let mut writer = BufWriter::with_capacity(
@@ -208,13 +206,15 @@ impl<O: FileOps<File = File>> Persistence for FileIntent<O> {
         let written = codec::encode_frames(snapshot, &mut writer).and_then(|()| writer.flush());
         // Never flush on Drop after a failed write: the gate must fence first.
         let (_positioned, _pending) = writer.into_parts();
-        written.map_err(io_error)?;
+        written.map_err(|e| io_error(&e))?;
         crash_point!(IntentTemporaryWritten);
         self.ops
             .sync_file(&file)
             .map_err(|_| LogIoError::SyncFailed)?;
         crash_point!(IntentFileSynced);
-        self.ops.rename(&temporary, &name).map_err(io_error)?;
+        self.ops
+            .rename(&temporary, &name)
+            .map_err(|e| io_error(&e))?;
         crash_point!(IntentRenamed);
         self.ops
             .sync_dir(Held::State)

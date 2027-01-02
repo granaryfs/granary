@@ -93,6 +93,14 @@ impl std::fmt::Display for RecordRefusal {
             Self::NoLog => write!(f, "the volume has no log"),
             Self::Unbuildable(e) => write!(f, "{e}"),
             Self::State(e) => write!(f, "{e}"),
+            // These two carry a number of the client's candidate: name the
+            // rule without it.
+            Self::Codec(EncodeRecordError::RootSeqOutOfRange { .. }) => {
+                write!(f, "root_seq is out of range")
+            }
+            Self::Codec(EncodeRecordError::ParentSeqMismatch { .. }) => {
+                write!(f, "base does not match root_seq")
+            }
             Self::Codec(e) => write!(f, "{e}"),
         }
     }
@@ -118,6 +126,26 @@ pub enum FenceCause {
     /// The state refused a record after its append had returned `Ok`:
     /// the log holds a record the engine's state does not.
     CommittedRecordRefused(ApplyError),
+}
+
+impl FenceCause {
+    /// Whether the state directory or its file system can be at fault. For
+    /// every other cause the server itself is.
+    pub(crate) const fn is_storage(self) -> bool {
+        match self {
+            Self::Failed(
+                LogIoError::NotFound
+                | LogIoError::AlreadyExists
+                | LogIoError::SyncFailed
+                | LogIoError::Io(_),
+            ) => true,
+            Self::Failed(LogIoError::OutOfRange)
+            | Self::Dropped
+            | Self::AttestationRefused(_)
+            | Self::RecordRefused(_)
+            | Self::CommittedRecordRefused(_) => false,
+        }
+    }
 }
 
 /// The engine's fence: the mutating log call that raised it. Only a host

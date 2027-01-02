@@ -1290,3 +1290,51 @@ fn split_round1_offline_initialise_has_one_snapshot_cut() {
         );
     }
 }
+
+/// The step names the complete command for this server: the path quoted for
+/// the shell, and the acknowledgement that the server itself was given. The
+/// command's own parser takes it back. A path that one line cannot hold is
+/// never printed.
+#[test]
+fn the_unfence_step_is_the_complete_command() {
+    let dir = Path::new("/srv/it's here/authority");
+    assert_eq!(
+        unfence_step(dir, false),
+        r"run `granary-server unfence --state-dir '/srv/it'\''s here/authority'`"
+    );
+    assert_eq!(
+        unfence_step(dir, true),
+        r"run `granary-server unfence --state-dir '/srv/it'\''s here/authority' --accept-unsupported-filesystem`"
+    );
+    for accept in [false, true] {
+        let step = unfence_step(dir, accept);
+        let command = step
+            .strip_prefix("run `granary-server ")
+            .and_then(|rest| rest.strip_suffix('`'))
+            .unwrap();
+        let output = std::process::Command::new("/bin/sh")
+            .args(["-c", &format!("printf '%s\\000' {command}")])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let words: Vec<OsString> = std::str::from_utf8(&output.stdout)
+            .unwrap()
+            .split_terminator('\0')
+            .map(OsString::from)
+            .collect();
+        let args = parse(&words).unwrap();
+        assert_eq!(
+            (args.initialise, args.dir.as_path(), args.accept),
+            (false, dir, accept)
+        );
+    }
+    let two_lines = Path::new("/srv/two\nlines");
+    assert_eq!(
+        unfence_step(two_lines, false),
+        "run `granary-server unfence` with your state directory"
+    );
+    assert_eq!(
+        unfence_step(two_lines, true),
+        "run `granary-server unfence --accept-unsupported-filesystem` with your state directory"
+    );
+}
