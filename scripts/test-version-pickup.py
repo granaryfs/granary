@@ -36,22 +36,28 @@ def step(repetition, **fields):
 class Folder:
     """A folder with the owner and the mode that a test needs, also without root."""
 
-    def __init__(self, uid, mode):
+    def __init__(self, uid=0, mode=0o40755):
         self.uid, self.mode = uid, mode
 
     def stat(self):
         return SimpleNamespace(st_uid=self.uid, st_mode=self.mode)
 
 
-class Results(unittest.TestCase):
+class Parents(unittest.TestCase):
+    def without_links(self, *above):
+        """Ask for a path whose links lead below the folders ABOVE."""
+        target = SimpleNamespace(parents=above)
+        typed = SimpleNamespace(resolve=lambda: target, parents=(Folder(),))
+        self.assertIs(SCRIPT["without_links"](typed), target)
+
     def test_every_folder_above_the_results_belongs_to_root_alone(self):
-        safe = Folder(0, 0o40755)
-        SCRIPT["require_root_only"]([safe, safe])
+        self.without_links(Folder(), Folder())
         # The last one is like /tmp, where everybody may write.
-        for unsafe in (Folder(1000, 0o40755), Folder(0, 0o40775), Folder(0, 0o40757),
-                       Folder(0, 0o41777)):
+        for unsafe in (Folder(uid=1000), Folder(mode=0o40775), Folder(mode=0o40757), Folder(mode=0o41777)):
             with self.assertRaises(RuntimeError):
-                SCRIPT["require_root_only"]([safe, unsafe])
+                self.without_links(Folder(), unsafe)
+            with self.assertRaises(RuntimeError):
+                self.without_links(unsafe, Folder())
 
 
 class Counts(unittest.TestCase):
@@ -77,9 +83,11 @@ class Counts(unittest.TestCase):
     def test_requests_keep_misses_and_unknown_paths_apart(self):
         events = [(None, {"operation": "get_root", "status": 200}),
                   (None, {"operation": "get_root", "status": 404}),
-                  (None, {"operation": "read_hint", "status": 304}), (None, {"status": 404})]
+                  (None, {"operation": "read_hint", "status": 304}), (None, {"status": 404}),
+                  (None, {"operation": "get_root", "status": 400})]
         self.assertEqual(SCRIPT["requests_by_operation"](events), {
-            "get_root": 1, "get_root 404": 1, "read_hint": 1, "unknown path 404": 1})
+            "get_root": 1, "get_root 400": 1, "get_root 404": 1, "read_hint": 1,
+            "unknown path 404": 1})
 
 
 class Summary(unittest.TestCase):
@@ -93,6 +101,10 @@ class Summary(unittest.TestCase):
     def test_repetitions_share_a_row_with_their_median_and_range(self):
         self.assertIn("| 10 | normal, new cache | 3 |  | 20 (10 to 30) |  |  | get_root: 1 to 3, max_seq: 1 | 1 |",
                       self.table(*(step(number) for number in (1, 2, 3))))
+
+    def test_a_request_that_only_some_repetitions_made_counts_as_none_in_the_others(self):
+        self.assertIn("| get_root: 1, read_hint: 0 to 1 |", self.table(
+            step(1, requests={"get_root": 1, "read_hint": 1}), step(2, requests={"get_root": 1})))
 
     def test_another_history_gets_its_own_row(self):
         table = self.table(step(1), step(1, versions=1010))

@@ -3,9 +3,9 @@
 
 # Plan for mounts that show new versions
 
-A read-only mount serves the version that it found at its start. This page plans two opt-in
-modes that go further, and says how an organization controls them on many machines. It also
-measures what a mount costs today.
+A read-only mount serves the version that it found at its start. This page plans two opt-in modes
+that go further, and measures what a mount costs today. Choosing the version of many machines from
+one place has its own page, the [plan for remote control](remote-control-plan.md).
 
 - [#132](https://github.com/granaryfs/granary/issues/132), `--versioned`: one mount with a link
   `latest` and a folder for each older version
@@ -26,8 +26,8 @@ publication](operating-a-mount.md#re-mount-a-read-only-publication) describes wh
 - **First useful version:** `--versioned` with `latest`, `versions/N`, limits, `gran status` and
   the guide. It works with the storage form of today and waits for
   [#682](https://github.com/granaryfs/granary/issues/682).
-- **Then** a signed channel such as `stable`, so that one person moves all machines. Then a health
-  check that goes back by itself, and reports to the server.
+- **Then** a signed channel such as `stable`, so that one person moves all machines. It has
+  [its own page](remote-control-plan.md).
 - `--follow` comes last. It needs the lists in `granary-core/src/lists`, which read one path
   instead of a whole version.
 - Neither mode can leave its pilot before [#541](https://github.com/granaryfs/granary/issues/541).
@@ -36,9 +36,8 @@ publication](operating-a-mount.md#re-mount-a-read-only-publication) describes wh
 |---|---|
 | [Measurements](#measurements) | What a mount asks today, and what the kernel does at a switch |
 | [Errors in the issues](#what-in-the-issues-is-wrong-or-out-of-date) | What to correct in #132 and #450 |
-| [The mount](#the-mount) | Look, accept, switch, both modes, limits |
+| [The mount](#the-mount) | Look, accept, switch, both modes, limits, stores like Nix |
 | [For the person who runs many machines](#for-the-person-who-runs-many-machines) | Tasks with their commands, and security |
-| [Remote control](#remote-control) | Channels, going back, reports, attacks |
 | [Order](#order-of-the-pull-requests) | Pull requests, conditions before the pilot ends |
 
 ## Measurements
@@ -303,10 +302,10 @@ Before anything is visible, in this order:
    If one exists, its root must be the same.
 
 `versions/N` skips the minimums and step 3, and never raises a minimum. `--seq N` skips the
-comparison too, but raises the minimum if N is higher. With a [channel](#remote-control), the saved
-revision of the record takes the place of the minimums and of step 3. Otherwise a mount could never
-go back. The lowest version and the withdrawals still count. Steps 1 to 5 get 5 minutes together
-and their own share of the connections, so they do not delay reads.
+comparison too, but raises the minimum if N is higher. With a [channel](remote-control-plan.md),
+the saved revision of the record takes the place of the minimums and of step 3. Otherwise a mount
+could never go back. The lowest version and the withdrawals still count. Steps 1 to 5 get 5 minutes
+together and their own share of the connections, so they do not delay reads.
 
 **Refused.** A candidate is remembered by number and hash only if its own content is wrong: the
 signature, the parent or the head of the list. The list has 16 places. A bad answer, a timeout or an
@@ -344,8 +343,11 @@ With `--follow`, paths stay and content changes:
   drops the changed ones with `inval_entry`. Until it is done, or if it fails, the limit is that
   minute. The thread is its own, because the kernel can wait for an answer of the mount while it
   handles the message.
-- The same hash means: the inode stays. A folder with another hash also keeps its inode. A file with
-  another hash gets a new one, so two contents never share pages in the kernel.
+- **What keeps its inode:** a folder, and a file with the same content hash. If only its permissions
+  or its time changed, it keeps the inode and shows the new ones.
+- **What gets a new inode:** a file with another hash, a link with another target, and a name that
+  changed its kind, such as a file that became a folder. So two contents never share pages in the
+  kernel.
 - A kept folder shows its new time. The lists do not count the folders inside a folder, so its link
   count becomes 1, which means "not known".
 - Folders are opened without `FOPEN_CACHE_DIR`. With it, the kernel mixed two versions in one list,
@@ -355,8 +357,11 @@ With `--follow`, paths stay and content changes:
 
 **File times.** Two machines must show the same time for the same file, whatever versions they
 showed before. Today every file has the time of the version, so with `--follow` all files would
-look new after every switch, and `make` would build everything again. The lists store a time for
-each file. This is one more reason why `--follow` waits for them.
+look new after every switch, and `make` would build everything again. The lists can store a time
+for each file, and it is optional there. If it is missing, `FolderEntry::effective_mtime` takes a
+time that was saved at the first use, or the time of the version. With `--follow`, a file without a
+stored time shows one fixed time instead, January 1, 1970, 00:00:01 UTC. It is the same in every
+version and on every machine.
 
 **Overlay.** `--follow` must not be a lower layer of an overlay. The [kernel's
 guide](https://docs.kernel.org/filesystems/overlayfs.html) says that a lower layer must not change
@@ -395,20 +400,48 @@ cannot prevent this. Programs that need one version for a whole run use `--versi
 something does, a part that is neither in the cache nor in the store gives an I/O error, and a
 mapped page gives `SIGBUS`.
 
+### Stores like Nix
+
+In a store such as `/nix/store`, each package has its own folder with a hash in the name, and other
+files name that path. So such a store needs `--follow`, because a path with `versions/42` in it
+would be wrong.
+
+- **New versions only add paths.** A profile or the system says which software runs. So a switch
+  changes nothing for running programs, and mixing two versions in one path does no harm.
+- **Going back to an older version is the wrong tool.** It does not change what runs, because the
+  profile still names the new paths. And it can remove paths that are in use. Going back means to
+  change the profile.
+- **Withdrawing version 42 does not withdraw a path.** Version 43 can hold the same one.
+  Withdrawing a package needs a list of paths, which this plan does not have.
+- **A deployment cannot wait 20 minutes** for a path that it has just published. So `--follow`
+  brings a local command, which waits until the mount shows a version:
+
+  ```console
+  $ sudo gran look example.com/nix --until-version 43
+  example.com/nix: version 43, after 2 seconds
+  ```
+
+  It goes through the control socket of the mount, as `gran status` does, so only the user who runs
+  the mount can use it. It starts one look at once, and at most one each second. It accepts a
+  version by the same rules as every look.
+- **Times** in such a store are always the same fixed time, so a missing time does no harm.
+
 ### Limits in one mount
 
 - **Memory:** one budget in bytes for list parts. Versions share a part with the same hash, and
   parts that nobody reads can leave and be fetched again. First value with the lists: 256 MiB.
-- **Versions in use:** at most 64. At most 24 of them are versions that were never `latest` on this
-  mount, and one user gets at most 12 of those. So at least 40 places are left for `latest` and the
-  versions that it led to before.
+- **`versions/N`:** at most 24 versions that were never `latest` on this mount, and at most 12 for
+  one user. So the other users and `latest` keep their places.
+- **Former `latest` versions** count only by the memory that they use. With the lists, a version in
+  use costs little more than its root, so a user who keeps files of many of them open stops nobody.
 - **Loading:** one version at a time. Missing numbers: at most one question each second for the
   whole mount, and up to 1,024 answers are remembered for a minute.
 
-**Until the lists are read in parts**, a version counts with its full size and cannot leave while
-something uses it. A switch needs two versions at once, and one may have 256 MiB of metadata today.
-So the budget is 512 MiB until then. If it is full, `latest` stays where it is and `gran status`
-says why. With the lists, a version in use costs little more than its root.
+**Limits of the pilot.** Until the lists are read in parts, a version counts with its full size and
+cannot leave while something uses it. A switch needs two versions at once, and one may have 256 MiB
+of metadata today. So the budget is 512 MiB until then, and a mount holds at most 64 versions. If
+one of both is reached, `latest` stays where it is for everybody, and `gran status` says why. One
+user can cause that by keeping one file of each `latest` open. The guide must say so.
 
 `versions/N` over a limit gives `EBUSY`. If the server does not answer, versions that are open
 still work and others give an I/O error.
@@ -438,7 +471,7 @@ New fields of `gran status --json`, whose readers must already accept fields tha
 | Field | Value |
 |---|---|
 | `follows` | `null`, `versioned` or `follow`, like the options |
-| `channel`, `channel_revision`, `group` | `null` without a channel |
+| `channel`, `channel_revision`, `channel_state`, `group` | `null` without a channel. The states are on the [other page](remote-control-plan.md#rules-of-the-machine) |
 | `newest_confirmed_at` | When a list or an accepted version last confirmed the newest number |
 | `last_answer_at` | When the server last answered a look |
 | `server_unreachable_since` | Exists, today only for writable mounts |
@@ -517,6 +550,7 @@ and enables the service:
 sudo install -d -m 0755 /etc/granary/volumes/example.com
 sudo install -m 0644 tools.card /etc/granary/volumes/example.com/tools.card
 sudo mkdir -p /etc/systemd/system/gran-boot@example.com-tools.service.d
+# new: GRAN_VERSIONS, --versioned and --lowest-version
 printf '[Service]\nEnvironment="GRAN_VERSIONS=--versioned --lowest-version 41"\n' |
   sudo tee "/etc/systemd/system/gran-boot@example.com-tools.service.d/versions.conf"
 sudo systemctl enable gran-boot@example.com-tools.service
@@ -526,8 +560,8 @@ sudo systemctl start gran-boot@example.com-tools.service
 [Mount at boot](operating-a-mount.md#mount-at-boot) needs four steps and two starts today, because
 a new cache has no saved minimum: the first start uses `--seq 41`, and the second one leaves it
 out. The plan improves that first. **New:** `--lowest-version 41` refuses everything below 41, so
-one start is enough. 41 comes from a trusted release record. With a [channel](#remote-control), one
-more file replaces the drop-in.
+one start is enough. 41 comes from a trusted release record. With a
+[channel](remote-control-plan.md), one more file, the control file, replaces the drop-in.
 
 **2. See what a machine shows, and which machines are behind.**
 
@@ -567,7 +601,7 @@ gran publish ~/store /gran/example.com/tools-test/versions/7 tools ... --replace
 ```
 
 The second command uploads no file data again. It moves all machines of `tools` together. Groups,
-waiting and stopping in between need [channels](#remote-control).
+waiting and stopping in between need [channels](remote-control-plan.md).
 
 **5. Keep one service on version 41 for a year.** Write
 `/gran/example.com/tools/versions/41/bin/...` in that service. It needs no mount of its own, and
@@ -577,7 +611,7 @@ It does, because nothing is ever deleted. Once something deletes, this needs a h
 
 **6. Find out which versions are still in use before old ones are deleted.** Not possible yet. The
 server cannot know: reads have no name today, and caches hide them. **New:** `versions_in_use` in
-`gran status --json` names them for one machine, and a [report](#which-machine-uses-which-version)
+`gran status --json` names them for one machine, and a [report](remote-control-plan.md#reports)
 for all. Also then, a machine that is switched off is unknown. So #219 must go by age and by holds,
 and reports can only warn.
 
@@ -585,11 +619,11 @@ and reports can only warn.
 
 | Question | What happens | What the person sees | The test that proves it |
 |---|---|---|---|
-| **An old version with a hole** | One machine: `--lowest-version 42` also closes `versions/41`. It takes a restart of the mount, which ends every open file. All machines, without a restart: not possible before the volume record of [Remote control](#remote-control). After a withdrawal, a program that has a file of it open keeps reading, because a mount cannot take back mapped pages | "No such file" for `versions/41`. `gran status` names the versions in use, so the program can be found | Restart with the lowest version 42, and check that 41 does not open. Later: open 41, withdraw it, and check that new opens fail and the open file still reads |
+| **An old version with a hole** | One machine: `--lowest-version 42` also closes `versions/41`. It takes a restart of the mount, which ends every open file. All machines, without a restart: not possible before the signed withdrawal of the [plan for remote control](remote-control-plan.md). After a withdrawal, a program that has a file of it open keeps reading, because a mount cannot take back mapped pages | "No such file" for `versions/41`. `gran status` names the versions in use, so the program can be found | Restart with the lowest version 42, and check that 41 does not open. Later: open 41, withdraw it, and check that new opens fail and the open file still reads |
 | **A removed or stolen publisher key** | A running mount reads the card only at its start. Until a restart it accepts what the old key signs. Versions that are shown stay. Not possible yet: a list of keys that are no longer valid. #682 brings several keys for each mount | Nothing today. Planned: `gran status` names the key that signed the version | Change the card as [the guide](operating-a-mount.md#change-a-card) says, which needs a new cache and the minimum by hand, and check that a version of the old key is refused. Keep a mount running, and check that the guide's text is true |
 | **A server or cache that repeats an old answer** | The mount stays on its version. Nothing proves it before #541 | Nothing. `newest_confirmed_at` can be 28 hours old in normal use, and a server that hides a version refreshes it. So it does **not** show this. Monitoring must compare `version` with the release record | A server that hides version 42. The test checks that no text says "newest" without "by this server" |
 | **Access** | Today everybody who reaches the server can read every version of every volume. Reads are not checked for a user. On a machine, `--allow-other` opens the mount for all local users, also every `versions/N`. There is no right for a single version (#237). Blocking the network stops new reads, and the cache still works | Nothing | A test of today's state, so that a change of it is noticed |
-| **Several users on one machine** | The [limits](#limits-in-one-mount) keep 40 places for `latest` and the versions before it, and give one user at most 12 others. Questions for missing numbers are limited. Remaining risk until the lists are read in parts: a user who keeps files of every `latest` open can fill the memory budget, and then `latest` stops | `EBUSY` for the user. `gran status`: `too-many-in-use` | Two users open versions until `EBUSY`, and keep files of every `latest` open, while a third sees `latest` move |
+| **Several users on one machine** | The [limits](#limits-in-one-mount) give one user at most 12 versions through `versions/N`. Questions for missing numbers are limited. **Not solved in the pilot:** a user who keeps a file of each `latest` open stops `latest` for everybody, until the lists are read in parts | `EBUSY` for the user. `gran status`: `too-many-in-use` | Two users open versions until `EBUSY`, and keep files of every `latest` open, while a third sees `latest` move. It passes only with the lists |
 | **Records** | The log has one line for each switch and each refusal, see below. The metrics count both | See below | The test reads the line after a switch, a refusal and a restart |
 
 ```text
@@ -597,187 +631,14 @@ client.mount.version_changed from=41 to=42 trigger=entry history=checked
 client.mount.version_refused version=43 refused_by=this-mount reason=wrong-signature
 ```
 
-## Remote control
-
-One person moves all machines to a version, from one place. Nobody logs in on a machine for it, and
-an ordinary user of a machine cannot change it. Nothing in this section exists today.
-
-### The parts
-
-- **On each machine**, files that belong to root and come from an image or configuration
-  management: the card, and one **control file** for the volume. The control file names the keys
-  with their rights, how many must sign, the lowest revisions to accept, and, if the machine
-  follows a channel, the channel and the group. `gran channel file example.com/tools stable --group
-  first > tools.control` writes it, so nobody copies keys by hand.
-- **The instruction** is a signed **channel record**. The mount shows a link with the name of the
-  channel, such as `stable`, in place of `latest`.
-- **The server** stores the records and gives them out. It cannot make a valid one.
-- **DNS** may help to find a server. It never decides a version, a key or a policy. A wrong answer
-  can cause an outage and nothing else, because the server must have the right TLS pin and the
-  record the right signature. The first version needs no DNS discovery: the card has a host name.
-
-### The records
-
-| Record | Content |
-|---|---|
-| **Channel**, one for each channel | Volume, channel, revision, parent revision, version and root, fallback with its approval, groups in order, the last group that is released, limits for pausing, signers, time, reason |
-| **Volume**, one for each volume | Volume, revision, parent revision, lowest version, up to 256 withdrawn versions with root and reason, the keys with their rights and how many must sign, signers, time, reason |
-
-- **Withdrawals are not in the channel record**, because they hold for every channel and for
-  `versions/N`, and because other people may have the right to them. A `--versioned` mount without
-  a channel reads the volume record too, if it has a control file. Without that file it has no key
-  to check it, and ignores it.
-- **The groups are in the channel record**, so no machine can mix two records.
-- **There is no end date in either.** A record that ends would force somebody to sign again with
-  the channel key every few days. Freshness comes from the lease of #541. It names the newest
-  revision of each record and is signed often by another key. [The Update
-  Framework](https://theupdateframework.github.io/specification/latest/) separates these roles in
-  the same way.
-- **The machine saves** the last revision of each record, and refuses a lower one or another record
-  with the same number. Going back is always a new revision.
-- **A look** asks for the next revision of both records, as for a version. Mounts with a channel
-  also look by the timer of 15 to 20 minutes, even if nobody uses them. Otherwise an idle machine
-  would never follow. For 100,000 machines that is 190 requests each second, and 95 once a lease
-  names both.
-- **A new machine** has no saved revision. The lowest revisions in its control file are its first
-  trusted state. An older record is refused. Between those and the newest ones, only the lease can
-  tell.
-- **`versions/N` on a machine with a channel** opens only versions up to the highest one that the
-  channel has released to its group. So a version that only the publisher signed is not reachable
-  there.
-
-**Rights.** Moving a channel is separate from publishing, with its own key. Withdrawing is a third
-right. A machine shows only a version that a publisher signed **and** a channel key released. The
-new format already has roles for a head, a policy, an operator and a second approver (`Role` in
-`granary-core/src/root/grant.rs`), and none for a channel. So these rights should become roles
-there, and not a second system.
-
-**Who must sign.** The machine checks the number of signatures, so a server cannot leave one out.
-
-| Step | Signatures |
-|---|---|
-| Release to the first group, pause, go back to the approved fallback, withdraw a version | 1 |
-| Release to any further group, name another fallback, lift a withdrawal or lower the lowest version, change keys or limits | 2 |
-
-**The fallback needs an approval**, or one stolen key could name any old version and go back to it.
-The approval is a copy of the record, with two signatures, that released this version to all
-groups. The machine refuses an approval that is older than the last one it has seen.
-
-**A lost or stolen channel key.** Use at least three keys, of which two must sign. Then the other
-two sign a volume record with a new list. If two are lost, configuration management installs a new
-control file. Nothing else can repair it, and nothing should.
-
-### The commands
-
-```sh
-# Start with a small group, then go on
-gran channel move example.com/tools stable 42 --to first --reason "compiler 14.2"
-gran channel watch example.com/tools stable
-gran channel move example.com/tools stable 42 --to everyone        # asks for the second signature
-
-gran channel pause example.com/tools stable --reason "errors in group first"
-gran channel back example.com/tools stable --reason "crash in ld"      # to the fallback, for every group
-gran channel withdraw example.com/tools 42 --reason "CVE-2027-0001"
-gran channel list example.com/tools stable --behind      # or --failed, --went-back, --withdrawn, --unknown
-gran channel history example.com/tools stable
-```
-
-```text
-$ gran channel move example.com/tools stable 42 --to first --reason "compiler 14.2"
-example.com/tools stable: 41 -> 42 for group first (120 machines reported in the last day)
-  fallback: 41
-  signed as revision 18 by release-team. Machines follow within 20 minutes.
-```
-
-The command finds the root, the next revision, the fallback and its approval itself. The fallback
-is the last version that was released to everyone, unless `--fallback N` names another. Nobody
-copies a hash. For a second signature, the command prints one line that the other person runs. It
-names the change in words, and that person sees the same summary before signing.
-
-A withdrawal closes the version for `versions/N`, for every channel and for the fallback. If a
-channel still points to it, the command says so and asks for `gran channel back` first. A machine
-that still shows the version keeps it until the channel moves, and reports it as withdrawn. A
-program that has the version open keeps it, as in [Security](#security).
-
-### Going back after a failure
-
-**The version cannot be opened or verified.** The machine stays on its version and reports the
-reason. This is the rule of [Accept](#accept).
-
-**The version is valid, but its software does not work.** GranaryFS cannot see that. A health check
-can:
-
-1. The check is a program on the machine, for example `/etc/granary/checks/example.com/tools`. It
-   belongs to root and runs as an unprivileged user with a time limit. No record and no server can
-   name or change it. Otherwise a channel key could run code everywhere.
-2. It runs **before** the link moves. It gets the folder `versions/42` and answers with its exit
-   code. This finds missing files, programs that do not start and wrong libraries.
-3. If this first check fails, **the link does not move**. The machine stays on its version, which
-   may be another one than the fallback, and reports the failure.
-4. Some problems appear only after the switch: paths that are built in, settings, services that
-   must restart, load, and data that the new software writes. So the check runs again for 10
-   minutes after the switch, once a minute. Later failures are for people.
-5. If a check **after the switch** fails, the machine goes to the **fallback in the signed
-   record**, if that is not withdrawn. It needs no key for this, and it cannot choose another
-   version.
-6. It saves the revision that failed, and tries again only for a newer revision or after
-   `gran channel retry example.com/tools` by root.
-7. Without a usable fallback it stays where it is and reports that.
-
-This needs `versions/N`, so it does not work with `--follow`.
-
-**What going back does not do.** Programs that run from 42 keep it until they are restarted. Only
-the files of the volume change. Data that the new software wrote elsewhere, such as a converted
-database, stays as it is.
-
-**States of a machine**
-
-| State | Shown | After a restart or a power loss |
-|---|---|---|
-| Settled | 41 | Opens the saved version, then looks |
-| Record accepted, candidate loading | 41 | The same. Loads again |
-| Candidate saved, first check runs | 41 | The same. The check starts again |
-| Switched, watching | 42 | Opens 42 and watches again from the start. After three starts without a finished watch, it counts as failed |
-| First check failed | 41 | Stays on 41. The failed revision is saved |
-| Failed after the switch, on the fallback | 41 | Stays on 41. The failed revision is saved |
-| Failed after the switch, no usable fallback | 42 | Opens 42 and reports the failure |
-
-One small file holds the accepted revision, the version that is shown, the candidate, the state and
-the number of starts. It is replaced in one step, before the link moves. Every start asks the
-server today, also with `--seq` and a full cache. With the saved root, a start during an outage
-becomes possible for what the cache holds. That is not part of the first version.
-
-**The whole organization.** Two people sign a rollout to all groups once. The record has the order
-of the groups and the limits, for example: pause if more than 2% failed or fewer than 90% reported.
-The server then answers each look with the groups that are open now. This answer has no signature,
-so a machine takes it only for a group that the record has released. The server opens the next
-group when the last one is within the limits for an hour, and **pauses** otherwise. A missing
-report is never a success. A hostile server can open a group early or late, and it can already
-delay everything. It cannot open a group that is not released, or choose another version. Moving
-all machines back is one command and a new revision. Doing that automatically can come later, with
-a key that may only go back to the approved fallback.
-
-Until there are reports, a person releases each group: `--to first`, look at the metrics, `--to
-everyone`.
-
-**Compared with others.**
-[Greenboot](https://docs.redhat.com/en/documentation/red_hat_build_of_microshift/4.19/html/getting_ready_to_install_microshift/microshift-greenboot)
-restarts a machine whose required checks fail, three times by default, and then goes back to the
-deployment before, if there is one. The plan takes the number of starts and the local checks from
-it. It does not go back to "the one before", but to the signed fallback. [Argo
-Rollouts](https://argo-rollouts.readthedocs.io/en/stable/features/analysis/) aborts and returns to
-the stable version when an analysis fails, and pauses when it is inconclusive. The plan does the
-first on one machine, and the second for the organization, also when reports are missing.
-
 ### Which machine uses which version
 
-**First: the monitoring that exists.** A read-only mount can export head requests, cache, transport
-and FUSE requests today. It has no metric for its version, and `granary_client_mount_view_stale`
-belongs to writable mounts. The listener also needs four options, a token and a certificate for
-each mount, and no label names the volume. That is too much work for thousands of machines.
-**New:** `gran status --metrics` prints this text for all mounts of the user who runs it, which is
-root for the mounts of the service. A timer writes it to a file for the collector that already runs
-there:
+A read-only mount can export head requests, cache, transport and FUSE requests today. It has no
+metric for its version, and `granary_client_mount_view_stale` belongs to writable mounts. The
+listener also needs four options, a token and a certificate for each mount, and no label names the
+volume. That is too much work for thousands of machines. **New:** `gran status --metrics` prints
+this text for all mounts of the user who runs it, which is root for the mounts of the service. A
+timer writes it to a file for the collector that already runs there:
 
 ```text
 granary_mount_version{volume="example.com/tools",channel="stable",group="first"} 42
@@ -792,105 +653,8 @@ Counting these by version, channel and group is one query. It needs no new servi
 system knows the name of each machine and when it last answered. A machine that does not answer is
 unknown there, and never up to date.
 
-**Later: reports to the GranaryFS server.**
-
-- **Wanted and reported state.** The channel record is the wanted state. What a machine says it
-  uses is the reported state. The server compares them. [Azure device
-  twins](https://learn.microsoft.com/en-us/azure/iot-hub/iot-hub-devguide-device-twins) do the
-  same: only the device writes the reported part, versions only go up, and a device that comes back
-  reads the whole wanted state instead of missed messages. The plan follows that. One thing is
-  different: there, whoever has the service permission can write the wanted part. Here it needs a
-  signature that the machine checks.
-- [OpAMP](https://opentelemetry.io/docs/specs/opamp/) (status: beta) manages agents. The plan takes
-  the counter in each report from it. It does not use the protocol. OpAMP can also send settings
-  and packages to an agent, which is the power that this server must not have. It leaves out
-  unchanged parts and must ask again after a gap. And its default of 30 seconds between polls would
-  be 3,333 requests each second for 100,000 machines.
-- **The client.** The mount process sends the report, without another agent: after a switch, a
-  failed check or a return to the fallback, and otherwise every hour with a random spread. It is
-  the complete state with a counter, so a lost or repeated report does no harm. It never delays
-  reading or switching. `sudo gran status` shows the last report. A line in the control file turns
-  it on or off.
-- **Content.** Machine, volume, channel, group, revision, the versions in use, the state from the
-  table above, the last switch with its result and duration, and the version of `gran`. No user
-  names, no file names, no paths inside a volume.
-- **The server** has one small API with a version number, for reports and for questions. The
-  command line and a page use the same one. It keeps the last state of each machine with about 500
-  bytes and its last 20 changes with about 200 bytes each, and forgets a machine after 90 days
-  without a report. That is about 0.5 GB for 100,000 machines. The data is separate from the
-  volumes and from the log of the authority. Losing it does not touch reading or publishing. The
-  API cannot move a channel.
-- **Several servers.** One server has the role `reports`. The card can name its address. The
-  others, also read-only ones, answer that they take no reports, and the client then asks them once
-  a day. Two places for reports would need a merge, which the first version does not have.
-- **Identity.** A machine that only reads has none today. Two ways:
-
-  | | A client certificate for each machine | A short-lived credential from an enrollment service |
-  |---|---|---|
-  | Exists | The server checks certificates and an enrollment set today, for writers | No |
-  | Work | The organization issues a certificate for each machine, often from a CA that it has | A new service that must always run |
-  | Loss | Remove the machine from the enrollment set | The credential ends by itself |
-
-  Suggestion: certificates first, with a new right that allows only reports for the own name. The
-  enrollment set of today cannot do it: it holds at most 16,384 names, and every name in it may
-  write. Both need the new format of #231. A report without a certificate is refused and never
-  counted as a known machine. Reading the overview is another right.
-- **Load.** 100,000 machines send 28 reports each second, and 95 more while a rollout reaches all
-  of them. A report has about 500 bytes.
-
-**What an administrator sees**
-
-```text
-$ gran channel watch example.com/tools stable
-revision 18   42 for group first, 41 for everyone   started 14:02 by release-team: compiler 14.2
-  group first      120 machines   112 on 42   3 went back   5 unknown (no report since 13:00)
-  group everyone   9,880          9,871 on 41               9 unknown
-  failed: 3 of 115 reports, 2.6%. The limit is 2%, so it paused at 14:31
-  time from the release to the switch: half of them in 9 minutes, the last one after 21
-```
-
-`gran channel list` prints one machine on each line. `gran channel history` prints who changed the
-channel, when, from which version to which, and why. That comes from the signed records, not from
-the reports, so it is proof.
-
-**The limit.** Somebody with root on a machine can change that machine: its files, its keys, its
-version and its report. No signature prevents that. It gives no power over other machines, because
-there is no channel key on it. A report is information. It is no proof if the root of that machine
-is not trusted.
-
-### Attacks
-
-| Attack | Result |
-|---|---|
-| Forged DNS | An outage at most. The TLS pin does not match, and no record is accepted |
-| Hostile server or cache | It can hide or delay records, versions and reports, and open a released group early. A new machine can get any revision from the lowest one in its control file on, until #541. It cannot make a version, a record or content |
-| Old record repeated | Refused below the saved revision. The same revision again is not noticed before #541 |
-| Stolen publisher key | New versions can be signed. Machines with a channel do not show them, also not as `versions/N`, because no channel key released them. Mounts with `latest` do |
-| One stolen channel key | The first group can be moved to any version that a publisher signed, that is not withdrawn and not below the lowest version. All machines can be paused, or sent back to the approved fallback. Nothing else, and no new code |
-| One stolen key with the right to withdraw | Versions can be withdrawn, which is an outage. Lifting it needs two signatures |
-| Two stolen channel keys | Any version of the publisher for all machines. Still no new code |
-| A publisher key and two channel keys | The thief controls the volume. Repair: new cards and control files on every machine, by configuration management. A new publisher key in the card also needs a new cache today |
-| Ordinary local user | Cannot change the channel, the keys or the link: the files belong to root and the mount is read-only. Can open `versions/N` within the limits |
-| Local root | Controls this machine and its reports, and no other machine |
-
-### What belongs where
-
-| Work | Issue |
-|---|---|
-| `latest`, `versions/N`, limits, lowest version, `gran status` | #132 |
-| `--follow` | #450, without the comment about channels |
-| The lease, also for the newest revision of both records | #541 |
-| Signed channel and volume records, their keys and commands | **New** |
-| `gran status --metrics` | **New**, small |
-| Health check and fallback | **New** |
-| Reports, overview, and a right for machines | **New**. Uses the enrollment of #231 |
-| Groups that go on and pause by themselves | **New**, after the reports |
-| `max-seq` with a lowest number | **New**, small |
-
-[#539](https://github.com/granaryfs/granary/issues/539) plans one audit trail with an event number,
-the time, who, what and why. Accepting a new channel or volume record, and changing the rights
-for reports, should be events there. The signed records are the history of a channel themselves.
-Reports do not belong there: there are too many, and they prove nothing.
+Reports to the GranaryFS server can follow later, see the [plan for remote
+control](remote-control-plan.md#reports).
 
 ## Order of the pull requests
 
@@ -906,16 +670,12 @@ Each is small, has its own tests, and changes nothing for existing mounts unless
 | 6 | `--versioned`: `latest`, `versions/N`, limits, `--lowest-version`, refusals, help | 5 |
 | 7 | `gran status`, `user.granary.view`, log, metrics, the setting of `gran-boot@.service` and the guide. **First useful version** | 6 |
 | 8 | The measurements of this page again, with mounts that switch | 7 |
-| 9 | Signed channel and volume records, `gran channel`, and going back by hand | 7, and the roles of the new format |
-| 10 | Health check and fallback | 9 |
-| 11 | Reports and overview. Then groups that pause by themselves | 9, and a right for machines |
-| 12 | The reader of the lists behind the interface of 3 | The lists in product code ([#369](https://github.com/granaryfs/granary/issues/369), stages 3 and 5) |
-| 13 | `--follow` | 12 |
-| 14 | `mount.gran`, and a list of all versions | 7 |
+| 9 | The reader of the lists behind the interface of 3 | The lists in product code ([#369](https://github.com/granaryfs/granary/issues/369), stages 3 and 5) |
+| 10 | `--follow` and `gran look` | 9 |
+| 11 | `mount.gran`, and a list of all versions | 7 |
 
-The order of review 4 is right: going back by hand, staying on the old version and metrics first,
-the health check second, reports and pausing third. One addition: the channel record must come
-before the health check, because it names the fallback.
+The [channel and everything after it](remote-control-plan.md#order-of-the-pull-requests) starts
+after 7.
 
 **Why 5 and later wait for #682.** It replaces the check in step 1 of [Accept](#accept): a root
 gets a new format and more than one signature, and a mount can trust several keys. It also decides
@@ -929,58 +689,47 @@ touches code near it, so it should be merged between its parts.
 | A repeated old answer is noticed within a stated time | A server that hides a version. The mount reports it when the lease ends | #541 |
 | A wrong signature, a wrong parent of N+1, a lower number or a crash never shows an unchecked version | Tests that stop the mount at every step of Accept, and start it again | 5 |
 | Open files and maps keep their content over 20 versions | A test that reads unread pages of each version | 6 |
-| Users of one machine cannot stop `latest` for the others | Two hostile users together. With the lists also over the memory budget | 6, and 12 for large volumes |
+| Users of one machine cannot stop `latest` for the others | Two hostile users together, who keep a file of each of 100 versions open | 9. Until then it is a limit of the pilot |
 | A server outage of a day | Reads from the cache go on, the state is `stale`, the requests do not grow, and all mounts follow afterwards without a peak | 7, 8 |
 | GranaryFS itself is upgraded while mounts are in use | Not possible without a restart of the mount today: the process that serves the files is the one that is replaced. The pilot needs a written procedure, and a test that a new `gran` reads the saved state of the old one, and the other way round | 7, and **nothing yet** for an upgrade without a restart |
 | Many thousands of mounts after a publication | 1,000 real mounts on several machines, then a calculation for 100,000. Measures requests, handshakes, bytes and the time until the last one follows | 8. The shared reads after a publication have **no owner yet** ([#157](https://github.com/granaryfs/granary/issues/157) is near) |
 | The oldest supported systems | RHEL 7.9 with Linux 3.10 and systemd 219, and RHEL 8 with Linux 4.18: the kernel script of this page, then the tests of 6 | 6 |
-| A bad version is gone from all machines within a stated time | An exercise with a deadline: publish, notice, go back | 7. With a channel: 9 |
+| A bad version is gone from all machines within a stated time | An exercise with a deadline: publish, notice, go back | 7. With a channel: the [other page](remote-control-plan.md#conditions-before-a-channel-leaves-its-pilot) |
 | Old versions stay as long as the guide says | A written rule and a hold for a version | #219 |
 | The guide says what links to `versions/N` cost | Review of the guide | 7 |
 
 ## Where #541 is needed
 
-A signature says who published a version or moved a channel, not that it is the newest. A server,
+A signature says who published a version, not that it is the newest. A server,
 or a cache on the way, can give the same old answer for ever. A mount that looks then sees a good
 answer each time. Only a lease with an end date can show this.
 
 - **Not for building, or for a pilot by choice.** Without the lease, the guide must say that the
   server can hide new versions without limit.
 - **Before the modes leave their pilot, and before one becomes a default.**
-- **In step 1 of Accept.** A version or a record that a look found needs a valid lease. `--seq` and
+- **In step 1 of Accept.** A version that a look found needs a valid lease. `--seq` and
   `versions/N` do not.
 - **When a lease ends.** The mount keeps serving, reports `stale`, and switches to nothing new.
 
 ## Decisions
 
-Decided in the review: `latest` is a link to `versions/N`. No walk back through the history. One
-minute for `latest`, and 15 plus up to 5 minutes for `--follow`. `--versioned` first. `max-seq`
-with a lowest number as its own issue. No single message to forget all names for now.
+Settled, with the reason:
 
-Open:
-
-1. **What is the link called when a mount follows a channel?** Suggestion: like the channel, for
-   example `stable`, and there is no `latest` then. The version that a channel chose is often not
-   the newest one, so `latest` would be wrong. The price: a program must be set up again when a
-   machine changes from one to the other.
-2. **Does an idle mount with a channel look by a timer?** Suggestion: yes, every 15 to 20 minutes.
-   #132 wants no requests from an idle mount, and that stays true without a channel.
-3. **Two records, one for the channel and one for the volume?** Suggestion: yes.
-4. **Who must sign?** Suggestion: the table above, with three keys of which two must sign.
-5. **`--lowest-version`**: a new option that replaces the first start with `--seq`. Suggestion:
-   yes, in the first useful version.
-6. **The first values**: 512 MiB until the lists and 256 MiB after, 64 versions, 5 minutes to
-   accept, 10 minutes of watching. They are guesses until the pilot.
-7. **Privacy of the reports.** A machine name can lead to a person. Suggestion: reports are off
-   until an administrator turns them on for a volume, with the content and the 90 days of this
-   page. The organization decides, because the rules for employees differ between countries.
+- `latest` is a link to `versions/N`, so that a program that stores its path stays on one version.
+- No walk back through the history. Whoever answers for the store can avoid it by leaving out one
+  link.
+- One minute for `latest`, and 15 plus up to 5 minutes for `--follow`, as first values.
+- `--versioned` comes first.
+- `--lowest-version` is in the first useful version, because it replaces a start with `--seq`.
+- `max-seq` gets a parameter for the lowest number of interest, as an issue of its own.
+- No single message to forget all names for now. It needs a newer kernel and another `fuser`.
+- The first values: 512 MiB until the lists and 256 MiB after, 64 versions in the pilot, 5 minutes
+  to accept.
 
 ## Left for later
 
-- `--view strict` for `latest`, where an entry fails if the server cannot confirm the version, and a
-  command that makes a mount look at once. #132 keeps both open. The look and the acceptance above
-  fit both.
-- DNS discovery, and a key that goes back to the fallback by itself for the whole organization.
+- `--view strict` for `latest`, where an entry fails if the server cannot confirm the version. #132
+  keeps it open. The look and the acceptance above fit it.
 
 ## What this page does not show
 

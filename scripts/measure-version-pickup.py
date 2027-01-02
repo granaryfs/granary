@@ -63,12 +63,18 @@ ROUTES = ("hint", "root", "max_seq")
 HEAD_OPERATIONS = ("read_hint", "get_root", "max_seq")
 
 
-def require_root_only(folders):
-    """Refuse FOLDERS that somebody other than root can write to, because keys are kept below them."""
-    for folder in folders:
+def without_links(results):
+    """RESULTS as a path without links, below folders that only root can write to.
+
+    Keys are kept below it. Nothing may use the path that the user typed, because others could
+    still change where its links lead.
+    """
+    results = results.resolve()
+    for folder in results.parents:
         status = folder.stat()
         REQUIRE(status.st_uid == 0 and not status.st_mode & 0o022,
                 f"{folder} belongs to another user or others may write to it")
+    return results
 
 
 def listing_pages(metrics):
@@ -320,7 +326,7 @@ def run_measurement(args):
     """Measure every history, write DIR/results.jsonl and print its summary."""
     signal.signal(signal.SIGTERM, signal.default_int_handler)
     REQUIRE(sys.platform == "linux" and os.geteuid() == 0, "run it on Linux as root")
-    require_root_only(args.results.absolute().parents)
+    args.results = without_links(args.results)
     args.results.mkdir(0o755)
     # The shield benchmark builds, checks and describes the programs in the same way.
     args.gran, args.granary_server = SHIELD["build_programs"]()

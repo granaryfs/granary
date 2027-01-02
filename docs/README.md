@@ -14,6 +14,7 @@
 | Follow read performance and artifact distribution work | [Read performance roadmap](read-performance-roadmap.md) |
 | Configure and run the server | [Operating the server](operating-the-server.md) |
 | See how mounts are planned to show new versions | [Plan for moving mounts](moving-mounts-plan.md) |
+| See how one person is planned to choose the version of many machines | [Plan for remote control](remote-control-plan.md) |
 | Measure the origin shield | [Origin shield benchmark](origin-shield-benchmark.md) |
 | Choose how `gran publish` reaches the server | [Client publication configuration](client-publication-configuration.md) |
 | Manage the publication authority | [Authority lifecycle](operating-the-authority-lifecycle.md) |
