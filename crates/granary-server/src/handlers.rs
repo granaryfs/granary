@@ -156,6 +156,7 @@ fn seam_failure(error: &RootStoreError) -> Outcome {
         | RootStoreError::Elapsed { .. }
         | RootStoreError::UnexpectedStatus { .. }
         | RootStoreError::PeerRefused(_)
+        | RootStoreError::HandshakeRefused(_)
         | RootStoreError::Transport { .. }
         | RootStoreError::Backend(_) => Outcome::internal(),
     }
@@ -238,6 +239,7 @@ fn seam_detail(error: &RootStoreError) -> Option<&str> {
         | RootStoreError::Elapsed { operation, .. }
         | RootStoreError::UnexpectedStatus { operation, .. } => Some(*operation),
         RootStoreError::PeerRefused(msg)
+        | RootStoreError::HandshakeRefused(msg)
         | RootStoreError::Transport { message: msg, .. }
         | RootStoreError::Backend(msg) => Some(msg),
     }

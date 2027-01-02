@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
-// @file-disposition-lines: 2500
+// @file-disposition-lines: 2502
 // @file-disposition: SPLIT — DISCHARGED. All three children have landed in the
 // planned order: emission, structure, budget. The file is well under the
 // 3,000-line trigger, so this directive is not OWED — it is kept
@@ -1198,7 +1198,8 @@ fn map_fetch_err(what: &'static str, id: GrainId, e: FetchError) -> ResolveError
 /// wedged peer cut by its own per-seam deadline
 /// ([`RootStoreError::Elapsed`]), or a transport-level failure that
 /// never became a complete response ([`RootStoreError::Transport`],
-/// [`RootStoreError::Backend`] and [`RootStoreError::PeerRefused`]).
+/// [`RootStoreError::Backend`], [`RootStoreError::PeerRefused`] and
+/// [`RootStoreError::HandshakeRefused`]).
 ///
 /// **`UnexpectedStatus` is an *answered* status, classified generously and
 /// knowingly.** `HttpStore::unmapped` types an unmapped HTTP status (a
@@ -1210,6 +1211,7 @@ fn map_fetch_err(what: &'static str, id: GrainId, e: FetchError) -> ResolveError
 pub(crate) fn is_transport_down(e: &RootStoreError) -> bool {
     match e {
         RootStoreError::PeerRefused(_)
+        | RootStoreError::HandshakeRefused(_)
         | RootStoreError::Transport { .. }
         | RootStoreError::Backend(_)
         | RootStoreError::UnexpectedStatus { .. }

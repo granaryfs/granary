@@ -16,6 +16,7 @@ import shlex
 import shutil
 import signal
 import socket
+import ssl
 import subprocess
 import sys
 import threading
@@ -1335,10 +1336,60 @@ else:
               patch.object(shutil, "which", return_value="tools/link/../bin/curl"),
               patch.object(os, "access", return_value=True), patch.object(os, "umask"),
               patch.object(signal, "signal"), patch.dict(BENCH["LAB"], file_hash=lambda path: "hash"),
+              patch.object(ssl, "OPENSSL_VERSION", "OpenSSL 3.5.0"),
               patch.dict(GLOBALS, CAPTURE=capture,
                          STATUS=lambda path: {"MemTotal": "8192 kB"}, memory_cgroups=lambda: (),
                          run_case=run_case), redirect_stderr(io.StringIO()) as diagnostic):
             yield diagnostic
+
+    def test_http_cases_name_the_program_without_the_key_exchange(self):
+        """Stop before a measurement when a program that connects to the server has no fitting OpenSSL.
+
+        curl always connects. Python connects only to read the metrics, with MinIO.
+        """
+        needs = "accepts only the X25519MLKEM768 key exchange, which needs OpenSSL 3.5 or later"
+        old, new = "OpenSSL 3.0.13 30 Jan 2024", "OpenSSL 3.5.0 8 Apr 2025"
+        old_python, old_curl = "this Python uses OpenSSL 3.0.13", "curl uses OpenSSL 3.0.13"
+        for python, curl, memory, minio in (
+                (old, "OpenSSL/3.5.0", None, old_python),
+                (new, "OpenSSL/3.0.13", old_curl, old_curl),
+                (new, "OpenSSL/3.5.0", None, None),
+                (new, "GnuTLS/3.8.3", None, None)):
+            capture = Mock(return_value=f"curl 8.5.0 (test) libcurl/8.5.0 {curl} zlib/1.3\nFeatures: HTTP2\n".encode())
+            for args, expected in ((["uploads"], memory), (["uploads", "--store", "minio"], minio),
+                                   (["large-answer"], minio)):
+                run = Mock()
+                with (self.subTest(python=python, curl=curl, args=args),
+                      self.http_main_fixture(capture, run) as diagnostic,
+                      patch.object(ssl, "OPENSSL_VERSION", python)):
+                    if expected is None:
+                        BENCH["main"](args)
+                        run.assert_called_once()
+                        continue
+                    with self.assertRaises(SystemExit) as refused:
+                        BENCH["main"](args)
+                    self.assertEqual(refused.exception.code, 1)
+                    self.assertIn(f"memory baseline: {expected}, but GranaryFS {needs}", diagnostic.getvalue())
+                    run.assert_not_called()
+
+    def test_signature_suites_need_only_pythons_openssl(self):
+        """Stop before the first authority when Python cannot read the metrics, and ask for no curl."""
+        for python, expected in (("OpenSSL 3.0.13 30 Jan 2024", "this Python uses OpenSSL 3.0.13"),
+                                 ("OpenSSL 3.5.0 8 Apr 2025", None)):
+            capture, run = Mock(return_value=b"commit"), Mock()
+            with (self.subTest(python=python), self.http_main_fixture(capture, run) as diagnostic,
+                  patch.object(shutil, "which", return_value=None),
+                  patch.object(ssl, "OPENSSL_VERSION", python),
+                  patch.dict(GLOBALS, check_scratch_permissions=Mock(), check_scratch_storage=Mock())):
+                if expected is None:
+                    BENCH["main"](["signature-suites"])
+                    run.assert_called_once()
+                    continue
+                with self.assertRaises(SystemExit) as refused:
+                    BENCH["main"](["signature-suites"])
+                self.assertEqual(refused.exception.code, 1)
+                self.assertIn(f"memory baseline: {expected}, but GranaryFS accepts only", diagnostic.getvalue())
+                run.assert_not_called()
 
     def test_failed_http_measurement_names_the_retry(self):
         """Preserve the user's case, size and repetition count in the retry."""
@@ -2457,6 +2508,7 @@ class SignatureSuiteTest(unittest.TestCase):
         with (patch.object(sys, "platform", "linux"), patch.dict(os.environ),
               patch.object(os, "access", return_value=True), patch.object(os, "umask"),
               patch.object(signal, "signal"), patch.dict(BENCH["LAB"], file_hash=lambda path: f"hash of {path}"),
+              patch.object(ssl, "OPENSSL_VERSION", "OpenSSL 3.5.0"),
               patch.dict(GLOBALS, **{"SCRATCH": scratch, "CAPTURE": lambda command, cwd: f"commit of {cwd}".encode(),
                                      "STATUS": lambda path: {"MemTotal": "8192 kB"}, "memory_cgroups": lambda: (),
                                      "check_scratch_permissions": Mock(), "check_scratch_storage":
@@ -2686,6 +2738,7 @@ class SignatureSuiteTest(unittest.TestCase):
                   patch.object(sys, "platform", "linux"), patch.dict(os.environ),
                   patch.object(os, "access", return_value=True), patch.object(os, "umask"),
                   patch.object(signal, "signal"), patch.dict(BENCH["LAB"], file_hash=lambda path: "hash"),
+                  patch.object(ssl, "OPENSSL_VERSION", "OpenSSL 3.5.0"),
                   patch.dict(GLOBALS, SCRATCH=Path(directory), CAPTURE=Mock(return_value=b"commit"),
                              STATUS=lambda path: {"MemTotal": "8192 kB"}, memory_cgroups=lambda: (),
                              check_scratch_permissions=Mock(), check_scratch_storage=Mock(),

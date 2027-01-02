@@ -25,6 +25,7 @@ use hyper_util::{
     rt::{TokioExecutor, TokioIo},
     server::conn::auto,
 };
+use rustls::crypto::{CryptoProvider, aws_lc_rs};
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use tokio::{net::TcpListener, runtime::Runtime};
 use tokio_rustls::TlsAcceptor;
@@ -176,6 +177,57 @@ impl LoopbackTls {
             .unwrap_or_else(|error| panic!("lock fixture TLS: {error}"));
         let mut config = acceptor.config().as_ref().clone();
         config.alpn_protocols = vec![crate::alpn::ALPN_HTTP11.to_vec()];
+        *acceptor = TlsAcceptor::from(Arc::new(config));
+    }
+
+    /// Offer only the X25519 key exchange on subsequent connections, which a
+    /// `GranaryFS` client refuses. The identity and its pin stay the same.
+    ///
+    /// # Panics
+    /// Panics if the fixture's TLS lock is poisoned.
+    pub fn use_classical_key_exchange(&self) {
+        let provider = CryptoProvider {
+            kx_groups: vec![aws_lc_rs::kx_group::X25519],
+            ..aws_lc_rs::default_provider()
+        };
+        self.use_tls(provider, &rustls::version::TLS13);
+    }
+
+    /// Offer only TLS 1.2 on subsequent connections, which a `GranaryFS` client
+    /// refuses. The identity and its pin stay the same.
+    ///
+    /// # Panics
+    /// Panics if the fixture's TLS lock is poisoned.
+    pub fn use_tls12(&self) {
+        // GranaryFS's provider has no key exchange for TLS 1.2.
+        self.use_tls(aws_lc_rs::default_provider(), &rustls::version::TLS12);
+    }
+
+    /// Offer the version and key exchange of a `GranaryFS` server again on
+    /// subsequent connections.
+    ///
+    /// # Panics
+    /// Panics if the fixture's TLS lock is poisoned.
+    pub fn use_granary_tls(&self) {
+        self.use_tls(crate::crypto_provider(), &rustls::version::TLS13);
+    }
+
+    fn use_tls(
+        &self,
+        provider: CryptoProvider,
+        version: &'static rustls::SupportedProtocolVersion,
+    ) {
+        let mut acceptor = self
+            .acceptor
+            .lock()
+            .unwrap_or_else(|error| panic!("lock fixture TLS: {error}"));
+        let current = acceptor.config();
+        let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[version])
+            .unwrap_or_else(|error| panic!("server tls: {error}"))
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::clone(&current.cert_resolver));
+        config.alpn_protocols.clone_from(&current.alpn_protocols);
         *acceptor = TlsAcceptor::from(Arc::new(config));
     }
 

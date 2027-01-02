@@ -267,6 +267,14 @@ class RunnerTest(unittest.TestCase):
                 bench.main(["run", "--results=unused", option])
             self.assertIn("give both --gran and --granary-server", errors.getvalue())
 
+    def test_old_openssl_is_refused_before_anything_starts(self):
+        with (patch.object(Path, "mkdir", side_effect=AssertionError("started")),
+              patch.object(bench.sys, "platform", "linux"),
+              patch("ssl.OPENSSL_VERSION", "OpenSSL 3.0.13 30 Jan 2024"),
+              self.assertRaisesRegex(SystemExit, "^shield-benchmark: this Python uses OpenSSL 3.0.13, "
+                                                 ".*needs OpenSSL 3.5 or later$")):
+            bench.main(["run", "--results", "/unused"])
+
     def test_a_directory_that_others_can_change_is_refused(self):
         with TemporaryDirectory() as scratch:
             shared = Path(scratch) / "shared"

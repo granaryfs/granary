@@ -330,7 +330,9 @@ impl Delayed {
                 // harness. The refusal REASON is asserted in its own row,
                 // by reason code, because this string cannot carry it.
                 Err(
-                    RootStoreError::Transport { message: text, .. } | RootStoreError::Backend(text),
+                    RootStoreError::HandshakeRefused(text)
+                    | RootStoreError::Transport { message: text, .. }
+                    | RootStoreError::Backend(text),
                 ) => {
                     assert!(
                         text.starts_with("transport:"),

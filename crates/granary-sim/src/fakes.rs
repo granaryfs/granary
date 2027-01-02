@@ -1605,11 +1605,13 @@ fn traced(err: &RootStoreError) -> TraceError {
         // wedged wait on a peer that `SimStore` has no clock of any kind
         // to produce. `UnexpectedStatus` is `HttpStore`'s answer to a status
         // the wire map does not list, equally unproduceable here, and
-        // `PeerRefused` is its answer to a peer whose certificate it does not
-        // accept. These and typed connection failures are mapped to the catch-all rather than
+        // `PeerRefused` and `HandshakeRefused` are its answers to a peer whose
+        // certificate it does not accept and to one that refuses the TLS
+        // handshake. These and typed connection failures are mapped to the catch-all rather than
         // given a word of their own — a trace vocabulary entry no
         // scenario can reach would be dead surface in the artifact.
         RootStoreError::PeerRefused(_)
+        | RootStoreError::HandshakeRefused(_)
         | RootStoreError::Transport { .. }
         | RootStoreError::Backend(_)
         | RootStoreError::RefusedResponse { .. }

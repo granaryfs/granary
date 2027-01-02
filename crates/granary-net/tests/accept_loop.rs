@@ -348,8 +348,13 @@ fn client_config(pin: SpkiPin, alpn: &[&[u8]]) -> ClientConfig {
 
 /// A TLS-1.2-only client. It exists only to be refused by the production
 /// server config's version restriction.
+///
+/// It uses rustls's default provider. A TLS 1.2 client with `GranaryFS`'s
+/// provider names no key exchange group at all, so a server refuses that
+/// message and not the version.
 fn tls12_client_config(pin: SpkiPin) -> ClientConfig {
-    let mut config = ClientConfig::builder_with_provider(provider())
+    let default_provider = rustls::crypto::aws_lc_rs::default_provider();
+    let mut config = ClientConfig::builder_with_provider(Arc::new(default_provider))
         .with_protocol_versions(&[&rustls::version::TLS12])
         .unwrap_or_else(|e| panic!("client versions: {e}"))
         .dangerous()

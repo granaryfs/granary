@@ -31,7 +31,10 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::server::ParsedCertificate;
-use rustls::{CertificateError, DigitallySignedStruct, Error, SignatureScheme};
+use rustls::{
+    AlertDescription, CertificateError, DigitallySignedStruct, Error, PeerIncompatible,
+    SignatureScheme,
+};
 
 /// Width of an [`SpkiPin`]: SHA-256's output, in bytes.
 pub const PIN_LEN: usize = 32;
@@ -295,6 +298,39 @@ pub fn is_tls_refusal(error: &(dyn std::error::Error + 'static)) -> bool {
                         | Alert::NoApplicationProtocol
                         | Alert::EncryptedClientHelloRequired
                 )
+        )
+    })
+}
+
+/// Checks whether this side refused a handshake because the peer offers no
+/// key exchange that `GranaryFS` accepts.
+///
+/// With TLS 1.3 and one accepted group, rustls returns this error only to a
+/// server whose client does not offer the group. The client then receives an
+/// alert that other refusals share, which [`is_handshake_failure_alert`]
+/// checks for.
+#[must_use]
+pub fn is_key_exchange_mismatch(error: &(dyn std::error::Error + 'static)) -> bool {
+    matches_tls_error(error, |tls| {
+        matches!(
+            tls,
+            Error::PeerIncompatible(PeerIncompatible::NoKxGroupsInCommon)
+        )
+    })
+}
+
+/// Checks whether the peer ended the connection with the `handshake_failure`
+/// alert.
+///
+/// The alert does not say why. A missing key exchange is one cause among
+/// several. A peer can also send it after the handshake, which this check
+/// does not tell apart.
+#[must_use]
+pub fn is_handshake_failure_alert(error: &(dyn std::error::Error + 'static)) -> bool {
+    matches_tls_error(error, |tls| {
+        matches!(
+            tls,
+            Error::AlertReceived(AlertDescription::HandshakeFailure)
         )
     })
 }

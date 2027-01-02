@@ -39,7 +39,8 @@ from types import SimpleNamespace
 SCRIPTS = Path(__file__).resolve().parent
 BINARIES = SCRIPTS.parent / "target/debug"
 LAB = runpy.run_path(SCRIPTS / "artifact-gateway-lab.py")
-PERCENTILE = runpy.run_path(SCRIPTS / "fleet-loadgen.py")["percentile"]
+FLEET = runpy.run_path(SCRIPTS / "fleet-loadgen.py")
+PERCENTILE = FLEET["percentile"]
 SAMPLES, GRAIN_BYTES = 20, 64 * 1024
 READERS = 32
 HOLD_SECONDS, PROBE_INTERVAL = 10, 0.1
@@ -395,6 +396,8 @@ def main():
     if not all(os.access(BINARIES / name, os.X_OK) for name in ("gran", "granary-server")):
         parser.error("the fixture binaries are missing or not executable. Run "
                      "cargo build --locked -p granary-cli -p granary-server")
+    if missing := FLEET["missing_key_exchange"]():
+        parser.error(missing)
     os.execvp("unshare", ["unshare", "--mount", "--propagation", "private", "--",
                          sys.executable, "-I", "-c", "import runpy, sys; runpy.run_path(sys.argv[1])['measure']()",
                          str(Path(__file__).resolve())])

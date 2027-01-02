@@ -2545,7 +2545,7 @@ cmd_unit() {
     cat "$curl_log" >&2
     rm -f "$curl_log"
     podman stop -t 5 "$container_id" >/dev/null 2>&1 || true
-    die "unit: refused -- the stack endpoint is not reachable from the VM's own shell (curl rc=$curl_rc; see the log above). --network host is required for this; check the podman machine's own networking."
+    die "unit: refused -- the stack endpoint is not reachable from the VM's own shell (curl rc=$curl_rc; see the log above). --network host is required for this; check the podman machine's own networking. A curl rc of 35 is a failed TLS handshake: GranaryFS accepts only the X25519MLKEM768 key exchange, so the VM's curl needs it, for example from OpenSSL 3.5 or later."
   fi
   echo "linux-container: unit -- endpoint reachable from the VM shell (http status $(cat "$curl_log"))"
   rm -f "$curl_log"

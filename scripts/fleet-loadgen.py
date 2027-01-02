@@ -452,8 +452,24 @@ async def record_request(conn, path, first, length, origin, record, deadline=mat
         record["outcome"] = "short_read"
 
 
+def missing_key_exchange(program="this Python", library=None):
+    """Say what PROGRAM needs to connect to GranaryFS over TLS. Return None if its LIBRARY has it.
+
+    GranaryFS accepts only the X25519MLKEM768 key exchange. Python's ssl module cannot look a key
+    exchange up by that name, so the version of OpenSSL decides.
+    """
+    found = (library or ssl.OPENSSL_VERSION).replace("/", " ").split()[:2]
+    version = re.match(r"OpenSSL (\d+)\.(\d+)", " ".join(found))
+    if version and tuple(map(int, version.groups())) >= (3, 5):
+        return None
+    return (f"{program} uses {' '.join(found)}, but GranaryFS accepts only the X25519MLKEM768 key "
+            "exchange, which needs OpenSSL 3.5 or later")
+
+
 def tls_context(cafile, *, option="--cacert"):
     """Build the HTTP/1.1 client context with the caller's trust option in errors."""
+    if missing := missing_key_exchange():
+        raise argparse.ArgumentTypeError(missing)
     if not cafile or "\x00" in cafile:
         raise argparse.ArgumentTypeError(f"argument {option}: expected a nonempty path without NUL")
     try:

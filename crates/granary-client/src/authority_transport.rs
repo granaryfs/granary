@@ -37,7 +37,7 @@ pub use types::{
 const ANSWER_MEDIA: &str = "application/vnd.granary.authority-answer.v1";
 const STATUS_MEDIA: &str = "application/vnd.granary.volume-status.v1";
 fn transport(error: &RootStoreError) -> AuthorityError {
-    AuthorityError::Transport(TransportError(error.to_string()))
+    AuthorityError::Transport(TransportError::new(error))
 }
 fn backend(status: u16, headers: &HeaderMap, reason: impl Into<String>) -> AuthorityError {
     backend_kind(status, headers, ProtocolErrorKind::InvalidResponse, reason)

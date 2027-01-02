@@ -12,8 +12,11 @@
 //! of the parent file while it keeps its path and declares
 //! `#[cfg(test)] mod tests;` — the sibling-directory form.
 
-use super::{CHAIN_MAX, is_pin_rejection, is_tls_refusal};
-use rustls::{AlertDescription, CertificateError, Error};
+use super::{
+    CHAIN_MAX, is_handshake_failure_alert, is_key_exchange_mismatch, is_pin_rejection,
+    is_tls_refusal,
+};
+use rustls::{AlertDescription, CertificateError, Error, PeerIncompatible};
 
 #[test]
 fn tls_refusal_distinguishes_rejections_from_interrupted_handshakes() {
@@ -29,6 +32,14 @@ fn tls_refusal_distinguishes_rejections_from_interrupted_handshakes() {
         (Error::AlertReceived(AlertDescription::UnknownCA), true),
         (
             Error::AlertReceived(AlertDescription::ProtocolVersion),
+            true,
+        ),
+        (
+            Error::AlertReceived(AlertDescription::HandshakeFailure),
+            true,
+        ),
+        (
+            Error::PeerIncompatible(PeerIncompatible::NoKxGroupsInCommon),
             true,
         ),
         (Error::AlertReceived(AlertDescription::InternalError), false),
@@ -47,6 +58,39 @@ fn tls_refusal_distinguishes_rejections_from_interrupted_handshakes() {
     ] {
         assert!(!is_tls_refusal(&std::io::Error::from(kind)), "{kind:?}");
     }
+}
+
+/// Only the server's own proof names the key exchange, and only one alert is
+/// the one that a missing key exchange causes.
+#[test]
+fn key_exchange_proof_and_handshake_alert_match_one_error_each() {
+    let proof = Error::PeerIncompatible(PeerIncompatible::NoKxGroupsInCommon);
+    let alert = Error::AlertReceived(AlertDescription::HandshakeFailure);
+    for error in [
+        proof.clone(),
+        alert.clone(),
+        Error::PeerIncompatible(PeerIncompatible::NoCipherSuitesInCommon),
+        Error::PeerIncompatible(PeerIncompatible::NoSignatureSchemesInCommon),
+        Error::PeerIncompatible(PeerIncompatible::Tls12NotOfferedOrEnabled),
+        Error::InvalidCertificate(CertificateError::ApplicationVerificationFailure),
+        Error::AlertReceived(AlertDescription::ProtocolVersion),
+        Error::AlertReceived(AlertDescription::InsufficientSecurity),
+        Error::AlertReceived(AlertDescription::CloseNotify),
+    ] {
+        let wrapped = wrapped(error.clone(), 2);
+        assert_eq!(
+            is_key_exchange_mismatch(&wrapped),
+            error == proof,
+            "{error:?}"
+        );
+        assert_eq!(
+            is_handshake_failure_alert(&wrapped),
+            error == alert,
+            "{error:?}"
+        );
+    }
+    let reset = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+    assert!(!is_key_exchange_mismatch(&reset) && !is_handshake_failure_alert(&reset));
 }
 
 /// Wrap `error` in `depth` nested [`std::io::Error`] layers — the

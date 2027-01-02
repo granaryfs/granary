@@ -32,8 +32,8 @@ use rustls::client::ResolvesClientCert;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use rustls::sign::CertifiedKey;
 use rustls::{
-    CertificateError, ClientConfig, ClientConnection, ConnectionCommon, Error, ServerConfig,
-    ServerConnection, SideData, SignatureScheme,
+    CertificateError, ClientConfig, ClientConnection, ConnectionCommon, Error, NamedGroup,
+    PeerIncompatible, ServerConfig, ServerConnection, SideData, SignatureScheme,
 };
 
 const HOST: &str = "granary.test";
@@ -225,10 +225,19 @@ fn plain_server(server: &Party) -> ServerConfig {
 /// A TLS-1.3 client pinned to `server`, answering a certificate request
 /// through `resolver`.
 fn client_with(server: &Party, resolver: Arc<dyn ResolvesClientCert>) -> ClientConfig {
+    client_from(provider(), server, resolver)
+}
+
+/// A client like [`client_with`]'s, with the key exchanges of `crypto`.
+fn client_from(
+    crypto: Arc<rustls::crypto::CryptoProvider>,
+    server: &Party,
+    resolver: Arc<dyn ResolvesClientCert>,
+) -> ClientConfig {
     let pin = spki_digest(&server.cert).unwrap_or_else(|e| panic!("pin: {e}"));
     let verifier = PinnedServerVerifier::new(vec![pin], provider())
         .unwrap_or_else(|e| panic!("pin verifier: {e}"));
-    let mut config = ClientConfig::builder_with_provider(provider())
+    let mut config = ClientConfig::builder_with_provider(crypto)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap_or_else(|e| panic!("client versions: {e}"))
         .dangerous()
@@ -881,5 +890,49 @@ fn a_longer_chain_still_identifies_its_end_entity() {
     assert_ne!(
         identity,
         ConnectionIdentity::Verified(ClientSpkiDigest::from_spki_der(&ca_spki))
+    );
+}
+
+// ======================================================== the key exchange
+
+/// A server that checks client certificates refuses a classical key exchange
+/// before it asks for a certificate, and uses X25519MLKEM768 with a client that
+/// has it.
+#[test]
+fn enrolled_server_accepts_only_the_hybrid_key_exchange() {
+    use rustls::crypto::{CryptoProvider, SupportedKxGroup, aws_lc_rs};
+
+    let ca = mint_ca("client ca");
+    let server = server_party();
+    let credential = leaf(&ca, &Profile::standard());
+    let enrolled = || enrolled_server(&server, &[&ca], TestClock::at(IN_VALIDITY));
+
+    for group in [
+        aws_lc_rs::kx_group::X25519,
+        aws_lc_rs::kx_group::SECP256R1,
+        aws_lc_rs::kx_group::SECP384R1,
+    ] {
+        let (resolver, calls) = Counting::presenting(&credential);
+        let crypto = CryptoProvider {
+            kx_groups: vec![group],
+            ..aws_lc_rs::default_provider()
+        };
+        assert_eq!(
+            refused(client_from(Arc::new(crypto), &server, resolver), enrolled()),
+            Error::PeerIncompatible(PeerIncompatible::NoKxGroupsInCommon),
+            "{:?}",
+            group.name()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "no certificate requested");
+    }
+
+    let (resolver, _calls) = Counting::presenting(&credential);
+    let defaults = Arc::new(aws_lc_rs::default_provider());
+    let (client, _server) = connect(client_from(defaults, &server, resolver), enrolled()).unwrap();
+    assert_eq!(
+        client
+            .negotiated_key_exchange_group()
+            .map(SupportedKxGroup::name),
+        Some(NamedGroup::X25519MLKEM768)
     );
 }

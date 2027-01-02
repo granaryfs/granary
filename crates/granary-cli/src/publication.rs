@@ -27,12 +27,12 @@ use crate::{
 use granary_client::publication_config::ConfigurationError;
 use granary_client::{
     AuthorityConfiguration, AuthorityError, AuthorityTransport, Cache, ClientTotals, FileIdentity,
-    HarvestedPublicationStart, HarvestedSource, HintUpdate, LocalWorkRefusal,
-    MayLandAcknowledgement, Overtaken, Policy, PublicationHandle, PublicationJournal,
-    PublicationOutcome, PublicationResult, PublicationStore, PublicationStoreError,
-    PublicationStoreErrorKind, PublishError, PublishFields, PublishRoute, RecoveryBackoff,
-    RecoveryError, RecoveryIntent, RecoveryParts, RouteError, SEAM_DEADLINE_BASE, StatusRefusal,
-    StatusResponse, Store, StoreError, VolumeVersion, WritableAuthority,
+    HANDSHAKE_REFUSED_REMEDY, HarvestedPublicationStart, HarvestedSource, HintUpdate,
+    LocalWorkRefusal, MayLandAcknowledgement, Overtaken, Policy, PublicationHandle,
+    PublicationJournal, PublicationOutcome, PublicationResult, PublicationStore,
+    PublicationStoreError, PublicationStoreErrorKind, PublishError, PublishFields, PublishRoute,
+    RecoveryBackoff, RecoveryError, RecoveryIntent, RecoveryParts, RouteError, SEAM_DEADLINE_BASE,
+    StatusRefusal, StatusResponse, Store, StoreError, VolumeVersion, WritableAuthority,
     begin_harvested_publication_on_parent, bootstrap_publication, check_source_directory, commit,
     harvest_source_directory, open_publish_route_with_client_credential, prepare_excluding_files,
     publication_uncertain, read_head_root, refetch_landing, resume_publication,
@@ -1106,10 +1106,17 @@ enum HeadReadError {
 const UNTRUSTED_HEAD: &str = "the newest version was signed by an unknown publisher, so ask the volume administrator for the matching verified publisher public key";
 
 /// Reports an unavailable head when checking an explicit expected root.
-fn report_unavailable_expected_root(args: &PublishArgs, report: &mut InvocationReport) {
+fn report_unavailable_expected_root(
+    args: &PublishArgs,
+    report: &mut InvocationReport,
+    error: &PublishError,
+) {
     report.fail(
         Outcome::Refused,
-        "the newest version is unavailable, so --expect-root could not be checked",
+        with_handshake_remedy(
+            "the newest version is unavailable, so --expect-root could not be checked".into(),
+            publish_met_refused_handshake(error),
+        ),
     );
     report.next_step = Some(format!(
         "When the store is available, run:\n  {}",
@@ -1176,7 +1183,7 @@ async fn read_head_before_source<H>(
                 && matches!(args.replace, Replace::Expected(_))
                 && unreadable_head(&error) =>
         {
-            report_unavailable_expected_root(args, report);
+            report_unavailable_expected_root(args, report, &error);
         }
         HeadReadError::Read(PublishError::UnknownSigner { .. })
             if let Some(trust) = finished_trust =>
@@ -1364,15 +1371,26 @@ fn authority_error(report: &mut InvocationReport, error: &AuthorityError) {
             Outcome::LocalError,
             "authority call deadline elapsed before submission",
         ),
-        AuthorityError::Transport(_) => report.fail(
+        AuthorityError::Transport(error) => report.fail(
             Outcome::LocalError,
-            "authority TLS or connection failed before submission",
+            with_handshake_remedy(
+                "authority TLS or connection failed before submission".into(),
+                error.is_handshake_refused(),
+            ),
         ),
         AuthorityError::Request(_) => report.fail(
             Outcome::LocalError,
             "authority request configuration is invalid",
         ),
     }
+}
+/// Adds [`HANDSHAKE_REFUSED_REMEDY`] to a fixed phrase after a refused handshake.
+fn with_handshake_remedy(mut phrase: String, handshake_refused: bool) -> String {
+    if handshake_refused {
+        phrase.push_str(". ");
+        phrase.push_str(HANDSHAKE_REFUSED_REMEDY);
+    }
+    phrase
 }
 /// Says that another version is now the newest one of `volume`.
 fn moved_on(volume: &VolumeName, newest: VolumeVersion) -> String {
@@ -1602,9 +1620,12 @@ fn recovery_error(report: &mut InvocationReport, args: &PublishArgs, error: &Rec
         RecoveryError::UntrustedHead(seq, _, missing) => {
             report_missing_signer(report, *missing, &format!("verify version {seq}"), Outcome::Refused);
         }
-        RecoveryError::Remote(_) => report.fail(
+        RecoveryError::Remote(e) => report.fail(
             Outcome::BackendError,
-            "remote verification evidence is unusable",
+            with_handshake_remedy(
+                "remote verification evidence is unusable".into(),
+                is_handshake_refused(e),
+            ),
         ),
         RecoveryError::Record(e) => report.fail(
             Outcome::LocalError,
@@ -1637,7 +1658,7 @@ fn record_kind(error: &granary_core::retained_submission::Error) -> String {
 /// carry an endpoint, a key or server-supplied bytes, so it is never
 /// rendered. A call that carries a status names the call and the number;
 /// every other variant is its [`RootStoreError::kind`] label, except the
-/// `PeerRefused`, `Transport` and `Backend`, which use the fixed phrase
+/// `PeerRefused`, `HandshakeRefused`, `Transport` and `Backend`, which use the fixed phrase
 /// "backend error".
 ///
 /// The server keeps the labels it logs and this diagnostic reuses them, so
@@ -1652,10 +1673,15 @@ fn remote_kind(error: &RootStoreError) -> String {
             format!("{operation}: no answer within {}s", after.as_secs())
         }
         RootStoreError::PeerRefused(_)
+        | RootStoreError::HandshakeRefused(_)
         | RootStoreError::Transport { .. }
         | RootStoreError::Backend(_) => "backend error".into(),
         other => other.kind().into(),
     }
+}
+
+const fn is_handshake_refused(error: &RootStoreError) -> bool {
+    matches!(error, RootStoreError::HandshakeRefused(_))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2367,7 +2393,7 @@ async fn select_saved_completion(
         match start.await {
             Ok(head) => head,
             Err(HeadReadError::Read(error)) if unreadable_head(&error) => {
-                report_unavailable_expected_root(args, report);
+                report_unavailable_expected_root(args, report, &error);
                 return Err(());
             }
             Err(HeadReadError::Read(PublishError::UnknownSigner { .. })) => {
@@ -2939,6 +2965,19 @@ async fn report_lost_race<T: RootStore>(
             Some("Check the endpoint and signing key before publishing again.".into());
     }
 }
+/// Whether a remote store call of a failed publish ended in a refused handshake.
+const fn publish_met_refused_handshake(error: &PublishError) -> bool {
+    match error {
+        PublishError::Remote(e) | PublishError::Unresolved { put_error: e } => {
+            is_handshake_refused(e)
+        }
+        PublishError::ProbeUnresolved {
+            put_error,
+            probe_error,
+        } => is_handshake_refused(put_error) || is_handshake_refused(probe_error),
+        _ => false,
+    }
+}
 /// Classifies a direct publication error and reports uncertainty or a lost-object retry.
 fn direct_error(
     report: &mut InvocationReport,
@@ -3028,7 +3067,10 @@ fn direct_error(
             "publication refused: the volume does not exist and its name is reserved; nothing was uploaded, but the source tree was already harvested into the local store".into(),
         ),
     };
-    report.fail(outcome, text);
+    report.fail(
+        outcome,
+        with_handshake_remedy(text, publish_met_refused_handshake(error)),
+    );
     report.uncertain |= commit_started
         && matches!(
             error,
@@ -3235,6 +3277,7 @@ fn unreadable_store(error: &RootStoreError) -> bool {
             | RootStoreError::Elapsed { .. }
             | RootStoreError::UnexpectedStatus { .. }
             | RootStoreError::PeerRefused(_)
+            | RootStoreError::HandshakeRefused(_)
             | RootStoreError::Transport { .. }
             | RootStoreError::Backend(_)
     )

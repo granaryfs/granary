@@ -162,7 +162,7 @@ class MountReadsTest(unittest.TestCase):
         main = self.script["main"]
         with (patch("sys.argv", ["measure-mount-reads.py"]), patch("sys.platform", "linux"),
               patch("os.geteuid", return_value=0), patch("os.execvp") as launch,
-              patch("os.access", return_value=True),
+              patch("os.access", return_value=True), patch("ssl.OPENSSL_VERSION", "OpenSSL 3.5.0"),
               patch.dict(main.__globals__, {"measure": Mock(side_effect=AssertionError)})):
             main()
         program, command = launch.call_args.args
@@ -180,6 +180,18 @@ class MountReadsTest(unittest.TestCase):
         self.assertEqual(refusal.exception.code, 2)
         self.assertTrue(error.write.call_args.args[0].rstrip().endswith(
             "cargo build --locked -p granary-cli -p granary-server"))
+
+    def test_main_reports_old_openssl_before_launch(self):
+        main = self.script["main"]
+        with (patch("sys.argv", ["measure-mount-reads.py"]), patch("sys.platform", "linux"),
+              patch("os.geteuid", return_value=0), patch("os.access", return_value=True),
+              patch("ssl.OPENSSL_VERSION", "OpenSSL 3.0.13 30 Jan 2024"),
+              patch("os.execvp") as launch, patch("sys.stderr") as error,
+              self.assertRaises(SystemExit) as refusal):
+            main()
+        launch.assert_not_called()
+        self.assertEqual(refusal.exception.code, 2)
+        self.assertIn("this Python uses OpenSSL 3.0.13, but GranaryFS accepts only", error.write.call_args.args[0])
 
     def test_fixture_uses_private_run_and_var_tmp(self):
         measure = self.script["measure"]

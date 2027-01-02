@@ -306,6 +306,8 @@ def run_benchmark(args):
         if owner.st_mode & 0o022 or owner.st_uid not in (0, os.geteuid()):
             raise SystemExit(f"shield-benchmark: choose a DIR that is not below {parent}. Other users "
                              "can write there, so gran refuses to keep a key below it")
+    if missing := runpy.run_path(str(LOADGEN))["missing_key_exchange"]():
+        raise SystemExit(f"shield-benchmark: {missing}")
     args.results.mkdir(0o755)
     lab = runpy.run_path(str(SCRIPTS / "artifact-gateway-lab.py"))
     harness = SCRIPTS / "minio-harness.sh"

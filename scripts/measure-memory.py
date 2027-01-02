@@ -1908,6 +1908,9 @@ def main(argv=None, *, private_mounts=False):
                 raise ValueError(f"the release programs of the {build.name} build are missing; run {build.command}")
         if args.case in HTTP_CASES and not os.access(BIN_FIXTURE, os.X_OK):
             raise ValueError(f"the release bin fixture is missing, so run {BUILD_BIN}")
+        # Python itself connects only to read the metrics. curl makes the other requests.
+        if (args.case == "signature-suites" or args.store == "minio") and (missing := FLEET["missing_key_exchange"]()):
+            raise ValueError(missing)
         if args.case in MOUNT_CASES and not Path("/dev/fuse").exists():
             raise ValueError("this Linux host has no /dev/fuse")
         path = os.environ.get("PATH", os.defpath)
@@ -1929,6 +1932,9 @@ def main(argv=None, *, private_mounts=False):
                 requirement = CURL_REQUIREMENT if args.case not in MINIO_CASES else (
                     f"{args.case} needs curl 8.3 or later with HTTP/2 support")
                 parser.exit(1, f"memory baseline: {requirement}. Install such a curl, then run {command}\n")
+            openssl = re.search(rb"^curl .*?\b(OpenSSL/\S+)", build_info)
+            if openssl and (missing := FLEET["missing_key_exchange"]("curl", openssl[1].decode())):
+                raise ValueError(missing)
         scratch = Path("/var/tmp") if private_mounts else SCRATCH
         scratch.mkdir(parents=True, exist_ok=True)
         if args.case in ("server-start", "signature-suites"):

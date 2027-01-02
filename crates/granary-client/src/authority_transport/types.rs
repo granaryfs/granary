@@ -7,6 +7,7 @@ use granary_core::authority_answer::{
 };
 use granary_core::hash::GrainId;
 use granary_core::root::{self, ROOT_MAX_BYTES, VolumeName};
+use granary_core::rootstore::RootStoreError;
 use std::sync::Arc;
 
 /// Maximum candidate history accepted for one epoch and operation.
@@ -432,16 +433,38 @@ impl std::fmt::Display for ProtocolError {
 impl std::error::Error for ProtocolError {}
 /// Failure to send or receive a response; supplies no write proof.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TransportError(pub(super) String);
+pub struct TransportError {
+    message: String,
+    handshake_refused: bool,
+}
+impl TransportError {
+    /// Keeps the text of `error` and whether the server refused the handshake.
+    pub(crate) fn new(error: &RootStoreError) -> Self {
+        Self {
+            message: error.to_string(),
+            handshake_refused: matches!(error, RootStoreError::HandshakeRefused(_)),
+        }
+    }
+
+    /// Whether the server ended the TLS handshake with the `handshake_failure`
+    /// alert, which [`RootStoreError::HandshakeRefused`] reports.
+    #[must_use]
+    pub const fn is_handshake_refused(&self) -> bool {
+        self.handshake_refused
+    }
+}
 #[cfg(test)]
 impl From<&str> for TransportError {
     fn from(reason: &str) -> Self {
-        Self(reason.to_owned())
+        Self {
+            message: reason.to_owned(),
+            handshake_refused: false,
+        }
     }
 }
 impl std::fmt::Display for TransportError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 impl std::error::Error for TransportError {}

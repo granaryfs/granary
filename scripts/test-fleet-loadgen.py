@@ -1162,6 +1162,7 @@ class ArgumentTests(unittest.TestCase):
 
             sys.argv = sys.argv[1:]
             with (patch.object(asyncio, "open_connection", connect),
+                  patch.object(ssl, "OPENSSL_VERSION", "OpenSSL 3.5.0"),
                   patch.object(ssl, "create_default_context",
                                return_value=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT))):
                 runpy.run_path(sys.argv[0], run_name="__main__")
@@ -1354,6 +1355,7 @@ class ArgumentTests(unittest.TestCase):
     def assert_cacert_usage_error(self, command, option, cafile):
         error = io.StringIO()
         with (redirect_stderr(error), self.assertRaises(SystemExit) as refused,
+              patch.object(loadgen.ssl, "OPENSSL_VERSION", "OpenSSL 3.5.0"),
               patch.object(asyncio, "open_connection", side_effect=AssertionError("dialed"))):
             try:
                 loadgen.main([command, option, "--endpoint=https://127.0.0.1:1",
@@ -1363,6 +1365,29 @@ class ArgumentTests(unittest.TestCase):
                 self.fail(f"CA file error escaped the CLI: {exc}")
         self.assertEqual(refused.exception.code, 2)
         self.assertIn("argument --cacert:", error.getvalue())
+
+    def test_missing_key_exchange_names_the_version_found_and_needed(self):
+        needs = ", but GranaryFS accepts only the X25519MLKEM768 key exchange, which needs OpenSSL 3.5 or later"
+        for library, found in (
+                ("OpenSSL 3.0.13 30 Jan 2024", "OpenSSL 3.0.13"), ("OpenSSL 3.4.9 1 Jan 2026", "OpenSSL 3.4.9"),
+                ("OpenSSL/3.0.13", "OpenSSL 3.0.13"), ("LibreSSL 3.9.2", "LibreSSL 3.9.2"),
+                ("OpenSSL 3.5.0 8 Apr 2025", None), ("OpenSSL/3.10.1", None), ("OpenSSL 4.0.0 1 Apr 2026", None)):
+            with self.subTest(library=library):
+                expected = found and f"curl uses {found}{needs}"
+                self.assertEqual(loadgen.missing_key_exchange("curl", library), expected)
+
+    def test_old_openssl_is_a_usage_error_before_any_connection(self):
+        for command, option in (("sweep", "--rate=1"), ("fetchers", "--clients=1")):
+            error = io.StringIO()
+            with (self.subTest(command=command), redirect_stderr(error),
+                  patch.object(loadgen.ssl, "OPENSSL_VERSION", "OpenSSL 3.0.13 30 Jan 2024"),
+                  patch.object(asyncio, "open_connection", side_effect=AssertionError("dialed")),
+                  self.assertRaises(SystemExit) as refused):
+                loadgen.main([command, option, "--endpoint=https://127.0.0.1:1", "--cacert=unread.pem",
+                              "--digest=fixture", "--bin-bytes=118000", "--venue=test"])
+            self.assertEqual(refused.exception.code, 2)
+            self.assertIn("this Python uses OpenSSL 3.0.13, but GranaryFS accepts only the X25519MLKEM768",
+                          error.getvalue())
 
     def test_invalid_cacert_never_loads_defaults_or_dials(self):
         for cafile in ("", "bad\x00path"):

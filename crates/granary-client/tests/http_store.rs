@@ -56,17 +56,21 @@ use granary_core::rootstore::{
 };
 use granary_core::thresh::CHUNKER_SPEC;
 use granary_net::alpn::{ALPN_H2, ALPN_HTTP11};
+use granary_net::http_fixture::{LoopbackTls, loopback_runtime, serving_key};
 use granary_net::pin::{SpkiPin, spki_digest};
 use granary_net::tls::{ClientAuth, server_tls_config};
 use granary_store::bounds::{META_MAX_BYTES, ROOT_MAX_BYTES};
 use granary_store::crypto::SigningKey;
+use http_body_util::Full;
 use hyper::body::{Body, Bytes, Frame, Incoming};
 use hyper::header::{ETAG, IF_NONE_MATCH, RANGE};
 use hyper::service::service_fn;
 use hyper::{HeaderMap, Method, Request, Response, StatusCode, Version};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
+use rustls::crypto::cipher::{OutboundChunks, OutboundPlainMessage};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::{AlertDescription, ConnectionTrafficSecrets, ContentType, ProtocolVersion};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
@@ -981,6 +985,125 @@ async fn a_dead_port_does_not_blame_the_pin() {
         text.to_lowercase().contains("refused"),
         "the reason the OS gave must survive: {text:?}"
     );
+}
+
+/// A refused handshake has its own variant and names the key exchange that
+/// `GranaryFS` needs. Each later call reports its own failure: a success, a TLS
+/// 1.2 server and a wrong pin on the same store do not show that sentence.
+#[test]
+fn a_refused_handshake_belongs_to_its_own_call() {
+    let runtime = loopback_runtime();
+    // Each request makes a new connection, so each one meets the current TLS.
+    let server = LoopbackTls::start(&runtime, || {
+        |_request: Request<Incoming>| async {
+            Response::builder()
+                .header("connection", "close")
+                .body(Full::new(Bytes::from_static(b"root")))
+        }
+    });
+    server.use_http1();
+    let store = HttpStore::new(&server.endpoint, vec![server.pin], &AmbientNetwork)
+        .unwrap_or_else(|e| panic!("http store: {e}"));
+    let get_root = || runtime.block_on(store.get_root(VOLUME, 1));
+
+    server.use_classical_key_exchange();
+    let refused = RootStoreError::HandshakeRefused(
+        "transport: client error (Connect): received fatal alert: HandshakeFailure. The server \
+         refused the TLS handshake. GranaryFS needs a server that supports the X25519MLKEM768 \
+         key exchange."
+            .to_owned(),
+    );
+    assert_eq!(get_root(), Err(refused));
+    // A read resends once after a failed connection, as it does for a pin miss.
+    assert_eq!(server.accepts(), 2);
+
+    server.use_granary_tls();
+    assert_eq!(get_root(), Ok(Some(b"root".to_vec())));
+
+    server.use_tls12();
+    assert_eq!(
+        get_root(),
+        Err(RootStoreError::Backend(
+            "transport: client error (Connect): received fatal alert: ProtocolVersion".to_owned()
+        ))
+    );
+
+    server.replace_acceptor(serving_key().0);
+    let wrong_pin = get_root().expect_err("the server has another certificate");
+    assert!(
+        matches!(&wrong_pin, RootStoreError::PeerRefused(text) if !text.contains("X25519MLKEM768")),
+        "{wrong_pin:?}"
+    );
+}
+
+/// The same alert after the handshake refuses no handshake: the server already
+/// has the request. The call reports it like every other cut connection.
+#[test]
+fn an_alert_on_an_open_connection_is_no_refused_handshake() {
+    let runtime = loopback_runtime();
+    let (acceptor, pin) = serving_key();
+    let mut config = acceptor.config().as_ref().clone();
+    config.alpn_protocols = vec![ALPN_HTTP11.to_vec()];
+    config.enable_secret_extraction = true;
+    let acceptor = TlsAcceptor::from(Arc::new(config));
+    let listener = runtime
+        .block_on(TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))))
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    runtime.spawn(async move {
+        // A read resends once after a cut connection, so every connection gets the alert.
+        while let Ok((tcp, _)) = listener.accept().await {
+            let mut tls = acceptor.accept(tcp).await.unwrap();
+            let mut request = [0; 1024];
+            let read = tls.read(&mut request).await.unwrap();
+            assert!(request[..read].starts_with(b"GET "));
+            let (mut tcp, connection) = tls.into_inner();
+            let alert = handshake_failure_record(connection);
+            tcp.write_all(&alert).await.unwrap();
+        }
+    });
+    let store = HttpStore::new(&base_url(addr), vec![pin], &AmbientNetwork).unwrap();
+
+    assert_eq!(
+        runtime.block_on(store.get_root(VOLUME, 1)),
+        Err(RootStoreError::Backend(
+            "transport: client error (SendRequest): connection error: received fatal alert: \
+             HandshakeFailure"
+                .to_owned()
+        ))
+    );
+}
+
+/// The next record of an open connection, with the `handshake_failure` alert.
+/// rustls sends this alert only during a handshake, so the test encrypts it.
+fn handshake_failure_record(connection: rustls::ServerConnection) -> Vec<u8> {
+    let Some(rustls::SupportedCipherSuite::Tls13(suite)) = connection.negotiated_cipher_suite()
+    else {
+        panic!("no TLS 1.3 cipher suite");
+    };
+    let secrets = connection
+        .dangerous_extract_secrets()
+        .unwrap_or_else(|e| panic!("extract secrets: {e}"));
+    let (sequence, traffic) = secrets.tx;
+    let (ConnectionTrafficSecrets::Aes128Gcm { key, iv }
+    | ConnectionTrafficSecrets::Aes256Gcm { key, iv }
+    | ConnectionTrafficSecrets::Chacha20Poly1305 { key, iv }) = traffic
+    else {
+        panic!("unknown traffic secrets");
+    };
+    // A fatal alert is two bytes: the level 2 and the description.
+    let alert = [2, AlertDescription::HandshakeFailure.into()];
+    let record = OutboundPlainMessage {
+        typ: ContentType::Alert,
+        version: ProtocolVersion::TLSv1_3,
+        payload: OutboundChunks::Single(&alert),
+    };
+    suite
+        .aead_alg
+        .encrypter(key, iv)
+        .encrypt(record, sequence)
+        .unwrap_or_else(|e| panic!("encrypt the alert: {e}"))
+        .encode()
 }
 
 // ----------------------------------------------------------- ALPN

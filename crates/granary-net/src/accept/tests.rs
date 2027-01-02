@@ -11,16 +11,21 @@
 //! of the parent file while it keeps its path and declares
 //! `#[cfg(test)] mod tests;` — the sibling-directory form.
 
-use super::{Listener, Protocol, drain_watched, expire, header_or_preface_timeout};
+use super::{
+    AcceptConfig, ConnectionSlot, Listener, Protocol, connection, drain_watched, expire,
+    header_or_preface_timeout,
+};
+use crate::tls::{ClientAuth, server_tls_config};
 use http_body_util::Empty;
 use hyper::Response;
 use hyper::body::Bytes;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use std::future::{pending, ready};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio_rustls::TlsConnector;
 use tracing::{Event, Level, Metadata, Subscriber, span};
 
 /// An unknown error may return itself from source; classification must finish.
@@ -239,4 +244,123 @@ async fn an_accepted_socket_carries_tcp_nodelay_and_a_raw_accept_does_not() {
          option above has stopped being load-bearing and the comment \
          on it is wrong"
     );
+}
+
+/// The fields of every warning, each as `name=value`.
+#[derive(Debug, Default)]
+struct Warnings(Mutex<Vec<String>>);
+
+impl tracing::field::Visit for &Warnings {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0.lock().unwrap().push(format!("{field}={value:?}"));
+    }
+}
+
+/// Records the fields of warnings from the accept path.
+struct Recording(Arc<Warnings>);
+
+impl Subscriber for Recording {
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        metadata.target() == "granary_net::accept" && *metadata.level() == Level::WARN
+    }
+
+    fn new_span(&self, _span: &span::Attributes<'_>) -> span::Id {
+        span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &span::Id, _values: &span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &span::Id, _follows: &span::Id) {}
+
+    fn event(&self, event: &Event<'_>) {
+        event.record(&mut self.0.as_ref());
+    }
+
+    fn enter(&self, _span: &span::Id) {}
+
+    fn exit(&self, _span: &span::Id) {}
+}
+
+/// The log names the missing key exchange only when rustls proved it. A
+/// TLS 1.2 client is refused for its version, so its line has no reason.
+#[tokio::test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "drives the client end of the transport in a test"
+)]
+async fn failed_handshake_names_a_missing_key_exchange_and_nothing_else() {
+    use rustls::crypto::{CryptoProvider, aws_lc_rs};
+    use rustls::version::{TLS12, TLS13};
+
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_87).unwrap();
+    let cert = rcgen::CertificateParams::new(vec!["localhost".to_owned()])
+        .unwrap()
+        .self_signed(&key)
+        .unwrap();
+    let server = server_tls_config(
+        vec![cert.der().clone()],
+        key.serialize_der().try_into().unwrap(),
+        ClientAuth::None,
+    )
+    .unwrap();
+    let server = Arc::new(server);
+
+    for (version, expected) in [
+        (
+            &TLS13,
+            vec![
+                "message=tls handshake failed",
+                "error=peer is incompatible: NoKxGroupsInCommon",
+                "reason=\"the client does not offer the X25519MLKEM768 key exchange\"",
+            ],
+        ),
+        (
+            &TLS12,
+            vec![
+                "message=tls handshake failed",
+                "error=peer is incompatible: Tls12NotOfferedOrEnabled",
+            ],
+        ),
+    ] {
+        let provider = CryptoProvider {
+            kx_groups: vec![aws_lc_rs::kx_group::X25519],
+            ..aws_lc_rs::default_provider()
+        };
+        let client = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[version])
+            .unwrap()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
+        let warnings = Arc::new(Warnings::default());
+        let _default = tracing::subscriber::set_default(Recording(Arc::clone(&warnings)));
+        let (near, far) = tokio::io::duplex(32_768);
+        let (_stop, shutdown) = tokio::sync::watch::channel(false);
+        let (_drain, drain) = tokio::sync::watch::channel(None);
+        let permits = Arc::new(tokio::sync::Semaphore::new(1));
+        let slot = ConnectionSlot {
+            observer: None,
+            drain,
+            _permit: permits.try_acquire_owned().unwrap(),
+        };
+        let service = service_fn(|_request| async {
+            Ok::<_, std::convert::Infallible>(Response::new(Empty::<Bytes>::new()))
+        });
+        let client = tokio::spawn(async move {
+            TlsConnector::from(Arc::new(client))
+                .connect("localhost".try_into().unwrap(), near)
+                .await
+        });
+        connection(
+            far,
+            Arc::clone(&server),
+            service,
+            slot,
+            shutdown,
+            AcceptConfig::default(),
+        )
+        .await;
+        let refused = client.await.unwrap();
+        assert!(refused.is_err(), "{version:?} must be refused");
+        assert_eq!(*warnings.0.lock().unwrap(), expected, "{version:?}");
+    }
 }

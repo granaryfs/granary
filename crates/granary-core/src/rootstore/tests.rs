@@ -439,6 +439,10 @@ fn kind_labels_are_pinned_one_per_variant() {
             RootStoreError::PeerRefused("boom".to_owned()),
             "peer-refused",
         ),
+        (
+            RootStoreError::HandshakeRefused("boom".to_owned()),
+            "handshake-refused",
+        ),
         (RootStoreError::Backend("boom".to_owned()), "backend"),
     ];
     for (error, label) in &all {
@@ -455,10 +459,15 @@ fn kind_labels_are_pinned_one_per_variant() {
 #[test]
 fn a_refused_peer_renders_as_every_call_without_an_answer() {
     let text = || "transport: no".to_owned();
-    assert_eq!(
-        RootStoreError::PeerRefused(text()).to_string(),
-        RootStoreError::Backend(text()).to_string()
-    );
+    for error in [
+        RootStoreError::PeerRefused(text()),
+        RootStoreError::HandshakeRefused(text()),
+    ] {
+        assert_eq!(
+            error.to_string(),
+            RootStoreError::Backend(text()).to_string()
+        );
+    }
 }
 
 #[test]
