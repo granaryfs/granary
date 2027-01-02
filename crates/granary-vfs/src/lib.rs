@@ -60,7 +60,7 @@ pub use snapshot::{
 pub use source::{GrainFetch, GrainUnavailable};
 pub use version::{FolderRef, Version, VersionId};
 
-/// A COMPILE-TIME assertion that the twenty names listed in its own
+/// A COMPILE-TIME assertion that the names listed in its own
 /// `use crate::{…}` — which lives in `root_surface_probe.rs` — resolve.
 /// It catches an item LEAVING the root: removing one turns the matching
 /// line in `resolves_every_curated_item` into `E0432`/`E0603`, a build
@@ -69,12 +69,12 @@ pub use version::{FolderRef, Version, VersionId};
 /// `cargo nextest run -p granary-vfs` at all, which a runtime test here
 /// would.
 ///
-/// **What this probe proves, exactly, and no more: the twenty names in
+/// **What this probe proves, exactly, and no more: the names in
 /// its own `use` list resolve.** That list is maintained BY HAND
 /// alongside the root's `pub use` lines above, and nothing here checks
 /// it against anything external — deleting a line from it silently
 /// narrows what the probe proves; it does not fail. Read it as "these
-/// twenty names, written once in `root_surface_probe.rs` and once at
+/// names, written once in `root_surface_probe.rs` and once at
 /// the root, both resolve", not as a completeness guarantee over the
 /// root's whole surface. Keeping the two lists in step requires
 /// comparing this file with `root_surface_probe.rs`.
@@ -95,7 +95,7 @@ pub use version::{FolderRef, Version, VersionId};
 ///   fails when the root gains an extra `pub use`, a `pub mod`
 ///   promotion, or a direct `pub` item declared straight at crate scope
 ///   — every line in `root_surface_probe.rs` still resolves, the crate
-///   still compiles, and a twenty-first export sits there unnoticed. (A
+///   still compiles, and a new export sits there unnoticed. (A
 ///   `const NAMES: [&str; 20]` array with a
 ///   `const _: () = assert!(NAMES.len() == 20, …)`
 ///   beside it once stood here as an attempt at that direction; it
@@ -106,7 +106,7 @@ pub use version::{FolderRef, Version, VersionId};
 ///
 /// **The addition gap was once answered by a standing gate — a
 /// curated-root census in `scripts/check-vfs-purity.sh` that diffed this
-/// root's actual `pub use` surface against the twenty names, by set, on
+/// root's actual `pub use` surface against the names, by set, on
 /// EVERY run. IT WAS WITHDRAWN**, because it enforced a policy nobody
 /// had actually decided. The invariant that IS decided is
 /// narrower:
@@ -128,7 +128,7 @@ pub use version::{FolderRef, Version, VersionId};
 /// On the pinned rustc 1.97.1 (aarch64-apple-darwin),
 /// `target/doc/granary_vfs.json` reported `format_version` **57** and a
 /// root module of exactly **20** children, all `use` re-exports, named
-/// exactly the twenty in `root_surface_probe.rs`. That count is a
+/// exactly the twenty that `root_surface_probe.rs` had then. That count is a
 /// measurement on that toolchain, not a standing assertion: a legitimate
 /// new named `pub use` moves it, and this doc stays true without an update.
 ///

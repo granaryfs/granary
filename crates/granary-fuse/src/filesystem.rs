@@ -93,7 +93,8 @@ const ENTRY_TTL: Duration = Duration::from_mins(1);
 #[derive(Debug)]
 pub struct GranaryFs<B: MountBackend> {
     /// The version at the start of the mount, for the writable view over it and
-    /// for `statfs`.
+    /// for `statfs`. `readlink` also calls it, but only looks at the entry that
+    /// it gets, which comes from the inode's own version.
     snapshot: Arc<Snapshot>,
     /// The top folder of that version.
     top: FolderRef,
@@ -145,7 +146,8 @@ struct MountInner<B> {
     object_handles: std::collections::BTreeMap<u64, u64>,
     view: view::WritableView,
     directory_cursors: std::collections::BTreeMap<u64, live::DirectoryListing>,
-    /// How far each open directory of a read-only mount has been listed.
+    /// How far each open directory has been listed. A writable mount lists
+    /// through `directory_cursors`.
     folder_listings: std::collections::BTreeMap<u64, FolderListing>,
     read_files: std::collections::BTreeMap<u64, std::sync::Weak<read_pool::ReadFile>>,
 }
@@ -1155,9 +1157,11 @@ impl<B: MountBackend> GranaryFs<B> {
             inner
                 .directory_cursors
                 .insert(handle, live::DirectoryListing::default());
-            inner
-                .folder_listings
-                .insert(handle, FolderListing::default());
+            if self.writability == crate::MountWritability::ReadOnly || self.snapshot_fixture {
+                inner
+                    .folder_listings
+                    .insert(handle, FolderListing::default());
+            }
             Ok(handle)
         })
         .map(FileHandle)

@@ -147,6 +147,10 @@ impl InodeTable {
 
     /// Registers one kernel lookup, allocating a per-path inode on a miss.
     ///
+    /// An inode that exists keeps the `dir` and the `kind` it was made with,
+    /// also when they differ from these. So the same path cannot belong to two
+    /// versions at once.
+    ///
     /// # Errors
     ///
     /// Returns a hard error if the lookup count or monotonic inode space is

@@ -442,6 +442,16 @@ impl<'a> ManifestCursor<'a> {
         }
     }
 
+    /// Gives the remaining entries to `emit`, until it returns `true`.
+    fn give(mut self, mut emit: impl FnMut(DirEntry) -> bool) -> Result<(), ReaderError> {
+        while let Some(entry) = self.next_entry()? {
+            if emit(entry) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// Begins at the first entry whose name follows `after`.
     fn seek_after(
         snapshot: &'a Snapshot,
@@ -872,33 +882,44 @@ impl Snapshot {
     }
 
     /// Streams the entries of a directory in the order of their names,
-    /// beginning after the name `after`, until `emit` returns `true`.
+    /// beginning with the one at `index`, until `emit` returns `true`. Gives
+    /// nothing when the directory has no entry there.
     ///
-    /// [`Snapshot::readdir`] begins at a position and adds `.` and `..`.
+    /// [`Snapshot::readdir`] also counts and adds `.` and `..`.
     ///
     /// # Errors
     ///
     /// Returns [`ReaderError::Inconsistent`] when cursor descent disagrees with
     /// the caller's completed validation.
-    pub fn entries_from(
+    pub fn entries_at(
         &self,
         dir: &GrainId,
-        after: Option<&[u8]>,
-        mut emit: impl FnMut(DirEntry) -> bool,
+        index: u64,
+        emit: impl FnMut(DirEntry) -> bool,
+    ) -> Result<(), ReaderError> {
+        if index >= self.dir_entries(dir)? {
+            return Ok(());
+        }
+        ManifestCursor::seek(self, dir, index)?.give(emit)
+    }
+
+    /// Streams the entries of a directory in the order of their names,
+    /// beginning after the name `after`, until `emit` returns `true`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ReaderError::Inconsistent`] when cursor descent disagrees with
+    /// the caller's completed validation.
+    pub fn entries_after(
+        &self,
+        dir: &GrainId,
+        after: &[u8],
+        emit: impl FnMut(DirEntry) -> bool,
     ) -> Result<(), ReaderError> {
         if self.dir_entries(dir)? == 0 {
             return Ok(());
         }
-        let mut cursor = match after {
-            Some(after) => ManifestCursor::seek_after(self, dir, after)?,
-            None => ManifestCursor::seek(self, dir, 0)?,
-        };
-        while let Some(entry) = cursor.next_entry()? {
-            if emit(entry) {
-                return Ok(());
-            }
-        }
-        Ok(())
+        ManifestCursor::seek_after(self, dir, after)?.give(emit)
     }
 
     /// Streams logical directory entries starting at `from`.

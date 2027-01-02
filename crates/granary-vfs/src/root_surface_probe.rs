@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The crate root's own compile-time surface census: a single
-//! never-called `fn` whose body names each of the twenty items
+//! never-called `fn` whose body names each of the items
 //! `lib.rs` re-exports, so an item LEAVING the root becomes a build
 //! failure rather than a silently narrower public surface.
 //!
@@ -20,9 +20,10 @@
 //! Read that before editing the list below.
 
 use crate::{
-    Attr, AttrPolicy, Entry, GrainFetch, GrainSlice, GrainUnavailable, HandleKind, HandleTable,
-    InodeTable, NodeKind, PathKey, READ_MAX_BYTES, READ_MAX_GRAINS, ReaddirEntry, ReaderError,
-    ReservedEntryKind, ServeLimits, Snapshot, SnapshotError, dir_and_parent,
+    Attr, AttrPolicy, Entry, FolderListing, FolderRef, GrainFetch, GrainSlice, GrainUnavailable,
+    HandleKind, HandleTable, InodeTable, NodeKind, PathKey, READ_MAX_BYTES, READ_MAX_GRAINS,
+    ReaddirEntry, ReaderError, ReservedEntryKind, ServeLimits, Snapshot, SnapshotError, Version,
+    VersionId, dir_and_parent, permission_mode, read_at, subtree_bounds,
 };
 
 #[expect(
@@ -36,6 +37,8 @@ fn resolves_every_curated_item() {
     is_type::<Attr>();
     is_type::<AttrPolicy>();
     is_type::<Entry>();
+    is_type::<FolderListing>();
+    is_type::<FolderRef>();
     is_trait::<dyn GrainFetch>();
     is_type::<GrainSlice>();
     is_type::<GrainUnavailable>();
@@ -52,5 +55,10 @@ fn resolves_every_curated_item() {
     is_type::<ServeLimits>();
     is_type::<Snapshot>();
     is_type::<SnapshotError>();
+    is_trait::<dyn Version>();
+    is_type::<VersionId>();
     let _ = dir_and_parent;
+    let _ = permission_mode;
+    let _ = read_at;
+    let _ = subtree_bounds;
 }

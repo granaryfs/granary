@@ -60,6 +60,20 @@ pub trait Version: core::fmt::Debug + Send + Sync {
     fn lookup(&self, folder: &GrainId, name: &[u8]) -> Result<Entry, ReaderError>;
 
     /// Gives the entries of a folder to `emit` in the order of their names,
+    /// beginning with the one at `index`, until `emit` returns `true`. Gives
+    /// nothing when the folder has no entry there.
+    ///
+    /// # Errors
+    ///
+    /// A [`ReaderError`] when the folder cannot be read.
+    fn entries_at(
+        &self,
+        folder: &GrainId,
+        index: u64,
+        emit: &mut dyn FnMut(DirEntry) -> bool,
+    ) -> Result<(), ReaderError>;
+
+    /// Gives the entries of a folder to `emit` in the order of their names,
     /// beginning after the name `after`, until `emit` returns `true`.
     ///
     /// `after` does not have to be in the folder.
@@ -67,10 +81,10 @@ pub trait Version: core::fmt::Debug + Send + Sync {
     /// # Errors
     ///
     /// A [`ReaderError`] when the folder cannot be read.
-    fn entries_from(
+    fn entries_after(
         &self,
         folder: &GrainId,
-        after: Option<&[u8]>,
+        after: &[u8],
         emit: &mut dyn FnMut(DirEntry) -> bool,
     ) -> Result<(), ReaderError>;
 
@@ -108,13 +122,22 @@ impl Version for Snapshot {
         Self::lookup(self, folder, name)
     }
 
-    fn entries_from(
+    fn entries_at(
         &self,
         folder: &GrainId,
-        after: Option<&[u8]>,
+        index: u64,
         emit: &mut dyn FnMut(DirEntry) -> bool,
     ) -> Result<(), ReaderError> {
-        Self::entries_from(self, folder, after, emit)
+        Self::entries_at(self, folder, index, emit)
+    }
+
+    fn entries_after(
+        &self,
+        folder: &GrainId,
+        after: &[u8],
+        emit: &mut dyn FnMut(DirEntry) -> bool,
+    ) -> Result<(), ReaderError> {
+        Self::entries_after(self, folder, after, emit)
     }
 
     fn read_plan(

@@ -55,6 +55,29 @@ fn build(entries: &[DirEntry]) -> (super::super::Snapshot, GrainId) {
     (snapshot_from_nodes(nodes, root), root)
 }
 
+/// A jump of a listing to any place decodes as few nodes as a resume, and one
+/// after the end decodes none.
+#[test]
+fn a_listing_jumps_without_counting_from_the_start() {
+    let entries = (0..70_000_u32)
+        .map(|n| file(format!("entry-{n:06}").as_bytes()))
+        .collect::<Vec<_>>();
+    let (snap, root) = build(&entries);
+    let top = crate::VersionId::FIRST.folder(root);
+    for (position, given, decodes) in [(35_002, 1, 3), (70_001, 1, 3), (70_002, 0, 0)] {
+        super::super::DECODES.with(|c| c.set(0));
+        let mut seen = 0;
+        crate::FolderListing::default()
+            .list(&snap, (top, top), position, |_entry| {
+                seen += 1;
+                true
+            })
+            .expect("the folder lists");
+        let decoded = super::super::DECODES.with(std::cell::Cell::get);
+        assert_eq!((seen, decoded), (given, decodes), "from {position}");
+    }
+}
+
 /// P1: resuming deep into a large directory decodes O(depth) nodes, not O(i).
 #[test]
 fn resume_cost_is_depth_not_index() {

@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime};
 use fuser::INodeNo;
 use granary_core::hash::GrainId;
 use granary_core::manifest::{
-    DirEntry, EntryKind, FileGrains, GrainRef, Name, TreeStats, build_dir,
+    DirEntry, EntryKind, FileGrains, GrainRef, Name, TreeStats, build_dir, build_grain_list,
 };
 use granary_core::sheaf::Timestamp;
 use granary_vfs::{Attr, AttrPolicy, HandleKind, InodeTable, NodeKind, Snapshot, VersionId};
@@ -20,7 +20,7 @@ use super::concurrency::StalledContent;
 use super::{TestBackend, dir};
 use crate::filesystem::GranaryFs;
 use crate::filesystem::versions::ServedVersion;
-use crate::{DirPlusSink, DirSink, FUSE_SERVE_LIMITS, SinkOutcome};
+use crate::{DirPlusSink, DirSink, FUSE_SERVE_LIMITS, MountBackend, SharedBackend, SinkOutcome};
 
 /// The names in both folders of a version, and what its files say.
 struct Fixture {
@@ -40,9 +40,21 @@ const NEW: Fixture = Fixture {
     secs: 200,
 };
 
+/// Its pieces do not fit into the entry of the file, so a read needs the nodes
+/// of the file's own version.
+const LONG: &str = "c";
+
 impl Fixture {
     fn content(&self, name: &str) -> Vec<u8> {
-        format!("{name}: {}", self.text).into_bytes()
+        let text = format!("{name}: {}", self.text);
+        text.repeat(if name == LONG { 40 } else { 1 }).into_bytes()
+    }
+
+    /// The pieces of a file: one byte each in a long one, or the whole.
+    fn pieces(&self, name: &str) -> Vec<Vec<u8>> {
+        let content = self.content(name);
+        let size = if name == LONG { 1 } else { content.len() };
+        content.chunks(size).map(<[u8]>::to_vec).collect()
     }
 
     fn time(&self) -> SystemTime {
@@ -51,18 +63,32 @@ impl Fixture {
 
     /// A top folder with the files and with `docs`, which has them too.
     fn snapshot(&self) -> Snapshot {
+        let mut nodes = BTreeMap::new();
         let files = self.names.map(|name| {
-            let content = self.content(name);
-            let unpacked_len = u32::try_from(content.len()).expect("fixture length fits");
+            let pieces = self.pieces(name);
+            let grains = pieces
+                .iter()
+                .map(|piece| GrainRef {
+                    id: GrainId::of(piece),
+                    unpacked_len: u32::try_from(piece.len()).expect("fixture length fits"),
+                })
+                .collect::<Vec<_>>();
+            let grains = if name == LONG {
+                let list = build_grain_list(&grains).expect("fixture list builds");
+                nodes.extend(list.nodes);
+                FileGrains::Spill {
+                    grain_count: u32::try_from(grains.len()).expect("fixture count fits"),
+                    root: list.root,
+                }
+            } else {
+                FileGrains::Inline(grains)
+            };
             DirEntry {
                 name: Name::new(name.into()).expect("fixture name is valid"),
                 kind: EntryKind::File {
                     exec: false,
-                    size: u64::from(unpacked_len),
-                    grains: FileGrains::Inline(vec![GrainRef {
-                        id: GrainId::of(&content),
-                        unpacked_len,
-                    }]),
+                    size: u64::try_from(self.content(name).len()).expect("fixture length fits"),
+                    grains,
                 },
             }
         });
@@ -71,8 +97,9 @@ impl Fixture {
         entries.push(dir(b"docs", docs.root));
         entries.sort_by(|one, other| one.name.cmp(&other.name));
         let top = build_dir(&entries).expect("fixture folder builds");
+        nodes.extend(docs.nodes.into_iter().chain(top.nodes));
         Snapshot::new(
-            docs.nodes.into_iter().chain(top.nodes).collect(),
+            nodes,
             top.root,
             Timestamp {
                 secs: i64::try_from(self.secs).expect("fixture time fits"),
@@ -102,8 +129,9 @@ fn backend() -> TestBackend {
     let mut backend = TestBackend::default();
     backend.grains = [OLD, NEW]
         .iter()
-        .flat_map(|version| version.names.map(|name| version.content(name)))
-        .map(|content| (GrainId::of(&content), content))
+        .flat_map(|version| version.names.map(|name| version.pieces(name)))
+        .flatten()
+        .map(|piece| (GrainId::of(&piece), piece))
         .collect::<BTreeMap<_, _>>();
     backend
 }
@@ -111,9 +139,14 @@ fn backend() -> TestBackend {
 /// A mount that began with [`OLD`] and also holds [`NEW`], with the inode of
 /// `docs` in each.
 fn two_versions() -> (GranaryFs<TestBackend>, [INodeNo; 2]) {
+    two_versions_over(backend())
+}
+
+/// [`two_versions`], reading through `backend`.
+fn two_versions_over<B: MountBackend>(backend: B) -> (GranaryFs<B>, [INodeNo; 2]) {
     let fs = GranaryFs::new(
         OLD.snapshot(),
-        backend(),
+        backend,
         1,
         crate::MountWritability::ReadOnly,
     )
@@ -133,7 +166,7 @@ fn two_versions() -> (GranaryFs<TestBackend>, [INodeNo; 2]) {
 }
 
 /// The attributes and the time of `name` in `folder`.
-fn attr(fs: &GranaryFs<TestBackend>, folder: INodeNo, name: &str) -> (Attr, SystemTime) {
+fn attr<B: MountBackend>(fs: &GranaryFs<B>, folder: INodeNo, name: &str) -> (Attr, SystemTime) {
     let bent = fs
         .lookup_entry(folder, name.as_bytes())
         .expect("the name is in the folder");
@@ -222,32 +255,55 @@ fn a_name_is_found_in_the_version_of_its_folder() {
     assert_ne!(old, new, "one inode number for two contents");
 }
 
+/// The inode of each file in `docs`, and what it says.
+fn files<B: MountBackend>(fs: &GranaryFs<B>, docs: [INodeNo; 2]) -> Vec<(INodeNo, Vec<u8>)> {
+    let versions = [(docs[0], OLD), (docs[1], NEW)];
+    let files = versions.iter().flat_map(|(folder, version)| {
+        version.names.map(|name| {
+            (
+                INodeNo(attr(fs, *folder, name).0.ino),
+                version.content(name),
+            )
+        })
+    });
+    files.collect()
+}
+
 #[test]
-fn a_file_is_read_from_the_version_of_its_folder() {
+fn a_file_is_read_from_its_version_under_the_lock() {
+    let (fs, docs) = two_versions();
+    for (ino, content) in files(&fs, docs) {
+        assert_eq!(fs.read_bytes(ino, 0, 4096), Ok(content));
+    }
+}
+
+#[test]
+fn a_file_is_read_from_its_version_after_the_lock() {
+    // This backend hands out its content, so the read releases the lock.
+    let (fs, docs) = two_versions_over(SharedBackend::new(backend()));
+    for (ino, content) in files(&fs, docs) {
+        assert_eq!(fs.read_bytes(ino, 0, 4096), Ok(content));
+    }
+}
+
+#[test]
+fn a_file_is_read_from_its_version_by_the_workers() {
     let (mut fs, docs) = two_versions();
     let content = Box::new(StalledContent(Mutex::new(backend())));
     let _stop = fs
         .start_read_pool(content, Box::new(|| {}))
         .expect("the workers start");
-    let files = [(docs[0], OLD), (docs[1], NEW)].map(|(folder, version)| {
-        let ino = INodeNo(attr(&fs, folder, "a").0.ino);
+    for (ino, content) in files(&fs, docs) {
         let fh = fs
             .open_flags_handle(ino, fuser::OpenFlags(0))
             .expect("the file opens");
-        (ino, fh, version.content("a"))
-    });
-    for (ino, fh, content) in files {
-        assert_eq!(fs.read_bytes(ino, 0, 64), Ok(content.clone()));
         let (reply, answer) = mpsc::channel();
         let pool = fs.read_pool.as_ref().expect("the workers started");
-        fs.dispatch_read(pool, ino, fh, 0, 64, move |result| {
+        fs.dispatch_read(pool, ino, fh, 0, 4096, move |result| {
             let _ = reply.send(result);
         });
-        assert_eq!(
-            answer.recv_timeout(Duration::from_secs(10)),
-            Ok(Ok(content)),
-            "through the workers"
-        );
+        let answer = answer.recv_timeout(Duration::from_secs(10));
+        assert_eq!(answer, Ok(Ok(content)));
     }
 }
 
@@ -296,7 +352,9 @@ fn a_listing_ends_in_the_version_in_which_it_began() {
             reply
         };
         let mut began = list(0, 4);
-        // The top folder now belongs to the later version.
+        // The top folder now belongs to the later version. This makes a new
+        // table, because `InodeTable::lookup` keeps a path that it has in the
+        // version where it found it first. Number 6 of #736 has to solve that.
         fs.with_inner(|inner| {
             let top = inner.versions.get(VersionId(1))?.reader.top_folder();
             inner.inodes = InodeTable::new(VersionId(1).folder(top), 1, 1);

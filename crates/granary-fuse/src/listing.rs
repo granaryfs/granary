@@ -179,8 +179,8 @@ pub(crate) fn folders_to_list(
 /// unconditionally); it remains implemented because the kernel falls back
 /// to it if a READDIRPLUS is ever answered `ENOSYS`.
 ///
-/// `version` is the one that `dir_ino` belongs to, and `listing` is how far
-/// its open handle was listed.
+/// `listing` is how far the open handle was listed. `version` is the one in
+/// which it goes on, or the one of `dir_ino` when it begins.
 ///
 /// # Errors
 ///

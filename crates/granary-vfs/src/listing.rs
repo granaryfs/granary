@@ -10,7 +10,7 @@
 
 use alloc::vec::Vec;
 
-use granary_core::manifest::{EntryKind, Name};
+use granary_core::manifest::{DirEntry, EntryKind, Name};
 
 use crate::{FolderRef, InodeTable, ReaddirEntry, ReaderError, Version};
 
@@ -85,9 +85,14 @@ impl FolderListing {
     /// Gives the entries from `position` on to `emit`, until it returns
     /// `true`. `version` is the one of `folder`.
     ///
+    /// The listing moves to these folders and this place as soon as `emit`
+    /// took an entry, or when the call succeeds. A call that gave out nothing
+    /// and failed leaves the listing as it was.
+    ///
     /// # Errors
     ///
-    /// A [`ReaderError`] when the folder cannot be read.
+    /// A [`ReaderError`] when the folder cannot be read, or when an entry has
+    /// no position after it.
     pub fn list(
         &mut self,
         version: &dyn Version,
@@ -95,83 +100,64 @@ impl FolderListing {
         position: u64,
         mut emit: impl FnMut(ReaddirEntry) -> bool,
     ) -> Result<(), ReaderError> {
-        self.folders = Some((folder, parent));
-        if position < DOT_ENTRIES {
-            // An unreadable folder answers an error and not `.` and `..`, which
-            // the caller could no longer take back.
-            version.entries_from(&folder.folder, None, &mut |_| true)?;
-        }
-        for (place, name, dir) in [(0, b".".as_slice(), folder), (1, b"..".as_slice(), parent)] {
-            if position <= place
-                && emit(ReaddirEntry {
-                    name: name.to_vec(),
-                    kind: EntryKind::Dir { child: dir.folder },
-                    next: place.saturating_add(1),
-                })
-            {
-                return Ok(());
+        let mut at = position;
+        let mut overflowed = false;
+        let mut give = |name: &[u8], kind: EntryKind| {
+            let Some(next) = at.checked_add(1) else {
+                overflowed = true;
+                return true;
+            };
+            let name = name.to_vec();
+            let full = emit(ReaddirEntry { name, kind, next });
+            if !full {
+                at = next;
             }
-        }
-        let skipped = position.saturating_sub(DOT_ENTRIES);
-        let after = match skipped.checked_sub(1) {
-            None => None,
-            Some(last) => match self.name_at(version, folder, last)? {
-                Some(name) => Some(name),
-                // The folder ends before this position.
-                None => return Ok(()),
-            },
+            full
         };
-        self.before = skipped.saturating_sub(1);
-        self.names.clear();
-        self.names.extend(after.clone());
+        // They go out with the first entry, so an unreadable folder gives an
+        // error and not two entries that the caller could not take back.
+        let mut dots = [(0, b".".as_slice(), folder), (1, b"..".as_slice(), parent)]
+            .into_iter()
+            .filter(|(place, _name, _dir)| position <= *place)
+            .map(|(_place, name, dir)| (name, EntryKind::Dir { child: dir.folder }));
 
-        let mut next = skipped.saturating_add(DOT_ENTRIES);
-        let names = &mut self.names;
-        version.entries_from(
-            &folder.folder,
-            after.as_ref().map(Name::as_bytes),
-            &mut |entry| {
-                next = next.saturating_add(1);
-                let full = emit(ReaddirEntry {
-                    name: entry.name.as_bytes().to_vec(),
-                    kind: entry.kind,
-                    next,
-                });
-                names.push(entry.name);
-                full
-            },
-        )
+        let index = position.saturating_sub(DOT_ENTRIES);
+        let last = index.checked_sub(1).and_then(|last| self.name_at(last));
+        let mut began = Self {
+            folders: Some((folder, parent)),
+            before: index.saturating_sub(u64::from(last.is_some())),
+            names: last.iter().cloned().collect(),
+        };
+        let mut full = false;
+        let names = &mut began.names;
+        let mut take = |entry: DirEntry| {
+            full = dots.any(|(name, kind)| give(name, kind))
+                || give(entry.name.as_bytes(), entry.kind);
+            names.push(entry.name);
+            full
+        };
+        let mut walked = match &last {
+            Some(last) => version.entries_after(&folder.folder, last.as_bytes(), &mut take),
+            None => version.entries_at(&folder.folder, index, &mut take),
+        };
+        if walked.is_ok() && !full {
+            // An empty folder has no entry that takes them along.
+            let _full = dots.any(|(name, kind)| give(name, kind));
+        }
+        if overflowed {
+            walked = Err(ReaderError::Inconsistent);
+        }
+        if walked.is_ok() || at > position {
+            *self = began;
+        }
+        walked
     }
 
-    /// The name of the entry with `index`, counted without `.` and `..`, or
-    /// `None` when the folder has fewer entries.
-    ///
-    /// Counts from the start of the folder when the last reply does not hold
-    /// the name, as after a jump to another position.
-    fn name_at(
-        &self,
-        version: &dyn Version,
-        folder: FolderRef,
-        index: u64,
-    ) -> Result<Option<Name>, ReaderError> {
-        let held = index
-            .checked_sub(self.before)
-            .and_then(|held| usize::try_from(held).ok())
-            .and_then(|held| self.names.get(held));
-        if let Some(name) = held {
-            return Ok(Some(name.clone()));
-        }
-        let mut left = index;
-        let mut found = None;
-        version.entries_from(&folder.folder, None, &mut |entry| {
-            if let Some(fewer) = left.checked_sub(1) {
-                left = fewer;
-                return false;
-            }
-            found = Some(entry.name);
-            true
-        })?;
-        Ok(found)
+    /// The name of the entry with `index`, counted without `.` and `..`, when
+    /// the last reply holds it.
+    fn name_at(&self, index: u64) -> Option<Name> {
+        let held = usize::try_from(index.checked_sub(self.before)?).ok()?;
+        self.names.get(held).cloned()
     }
 }
 

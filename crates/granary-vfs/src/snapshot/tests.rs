@@ -176,16 +176,26 @@ fn readdir_resume_sweep_is_exact_across_leaf_boundaries() {
 }
 
 #[test]
-fn entries_from_begins_after_a_name_that_need_not_exist() {
+fn entries_begin_at_a_place_or_after_a_name_that_need_not_exist() {
     let names = (0..600)
         .map(|number| format!("entry-{number:04}").into_bytes())
         .collect::<Vec<_>>();
     let entries = names.iter().map(|name| file(name)).collect::<Vec<_>>();
     let (snapshot, root) = snapshot(&entries);
-    let after = |after: Option<&[u8]>| {
+    let after = |after: &[u8]| {
         let mut got = Vec::new();
         snapshot
-            .entries_from(&root, after, |entry| {
+            .entries_after(&root, after, |entry| {
+                got.push(entry.name.as_bytes().to_vec());
+                false
+            })
+            .expect("the folder lists");
+        got
+    };
+    let at = |index| {
+        let mut got = Vec::new();
+        snapshot
+            .entries_at(&root, index, |entry| {
                 got.push(entry.name.as_bytes().to_vec());
                 false
             })
@@ -193,14 +203,17 @@ fn entries_from_begins_after_a_name_that_need_not_exist() {
         got
     };
 
-    assert_eq!(after(None), names);
-    assert_eq!(after(Some(b"a")), names, "before the first name");
-    assert_eq!(after(Some(b"z")), Vec::<Vec<u8>>::new());
-    for (index, name) in names.iter().enumerate() {
-        let (_given, rest) = names.split_at(index + 1);
-        assert_eq!(after(Some(name)), rest, "after entry {index}");
+    assert_eq!(after(b"a"), names, "before the first name");
+    assert_eq!(after(b"z"), Vec::<Vec<u8>>::new());
+    assert_eq!(at(0), names);
+    assert_eq!(at(u64::MAX), Vec::<Vec<u8>>::new());
+    for (number, name) in names.iter().enumerate() {
+        let (_given, rest) = names.split_at(number + 1);
+        assert_eq!(after(name), rest, "after entry {number}");
         let between = [name.as_slice(), b"!"].concat();
-        assert_eq!(after(Some(&between)), rest, "between {index} and the next");
+        assert_eq!(after(&between), rest, "between {number} and the next");
+        let index = u64::try_from(number + 1).expect("fixture index fits");
+        assert_eq!(at(index), rest, "from entry {index}");
     }
 }
 

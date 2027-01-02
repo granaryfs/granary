@@ -204,26 +204,62 @@ fn dir_and_parent_refuses_a_path_whose_entry_is_not_actually_a_directory() {
     );
 }
 
+/// Where a walk over a folder begins.
+#[derive(Debug, PartialEq, Eq)]
+enum Walk {
+    At(u64),
+    After(&'static str),
+}
+
 /// A version with one folder, which records where each walk begins.
 #[derive(Debug)]
 struct OneFolder {
     folder: GrainId,
-    entries: Vec<DirEntry>,
-    walks: Mutex<Vec<Option<Vec<u8>>>>,
+    names: Vec<&'static str>,
+    walks: Mutex<Vec<Walk>>,
+    /// Fails a walk after this many entries.
+    breaks_after: usize,
+    /// Has an entry at every place.
+    endless: bool,
 }
 
 impl OneFolder {
-    fn new(names: &[&str]) -> Self {
+    fn new(names: &[&'static str]) -> Self {
         Self {
             folder: GrainId::of(b"folder"),
-            entries: names.iter().map(|name| file(name.as_bytes())).collect(),
+            names: names.to_vec(),
             walks: Mutex::default(),
+            breaks_after: usize::MAX,
+            endless: false,
         }
     }
 
     /// Where the walks since the last call began.
-    fn walks(&self) -> Vec<Option<Vec<u8>>> {
+    fn walks(&self) -> Vec<Walk> {
         std::mem::take(&mut self.walks.lock().expect("no walk panics"))
+    }
+
+    fn walk(
+        &self,
+        folder: &GrainId,
+        walk: Walk,
+        skipped: usize,
+        emit: &mut dyn FnMut(DirEntry) -> bool,
+    ) -> Result<(), ReaderError> {
+        if *folder != self.folder {
+            return Err(ReaderError::Inconsistent);
+        }
+        self.walks.lock().expect("no walk panics").push(walk);
+        let skipped = if self.endless { 0 } else { skipped };
+        for (given, name) in self.names.iter().skip(skipped).enumerate() {
+            if given == self.breaks_after {
+                return Err(ReaderError::Inconsistent);
+            }
+            if emit(file(name.as_bytes())) {
+                break;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -236,23 +272,25 @@ impl Version for OneFolder {
         unreachable!("a listing finds its entries by walking")
     }
 
-    fn entries_from(
+    fn entries_at(
         &self,
         folder: &GrainId,
-        after: Option<&[u8]>,
+        index: u64,
         emit: &mut dyn FnMut(DirEntry) -> bool,
     ) -> Result<(), ReaderError> {
-        if *folder != self.folder {
-            return Err(ReaderError::Inconsistent);
-        }
-        let mut walks = self.walks.lock().expect("no walk panics");
-        walks.push(after.map(<[u8]>::to_vec));
-        for entry in &self.entries {
-            if after.is_none_or(|after| entry.name.as_bytes() > after) && emit(entry.clone()) {
-                break;
-            }
-        }
-        Ok(())
+        let skipped = usize::try_from(index).expect("a place fits");
+        self.walk(folder, Walk::At(index), skipped, emit)
+    }
+
+    fn entries_after(
+        &self,
+        folder: &GrainId,
+        after: &[u8],
+        emit: &mut dyn FnMut(DirEntry) -> bool,
+    ) -> Result<(), ReaderError> {
+        let found = self.names.iter().position(|name| name.as_bytes() == after);
+        let found = found.expect("a listing goes on after a name of this folder");
+        self.walk(folder, Walk::After(self.names[found]), found + 1, emit)
     }
 
     fn read_plan(
@@ -309,18 +347,17 @@ fn a_listing_goes_on_after_the_last_name_it_gave_out() {
 
     let first = reply(&mut listing, &version, 0, 4);
     assert_eq!(named(&first), [(".", 1), ("..", 2), ("a", 3), ("b", 4)]);
-    // The first walk only makes sure that the folder can be read.
-    assert_eq!(version.walks(), [None, None]);
+    assert_eq!(version.walks(), [Walk::At(0)]);
 
     let second = reply(&mut listing, &version, 4, 2);
     assert_eq!(named(&second), [("c", 5), ("d", 6)]);
-    assert_eq!(version.walks(), [Some(b"b".to_vec())]);
+    assert_eq!(version.walks(), [Walk::After("b")]);
 
     assert_eq!(named(&reply(&mut listing, &version, 6, 9)), [("e", 7)]);
-    assert_eq!(version.walks(), [Some(b"d".to_vec())]);
+    assert_eq!(version.walks(), [Walk::After("d")]);
 
     assert!(reply(&mut listing, &version, 7, 9).is_empty());
-    assert_eq!(version.walks(), [Some(b"e".to_vec())]);
+    assert_eq!(version.walks(), [Walk::After("e")]);
 }
 
 #[test]
@@ -333,13 +370,13 @@ fn a_listing_goes_on_from_any_entry_of_its_last_reply() {
 
     // The host dropped the second entry of the reply, then the whole reply.
     assert_eq!(named(&reply(&mut listing, &version, 5, 1)), [("d", 6)]);
-    assert_eq!(version.walks(), [Some(b"c".to_vec())]);
+    assert_eq!(version.walks(), [Walk::After("c")]);
     assert_eq!(named(&reply(&mut listing, &version, 5, 1)), [("d", 6)]);
-    assert_eq!(version.walks(), [Some(b"c".to_vec())]);
+    assert_eq!(version.walks(), [Walk::After("c")]);
 }
 
 #[test]
-fn a_listing_answers_a_position_that_its_last_reply_did_not_give_out() {
+fn a_listing_jumps_to_a_place_that_its_last_reply_does_not_hold() {
     let version = OneFolder::new(&["a", "b", "c", "d", "e"]);
     for position in [3, 4, 6] {
         let expected = reply(&mut FolderListing::default(), &version, 0, 9)
@@ -348,11 +385,15 @@ fn a_listing_answers_a_position_that_its_last_reply_did_not_give_out() {
             .collect::<Vec<_>>();
         // A handle that listed nothing yet, as after a restart of the host.
         let mut fresh = FolderListing::default();
+        version.walks();
         assert_eq!(reply(&mut fresh, &version, position, 9), expected);
+        assert_eq!(version.walks(), [Walk::At(position - 2)]);
         // A handle that is somewhere else in the folder.
-        let mut elsewhere = FolderListing::default();
-        reply(&mut elsewhere, &version, 5, 1);
-        assert_eq!(reply(&mut elsewhere, &version, position, 9), expected);
+        for elsewhere in [0, 2, 5] {
+            let mut listing = FolderListing::default();
+            reply(&mut listing, &version, elsewhere, 1);
+            assert_eq!(reply(&mut listing, &version, position, 9), expected);
+        }
     }
 }
 
@@ -401,18 +442,89 @@ fn a_listing_stays_in_the_version_of_its_first_entry_until_it_starts_again() {
 }
 
 #[test]
-fn a_folder_that_cannot_be_read_gives_no_entry_at_all() {
-    let version = OneFolder::new(&["a"]);
-    let missing = VersionId::FIRST.folder(GrainId::of(b"missing"));
-    for position in [0, 1, 2, 3] {
-        let mut given = 0;
-        let listed = FolderListing::default().list(&version, (missing, missing), position, |_| {
-            given += 1;
-            false
-        });
-        assert_eq!(listed, Err(ReaderError::Inconsistent), "from {position}");
-        assert_eq!(given, 0, "from {position}");
+fn nothing_is_offered_after_an_entry_that_did_not_fit() {
+    let version = OneFolder::new(&["a", "b"]);
+    let top = VersionId::FIRST.folder(version.folder);
+    for position in 0..4 {
+        let mut offered = 0;
+        FolderListing::default()
+            .list(&version, (top, top), position, |_entry| {
+                offered += 1;
+                true
+            })
+            .expect("the folder lists");
+        assert_eq!(offered, 1, "from {position}");
     }
+}
+
+#[test]
+fn a_rewind_into_another_version_takes_no_name_along() {
+    let old = OneFolder::new(&["a", "b", "c", "d"]);
+    let new = OneFolder::new(&["b2", "c", "x", "y"]);
+    for room in [0, 1, 2] {
+        let mut listing = FolderListing::default();
+        reply(&mut listing, &old, 0, 9);
+        reply(&mut listing, &new, 0, room);
+        new.walks();
+        assert_eq!(
+            named(&reply(&mut listing, &new, 3, 9)),
+            [("c", 4), ("x", 5), ("y", 6)],
+            "after a reply with room for {room}"
+        );
+    }
+}
+
+#[test]
+fn a_folder_that_cannot_be_read_gives_nothing_and_moves_no_listing() {
+    let version = OneFolder::new(&["a", "b", "c"]);
+    let top = VersionId::FIRST.folder(version.folder);
+    let missing = VersionId(1).folder(GrainId::of(b"missing"));
+    let mut began = FolderListing::default();
+    reply(&mut began, &version, 0, 4);
+    for (mut listing, folders) in [(FolderListing::default(), None), (began, Some((top, top)))] {
+        for position in [0, 1, 2, 3, 4] {
+            let mut given = 0;
+            let listed = listing.list(&version, (missing, missing), position, |_entry| {
+                given += 1;
+                false
+            });
+            assert_eq!(listed, Err(ReaderError::Inconsistent), "from {position}");
+            assert_eq!(given, 0, "from {position}");
+            assert_eq!(listing.folders(1), folders, "from {position}");
+        }
+    }
+}
+
+#[test]
+fn a_listing_that_breaks_off_goes_on_after_what_it_gave_out() {
+    let mut version = OneFolder::new(&["a", "b", "c"]);
+    version.breaks_after = 2;
+    let top = VersionId::FIRST.folder(version.folder);
+    let mut listing = FolderListing::default();
+    let mut given = Vec::new();
+    let listed = listing.list(&version, (top, top), 0, |entry| {
+        given.push(entry.next);
+        false
+    });
+    assert_eq!(listed, Err(ReaderError::Inconsistent));
+    assert_eq!(given, [1, 2, 3, 4]);
+    version.walks();
+    assert_eq!(named(&reply(&mut listing, &version, 4, 9)), [("c", 5)]);
+    assert_eq!(version.walks(), [Walk::After("b")]);
+}
+
+#[test]
+fn an_entry_without_a_position_after_it_is_refused() {
+    let mut version = OneFolder::new(&["a", "b"]);
+    version.endless = true;
+    let top = VersionId::FIRST.folder(version.folder);
+    let mut given = Vec::new();
+    let listed = FolderListing::default().list(&version, (top, top), u64::MAX - 1, |entry| {
+        given.push(entry.next);
+        false
+    });
+    assert_eq!(listed, Err(ReaderError::Inconsistent));
+    assert_eq!(given, [u64::MAX]);
 }
 
 #[test]
