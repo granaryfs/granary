@@ -444,6 +444,13 @@ async fn final_clean_write_failure_is_a_fence() {
     fx.reached("REACHED HostMarkerWrite 2").await;
     fx.release();
     process.exit(EXIT_FENCED, EXIT_BOUND).await;
+    assert!(
+        process
+            .output()
+            .contains("the publication authority fenced by write_marker: a sync failed"),
+        "{}",
+        process.output()
+    );
     assert!(matches!(fx.marker(), RunMarker::Running(_)));
 }
 

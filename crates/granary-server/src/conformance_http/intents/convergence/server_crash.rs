@@ -1218,7 +1218,7 @@ impl AuthorityCommandContext<'_> {
             ChildCommand::Maintain => self.maintain(name).await,
             ChildCommand::FailSync => {
                 self.rec.clear();
-                self.rec.fail_next_sync();
+                self.rec.fail_next("file-sync");
                 self.done(name, "fail-sync", 1, "file-sync");
             }
             ChildCommand::Held {

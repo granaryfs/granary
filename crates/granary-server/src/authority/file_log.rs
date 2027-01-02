@@ -213,7 +213,7 @@ impl<O: FileOps> std::fmt::Debug for FileLogOn<O> {
 }
 
 /// `err`, narrowed to the seam's error.
-fn io_error(err: &io::Error) -> LogIoError {
+pub(super) fn io_error(err: &io::Error) -> LogIoError {
     LogIoError::Io(match err.kind() {
         io::ErrorKind::PermissionDenied => IoErrorKind::PermissionDenied,
         io::ErrorKind::StorageFull => IoErrorKind::StorageFull,

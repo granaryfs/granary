@@ -44,14 +44,20 @@ impl Recording {
         let mut fail = self.fail.lock().unwrap_or_else(PoisonError::into_inner);
         if fail.as_ref() == Some(&name) {
             *fail = None;
-            Err(io::Error::other("injected sync failure"))
+            // A failed write reports a full file system. Every other call
+            // fails with an error of no particular kind.
+            Err(if name == "write" {
+                io::ErrorKind::StorageFull.into()
+            } else {
+                io::Error::other("injected failure")
+            })
         } else {
             Ok(())
         }
     }
-    #[cfg(all(feature = "overlay-fault-tests", feature = "crash-points"))]
-    pub(crate) fn fail_next_sync(&self) {
-        *self.fail.lock().unwrap() = Some("file-sync");
+    /// Fail the next call recorded as `name`.
+    pub(crate) fn fail_next(&self, name: &'static str) {
+        *self.fail.lock().unwrap() = Some(name);
     }
     #[cfg(all(feature = "overlay-fault-tests", feature = "crash-points"))]
     pub(crate) fn sync_failure_fired(&self) -> bool {

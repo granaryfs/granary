@@ -841,7 +841,8 @@ async fn host_child() -> Result<(), &'static str> {
     let admission = configured.admission;
     granary_server::install_host_test_plan().unwrap();
     let reader = EnrollmentReader::open(&config.enrollment_dir, false).unwrap();
-    let log = FileLog::new(&config.state_dir, false).unwrap();
+    let state_dir = config.state_dir.clone();
+    let log = FileLog::new(&state_dir, false).unwrap();
     log.require_separate_enrollment(&reader).unwrap();
     let keys = TrustedKeys::new([seed_public()]).unwrap();
     let engine_store = GranaryStore::new(store.clone());
@@ -1007,6 +1008,7 @@ async fn host_child() -> Result<(), &'static str> {
         },
         trigger,
         HOST_DRAIN,
+        granary_server::unfence_step(&state_dir, false),
     )
     .await;
     if exit.code != 0 {
