@@ -814,8 +814,8 @@ pub fn cacheindex_decode_probe(data: &[u8]) {
 /// refuse at the `WrongVolume` check every time. Skipping the second run
 /// when the two volumes already agree avoids paying for the same
 /// classification twice on every corpus seed (they are all built for the
-/// fixed volume). Each run is made once for v1 and once for alpha
-/// candidate roots.
+/// fixed volume). Each run is made once for version 1 logs, with v1 roots,
+/// and once for version 2 logs, with alpha roots.
 ///
 /// For every [`crate::authlog::Classified::Log`] verdict, re-encoding
 /// the envelope and every record+mark must reproduce EXACTLY
@@ -836,12 +836,12 @@ pub fn authlog_classify_probe(data: &[u8]) -> Vec<crate::root::RootFormat> {
     // candidate root names it and reaches the body decoder's cross-field
     // checks rather than failing its volume check.
     let fixed = VolumeName::new("vol-a".to_owned()).unwrap_or_else(|e| panic!("{e}"));
-    let named = authlog::envelope_volume(data).filter(|named| *named != fixed);
     let mut reached = Vec::new();
     for format in [RootFormat::V1, RootFormat::Alpha] {
+        let named = authlog::envelope_volume(data, format).filter(|named| *named != fixed);
         let mut read = check_authlog_classify(data, &fixed, format);
-        if let Some(named) = &named {
-            read |= check_authlog_classify(data, named, format);
+        if let Some(named) = named {
+            read |= check_authlog_classify(data, &named, format);
         }
 
         // The record-body decoder, driven directly: the first byte is the
@@ -895,7 +895,7 @@ fn check_authlog_classify(
     );
     let mut re = authlog::encode_envelope(&envelope).as_bytes().to_vec();
     for record in &records {
-        let append = authlog::encode_append_with_format(&envelope, record, format)
+        let append = authlog::encode_append(&envelope, record)
             .unwrap_or_else(|e| panic!("a classified record must re-encode: {e}"));
         re.extend_from_slice(append.record());
         re.extend_from_slice(append.mark());
@@ -1689,9 +1689,8 @@ fn decisionlog_conf_record(
 /// that holds, and a body laid out as a stale-base refusal: the
 /// submission identity (tenant `11`, principal `2222`, operation `33`,
 /// `candidate_id`), a reason byte `0x01`, and a present head (seq 5, the
-/// id of `b"head"`). v1 never writes this tag, so a log holding the pair
+/// id of `b"head"`). No version writes this tag, so a log holding the pair
 /// is committed history no correct writer produces, and it must refuse.
-///
 ///
 /// # Panics
 /// Never for the fixed fields it encodes.

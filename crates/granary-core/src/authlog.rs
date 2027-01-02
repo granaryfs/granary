@@ -1,14 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-//! Authority log format v1: the
+//! The authority log format, in versions 1 and 2: the
 //! authority's durable order of decisions, attestations and outcomes
 //! for one volume's one epoch. Pure encode/decode/classify logic — no
 //! I/O, no clock, no tokio. The server adapter implements
 //! [`crate::decisionlog::DecisionLog`] and handles file I/O,
 //! syncing and truncation.
 //!
-//! V1 uses fixed-width big-endian integers without varints or sentinels.
+//! Both versions use fixed-width big-endian integers without varints or sentinels.
 //! Decoding is strict, and the encoder refuses every value the decoder
 //! would refuse. For unambiguous recovery,
 //! every submitter-chosen byte string is stored as lowercase hex text,
@@ -23,9 +23,14 @@
 //! tail                       bytes after the last complete pair, if any
 //! ```
 //!
-//! A log does not name the format of the roots it carries. The public
-//! functions hold them to [`crate::root::ACTIVE_ROOT_FORMAT`]. Inside the
-//! crate, `_with_format` counterparts take the format from the caller.
+//! The envelope and every record carry the log's version, which follows from
+//! the format of the roots in the log: version 1 holds v1 roots and version 2
+//! alpha roots. The layout and the fields are the same in both. The limits
+//! follow the largest root of the version: [`RECORD_V1_MAX`] or
+//! `RECORD_ALPHA_MAX` bounds a record, and an unreadable tail that recovery
+//! may discard. The public functions write and read the version of
+//! [`crate::root::ACTIVE_ROOT_FORMAT`] and refuse the other. Inside the crate,
+//! `_with_format` counterparts take the format from the caller.
 //!
 //! [`classify`] is the recovery classifier: `bytes in, verdict out`,
 //! never a panic, linear in the input.
@@ -57,7 +62,6 @@ pub use classify::{Classified, LogError, LogErrorReason, classify};
 /// test kit only: it builds a pair under the reserved tag, which
 /// [`encode_append`] never writes.
 pub(crate) use codec::build_mark;
-pub(crate) use codec::encode_append_with_format;
 pub use codec::{Append, EncodeRecordError, EncodedEnvelope, encode_append, encode_envelope};
 /// The body codec, exposed to the crate's fuzz probe only: random bytes
 /// almost never carry two valid checks and a valid root, so the probe
@@ -72,10 +76,19 @@ pub use submission::{
 };
 
 use crate::hash::GRAIN_ID_BINARY_LEN;
-use crate::root::VolumeName;
+use crate::root::{ACTIVE_ROOT_FORMAT, RootFormat, VolumeName};
 
-/// The format version every object this module writes carries.
-pub const VERSION: u16 = 1;
+/// The version of the active log format. Every envelope from
+/// [`Envelope::new`] carries it, and so does every record written with one.
+pub const VERSION: u16 = version_for(ACTIVE_ROOT_FORMAT);
+
+/// The version of a log that carries roots in `format`.
+const fn version_for(format: RootFormat) -> u16 {
+    match format {
+        RootFormat::V1 => 1,
+        RootFormat::Alpha => 2,
+    }
+}
 
 /// The envelope's outer-frame magic.
 pub const ENVELOPE_MAGIC: [u8; 8] = *b"GRNALOG\0";
@@ -91,7 +104,7 @@ pub(crate) const ENVELOPE_LENGTH_MIN: u16 = 44;
 pub(crate) const ENVELOPE_LENGTH_MAX: u16 = 4096;
 /// 16-byte epoch field length.
 pub const EPOCH_LEN: usize = 16;
-/// A v1 envelope's widest legal length: `44 + 1 + 63 + 16`.
+/// An envelope's widest legal length in both versions: `44 + 1 + 63 + 16`.
 pub const ENVELOPE_V1_MAX: usize = ENVELOPE_OUTER_LEN + 1 + 63 + EPOCH_LEN;
 
 /// A record's fixed (non-body) length: tag(1) + version(2) + epoch(16)
@@ -173,8 +186,8 @@ pub const RECORD_V1_MAX: usize = max_decision_record_len(crate::root::ROOT_V1_MA
 
 const _: () = assert!(RECORD_V1_MAX == 4642);
 
-/// The largest record legal under the v1 grammar with alpha roots, the
-/// counterpart of [`RECORD_V1_MAX`]. It is a decision carrying the largest
+/// The largest record legal in a version 2 log, the counterpart of
+/// [`RECORD_V1_MAX`] for alpha roots. It is a decision carrying the largest
 /// hybrid root, and it also bounds the 18,750-byte maximum with a standard
 /// root, because a log does not name its suite.
 pub(crate) const RECORD_ALPHA_MAX: usize =
@@ -208,33 +221,45 @@ impl Epoch {
 }
 
 /// The envelope identifies the version, volume and epoch.
-/// Every v1 value carries [`VERSION`] — there is no other
-/// version to construct, so the field is not stored redundantly.
+/// It keeps the format of the log's roots, and the version follows from that,
+/// so the two cannot disagree. Other crates can only build and read
+/// envelopes of the active format.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Envelope {
     volume: VolumeName,
     epoch: Epoch,
+    format: RootFormat,
 }
 
-/// The volume a whole, valid v1 envelope at the front of `bytes`
-/// names, if it has one — independent of any particular volume a
+/// The volume a whole, valid envelope for roots in `format` at the front of
+/// `bytes` names, if it has one — independent of any particular volume a
 /// caller might classify against. `testkit::authlog_classify_probe`
 /// uses this to also run [`classify`] against the input's own declared
 /// volume, not only a fixed one, so a fuzzer's mutation of the volume
 /// name field is exercised on the path where it actually matches.
 /// `pub(crate)`: the crate's own fuzz probe is its only consumer.
 #[must_use]
-pub(crate) fn envelope_volume(bytes: &[u8]) -> Option<VolumeName> {
-    match codec::try_whole_envelope(bytes) {
+pub(crate) fn envelope_volume(bytes: &[u8], format: RootFormat) -> Option<VolumeName> {
+    match codec::try_whole_envelope(bytes, format) {
         Some(codec::WholeEnvelope::Ok { envelope, .. }) => Some(envelope.volume().clone()),
         _ => None,
     }
 }
 
 impl Envelope {
+    /// The envelope of a log in the active format.
     #[must_use]
     pub const fn new(volume: VolumeName, epoch: Epoch) -> Self {
-        Self { volume, epoch }
+        Self::with_format(volume, epoch, ACTIVE_ROOT_FORMAT)
+    }
+
+    /// The envelope of a log that carries roots in `format`.
+    const fn with_format(volume: VolumeName, epoch: Epoch, format: RootFormat) -> Self {
+        Self {
+            volume,
+            epoch,
+            format,
+        }
     }
 
     #[must_use]
@@ -247,8 +272,14 @@ impl Envelope {
         self.epoch
     }
 
+    /// The format of the roots this log carries.
+    const fn format(&self) -> RootFormat {
+        self.format
+    }
+
+    /// The version that the envelope and every record of its log carry.
     #[must_use]
     pub const fn version(&self) -> u16 {
-        VERSION
+        version_for(self.format)
     }
 }

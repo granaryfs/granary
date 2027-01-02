@@ -46,15 +46,16 @@ impl std::error::Error for LogError {}
 ///
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogErrorReason {
-    /// A whole envelope named a version other than [`super::VERSION`].
+    /// A whole envelope named a version other than the one that the reader
+    /// was asked for, which is [`super::VERSION`] for [`classify`].
     UnknownVersion { version: u16 },
-    /// A whole, version-1 envelope's body did not decode strictly.
+    /// The body of a whole envelope of this version did not decode strictly.
     EnvelopeMalformed,
-    /// A whole, valid v1 envelope named a different volume.
+    /// A whole, valid envelope named a different volume.
     WrongVolume,
     /// Bytes at or after `offset` are committed history a correct
-    /// writer could not have left damaged: the file is longer than a
-    /// v1 envelope can ever be and starts with no whole envelope
+    /// writer could not have left damaged: the file is longer than an
+    /// envelope can ever be and starts with no whole envelope
     /// (offset 0); or, at the tail's start, a valid mark exists in what
     /// would otherwise be a discarded tail, the tail leads with a
     /// check-valid record of this epoch that is not the legal next
@@ -81,7 +82,7 @@ impl std::fmt::Display for LogErrorReason {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Classified {
     /// The file holds no whole envelope and no valid mark, and is no
-    /// longer than a v1 envelope can ever be — what an interrupted
+    /// longer than an envelope can ever be — what an interrupted
     /// initialise can leave. Does not prove nothing was ever committed.
     NoEnvelope,
     /// A valid envelope for the asked-for volume, its committed records
@@ -114,13 +115,8 @@ struct PairAccepted {
 /// a body that fails to decode strictly, an
 /// absent/torn mark, or a mark that does not name this exact record —
 /// and `pos` becomes the tail's start.
-fn try_pair(
-    bytes: &[u8],
-    pos: usize,
-    envelope: &Envelope,
-    format: RootFormat,
-) -> Option<PairAccepted> {
-    let decoded = tail_leads_with_same_epoch_record(bytes, pos, envelope, format)?;
+fn try_pair(bytes: &[u8], pos: usize, envelope: &Envelope) -> Option<PairAccepted> {
+    let decoded = tail_leads_with_same_epoch_record(bytes, pos, envelope)?;
     let mark_start = pos.checked_add(decoded.consumed)?;
     let mark_end = mark_start.checked_add(MARK_LEN)?;
     let mark_bytes = bytes.get(mark_start..mark_end)?;
@@ -153,10 +149,9 @@ fn tail_leads_with_same_epoch_record(
     bytes: &[u8],
     pos: usize,
     envelope: &Envelope,
-    format: RootFormat,
 ) -> Option<DecodedRecord> {
     let rest = bytes.get(pos..)?;
-    let decoded = decode_record(rest, envelope.volume(), format)?;
+    let decoded = decode_record(rest, envelope.volume(), envelope.format())?;
     if decoded.version != envelope.version() || decoded.epoch != envelope.epoch() {
         return None;
     }
@@ -175,18 +170,16 @@ fn tail_leads_with_same_epoch_record(
 ///   must be the LEGAL NEXT record under the grammar, and the tail must be no
 ///   longer than that record's own length plus [`MARK_LEN`]. Either
 ///   failing refuses; there is no fallback to the bound below.
-/// - Otherwise the tail must be no longer than the largest record legal
-///   under the v1 grammar with roots in `format`: [`RECORD_V1_MAX`] or
-///   [`RECORD_ALPHA_MAX`].
+/// - Otherwise the tail must be no longer than the largest record legal in
+///   a log of this version: [`RECORD_V1_MAX`] or [`RECORD_ALPHA_MAX`].
 fn check_tail_bound(
     bytes: &[u8],
     pos: usize,
     envelope: &Envelope,
     state: &Grammar,
-    format: RootFormat,
 ) -> Result<(), LogError> {
     let tail_len = bytes.len().saturating_sub(pos);
-    let bound = match tail_leads_with_same_epoch_record(bytes, pos, envelope, format) {
+    let bound = match tail_leads_with_same_epoch_record(bytes, pos, envelope) {
         Some(decoded) => {
             if state.check(&decoded.record).is_err() {
                 return Err(LogError {
@@ -196,7 +189,7 @@ fn check_tail_bound(
             }
             decoded.consumed.checked_add(MARK_LEN)
         }
-        None => Some(match format {
+        None => Some(match envelope.format() {
             RootFormat::V1 => RECORD_V1_MAX,
             RootFormat::Alpha => RECORD_ALPHA_MAX,
         }),
@@ -211,8 +204,12 @@ fn check_tail_bound(
     }
 }
 
-fn parse_envelope(bytes: &[u8], want: &VolumeName) -> Result<Option<(Envelope, usize)>, LogError> {
-    match try_whole_envelope(bytes) {
+fn parse_envelope(
+    bytes: &[u8],
+    want: &VolumeName,
+    format: RootFormat,
+) -> Result<Option<(Envelope, usize)>, LogError> {
+    match try_whole_envelope(bytes, format) {
         Some(WholeEnvelope::Ok { envelope, len }) => {
             if envelope.volume() != want {
                 return Err(LogError {
@@ -254,7 +251,7 @@ pub fn classify(bytes: &[u8], volume: &VolumeName) -> Result<Classified, LogErro
     classify_with_format(bytes, volume, ACTIVE_ROOT_FORMAT)
 }
 
-/// Classifies a log like [`classify`], with candidate roots in `format`.
+/// Classifies a log like [`classify`], in the version for roots in `format`.
 ///
 /// # Errors
 /// As [`classify`].
@@ -263,14 +260,14 @@ pub(crate) fn classify_with_format(
     volume: &VolumeName,
     format: RootFormat,
 ) -> Result<Classified, LogError> {
-    let Some((envelope, env_len)) = parse_envelope(bytes, volume)? else {
+    let Some((envelope, env_len)) = parse_envelope(bytes, volume, format)? else {
         return Ok(Classified::NoEnvelope);
     };
 
     let mut pos = env_len;
     let mut records = Vec::new();
     let mut state = Grammar::new();
-    while let Some(pair) = try_pair(bytes, pos, &envelope, format) {
+    while let Some(pair) = try_pair(bytes, pos, &envelope) {
         state
             .apply(&pair.record)
             .map_err(|rule| grammar_err(pos, rule))?;
@@ -288,7 +285,7 @@ pub(crate) fn classify_with_format(
             reason: LogErrorReason::DamagedCommittedHistory,
         });
     }
-    check_tail_bound(bytes, pos, &envelope, &state, format)?;
+    check_tail_bound(bytes, pos, &envelope, &state)?;
 
     let committed_len = pos;
     // `bytes.len() >= pos` always: `pos` only ever advances by bytes

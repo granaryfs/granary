@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-//! The v1 record registry defines the four record bodies,
-//! the reserved tag that v1 rejects, and the record that attaches
+//! The record registry of both versions defines the four record bodies,
+//! the reserved tag that every reader rejects, and the record that attaches
 //! a sequence position to each body.
 //!
 //! Every variant's extra fields (beyond [`SubmissionIdentity`]) are
@@ -27,8 +27,8 @@ pub(crate) const TAG_ATTESTATION: u8 = 0x02;
 pub(crate) const TAG_LANDED: u8 = 0x03;
 /// `0x04` — a lost outcome.
 pub(crate) const TAG_LOST: u8 = 0x04;
-/// `0x05` — reserved, never written by v1. Tags are never reused, so
-/// no v1 body takes it, and a log holding it is committed history no
+/// `0x05` — reserved, never written. Tags are never reused, so
+/// no body takes it, and a log holding it is committed history no
 /// correct writer produces: the decoder refuses it.
 ///
 pub(crate) const TAG_RESERVED_05: u8 = 0x05;
