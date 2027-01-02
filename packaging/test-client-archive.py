@@ -646,7 +646,7 @@ sys.exit(script["main"](sys.argv[3:]))
     def test_an_allowed_caller_may_not_go_around_its_library(self):
         result = self.check(program=GRAN.replace("object_store::fetch(", "aws_lc_rs::rsa::sign("))
         self.assert_refused(result, self.new_use("gran::store::load", RSA_SIGN),
-                            f"gran::store:: no longer reaches {RSA_SIGN}, so remove this entry from ALLOWED, "
+                            "nothing matches the allowed caller gran::store::, so remove it from ALLOWED, "
                             "or correct it if a name changed")
 
     def test_ecdsa_is_allowed_only_through_the_tls_crates(self):
@@ -677,7 +677,7 @@ mod pin {
         result = self.check(library=library, allowed=allowed, program=GRAN.replace(
             "object_store::fetch(std::hint::black_box(key))", "(object_store::put(key) ^ aws_lc_rs::rsa::sign_with::<2>(key))"))
         self.assert_refused(result, self.new_use("gran::store::load", RSA_SIGN_WITH),
-                            f"gran::store:: no longer reaches {RSA_SIGN_WITH}, so remove this entry from ALLOWED, "
+                            "nothing matches the allowed caller gran::store::, so remove it from ALLOWED, "
                             "or correct it if a name changed")
 
     def test_a_second_link_without_references_is_refused(self):
@@ -789,11 +789,16 @@ core::arch::global_asm!(".set \\"$x.1\\", {fetch}", fetch = sym fetch);
     def test_an_entry_without_a_use_is_refused(self):
         listed = ("gran::card::check", VERIFY)
         result = self.check(known=(listed, ("gran::pin::check", VERIFY)),
-                            allowed=(("gran::store::", "object_store", (RSA_SIGN, VERIFY)),))
+                            allowed=(("gran::store::", "object_store", (RSA_SIGN,)), ("gran::config::open", "", (VERIFY,))))
         self.assert_refused(result, f"gran::pin::check no longer reaches {VERIFY}, so remove this entry of #1 from KNOWN, "
                             "or correct it if a name changed",
-                            f"gran::store:: no longer reaches {VERIFY}, so remove this entry from ALLOWED, "
+                            "nothing matches the allowed caller gran::config::open, so remove it from ALLOWED, "
                             "or correct it if a name changed")
+
+    def test_an_allowed_caller_need_not_reach_every_function_of_its_entry(self):
+        # The compiler can inline one of them on one machine and not on another.
+        result = self.check(allowed=(("gran::store::", "object_store", (RSA_SIGN, RSA_SIGN_WITH)),))
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
 
     def test_a_second_link_with_other_code_or_data_is_refused(self):
         changed = 'option_env!("CHANGED").is_some()'

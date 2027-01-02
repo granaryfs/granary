@@ -79,7 +79,9 @@ SEED = "<aws_lc_rs::ed25519::Seed as aws_lc_rs::encoding::AsBigEndian>::as_be_by
 ANY_KEY = "aws_lc_rs::signature::parse_public_key"
 PROVIDER = "rustls::crypto::aws_lc_rs::default_provider"
 # An allowed caller is a function, or a module that ends in ::, then the crate
-# that all its paths must go through and the signature functions that it reaches.
+# that all its paths must go through and the signature functions that it may
+# reach. One of them can be inlined on one machine and not on another, so only an
+# entry that reaches none of them is unused.
 # The first use is object_store. It offers an RSA signer behind a trait object,
 # so each program that makes an object_store client names the signer. Only its
 # Google Cloud client signs with it, and this build leaves that client out. The
@@ -352,19 +354,19 @@ class References:
 
 def find_problems(program, uses, allowed, known):
     """Return a line for each use without an entry and for each entry without a use."""
-    unused, known = {(row[0], name) for row in allowed for name in row[2]}, dict(known)
+    unused, known = list(allowed), dict(known)
     problems = []
     for (caller, function), through in sorted(uses.items()):
         rows = [row for row in allowed
                 if (caller.lstrip("<").startswith(row[0]) if row[0].endswith("::") else caller == row[0])
                 and (not row[1] or row[1] in through) and function in row[2]]
-        unused -= {(row[0], function) for row in rows}
+        unused = [row for row in unused if row not in rows]
         if not rows and known.pop((caller, function), None) is None:
             problems.append(f"{program}: {caller} reaches {function}, which GranaryFS code must not use")
     problems += [f"{program}: {caller} no longer reaches {function}, so remove this entry of {issue} from KNOWN, "
                  "or correct it if a name changed" for (caller, function), issue in known.items()]
-    problems += [f"{program}: {caller} no longer reaches {function}, so remove this entry from ALLOWED, "
-                 "or correct it if a name changed" for caller, function in sorted(unused)]
+    problems += [f"{program}: nothing matches the allowed caller {row[0]}, so remove it from ALLOWED, "
+                 "or correct it if a name changed" for row in unused]
     return problems
 
 
