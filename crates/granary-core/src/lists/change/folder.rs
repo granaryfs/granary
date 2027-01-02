@@ -13,7 +13,7 @@ use crate::manifest::Name;
 
 use super::{FolderChange, ListChangeError, copy_name};
 use crate::lists::build::folder::{emit_folder, entry_width, folder_limits};
-use crate::lists::build::{Level, PartLimits, UpperFormat};
+use crate::lists::build::{Level, ListBuildError, PartLimits, UpperFormat};
 use crate::lists::cut::{NaturalEnds, folder_raw_end};
 use crate::lists::fetch::child_root;
 use crate::lists::folder::{
@@ -29,7 +29,7 @@ mod tests;
 
 type Result<T, E> = std::result::Result<T, ListChangeError<E>>;
 type Fetch<'a, B, E> = dyn FnMut(GrainId, usize) -> std::result::Result<Option<B>, E> + 'a;
-type Sink<'a, E> = dyn FnMut(GrainId, &[u8]) -> std::result::Result<(), E> + 'a;
+type Sink<'a, E> = dyn FnMut(GrainId, &[u8]) -> Result<(), E> + 'a;
 type Pull<'a, 'p, B, E> = dyn FnMut(&mut Io<'a, '_, B, E>) -> Result<Output<'a>, E> + 'p;
 
 // The inclusive first part and exclusive stop describe only whole old parts.
@@ -302,7 +302,11 @@ impl<'a, R: Row> Stage<'a, R> {
                     (io.sink)(id, bytes)
                 }
             },
-        )?;
+        )
+        .map_err(|error| match error {
+            ListBuildError::Input(error) | ListBuildError::Sink(error) => error,
+            ListBuildError::Value(error) => ListChangeError::Value(error),
+        })?;
         #[cfg(test)]
         self.measure(false);
         Ok(Output::Part(child))
@@ -643,7 +647,7 @@ pub(super) fn recut<B: AsRef<[u8]>, E>(
     base: &ValidatedFolderList,
     edits: impl Iterator<Item = Result<FolderChange, E>>,
     mut fetch: impl FnMut(GrainId, usize) -> std::result::Result<Option<B>, E>,
-    mut sink: impl FnMut(GrainId, &[u8]) -> std::result::Result<(), E>,
+    mut sink: impl FnMut(GrainId, &[u8]) -> Result<(), E>,
 ) -> Result<FolderContent, E> {
     let mut edits = edits.peekable();
     let key = match edits.peek() {

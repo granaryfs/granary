@@ -1,17 +1,19 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io;
 use std::num::NonZeroU64;
 use std::ops::Range;
 
+use granary_core::encoding::DecodeError;
 use granary_core::hash::{GrainIdHasher, HashAlgorithm};
 use granary_core::lists::build::{build_file, build_folder};
+use granary_core::lists::change::{FolderChange, ListChangeError};
 use granary_core::lists::file::{FileRow, hash_piece};
 use granary_core::lists::folder::{FolderEntry, FolderEntryKind, FolderPart};
 use granary_core::lists::read::ListReadError;
-use granary_core::lists::validate::validate_tree;
+use granary_core::lists::validate::{validate_folder, validate_folder_change, validate_tree};
 use granary_core::manifest::SymlinkTarget;
 use granary_core::sheaf::Timestamp;
 
@@ -94,14 +96,14 @@ struct Part {
 #[derive(Debug, Default)]
 struct Reads {
     attempted: BTreeMap<u8, usize>,
-    distinct: BTreeSet<GrainId>,
+    resident_by_id: BTreeMap<GrainId, usize>,
     failed: usize,
     rows: usize,
     bytes: usize,
 }
 
 impl Reads {
-    /// Asserts attempted reads by height, verified IDs, decoded rows and bytes.
+    /// Asserts attempted reads by height and resident part, row and byte counts.
     #[track_caller]
     fn assert_work(&self, attempts: [usize; 3], distinct: usize, rows: usize, bytes: usize) {
         let actual = [0, 1, 2].map(|height| self.attempted.get(&height).copied().unwrap_or(0));
@@ -109,7 +111,7 @@ impl Reads {
             (
                 actual,
                 self.attempted.len(),
-                self.distinct.len(),
+                self.resident_by_id.len(),
                 self.rows,
                 self.bytes
             ),
@@ -269,7 +271,7 @@ impl Fixture {
             *reads.attempted.entry(part.height).or_default() += 1;
             let bytes = self.fetch(id, cap);
             if let Ok(Some(bytes)) = bytes {
-                reads.distinct.insert(id);
+                *reads.resident_by_id.entry(id).or_default() += 1;
                 reads.rows += part.rows;
                 reads.bytes += bytes.len();
             } else {
@@ -622,21 +624,52 @@ fn replacement_with_folder_checks_only_new_occurrence_and_shared_root_checks_eac
             &excessive[limit].name,
         ));
         let reads = fixture.compare(Some(old), candidate, expected.as_ref());
-        let (examined, bytes, accepted_rows, accepted_bytes) = if profile == FolderProfile::WORKING
-        {
-            (46_185, 1_626_542, 30_790, [1_084_406, 4_337_312, 8_674_520])
-        } else {
-            (49_257, 1_734_062, 32_838, [1_156_086, 4_624_032, 9_247_960])
+        let [
+            FolderContent::List(old_root),
+            FolderContent::List(new_root),
+            FolderContent::List(child_root),
+        ] = [old, candidate, child]
+        else {
+            unreachable!("fixture roots must be nonempty");
         };
-        reads.assert_work([101, 3, 0], 36, examined, bytes);
-        for ((copies, attempts), bytes) in [(1, [68, 2, 0]), (4, [266, 8, 0]), (8, [530, 16, 0])]
+        let mut child_ids = fixture.leaf_ids(child);
+        child_ids.push(child_root.id);
+        let (child_rows, child_bytes) = child_ids
+            .iter()
+            .map(|id| &fixture.parts[id])
+            .fold((0, 0), |(rows, bytes), part| {
+                (rows + part.rows, bytes + part.bytes.len())
+            });
+        reads.assert_work(
+            [68, 2, 0],
+            36,
+            2 * child_rows + 3,
+            2 * child_bytes
+                + fixture.parts[&old_root.id].bytes.len()
+                + fixture.parts[&new_root.id].bytes.len(),
+        );
+        let accepted_bytes = if profile == FolderProfile::WORKING {
+            [542_203, 2_168_656, 4_337_260]
+        } else {
+            [578_043, 2_312_016, 4_623_980]
+        };
+        for ((copies, attempts), bytes) in [(1, [34, 1, 0]), (4, [133, 4, 0]), (8, [265, 8, 0])]
             .into_iter()
             .zip(accepted_bytes)
         {
             let shared =
                 fixture.build((0..copies).map(|i| folder(format!("path-{i}").as_bytes(), child)));
+            let FolderContent::List(shared_root) = shared else {
+                unreachable!("fixture roots must be nonempty");
+            };
             let reads = fixture.compare(Some(shared), shared, None);
-            reads.assert_work(attempts, 35, copies * accepted_rows, bytes);
+            reads.assert_work(attempts, 35, copies * (child_rows + 1), bytes);
+            let expected = child_ids
+                .iter()
+                .map(|&id| (id, copies))
+                .chain([(shared_root.id, 1)])
+                .collect();
+            assert_eq!(reads.resident_by_id, expected);
         }
     }
 }
@@ -684,6 +717,7 @@ fn inherited_excess_refuses_changed_equal_or_smaller_stretches_and_accepts_repai
     }
 }
 
+/// Checks admission after cuts move and checks both mixed edit orders through replay.
 #[test]
 fn moved_cut_and_distant_removal_check_stretches_without_inserted_rows() {
     for (profile, limit) in PROFILES {
@@ -712,11 +746,12 @@ fn moved_cut_and_distant_removal_check_stretches_without_inserted_rows() {
             fixture.parts[&surviving_ids[2]].rows,
         );
         surviving_ids.remove(2);
-        entries.remove(removal);
+        let removed = entries.remove(removal).name;
         let candidate = fixture.build(entries.iter().cloned());
         let removal_reuses_parts = fixture.leaf_ids(candidate) == surviving_ids;
         fixture.compare(Some(old), candidate, None);
-        entries.insert(1, entry(name(1, 16, |n| !raw(profile, 0, n)), 1));
+        let added = entry(name(1, 16, |n| !raw(profile, 0, n)), 1);
+        entries.insert(1, added.clone());
         let candidate = fixture.build(entries.iter().cloned());
         let mixed_edit_reuses_parts = fixture.leaf_ids(candidate)[1..] == surviving_ids[1..];
         assert_eq!(
@@ -724,16 +759,33 @@ fn moved_cut_and_distant_removal_check_stretches_without_inserted_rows() {
             ((profile.row_limit(), 1), true, true),
             "the single removed row follows a full part and leaves the joined stretch's surviving IDs in order",
         );
-        fixture.compare(
-            Some(old),
+        let expected = refusal(&[], 0, &entries[26].name, &entries.last().unwrap().name);
+        let fetch = |id, cap| fixture.fetch(id, cap);
+        let base = validate_folder(old, profile, RecordOperation::Decide, fetch).unwrap();
+        let removal = FolderChange::Remove(removed);
+        let insertion = FolderChange::Put(added);
+        validate_folder_change(
+            &base,
             candidate,
-            Some(&refusal(
-                &[],
-                0,
-                &entries[26].name,
-                &entries.last().unwrap().name,
-            )),
+            [Ok(insertion.clone()), Ok(removal.clone())],
+            fetch,
+            fetch,
+        )
+        .unwrap();
+        let reversed =
+            validate_folder_change(&base, candidate, [Ok(removal), Ok(insertion)], fetch, fetch);
+        assert!(
+            matches!(
+                reversed,
+                Err(ListChangeError::Value(ListEncodeError::Folder(
+                    DecodeError::Invalid {
+                        what: "folder row name order"
+                    }
+                )))
+            ),
+            "{reversed:?}"
         );
+        fixture.compare(Some(old), candidate, Some(&expected));
     }
 }
 
@@ -1188,7 +1240,7 @@ fn required_part_evidence_fails_closed() {
                     reads.failed += 1;
                     return Ok(None);
                 }
-                reads.distinct.insert(id);
+                *reads.resident_by_id.entry(id).or_default() += 1;
                 reads.rows += part.rows;
                 reads.bytes += part.bytes.len();
                 fixture.fetch(id, cap)
@@ -1227,6 +1279,24 @@ fn required_part_evidence_fails_closed() {
             ListValidationError::Read(ListReadError::Fetch { id, .. })
         )) if id == root.id),
             "{error:?}"
+        );
+    }
+}
+
+/// Checks every part of two distinct inherited children exactly once per path.
+#[test]
+fn unchanged_folder_uses_one_resident_scan_per_occurrence() {
+    for (profile, limit) in PROFILES {
+        let mut fixture = Fixture::new(profile, limit);
+        let left = fixture.build(rows(profile, limit + 1, &[], 1));
+        let right = fixture.build(rows(profile, limit + 1, &[], 2));
+        let root = fixture.build([folder(b"a", left), folder(b"b", right)]);
+        let expected: BTreeMap<_, _> = fixture.parts.keys().map(|&id| (id, 1)).collect();
+        let reads = fixture.compare(Some(root), root, None);
+        assert_eq!(
+            (reads.resident_by_id, reads.failed),
+            (expected, 0),
+            "read each part of the root and both inherited children exactly once"
         );
     }
 }

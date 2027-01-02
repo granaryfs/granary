@@ -14,7 +14,7 @@ use crate::lists::read::{FolderPartAt, entries_from};
 use crate::lists::validate::{
     ListValidationError,
     folder_tests::{build, fetch, natural_rows},
-    validate_folder,
+    validate_folder, validate_folder_change,
 };
 use crate::rng::{Rng, SeededRng};
 
@@ -981,4 +981,126 @@ fn folder_change_preserves_opaque_fields_and_refuses_protected_edits() {
             Err(ListChangeError::Read(ListReadError::MissingPart { .. }))
         ));
     }
+}
+
+/// Replays an edit through a matching cut and leaves inherited interior reads to the full walk.
+#[test]
+fn folder_change_matches_full_rebuild_at_first_matching_cut() {
+    let profile = FolderProfile::WORKING;
+    let rows: Vec<_> = natural_rows(131, 1).collect();
+    let (old, base_parts) = build(profile, rows.iter().cloned());
+    let base = validate_folder(old, profile, Read, fetch(profile, &base_parts)).unwrap();
+    let base_leaf = |name| {
+        FolderPartAt::seek(&base, 0, Some(name), &mut fetch(profile, &base_parts))
+            .unwrap()
+            .unwrap()
+            .0
+            .root()
+            .id
+    };
+    let interior = base_leaf(&rows[100].name);
+    let mut replacement = rows[25].clone();
+    replacement.policy = std::num::NonZeroU64::new(43);
+    let (candidate, parts) = build(
+        profile,
+        [replacement.clone()]
+            .into_iter()
+            .chain(rows[26..].iter().cloned()),
+    );
+    let edits = || {
+        rows[..25]
+            .iter()
+            .map(|row| Ok(FolderChange::Remove(row.name.clone())))
+            .chain([Ok(FolderChange::Put(replacement.clone()))])
+    };
+    let base_source = |id, cap| {
+        if id == interior {
+            return Ok(None);
+        }
+        fetch(profile, &base_parts)(id, cap)
+    };
+    let source = |id, cap| {
+        if id == interior {
+            return Ok(None);
+        }
+        fetch(profile, &parts)(id, cap)
+    };
+    let checked = validate_folder_change(&base, candidate, edits(), base_source, source)
+        .expect("a checked interior across a matching cut should not be reread");
+    let FolderContent::List(root) = candidate else {
+        panic!("expected an upper root");
+    };
+    assert_eq!(checked.root(), Some(root));
+    assert!(root.height > 0);
+    assert!(matches!(validate_folder(candidate, profile, Read, source),
+        Err(ListValidationError::Read(ListReadError::MissingPart { id })) if id == interior));
+
+    let border = base_leaf(&rows[0].name);
+    assert!(matches!(
+        validate_folder_change(&base, candidate, edits(), |id, cap| {
+            if id == border {
+                Ok(None)
+            } else {
+                fetch(profile, &base_parts)(id, cap)
+            }
+        }, fetch(profile, &parts)),
+        Err(ListChangeError::Read(ListReadError::MissingPart { id })) if id == border
+    ));
+
+    let leaf = FolderPartAt::seek(
+        &checked,
+        0,
+        Some(&replacement.name),
+        &mut fetch(profile, &parts),
+    )
+    .unwrap()
+    .unwrap()
+    .0
+    .root()
+    .id;
+    assert_ne!(leaf, root.id);
+    assert!(!base_parts.contains_key(&leaf));
+    for omitted in [root.id, leaf] {
+        let missing = validate_folder_change(&base, candidate, edits(), base_source, |id, cap| {
+            if id == omitted {
+                Ok(None)
+            } else {
+                fetch(profile, &parts)(id, cap)
+            }
+        });
+        assert!(matches!(
+            missing,
+            Err(ListChangeError::Read(ListReadError::MissingPart { id })) if id == omitted
+        ));
+        let wrong = validate_folder_change(&base, candidate, edits(), base_source, |id, cap| {
+            fetch(profile, &parts)(if id == omitted { interior } else { id }, cap)
+        });
+        assert!(
+            matches!(
+                wrong,
+                Err(ListChangeError::Read(ListReadError::HashMismatch { expected, actual }))
+                    if expected == omitted && actual == interior
+            ),
+            "expected a hash mismatch for {omitted}, got {wrong:?}"
+        );
+    }
+}
+
+/// Rejects an unrelated but canonical result for a declared edit.
+#[test]
+fn folder_change_refuses_a_canonical_root_for_different_edits() {
+    let profile = FolderProfile::WORKING;
+    let [first, second] = [0, 1].map(|i| entry(name(i, 17, |_| true), 0));
+    let (old, base_parts) = build(profile, [first.clone(), second.clone()]);
+    let base = validate_folder(old, profile, Read, fetch(profile, &base_parts)).unwrap();
+    let (candidate, mut parts) = build(profile, [first.clone()]);
+    parts.extend(build(profile, [second]).1);
+    let result = validate_folder_change(
+        &base,
+        candidate,
+        [Ok(FolderChange::Remove(first.name))],
+        fetch(profile, &base_parts),
+        fetch(profile, &parts),
+    );
+    assert!(matches!(result, Err(ListChangeError::FolderChangeMismatch)));
 }

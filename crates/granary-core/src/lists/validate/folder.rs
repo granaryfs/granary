@@ -35,6 +35,15 @@ pub struct ValidatedFolderList {
 }
 
 impl ValidatedFolderList {
+    /// Binds a proved result to the same profile and operation as this proof.
+    pub(super) fn with_content(&self, content: FolderContent) -> Self {
+        Self {
+            content,
+            profile: self.profile,
+            operation: self.operation,
+        }
+    }
+
     /// Returns the cut profile bound by this proof.
     pub(in crate::lists) fn profile(&self) -> FolderProfile {
         self.profile

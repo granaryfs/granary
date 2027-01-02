@@ -1,9 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-//! Full validation of file lists, folder lists and trees.
+//! Structural validation of file lists, folder lists and trees.
 
 use std::{collections::BTreeMap, fmt};
+
+mod change;
+pub use change::{validate_file_change, validate_folder_change};
 
 mod folder;
 #[cfg(test)]
@@ -81,10 +84,14 @@ impl<E: std::error::Error + Send + Sync + 'static> std::error::Error for ListVal
 }
 
 /// Proof of one file occurrence against its parts and authoritative piece lengths.
+///
+/// The proof keeps a summary per distinct part it checked for use by
+/// [`validate_file_change`]. Its `Debug` output includes those summaries.
 #[derive(Debug)]
 pub struct ValidatedFileList {
     content: FileContent,
     totals: FileTotals,
+    parts: BTreeMap<GrainId, FileSummary>,
 }
 
 impl ValidatedFileList {
@@ -114,7 +121,8 @@ impl ValidatedFileList {
 /// Use a stable source view for the duration of validation.
 ///
 /// The walk retains one decoded part per height and summaries whose memory
-/// grows with the distinct parts of this file list. Piece payload verification
+/// grows with the distinct parts of this file list. The proof retains those
+/// summaries for use by [`validate_file_change`]. Piece payload verification
 /// on later consumption is the caller's responsibility.
 ///
 /// # Errors
@@ -122,6 +130,16 @@ impl ValidatedFileList {
 /// parts, inconsistent piece lengths, unmerged runs and noncanonical cuts.
 pub fn validate_file<E: std::error::Error + Send + Sync + 'static, B: AsRef<[u8]>>(
     content: FileContent,
+    fetch: impl FnMut(GrainId, usize) -> Result<Option<B>, E>,
+    piece_length: impl FnMut(GrainId) -> Result<u64, E>,
+) -> Result<ValidatedFileList, ListValidationError<E>> {
+    validate_file_with_parts(content, None, fetch, piece_length)
+}
+
+/// Checks a file using any supplied summaries and returns evidence for the parts visited.
+fn validate_file_with_parts<E: std::error::Error + Send + Sync + 'static, B: AsRef<[u8]>>(
+    content: FileContent,
+    inherited: Option<&BTreeMap<GrainId, FileSummary>>,
     fetch: impl FnMut(GrainId, usize) -> Result<Option<B>, E>,
     piece_length: impl FnMut(GrainId) -> Result<u64, E>,
 ) -> Result<ValidatedFileList, ListValidationError<E>> {
@@ -134,6 +152,7 @@ pub fn validate_file<E: std::error::Error + Send + Sync + 'static, B: AsRef<[u8]
         previous: None,
         quiet: [Some(0); MAX_HEIGHT as usize + 1],
         parts: BTreeMap::new(),
+        inherited,
     };
     match content {
         FileContent::Empty => {}
@@ -142,14 +161,18 @@ pub fn validate_file<E: std::error::Error + Send + Sync + 'static, B: AsRef<[u8]
             validator.visit(root, true)?;
         }
     }
-    Ok(ValidatedFileList { content, totals })
+    Ok(ValidatedFileList {
+        content,
+        totals,
+        parts: validator.parts,
+    })
 }
 
 const NO_CUT: u8 = FILE_LOOK_BACK + 1;
 const _: () = assert!(super::file::MAX_ROWS > FILE_LOOK_BACK as usize);
 
 /// Closed ranges for ending at EOF or continuing, and the quiet length after a legal cut.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 struct FileCuts {
     min_quiet: u8,
     max_quiet: u8,
@@ -234,7 +257,7 @@ impl FileCuts {
 }
 
 /// Verified identity and leaf boundaries, with a transition through the part at each used height.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 struct FileSummary {
     reference: FileRoot,
     first: FileRow,
@@ -243,15 +266,16 @@ struct FileSummary {
 }
 
 /// Carries the leaf boundary, rolling cut histories and checked parts for one file.
-struct FileValidator<F, L> {
+struct FileValidator<'a, F, L> {
     fetch: F,
     piece_length: L,
     previous: Option<FileRow>,
     quiet: [Option<u8>; MAX_HEIGHT as usize + 1],
     parts: BTreeMap<GrainId, FileSummary>,
+    inherited: Option<&'a BTreeMap<GrainId, FileSummary>>,
 }
 
-impl<F, L, E, B> FileValidator<F, L>
+impl<F, L, E, B> FileValidator<'_, F, L>
 where
     F: FnMut(GrainId, usize) -> Result<Option<B>, E>,
     L: FnMut(GrainId) -> Result<u64, E>,
@@ -271,13 +295,21 @@ where
         Ok(())
     }
 
-    /// Checks an occurrence and remembers its summary after a successful first visit.
+    /// Checks an occurrence and remembers its summary, reapplying any inherited cuts and borders.
     fn visit(
         &mut self,
         reference: FileRoot,
         is_root: bool,
     ) -> Result<FileSummary, ListValidationError<E>> {
-        if let Some(summary) = self.parts.get(&reference.id).copied() {
+        // A prior child proof permits a unary upper part. Check the root's
+        // own row count from its bytes.
+        if !is_root
+            && let Some(summary) = self
+                .parts
+                .get(&reference.id)
+                .or_else(|| self.inherited.and_then(|parts| parts.get(&reference.id)))
+                .copied()
+        {
             if reference.height != summary.reference.height {
                 return Err(ListValidationError::Read(ListReadError::HeightMismatch {
                     id: reference.id,
@@ -295,6 +327,7 @@ where
                 cuts.apply(height, quiet)?;
             }
             self.validate_leaf_boundary(summary.first, summary.last)?;
+            self.parts.entry(reference.id).or_insert(summary);
             return Ok(summary);
         }
         let part =
