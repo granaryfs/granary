@@ -16,8 +16,10 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 import unittest
-from contextlib import contextmanager, redirect_stderr, redirect_stdout, suppress
+from collections import Counter
+from contextlib import closing, contextmanager, redirect_stderr, redirect_stdout, suppress
 from itertools import groupby
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -955,38 +957,25 @@ class ServerLoadTest(unittest.TestCase):
 
     def test_budget_scrape_rejects_missing_duplicate_and_invalid_samples(self):
         """Accept only one in-range decimal value per series."""
-        with TemporaryDirectory() as directory:
-            work = Path(directory)
-            pem = work / "fixture.pem"
-            pem.touch()
-            conn = MagicMock()
-            scrape = conn.getresponse.return_value.__enter__.return_value
-            scrape.status = 200
-            scrape.headers.get.return_value = None
-            upload = b"granary_server_counted_upload_bytes "
-            answer = b"granary_server_counted_answer_bytes "
-            with (patch.dict(BENCH["LAB"], local_port=lambda: 20000),
-                  patch.object(GLOBALS["ssl"], "create_default_context"),
-                  patch.object(GLOBALS["http"].client, "HTTPSConnection", return_value=conn)):
-                _, read = BENCH["body_budget_reader"](work, {}, pem, pem)
-                valid = upload + b"65536\n" + answer + b"8192\n"
-                scrape.headers.get_all.return_value = [str(len(valid))]
-                scrape.read.return_value = valid
-                self.assertEqual(read(), {"counted_upload_bytes": 65_536, "counted_answer_bytes": 8_192})
-                for invalid in (b"", upload + b"65536\n" + upload + b"-1\n",
-                                upload + b"18446744073709551616\n"):
-                    with self.subTest(invalid=invalid), self.assertRaisesRegex(RuntimeError, "counted_upload_bytes"):
-                        scrape.read.return_value = invalid + answer + b"8192\n"
-                        scrape.headers.get_all.return_value = [str(len(scrape.read.return_value))]
-                        read()
-                body = upload + b"65536\n" + answer + b"78479383\n"
-                raw = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body) + body[:-5]
-                http = GLOBALS["http"].client
-                response = http.HTTPResponse(Mock(makefile=Mock(return_value=io.BytesIO(raw))))
-                response.begin()
-                conn.getresponse.return_value = response
-                with self.assertRaisesRegex(RuntimeError, "incomplete"):
+        upload = b"granary_server_counted_upload_bytes "
+        answer = b"granary_server_counted_answer_bytes "
+        with scrape_fixture() as (work, pem, conn, respond):
+            _, read = BENCH["server_metrics_reader"](work, {}, pem, pem)
+            respond(upload + b"65536\n" + answer + b"8192\n")
+            self.assertEqual(read(), {"counted_upload_bytes": 65_536, "counted_answer_bytes": 8_192})
+            for invalid in (b"", upload + b"65536\n" + upload + b"-1\n",
+                            upload + b"18446744073709551616\n"):
+                with self.subTest(invalid=invalid), self.assertRaisesRegex(RuntimeError, "counted_upload_bytes"):
+                    respond(invalid + answer + b"8192\n")
                     read()
+            body = upload + b"65536\n" + answer + b"78479383\n"
+            raw = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body) + body[:-5]
+            http = GLOBALS["http"].client
+            response = http.HTTPResponse(Mock(makefile=Mock(return_value=io.BytesIO(raw))))
+            response.begin()
+            conn.getresponse.return_value = response
+            with self.assertRaisesRegex(RuntimeError, "incomplete"):
+                read()
 
     def test_large_answer_requires_body_evidence_and_full_framing(self):
         """Exercise the answer result path with literal receipts, including short reads."""
@@ -1751,7 +1740,7 @@ else:
                                  measured_store=lambda stack, work, env: (
                                      env, (Mock(pid=8, **{"poll.return_value": None}), 9)),
                                  PROC_STAT_FIELDS=store_stat,
-                                 body_budget_reader=lambda work, env, *args: (env, budgets),
+                                 server_metrics_reader=lambda work, env, *args: (env, budgets),
                                  RESET_PEAK_MEMORY=lambda _: None,
                                  slow_wire_bytes=wire, monotonic=clock,
                                  sleep=lambda seconds: None)):
@@ -1844,6 +1833,444 @@ else:
                         f"content-length: {size}\r\n\r\n".encode())
                     row = BENCH["curl_receipt"]((child, headers, log), 8 << 20)
                     self.assertEqual(row["range_ok"], size == 8 << 20)
+
+
+GRAN_STAND_IN = f"#!{sys.executable} -I\n" + r"""
+import json, os, pathlib, sys, time
+
+def option(name):
+    return sys.argv[sys.argv.index(name) + 1]
+
+def cached(cache):
+    return sorted((path.relative_to(cache).as_posix(), path.stat().st_ino, path.read_bytes().hex())
+                  for path in cache.rglob("*") if path.is_file())
+
+programs = pathlib.Path(sys.argv[0]).parent
+phase = option("--wire-run-id") if "--wire-run-id" in sys.argv else None
+if phase:
+    # Stay until the test has read the memory of this process twice.
+    deadline = time.monotonic() + 20
+    while not (programs / f"sampled-{os.getpid()}").exists() and time.monotonic() < deadline:
+        time.sleep(0.001)
+if sys.argv[1] == "publish":
+    if option("--publish-mode") != "authority":
+        sys.exit("wrong publish mode")
+    log = pathlib.Path(option("--key-seed")).parent / "state/artifact-releases.log"
+    with log.open("ab") as stream:
+        stream.write(bytes(63) + b"GRNCOMIT" + bytes(89))
+    print(json.dumps({"schema_version": 1, "outcome": "landed",
+                      "completion": {"id": "blake3:" + "1" * 64, "seq": log.stat().st_size // 160}}))
+elif "--client-cert" in sys.argv:
+    sys.exit("unknown flag --client-cert")
+else:
+    cache = pathlib.Path(option("--cache-dir"))
+    if option("--root-key") != f"{cache.parent.name}:key":
+        sys.exit("wrong trust key")
+    first = programs / f"cached-{cache.parent.name}"
+    if phase == "read-fresh-cache":
+        record = cache / "roots/artifact-releases/00000000000000000001"
+        record.parent.mkdir(parents=True)
+        record.write_bytes(bytes(332))
+        (cache / "object").write_bytes(bytes(100))
+        first.write_text(json.dumps(cached(cache)))
+    elif json.loads(first.read_text()) != [list(row) for row in cached(cache)]:
+        sys.exit("the cached files are not those of the first read")
+    print("version 1")
+if phase:
+    received = {"publish": 400, "read-fresh-cache": 750, "read-warm-cache": 332}[phase]
+    pathlib.Path(option("--wire-snapshot")).write_text(json.dumps({"response_bytes": received}))
+"""
+SERVER_STAND_IN = f"#!{sys.executable} -I\n" + r"""
+import os, pathlib, signal, sys, time
+
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+with (pathlib.Path(sys.argv[0]).parent / "starts").open("a") as starts:
+    print(os.getpid(), os.environ["GRANARY_AUTHORITY_STATE_DIR"], file=starts)
+print('"addr":"127.0.0.1:12345"', flush=True)
+time.sleep(60)
+"""
+SUITE_PHASES = ["publish", "read-fresh-cache", "read-warm-cache", "first-open", "second-open"]
+SUITE_REQUESTS = {"publish": {"get_root": 5, "get_meta": 4}, "read-warm-cache": {"get_root": 1},
+                  "read-fresh-cache": {"get_root": 1, "get_meta": 4, "get_bin_range": 2}}
+
+
+@contextmanager
+def scrape_fixture():
+    """Answer a server metrics reader with chosen text in place of an HTTPS connection."""
+    with TemporaryDirectory() as directory:
+        work = Path(directory)
+        pem = work / "fixture.pem"
+        pem.touch()
+        conn = MagicMock()
+        scrape = conn.getresponse.return_value.__enter__.return_value
+        scrape.status = 200
+        scrape.headers.get.return_value = None
+
+        def respond(data):
+            """Set the body of the next responses, with its exact length."""
+            scrape.headers.get_all.return_value = [str(len(data))]
+            scrape.read.return_value = data
+
+        with (patch.dict(BENCH["LAB"], local_port=lambda: 20000),
+              patch.object(GLOBALS["ssl"], "create_default_context"),
+              patch.object(GLOBALS["http"].client, "HTTPSConnection", return_value=conn)):
+            yield work, pem, conn, respond
+
+
+class SignatureSuiteTest(unittest.TestCase):
+    @contextmanager
+    def suite_fixture(self, *, suites=("one",), gran=GRAN_STAND_IN, requests=SUITE_REQUESTS, sample=None):
+        """Run the case with stand-in programs, a clock that only the fixture moves, and recorded events.
+
+        SAMPLE can replace the memory read of a measured client.
+        """
+        clock = SimpleNamespace(now=0, launched=0)
+        venue = SimpleNamespace(keys=[], events=[], children=[], starts=lambda: [
+            line.split() for line in (programs / "starts").read_text().splitlines()])
+        totals = Counter()
+        scrapes = iter([step for _ in suites for phase in SUITE_PHASES[:3] for step in (None, phase)])
+        reads = Counter()
+
+        def publisher(name):
+            """Record the directory in which the case asks for this suite's key."""
+            def create(work):
+                """Take a long time, and return trust text that names the suite."""
+                clock.now += 1000
+                venue.keys.append((name, work))
+                return f"{name}:key"
+            return create
+
+        def initialise(command, **kwargs):
+            """Leave the log envelope that the server's initialise command writes."""
+            if "initialise" in command:
+                state = command[command.index("--state-dir") + 1]
+                (state / "artifact-releases.log").write_bytes(b"GRNALOG\0\x00\x01\x00\x3e" + bytes(50))
+
+        real_process = BENCH["LAB"]["process"]
+
+        @contextmanager
+        def process(command, log, *args, **kwargs):
+            """Record each child that the script or the lab starts."""
+            with real_process(command, log, *args, **kwargs) as child:
+                clock.launched = clock.now
+                venue.children.append(child)
+                venue.events.append((log.stem, child.pid))
+                yield child
+
+        def reset(pid):
+            """Record which process starts a new peak."""
+            clock.now += 5
+            venue.events.append(("reset", pid))
+
+        def scrape():
+            """Count the requests of the phase that has just ended."""
+            clock.now += 6
+            if (phase := next(scrapes)) is not None:
+                totals[BENCH["RECEIVED_BYTES"]] += 900 if phase == "publish" else 0
+                for name, count in requests[phase].items():
+                    operation, _, result = name.partition(" ")
+                    totals[f'requests_total{{operation="{operation}",result="{result or "ok"}"}}'] += count
+            return {name: totals[name] for name in BENCH["CLIENT_COUNTERS"]}
+
+        def read_memory(child):
+            """Give every phase its own changing counters, and move the clock once per sweep."""
+            stem = next(stem for stem, pid in venue.events if pid == child.pid and stem != "reset")
+            if stem in SUITE_PHASES[:3]:
+                if sample is not None:
+                    return sample(child, reads[child.pid])
+                clock.now = clock.launched + 7
+                reads[child.pid] += 1
+                if reads[child.pid] == 2:
+                    (programs / f"sampled-{child.pid}").touch()
+                peak = 15 if reads[child.pid] == 1 else 20 + SUITE_PHASES.index(stem)
+            elif stem == "prepare":
+                clock.now += 3
+                peak = 300 + 10 * sum(event == ("reset", child.pid) for event in venue.events)
+            else:
+                clock.now = clock.launched + 4
+                peak = 250 + SUITE_PHASES.index(stem)
+            return {"VmHWM": peak, "VmRSS": peak, "smaps_rollup_Pss": peak}
+
+        with TemporaryDirectory() as directory:
+            programs, venue.scratch = Path(directory) / "programs", Path(directory) / "scratch"
+            work = Path(directory) / "work"
+            for folder in (programs, venue.scratch, work):
+                folder.mkdir()
+            WRITE_EXECUTABLE(programs / "gran", gran, 0o755)
+            WRITE_EXECUTABLE(programs / "granary-server", SERVER_STAND_IN, 0o755)
+            with (patch.dict(GLOBALS, GRAN=programs / "gran", SERVER=programs / "granary-server",
+                             SIGNATURE_SUITES={name: publisher(name) for name in suites},
+                             RUN=Mock(), CAPTURE=initialise, sample_process=read_memory,
+                             page_cache_sample=lambda groups: {}, RESET_PEAK_MEMORY=reset,
+                             monotonic=lambda: clock.now, sleep=lambda seconds: time.sleep(0.001),
+                             server_metrics_reader=lambda work, env, *args: (env, scrape)),
+                  patch.dict(BENCH["POSIX"], certificate=Mock()),
+                  patch.dict(BENCH["LAB"], tls_keys=lambda work: (None, None, "pin"), process=process),
+                  patch.dict(BENCH["LAB"]["granary_server"].__wrapped__.__globals__, process=process),
+                  closing(BENCH["signature_suites"](work, 2, dict(os.environ), [])) as venue.runs):
+                yield venue
+
+    def test_every_suite_reports_each_phase_from_its_own_fixture(self):
+        """Keep the suites, the two programs and the cache and log states apart."""
+        with self.suite_fixture(suites=("one", "two")) as venue:
+            rows = list(venue.runs)
+        self.assertEqual([(row["signature_suite"], row["phase"]) for row in rows],
+                         [(suite, phase) for suite in ("one", "two") for phase in SUITE_PHASES])
+        self.assertEqual([name for name, _ in venue.keys], ["one", "two"])
+        self.assertNotEqual(venue.keys[0][1], venue.keys[1][1])
+        for publish, fresh, warm, first, second in (rows[:5], rows[5:]):
+            clients = (publish, fresh, warm)
+            self.assertEqual([(row["body_bytes_received_by_server"], row["body_bytes_received_by_client"])
+                              for row in clients], [(900, 400), (0, 750), (0, 332)])
+            self.assertEqual([row["read_requests"] for row in clients], [
+                {"get_root": 5, "get_meta": 4, "get_bin_range": 0},
+                {"get_root": 1, "get_meta": 4, "get_bin_range": 2},
+                {"get_root": 1, "get_meta": 0, "get_bin_range": 0}])
+            self.assertEqual([(row["client_peak_rss_kib"], row["server_peak_rss_kib"]) for row in clients],
+                             [(20, 310), (21, 320), (22, 330)])
+            self.assertEqual(publish["log_bytes_added"], 160)
+            self.assertEqual([(row["version_record_bytes"], row["client_cache_bytes"]) for row in (fresh, warm)],
+                             [(332, 432)] * 2)
+            self.assertEqual([(row["work_count"], row["publications"], row["log_bytes"])
+                              for row in (first, second)], [(3, 3, 62 + 3 * 160)] * 2)
+
+    def test_times_leave_out_the_fixture_and_the_last_sweep(self):
+        """Time a client from its launch to its exit, and an open to its last live sample."""
+        with self.suite_fixture() as venue:
+            self.assertEqual([row["waiting_ms"] for row in venue.runs], [10_000] * 3 + [4_000] * 2)
+
+    def test_opens_are_two_servers_on_the_log_of_the_measured_server(self):
+        """Tell the three servers apart, and start each client phase with a new peak of the serving one."""
+        with self.suite_fixture() as venue:
+            *clients, first, second = venue.runs
+            starts = venue.starts()
+        serving, *opened = [int(pid) for pid, _ in starts]
+        self.assertEqual(len({serving, *opened}), 3)
+        self.assertEqual({state for _, state in starts}, {str(venue.keys[0][1] / "state")})
+        self.assertEqual([list(row["processes"]) for row in (*clients, first, second)],
+                         [[serving]] * 3 + [[pid] for pid in opened])
+        self.assertEqual([row["server_peak_rss_kib"] for row in (first, second)], [253, 254])
+        for row in (first, second):
+            self.assertNotIn("client_peak_rss_kib", row)
+        self.assertEqual([name for name, _ in venue.events],
+                         ["prepare", "reset", "publish", "reset", "read-fresh-cache",
+                          "reset", "read-warm-cache", "first-open", "second-open"])
+        self.assertEqual([pid for name, pid in venue.events if name == "reset"], [serving] * 3)
+
+    def test_requests_must_match_the_cache_state(self):
+        """Refuse a partial miss as warm, a full cache as fresh, and a read that asks for no record."""
+        for phase, requests in (
+            ("read-warm-cache", {"get_root": 1, "get_meta": 1}),
+            ("read-warm-cache", {"get_root": 1, "get_meta refused": 1}),
+            ("read-warm-cache", {"get_root": 1, "get_bin_range": 1}),
+            ("read-warm-cache", {"get_root": 1, "get_bin_range cancelled": 1}),
+            ("read-warm-cache", {}),
+            ("read-fresh-cache", {"get_meta": 4, "get_bin_range": 2}),
+            ("read-fresh-cache", {"get_root": 1, "get_bin_range": 2}),
+            ("read-fresh-cache", {"get_root": 1, "get_meta": 4}),
+        ):
+            with (self.subTest(phase=phase, requests=requests),
+                  self.suite_fixture(requests=SUITE_REQUESTS | {phase: requests}) as venue):
+                with self.assertRaisesRegex(RuntimeError, f"{phase} made unexpected requests"):
+                    list(venue.runs)
+
+    def test_an_existing_cache_refuses_the_fresh_read(self):
+        """Check the cache folder itself before the first read."""
+        with self.suite_fixture() as venue:
+            self.assertEqual(next(venue.runs)["phase"], "publish")
+            (venue.keys[0][1] / "cache").mkdir()
+            with self.assertRaisesRegex(RuntimeError, "the client cache exists before the first read"):
+                next(venue.runs)
+
+    def test_client_count_must_be_a_number_of_bytes(self):
+        """Refuse an absent wire snapshot, and every count that is not a number of bytes."""
+        with TemporaryDirectory() as directory:
+            snapshot = Path(directory) / "wire.json"
+            with self.assertRaisesRegex(RuntimeError, "did not write its wire snapshot"):
+                BENCH["received_body_bytes"](snapshot)
+            for text in ('{"response_bytes": null}', '{"response_bytes": -1}', "{}"):
+                with self.subTest(text=text):
+                    snapshot.write_text(text)
+                    with self.assertRaisesRegex(RuntimeError, "gave no valid count of the response body bytes"):
+                        BENCH["received_body_bytes"](snapshot)
+            snapshot.write_text('{"response_bytes": 0}')
+            self.assertEqual(BENCH["received_body_bytes"](snapshot), 0)
+
+    def run_failing_case(self, venue):
+        """Drive the case through run_case, and return its error and the phases that it printed."""
+        args = SimpleNamespace(case="signature-suites", size="small", repetitions=1)
+        with (patch.dict(GLOBALS, check_resources=Mock(), available_ram_bytes=Mock(), STATUS=Mock()),
+              patch.dict(BENCH["SIZES"], {"signature-suites": (2, 2)}), patch.dict(os.environ),
+              redirect_stdout(io.StringIO()) as output):
+            with self.assertRaises((OSError, RuntimeError, ValueError, KeyboardInterrupt)) as failed:
+                BENCH["run_case"](args, {}, [], venue.scratch)
+        self.assertEqual(list(venue.scratch.iterdir()), [])
+        self.assertTrue(venue.children)
+        self.assertNotIn(None, [child.poll() for child in venue.children])
+        return str(failed.exception), [json.loads(line)["phase"] for line in output.getvalue().splitlines()]
+
+    def second_read(self, **changed):
+        """Read a client's memory through the kernel's text, with these fields changed in the second read.
+
+        The client then ends normally, as soon as it can.
+        """
+        good = {name: "20 kB" for name in (*BENCH["STATUS_KEYS"], *BENCH["ROLLUP_KEYS"])} | {"State": "R"}
+        reads = Counter()
+
+        def sample(child, _):
+            """Parse the chosen fields with the script's own reader."""
+            reads[child.pid] += 1
+            fields = good
+            if reads[child.pid] > 1:
+                (Path(child.args[0]).parent / f"sampled-{child.pid}").touch()
+                fields = {name: value for name, value in (good | changed).items() if value is not None}
+            with patch.dict(GLOBALS, STATUS=lambda path: fields):
+                return BENCH["sample_process"](child)
+        return sample
+
+    def test_an_ending_client_may_lose_all_its_counters(self):
+        """Keep the last good sample when the kernel has released the memory of an ending client."""
+        def released(child, reads):
+            """Fail as the rollup of an ending process does, after one good sample."""
+            try:
+                return gone(child, reads)
+            except ValueError:
+                raise ProcessLookupError from None
+
+        gone = self.second_read(**dict.fromkeys(BENCH["STATUS_KEYS"]))
+        for sample in (gone, released):
+            with self.subTest(sample=sample.__name__), self.suite_fixture(sample=sample) as venue:
+                rows = list(venue.runs)
+                self.assertEqual([row["phase"] for row in rows], SUITE_PHASES)
+                self.assertEqual([(row["client_peak_rss_kib"], row["client_sample_count"]) for row in rows[:3]],
+                                 [(20, 1)] * 3)
+
+    def test_an_unreadable_cache_folder_stops_the_run(self):
+        """Refuse a cache size that leaves out a folder."""
+        scan, refused = os.scandir, []
+
+        def refuse_once(path="."):
+            """Fail the first listing of the folder of version records, and let the clean-up list it."""
+            if str(path).endswith("cache/roots") and not refused:
+                refused.append(path)
+                raise PermissionError(13, "Permission denied", str(path))
+            return scan(path)
+
+        with self.suite_fixture() as venue, patch.object(os, "scandir", refuse_once):
+            error, phases = self.run_failing_case(venue)
+        self.assertIn("Permission denied", error)
+        self.assertEqual(phases, ["publish"])
+
+    def test_failures_print_no_row_and_leave_nothing_behind(self):
+        """Report each cause, and remove the processes and the folder of the failed run."""
+        def ended(child, reads):
+            """Lose the counters because the client has already ended."""
+            child.kill()
+            raise ProcessLookupError
+
+        refuse = 'print(\'{"reason":"expected root is stale"}\'); sys.exit(7)\n'
+        for name, options, message, printed in (
+            ("refused publication", {"gran": GRAN_STAND_IN.replace('    log = ', f'    if phase: {refuse}    log = ')},
+             "(?s)publish: gran exited with status 7.*expected root is stale", 0),
+            ("pending publication",
+             {"gran": GRAN_STAND_IN.replace('"landed"', '"pending" if phase else "landed"')},
+             "fixture publication did not land", 0),
+            ("refused signature", {"gran": GRAN_STAND_IN.replace('print("version 1")', 'sys.exit("bad signature")')},
+             "(?s)read-fresh-cache: gran exited.*bad signature", 1),
+            ("wrong version", {"gran": GRAN_STAND_IN.replace("version 1", "version 2")},
+             "read-fresh-cache did not return the published version", 1),
+            ("partial miss", {"requests": SUITE_REQUESTS | {"read-warm-cache": {"get_root": 1, "get_meta": 1}}},
+             "read-warm-cache made unexpected requests", 2),
+            ("reversed counter", {"requests": SUITE_REQUESTS | {"read-fresh-cache": {"get_root": -2}}},
+             "get_root.* went down from 5 to 3", 1),
+            ("malformed counter", {"sample": self.second_read(VmHWM="21 MB")},
+             "missing or invalid kernel memory counter VmHWM", 0),
+            ("missing counter", {"sample": self.second_read(VmHWM=None)},
+             "missing or invalid kernel memory counter VmHWM", 0),
+            ("stuck client", {"sample": Mock(side_effect=ProcessLookupError("no memory, but still running"))},
+             "no memory, but still running", 0),
+            ("ended client", {"sample": ended}, "publish: gran exited with status -9", 0),
+        ):
+            with self.subTest(name), self.suite_fixture(**options) as venue:
+                error, phases = self.run_failing_case(venue)
+                self.assertRegex(error, message)
+                self.assertEqual(phases, SUITE_PHASES[:printed])
+
+    def test_a_client_that_ends_before_its_first_sample_gives_no_row(self):
+        """Refuse a successful client whose memory was never read."""
+        def missed(child, reads):
+            """Let the client end successfully before the read."""
+            (Path(child.args[0]).parent / f"sampled-{child.pid}").touch()
+            child.wait(timeout=20)
+            raise ProcessLookupError
+
+        with self.suite_fixture(sample=missed) as venue:
+            error, phases = self.run_failing_case(venue)
+        self.assertEqual(error, "publish: the client exited before its memory was read")
+        self.assertEqual(phases, [])
+
+    def test_an_interrupt_between_rows_stops_the_server_at_once(self):
+        """Close the running suite itself instead of leaving it to the garbage collector."""
+        suite, held = GLOBALS["signature_suite"], []
+
+        def keep(*args):
+            """Hold a reference that the garbage collector would have to wait for."""
+            held.append(suite(*args))
+            return held[-1]
+
+        with (self.suite_fixture() as venue,
+              patch.dict(GLOBALS, signature_suite=keep, write_run=Mock(side_effect=KeyboardInterrupt))):
+            self.run_failing_case(venue)
+
+    def test_five_repetitions_are_the_default_for_suites_only(self):
+        """Keep one repetition for the other cases, and let the option win."""
+        for args, expected in ((["server-start"], 1), (["cache-start"], 1),
+                               (["signature-suites"], 5), (["signature-suites", "--repetitions", "2"], 2)):
+            with (self.subTest(args=args), TemporaryDirectory() as directory,
+                  patch.object(sys, "platform", "linux"), patch.dict(os.environ),
+                  patch.object(os, "access", return_value=True), patch.object(os, "umask"),
+                  patch.object(signal, "signal"), patch.dict(BENCH["LAB"], file_hash=lambda path: "hash"),
+                  patch.dict(GLOBALS, SCRATCH=Path(directory), CAPTURE=Mock(return_value=b"commit"),
+                             STATUS=lambda path: {"MemTotal": "8192 kB"}, memory_cgroups=lambda: (),
+                             check_scratch_permissions=Mock(), run_case=(run := Mock()))):
+                BENCH["main"](args)
+                self.assertEqual(run.call_args.args[0].repetitions, expected)
+
+    def test_labelled_counters_are_read_by_their_full_name(self):
+        """Read every counter of the case, and name the build when one is missing."""
+        names = BENCH["CLIENT_COUNTERS"]
+        data = b"".join(f"granary_server_{name} {value}\n".encode() for value, name in enumerate(names))
+        with scrape_fixture() as (work, pem, _, respond):
+            _, read = BENCH["server_metrics_reader"](work, {}, pem, pem, names, BENCH["BUILD"])
+            respond(data)
+            self.assertEqual(read(), {name: value for value, name in enumerate(names)})
+            respond(data.replace(b'up"}', b'down"}'))
+            with self.assertRaises(RuntimeError) as refused:
+                read()
+        self.assertIn('direction="up"', str(refused.exception))
+        self.assertTrue(str(refused.exception).endswith(f"so run {BENCH['BUILD']}"))
+
+    def test_summary_keeps_the_client_and_the_server_in_their_own_columns(self):
+        """Show a median and range per suite and phase, and a dash where a phase has no client."""
+        publish = {"waiting_ms": 8, "body_bytes_received_by_server": 900, "body_bytes_received_by_client": 400,
+                   "client_peak_rss_kib": 20, "server_peak_rss_kib": 300, "log_bytes_added": 160}
+        opened = {"waiting_ms": 4, "server_peak_rss_kib": 250, "log_bytes": 542}
+        output = io.StringIO()
+        BENCH["write_suite_summary"](output, "small", {
+            "a publish": [publish, publish | {"client_peak_rss_kib": 40}], "a first-open": [opened]})
+        header, first, second = output.getvalue().splitlines()
+        self.assertEqual(
+            [header.index("size"), *(header.index(label) + len(label) for label in (
+                "time ms", "server received (bytes)", "client received (bytes)", "stored bytes",
+                "client peak (KiB)", "server peak (KiB)"))],
+            [first.index("small"), *(first.index(cell) + len(cell) for cell in (
+                "8.00 [8.00, 8.00]", "900.00 [900.00, 900.00]", "400.00 [400.00, 400.00]",
+                "160.00 [160.00, 160.00]", "30.00 [20.00, 40.00]", "300.00 [300.00, 300.00]"))])
+        self.assertEqual(" ".join(first.split()), "a publish small 2 8.00 [8.00, 8.00] 900.00 [900.00, 900.00] "
+                         "400.00 [400.00, 400.00] 160.00 [160.00, 160.00] 30.00 [20.00, 40.00] "
+                         "300.00 [300.00, 300.00]")
+        self.assertEqual(" ".join(second.split()), "a first-open small 1 4.00 [4.00, 4.00] - - "
+                         "542.00 [542.00, 542.00] - 250.00 [250.00, 250.00]")
 
 
 class PublicationTest(unittest.TestCase):
