@@ -507,7 +507,19 @@ pub mod ed25519 {
         #[inline(never)] pub fn verify_sig(&self, key: &[u8]) -> bool { core::hint::black_box(key).len() == 32 }
     }
 }
-pub mod rsa { #[inline(never)] pub fn sign(data: &[u8]) -> u8 { core::hint::black_box(data)[0] ^ 1 } }
+pub mod rsa {
+    #[inline(never)] pub fn sign(data: &[u8]) -> u8 { core::hint::black_box(data)[0] ^ 1 }
+    #[inline(never)] pub fn sign_with<const SIZE: u8>(data: &[u8]) -> u8 { core::hint::black_box(data)[0] ^ SIZE }
+}
+pub mod ptr {
+    pub struct ManagedPointer;
+    impl ManagedPointer {
+        #[inline(never)] pub fn sign(&self, data: &[u8]) -> u8 { core::hint::black_box(data)[0] ^ 3 }
+        #[inline(always)] pub fn verify(&self, data: &[u8]) -> u8 { aws_lc_0_1_0_EVP_DigestVerify(data[0]) }
+    }
+    #[unsafe(no_mangle)] #[inline(never)]
+    pub extern "C" fn aws_lc_0_1_0_EVP_DigestVerify(data: u8) -> u8 { core::hint::black_box(data) ^ 5 }
+}
 pub mod ec {
     #[inline(never)] pub fn sign(data: &[u8]) -> u8 { core::hint::black_box(data)[0] ^ 64 }
 }
@@ -515,6 +527,11 @@ pub mod signature {
     pub struct UnparsedPublicKey<'a>(pub &'a [u8]);
     impl UnparsedPublicKey<'_> {
         #[inline(always)] pub fn verify(&self) -> bool { crate::ed25519::EdDSAParameters.verify_sig(self.0) }
+    }
+    pub struct KeyPair;
+    impl KeyPair {
+        #[inline(always)] pub fn sign(&self, data: &[u8]) -> u8 { crate::ptr::ManagedPointer.sign(data) }
+        #[inline(always)] pub fn verify(&self, data: &[u8]) -> u8 { crate::ptr::ManagedPointer.verify(data) }
     }
 }
 """
@@ -547,10 +564,15 @@ RSA_SIGN = "aws_lc_rs::rsa::sign"
 class SignatureCodeTests(ScratchTest):
     """Check programs made from crates that have the names of the real ones."""
 
-    def check(self, calls="", items="", *, program=GRAN, library=OBJECT_STORE, second="{build}",
+    def check(self, calls="", items="", *, program=GRAN, library=OBJECT_STORE, second="{build}", readelf="",
               allowed=(("gran::store::", "object_store", ""),), known=(("gran::card::check", VERIFY),)):
-        """Link gran from the template with more calls and items, then check it against the lists."""
+        """Link gran from the template with more calls and items, then check it against the lists.
+
+        With readelf, change the output of that tool with an awk program.
+        """
         scratch = self.scratch()
+        if readelf:
+            write(scratch / "bin/readelf", f"#!/bin/sh\n{shutil.which('readelf')} \"$@\" | awk {shlex.quote(readelf)}\n").chmod(0o755)
         gran = scratch / "release/gran"
         gran.parent.mkdir()
         rustc = "rustc --edition 2024 -O -C link-arg=-fuse-ld=bfd -C codegen-units=1 -C symbol-mangling-version=v0 -L ."
@@ -576,7 +598,7 @@ script = run_path(sys.argv[1])
 script["main"].__globals__.update(literal_eval(sys.argv[2]))
 sys.exit(script["main"](sys.argv[3:]))
 """, PACKAGING / "check-signature-code.py", repr(lists), gran, "--", "sh", "-c", second.format(build=build)],
-            cwd=scratch, capture_output=True, text=True, timeout=60)
+            env={**os.environ, "PATH": f"{scratch / 'bin'}:{os.environ['PATH']}"}, cwd=scratch, capture_output=True, text=True, timeout=60)
         # The released program stays as it was, and nothing else stays beside it.
         self.assertEqual(gran.read_bytes(), released)
         self.assertEqual(list(gran.parent.iterdir()), [gran])
@@ -622,25 +644,64 @@ sys.exit(script["main"](sys.argv[3:]))
                             "or correct it if a name changed")
 
     def test_ecdsa_is_allowed_only_through_the_tls_crates(self):
-        self.assertEqual(self.check("black_box(rustls::handshake(key));").stderr, "")
+        result = self.check("black_box(rustls::handshake(key));")
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
         result = self.check("black_box((rustls::handshake(key), pin::sign(key)));", "mod pin { #[inline(never)] "
                             "pub fn sign(key: &[u8]) -> u8 { aws_lc_rs::ec::sign(key) ^ 32 } }")
         self.assert_refused(result, self.new_use("gran::pin::sign", "aws_lc_rs::ec::sign"))
 
-    def test_a_second_link_without_references_from_data_is_refused(self):
-        result = self.check(second="{build} && objcopy --remove-section='.rela.*data*' --remove-section='.rela.*array' "
-                            "release/gran")
+    def test_inlined_use_of_an_existing_key_is_refused(self):
+        # The compiler leaves only the code that all algorithms share, or the C function below it.
+        result = self.check("black_box((pin::sign(key), pin::verify(key)));", """
+mod pin {
+    use aws_lc_rs::signature::KeyPair;
+    #[inline(never)] pub fn sign(key: &[u8]) -> u8 { KeyPair.sign(key) ^ 32 }
+    #[inline(never)] pub fn verify(key: &[u8]) -> u8 { KeyPair.verify(key) ^ 64 }
+}
+""")
+        self.assert_refused(result, self.new_use("gran::pin::sign", "<aws_lc_rs::ptr::ManagedPointer>::sign"),
+                            self.new_use("gran::pin::verify", "aws_lc_0_1_0_EVP_DigestVerify"))
+
+    def test_a_direct_path_counts_beside_one_through_the_library(self):
+        # Both signature functions have the same plain name. The one from the library comes last in the program.
+        library = f"""{OBJECT_STORE}
+#[inline(never)] pub fn put(data: &[u8]) -> u8 {{ aws_lc_rs::rsa::sign_with::<1>(core::hint::black_box(data)) ^ 4 }}
+"""
+        result = self.check(library=library, program=GRAN.replace(
+            "object_store::fetch(std::hint::black_box(key))", "(object_store::put(key) ^ aws_lc_rs::rsa::sign_with::<2>(key))"))
+        self.assertIn(f"gran: {self.new_use('gran::store::load', 'aws_lc_rs::rsa::sign_with')}\n", result.stderr)
+        self.assertEqual(result.returncode, 1)
+
+    def test_a_second_link_without_references_is_refused(self):
+        for part, sections in (("code", "'.rela.text*'"), ("data", "'.rela.*data*' --remove-section='.rela.*array'")):
+            with self.subTest(part=part):
+                result = self.check(second=f"{{build}} && objcopy --remove-section={sections} release/gran")
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stderr, f"Could not check the signature code: gran has no references from {part}, "
+                                 "so link it with a linker that keeps them\n")
+
+    def test_a_reference_that_the_script_cannot_read_is_refused(self):
+        result = self.check(readelf='/verify_sig/ { sub(/ R_/, " X_") } 1')
         self.assertEqual(result.returncode, 2)
-        self.assertEqual(result.stderr, "Could not check the signature code: gran has no references from data, "
-                         "so link it with a linker that keeps them\n")
+        self.assertIn("gran has a reference that this script cannot read", result.stderr)
+
+    def test_an_arm64_symbol_with_a_tag_keeps_its_name(self):
+        line = "    12: 0000000000001000    64 FUNC    GLOBAL DEFAULT {}  14 EVP_DigestSign"
+        for tag in ("", "[VARIANT_PCS]"):
+            self.assertEqual(SIGNATURES["SYMBOL"].findall(line.format(tag)), [("0000000000001000", "EVP_DigestSign")])
 
     def test_signature_code_without_a_granaryfs_caller_is_refused(self):
         # The C library calls every function of .init_array before main.
-        result = self.check(library=f"""{OBJECT_STORE}
+        library = f"""{OBJECT_STORE}
 extern "C" fn start() {{ core::hint::black_box(aws_lc_rs::ed25519::EdDSAParameters.verify_sig(&[1])); }}
 #[used] #[unsafe(link_section = ".init_array")] static START: extern "C" fn() = start;
-""", program=GRAN.replace("aws_lc_rs::signature::UnparsedPublicKey(key).verify()", "key.len() == 32"), known=())
-        self.assert_refused(result, self.new_use("no GranaryFS function", VERIFY))
+"""
+        # It counts alone and beside the listed caller of the same function.
+        alone = GRAN.replace("aws_lc_rs::signature::UnparsedPublicKey(key).verify()", "key.len() == 32")
+        for program, known in ((alone, ()), (GRAN, (("gran::card::check", VERIFY),))):
+            with self.subTest(known=known):
+                self.assert_refused(self.check(library=library, program=program, known=known),
+                                    self.new_use("no GranaryFS function", VERIFY))
 
     def test_every_name_of_one_address_counts(self):
         # The linker may give functions with equal code one address.

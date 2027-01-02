@@ -180,17 +180,27 @@ steps for installing and removing.
 
 `build-static-client.sh` links both programs a second time and runs
 `check-signature-code.py` on them. The script finds the GranaryFS functions that
-can reach Ed25519 or RSA code, or ECDSA or ML-DSA code without rustls,
-rustls-webpki or rcgen. The build fails if one is not on its lists. It also
-fails if an entry no longer has a use, so remove the entry together with the
-use. `ALLOWED` holds TLS to object stores, the ML-DSA-87 key of the server's
-loopback identity and the signature checks of Nix narinfo files. `KNOWN` holds
-the uses that an open issue removes. Add nothing to `KNOWN`.
+can reach Ed25519 or RSA code. It also finds those that reach ECDSA, ML-DSA or
+the code that all algorithms share without rustls, rustls-webpki or rcgen. The
+build fails if one is not on its lists. It also fails if an entry no longer has
+a use, so remove the entry together with the use. `ALLOWED` holds TLS to object
+stores, the ML-DSA-87 key of the server's loopback identity and the signature
+checks of Nix narinfo files. `KNOWN` holds the uses that an open issue removes.
+Add nothing to `KNOWN`.
 
-The script cannot see which curve or ML-DSA parameter set a function uses. Below
-rustls and rustls-webpki, P-256 and P-521 look like P-384, and ML-DSA-44 and
-ML-DSA-65 look like ML-DSA-87. The handshake and signature tests must refuse
-those. The script also accepts other programs and the command that builds them.
+The script has these limits:
+
+- It cannot see which curve or ML-DSA parameter set a function uses. Below
+  rustls and rustls-webpki, P-256 and P-521 look like P-384, and ML-DSA-44 and
+  ML-DSA-65 look like ML-DSA-87. The handshake and signature tests must refuse
+  those.
+- It misses a new algorithm constant inside an allowed caller.
+- A function that the compiler inlined counts as a part of its caller.
+- It knows four functions of AWS-LC that sign and verify, and does not look
+  further into that C code, which names every algorithm.
+
+The script also accepts the Nix adapter programs and the command that builds
+them. No build checks those programs yet.
 
 ## Software bills of materials
 

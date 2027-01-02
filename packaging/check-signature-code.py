@@ -13,8 +13,9 @@ released programs are back in their place.
 From each signature function, the check follows the references backwards and
 stops at the first GranaryFS function on each path. ALLOWED and KNOWN below hold
 the callers. Any other caller fails, and so does an entry without a caller.
-Ed25519 and RSA always need an entry. ECDSA and ML-DSA need one only if a path
-reaches them without rustls, rustls-webpki or rcgen.
+Ed25519 and RSA always need an entry. ECDSA, ML-DSA and the code that all
+algorithms share need one only if a path reaches them without rustls,
+rustls-webpki or rcgen.
 
 References from data count as much as calls. A trait object names its functions
 in a table, and rustls names its algorithms in lists, so a path may lead through
@@ -28,8 +29,8 @@ caller also covers the functions inside it.
 The check cannot see a curve or a parameter set. Below rustls and rustls-webpki,
 P-256 and P-521 look like P-384, and ML-DSA-44 and ML-DSA-65 look like
 ML-DSA-87. It also misses a new algorithm constant inside an allowed caller. It
-does not look into the C code of AWS-LC, whose shared tables name every
-algorithm.
+knows four functions of AWS-LC that sign and verify, and does not look further
+into that C code, whose shared tables name every algorithm.
 """
 
 from bisect import bisect_right
@@ -45,24 +46,30 @@ import tempfile
 
 # The signature code of aws-lc-rs and the functions that accept or make keys of
 # several types. A wrapper can be inlined into its caller, so most rows name a
-# whole module.
+# whole module. Below them, every algorithm signs and verifies through the same
+# four functions of aws_lc_rs::evp_pkey. They can be inlined too, and then only
+# their calls of AWS-LC are left.
 SIGNATURE_CODE = re.compile(r"""[<&]*(?:
     aws_lc_rs::(?:ec|ed25519|pqdsa|rsa)::
     | aws_lc_rs::signature::parse_public_key$
+    | aws_lc_rs::ptr::ManagedPointer>::(?:sign|sign_digest|verify|verify_digest_sig)$
+    | aws_lc_\w+_EVP_(?:DigestSign|DigestVerify|PKEY_sign|PKEY_verify)$
     | rcgen::key_pair::KeyPair>::(?:from_|generate)
     | rustls::crypto::aws_lc_rs::(?:default_provider$|SUPPORTED_SIG_ALGS$|sign::(?:any_|Ed25519|Rsa))
     | rustls::crypto::ring::(?:default_provider$|SUPPORTED_SIG_ALGS$|sign::)
     | (?:ring::(?:ec|ed25519|rsa|signature)|webpki::ring_algs)::
 )""", re.VERBOSE)
-# ECDSA and ML-DSA use the same functions for every curve and size, and the
-# allowed P-384 and ML-DSA-87 reach them through these crates. So only a caller
-# that gets there without them counts.
-ECDSA_OR_MLDSA = re.compile(r"[<&]*aws_lc_rs::(?:ec|pqdsa)::")
+# ECDSA and ML-DSA use the same functions for every curve and size, and all
+# algorithms share the functions below them. The allowed P-384 and ML-DSA-87
+# reach them through these crates. So only a caller that gets there without them
+# counts.
+SHARED_CODE = re.compile(r"[<&]*(?:aws_lc_rs::(?:ec|pqdsa|ptr)::|aws_lc_\w+_EVP_)")
 TLS_CRATES = {"rcgen", "rustls", "webpki"}
 
 CHECK = "<aws_lc_rs::ed25519::EdDSAParameters as aws_lc_rs::signature::VerificationAlgorithm>::verify_sig"
 CHECK_DIGEST = "<aws_lc_rs::ed25519::EdDSAParameters as aws_lc_rs::signature::VerificationAlgorithm>::verify_digest_sig"
 KEY = "<aws_lc_rs::ed25519::Ed25519KeyPair>::"
+SIGN = "<aws_lc_rs::ptr::ManagedPointer>::sign"
 SEED = "<aws_lc_rs::ed25519::Seed as aws_lc_rs::encoding::AsBigEndian>::as_be_bytes"
 ANY_KEY = "aws_lc_rs::signature::parse_public_key"
 PROVIDER = "rustls::crypto::aws_lc_rs::default_provider"
@@ -114,6 +121,7 @@ KNOWN = {
         ("<granary_store::crypto::SigningKey>::generate", f"{KEY}generate"): "#682",
         ("<granary_store::crypto::SigningKey>::generate", f"{KEY}seed"): "#682",
         ("<granary_store::crypto::SigningKey>::generate", SEED): "#682",
+        ("<granary_store::crypto::SigningKey>::sign", SIGN): "#682",
         ("granary_store::crypto::root_check::check_head", CHECK): "#682",
         ("granary_store::crypto::root_check::check_signatures", CHECK): "#682",
         ("granary_store::crypto::verify", CHECK): "#682",
@@ -126,6 +134,7 @@ KNOWN = {
         ("<granary_store::crypto::SigningKey>::generate", f"{KEY}generate"): "#682",
         ("<granary_store::crypto::SigningKey>::generate", f"{KEY}seed"): "#682",
         ("<granary_store::crypto::SigningKey>::generate", SEED): "#682",
+        ("<granary_store::crypto::SigningKey>::sign", SIGN): "#682",
         ("granary_store::crypto::root_check::check_head", CHECK): "#682",
         ("granary_store::crypto::root_check::check_signatures", CHECK): "#682",
     },
@@ -135,8 +144,10 @@ NO_CALLER = "no GranaryFS function"
 MAP_ENTRY = re.compile(r" (?P<name>\.\S+)?\s+0x(?P<start>[0-9a-f]+)\s+0x(?P<size>[0-9a-f]+) (?P<file>\S.*)")
 # On arm64, symbols such as $x only mark where code or data starts, so they are no names.
 SYMBOL = re.compile(
-    r"\s*\d+: ([0-9a-f]+)\s+\S+ (?:FUNC|OBJECT|NOTYPE)\s+\S+\s+\S+\s+\d+ (?!\$[dx](?:\.|$))(\S+)", re.MULTILINE)
-REFERENCE = re.compile(r"([0-9a-f]{16})  [0-9a-f]{16} (R_\w+) +([0-9a-f]{16}) (\S+) ([+-]) ([0-9a-f]+)")
+    r"\s*\d+: ([0-9a-f]+)\s+\S+ (?:FUNC|OBJECT|NOTYPE)\s+\S+\s+\S+\s+(?:\[\S+\]\s+)?\d+ (?!\$[dx](?:\.|$))(\S+)",
+    re.MULTILINE)
+REFERENCE = re.compile(r"([0-9a-f]{16})  [0-9a-f]{16} (R_\w+) +([0-9a-f]{16}) (\S+) ([+-]) ([0-9a-f]+)\s*$")
+NO_REFERENCE = re.compile(r"\s*$|\s+Offset\s|[0-9a-f]{16}  [0-9a-f]{16} R_\w+_NONE\s")
 
 
 def run_tool(*command, **options):
@@ -217,19 +228,21 @@ class References:
         """Return the sections that refer to each section."""
         sources = defaultdict(set)
         in_code = None
-        from_data = False
+        from_code = from_data = False
         for line in run_tool("readelf", "--relocs", "--wide", program).splitlines():
             if line.startswith("Relocation section"):
                 table = line.split("'")[1]
                 in_code = None if re.match(r"\.rela\.(dyn|plt|eh_frame|gcc_except_table|debug)", table) else (
                     table == ".rela.text")
                 continue
-            reference = REFERENCE.match(line)
-            if reference is None or in_code is None:
+            if in_code is None or NO_REFERENCE.match(line):
                 continue
+            reference = REFERENCE.match(line)
+            if reference is None:
+                raise ValueError(f"{program.name} has a reference that this script cannot read: {line.strip()}")
             address, kind, value, symbol, sign, addend = reference.groups()
             target = int(value, 16)
-            if not target or kind.endswith("_NONE"):
+            if not target:
                 continue
             if symbol.startswith("."):
                 # The symbol is an output section, so the addend selects the place in it.
@@ -248,25 +261,33 @@ class References:
             target = self.section_at(target)
             if target is not None and target != source:
                 sources[target].add(source)
+                from_code = from_code or in_code
                 from_data = from_data or not in_code
-        if not from_data:
-            raise ValueError(f"{program.name} has no references from data, so link it with a linker that keeps them")
+        for part, found in (("code", from_code), ("data", from_data)):
+            if not found:
+                raise ValueError(f"{program.name} has no references from {part}, "
+                                 "so link it with a linker that keeps them")
         return sources
 
     def callers(self, function, signature_functions, avoid=frozenset()):
         """Return the first GranaryFS functions on the paths to a signature function.
 
         A path ends at another signature function, which has callers of its own.
-        Leave out the paths through the crates in avoid.
+        A path that starts without a GranaryFS function, such as in .init_array,
+        has the caller NO_CALLER. Leave out the paths through the crates in avoid.
         """
         found, seen, pending = set(), {function}, [function]
         while pending:
-            for source in self.sources[pending.pop()] - seen:
+            sources = self.sources.get(pending.pop())
+            if not sources:
+                found.add(NO_CALLER)
+                continue
+            for source in sources - seen:
                 seen.add(source)
                 own = {name for name in self.names[source] if is_granaryfs(name)}
                 if source in signature_functions:
-                    found.add(None)
-                elif own:
+                    continue
+                if own:
                     found |= own
                 elif not self.names[source] or any(avoid.isdisjoint(crates_of(name)) for name in self.names[source]):
                     pending.append(source)
@@ -279,13 +300,14 @@ class References:
         functions = {section: names for section, names in functions.items() if names}
         uses = {}
         for section, names in functions.items():
-            callers = self.callers(section, functions) or {NO_CALLER}
-            if all(map(ECDSA_OR_MLDSA.match, names)):
-                callers &= self.callers(section, functions, avoid=TLS_CRATES) | {NO_CALLER}
+            shared = all(map(SHARED_CODE.match, names))
+            callers = self.callers(section, functions, avoid=TLS_CRATES if shared else frozenset())
             direct = {crate: self.callers(section, functions, avoid={crate}) for crate in crates}
-            for caller in callers - {None}:
+            for caller in callers:
                 through = {crate for crate in crates if caller not in direct[crate]}
-                uses.update({(caller, name): through for name in names})
+                for name in names:
+                    # Several sections can have the same plain name, and one path around a crate is enough.
+                    uses[caller, name] = through & uses.get((caller, name), through)
         return uses
 
 
