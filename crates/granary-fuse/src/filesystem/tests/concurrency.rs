@@ -200,7 +200,7 @@ fn pooled_reads_complete_the_observation_after_sending() {
 }
 
 #[derive(Debug)]
-pub(super) struct StalledContent(pub(super) Mutex<TestBackend>);
+struct StalledContent(Mutex<TestBackend>);
 
 impl crate::ReadContent for StalledContent {
     fn fetch_grain(

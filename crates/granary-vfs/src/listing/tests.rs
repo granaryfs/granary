@@ -433,10 +433,11 @@ fn a_listing_stays_in_the_version_of_its_first_entry_until_it_starts_again() {
     assert_eq!(listing.folders(3), None, "nothing was listed yet");
 
     for (position, folder) in [(0, old), (0, new)] {
+        let parent = folder.version.folder(GrainId::of(b"parent"));
         listing
-            .list(&version, (folder, folder), position, |_| false)
+            .list(&version, (folder, parent), position, |_| false)
             .expect("the folder lists");
-        assert_eq!(listing.folders(3), Some((folder, folder)));
+        assert_eq!(listing.folders(3), Some((folder, parent)));
         assert_eq!(listing.folders(0), None, "the start is always the present");
     }
 }
@@ -461,7 +462,7 @@ fn nothing_is_offered_after_an_entry_that_did_not_fit() {
 fn a_rewind_into_another_version_takes_no_name_along() {
     let old = OneFolder::new(&["a", "b", "c", "d"]);
     let new = OneFolder::new(&["b2", "c", "x", "y"]);
-    for room in [0, 1, 2] {
+    for room in [1, 2] {
         let mut listing = FolderListing::default();
         reply(&mut listing, &old, 0, 9);
         reply(&mut listing, &new, 0, room);
@@ -471,6 +472,46 @@ fn a_rewind_into_another_version_takes_no_name_along() {
             [("c", 4), ("x", 5), ("y", 6)],
             "after a reply with room for {room}"
         );
+    }
+}
+
+#[test]
+fn a_name_of_another_folder_is_no_place_to_go_on_from() {
+    let first = OneFolder::new(&["a", "b", "c", "d"]);
+    let mut second = OneFolder::new(&["b2", "c", "x"]);
+    second.folder = GrainId::of(b"another folder");
+    let other = VersionId::FIRST.folder(second.folder);
+    let mut listing = FolderListing::default();
+    reply(&mut listing, &first, 0, 9);
+    let mut given = Vec::new();
+    listing
+        .list(&second, (other, other), 3, |entry| {
+            given.push(entry.name);
+            false
+        })
+        .expect("the folder lists");
+    assert_eq!(given, [b"c", b"x"]);
+    assert_eq!(second.walks(), [Walk::At(1)]);
+}
+
+#[test]
+fn a_call_that_gives_nothing_moves_no_listing() {
+    let version = OneFolder::new(&["a", "b", "c"]);
+    let empty = OneFolder::new(&[]);
+    let old = VersionId::FIRST.folder(version.folder);
+    let new = VersionId(1).folder(version.folder);
+    for (next, positions) in [(&version, 0..5), (&empty, 0..2)] {
+        for position in positions {
+            let mut listing = FolderListing::default();
+            reply(&mut listing, &version, 0, 4);
+            listing
+                .list(next, (new, new), position, |_entry| true)
+                .expect("the folder lists");
+            version.walks();
+            assert_eq!(listing.folders(4), Some((old, old)), "from {position}");
+            assert_eq!(named(&reply(&mut listing, &version, 4, 9)), [("c", 5)]);
+            assert_eq!(version.walks(), [Walk::After("b")], "from {position}");
+        }
     }
 }
 

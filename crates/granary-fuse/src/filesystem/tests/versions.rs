@@ -5,6 +5,7 @@
 //! tests add it, and show that everything keeps to the version it came from.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, SystemTime};
 
@@ -14,13 +15,18 @@ use granary_core::manifest::{
     DirEntry, EntryKind, FileGrains, GrainRef, Name, TreeStats, build_dir, build_grain_list,
 };
 use granary_core::sheaf::Timestamp;
-use granary_vfs::{Attr, AttrPolicy, HandleKind, InodeTable, NodeKind, Snapshot, VersionId};
+use granary_vfs::{
+    Attr, AttrPolicy, GrainFetch, GrainUnavailable, HandleKind, InodeTable, NodeKind, Snapshot,
+    VersionId,
+};
 
-use super::concurrency::StalledContent;
 use super::{TestBackend, dir};
 use crate::filesystem::GranaryFs;
 use crate::filesystem::versions::ServedVersion;
-use crate::{DirPlusSink, DirSink, FUSE_SERVE_LIMITS, MountBackend, SharedBackend, SinkOutcome};
+use crate::{
+    DirPlusSink, DirSink, FUSE_SERVE_LIMITS, MountBackend, ReadContent, ReadGrain, ReadPass,
+    SharedBackend, SinkOutcome,
+};
 
 /// The names in both folders of a version, and what its files say.
 struct Fixture {
@@ -286,12 +292,39 @@ fn a_file_is_read_from_its_version_after_the_lock() {
     }
 }
 
+/// Content that is never in a local cache, so only the workers can read it.
+#[derive(Debug)]
+struct Remote {
+    backend: Mutex<TestBackend>,
+    downloads: Arc<AtomicUsize>,
+}
+
+impl ReadContent for Remote {
+    fn fetch_grain(
+        &self,
+        id: &GrainId,
+        size: u32,
+        pass: ReadPass,
+    ) -> Result<ReadGrain, GrainUnavailable> {
+        if pass == ReadPass::Local {
+            return Ok(ReadGrain::Miss);
+        }
+        self.downloads.fetch_add(1, Ordering::SeqCst);
+        let mut backend = self.backend.lock().expect("no download panics");
+        backend.grain(id, size).map(ReadGrain::Ready)
+    }
+}
+
 #[test]
 fn a_file_is_read_from_its_version_by_the_workers() {
     let (mut fs, docs) = two_versions();
-    let content = Box::new(StalledContent(Mutex::new(backend())));
+    let downloads = Arc::new(AtomicUsize::new(0));
+    let content = Remote {
+        backend: Mutex::new(backend()),
+        downloads: downloads.clone(),
+    };
     let _stop = fs
-        .start_read_pool(content, Box::new(|| {}))
+        .start_read_pool(Box::new(content), Box::new(|| {}))
         .expect("the workers start");
     for (ino, content) in files(&fs, docs) {
         let fh = fs
@@ -304,6 +337,7 @@ fn a_file_is_read_from_its_version_by_the_workers() {
         });
         let answer = answer.recv_timeout(Duration::from_secs(10));
         assert_eq!(answer, Ok(Ok(content)));
+        assert_ne!(downloads.swap(0, Ordering::SeqCst), 0, "no worker read it");
     }
 }
 
@@ -354,7 +388,7 @@ fn a_listing_ends_in_the_version_in_which_it_began() {
         let mut began = list(0, 4);
         // The top folder now belongs to the later version. This makes a new
         // table, because `InodeTable::lookup` keeps a path that it has in the
-        // version where it found it first. Number 6 of #736 has to solve that.
+        // version where it found it first, so no path can move to another one.
         fs.with_inner(|inner| {
             let top = inner.versions.get(VersionId(1))?.reader.top_folder();
             inner.inodes = InodeTable::new(VersionId(1).folder(top), 1, 1);

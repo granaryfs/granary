@@ -1313,7 +1313,7 @@ pub(super) fn synchronous_datasync(flags: OpenFlags) -> Option<bool> {
 /// A [`Name`] used only to satisfy [`Entry`]'s shape when there is no
 /// real manifest name to carry — the root's own `getattr`/`readlink`/
 /// `read`, which has no parent to look itself up BY name in.
-/// `Snapshot::attr_for`/`readlink` read only `entry.kind`
+/// `Version::attr_for` and `Snapshot::readlink` read only `entry.kind`
 /// (`listing.rs`'s own `placeholder_name` exists for the identical
 /// reason inside `.`/`..` synthesis, and is verified there by inspection
 /// and by that module's own mutation pass), so the exact bytes here are
@@ -1323,7 +1323,7 @@ fn inert_name() -> Result<Name, ReaderError> {
 }
 
 /// The [`NodeKind`] `InodeTable::lookup` needs before an ino exists to
-/// build a full [`Attr`] with. Reuses `Snapshot::attr_for`'s own kind
+/// build a full [`Attr`] with. Reuses [`Version::attr_for`]'s own kind
 /// decision — which already refuses Fifo/Socket with
 /// `ReaderError::UnsupportedEntry` — rather than re-deriving which
 /// `EntryKind`s the inode table can represent; that decision belongs to

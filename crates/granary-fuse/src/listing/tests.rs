@@ -1050,6 +1050,12 @@ fn qa_readdirplus_propagates_a_mid_walk_failure_instead_of_swallowing_it() {
         Err(ReaderError::Inconsistent),
         "A20: a failure recorded mid-walk must propagate, not be silently reported as Ok(())"
     );
+
+    let mut listing = FolderListing::default();
+    let result = list_dir_plus(&mut table, &snap, &mut listing, bogus_ino, 1, &mut sink);
+    assert_eq!(result, Err(ReaderError::Inconsistent));
+    assert_eq!(sink.entries.len(), 1, "'..' alone gives nothing");
+    assert_eq!(listing.folders(1), None, "and the listing did not begin");
 }
 
 // ---- root cause 1: both test sinks were COUNT-capped; the real sink

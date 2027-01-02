@@ -104,7 +104,8 @@ pub trait Version: core::fmt::Debug + Send + Sync {
 
     /// The attributes that a mount reports for an entry.
     ///
-    /// `ino` and `generation` come from the inode table and are passed on.
+    /// `ino` and `generation` come from the inode table and are passed on. Of
+    /// `entry`, only its kind counts.
     ///
     /// # Errors
     ///

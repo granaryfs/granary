@@ -89,7 +89,7 @@ fn allocatable_kind(kind: &EntryKind) -> Option<NodeKind> {
 /// A `Name` used only to satisfy [`granary_vfs::Entry`]'s shape when building an
 /// `Attr` for a synthesised `.`/`..` entry, which has no real manifest
 /// name to carry. Verified (by inspection, and by this module's own
-/// mutation pass) that `Snapshot::attr_for` reads only `entry.kind` — never
+/// mutation pass) that [`Version::attr_for`] reads only `entry.kind` — never
 /// `entry.name` or `entry.leaf` — so the exact bytes here are inert. Any
 /// name that passes [`Name::new`] does; `"."`/`".."` themselves do not
 /// (the format refuses them), which is exactly why a placeholder is needed here
@@ -235,7 +235,7 @@ pub fn list_dir<S: DirSink>(
 ///
 /// A FIFO or socket entry cannot be represented here: `ReplyDirectoryPlus::add`
 /// requires a full attribute for every entry it carries — there is no
-/// partial/plain fallback within one PLUS reply — and `Snapshot::attr_for`
+/// partial/plain fallback within one PLUS reply — and [`Version::attr_for`]
 /// structurally refuses the two reserved kinds (`ReaderError::UnsupportedEntry`).
 /// That is resolved at the SOURCE rather than here: `Snapshot::new`
 /// refuses to index any manifest that carries a FIFO or socket entry at all
@@ -250,7 +250,7 @@ pub fn list_dir<S: DirSink>(
 /// performs — an over-length symlink target is refused the same way,
 /// `SnapshotError::UnrepresentableSymlinkTarget` — but that refusal is
 /// unrelated to the PLUS-reply representability argument above: a
-/// `Symlink` entry always gets a full attribute from `Snapshot::attr_for`.)
+/// `Symlink` entry always gets a full attribute from [`Version::attr_for`].)
 ///
 /// # Errors
 ///
@@ -352,7 +352,7 @@ pub fn list_dir_plus<S: DirPlusSink>(
             Ok(attr) => attr,
             Err(error) => {
                 // `node_kind` already excluded the only kinds `attr_for`
-                // refuses, so this should not happen — but if `Snapshot`
+                // refuses, so this should not happen — but if the version
                 // ever disagrees with itself, the credit just taken must
                 // still be repaid: this entry will not be sent either.
                 table.forget(ino, 1);
@@ -385,7 +385,7 @@ pub fn list_dir_plus<S: DirPlusSink>(
     // UNREACHABLE on a successfully-constructed `Snapshot` (`scan_dir_node`
     // validates counts/separators, `decode_dir_leaf` yields validated
     // `Name`s), so the obligation is latent — it goes live the moment a
-    // caller and an indexed `Snapshot` ever disagree with each other.
+    // caller and the version it lists ever disagree with each other.
     if let Some(error) = failure {
         return Err(error);
     }

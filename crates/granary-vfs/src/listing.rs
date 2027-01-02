@@ -65,7 +65,7 @@ pub fn dir_and_parent(
 /// directory of one version, also one that this listing never gave out.
 #[derive(Debug, Default)]
 pub struct FolderListing {
-    /// The directory and its parent, once the first entry was asked for.
+    /// The directory and its parent, once the first entry was given out.
     folders: Option<(FolderRef, FolderRef)>,
     /// The names of the last reply, with the one before it and the one that no
     /// longer fitted.
@@ -85,9 +85,8 @@ impl FolderListing {
     /// Gives the entries from `position` on to `emit`, until it returns
     /// `true`. `version` is the one of `folder`.
     ///
-    /// The listing moves to these folders and this place as soon as `emit`
-    /// took an entry, or when the call succeeds. A call that gave out nothing
-    /// and failed leaves the listing as it was.
+    /// The listing moves to these folders and this place once `emit` took an
+    /// entry. A call that gave out nothing leaves it as it was.
     ///
     /// # Errors
     ///
@@ -122,9 +121,13 @@ impl FolderListing {
             .map(|(_place, name, dir)| (name, EntryKind::Dir { child: dir.folder }));
 
         let index = position.saturating_sub(DOT_ENTRIES);
-        let last = index.checked_sub(1).and_then(|last| self.name_at(last));
+        let folders = Some((folder, parent));
+        let last = index
+            .checked_sub(1)
+            .filter(|_last| self.folders == folders)
+            .and_then(|last| self.name_at(last));
         let mut began = Self {
-            folders: Some((folder, parent)),
+            folders,
             before: index.saturating_sub(u64::from(last.is_some())),
             names: last.iter().cloned().collect(),
         };
@@ -147,7 +150,7 @@ impl FolderListing {
         if overflowed {
             walked = Err(ReaderError::Inconsistent);
         }
-        if walked.is_ok() || at > position {
+        if at > position {
             *self = began;
         }
         walked
