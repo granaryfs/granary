@@ -100,6 +100,12 @@ use granary_core::sheaf::Timestamp;
 use crate::cache::{Cache, PersistedHint};
 use crate::resolve::ResolveError;
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "no mount looks for a newer version yet")
+)]
+mod newer;
+
 /// Hint-poll TTL, integer millis: `48_000 + rng.below(24_000)` spans
 /// `[48s, 72s)`, ±20% around the 60s default. Integer throughout
 /// — no float, no cast lint.
@@ -168,8 +174,13 @@ impl HeadContext {
     /// keeps a restarted fleet from phase-locking to its restart storm
     /// (a once-per-process offset would not).
     fn jitter_ttl_ms(&self) -> u64 {
+        self.draw_ms(JITTER_BASE_MS, JITTER_SPAN_MS)
+    }
+
+    /// Draws a wait from `[base_ms, base_ms + span_ms)`.
+    fn draw_ms(&self, base_ms: u64, span_ms: u64) -> u64 {
         let mut rng = self.rng.lock().unwrap_or_else(PoisonError::into_inner);
-        JITTER_BASE_MS + rng.below(JITTER_SPAN_MS)
+        base_ms.saturating_add(rng.below(span_ms))
     }
 
     /// Decide, SYNCHRONOUSLY and under one lock scope, whether this call
@@ -490,7 +501,11 @@ async fn discover_head_uncoalesced<R: RootStore>(
     let hint_derived = probe_from.is_some();
 
     let candidate = match probe_from {
-        Some(hint_seq) => forward_probe_or_fallback(remote, volume, hint_seq).await?,
+        Some(hint_seq) => {
+            forward_probe_or_fallback(remote, volume, hint_seq)
+                .await?
+                .seq
+        }
         None => remote
             .max_seq(volume)
             .await
@@ -506,6 +521,14 @@ async fn discover_head_uncoalesced<R: RootStore>(
         wire_confirmation,
         hint_derived,
     })
+}
+
+/// Where [`forward_probe_or_fallback`] ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Probed {
+    seq: u64,
+    /// The `max_seq` answer, when the walk had to ask for it.
+    listed: Option<u64>,
 }
 
 /// `get_root(hint.checked_add(1))`, walked forward until a `404`
@@ -535,7 +558,7 @@ async fn forward_probe_or_fallback<R: RootStore>(
     remote: &R,
     volume: &str,
     hint_seq: u64,
-) -> Result<u64, DiscoveryError> {
+) -> Result<Probed, DiscoveryError> {
     let mut last_seen = hint_seq;
     let mut confirmed = false;
     let mut steps: u32 = 0;
@@ -563,7 +586,12 @@ async fn forward_probe_or_fallback<R: RootStore>(
                 confirmed = true;
                 probe = p.checked_add(1);
             }
-            None => return Ok(last_seen),
+            None => {
+                return Ok(Probed {
+                    seq: last_seen,
+                    listed: None,
+                });
+            }
         }
     }
     // No `None` boundary was found: the walk ran out of legal seqs (the
@@ -574,30 +602,34 @@ async fn forward_probe_or_fallback<R: RootStore>(
         .max_seq(volume)
         .await
         .map_err(DiscoveryError::Remote)?;
-    match (confirmed, max_answer) {
+    let seq = match (confirmed, max_answer) {
         // A confirmed legal seq is a valid FLOOR for the answer: a
         // `max_seq` that lags or lies below it must never win.
-        (true, Some(m)) => Ok(m.max(last_seen)),
-        (true, None) => Ok(last_seen),
+        (true, Some(m)) => m.max(last_seen),
+        (true, None) => last_seen,
         // Nothing confirmed — the hint was never validated by this walk;
         // trust `max_seq` (or `NoHead`), and let the resolve's F1 retry
         // catch a still-unresolvable candidate.
-        (false, Some(m)) => Ok(m),
-        (false, None) => Err(DiscoveryError::NoHead),
-    }
+        (false, Some(m)) => m,
+        (false, None) => return Err(DiscoveryError::NoHead),
+    };
+    Ok(Probed {
+        seq,
+        listed: max_answer,
+    })
 }
 
 /// Whether a persisted hint is still inside its jittered TTL. A FUTURE
-/// stamp (`now < stamp`) is STALE, never infinitely fresh —
-/// `age_secs` negative or unrepresentable as `u64` both refuse.
+/// stamp (`now < stamp`) is STALE, never infinitely fresh.
 fn is_fresh(hint: &PersistedHint, ctx: &HeadContext) -> bool {
-    let now = ctx.now();
-    let age_secs = now.secs.saturating_sub(hint.stamp_secs);
-    let Ok(age_secs) = u64::try_from(age_secs) else {
-        return false;
-    };
-    let ttl_ms = ctx.jitter_ttl_ms();
-    age_secs.saturating_mul(1000) < ttl_ms
+    age_ms(hint.stamp_secs, ctx.now()).is_some_and(|age| age < ctx.jitter_ttl_ms())
+}
+
+/// The milliseconds from `stamp_secs` to `now`, or `None` when the stamp is
+/// in the future.
+fn age_ms(stamp_secs: i64, now: Timestamp) -> Option<u64> {
+    let age_secs = u64::try_from(now.secs.saturating_sub(stamp_secs)).ok()?;
+    Some(age_secs.saturating_mul(1000))
 }
 
 #[cfg(test)]

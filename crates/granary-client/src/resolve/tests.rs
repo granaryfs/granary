@@ -956,7 +956,7 @@ fn seeded(seed: u64) -> Box<dyn Rng + Send> {
 /// confirmation, vs. the resolve proper's first metadata fetch) that
 /// lets the test prove WHICH reading a persisted stamp actually
 /// used.
-struct SharedNow(Arc<AtomicI64>);
+pub(crate) struct SharedNow(pub(crate) Arc<AtomicI64>);
 
 impl Clock for SharedNow {
     fn now(&self) -> Timestamp {

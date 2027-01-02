@@ -2494,7 +2494,7 @@ mod emission;
 use emission::emit_target;
 
 #[cfg(test)]
-pub(crate) use tests::preamble_with_charge;
+pub(crate) use tests::{SharedNow, preamble_with_charge};
 
 #[cfg(test)]
 mod tests;

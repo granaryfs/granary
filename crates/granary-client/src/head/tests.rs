@@ -47,7 +47,7 @@ pub(crate) fn at(secs: i64) -> Box<dyn Clock> {
     Box::new(FixedClock(Timestamp { secs, nanos: 0 }))
 }
 
-fn seeded(seed: u64) -> Box<dyn Rng + Send> {
+pub(super) fn seeded(seed: u64) -> Box<dyn Rng + Send> {
     Box::new(SeededRng::new(seed))
 }
 
@@ -59,21 +59,33 @@ fn seeded(seed: u64) -> Box<dyn Rng + Send> {
 /// force real interleaving on a single-threaded runtime instead of
 /// one future running to completion before a second is ever polled.
 #[derive(Default)]
-struct FakeRoots {
+pub(super) struct FakeRoots {
     existing: Mutex<BTreeSet<u64>>,
     hint: Mutex<Option<(u64, String)>>,
-    max: Mutex<Option<u64>>,
-    get_root_calls: AtomicU64,
-    read_hint_calls: AtomicU64,
-    max_seq_calls: AtomicU64,
+    pub(super) max: Mutex<Option<u64>>,
+    /// How many of the next `get_root` calls fail.
+    pub(super) root_failures: AtomicU64,
+    /// How many of the next `max_seq` calls fail.
+    pub(super) list_failures: AtomicU64,
+    pub(super) get_root_calls: AtomicU64,
+    pub(super) read_hint_calls: AtomicU64,
+    pub(super) max_seq_calls: AtomicU64,
 }
 
-fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub(super) fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Fails a planned call, and counts it off `left`.
+fn planned_failure(left: &AtomicU64) -> Result<(), RootStoreError> {
+    left.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+        .map_or(Ok(()), |_| {
+            Err(RootStoreError::Backend("planned failure".to_owned()))
+        })
+}
+
 impl FakeRoots {
-    fn with_max(seq: u64) -> Self {
+    pub(super) fn with_max(seq: u64) -> Self {
         let store = Self::default();
         *locked(&store.max) = Some(seq);
         locked(&store.existing).insert(seq);
@@ -84,7 +96,7 @@ impl FakeRoots {
         *locked(&self.hint) = Some((seq, token.to_owned()));
     }
 
-    fn plant_root(&self, seq: u64) {
+    pub(super) fn plant_root(&self, seq: u64) {
         locked(&self.existing).insert(seq);
     }
 }
@@ -103,6 +115,7 @@ impl RootStore for FakeRoots {
     async fn get_root(&self, _volume: &str, seq: u64) -> Result<Option<Vec<u8>>, RootStoreError> {
         tokio::task::yield_now().await;
         self.get_root_calls.fetch_add(1, Ordering::SeqCst);
+        planned_failure(&self.root_failures)?;
         let exists = locked(&self.existing).contains(&seq);
         Ok(exists.then(|| vec![0xAA]))
     }
@@ -141,6 +154,7 @@ impl RootStore for FakeRoots {
     async fn max_seq(&self, _volume: &str) -> Result<Option<u64>, RootStoreError> {
         tokio::task::yield_now().await;
         self.max_seq_calls.fetch_add(1, Ordering::SeqCst);
+        planned_failure(&self.list_failures)?;
         Ok(*locked(&self.max))
     }
 
@@ -149,7 +163,7 @@ impl RootStore for FakeRoots {
     }
 }
 
-fn vol() -> VolumeName {
+pub(super) fn vol() -> VolumeName {
     VolumeName::new("head-test-vol".to_owned()).unwrap_or_else(|e| panic!("{e}"))
 }
 
@@ -656,7 +670,7 @@ async fn a_capped_probe_never_answers_below_a_confirmed_seq() {
         .await
         .unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!(
-        candidate, last_seen,
+        candidate.seq, last_seen,
         "the cap-hit fallback must floor at the walk-confirmed seq when max_seq lags"
     );
 }
