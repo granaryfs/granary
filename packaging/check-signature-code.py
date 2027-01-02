@@ -7,7 +7,7 @@
 
 COMMAND is the build that made the programs. It runs once more with two more
 linker options, which keep the linker's references and its map of the program.
-The program of that second link must have the same code and data. Afterwards the
+The program of that second link must load the same code and data. Afterwards the
 released programs are back in their place.
 
 From each signature function, the check follows the references backwards and
@@ -21,7 +21,7 @@ References from data count as much as calls. A trait object names its functions
 in a table, and rustls names its algorithms in lists, so a path may lead through
 data that has no name. Two kinds of references are left out. The unwinder's
 tables name nearly every function. A jump table names places inside the function
-that reads it.
+that reads it. A table that names the start of a function counts.
 
 A function that the compiler inlined counts as a part of its caller, so a listed
 caller also covers the functions inside it.
@@ -44,6 +44,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -181,17 +182,24 @@ def run_tool(*command, **options):
 
 
 def plain_name(symbol):
-    """Return a demangled name without crate hashes, closures and generic arguments."""
+    """Return a demangled name without crate hashes, closures and generic arguments.
+
+    The type at the start keeps its arguments if only they name a GranaryFS crate.
+    """
     name = re.sub(r"\[[0-9a-f]+\]|::\{[^{}]*\}", "", symbol).replace("->", "")
     # Only a leading <Type> or <Type as Trait> stays, without its own arguments.
-    kept, depth, allowed = [], 0, int(name.startswith("<"))
-    for char in name:
+    kept, depth, allowed, leading = [], 0, int(name.startswith("<")), 0
+    for index, char in enumerate(name):
         depth += char == "<"
         if depth <= allowed:
             kept.append(char)
         if char == ">":
             depth -= 1
+            if allowed and not depth:
+                leading, leading_kept = index + 1, len(kept)
             allowed = min(allowed, depth)
+    if leading and is_granaryfs(name[:leading]) and not is_granaryfs("".join(kept)):
+        kept[:leading_kept] = name[:leading]
     return re.sub(r"(::)+", "::", "".join(kept)).rstrip(":")
 
 
@@ -201,8 +209,8 @@ def crates_of(name):
 
 
 def is_granaryfs(name):
-    """Check whether a plain name belongs to gran or to a granary_* crate."""
-    return any(re.fullmatch(r"gran|granary_\w+", crate) for crate in crates_of(name))
+    """Check whether a name mentions gran or a granary_* crate."""
+    return re.search(r"(?:^|[^\w:])(?:gran|granary_\w+)::", name) is not None
 
 
 class References:
@@ -259,9 +267,13 @@ class References:
         if len(plain) != len(symbols):
             raise ValueError(f"c++filt returned {len(plain)} names for {len(symbols)} symbols")
         names = defaultdict(set)
-        for (address, _), name in zip(symbols, plain):
-            names[self.section_at(int(address, 16))].add(plain_name(name))
-        names.pop(None, None)
+        for (address, _), name in zip(symbols, map(plain_name, plain)):
+            section = self.section_at(int(address, 16))
+            if section is not None:
+                names[section].add(name)
+            elif is_granaryfs(name) or SIGNATURE_CODE.match(name):
+                raise ValueError(f"the map of {program.name} has no section for {name}")
+        self.named = {int(address, 16) for address, _ in symbols}
         return names
 
     def read_references(self, program):
@@ -284,20 +296,25 @@ class References:
             target = int(value, 16)
             if not target:
                 continue
+            source = self.section_at(int(address, 16))
+            if source is None:
+                raise ValueError(f"the map of {program.name} has no section at {address}")
             if symbol.startswith("."):
                 # The symbol is an output section, so the addend selects the place in it.
                 relative = kind in ("R_X86_64_PC32", "R_X86_64_PLT32", "R_AARCH64_PREL32")
-                if relative and table == ".rela.rodata":
-                    continue  # A jump table.
                 target += int(sign + addend, 16)
-                if relative and kind.startswith("R_X86_64"):
+                if relative and table == ".rela.rodata":
+                    # An entry of a table counts from the start of the table, so its addend also holds its own
+                    # place there. The compiler gives each table a section. A table of functions names their
+                    # starts, and a jump table names places inside one.
+                    target -= int(address, 16) - self.starts[source]
+                    if target not in self.named:
+                        continue
+                elif relative and kind.startswith("R_X86_64"):
                     # x86-64 counts from the end of the instruction, which is the end of the four address
                     # bytes unless a constant follows, as in a comparison. Such an instruction only reads or
                     # writes data there. It cannot call a function or load its address, so it hides no path.
                     target += 4
-            source = self.section_at(int(address, 16))
-            if source is None:
-                raise ValueError(f"the map of {program.name} has no section at {address}")
             target = self.section_at(target)
             if target is not None and target != source:
                 sources[target].add(source)
@@ -371,10 +388,14 @@ def find_problems(program, uses, allowed, known):
 
 
 def check_same_contents(program, second, scratch):
-    """Refuse a second link whose code or data differs from the program's."""
+    """Refuse a second link that loads other code or data than the program.
+
+    The image leaves out the address where the program starts and the size of its
+    zeroed memory.
+    """
     images = scratch / "first-image", scratch / "second-image"
     for path, image in zip((program, second), images):
-        # The image holds what the program loads. Only the build ID also depends on the references.
+        # Only the build ID also depends on the references.
         run_tool("objcopy", "--output-target=binary", "--remove-section=.note.gnu.build-id", path, image)
     if not cmp(*images, shallow=False):
         raise ValueError(f"the second link of {program.name} has other code or data than the program")
@@ -390,7 +411,7 @@ def link_again(programs, command, scratch):
     tools.mkdir()
     # rustc finds its linker as cc in PATH, so cargo sees no changed option and keeps the other crates.
     linker = tools / "cc"
-    linker.write_text('#!/bin/sh\nexec "$SIGNATURE_CODE_CC" "$@" -Wl,--emit-relocs "-Wl,-Map=$SIGNATURE_CODE_MAPS/"\n')
+    linker.write_text('#!/bin/sh\nexec "$SIGNATURE_CODE_CC" "$@" -Xlinker --emit-relocs -Xlinker "-Map=$SIGNATURE_CODE_MAPS/"\n')
     linker.chmod(0o755)
     # cargo links again when its own copy in deps is missing.
     kept = {path: scratch / f"kept-{path.name}" for program in programs for path in (
@@ -398,10 +419,9 @@ def link_again(programs, command, scratch):
     try:
         for path, place in kept.items():
             shutil.move(path, place)
-        with (scratch / "build-output").open("wb") as output:
-            subprocess.run(command, check=True, stdout=output, env={
-                **os.environ, "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}",
-                "SIGNATURE_CODE_CC": compiler, "SIGNATURE_CODE_MAPS": str(maps)})
+        subprocess.run(command, check=True, stdout=subprocess.DEVNULL, env={
+            **os.environ, "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}",
+            "SIGNATURE_CODE_CC": compiler, "SIGNATURE_CODE_MAPS": str(maps)})
         links = []
         for program in programs:
             name = re.escape(program.name.replace("-", "_"))
@@ -424,6 +444,8 @@ def main(arguments):
         return 2
     programs, command = [Path(path).absolute() for path in arguments[:separator]], arguments[separator + 1:]
     problems = []
+    # A cancelled build must also put the released programs back.
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
     try:
         for program in programs:
             if not program.is_file():

@@ -18,8 +18,10 @@ Run the build from the repository root.
 sh packaging/build-packages.sh
 ```
 
-The command compiles once and writes `granary-client.deb`, `granary-client.rpm`,
-`granary-server.deb` and `granary-server.rpm` in the directory where you ran it.
+The command compiles once, links the programs a second time to
+[check their signature code](#check-the-signature-code-of-the-programs), and
+writes `granary-client.deb`, `granary-client.rpm`, `granary-server.deb` and
+`granary-server.rpm` in the directory where you ran it.
 It also writes `granary-client.cdx.json` and `granary-server.cdx.json` beside the
 packages. Each CycloneDX 1.6 SBOM describes the binary and its linked parts.
 Its scope is the executable inside the package. The other installed files
@@ -204,11 +206,14 @@ The script has these limits:
   further into that C code, which names every algorithm.
 - It does not notice signature code that it has no name for, such as our own or
   that of a new package. Only review finds that.
+- The second link must load the same code and data as the released program. That
+  comparison leaves out the address where the program starts and the size of its
+  zeroed memory (`.bss`).
 - The container and macOS programs are not checked. `cargo deny` covers only
   their packages.
 
 The script also accepts the Nix adapter programs and the command that builds
-them. No build checks those programs yet.
+them. No build checks those programs yet. They get the check when CI builds them.
 
 ## Software bills of materials
 

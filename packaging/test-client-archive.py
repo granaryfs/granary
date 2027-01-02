@@ -524,6 +524,9 @@ pub mod ptr {
 pub mod ec {
     #[inline(never)] pub fn sign(data: &[u8]) -> u8 { core::hint::black_box(data)[0] ^ 64 }
 }
+pub mod pqdsa {
+    #[inline(never)] pub fn sign(data: &[u8]) -> u8 { core::hint::black_box(data)[0] ^ 96 }
+}
 pub mod signature {
     pub struct UnparsedPublicKey<'a>(pub &'a [u8]);
     impl UnparsedPublicKey<'_> {
@@ -543,7 +546,13 @@ pub struct Rsa;
 impl Signer for Rsa { fn sign(&self, data: &[u8]) -> u8 { aws_lc_rs::rsa::sign(data) ^ 16 } }
 """
 RUSTLS = """#![no_std]
-#[inline(never)] pub fn handshake(data: &[u8]) -> u8 { aws_lc_rs::ec::sign(core::hint::black_box(data)) ^ 128 }
+#[inline(never)] pub fn handshake(data: &[u8]) -> u8 {
+    let data = core::hint::black_box(data);
+    aws_lc_rs::ec::sign(data) ^ aws_lc_rs::pqdsa::sign(data)
+}
+pub trait Key { fn sign(&self, data: &[u8]) -> u8; }
+pub struct Boxed<T>(pub T);
+impl<T: Key> Key for Boxed<T> { #[inline(never)] fn sign(&self, data: &[u8]) -> u8 { self.0.sign(data) ^ 2 } }
 """
 GRAN = """
 use std::hint::black_box;
@@ -579,11 +588,12 @@ class SignatureCodeTests(ScratchTest):
         scratch = self.scratch()
         if readelf:
             write(scratch / "bin/readelf", f"#!/bin/sh\n{shutil.which('readelf')} \"$@\" | awk {shlex.quote(readelf)}\n").chmod(0o755)
-        gran = scratch / "release/gran"
+        # The linker options must also work with a comma in the path.
+        gran = scratch / "release,1/gran"
         gran.parent.mkdir()
         rustc = "rustc --edition 2024 -O -C link-arg=-fuse-ld=bfd -C codegen-units=1 -C symbol-mangling-version=v0 -L ."
         uses = "--extern aws_lc_rs --extern object_store --extern rustls"
-        build = f"{rustc} --crate-name gran {uses} -o release/gran gran.rs"
+        build = f"{rustc} --crate-name gran {uses} -o release,1/gran gran.rs"
         for name, source, command in (
             ("aws_lc_rs", AWS_LC_RS, f"{rustc} --crate-type rlib aws_lc_rs.rs"),
             ("object_store", library, f"{rustc} --crate-type rlib --extern aws_lc_rs object_store.rs"),
@@ -649,12 +659,38 @@ sys.exit(script["main"](sys.argv[3:]))
                             "nothing matches the allowed caller gran::store::, so remove it from ALLOWED, "
                             "or correct it if a name changed")
 
-    def test_ecdsa_is_allowed_only_through_the_tls_crates(self):
+    def test_ecdsa_and_ml_dsa_are_allowed_only_through_the_tls_crates(self):
         result = self.check("black_box(rustls::handshake(key));")
         self.assertEqual((result.returncode, result.stderr), (0, ""))
-        result = self.check("black_box((rustls::handshake(key), pin::sign(key)));", "mod pin { #[inline(never)] "
-                            "pub fn sign(key: &[u8]) -> u8 { aws_lc_rs::ec::sign(key) ^ 32 } }")
-        self.assert_refused(result, self.new_use("gran::pin::sign", "aws_lc_rs::ec::sign"))
+        for function in (EC_SIGN, "aws_lc_rs::pqdsa::sign"):
+            with self.subTest(function=function):
+                result = self.check("black_box((rustls::handshake(key), pin::sign(key)));", "mod pin { #[inline(never)] "
+                                    f"pub fn sign(key: &[u8]) -> u8 {{ {function}(key) ^ 32 }} }}")
+                self.assert_refused(result, self.new_use("gran::pin::sign", function))
+
+    def test_a_granaryfs_type_inside_a_library_type_is_refused(self):
+        # The library calls the method through a trait object, so no other GranaryFS function is on the path.
+        result = self.check("black_box(&rustls::Boxed(pin::Key) as &dyn rustls::Key).sign(key);", """
+mod pin {
+    pub struct Key;
+    impl rustls::Key for Key { #[inline(always)] fn sign(&self, data: &[u8]) -> u8 { aws_lc_rs::ec::sign(data) ^ 32 } }
+}
+""")
+        self.assert_refused(result, self.new_use("<rustls::Boxed<gran::pin::Key> as rustls::Key>::sign", EC_SIGN))
+
+    def test_the_shared_functions_are_signature_code(self):
+        # These are the names in the real programs, with their versions and hashes.
+        pointer = "<aws_lc_rs[eb3d]::ptr::ManagedPointer<*mut aws_lc_sys[8b3a]::universal_crypto::evp_pkey_st>>::"
+        for symbol in (f"{pointer}sign::<aws_lc_rs[eb3d]::rsa::signature::configure_rsa_pkcs1_pss_padding>",
+                       f"{pointer}sign_digest::<<aws_lc_rs[eb3d]::rsa::key::KeyPair>::sign_digest::{{closure#0}}>",
+                       f"{pointer}verify::<aws_lc_rs[eb3d]::rsa::signature::configure_rsa_pkcs1_pss_padding>",
+                       f"{pointer}verify_digest_sig::<aws_lc_rs[eb3d]::rsa::signature::verify_rsa_digest_signature::{{closure#0}}>",
+                       "aws_lc_0_44_0_EVP_DigestSign", "aws_lc_0_44_0_EVP_DigestVerify",
+                       "aws_lc_0_44_0_EVP_PKEY_sign", "aws_lc_0_44_0_EVP_PKEY_verify"):
+            with self.subTest(symbol=symbol):
+                name = SIGNATURES["plain_name"](symbol)
+                self.assertTrue(SIGNATURES["SIGNATURE_CODE"].match(name))
+                self.assertTrue(SIGNATURES["SHARED_CODE"].match(name))
 
     def test_inlined_use_of_an_existing_key_is_refused(self):
         # The compiler leaves only the code that all algorithms share, or the C function below it.
@@ -683,7 +719,7 @@ mod pin {
     def test_a_second_link_without_references_is_refused(self):
         for part, sections in (("code", "'.rela.text*'"), ("data", "'.rela.*data*' --remove-section='.rela.*array'")):
             with self.subTest(part=part):
-                result = self.check(second=f"{{build}} && objcopy --remove-section={sections} release/gran")
+                result = self.check(second=f"{{build}} && objcopy --remove-section={sections} release,1/gran")
                 self.assertEqual(result.returncode, 2)
                 self.assertEqual(result.stderr, f"Could not check the signature code: gran has no references from {part}, "
                                  "so link it with a linker that keeps them\n")
@@ -715,13 +751,49 @@ mod pin {
     def test_a_second_path_from_init_is_refused(self):
         # The allowed path names hook. The one from .init has only the place in the section, as a jump table does.
         library = f"""{OBJECT_STORE}
-core::arch::global_asm!(".pushsection .text.hook,\\"ax\\"", ".globl hook", "hook: 9: .long {{sign}} - .", ".skip 8", ".popsection",
+core::arch::global_asm!(".pushsection .text.hook,\\"ax\\"", ".globl hook", "hook: .long {{sign}} - .", "9: .skip 8", ".popsection",
     ".pushsection .init,\\"ax\\"", ".long 9b - .", ".popsection", sign = sym aws_lc_rs::rsa::sign);
 unsafe extern "C" {{ fn hook(); }}
 #[inline(never)] pub fn put() -> bool {{ core::hint::black_box(hook as *const ()).is_null() }}
 """
         result = self.check(library=library, program=GRAN.replace("object_store::fetch(", "u8::from(object_store::put()) ^ object_store::fetch("))
         self.assert_refused(result, self.new_use("no GranaryFS function", RSA_SIGN))
+
+    def test_a_table_of_functions_counts_and_a_jump_table_does_not(self):
+        # Both hold distances from their own start. The first names the start of hook, the second a place inside it.
+        for place, callers in (("here", ["gran::main"]), ("here + 4", [])):
+            with self.subTest(place=place):
+                library = f"""{OBJECT_STORE}
+core::arch::global_asm!(".pushsection .text.hook,\\"ax\\"", ".globl hook", "hook: here: .long {{sign}} - .", ".skip 8", ".popsection",
+    ".pushsection .rodata.table,\\"a\\"", ".globl table", "table: .long here + 6 - table, {place} - table", ".popsection",
+    sign = sym aws_lc_rs::rsa::sign);
+unsafe extern "C" {{ fn hook(); static table: u8; }}
+#[inline(never)] pub fn put() -> bool {{ core::hint::black_box(hook as *const ()).is_null() }}
+#[inline(never)] pub fn pick() -> bool {{ core::hint::black_box(&raw const table).is_null() }}
+"""
+                result = self.check("black_box(object_store::pick());", library=library, program=GRAN.replace(
+                    "object_store::fetch(", "u8::from(object_store::put()) ^ object_store::fetch("))
+                self.assertEqual(result.stderr.splitlines(), [f"gran: {self.new_use(caller, RSA_SIGN)}" for caller in callers])
+                self.assertEqual(result.returncode, int(bool(callers)))
+
+    def test_a_function_outside_the_known_sections_is_refused(self):
+        # The linker's map lists a section without a dot in another form.
+        for name, call, item in (
+            ("gran::pin::check", "pin::check(key)", 'mod pin { #[unsafe(link_section = "signing")] #[inline(never)] '
+             "pub fn check(key: &[u8]) -> bool { !aws_lc_rs::signature::UnparsedPublicKey(key).verify() } }"),
+            ("aws_lc_rs::ed25519::verify", "sign as *const ()", """unsafe extern "C" { #[link_name = "_RNvNtCs1_9aws_lc_rs7ed255196verify"] fn sign(); }
+std::arch::global_asm!(".pushsection signing,\\"ax\\"", ".globl _RNvNtCs1_9aws_lc_rs7ed255196verify",
+    "_RNvNtCs1_9aws_lc_rs7ed255196verify: .skip 8", ".popsection");"""),
+        ):
+            with self.subTest(name=name):
+                result = self.check(f"black_box({call});", item)
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stderr, f"Could not check the signature code: the map of gran has no section for {name}\n")
+
+    def test_a_cancelled_check_puts_the_program_back(self):
+        # The parent of the build's shell is the check.
+        result = self.check(second="{build} && kill -TERM $PPID && exec sleep 1")
+        self.assertEqual(result.returncode, -signal.SIGINT)
 
     def test_an_allowed_caller_may_not_reach_other_signature_code(self):
         # The second name only starts like the allowed one.
