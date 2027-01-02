@@ -4,7 +4,7 @@
 
 Use native x86_64 or arm64 GNU/Linux, the Rust toolchain pinned in
 `rust-toolchain.toml` with `rust-src`, a C compiler, musl tools, CMake,
-pkg-config, Python 3.11 or newer, `readelf`, curl and `shasum`. Install the musl
+pkg-config, Python 3.11 or newer, GNU binutils, curl and `shasum`. Install the musl
 target for the build machine.
 
 | Build machine | Command |
@@ -18,8 +18,10 @@ Run the build from the repository root.
 sh packaging/build-packages.sh
 ```
 
-The command compiles once and writes `granary-client.deb`, `granary-client.rpm`,
-`granary-server.deb` and `granary-server.rpm` in the directory where you ran it.
+The command compiles the dependencies once. It builds the programs themselves a
+second time to [check their signature code](#check-the-signature-code-of-the-programs).
+It writes `granary-client.deb`, `granary-client.rpm`, `granary-server.deb` and
+`granary-server.rpm` in the directory where you ran it.
 It also writes `granary-client.cdx.json` and `granary-server.cdx.json` beside the
 packages. Each CycloneDX 1.6 SBOM describes the binary and its linked parts.
 Its scope is the executable inside the package. The other installed files
@@ -175,6 +177,50 @@ To add a file to the archive, install it in `build-client-archive.sh`, list it
 in `FILES` in `check-client-archive.py` and in the expected list in
 `test-client-archive.py`. In the mount guide, add it to the table and to the
 steps for installing and removing.
+
+## Check the signature code of the programs
+
+`build-static-client.sh` links both programs a second time and runs
+`check-signature-code.py` on them. The script finds the GranaryFS functions that
+can reach Ed25519 or RSA code. It also finds those that reach ECDSA, ML-DSA or
+the code that all algorithms share without rustls, rustls-webpki or rcgen. A
+path through a generic function of these three with a GranaryFS type still
+counts, because our code can be inlined there. The build fails if one is not on
+its lists. It also fails if an entry no longer has a use, so remove the entry
+together with the use. `ALLOWED` holds the `object_store` client, the ML-DSA-87
+key of the server's loopback identity and the signature checks of Nix narinfo
+files. Each entry names every signature function that it admits. `KNOWN` holds
+the uses that an open issue removes. Add nothing to `KNOWN`.
+
+The script has these limits:
+
+- It cannot see which curve or ML-DSA parameter set a function uses. Below
+  rustls, rustls-webpki and rcgen, P-256 and P-521 look like P-384, and
+  ML-DSA-44 and ML-DSA-65 look like ML-DSA-87. The handshake and signature tests
+  must refuse those.
+- It misses a new algorithm constant inside an allowed caller.
+- A function that the compiler inlined counts as a part of its caller. So a new
+  use inside a listed caller passes if it ends at the same signature function.
+- If a GranaryFS function calls through a pointer or a trait object that it was
+  given, the check names the function that chose the target, not the caller.
+- It knows four functions of AWS-LC that sign and verify, and does not look
+  further into that C code, which names every algorithm.
+- It gives no line for a signature function that only rustls, rustls-webpki or
+  rcgen reach, if only a path around them counts, or for functions that only call
+  each other.
+- It misses a table of functions that starts in the middle of a section. The
+  compiler gives each table a section of its own. It also misses an entry that
+  counts from itself if the first entry of its table names no function.
+- It does not notice signature code that it has no name for, such as our own or
+  that of a new package. Only review finds that.
+- The second link must load the same code and data as the released program. That
+  comparison leaves out the address where the program starts and the size of its
+  zeroed memory (`.bss`).
+- The container and macOS programs are not checked. `cargo deny` covers only
+  their packages.
+
+The script also accepts the Nix adapter programs and the command that builds
+them. No build checks those programs yet. They get the check when CI builds them.
 
 ## Software bills of materials
 

@@ -4,6 +4,7 @@
 
 """Check the static client archive build, its checker and its third-party notices."""
 
+from contextlib import redirect_stderr
 import gzip
 import hashlib
 import io
@@ -28,6 +29,7 @@ from unittest import mock
 PACKAGING = Path(__file__).resolve().parent
 CHECKER = run_path(str(PACKAGING / "check-client-archive.py"))
 NOTICES = CHECKER["NOTICES"]
+SIGNATURES = run_path(str(PACKAGING / "check-signature-code.py"))
 DEBIAN = run_path(str(PACKAGING / "test-descriptions.py"))
 TARGET = NOTICES["TARGET"]
 TOP = "granary-client-0.0.1-alpha.1-linux-x86_64"
@@ -476,7 +478,15 @@ class StaticClientBuildTest(ScratchTest):
         for name, command in (("cargo", cargo),
                               ("rustc", DEBIAN["rustc_stand_in"](build.sysroot).replace("aarch64-unknown-linux-gnu", host))):
             write(tools / name, f"#!/bin/sh\n{command}\n").chmod(0o755)
-        (tools / "python3").symlink_to(sys.executable)
+        # The stand-in programs hold no Rust code, and SignatureCodeTests covers this script.
+        write(tools / "python3", f"""#!/bin/sh
+case "$2" in
+    packaging/check-signature-code.py)
+        printf '%s\\n' "$CARGO_ENCODED_RUSTFLAGS" "$@" > {shlex.quote(str(build.scratch / "signature-code"))}
+        exit "${{SIGNATURE_CODE_STATUS:-0}}" ;;
+    *) exec {shlex.quote(sys.executable)} "$@" ;;
+esac
+""").chmod(0o755)
         work = build.scratch / "work"
         work.mkdir(exist_ok=True)
         env = {
@@ -488,6 +498,434 @@ class StaticClientBuildTest(ScratchTest):
         result = subprocess.run(["/bin/sh", str((source or PACKAGING.parent) / "packaging" / script), *arguments], cwd=work, env=env,
                                 stdout=stdout, stderr=subprocess.PIPE, text=True, timeout=60)
         return build, work / ARCHIVE, result
+
+
+# Small crates with the names and layers of the real ones, which link in a second.
+AWS_LC_RS = """#![no_std]
+pub mod ed25519 {
+    pub struct EdDSAParameters;
+    impl EdDSAParameters {
+        #[inline(never)] pub fn verify_sig(&self, key: &[u8]) -> bool { core::hint::black_box(key).len() == 32 }
+    }
+}
+pub mod rsa {
+    #[inline(never)] pub fn sign(data: &[u8]) -> u8 { core::hint::black_box(data)[0] ^ 1 }
+    #[inline(never)] pub fn sign_with<const SIZE: u8>(data: &[u8]) -> u8 { core::hint::black_box(data)[0] ^ SIZE }
+}
+pub mod ptr {
+    pub struct ManagedPointer;
+    impl ManagedPointer {
+        #[inline(never)] pub fn sign(&self, data: &[u8]) -> u8 { core::hint::black_box(data)[0] ^ 3 }
+        #[inline(always)] pub fn verify(&self, data: &[u8]) -> u8 { aws_lc_0_1_0_EVP_DigestVerify(data[0]) }
+    }
+    #[unsafe(no_mangle)] #[inline(never)]
+    pub extern "C" fn aws_lc_0_1_0_EVP_DigestVerify(data: u8) -> u8 { core::hint::black_box(data) ^ 5 }
+}
+pub mod ec {
+    #[inline(never)] pub fn sign(data: &[u8]) -> u8 { core::hint::black_box(data)[0] ^ 64 }
+}
+pub mod pqdsa {
+    #[inline(never)] pub fn sign(data: &[u8]) -> u8 { core::hint::black_box(data)[0] ^ 96 }
+}
+pub mod signature {
+    pub struct UnparsedPublicKey<'a>(pub &'a [u8]);
+    impl UnparsedPublicKey<'_> {
+        #[inline(always)] pub fn verify(&self) -> bool { crate::ed25519::EdDSAParameters.verify_sig(self.0) }
+    }
+    pub struct KeyPair;
+    impl KeyPair {
+        #[inline(always)] pub fn sign(&self, data: &[u8]) -> u8 { crate::ptr::ManagedPointer.sign(data) }
+        #[inline(always)] pub fn verify(&self, data: &[u8]) -> u8 { crate::ptr::ManagedPointer.verify(data) }
+    }
+}
+"""
+OBJECT_STORE = """#![no_std]
+#[inline(never)] pub fn fetch(data: &[u8]) -> u8 { aws_lc_rs::rsa::sign(core::hint::black_box(data)) ^ 4 }
+pub trait Signer { fn sign(&self, data: &[u8]) -> u8; }
+pub struct Rsa;
+impl Signer for Rsa { fn sign(&self, data: &[u8]) -> u8 { aws_lc_rs::rsa::sign(data) ^ 16 } }
+"""
+RUSTLS = """#![no_std]
+#[inline(never)] pub fn handshake(data: &[u8]) -> u8 {
+    let data = core::hint::black_box(data);
+    aws_lc_rs::ec::sign(data) ^ aws_lc_rs::pqdsa::sign(data)
+}
+#[inline(never)] pub fn old_handshake(data: &[u8]) -> u8 {
+    let data = core::hint::black_box(data);
+    aws_lc_rs::rsa::sign(data) ^ u8::from(aws_lc_rs::ed25519::EdDSAParameters.verify_sig(data))
+}
+pub trait Key { fn sign(&self, data: &[u8]) -> u8; }
+pub struct Boxed<T>(pub T);
+impl<T: Key> Key for Boxed<T> { #[inline(never)] fn sign(&self, data: &[u8]) -> u8 { self.0.sign(data) ^ 2 } }
+#[inline(never)] pub fn use_key<T: Key>(key: &T, data: &[u8]) -> u8 { key.sign(core::hint::black_box(data)) ^ 6 }
+"""
+GRAN = """
+use std::hint::black_box;
+mod card {
+    #[inline(never)] pub fn check(key: &[u8]) -> bool { aws_lc_rs::signature::UnparsedPublicKey(key).verify() }
+}
+mod store {
+    #[inline(never)] pub fn load(key: &[u8]) -> u8 { object_store::fetch(std::hint::black_box(key)) ^ 8 }
+}
+fn main() {
+    let key = black_box(b"key".as_slice());
+    black_box((card::check(key), store::load(key)));
+"""
+VERIFY = "<aws_lc_rs::ed25519::EdDSAParameters>::verify_sig"
+RSA_SIGN = "aws_lc_rs::rsa::sign"
+RSA_SIGN_WITH = "aws_lc_rs::rsa::sign_with"
+EC_SIGN = "aws_lc_rs::ec::sign"
+DIGEST_VERIFY = "aws_lc_0_1_0_EVP_DigestVerify"
+# One function that verifies through the wrapper that leaves only DIGEST_VERIFY.
+PIN_VERIFY = "mod pin { #[inline(never)] pub fn verify(key: &[u8]) -> u8 { aws_lc_rs::signature::KeyPair.verify(key) ^ 64 } }"
+
+
+@unittest.skipUnless(sys.platform == "linux", "check-signature-code.py reads ELF programs linked by GNU ld")
+class SignatureCodeTests(ScratchTest):
+    """Check programs made from crates that have the names of the real ones."""
+
+    def check(self, calls="", items="", *, program=GRAN, library=OBJECT_STORE, second="{build}", readelf="",
+              allowed=(("gran::store::", "object_store", (RSA_SIGN,)),), known=(("gran::card::check", VERIFY),)):
+        """Link gran from the template with more calls and items, then check it against the lists.
+
+        With readelf, change the output of that tool with an awk program.
+        """
+        scratch = self.scratch()
+        if readelf:
+            write(scratch / "bin/readelf", f"#!/bin/sh\n{shutil.which('readelf')} \"$@\" | awk {shlex.quote(readelf)}\n").chmod(0o755)
+        # The linker options must also work with a comma in the path.
+        gran = scratch / "release,1/gran"
+        gran.parent.mkdir()
+        rustc = "rustc --edition 2024 -O -C link-arg=-fuse-ld=bfd -C codegen-units=1 -C symbol-mangling-version=v0 -L ."
+        uses = "--extern aws_lc_rs --extern object_store --extern rustls"
+        build = f"{rustc} --crate-name gran {uses} -o release,1/gran gran.rs"
+        for name, source, command in (
+            ("aws_lc_rs", AWS_LC_RS, f"{rustc} --crate-type rlib aws_lc_rs.rs"),
+            ("object_store", library, f"{rustc} --crate-type rlib --extern aws_lc_rs object_store.rs"),
+            ("rustls", RUSTLS, f"{rustc} --crate-type rlib --extern aws_lc_rs rustls.rs"),
+            ("gran", f"{program}{calls}}}\n{items}", build),
+        ):
+            write(scratch / f"{name}.rs", source)
+            result = subprocess.run(shlex.split(command), cwd=scratch, capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        released = gran.read_bytes()
+        lists = {"ALLOWED": {"gran": allowed}, "KNOWN": {"gran": dict.fromkeys(known, "#1")}}
+        result = subprocess.run(
+            [sys.executable, "-I", "-c", """
+from ast import literal_eval
+from runpy import run_path
+import sys
+script = run_path(sys.argv[1])
+script["main"].__globals__.update(literal_eval(sys.argv[2]))
+sys.exit(script["main"](sys.argv[3:]))
+""", PACKAGING / "check-signature-code.py", repr(lists), gran, "--", "sh", "-c", second.format(build=build)],
+            env={**os.environ, "PATH": f"{scratch / 'bin'}:{os.environ['PATH']}"}, cwd=scratch, capture_output=True, text=True, timeout=60)
+        # The released program stays as it was, and nothing else stays beside it.
+        self.assertEqual(gran.read_bytes(), released)
+        self.assertEqual(list(gran.parent.iterdir()), [gran])
+        return result
+
+    def assert_refused(self, result, *problems):
+        """Expect a failed check with exactly these lines."""
+        self.assertEqual(result.stderr.splitlines(), [f"gran: {problem}" for problem in problems])
+        self.assertEqual(result.returncode, 1)
+
+    @staticmethod
+    def new_use(caller, function):
+        """Return the line for a caller without an entry."""
+        return f"{caller} reaches {function}, which GranaryFS code must not use"
+
+    def test_a_program_with_only_listed_callers_passes(self):
+        result = self.check()
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(result.stdout, "Signature code in gran: 1 allowed uses, 1 to remove\n")
+
+    def test_an_inlined_wrapper_is_noticed_by_the_function_below_it(self):
+        self.assert_refused(self.check(known=()), self.new_use("gran::card::check", VERIFY))
+
+    def test_a_second_caller_of_a_listed_function_is_refused(self):
+        result = self.check("black_box(pin::check(key));", "mod pin { #[inline(never)] pub fn check(key: &[u8]) -> bool "
+                            "{ !aws_lc_rs::signature::UnparsedPublicKey(key).verify() } }")
+        self.assert_refused(result, self.new_use("gran::pin::check", VERIFY))
+
+    def test_a_path_through_only_a_trait_object_is_refused(self):
+        # main names only the table of the trait object, which names the function that signs.
+        result = self.check("black_box(&object_store::Rsa as &dyn object_store::Signer).sign(key);")
+        self.assert_refused(result, self.new_use("gran::main", RSA_SIGN))
+
+    def test_a_new_caller_of_an_allowed_library_is_refused(self):
+        result = self.check("black_box(config::open(key));", "mod config { #[inline(never)] "
+                            "pub fn open(key: &[u8]) -> u8 { object_store::fetch(key) ^ 32 } }")
+        self.assert_refused(result, self.new_use("gran::config::open", RSA_SIGN))
+
+    def test_an_allowed_caller_may_not_go_around_its_library(self):
+        result = self.check(program=GRAN.replace("object_store::fetch(", "aws_lc_rs::rsa::sign("))
+        self.assert_refused(result, self.new_use("gran::store::load", RSA_SIGN),
+                            "nothing matches the allowed caller gran::store::, so remove it from ALLOWED, "
+                            "or correct it if a name changed")
+
+    def test_ecdsa_and_ml_dsa_are_allowed_only_through_the_tls_crates(self):
+        result = self.check("black_box(rustls::handshake(key));")
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        for function in (EC_SIGN, "aws_lc_rs::pqdsa::sign"):
+            with self.subTest(function=function):
+                result = self.check("black_box((rustls::handshake(key), pin::sign(key)));", "mod pin { #[inline(never)] "
+                                    f"pub fn sign(key: &[u8]) -> u8 {{ {function}(key) ^ 32 }} }}")
+                self.assert_refused(result, self.new_use("gran::pin::sign", function))
+
+    def test_ed25519_and_rsa_through_the_tls_crates_are_refused(self):
+        result = self.check("black_box(rustls::old_handshake(key));")
+        self.assert_refused(result, self.new_use("gran::main", VERIFY), self.new_use("gran::main", RSA_SIGN))
+
+    def test_a_granaryfs_type_inside_library_code_is_refused(self):
+        # The library calls the first method through a trait object, so no other GranaryFS function is on the path.
+        # The second is inlined into a generic function of the library, so its caller counts.
+        for call, caller in (("black_box(&rustls::Boxed(pin::Key) as &dyn rustls::Key).sign(key)",
+                              "<rustls::Boxed<gran::pin::Key> as rustls::Key>::sign"),
+                             ("rustls::use_key(&pin::Key, key)", "gran::main")):
+            with self.subTest(call=call):
+                result = self.check(f"black_box({call});", """
+mod pin {
+    pub struct Key;
+    impl rustls::Key for Key { #[inline(always)] fn sign(&self, data: &[u8]) -> u8 { aws_lc_rs::ec::sign(data) ^ 32 } }
+}
+""")
+                self.assert_refused(result, self.new_use(caller, EC_SIGN))
+
+    def test_a_projected_type_keeps_its_crate(self):
+        name = SIGNATURES["plain_name"]("<<rustls[1a]::A<u8> as core[2b]::ops::Deref>::Target>::method::<<u8 as core[2b]::ops::Add>::Output>")
+        self.assertEqual(name, "<<rustls::A as core::ops::Deref>::Target>::method")
+        self.assertIn("rustls", SIGNATURES["crates_of"](name))
+
+    def test_the_shared_functions_are_signature_code(self):
+        # These are the names in the real programs, with their versions and hashes.
+        pointer = "<aws_lc_rs[eb3d]::ptr::ManagedPointer<*mut aws_lc_sys[8b3a]::universal_crypto::evp_pkey_st>>::"
+        for symbol in (f"{pointer}sign::<aws_lc_rs[eb3d]::rsa::signature::configure_rsa_pkcs1_pss_padding>",
+                       f"{pointer}sign_digest::<<aws_lc_rs[eb3d]::rsa::key::KeyPair>::sign_digest::{{closure#0}}>",
+                       f"{pointer}verify::<aws_lc_rs[eb3d]::rsa::signature::configure_rsa_pkcs1_pss_padding>",
+                       f"{pointer}verify_digest_sig::<aws_lc_rs[eb3d]::rsa::signature::verify_rsa_digest_signature::{{closure#0}}>",
+                       "aws_lc_0_44_0_EVP_DigestSign", "aws_lc_0_44_0_EVP_DigestVerify",
+                       "aws_lc_0_44_0_EVP_PKEY_sign", "aws_lc_0_44_0_EVP_PKEY_verify"):
+            with self.subTest(symbol=symbol):
+                name = SIGNATURES["plain_name"](symbol)
+                self.assertTrue(SIGNATURES["SIGNATURE_CODE"].match(name))
+                self.assertTrue(SIGNATURES["SHARED_CODE"].match(name))
+
+    def test_inlined_use_of_an_existing_key_is_refused(self):
+        # The compiler leaves only the code that all algorithms share, or the C function below it.
+        result = self.check("black_box((pin::sign(key), pin::verify(key)));", """
+mod pin {
+    use aws_lc_rs::signature::KeyPair;
+    #[inline(never)] pub fn sign(key: &[u8]) -> u8 { KeyPair.sign(key) ^ 32 }
+    #[inline(never)] pub fn verify(key: &[u8]) -> u8 { KeyPair.verify(key) ^ 64 }
+}
+""")
+        self.assert_refused(result, self.new_use("gran::pin::sign", "<aws_lc_rs::ptr::ManagedPointer>::sign"),
+                            self.new_use("gran::pin::verify", "aws_lc_0_1_0_EVP_DigestVerify"))
+
+    def test_a_direct_path_counts_beside_one_through_the_library(self):
+        # Both signature functions have the same plain name. The one from the library comes last in the program.
+        library = f"""{OBJECT_STORE}
+#[inline(never)] pub fn put(data: &[u8]) -> u8 {{ aws_lc_rs::rsa::sign_with::<1>(core::hint::black_box(data)) ^ 4 }}
+"""
+        allowed = (("gran::store::", "object_store", (RSA_SIGN_WITH,)),)
+        result = self.check(library=library, allowed=allowed, program=GRAN.replace(
+            "object_store::fetch(std::hint::black_box(key))", "(object_store::put(key) ^ aws_lc_rs::rsa::sign_with::<2>(key))"))
+        self.assert_refused(result, self.new_use("gran::store::load", RSA_SIGN_WITH),
+                            "nothing matches the allowed caller gran::store::, so remove it from ALLOWED, "
+                            "or correct it if a name changed")
+
+    def test_a_second_link_without_references_is_refused(self):
+        for part, sections in (("code", "'.rela.text*'"), ("data", "'.rela.*data*' --remove-section='.rela.*array'")):
+            with self.subTest(part=part):
+                result = self.check(second=f"{{build}} && objcopy --remove-section={sections} release,1/gran")
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stderr, f"Could not check the signature code: gran has no references from {part}, "
+                                 "so link it with a linker that keeps them\n")
+
+    def test_a_reference_that_the_script_cannot_read_is_refused(self):
+        result = self.check(readelf='/verify_sig/ { sub(/ R_/, " X_") } 1')
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("gran has a reference that this script cannot read", result.stderr)
+
+    def test_a_symbol_that_the_script_cannot_read_is_refused(self):
+        result = self.check("black_box(pin::verify(key));", PIN_VERIFY,
+                            readelf=f'/{DIGEST_VERIFY}$/ {{ sub(/ FUNC /, " <unknown>: 7 ") }} 1')
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("gran has a symbol that this script cannot read", result.stderr)
+
+    def test_an_indirect_function_with_tags_keeps_its_name(self):
+        # readelf prints tags after the visibility, and the last one has a space.
+        result = self.check("black_box(pin::verify(key));", PIN_VERIFY, readelf=f"""/{DIGEST_VERIFY}$/ {{
+            sub(/ FUNC /, " IFUNC "); sub(/ DEFAULT /, " DEFAULT [VARIANT_PCS] [<other>: 80] ") }} 1""")
+        self.assert_refused(result, self.new_use("gran::pin::verify", DIGEST_VERIFY))
+
+    def test_overlapping_sections_are_refused(self):
+        # The first section of code gets a size that reaches into the next ones.
+        result = self.check(second="{build} && sed -i -E '0,/^( \\.text +0x0*[1-9a-f][0-9a-f]* +0x)[1-9a-f]/s//\\1ffff/' "
+                            '"$SIGNATURE_CODE_MAPS/gran.map"')
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("gran.map has two sections at 0x", result.stderr)
+
+    def test_a_second_path_from_init_is_refused(self):
+        # The allowed path names hook. The one from .init has only the place in the section, as a jump table does.
+        library = f"""{OBJECT_STORE}
+core::arch::global_asm!(".pushsection .text.hook,\\"ax\\"", ".globl hook", "hook: .long {{sign}} - .", "9: .skip 8", ".popsection",
+    ".pushsection .init,\\"ax\\"", ".long 9b - .", ".popsection", sign = sym aws_lc_rs::rsa::sign);
+unsafe extern "C" {{ fn hook(); }}
+#[inline(never)] pub fn put() -> bool {{ core::hint::black_box(hook as *const ()).is_null() }}
+"""
+        result = self.check(library=library, program=GRAN.replace("object_store::fetch(", "u8::from(object_store::put()) ^ object_store::fetch("))
+        self.assert_refused(result, self.new_use("no GranaryFS function", RSA_SIGN))
+
+    def test_a_table_of_functions_counts_and_a_jump_table_does_not(self):
+        # An entry holds the distance from the start of its table or from itself. A table of functions names the
+        # start of hook, and a jump table names places inside it. By chance, the last entry of the last table would
+        # also name the start if it counted from itself. The place 8 is data without a name that points to hook.
+        for entries, callers in (("other - table, here - table", ["gran::main"]), ("other - ., here - .", ["gran::main"]),
+                                 ("here + 6 - table, 8b - table", ["gran::main"]),
+                                 ("here + 6 - table, here + 4 - table", []), ("here + 6 - table, here - .", [])):
+            with self.subTest(entries=entries):
+                library = f"""{OBJECT_STORE}
+core::arch::global_asm!(".pushsection .text.hook,\\"ax\\"", ".globl hook", "hook: here: .long {{sign}} - .", ".skip 8", ".popsection",
+    ".pushsection .text.other,\\"ax\\"", "other: .skip 8", ".popsection",
+    ".pushsection .data.rel.ro.pointer,\\"aw\\"", ".balign 8", "8: .quad hook", ".popsection",
+    ".pushsection .rodata.table,\\"a\\"", ".globl table", "table: .long {entries}", ".popsection", sign = sym aws_lc_rs::rsa::sign);
+unsafe extern "C" {{ fn hook(); static table: u8; }}
+#[inline(never)] pub fn put() -> bool {{ core::hint::black_box(hook as *const ()).is_null() }}
+#[inline(never)] pub fn pick() -> bool {{ core::hint::black_box(&raw const table).is_null() }}
+"""
+                result = self.check("black_box(object_store::pick());", library=library, program=GRAN.replace(
+                    "object_store::fetch(", "u8::from(object_store::put()) ^ object_store::fetch("))
+                self.assertEqual(result.stderr.splitlines(), [f"gran: {self.new_use(caller, RSA_SIGN)}" for caller in callers])
+                self.assertEqual(result.returncode, int(bool(callers)))
+
+    def test_an_arm64_table_of_functions_counts(self):
+        # LLVM writes such a table with this type. The second entry also holds its own place, which is four.
+        references = object.__new__(SIGNATURES["References"])
+        references.sections = [(0x1000, 0x1004), (0x1010, 0x1014), (0x2000, 0x2008)]
+        references.starts, references.named = [0x1000, 0x1010, 0x2000], {0x1000, 0x1010}
+        lines = """Relocation section '.rela.rodata' at offset 0x40 contains 2 entries:
+    Offset             Info             Type               Symbol's Value  Symbol's Name + Addend
+0000000000002000  000000010000013a R_AARCH64_PLT32        0000000000001000 .text + 0
+0000000000002004  000000010000013a R_AARCH64_PLT32        0000000000001000 .text + 14
+
+Relocation section '.rela.text' at offset 0x70 contains 1 entry:
+0000000000001000  000000010000011b R_AARCH64_CALL26       0000000000001000 .text + 10
+"""
+        with mock.patch.dict(references.read_references.__globals__, run_tool=lambda *_: lines):
+            self.assertEqual(references.read_references(Path("gran")), {0: {2}, 1: {0, 2}})
+
+    def test_a_function_outside_the_known_sections_is_refused(self):
+        # The linker's map lists a section without a dot in another form.
+        for name, call, item in (
+            ("gran::pin::check", "pin::check(key)", 'mod pin { #[unsafe(link_section = "signing")] #[inline(never)] '
+             "pub fn check(key: &[u8]) -> bool { !aws_lc_rs::signature::UnparsedPublicKey(key).verify() } }"),
+            ("aws_lc_rs::ed25519::verify", "sign as *const ()", """unsafe extern "C" { #[link_name = "_RNvNtCs1_9aws_lc_rs7ed255196verify"] fn sign(); }
+std::arch::global_asm!(".pushsection signing,\\"ax\\"", ".globl _RNvNtCs1_9aws_lc_rs7ed255196verify",
+    "_RNvNtCs1_9aws_lc_rs7ed255196verify: .skip 8", ".popsection");"""),
+        ):
+            with self.subTest(name=name):
+                result = self.check(f"black_box({call});", item)
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stderr, f"Could not check the signature code: the map of gran has no section for {name}\n")
+
+    def test_a_cancelled_check_puts_the_program_back(self):
+        # The parent of the build's shell is the check, which starts with this test's action for HUP.
+        self.addCleanup(signal.signal, signal.SIGHUP, signal.getsignal(signal.SIGHUP))
+        for name, action, status in (("TERM", signal.SIG_DFL, -signal.SIGINT), ("HUP", signal.SIG_DFL, -signal.SIGINT),
+                                     ("HUP", signal.SIG_IGN, 0)):
+            with self.subTest(name=name, action=action):
+                signal.signal(signal.SIGHUP, action)
+                result = self.check(second=f"{{build}} && kill -{name} $PPID && exec sleep 1")
+                self.assertEqual(result.returncode, status)
+
+    def test_an_allowed_caller_may_not_reach_other_signature_code(self):
+        # The second name only starts like the allowed one.
+        for function, call in ((VERIFY, "u8::from(aws_lc_rs::ed25519::EdDSAParameters.verify_sig(data))"),
+                               (RSA_SIGN_WITH, "aws_lc_rs::rsa::sign_with::<1>(data)")):
+            with self.subTest(function=function):
+                library = f"{OBJECT_STORE}\n#[inline(never)] pub fn put(data: &[u8]) -> u8 {{ {call} ^ 4 }}\n"
+                result = self.check(library=library, program=GRAN.replace(
+                    "object_store::fetch(std::hint::black_box(key))", "(object_store::fetch(key) ^ object_store::put(key))"))
+                self.assert_refused(result, self.new_use("gran::store::load", function))
+
+    def test_no_allowed_caller_admits_another_way_to_get_a_key(self):
+        for program, rows in SIGNATURES["ALLOWED"].items():
+            for caller, crate, _ in rows:
+                for function in ("<aws_lc_rs::ed25519::Ed25519KeyPair>::generate", "<aws_lc_rs::rsa::key::KeyPair>::generate",
+                                 "<aws_lc_rs::pqdsa::key_pair::PqdsaKeyPair>::from_pkcs8"):
+                    with self.subTest(program=program, caller=caller, function=function):
+                        problems = SIGNATURES["find_problems"](program, {(caller, function): {crate}}, rows, {})
+                        self.assertIn(f"{program}: {self.new_use(caller, function)}", problems)
+
+    def test_shared_code_through_a_tls_crate_does_not_hide_the_allowed_library(self):
+        library = f"{OBJECT_STORE}\n#[inline(never)] pub fn put(data: &[u8]) -> u8 {{ aws_lc_rs::ec::sign(data) ^ 4 }}\n"
+        result = self.check(library=library, allowed=(("gran::store::", "object_store", (EC_SIGN,)),), program=GRAN.replace(
+            "object_store::fetch(std::hint::black_box(key))", "(object_store::put(key) ^ rustls::handshake(key))"))
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+
+    def test_missing_arguments_print_the_usage(self):
+        for arguments in ([], ["gran"], ["gran", "--"], ["--", "build"], ["--", "gran", "--", "build"]):
+            with self.subTest(arguments=arguments), redirect_stderr(io.StringIO()) as error:
+                self.assertEqual(SIGNATURES["main"](arguments), 2)
+                self.assertIn("Usage: ", error.getvalue())
+
+    def test_signature_code_without_a_granaryfs_caller_is_refused(self):
+        # The C library calls every function of .init_array before main.
+        library = f"""{OBJECT_STORE}
+extern "C" fn start() {{ core::hint::black_box(aws_lc_rs::ed25519::EdDSAParameters.verify_sig(&[1])); }}
+#[used] #[unsafe(link_section = ".init_array")] static START: extern "C" fn() = start;
+"""
+        # It counts alone and beside the listed caller of the same function.
+        alone = GRAN.replace("aws_lc_rs::signature::UnparsedPublicKey(key).verify()", "key.len() == 32")
+        for program, known in ((alone, ()), (GRAN, (("gran::card::check", VERIFY),))):
+            with self.subTest(known=known):
+                self.assert_refused(self.check(library=library, program=program, known=known),
+                                    self.new_use("no GranaryFS function", VERIFY))
+
+    def test_every_name_of_one_address_counts(self):
+        # The linker may give functions with equal code one address.
+        result = self.check("black_box(sums::add(key));", """
+mod sums { #[inline(never)] pub fn add(key: &[u8]) -> usize { std::hint::black_box(key).len() } }
+std::arch::global_asm!(
+    ".globl _RNvNtCs1_4gran3pin5check", ".set _RNvNtCs1_4gran3pin5check, {check}",
+    ".globl _RNvNtCs1_9aws_lc_rs7ed255196verify", ".set _RNvNtCs1_9aws_lc_rs7ed255196verify, {add}",
+    check = sym card::check, add = sym sums::add);
+""")
+        self.assert_refused(result, self.new_use("gran::main", "aws_lc_rs::ed25519::verify"),
+                            self.new_use("gran::pin::check", VERIFY))
+
+    def test_arm64_mapping_symbols_are_not_names(self):
+        # On arm64 the assembler marks the code of each section with a symbol such as $x.
+        result = self.check(library=OBJECT_STORE + """
+core::arch::global_asm!(".set \\"$x.1\\", {fetch}", fetch = sym fetch);
+""")
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+
+    def test_an_entry_without_a_use_is_refused(self):
+        listed = ("gran::card::check", VERIFY)
+        result = self.check(known=(listed, ("gran::pin::check", VERIFY)),
+                            allowed=(("gran::store::", "object_store", (RSA_SIGN,)), ("gran::config::open", "", (VERIFY,))))
+        self.assert_refused(result, f"gran::pin::check no longer reaches {VERIFY}, so remove this entry of #1 from KNOWN, "
+                            "or correct it if a name changed",
+                            "nothing matches the allowed caller gran::config::open, so remove it from ALLOWED, "
+                            "or correct it if a name changed")
+
+    def test_an_allowed_caller_need_not_reach_every_function_of_its_entry(self):
+        # The compiler can inline one of them on one machine and not on another.
+        result = self.check(allowed=(("gran::store::", "object_store", (RSA_SIGN, RSA_SIGN_WITH)),))
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+
+    def test_a_second_link_with_other_code_or_data_is_refused(self):
+        changed = 'option_env!("CHANGED").is_some()'
+        for part, call in (("code", f"if {changed} {{ black_box(card::check(key)); }}"),
+                           ("data", f"static TABLE: u64 = if {changed} {{ 1 }} else {{ 2 }}; black_box(&TABLE);")):
+            with self.subTest(part=part):
+                result = self.check(call, second="CHANGED=1 {build}")
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stderr, "Could not check the signature code: the second link of gran "
+                                 "has other code or data than the program\n")
 
 
 class ArchiveBuildInputTests(StaticClientBuildTest):
@@ -858,6 +1296,17 @@ class ClientArchiveTests(StaticClientBuildTest):
         arguments = (build.scratch / "cargo-arguments").read_text(encoding="utf-8")
         self.assertIn("-p granary-cli -p granary-client -p granary-server", arguments)
         self.assertIn(f"--locked --release --target {TARGET} ", arguments)
+        # The signature check gets both programs and repeats the same build.
+        flags, *check = (build.scratch / "signature-code").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(flags, (build.scratch / "rustflags").read_text(encoding="utf-8"))
+        separator = check.index("--")
+        self.assertEqual([Path(path).name for path in check[2:separator]], ["gran", "granary-server"])
+        self.assertEqual(check[separator + 1:], ["cargo", *arguments.split()])
+
+    def test_a_failed_signature_check_leaves_no_archive(self):
+        _, archive, result = self.build(environment={"SIGNATURE_CODE_STATUS": "1"})
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(list(archive.parent.iterdir()), [])
 
     def test_other_hosts_and_caller_flags_are_refused(self):
         for options, reason in (({"host": "riscv64gc-unknown-linux-gnu"}, "Found riscv64gc-unknown-linux-gnu"),
