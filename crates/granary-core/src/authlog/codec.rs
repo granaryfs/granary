@@ -8,7 +8,7 @@
 
 use crate::encoding::{Cursor, DecodeError};
 use crate::hash::GrainId;
-use crate::root::VolumeName;
+use crate::root::{self, ACTIVE_ROOT_FORMAT, RootFormat, VolumeName};
 use crate::sheaf::{push_optional_id, push_timestamp, take_id, take_optional_id, take_timestamp};
 
 use super::record::{
@@ -151,10 +151,42 @@ fn encode_submission_identity(out: &mut Vec<u8>, identity: &SubmissionIdentity) 
     out.extend_from_slice(&identity.candidate_id().to_bytes());
 }
 
+/// The fields a decision repeats from its candidate root.
+struct CandidateFields {
+    volume: VolumeName,
+    seq: u64,
+    parent: Option<GrainId>,
+}
+
+/// Decodes a decision's candidate with the strict root decoder of `format`.
+/// `None` covers every way the bytes can fail to be such a root.
+fn decode_candidate(bytes: &[u8], format: RootFormat) -> Option<CandidateFields> {
+    Some(match format {
+        RootFormat::V1 => {
+            let root = root::decode_root(bytes).ok()?;
+            CandidateFields {
+                volume: root.volume,
+                seq: root.seq,
+                parent: root.parent,
+            }
+        }
+        RootFormat::Alpha => {
+            let header = root::alpha::decode_root(bytes).ok()?.doc.header;
+            CandidateFields {
+                volume: header.volume,
+                seq: header.seq,
+                parent: header.parent,
+            }
+        }
+    })
+}
+
+/// Encodes one record body, holding a decision's candidate to `format`.
 pub(crate) fn encode_record_body(
     out: &mut Vec<u8>,
     body: &RecordBody,
     volume: &VolumeName,
+    format: RootFormat,
 ) -> Result<(), EncodeRecordError> {
     match body {
         RecordBody::Decision {
@@ -183,8 +215,8 @@ pub(crate) fn encode_record_body(
                     nanos: decided_at.nanos,
                 });
             }
-            let root = crate::root::decode_root(candidate.as_bytes())
-                .map_err(|_| EncodeRecordError::CandidateNotARoot)?;
+            let root = decode_candidate(candidate.as_bytes(), format)
+                .ok_or(EncodeRecordError::CandidateNotARoot)?;
             if root.volume != *volume {
                 return Err(EncodeRecordError::CandidateVolumeMismatch);
             }
@@ -260,7 +292,9 @@ pub(crate) fn build_mark(
 
 /// One record's wire bytes, plus its 97-byte mark, as a single opaque
 /// value — spec §8's "values are the codec's types, never raw slices".
-/// Only [`encode_append`] builds one, and its `record`/`mark` fields are
+/// Only `encode_append_with_format` builds one. It is visible in this crate
+/// alone, so other crates get one from [`encode_append`], which calls it with
+/// the active root format. The `record`/`mark` fields are
 /// private so a caller cannot move bytes across the record/mark boundary
 /// (a raw `(Vec<u8>, [u8; MARK_LEN])` tuple lets a caller pass
 /// `record||mark` as the record and an empty mark, writing evidence
@@ -328,9 +362,21 @@ impl Append {
 ///
 /// [`DecisionLog::append`]: crate::decisionlog::DecisionLog::append
 pub fn encode_append(envelope: &Envelope, record: &Record) -> Result<Append, EncodeRecordError> {
+    encode_append_with_format(envelope, record, ACTIVE_ROOT_FORMAT)
+}
+
+/// Encodes one record like [`encode_append`], with the candidate root in `format`.
+///
+/// # Errors
+/// As [`encode_append`].
+pub(crate) fn encode_append_with_format(
+    envelope: &Envelope,
+    record: &Record,
+    format: RootFormat,
+) -> Result<Append, EncodeRecordError> {
     let tag = record.body().tag();
     let mut body = Vec::new();
-    encode_record_body(&mut body, record.body(), envelope.volume())?;
+    encode_record_body(&mut body, record.body(), envelope.volume(), format)?;
 
     let mut out = Vec::with_capacity(RECORD_FIXED_LEN + body.len());
     out.push(tag);
@@ -450,11 +496,13 @@ fn decode_submission_identity(c: &mut Cursor<'_>) -> Result<SubmissionIdentity, 
 /// bytes (the caller has already checked `body.len() <=
 /// RECORD_BODY_MAX` against the record header's `body_len`). Strict:
 /// the decoder checks the fields for the record's tag and refuses
-/// trailing bytes after the last field.
+/// trailing bytes after the last field. A decision's candidate must be
+/// a root in `format`.
 pub(crate) fn decode_record_body(
     tag: u8,
     body: &[u8],
     volume: &VolumeName,
+    format: RootFormat,
 ) -> Result<RecordBody, RecordFieldReason> {
     // A reserved tag refuses before any of its body is read: no v1 body
     // is laid out under it.
@@ -479,8 +527,8 @@ pub(crate) fn decode_record_body(
             if identity.candidate_id() != GrainId::of(&candidate_bytes) {
                 return Err(RecordFieldReason::CandidateIdMismatch);
             }
-            let root = crate::root::decode_root(&candidate_bytes)
-                .map_err(|_| RecordFieldReason::CandidateNotARoot)?;
+            let root = decode_candidate(&candidate_bytes, format)
+                .ok_or(RecordFieldReason::CandidateNotARoot)?;
             if root.volume != *volume {
                 return Err(RecordFieldReason::CandidateVolumeMismatch);
             }
@@ -549,7 +597,11 @@ pub(crate) struct DecodedRecord {
 /// does not decode strictly. The caller (`classify`) still owes
 /// the version/epoch-match and the following-mark checks.
 ///
-pub(crate) fn decode_record(bytes: &[u8], volume: &VolumeName) -> Option<DecodedRecord> {
+pub(crate) fn decode_record(
+    bytes: &[u8],
+    volume: &VolumeName,
+    format: RootFormat,
+) -> Option<DecodedRecord> {
     if bytes.len() < RECORD_FIXED_LEN {
         return None;
     }
@@ -576,7 +628,7 @@ pub(crate) fn decode_record(bytes: &[u8], volume: &VolumeName) -> Option<Decoded
         return None;
     }
 
-    let body = decode_record_body(tag, body, volume).ok()?;
+    let body = decode_record_body(tag, body, volume, format).ok()?;
     let record = Record::new(seq, body).ok()?;
     let consumed = preimage_len.checked_add(32)?;
     Some(DecodedRecord {

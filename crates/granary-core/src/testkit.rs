@@ -805,7 +805,7 @@ pub fn cacheindex_decode_probe(data: &[u8]) {
 
 /// Fuzz probe: authority-log classification totality + canonical form.
 ///
-/// Runs [`crate::authlog::classify`] against a FIXED volume name, and
+/// Runs `authlog::classify_with_format` against a FIXED volume name, and
 /// again against the volume the input's own envelope names when it has
 /// a valid one and it DIFFERS from the fixed volume
 /// (`authlog::envelope_volume`) — a mutation that only changes
@@ -814,7 +814,8 @@ pub fn cacheindex_decode_probe(data: &[u8]) {
 /// refuse at the `WrongVolume` check every time. Skipping the second run
 /// when the two volumes already agree avoids paying for the same
 /// classification twice on every corpus seed (they are all built for the
-/// fixed volume).
+/// fixed volume). Each run is made once for v1 and once for alpha
+/// candidate roots.
 ///
 /// For every [`crate::authlog::Classified::Log`] verdict, re-encoding
 /// the envelope and every record+mark must reproduce EXACTLY
@@ -822,44 +823,61 @@ pub fn cacheindex_decode_probe(data: &[u8]) {
 /// probe in this module shares), and `committed_len + tail_len` must
 /// equal `data.len()`. Never panics otherwise: `NoEnvelope` and every
 /// `Err` are both fine.
-pub fn authlog_classify_probe(data: &[u8]) {
+///
+/// Returns the formats in which the input holds a committed record or
+/// decodes as a record body, so a test can require that a seed reaches a
+/// format.
+#[must_use]
+pub fn authlog_classify_probe(data: &[u8]) -> Vec<crate::root::RootFormat> {
     use crate::authlog;
-    use crate::root::VolumeName;
+    use crate::root::{RootFormat, VolumeName};
 
     // The corpus seeds are built for this volume, so a decision seed's
     // candidate root names it and reaches the body decoder's cross-field
     // checks rather than failing its volume check.
     let fixed = VolumeName::new("vol-a".to_owned()).unwrap_or_else(|e| panic!("{e}"));
-    check_authlog_classify(data, &fixed);
+    let named = authlog::envelope_volume(data).filter(|named| *named != fixed);
+    let mut reached = Vec::new();
+    for format in [RootFormat::V1, RootFormat::Alpha] {
+        let mut read = check_authlog_classify(data, &fixed, format);
+        if let Some(named) = &named {
+            read |= check_authlog_classify(data, named, format);
+        }
 
-    if let Some(named) = authlog::envelope_volume(data)
-        && named != fixed
-    {
-        check_authlog_classify(data, &named);
+        // The record-body decoder, driven directly: the first byte is the
+        // tag, the rest is the body. A body it accepts must re-encode to the
+        // same bytes (canonical form), whatever the checks around it would
+        // have said.
+        if let Some((&tag, body)) = data.split_first()
+            && let Ok(decoded) = authlog::decode_record_body(tag, body, &fixed, format)
+        {
+            let mut re = Vec::new();
+            authlog::encode_record_body(&mut re, &decoded, &fixed, format)
+                .unwrap_or_else(|e| panic!("a decoded body must re-encode: {e}"));
+            assert_eq!(
+                re, body,
+                "canonical-form violation (authority log record body)"
+            );
+            read = true;
+        }
+        if read {
+            reached.push(format);
+        }
     }
-
-    // The record-body decoder, driven directly: the first byte is the
-    // tag, the rest is the body. A body it accepts must re-encode to the
-    // same bytes (canonical form), whatever the checks around it would
-    // have said.
-    if let Some((&tag, body)) = data.split_first()
-        && let Ok(decoded) = authlog::decode_record_body(tag, body, &fixed)
-    {
-        let mut re = Vec::new();
-        authlog::encode_record_body(&mut re, &decoded, &fixed)
-            .unwrap_or_else(|e| panic!("a decoded body must re-encode: {e}"));
-        assert_eq!(
-            re, body,
-            "canonical-form violation (authority log record body)"
-        );
-    }
+    reached
 }
 
-fn check_authlog_classify(data: &[u8], volume: &crate::root::VolumeName) {
+/// Classifies `data`, requires the canonical form of its committed prefix
+/// and returns whether that prefix holds a record.
+fn check_authlog_classify(
+    data: &[u8],
+    volume: &crate::root::VolumeName,
+    format: crate::root::RootFormat,
+) -> bool {
     use crate::authlog::{self, Classified};
 
-    let Ok(verdict) = authlog::classify(data, volume) else {
-        return;
+    let Ok(verdict) = authlog::classify_with_format(data, volume, format) else {
+        return false;
     };
     let Classified::Log {
         envelope,
@@ -868,7 +886,7 @@ fn check_authlog_classify(data: &[u8], volume: &crate::root::VolumeName) {
         tail_len,
     } = verdict
     else {
-        return;
+        return false;
     };
     assert_eq!(
         committed_len.checked_add(tail_len),
@@ -877,7 +895,7 @@ fn check_authlog_classify(data: &[u8], volume: &crate::root::VolumeName) {
     );
     let mut re = authlog::encode_envelope(&envelope).as_bytes().to_vec();
     for record in &records {
-        let append = authlog::encode_append(&envelope, record)
+        let append = authlog::encode_append_with_format(&envelope, record, format)
             .unwrap_or_else(|e| panic!("a classified record must re-encode: {e}"));
         re.extend_from_slice(append.record());
         re.extend_from_slice(append.mark());
@@ -887,6 +905,7 @@ fn check_authlog_classify(data: &[u8], volume: &crate::root::VolumeName) {
         data.get(..committed_len).unwrap_or_default(),
         "canonical-form violation (authority log)"
     );
+    !records.is_empty()
 }
 
 /// The input [`runmarker_decode_probe`] decodes a second time: `data` of a
