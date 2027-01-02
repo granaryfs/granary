@@ -26,16 +26,20 @@ that reads it.
 A function that the compiler inlined counts as a part of its caller, so a listed
 caller also covers the functions inside it.
 
-The check cannot see a curve or a parameter set. Below rustls and rustls-webpki,
-P-256 and P-521 look like P-384, and ML-DSA-44 and ML-DSA-65 look like
+The check cannot see a curve or a parameter set. Below rustls, rustls-webpki and
+rcgen, P-256 and P-521 look like P-384, and ML-DSA-44 and ML-DSA-65 look like
 ML-DSA-87. It also misses a new algorithm constant inside an allowed caller. It
 knows four functions of AWS-LC that sign and verify, and does not look further
-into that C code, whose shared tables name every algorithm.
+into that C code, whose shared tables name every algorithm. If a GranaryFS
+function calls through a pointer or a trait object that it was given, the caller
+is the function that named the target, not the one that calls it. Signature code
+that SIGNATURE_CODE does not name stays unseen.
 """
 
 from bisect import bisect_right
 from collections import defaultdict
 from filecmp import cmp
+from itertools import pairwise
 import os
 from pathlib import Path
 import re
@@ -69,38 +73,50 @@ TLS_CRATES = {"rcgen", "rustls", "webpki"}
 CHECK = "<aws_lc_rs::ed25519::EdDSAParameters as aws_lc_rs::signature::VerificationAlgorithm>::verify_sig"
 CHECK_DIGEST = "<aws_lc_rs::ed25519::EdDSAParameters as aws_lc_rs::signature::VerificationAlgorithm>::verify_digest_sig"
 KEY = "<aws_lc_rs::ed25519::Ed25519KeyPair>::"
+LOOPBACK_KEY = "<aws_lc_rs::pqdsa::key_pair::PqdsaKeyPair>::"
 SIGN = "<aws_lc_rs::ptr::ManagedPointer>::sign"
 SEED = "<aws_lc_rs::ed25519::Seed as aws_lc_rs::encoding::AsBigEndian>::as_be_bytes"
 ANY_KEY = "aws_lc_rs::signature::parse_public_key"
 PROVIDER = "rustls::crypto::aws_lc_rs::default_provider"
 # An allowed caller is a function, or a module that ends in ::, then the crate
-# that all its paths must go through and the start of the signature function.
-# The first use is TLS to object stores.
+# that all its paths must go through and the signature functions that it reaches.
+# The first use is object_store. It offers an RSA signer behind a trait object,
+# so each program that makes an object_store client names the signer. Only its
+# Google Cloud client signs with it, and this build leaves that client out. The
+# callers that build the client also reach the TLS provider of reqwest.
+STORE_SIGNER = (
+    "<aws_lc_rs::rsa::key::KeyPair>::from_der",
+    "<aws_lc_rs::rsa::key::KeyPair>::from_pkcs8",
+    "<aws_lc_rs::rsa::key::KeyPair>::public_modulus_len",
+    "<aws_lc_rs::rsa::key::KeyPair>::sign",
+    "<aws_lc_rs::rsa::signature::RsaSignatureEncoding as aws_lc_rs::rsa::signature::RsaEncoding>::encoding",
+)
+STORE_CLIENT = (*STORE_SIGNER, PROVIDER)
 STORE_MODULES = (
-    ("granary_store::backend::", "object_store", ""),
-    ("granary_store::http_client::", "", PROVIDER),
+    ("granary_store::backend::", "object_store", STORE_SIGNER),
+    ("granary_store::http_client::", "", (PROVIDER,)),
 )
 # The second use is the Ed25519 check of a Nix narinfo signature.
 NARINFO_CHECK = (
-    ("<granary_artifact_distribution::nix_release::narinfo::NarInfo>::has_trusted_signature", "",
-     "<aws_lc_rs::ed25519::EdDSAParameters "),
+    ("<granary_artifact_distribution::nix_release::narinfo::NarInfo>::has_trusted_signature", "", (CHECK, CHECK_DIGEST)),
 )
 ALLOWED = {
     "gran": (
         *STORE_MODULES,
-        ("gran::publication::direct", "object_store", ""),
+        ("gran::publication::direct", "object_store", STORE_SIGNER),
         ("<granary_client::direct_deadline::DirectStoreDeadline as granary_core::rootstore::RootStore>::max_seq",
-         "object_store", ""),
-        ("granary_client::route::open_publish_route_with_client_credential", "object_store", ""),
+         "object_store", STORE_SIGNER),
+        ("granary_client::route::open_publish_route_with_client_credential", "object_store", STORE_CLIENT),
     ),
     "granary-server": (
         *STORE_MODULES,
-        ("granary_server::authority::content::store::fetch", "object_store", ""),
-        ("granary_server::authority::content::store::scan_pages", "object_store", ""),
-        ("granary_server::config::store_from_env", "object_store", ""),
-        ("granary_server::config::store_from_with", "object_store", ""),
+        ("granary_server::authority::content::store::fetch", "object_store", STORE_SIGNER),
+        ("granary_server::authority::content::store::scan_pages", "object_store", STORE_SIGNER),
+        ("granary_server::config::store_from_env", "object_store", STORE_CLIENT),
+        ("granary_server::config::store_from_with", "object_store", STORE_CLIENT),
         # The third use is the ML-DSA-87 key of loopback_identity, inlined into its caller.
-        ("granary_server::command_line", "", "<aws_lc_rs::pqdsa::key_pair::PqdsaKeyPair>::"),
+        ("granary_server::command_line", "",
+         (f"{LOOPBACK_KEY}generate", f"{LOOPBACK_KEY}sign", f"{LOOPBACK_KEY}to_pkcs8v1")),
     ),
     "granary-artifact-nix-check": NARINFO_CHECK,
     "granary-artifact-nix-release": NARINFO_CHECK,
@@ -144,10 +160,14 @@ KNOWN = {
 NO_CALLER = "no GranaryFS function"
 
 MAP_ENTRY = re.compile(r" (?P<name>\.\S+)?\s+0x(?P<start>[0-9a-f]+)\s+0x(?P<size>[0-9a-f]+) (?P<file>\S.*)")
-# On arm64, symbols such as $x only mark where code or data starts, so they are no names.
+# The linker stores equal strings and constants once. The map still gives the sizes from before that, so these
+# sections seem to cover the next ones. They hold no references.
+MERGED = re.compile(r"\.rodata(?:\..*)?\.(?:str|cst)\d+(?:\.\d+)?")
+# A tag such as [VARIANT_PCS] or [<other>: 80] can follow the visibility.
 SYMBOL = re.compile(
-    r"\s*\d+: ([0-9a-f]+)\s+\S+ (?:FUNC|OBJECT|NOTYPE)\s+\S+\s+\S+\s+(?:\[\S+\]\s+)?\d+ (?!\$[dx](?:\.|$))(\S+)",
-    re.MULTILINE)
+    r"\s*\d+: ([0-9a-f]+)\s+\S+ (FUNC|IFUNC|OBJECT|NOTYPE|TLS|SECTION|FILE)\s+\S+\s+\S+\s+(?:\[[^]]*\]\s+)*"
+    r"(\d+|UND|ABS)(?: (\S*)(?: \(\d+\))?)?\s*")
+NO_SYMBOL = re.compile(r"\s*|Symbol table '.*' contains \d+ entr(?:y|ies):|\s+Num:\s+Value\s.*")
 REFERENCE = re.compile(r"([0-9a-f]{16})  [0-9a-f]{16} (R_\w+) +([0-9a-f]{16}) (\S+) ([+-]) ([0-9a-f]+)\s*$")
 NO_REFERENCE = re.compile(r"\s*$|\s+Offset\s|[0-9a-f]{16}  [0-9a-f]{16} R_\w+_NONE\s")
 
@@ -205,9 +225,14 @@ class References:
         for entry in MAP_ENTRY.finditer(re.sub(r"^( \.\S+)\n +", r"\1 ", text, flags=re.MULTILINE)):
             start, size = int(entry["start"], 16), int(entry["size"], 16)
             # These sections take no address space, so their addresses belong to other sections too.
-            if entry["name"] and start and size and not entry["name"].startswith((".tbss", ".debug", ".comment")):
+            if entry["name"] and start and size and not (
+                    entry["name"].startswith((".tbss", ".debug", ".comment")) or MERGED.fullmatch(entry["name"])):
                 sections.add((start, start + size))
-        return sorted(sections)
+        sections = sorted(sections)
+        for (_, end), (start, _) in pairwise(sections):
+            if start < end:
+                raise ValueError(f"{link_map.name} has two sections at {start:#x}")
+        return sections
 
     def section_at(self, address):
         """Return the index of the section that holds an address, or None."""
@@ -216,7 +241,18 @@ class References:
 
     def read_names(self, program):
         """Return every plain name of each section, since several names can share an address."""
-        symbols = SYMBOL.findall(run_tool("readelf", "--symbols", "--wide", program))
+        symbols = []
+        for line in run_tool("readelf", "--symbols", "--wide", program).splitlines():
+            symbol = SYMBOL.fullmatch(line)
+            if symbol is None:
+                if NO_SYMBOL.fullmatch(line):
+                    continue
+                raise ValueError(f"{program.name} has a symbol that this script cannot read: {line.strip()}")
+            address, kind, section, name = symbol.groups()
+            # On arm64, symbols such as $x only mark where code or data starts, so they are no names.
+            if kind in ("FUNC", "IFUNC", "OBJECT", "NOTYPE") and section.isdigit() and name and not re.match(
+                    r"\$[dx](\.|$)", name):
+                symbols.append((address, name))
         plain = run_tool("c++filt", input="".join(f"{symbol}\n" for _, symbol in symbols)).splitlines()
         if len(plain) != len(symbols):
             raise ValueError(f"c++filt returned {len(plain)} names for {len(symbols)} symbols")
@@ -235,7 +271,7 @@ class References:
             if line.startswith("Relocation section"):
                 table = line.split("'")[1]
                 in_code = None if re.match(r"\.rela\.(dyn|plt|eh_frame|gcc_except_table|debug)", table) else (
-                    table == ".rela.text")
+                    table in (".rela.text", ".rela.init", ".rela.fini"))
                 continue
             if in_code is None or NO_REFERENCE.match(line):
                 continue
@@ -249,7 +285,7 @@ class References:
             if symbol.startswith("."):
                 # The symbol is an output section, so the addend selects the place in it.
                 relative = kind in ("R_X86_64_PC32", "R_X86_64_PLT32", "R_AARCH64_PREL32")
-                if relative and not in_code:
+                if relative and table == ".rela.rodata":
                     continue  # A jump table.
                 target += int(sign + addend, 16)
                 if relative and kind.startswith("R_X86_64"):
@@ -271,7 +307,7 @@ class References:
                                  "so link it with a linker that keeps them")
         return sources
 
-    def callers(self, function, signature_functions, avoid=frozenset()):
+    def callers(self, function, signature_functions, avoid):
         """Return the first GranaryFS functions on the paths to a signature function.
 
         A path ends at another signature function, which has callers of its own.
@@ -303,8 +339,9 @@ class References:
         uses = {}
         for section, names in functions.items():
             shared = all(map(SHARED_CODE.match, names))
-            callers = self.callers(section, functions, avoid=TLS_CRATES if shared else frozenset())
-            direct = {crate: self.callers(section, functions, avoid={crate}) for crate in crates}
+            avoid = TLS_CRATES if shared else set()
+            callers = self.callers(section, functions, avoid)
+            direct = {crate: self.callers(section, functions, avoid | {crate}) for crate in crates}
             for caller in callers:
                 through = {crate for crate in crates if caller not in direct[crate]}
                 for name in names:
@@ -315,19 +352,19 @@ class References:
 
 def find_problems(program, uses, allowed, known):
     """Return a line for each use without an entry and for each entry without a use."""
-    unused, known = list(allowed), dict(known)
+    unused, known = {(row[0], name) for row in allowed for name in row[2]}, dict(known)
     problems = []
     for (caller, function), through in sorted(uses.items()):
         rows = [row for row in allowed
                 if (caller.lstrip("<").startswith(row[0]) if row[0].endswith("::") else caller == row[0])
-                and (not row[1] or row[1] in through) and function.startswith(row[2])]
-        unused = [row for row in unused if row not in rows]
+                and (not row[1] or row[1] in through) and function in row[2]]
+        unused -= {(row[0], function) for row in rows}
         if not rows and known.pop((caller, function), None) is None:
             problems.append(f"{program}: {caller} reaches {function}, which GranaryFS code must not use")
     problems += [f"{program}: {caller} no longer reaches {function}, so remove this entry of {issue} from KNOWN, "
                  "or correct it if a name changed" for (caller, function), issue in known.items()]
-    problems += [f"{program}: nothing matches the allowed caller {row[0]}, so remove it from ALLOWED, "
-                 "or correct it if a name changed" for row in unused]
+    problems += [f"{program}: {caller} no longer reaches {function}, so remove this entry from ALLOWED, "
+                 "or correct it if a name changed" for caller, function in sorted(unused)]
     return problems
 
 
@@ -379,10 +416,10 @@ def link_again(programs, command, scratch):
 
 def main(arguments):
     """Check the programs and print every problem."""
-    if "--" not in arguments[1:-1]:
+    separator = arguments.index("--") if "--" in arguments else 0
+    if not 0 < separator < len(arguments) - 1:
         print("Usage: python3 -I packaging/check-signature-code.py PROGRAM... -- COMMAND...", file=sys.stderr)
         return 2
-    separator = arguments.index("--")
     programs, command = [Path(path).absolute() for path in arguments[:separator]], arguments[separator + 1:]
     problems = []
     try:

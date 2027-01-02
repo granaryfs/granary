@@ -4,6 +4,7 @@
 
 """Check the static client archive build, its checker and its third-party notices."""
 
+from contextlib import redirect_stderr
 import gzip
 import hashlib
 import io
@@ -558,6 +559,11 @@ fn main() {
 """
 VERIFY = "<aws_lc_rs::ed25519::EdDSAParameters>::verify_sig"
 RSA_SIGN = "aws_lc_rs::rsa::sign"
+RSA_SIGN_WITH = "aws_lc_rs::rsa::sign_with"
+EC_SIGN = "aws_lc_rs::ec::sign"
+DIGEST_VERIFY = "aws_lc_0_1_0_EVP_DigestVerify"
+# One function that verifies through the wrapper that leaves only DIGEST_VERIFY.
+PIN_VERIFY = "mod pin { #[inline(never)] pub fn verify(key: &[u8]) -> u8 { aws_lc_rs::signature::KeyPair.verify(key) ^ 64 } }"
 
 
 @unittest.skipUnless(sys.platform == "linux", "check-signature-code.py reads ELF programs linked by GNU ld")
@@ -565,7 +571,7 @@ class SignatureCodeTests(ScratchTest):
     """Check programs made from crates that have the names of the real ones."""
 
     def check(self, calls="", items="", *, program=GRAN, library=OBJECT_STORE, second="{build}", readelf="",
-              allowed=(("gran::store::", "object_store", ""),), known=(("gran::card::check", VERIFY),)):
+              allowed=(("gran::store::", "object_store", (RSA_SIGN,)),), known=(("gran::card::check", VERIFY),)):
         """Link gran from the template with more calls and items, then check it against the lists.
 
         With readelf, change the output of that tool with an awk program.
@@ -640,7 +646,7 @@ sys.exit(script["main"](sys.argv[3:]))
     def test_an_allowed_caller_may_not_go_around_its_library(self):
         result = self.check(program=GRAN.replace("object_store::fetch(", "aws_lc_rs::rsa::sign("))
         self.assert_refused(result, self.new_use("gran::store::load", RSA_SIGN),
-                            "nothing matches the allowed caller gran::store::, so remove it from ALLOWED, "
+                            f"gran::store:: no longer reaches {RSA_SIGN}, so remove this entry from ALLOWED, "
                             "or correct it if a name changed")
 
     def test_ecdsa_is_allowed_only_through_the_tls_crates(self):
@@ -667,10 +673,12 @@ mod pin {
         library = f"""{OBJECT_STORE}
 #[inline(never)] pub fn put(data: &[u8]) -> u8 {{ aws_lc_rs::rsa::sign_with::<1>(core::hint::black_box(data)) ^ 4 }}
 """
-        result = self.check(library=library, program=GRAN.replace(
+        allowed = (("gran::store::", "object_store", (RSA_SIGN_WITH,)),)
+        result = self.check(library=library, allowed=allowed, program=GRAN.replace(
             "object_store::fetch(std::hint::black_box(key))", "(object_store::put(key) ^ aws_lc_rs::rsa::sign_with::<2>(key))"))
-        self.assertIn(f"gran: {self.new_use('gran::store::load', 'aws_lc_rs::rsa::sign_with')}\n", result.stderr)
-        self.assertEqual(result.returncode, 1)
+        self.assert_refused(result, self.new_use("gran::store::load", RSA_SIGN_WITH),
+                            f"gran::store:: no longer reaches {RSA_SIGN_WITH}, so remove this entry from ALLOWED, "
+                            "or correct it if a name changed")
 
     def test_a_second_link_without_references_is_refused(self):
         for part, sections in (("code", "'.rela.text*'"), ("data", "'.rela.*data*' --remove-section='.rela.*array'")):
@@ -685,10 +693,66 @@ mod pin {
         self.assertEqual(result.returncode, 2)
         self.assertIn("gran has a reference that this script cannot read", result.stderr)
 
-    def test_an_arm64_symbol_with_a_tag_keeps_its_name(self):
-        line = "    12: 0000000000001000    64 FUNC    GLOBAL DEFAULT {}  14 EVP_DigestSign"
-        for tag in ("", "[VARIANT_PCS]"):
-            self.assertEqual(SIGNATURES["SYMBOL"].findall(line.format(tag)), [("0000000000001000", "EVP_DigestSign")])
+    def test_a_symbol_that_the_script_cannot_read_is_refused(self):
+        result = self.check("black_box(pin::verify(key));", PIN_VERIFY,
+                            readelf=f'/{DIGEST_VERIFY}$/ {{ sub(/ FUNC /, " <unknown>: 7 ") }} 1')
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("gran has a symbol that this script cannot read", result.stderr)
+
+    def test_an_indirect_function_with_tags_keeps_its_name(self):
+        # readelf prints tags after the visibility, and the last one has a space.
+        result = self.check("black_box(pin::verify(key));", PIN_VERIFY, readelf=f"""/{DIGEST_VERIFY}$/ {{
+            sub(/ FUNC /, " IFUNC "); sub(/ DEFAULT /, " DEFAULT [VARIANT_PCS] [<other>: 80] ") }} 1""")
+        self.assert_refused(result, self.new_use("gran::pin::verify", DIGEST_VERIFY))
+
+    def test_overlapping_sections_are_refused(self):
+        # The first section of code gets a size that reaches into the next ones.
+        result = self.check(second="{build} && sed -i -E '0,/^( \\.text +0x0*[1-9a-f][0-9a-f]* +0x)[1-9a-f]/s//\\1ffff/' "
+                            '"$SIGNATURE_CODE_MAPS/gran.map"')
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("gran.map has two sections at 0x", result.stderr)
+
+    def test_a_second_path_from_init_is_refused(self):
+        # The allowed path names hook. The one from .init has only the place in the section, as a jump table does.
+        library = f"""{OBJECT_STORE}
+core::arch::global_asm!(".pushsection .text.hook,\\"ax\\"", ".globl hook", "hook: 9: .long {{sign}} - .", ".skip 8", ".popsection",
+    ".pushsection .init,\\"ax\\"", ".long 9b - .", ".popsection", sign = sym aws_lc_rs::rsa::sign);
+unsafe extern "C" {{ fn hook(); }}
+#[inline(never)] pub fn put() -> bool {{ core::hint::black_box(hook as *const ()).is_null() }}
+"""
+        result = self.check(library=library, program=GRAN.replace("object_store::fetch(", "u8::from(object_store::put()) ^ object_store::fetch("))
+        self.assert_refused(result, self.new_use("no GranaryFS function", RSA_SIGN))
+
+    def test_an_allowed_caller_may_not_reach_other_signature_code(self):
+        # The second name only starts like the allowed one.
+        for function, call in ((VERIFY, "u8::from(aws_lc_rs::ed25519::EdDSAParameters.verify_sig(data))"),
+                               (RSA_SIGN_WITH, "aws_lc_rs::rsa::sign_with::<1>(data)")):
+            with self.subTest(function=function):
+                library = f"{OBJECT_STORE}\n#[inline(never)] pub fn put(data: &[u8]) -> u8 {{ {call} ^ 4 }}\n"
+                result = self.check(library=library, program=GRAN.replace(
+                    "object_store::fetch(std::hint::black_box(key))", "(object_store::fetch(key) ^ object_store::put(key))"))
+                self.assert_refused(result, self.new_use("gran::store::load", function))
+
+    def test_no_allowed_caller_admits_another_way_to_get_a_key(self):
+        for program, rows in SIGNATURES["ALLOWED"].items():
+            for caller, crate, _ in rows:
+                for function in ("<aws_lc_rs::ed25519::Ed25519KeyPair>::generate", "<aws_lc_rs::rsa::key::KeyPair>::generate",
+                                 "<aws_lc_rs::pqdsa::key_pair::PqdsaKeyPair>::from_pkcs8"):
+                    with self.subTest(program=program, caller=caller, function=function):
+                        problems = SIGNATURES["find_problems"](program, {(caller, function): {crate}}, rows, {})
+                        self.assertIn(f"{program}: {self.new_use(caller, function)}", problems)
+
+    def test_shared_code_through_a_tls_crate_does_not_hide_the_allowed_library(self):
+        library = f"{OBJECT_STORE}\n#[inline(never)] pub fn put(data: &[u8]) -> u8 {{ aws_lc_rs::ec::sign(data) ^ 4 }}\n"
+        result = self.check(library=library, allowed=(("gran::store::", "object_store", (EC_SIGN,)),), program=GRAN.replace(
+            "object_store::fetch(std::hint::black_box(key))", "(object_store::put(key) ^ rustls::handshake(key))"))
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+
+    def test_missing_arguments_print_the_usage(self):
+        for arguments in ([], ["gran"], ["gran", "--"], ["--", "build"], ["--", "gran", "--", "build"]):
+            with self.subTest(arguments=arguments), redirect_stderr(io.StringIO()) as error:
+                self.assertEqual(SIGNATURES["main"](arguments), 2)
+                self.assertIn("Usage: ", error.getvalue())
 
     def test_signature_code_without_a_granaryfs_caller_is_refused(self):
         # The C library calls every function of .init_array before main.
@@ -725,10 +789,10 @@ core::arch::global_asm!(".set \\"$x.1\\", {fetch}", fetch = sym fetch);
     def test_an_entry_without_a_use_is_refused(self):
         listed = ("gran::card::check", VERIFY)
         result = self.check(known=(listed, ("gran::pin::check", VERIFY)),
-                            allowed=(("gran::store::", "object_store", ""), ("gran::config::open", "", "")))
+                            allowed=(("gran::store::", "object_store", (RSA_SIGN, VERIFY)),))
         self.assert_refused(result, f"gran::pin::check no longer reaches {VERIFY}, so remove this entry of #1 from KNOWN, "
                             "or correct it if a name changed",
-                            "nothing matches the allowed caller gran::config::open, so remove it from ALLOWED, "
+                            f"gran::store:: no longer reaches {VERIFY}, so remove this entry from ALLOWED, "
                             "or correct it if a name changed")
 
     def test_a_second_link_with_other_code_or_data_is_refused(self):
