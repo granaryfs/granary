@@ -23,7 +23,7 @@
 use aws_lc_rs::digest;
 use aws_lc_rs::encoding::AsBigEndian;
 use aws_lc_rs::signature::{self, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
-use granary_core::signature::{KeyFingerprint, SignatureAlgorithm};
+use granary_core::signature::{KeyFingerprint, SignatureAlgorithm, SignatureSuite};
 
 /// Ed25519 signature length — the only v1 root signature algorithm.
 pub const SIG_LEN: usize = granary_core::root::ED25519_SIG_LEN;
@@ -235,11 +235,31 @@ fn is_trusted_public_key(public: &[u8; PUBLIC_KEY_LEN]) -> bool {
     *public != [0; PUBLIC_KEY_LEN]
 }
 
+/// Verifies a signature under the pinned verifier selected by `suite`.
+///
+/// # Errors
+/// Returns [`VerifyError`] when that verifier refuses the key, the selector or the signature.
+fn verify_suite_pinned(
+    suite: SignatureSuite,
+    pinned: KeyFingerprint,
+    public: &[u8],
+    message: &[u8],
+    signature: &[u8],
+) -> Result<(), VerifyError> {
+    match suite {
+        SignatureSuite::Mldsa87 => mldsa87::verify_pinned(pinned, public, message, signature),
+        SignatureSuite::Mldsa87P384 => {
+            mldsa87_p384::verify_pinned(pinned, public, message, signature)
+        }
+    }
+}
+
 pub mod control_cover;
 pub mod mldsa87;
 pub mod mldsa87_p384;
 pub mod record;
 mod root_check;
+pub use root_check::alpha as alpha_root;
 #[cfg(test)]
 pub(crate) use root_check::draft;
 #[cfg(all(test, feature = "codec"))]

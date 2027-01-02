@@ -13,7 +13,7 @@ const ALPHA_CASES: [(SignatureSuite, u8, u8, usize, usize, usize); 2] = [
 ];
 
 /// Returns a fixed first-version vector with synthetic evidence.
-fn alpha_vector(suite: u8) -> Vec<u8> {
+pub(crate) fn alpha_vector(suite: u8) -> Vec<u8> {
     match suite {
         1 => include_bytes!("../../../fuzz/corpus/root_decode/seed-alpha-standard").to_vec(),
         2 => include_bytes!("../../../fuzz/corpus/root_decode/seed-alpha-hybrid").to_vec(),
@@ -210,4 +210,19 @@ fn alpha_maxima_and_sequence_head_policy_are_independent() {
         }
     }
     assert_eq!(ROOT_MAX_BYTES, 65_536);
+}
+
+#[test]
+fn decode_alpha_root_error_exposes_underlying_decode_source() {
+    use std::error::Error as _;
+
+    assert!(DecodeAlphaRootError::LegacyFormat.source().is_none());
+    let wrapped = DecodeAlphaRootError::Decode(DecodeError::Truncated);
+    let source = wrapped
+        .source()
+        .expect("Decode variant must expose DecodeError as source");
+    assert_eq!(
+        source.downcast_ref::<DecodeError>(),
+        Some(&DecodeError::Truncated)
+    );
 }

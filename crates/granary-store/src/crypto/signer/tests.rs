@@ -8,7 +8,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-struct Backend {
+pub(in crate::crypto) struct Backend {
     public: Vec<u8>,
     answer: Result<Vec<u8>, SigningBackendError>,
     calls: Arc<AtomicUsize>,
@@ -16,12 +16,20 @@ struct Backend {
 
 impl Backend {
     /// Returns a fixed provider answer and counts each signing call.
-    fn new(public: &[u8], answer: Result<Vec<u8>, SigningBackendError>) -> Self {
+    pub(in crate::crypto) fn new(
+        public: &[u8],
+        answer: Result<Vec<u8>, SigningBackendError>,
+    ) -> Self {
         Self {
             public: public.to_vec(),
             answer,
             calls: Arc::default(),
         }
+    }
+
+    /// Clones the shared call counter for this backend.
+    pub(in crate::crypto) fn calls(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.calls)
     }
 }
 

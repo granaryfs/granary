@@ -20,7 +20,7 @@ thread_local! {
 
 /// Derives a fixture key whose two parts can be varied independently.
 #[track_caller]
-fn imported_key(seed: u8, scalar: u8) -> SigningKey {
+pub(in crate::crypto) fn imported_key(seed: u8, scalar: u8) -> SigningKey {
     let mut secret = [0; 48];
     secret[47] = scalar;
     SigningKey::from_parts(&[seed; 32], &secret).unwrap()

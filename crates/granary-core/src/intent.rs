@@ -12,6 +12,7 @@
 //! long as the store; an instance token names one process of that store and is
 //! used with the authority-issued epoch to fence displaced ownership. Both are 16 opaque bytes.
 
+pub mod alpha;
 mod judge;
 
 pub use judge::{
@@ -161,8 +162,10 @@ pub enum Error {
     BadState(u8),
     /// A grain id whose algorithm tag is not registered.
     BadGrainIdTag,
-    /// A prepared root that is not a strictly valid root v1.
+    /// A prepared root that is not strictly valid in the format its decoder reads.
     RootInvalid(DecodeError),
+    /// A v1 prepared root where the decoder reads the alpha format.
+    RootLegacyFormat,
     /// A readback row's root longer than the root cap.
     RootTooLong,
     /// A prepared root of no bytes.
@@ -202,6 +205,7 @@ impl Error {
             Self::BadState(_) => "bad-state",
             Self::BadGrainIdTag => "bad-grain-id-tag",
             Self::RootInvalid(_) => "root-invalid",
+            Self::RootLegacyFormat => "root-legacy-format",
             Self::RootTooLong => "root-too-long",
             Self::RootEmpty => "root-empty",
             Self::CountOverCeiling => "count-over-ceiling",
@@ -291,51 +295,68 @@ fn finish(c: Cursor<'_>) -> Result<(), Error> {
 /// One signature slot of a root v1: key id, algorithm, length, signature.
 const SIG_SLOT_LEN: usize = root::KEY_ID_LEN + 1 + 2 + root::ED25519_SIG_LEN;
 
-/// A prepared root that passed the rules it meets with no request in hand:
-/// not empty, within the root cap, a strictly valid root v1 that consumes
-/// every byte. It keeps the signed prefix of the exact received bytes, which
-/// is what the caller's signature step is handed.
+/// A prepared root in one root format, decoded with no request in hand.
+trait PreparedRoot<'a>: Sized {
+    /// Decodes the exact bytes of one root, which must be strictly valid.
+    fn decode(root: &'a [u8]) -> Result<Self, Error>;
+
+    /// The volume the root names.
+    fn volume(&self) -> &VolumeName;
+}
+
+/// A decoded root v1 that consumed every byte. It keeps the signed prefix of
+/// the exact received bytes, which is what the caller's signature step is
+/// handed.
 struct ShapedRoot<'a> {
     doc: RootDoc,
     prefix: &'a [u8],
 }
 
-/// The shape rules, with the header decoded once. A root that decoded ends in
-/// exactly its signature count of slots, so the prefix is what precedes them.
-fn root_shape(root: &[u8]) -> Result<ShapedRoot<'_>, Error> {
+impl<'a> PreparedRoot<'a> for ShapedRoot<'a> {
+    /// Decodes the header once. A root that decoded ends in exactly its
+    /// signature count of slots, so the prefix is what precedes them.
+    fn decode(root: &'a [u8]) -> Result<Self, Error> {
+        let doc = root::decode_root(root).map_err(Error::RootInvalid)?;
+        let prefix = doc
+            .sigs
+            .len()
+            .checked_mul(SIG_SLOT_LEN)
+            .and_then(|slots| slots.checked_add(1))
+            .and_then(|tail| root.len().checked_sub(tail))
+            .and_then(|boundary| root.get(..boundary))
+            .ok_or(Error::RootInvalid(DecodeError::Truncated))?;
+        Ok(Self { doc, prefix })
+    }
+
+    fn volume(&self) -> &VolumeName {
+        &self.doc.volume
+    }
+}
+
+/// The shape rules: not empty, within the root cap and strictly valid in the
+/// format `R` reads.
+fn root_shape<'a, R: PreparedRoot<'a>>(root: &'a [u8]) -> Result<R, Error> {
     if root.is_empty() {
         return Err(Error::RootEmpty);
     }
     if root.len() > ROOT_CAP {
         return Err(Error::RootTooLong);
     }
-    let doc = root::decode_root(root).map_err(Error::RootInvalid)?;
-    let prefix = doc
-        .sigs
-        .len()
-        .checked_mul(SIG_SLOT_LEN)
-        .and_then(|slots| slots.checked_add(1))
-        .and_then(|tail| root.len().checked_sub(tail))
-        .and_then(|boundary| root.get(..boundary))
-        .ok_or(Error::RootInvalid(DecodeError::Truncated))?;
-    Ok(ShapedRoot { doc, prefix })
+    R::decode(root)
 }
 
 /// The rule that needs the request: the volume asked for.
-fn root_volume(shaped: &ShapedRoot<'_>, volume: &VolumeName) -> Result<(), Error> {
-    if shaped.doc.volume == *volume {
+fn root_volume<'a>(shaped: &impl PreparedRoot<'a>, volume: &VolumeName) -> Result<(), Error> {
+    if shaped.volume() == volume {
         Ok(())
     } else {
         Err(Error::RootWrongVolume)
     }
 }
 
-/// The caller's signature step over a decoded root and its signed prefix.
-fn root_signature(
-    shaped: &ShapedRoot<'_>,
-    verify: &mut impl FnMut(&RootDoc, &[u8]) -> bool,
-) -> Result<(), Error> {
-    if verify(&shaped.doc, shaped.prefix) {
+/// The caller's signature step over a decoded root.
+fn root_signature<R>(shaped: &R, verify: &mut impl FnMut(&R) -> bool) -> Result<(), Error> {
+    if verify(shaped) {
         Ok(())
     } else {
         Err(Error::RootBadSignature)
@@ -380,13 +401,24 @@ pub fn decode_register<'a>(
     volume: &VolumeName,
     mut verify: impl FnMut(&RootDoc, &[u8]) -> bool,
 ) -> Result<Registration<'a>, Error> {
+    decode_register_in(bytes, volume, |root: &ShapedRoot<'_>| {
+        verify(&root.doc, root.prefix)
+    })
+}
+
+/// Decodes a registration whose prepared root is in the format `R` reads.
+fn decode_register_in<'a, R: PreparedRoot<'a>>(
+    bytes: &'a [u8],
+    volume: &VolumeName,
+    mut verify: impl FnMut(&R) -> bool,
+) -> Result<Registration<'a>, Error> {
     let mut c = open(bytes, REGISTER_MAGIC, REGISTER_MAX_BYTES)?;
     let writer = array_of(&mut c)?;
     let epoch = epoch_ok(c.u64().map_err(short)?)?;
     let instance = array_of(&mut c)?;
     let generation = generation_ok(c.u64().map_err(short)?)?;
     let root = c.take(c.remaining()).map_err(short)?;
-    let shaped = root_shape(root)?;
+    let shaped: R = root_shape(root)?;
     root_volume(&shaped, volume)?;
     root_signature(&shaped, &mut verify)?;
     Ok(Registration {
@@ -428,9 +460,20 @@ pub fn encode_register(
     generation: u64,
     root: &[u8],
 ) -> Result<Vec<u8>, Error> {
+    encode_register_in::<ShapedRoot<'_>>(writer, epoch, instance, generation, root)
+}
+
+/// Encodes a registration whose prepared root is in the format `R` reads.
+fn encode_register_in<'a, R: PreparedRoot<'a>>(
+    writer: &[u8; WRITER_LEN],
+    epoch: u64,
+    instance: &[u8; INSTANCE_LEN],
+    generation: u64,
+    root: &'a [u8],
+) -> Result<Vec<u8>, Error> {
     epoch_ok(epoch)?;
     generation_ok(generation)?;
-    root_shape(root)?;
+    root_shape::<R>(root)?;
     let mut out = Vec::with_capacity(ENVELOPE_LEN.saturating_add(root.len()));
     put_envelope(
         &mut out,
@@ -603,6 +646,17 @@ pub fn decode_readback<'a>(
     volume: &VolumeName,
     mut verify: impl FnMut(&RootDoc, &[u8]) -> bool,
 ) -> Result<Readback<'a>, Error> {
+    decode_readback_in(bytes, volume, |root: &ShapedRoot<'_>| {
+        verify(&root.doc, root.prefix)
+    })
+}
+
+/// Decodes a readback whose prepared roots are in the format `R` reads.
+fn decode_readback_in<'a, R: PreparedRoot<'a>>(
+    bytes: &'a [u8],
+    volume: &VolumeName,
+    mut verify: impl FnMut(&R) -> bool,
+) -> Result<Readback<'a>, Error> {
     let mut c = open(bytes, READBACK_MAGIC, READBACK_MAX_BYTES)?;
     let cursor = c.u64().map_err(short)?;
     let count = usize::from(c.u16().map_err(short)?);
@@ -612,7 +666,7 @@ pub fn decode_readback<'a>(
     // `count` is at most MAX_LIVE_ROWS here, so these allocate at most that
     // many slots.
     let mut rows: Vec<ReadbackRow<'a>> = Vec::with_capacity(count);
-    let mut shaped: Vec<ShapedRoot<'a>> = Vec::with_capacity(count);
+    let mut shaped: Vec<R> = Vec::with_capacity(count);
     for _ in 0..count {
         if c.remaining() == 0 {
             return Err(Error::CountMismatch);
@@ -635,7 +689,7 @@ pub fn decode_readback<'a>(
             return Err(Error::RootTooLong);
         }
         let root = c.take(root_len).map_err(short)?;
-        let row_root = root_shape(root)?;
+        let row_root: R = root_shape(root)?;
         root_volume(&row_root, volume)?;
         rows.push(ReadbackRow {
             writer,
@@ -661,6 +715,14 @@ pub fn decode_readback<'a>(
 /// epoch 0 or above the cursor, generation 0 or `u64::MAX`, and an empty,
 /// over-long or invalid root.
 pub fn encode_readback(cursor: u64, rows: &[ReadbackRow<'_>]) -> Result<Vec<u8>, Error> {
+    encode_readback_in::<ShapedRoot<'_>>(cursor, rows)
+}
+
+/// Encodes a readback whose prepared roots are in the format `R` reads.
+fn encode_readback_in<'a, R: PreparedRoot<'a>>(
+    cursor: u64,
+    rows: &[ReadbackRow<'a>],
+) -> Result<Vec<u8>, Error> {
     if rows.len() > MAX_LIVE_ROWS {
         return Err(Error::CountOverCeiling);
     }
@@ -685,7 +747,7 @@ pub fn encode_readback(cursor: u64, rows: &[ReadbackRow<'_>]) -> Result<Vec<u8>,
             return Err(Error::EpochPastCursor);
         }
         generation_ok(row.generation)?;
-        root_shape(row.root)?;
+        root_shape::<R>(row.root)?;
         let root_len = u32::try_from(row.root.len()).map_err(|_| Error::RootTooLong)?;
         out.extend_from_slice(&row.writer);
         out.extend_from_slice(&row.epoch.to_be_bytes());

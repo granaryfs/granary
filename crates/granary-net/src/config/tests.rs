@@ -358,17 +358,19 @@ fn signature_suite_policy_keeps_read_and_create_independent() {
 }
 
 #[test]
-fn signature_suite_policy_distinguishes_empty_from_omitted() {
-    for suite in [SignatureSuite::Mldsa87, SignatureSuite::Mldsa87P384] {
-        let no_read = SignatureSuitePolicy::from_names(Some(&[]), None).unwrap();
-        let no_create = SignatureSuitePolicy::from_names(None, Some(&[])).unwrap();
-        let fingerprint = KeyFingerprint::from_parts(suite.algorithm(), [1; 32]).unwrap();
-        assert!(!no_read.allows_read_suite(suite));
-        assert!(!no_read.allows_read_fingerprint(fingerprint), "{suite:?}");
-        assert!(no_read.allows_create_suite(suite));
-        assert!(no_create.allows_read_suite(suite));
-        assert!(!no_create.allows_create_suite(suite));
-    }
+fn signature_suite_policy_refuses_empty_lists() {
+    assert_eq!(
+        SignatureSuitePolicy::from_names(Some(&[]), None).unwrap_err(),
+        SignatureSuitePolicyError::EmptySuiteList
+    );
+    assert_eq!(
+        SignatureSuitePolicy::from_names(None, Some(&[])).unwrap_err(),
+        SignatureSuitePolicyError::EmptySuiteList
+    );
+    assert_eq!(
+        SignatureSuitePolicy::from_names(Some(&[]), Some(&[])).unwrap_err(),
+        SignatureSuitePolicyError::EmptySuiteList
+    );
 }
 
 #[test]
@@ -423,5 +425,11 @@ fn signature_suite_policy_refuses_duplicate_names() {
     assert_eq!(
         SignatureSuitePolicy::from_names(None, Some(&names)).unwrap_err(),
         SignatureSuitePolicyError::DuplicateSuite
+    );
+    // An unknown name is reported before a duplicate.
+    assert_eq!(
+        SignatureSuitePolicy::from_names(Some(&["mldsa87", "mldsa87", "unknown"]), None)
+            .unwrap_err(),
+        SignatureSuitePolicyError::InvalidSuiteName
     );
 }

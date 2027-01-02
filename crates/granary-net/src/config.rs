@@ -197,27 +197,34 @@ pub fn signature_suites_decode_probe(names: &[&str]) {
     )
 )]
 mod signature_suite_policy {
-    use granary_core::signature::{KeyFingerprint, SignatureSuite};
+    use granary_core::signature::{
+        AllowedSignatureSuites, AllowedSignatureSuitesError, KeyFingerprint, SignatureSuite,
+    };
 
     /// Why a signature suite allowlist was refused.
     #[derive(Debug, PartialEq, Eq)]
     pub(super) enum SignatureSuitePolicyError {
+        /// A suite name did not match any supported signature suite.
         InvalidSuiteName,
+        /// The supplied suite list is empty: a configuration that allows no
+        /// suite for reading or creation is invalid.
+        EmptySuiteList,
+        /// A suite appeared more than once in the supplied list.
         DuplicateSuite,
     }
 
-    /// Independent signature suite allowlists for reading and creation.
+    /// Independent nonempty signature suite allowlists for reading and creation.
     #[derive(Debug)]
     pub(super) struct SignatureSuitePolicy {
-        allowed_read_signature_suites: Vec<SignatureSuite>,
-        allowed_create_signature_suites: Vec<SignatureSuite>,
+        allowed_read_signature_suites: AllowedSignatureSuites,
+        allowed_create_signature_suites: AllowedSignatureSuites,
     }
 
     impl SignatureSuitePolicy {
         /// Builds a policy from exact suite names.
         ///
-        /// An omitted list allows both supported suites. An empty list denies
-        /// every suite for that operation.
+        /// An omitted list allows every supported suite. An empty list is
+        /// refused because allowing no suite leaves the operation unusable.
         pub(super) fn from_names(
             read: Option<&[&str]>,
             create: Option<&[&str]>,
@@ -230,39 +237,40 @@ mod signature_suite_policy {
 
         /// Checks whether a record's exact suite is allowed for reading.
         pub(super) fn allows_read_suite(&self, suite: SignatureSuite) -> bool {
-            self.allowed_read_signature_suites.contains(&suite)
+            self.allowed_read_signature_suites.contains(suite)
         }
 
         /// Checks whether the selected suite is allowed for creation or signing.
         pub(super) fn allows_create_suite(&self, suite: SignatureSuite) -> bool {
-            self.allowed_create_signature_suites.contains(&suite)
+            self.allowed_create_signature_suites.contains(suite)
         }
 
         /// Checks whether an allowed read suite uses the fingerprint's algorithm.
         pub(super) fn allows_read_fingerprint(&self, fingerprint: KeyFingerprint) -> bool {
-            self.allowed_read_signature_suites
-                .iter()
-                .any(|suite| suite.algorithm() == fingerprint.algorithm())
+            SignatureSuite::ALL.iter().copied().any(|suite| {
+                self.allowed_read_signature_suites.contains(suite)
+                    && suite.algorithm() == fingerprint.algorithm()
+            })
         }
     }
 
-    /// Uses the default suites for an omitted list, or validates each supplied name.
+    /// Uses all suites for an omitted list, or parses each name into a nonempty set.
     fn parse_signature_suites(
         names: Option<&[&str]>,
-    ) -> Result<Vec<SignatureSuite>, SignatureSuitePolicyError> {
+    ) -> Result<AllowedSignatureSuites, SignatureSuitePolicyError> {
         let Some(names) = names else {
-            return Ok(vec![SignatureSuite::Mldsa87, SignatureSuite::Mldsa87P384]);
+            return Ok(AllowedSignatureSuites::all());
         };
-        let mut suites = Vec::new();
-        for name in names {
-            let suite = SignatureSuite::from_name(name)
-                .ok_or(SignatureSuitePolicyError::InvalidSuiteName)?;
-            if suites.contains(&suite) {
-                return Err(SignatureSuitePolicyError::DuplicateSuite);
-            }
-            suites.push(suite);
-        }
-        Ok(suites)
+        let suites: Vec<SignatureSuite> = names
+            .iter()
+            .map(|name| {
+                SignatureSuite::from_name(name).ok_or(SignatureSuitePolicyError::InvalidSuiteName)
+            })
+            .collect::<Result<_, _>>()?;
+        AllowedSignatureSuites::new(&suites).map_err(|error| match error {
+            AllowedSignatureSuitesError::Empty => SignatureSuitePolicyError::EmptySuiteList,
+            AllowedSignatureSuitesError::Duplicate => SignatureSuitePolicyError::DuplicateSuite,
+        })
     }
 }
 

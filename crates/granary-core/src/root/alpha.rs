@@ -13,8 +13,6 @@ use crate::encoding::{self, DecodeError, ObjectType};
 use crate::hash::GrainId;
 use crate::signature::{KeyFingerprint, SignatureSuite};
 
-const SUITES: [SignatureSuite; 2] = [SignatureSuite::Mldsa87, SignatureSuite::Mldsa87P384];
-
 /// Maximum alpha signing input through the suite, algorithm and key ID.
 pub const ROOT_ALPHA_SIGNED_PREFIX_MAX: usize = ROOT_V1_SIGNED_PREFIX_MAX + 2 + KEY_ID_LEN;
 
@@ -94,7 +92,14 @@ impl fmt::Display for DecodeAlphaRootError {
     }
 }
 
-impl std::error::Error for DecodeAlphaRootError {}
+impl std::error::Error for DecodeAlphaRootError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::LegacyFormat => None,
+            Self::Decode(error) => Some(error),
+        }
+    }
+}
 
 impl From<DecodeError> for DecodeAlphaRootError {
     fn from(error: DecodeError) -> Self {
@@ -129,13 +134,15 @@ impl std::error::Error for EncodeAlphaRootError {}
 /// Serializes the alpha header and signer selector for signing.
 ///
 /// # Errors
-/// Returns an error for an invalid header or a selector outside the alpha dispatch table.
+/// Returns [`EncodeAlphaRootError::Header`] for an invalid header or
+/// [`EncodeAlphaRootError::AlgorithmMismatch`] when `fingerprint`'s algorithm does not match
+/// `suite`.
 pub fn signing_prefix_of(
     header: &RootHeader,
     suite: SignatureSuite,
     fingerprint: KeyFingerprint,
 ) -> Result<Vec<u8>, EncodeAlphaRootError> {
-    if !SUITES.contains(&suite) || suite.algorithm() != fingerprint.algorithm() {
+    if suite.algorithm() != fingerprint.algorithm() {
         return Err(EncodeAlphaRootError::AlgorithmMismatch);
     }
     let mut out = encoding::envelope_with_version(ObjectType::Root, RootFormat::Alpha as u8);
@@ -181,8 +188,9 @@ pub fn decode_root(bytes: &[u8]) -> Result<DecodedAlphaRoot<'_>, DecodeAlphaRoot
     let (header, mut cursor) = take_header_fields(cursor, RootFormat::Alpha)?;
     let suite_tag = cursor.u8()?;
     let algorithm_tag = cursor.u8()?;
-    let suite = SUITES
-        .into_iter()
+    let suite = SignatureSuite::ALL
+        .iter()
+        .copied()
         .find(|suite| *suite as u8 == suite_tag && suite.algorithm() as u8 == algorithm_tag)
         .ok_or_else(|| invalid("alpha root suite and algorithm"))?;
     let fingerprint = KeyFingerprint::from_parts(suite.algorithm(), cursor.array()?)
@@ -207,4 +215,4 @@ pub fn decode_root(bytes: &[u8]) -> Result<DecodedAlphaRoot<'_>, DecodeAlphaRoot
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
