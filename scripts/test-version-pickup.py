@@ -48,7 +48,8 @@ class Results(unittest.TestCase):
         safe = Folder(0, 0o40755)
         SCRIPT["require_root_only"]([safe, safe])
         # The last one is like /tmp, where everybody may write.
-        for unsafe in (Folder(1000, 0o40755), Folder(0, 0o40775), Folder(0, 0o41777)):
+        for unsafe in (Folder(1000, 0o40755), Folder(0, 0o40775), Folder(0, 0o40757),
+                       Folder(0, 0o41777)):
             with self.assertRaises(RuntimeError):
                 SCRIPT["require_root_only"]([safe, unsafe])
 
