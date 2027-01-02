@@ -461,8 +461,8 @@ def authority_fixture(work, env, root_key, server):
     """
     cert, key, pin = LAB["tls_keys"](work)
     # The fixture CA and the client identity are confined to this scratch directory.
-    RUN("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt",
-        "ec_paramgen_curve:prime256v1", "-nodes", "-subj", "/CN=memory fixture CA",
+    RUN("openssl", "req", "-x509", "-sha384", "-newkey", "ec", "-pkeyopt",
+        "ec_paramgen_curve:secp384r1", "-nodes", "-subj", "/CN=memory fixture CA",
         "-days", "1", "-keyout", work / "ca.key", "-out", work / "ca.pem",
         "-addext", "basicConstraints=critical,CA:TRUE", step="create fixture CA")
     with LAB["command_step"]("create fixture client certificate"):

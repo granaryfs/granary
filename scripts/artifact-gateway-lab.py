@@ -500,8 +500,8 @@ def local_port():
 def tls_keys(work):
     """Generate a loopback TLS certificate and return its files and SPKI pin."""
     cert, key = work / "cert.pem", work / "key.pem"
-    run("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
-        "-noenc", "-days", "1", "-subj", "/CN=localhost", "-addext",
+    run("openssl", "req", "-x509", "-sha384", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:secp384r1",
+        "-nodes", "-days", "1", "-subj", "/CN=localhost", "-addext",
         "subjectAltName=DNS:localhost,IP:127.0.0.1", "-out", cert, "-keyout", key,
         step="create fixture TLS certificate")
     public = run("openssl", "x509", "-in", cert, "-pubkey", "-noout", step="read fixture TLS public key")

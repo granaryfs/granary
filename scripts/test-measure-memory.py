@@ -2392,6 +2392,17 @@ class SignatureSuiteTest(unittest.TestCase):
             list(venue.runs)
             GLOBALS["check_measured_store"].assert_not_called()
 
+    def test_the_authority_fixture_uses_p384_with_sha384(self):
+        """Create the server, CA and client certificates with P-384 keys and SHA-384 signatures."""
+        with TemporaryDirectory() as directory, patch.dict(GLOBALS, CAPTURE=Mock()):
+            BENCH["authority_fixture"](Path(directory), {}, "root key", "server")
+            for name in ("cert.pem", "ca.pem", "client.pem"):
+                with self.subTest(name=name):
+                    path = Path(directory) / name
+                    self.assertEqual(BENCH["certificate_key"](path), "secp384r1")
+                    text = BENCH["RUN"]("openssl", "x509", "-in", path, "-noout", "-text", step="read it")
+                    self.assertIn(b"Signature Algorithm: ecdsa-with-SHA384\n", text)
+
     def test_tls_settings_name_the_exchange_and_the_keys_of_one_read(self):
         """Read through the relay with the build's own program, and accept one exchange only."""
         texts = {"cert": b"Public Key Algorithm: id-ecPublicKey\n ASN1 OID: secp384r1\n",
