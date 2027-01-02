@@ -124,6 +124,7 @@ KNOWN = {
         ("<granary_store::crypto::SigningKey>::sign", SIGN): "#682",
         ("granary_store::crypto::root_check::check_head", CHECK): "#682",
         ("granary_store::crypto::root_check::check_signatures", CHECK): "#682",
+        ("granary_store::crypto::root_check::verify_root_signers", CHECK): "#682",
         ("granary_store::crypto::verify", CHECK): "#682",
     },
     "granary-server": {
@@ -137,6 +138,7 @@ KNOWN = {
         ("<granary_store::crypto::SigningKey>::sign", SIGN): "#682",
         ("granary_store::crypto::root_check::check_head", CHECK): "#682",
         ("granary_store::crypto::root_check::check_signatures", CHECK): "#682",
+        ("granary_store::crypto::root_check::verify_root_signers", CHECK): "#682",
     },
 }
 NO_CALLER = "no GranaryFS function"
