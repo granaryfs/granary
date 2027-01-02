@@ -226,7 +226,11 @@ async fn the_last_usable_number_has_no_next_one() {
     mount.pass(HOUR);
     *locked(&mount.store.max) = Some(4);
     assert_eq!(mount.look().await, (Ok(Found::Older(Some(4))), 0, 1));
-    assert_eq!(mount.confirmed(), START, "a store set back confirms nothing");
+    assert_eq!(
+        mount.confirmed(),
+        START,
+        "a store set back confirms nothing"
+    );
     *locked(&mount.store.max) = None;
     assert_eq!(mount.look().await, (Ok(Found::Older(None)), 0, 1));
 }
