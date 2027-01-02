@@ -5,7 +5,7 @@
 # Prints the SPKI pin of a fresh certificate for the loopback server.
 create_demo_certificate() {
     local work=$1
-    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+    openssl req -x509 -sha384 -newkey ec -pkeyopt ec_paramgen_curve:secp384r1 \
         -noenc -days 1 -subj /CN=localhost \
         -addext subjectAltName=DNS:localhost,IP:127.0.0.1 \
         -out "$work/cert.pem" -keyout "$work/key.pem" 2> "$work/tls.log" || {

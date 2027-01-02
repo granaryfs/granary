@@ -140,12 +140,12 @@ impl Fixture {
             std::fs::create_dir_all(path).unwrap();
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
-        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_87).unwrap();
         let mut params = rcgen::CertificateParams::default();
         params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         let ca = params.self_signed(&ca_key).unwrap();
         let issuer = rcgen::Issuer::from_params(&params, &ca_key);
-        let server_key = rcgen::KeyPair::generate().unwrap();
+        let server_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_87).unwrap();
         let server = rcgen::CertificateParams::new(vec!["localhost".into()])
             .unwrap()
             .signed_by(&server_key, &issuer)
@@ -171,7 +171,7 @@ impl Fixture {
         .unwrap();
         let mut principals = Vec::new();
         for n in 0..2 {
-            let key = rcgen::KeyPair::generate().unwrap();
+            let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_87).unwrap();
             let mut client = rcgen::CertificateParams::default();
             client.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
             let cert = client.signed_by(&key, &issuer).unwrap();

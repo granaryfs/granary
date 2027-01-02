@@ -395,14 +395,15 @@ impl Fixture {
             .mode(0o700)
             .create(&private)
             .unwrap();
-        let generated = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-        let cert = generated.cert.der().clone();
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_87).unwrap();
+        let identity = rcgen::CertificateParams::new(vec!["localhost".into()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let cert = identity.der().clone();
         for (name, bytes) in [
-            ("client.pem", generated.cert.pem().into_bytes()),
-            (
-                "client.key",
-                generated.signing_key.serialize_pem().into_bytes(),
-            ),
+            ("client.pem", identity.pem().into_bytes()),
+            ("client.key", key.serialize_pem().into_bytes()),
             ("seed", SEED.to_vec()),
             ("seed.pub", seed_public().to_vec()),
         ] {
@@ -414,8 +415,7 @@ impl Fixture {
             .with_no_client_auth()
             .with_single_cert(
                 vec![cert.clone()],
-                rustls::pki_types::PrivatePkcs8KeyDer::from(generated.signing_key.serialize_der())
-                    .into(),
+                rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
             )
             .unwrap();
         config.alpn_protocols = vec![b"http/1.1".to_vec()];

@@ -176,7 +176,7 @@ struct Ca {
 }
 
 fn keypair() -> rcgen::KeyPair {
-    rcgen::KeyPair::generate().unwrap_or_else(|e| panic!("keypair: {e}"))
+    rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_87).unwrap_or_else(|e| panic!("keypair: {e}"))
 }
 
 fn mint_ca() -> Ca {

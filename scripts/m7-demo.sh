@@ -98,7 +98,7 @@ GRANARY_MINIO_PASS="granary-test-secret"
 
 echo "== minting TLS material (measured against both openssls on this machine) =="
 mkdir -p "$TLS_DIR"
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 \
+openssl req -x509 -sha384 -newkey ec -pkeyopt ec_paramgen_curve:secp384r1 \
   -keyout "$KEY_PEM" -out "$CERT_PEM" -days 2 -nodes -subj "/CN=localhost" \
   -addext "subjectAltName=DNS:localhost,IP:127.0.0.1"
 PIN_DIGEST="$(

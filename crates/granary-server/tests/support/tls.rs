@@ -21,7 +21,8 @@ pub(super) use leaf::HOST;
 /// Mint a self-signed leaf into `dir` as the PEM pair the binary reads,
 /// and return the two paths.
 pub(super) fn mint_into(dir: &Path) -> (PathBuf, PathBuf) {
-    let key_pair = rcgen::KeyPair::generate().unwrap_or_else(|error| panic!("keypair: {error}"));
+    let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_87)
+        .unwrap_or_else(|error| panic!("keypair: {error}"));
     let params = leaf::loopback_leaf_params().unwrap_or_else(|error| panic!("params: {error}"));
     let leaf = params
         .self_signed(&key_pair)

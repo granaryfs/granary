@@ -350,17 +350,17 @@ impl Composition {
         for path in [&state, &enrollment, &private] {
             std::fs::DirBuilder::new().mode(0o700).create(path).unwrap();
         }
-        let key = rcgen::KeyPair::generate().unwrap();
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_87).unwrap();
         let mut params = rcgen::CertificateParams::default();
         params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         let ca = params.self_signed(&key).unwrap();
         let issuer = rcgen::Issuer::from_params(&params, &key);
-        let server_key = rcgen::KeyPair::generate().unwrap();
+        let server_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_87).unwrap();
         let server = rcgen::CertificateParams::new(vec!["localhost".into()])
             .unwrap()
             .signed_by(&server_key, &issuer)
             .unwrap();
-        let client_key = rcgen::KeyPair::generate().unwrap();
+        let client_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_87).unwrap();
         let mut params = rcgen::CertificateParams::default();
         params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
         let cert = params.signed_by(&client_key, &issuer).unwrap();
@@ -378,7 +378,7 @@ impl Composition {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
         for name in ["client2", "foreign"] {
-            let key = rcgen::KeyPair::generate().unwrap();
+            let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_87).unwrap();
             let mut params = rcgen::CertificateParams::default();
             params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
             let cert = params.signed_by(&key, &issuer).unwrap();

@@ -77,8 +77,11 @@ pub(super) struct CredentialPaths {
     pub credential: PathBuf,
 }
 impl Material {
+    /// The keys are P-384 because `scripts/q3-measurement.py` is a client too,
+    /// and Python's OpenSSL may lack ML-DSA-87.
     pub(super) fn for_host(host: &str) -> Result<Self, String> {
-        let ca_key = rcgen::KeyPair::generate().map_err(|error| error.to_string())?;
+        let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384)
+            .map_err(|error| error.to_string())?;
         let mut params = rcgen::CertificateParams::default();
         params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         // Strict X.509 verifiers (OpenSSL with VERIFY_X509_STRICT, the default
@@ -92,12 +95,14 @@ impl Material {
             .self_signed(&ca_key)
             .map_err(|error| error.to_string())?;
         let issuer = rcgen::Issuer::from_params(&params, &ca_key);
-        let server_key = rcgen::KeyPair::generate().map_err(|error| error.to_string())?;
+        let server_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384)
+            .map_err(|error| error.to_string())?;
         let server = rcgen::CertificateParams::new(vec![host.to_owned()])
             .map_err(|error| error.to_string())?
             .signed_by(&server_key, &issuer)
             .map_err(|error| error.to_string())?;
-        let client_key = rcgen::KeyPair::generate().map_err(|error| error.to_string())?;
+        let client_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384)
+            .map_err(|error| error.to_string())?;
         let mut params = rcgen::CertificateParams::default();
         params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
         let client = params
@@ -166,7 +171,7 @@ impl Material {
         // The baseline is HTTP/1.1, so a forced Connection: close has its
         // protocol-defined meaning. Both peers otherwise use shipped TLS config.
         tls.alpn_protocols = vec![b"http/1.1".to_vec()];
-        let bad_key = rcgen::KeyPair::generate().unwrap();
+        let bad_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384).unwrap();
         let bad_cert = rcgen::CertificateParams::new(vec!["localhost".into()])
             .unwrap()
             .self_signed(&bad_key)

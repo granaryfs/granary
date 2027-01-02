@@ -108,7 +108,7 @@ struct Ca {
 }
 
 fn keypair() -> rcgen::KeyPair {
-    rcgen::KeyPair::generate().unwrap_or_else(|e| panic!("keypair: {e}"))
+    rcgen::KeyPair::generate_for(&rcgen::PKCS_ML_DSA_87).unwrap_or_else(|e| panic!("keypair: {e}"))
 }
 
 fn mint_ca(name: &str) -> Ca {
@@ -755,7 +755,10 @@ fn the_identity_is_the_leafs_spki_digest_in_the_enrollment_domain() {
     let ca = mint_ca("client ca");
     let server = server_party();
     let clock = TestClock::at(IN_VALIDITY);
-    let key_pem = keypair().serialize_pem();
+    // P-384, because rcgen cannot load an ML-DSA-87 key again.
+    let key_pem = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P384_SHA384)
+        .unwrap()
+        .serialize_pem();
     let reload = || rcgen::KeyPair::from_pem(&key_pem).unwrap_or_else(|e| panic!("key: {e}"));
 
     let original = sign_leaf(&ca, reload(), &Profile::standard());
