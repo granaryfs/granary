@@ -180,20 +180,23 @@ async fn a_list_that_lags_behind_the_roots_hides_nothing() {
     assert_eq!(mount.confirmed(), START);
 }
 
+/// Checks many random waits: none ends before an hour or after 84 minutes.
 #[tokio::test]
 async fn a_failed_list_waits_an_hour_and_hides_no_newer_version() {
-    let mut mount = Mount::serving(5, 1);
-    mount.store.list_failures.store(2, Ordering::SeqCst);
-    mount.pass(28 * HOUR);
-    assert_eq!(mount.look().await, (planned_failure(), 1, 1));
-    assert_eq!(mount.confirmed(), START);
+    for seed in 0..50 {
+        let mut mount = Mount::serving(5, seed);
+        mount.store.list_failures.store(2, Ordering::SeqCst);
+        mount.pass(28 * HOUR);
+        assert_eq!(mount.look().await, (planned_failure(), 1, 1));
+        assert_eq!(mount.confirmed(), START);
 
-    mount.publish(6);
-    mount.pass(59 * MINUTE);
-    assert_eq!(mount.look().await, (Ok(Found::Newer(6)), 2, 0));
-    mount.pass(25 * MINUTE);
-    assert_eq!(mount.look().await, (Ok(Found::Newer(6)), 2, 1));
-    assert_eq!(mount.confirmed(), START);
+        mount.publish(6);
+        mount.pass(59 * MINUTE);
+        assert_eq!(mount.look().await, (Ok(Found::Newer(6)), 2, 0));
+        mount.pass(25 * MINUTE);
+        assert_eq!(mount.look().await, (Ok(Found::Newer(6)), 2, 1));
+        assert_eq!(mount.confirmed(), START);
+    }
 }
 
 #[tokio::test]
@@ -220,8 +223,10 @@ async fn a_clock_set_back_does_not_postpone_the_next_list() {
 async fn the_last_usable_number_has_no_next_one() {
     let mut mount = Mount::serving(u64::MAX - 1, 1);
     assert_eq!(mount.look().await, (Ok(Found::Nothing), 0, 1));
+    mount.pass(HOUR);
     *locked(&mount.store.max) = Some(4);
     assert_eq!(mount.look().await, (Ok(Found::Older(Some(4))), 0, 1));
+    assert_eq!(mount.confirmed(), START, "a store set back confirms nothing");
     *locked(&mount.store.max) = None;
     assert_eq!(mount.look().await, (Ok(Found::Older(None)), 0, 1));
 }
