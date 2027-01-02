@@ -117,13 +117,32 @@ pub(super) fn fetch_folder_part<E, B: AsRef<[u8]>>(
     )
 }
 
-/// Fetches under the cap, checks identity before decode, then verifies the summary.
+/// Decodes the same bytes checked for identity under the cap, then verifies the summary.
 pub(super) fn fetch_part<E, B: AsRef<[u8]>, P, T: Copy + Eq>(
     id: GrainId,
     cap: usize,
     expected: (u8, T),
     fetch: &mut impl FnMut(GrainId, usize) -> Result<Option<B>, E>,
     decode: impl FnOnce(&[u8]) -> Result<(P, u8, T), ListDecodeError>,
+) -> Result<P, ListReadError<E>> {
+    let (part, height, totals) = fetch_part_bytes(id, cap, fetch, |bytes| {
+        decode(bytes).map_err(ListReadError::Decode)
+    })?;
+    if height != expected.0 {
+        return Err(ListReadError::HeightMismatch { id });
+    }
+    if totals != expected.1 {
+        return Err(ListReadError::TotalsMismatch { id });
+    }
+    Ok(part)
+}
+
+/// Fetches a complete part under the byte cap and passes the verified slice to the caller.
+pub(super) fn fetch_part_bytes<E, B: AsRef<[u8]>, P>(
+    id: GrainId,
+    cap: usize,
+    fetch: &mut impl FnMut(GrainId, usize) -> Result<Option<B>, E>,
+    use_bytes: impl FnOnce(&[u8]) -> Result<P, ListReadError<E>>,
 ) -> Result<P, ListReadError<E>> {
     let bytes = fetch(id, cap)
         .map_err(|error| ListReadError::Fetch { id, error })?
@@ -137,14 +156,7 @@ pub(super) fn fetch_part<E, B: AsRef<[u8]>, P, T: Copy + Eq>(
             actual,
         });
     }
-    let (part, height, totals) = decode(bytes).map_err(ListReadError::Decode)?;
-    if height != expected.0 {
-        return Err(ListReadError::HeightMismatch { id });
-    }
-    if totals != expected.1 {
-        return Err(ListReadError::TotalsMismatch { id });
-    }
-    Ok(part)
+    use_bytes(bytes)
 }
 
 /// Binds an upper row to the height one below its enclosing folder part.

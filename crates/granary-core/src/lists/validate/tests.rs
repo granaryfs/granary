@@ -5,7 +5,9 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::io;
 
-use super::{FileCuts, ListValidationError, ValidatedFileList, validate_file};
+use super::{
+    FileCuts, ListValidationError, ValidatedFileList, validate_file, validate_file_change,
+};
 use crate::encoding::record::HEADER_LEN;
 use crate::hash::GrainId;
 use crate::lists::build::tests::{build, cut_oracle, row, with_raw};
@@ -71,6 +73,43 @@ fn validate(
         },
         |_| Ok(1),
     )
+}
+
+/// Decoding uses the same borrowed view as the identity check.
+#[test]
+fn file_part_decodes_the_verified_byte_view() {
+    struct PartBytes<'a> {
+        bytes: &'a [u8],
+        views: &'a Cell<usize>,
+    }
+
+    impl AsRef<[u8]> for PartBytes<'_> {
+        /// Counts byte views without changing the buffer.
+        fn as_ref(&self) -> &[u8] {
+            self.views.set(self.views.get().saturating_add(1));
+            self.bytes
+        }
+    }
+
+    let part = FilePart::Leaf(vec![row(b'a'), row(b'b')]);
+    let mut parts = Parts::new();
+    let FileContent::List(root) = content(0, put(&mut parts, &part)) else {
+        unreachable!("fixture has a list root");
+    };
+    let views = Cell::new(0);
+    let decoded = fetch_file_part(root, &mut |id, _| {
+        Ok::<_, io::Error>(parts.get(&id).map(|bytes| PartBytes {
+            bytes,
+            views: &views,
+        }))
+    })
+    .unwrap();
+    assert_eq!(decoded, part);
+    assert_eq!(
+        views.get(),
+        1,
+        "verification and decoding must share a byte view"
+    );
 }
 
 #[test]
@@ -168,6 +207,7 @@ pub(super) fn leaf_for_upper_cut(parts: &mut Parts, rows: &[FileRow], raw: bool)
         .unwrap()
 }
 
+/// Checks cuts across upper parents and refuses to promote a verified unary child.
 #[test]
 fn file_validation_checks_cross_parent_repeat() {
     let quiet_count = usize::from(FILE_LOOK_BACK);
@@ -193,21 +233,20 @@ fn file_validation_checks_cross_parent_repeat() {
                 .collect(),
         },
     );
-    let good_tail = put(
-        &mut parts,
-        &FilePart::Upper {
-            height: 1,
-            rows: vec![quiet],
-        },
+    let put_upper = |parts: &mut Parts, height, rows| put(parts, &FilePart::Upper { height, rows });
+    let good_tail = put_upper(&mut parts, 1, vec![quiet]);
+    let good_root = put_upper(&mut parts, 2, vec![parent, good_tail]);
+    let base = validate(content(2, good_root), &parts).unwrap();
+    let promoted = validate_file_change(
+        &base,
+        content(1, good_tail),
+        |id, _| Ok::<_, io::Error>(parts.get(&id).map(Vec::as_slice)),
+        |_| Ok(1),
     );
-    let good_root = put(
-        &mut parts,
-        &FilePart::Upper {
-            height: 2,
-            rows: vec![parent, good_tail],
-        },
+    assert!(
+        matches!(promoted, Err(ListValidationError::RedundantRoot)),
+        "{promoted:?}"
     );
-    validate(content(2, good_root), &parts).unwrap();
 
     // Moving the last child to the right parent cuts the left one too early.
     let short_parent = put(
@@ -436,25 +475,35 @@ fn file_validation_checks_cuts_and_look_back() {
     ));
 }
 
-/// A height-three file visits four distinct parts without expanding their repetitions.
+/// A height-three file visits each distinct part once and keeps evidence for successive changes.
 #[test]
 fn file_validation_reads_each_repeated_part_once() {
     let a = with_raw(row(b'a'), false);
     let b = with_raw(row(b'b'), false);
     let mut parts = Parts::new();
-    let mut root = put(
+    let mut upper_child = put(
         &mut parts,
         &FilePart::Leaf([a, b].into_iter().cycle().take(MAX_ROWS).collect()),
     );
-    for height in 1..=3 {
-        root = put(
+    for height in 1..=2 {
+        upper_child = put(
             &mut parts,
             &FilePart::Upper {
                 height,
-                rows: vec![root; MAX_ROWS],
+                rows: vec![upper_child; MAX_ROWS],
             },
         );
     }
+    let put_root = |parts: &mut Parts, row_count| {
+        put(
+            parts,
+            &FilePart::Upper {
+                height: 3,
+                rows: vec![upper_child; row_count],
+            },
+        )
+    };
+    let root = put_root(&mut parts, MAX_ROWS);
     let mut fetched = Vec::new();
     let mut lengths = 0;
     let result = validate_file(
@@ -474,7 +523,38 @@ fn file_validation_reads_each_repeated_part_once() {
     fetched.sort_unstable();
     assert_eq!(fetched, parts.keys().copied().collect::<Vec<_>>());
     assert_eq!(lengths, MAX_ROWS);
-    assert_eq!(result.unwrap().totals(), root.totals);
+    let base = result.unwrap();
+    assert_eq!(base.totals(), root.totals);
+
+    // Only the replacement roots are visible to the change validator.
+    let mut roots = Parts::new();
+    let first = put_root(&mut roots, 3);
+    let second = put_root(&mut roots, 2);
+    let check_change = |proof: &ValidatedFileList, root: FileChild| {
+        validate_file_change(
+            proof,
+            content(3, root),
+            |id, cap| {
+                assert_eq!(cap, crate::lists::file::MAX_PART_BYTES);
+                Ok(roots.get(&id).map(Vec::as_slice))
+            },
+            |_| Err(io::Error::other("inherited piece length was requested")),
+        )
+    };
+    let first_proof = check_change(&base, first).expect("reuse the full proof's upper child");
+    let second_proof =
+        check_change(&first_proof, second).expect("reuse the change proof's upper child");
+
+    assert!(base.parts.keys().eq(parts.keys()));
+    for (proof, root) in [(&first_proof, first), (&second_proof, second)] {
+        let mut expected = [root.id, upper_child.id];
+        expected.sort_unstable();
+        assert!(proof.parts.keys().copied().eq(expected));
+        assert_eq!(proof.totals(), root.totals);
+    }
+    for proof in [&base, &first_proof, &second_proof] {
+        assert!(format!("{proof:?}").contains(&format!("{:?}", proof.parts)));
+    }
 }
 
 /// Rechecks the remembered leaf's first raw end under the actual predecessor.
@@ -1040,4 +1120,133 @@ fn file_validation_rejects_wrong_piece_count() {
         results.iter().all(|(mismatch, _)| *mismatch),
         "wrong piece counts should fail for the leaf and upper roots: {results:?}"
     );
+}
+
+/// Reuses a shifted forced part and looks up its first piece after a prefix with a repeated run.
+#[test]
+fn file_change_checks_shifted_repeat_and_unchanged_border() {
+    let a = with_raw(row(b'a'), false);
+    let b = with_raw(row(b'b'), false);
+    let c = with_raw(row(b'c'), false);
+    let repeated: Vec<_> = [a, b].into_iter().cycle().take(MAX_ROWS).collect();
+    let (base, trace) = build(repeated.iter().copied());
+    let mut parts: Parts = trace.into_iter().collect();
+    let base_proof = validate(base, &parts).unwrap();
+    let FileContent::List(inherited) = base else {
+        unreachable!("a full leaf is a list");
+    };
+    let mut prefix: Vec<_> = [c, b].into_iter().cycle().take(MAX_ROWS).collect();
+    prefix[0] = (2..10_000)
+        .map(|repeat_count| FileRow { repeat_count, ..c })
+        .find(|row| !file_raw_end(0, |hasher| row.write(&mut |bytes| hasher.update(bytes))))
+        .unwrap();
+    let shifted_offset = prefix.iter().map(|row| row.repeat_count).sum();
+    let (candidate, trace) = build(prefix.iter().chain(&repeated).copied());
+    parts.extend(trace);
+    let full = validate(candidate, &parts).unwrap();
+    let checked = validate_file_change(
+        &base_proof,
+        candidate,
+        |id, _| Ok::<_, io::Error>((id != inherited.id).then(|| parts[&id].as_slice())),
+        |_| Ok(1),
+    )
+    .expect("a shifted checked leaf should not need to be reread");
+    assert_eq!(checked.totals(), full.totals());
+    assert_eq!(
+        crate::lists::read::piece_at(&checked, shifted_offset, |id, _| {
+            Ok::<_, io::Error>(parts.get(&id).map(Vec::as_slice))
+        })
+        .unwrap()
+        .unwrap()
+        .id,
+        a.id,
+    );
+
+    let tail = put(&mut parts, &FilePart::Leaf(vec![b]));
+    let prefix = put(&mut parts, &FilePart::Leaf(repeated));
+    let bad = content(
+        1,
+        put(
+            &mut parts,
+            &FilePart::Upper {
+                height: 1,
+                rows: vec![prefix, tail],
+            },
+        ),
+    );
+    assert!(matches!(
+        validate_file_change(
+            &base_proof,
+            bad,
+            |id, _| Ok::<_, io::Error>((id != inherited.id).then(|| parts[&id].as_slice())),
+            |_| Ok(1),
+        ),
+        Err(ListValidationError::InvalidValue(
+            ListEncodeError::UnmergedRows
+        )),
+    ));
+}
+
+/// Rechecks a prior EOF when a checked short leaf becomes a nonfinal part.
+#[test]
+fn file_change_rechecks_stale_eof() {
+    let a = with_raw(row(b'a'), false);
+    let b = with_raw(row(b'b'), false);
+    let mut parts = Parts::new();
+    let old = put(&mut parts, &FilePart::Leaf(vec![a, b]));
+    let proof = validate(content(0, old), &parts).unwrap();
+    let right = put(&mut parts, &FilePart::Leaf(vec![a]));
+    let candidate = content(
+        1,
+        put(
+            &mut parts,
+            &FilePart::Upper {
+                height: 1,
+                rows: vec![old, right],
+            },
+        ),
+    );
+    assert!(matches!(
+        validate_file_change(
+            &proof,
+            candidate,
+            |id, _| Ok::<_, io::Error>((id != old.id).then(|| parts[&id].as_slice())),
+            |_| Ok(1),
+        ),
+        Err(ListValidationError::UnexpectedCut { height: 0 }),
+    ));
+}
+
+/// Refuses a shifted part whose first raw end now requires an interior cut.
+#[test]
+fn file_change_rechecks_incoming_cut_history() {
+    let mut parts = Parts::new();
+    let a = with_raw(row(b'a'), false);
+    let b = with_raw(row(b'b'), false);
+    let raw = with_raw(row(b'z'), true);
+    let inherited = put(&mut parts, &FilePart::Leaf(vec![raw, a]));
+    let base = validate(content(0, inherited), &parts).unwrap();
+    let prefix = put(
+        &mut parts,
+        &FilePart::Leaf([a, b].into_iter().cycle().take(MAX_ROWS).collect()),
+    );
+    let candidate = content(
+        1,
+        put(
+            &mut parts,
+            &FilePart::Upper {
+                height: 1,
+                rows: vec![prefix, inherited],
+            },
+        ),
+    );
+    assert!(matches!(
+        validate_file_change(
+            &base,
+            candidate,
+            |id, _| Ok::<_, io::Error>((id != inherited.id).then(|| parts[&id].as_slice())),
+            |_| Ok(1),
+        ),
+        Err(ListValidationError::MissingCut { height: 0 }),
+    ));
 }
