@@ -7,7 +7,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 
-use super::super::tests::{FakeRoots, locked, seeded, vol};
+use super::super::tests::{FakeRoots, locked, planned_failure, seeded, vol};
 use super::*;
 use crate::resolve::SharedNow;
 
@@ -75,10 +75,6 @@ impl Mount {
     }
 }
 
-fn planned_failure() -> Result<Found, RootStoreError> {
-    Err(RootStoreError::Backend("planned failure".to_owned()))
-}
-
 #[tokio::test]
 async fn a_look_that_finds_nothing_costs_one_request_and_confirms_nothing() {
     let mut mount = Mount::serving(5, 1);
@@ -114,6 +110,61 @@ async fn a_look_asks_for_one_list_after_32_versions_in_a_row() {
     mount.pass(MINUTE);
     assert_eq!(mount.look().await, (Ok(Found::Newer(45)), 32, 1));
     assert_eq!(mount.confirmed(), START + MINUTE);
+
+    // The list named more than the roots did, so the next one comes soon.
+    mount.served = 45;
+    mount.pass(59 * MINUTE);
+    assert_eq!(mount.look().await, (Ok(Found::Nothing), 1, 0));
+    mount.pass(25 * MINUTE);
+    assert_eq!(mount.look().await, (Ok(Found::Nothing), 1, 1));
+}
+
+#[tokio::test]
+async fn a_list_that_fails_after_32_versions_in_a_row_hides_none_of_them() {
+    for seed in 0..50 {
+        let mut mount = Mount::serving(5, seed);
+        for seq in 6..=45 {
+            mount.publish(seq);
+        }
+        mount.store.list_failures.store(2, Ordering::SeqCst);
+        for _ in 0..2 {
+            assert_eq!(mount.look().await, (Ok(Found::Newer(37)), 32, 1));
+            assert_eq!(mount.confirmed(), START);
+            mount.pass(59 * MINUTE);
+            assert_eq!(mount.look().await, (Ok(Found::Newer(37)), 32, 0));
+            mount.pass(25 * MINUTE);
+        }
+        assert_eq!(mount.look().await, (Ok(Found::Newer(45)), 32, 1));
+    }
+}
+
+#[tokio::test]
+async fn an_empty_list_after_32_versions_in_a_row_is_asked_for_once() {
+    for since_start in [MINUTE, 28 * HOUR] {
+        let mut mount = Mount::serving(5, 1);
+        for seq in 6..=45 {
+            mount.publish(seq);
+        }
+        *locked(&mount.store.max) = None;
+        mount.pass(since_start);
+        assert_eq!(mount.look().await, (Ok(Found::Newer(37)), 32, 1));
+        assert_eq!(mount.confirmed(), START);
+
+        mount.served = 45;
+        mount.pass(59 * MINUTE);
+        assert_eq!(mount.look().await, (Ok(Found::Nothing), 1, 0));
+        mount.pass(25 * MINUTE);
+        assert_eq!(mount.look().await, (Ok(Found::Older(None)), 1, 1));
+    }
+}
+
+#[tokio::test]
+async fn a_slow_list_confirms_the_time_before_it_was_asked_for() {
+    let mut mount = Mount::serving(5, 1);
+    *locked(&mount.store.slow_list) = Some((Arc::clone(&mount.clock), HOUR));
+    mount.pass(28 * HOUR);
+    assert_eq!(mount.look().await, (Ok(Found::Nothing), 1, 1));
+    assert_eq!(mount.confirmed(), START + 28 * HOUR);
 }
 
 #[tokio::test]
@@ -187,7 +238,7 @@ async fn a_failed_list_waits_an_hour_and_hides_no_newer_version() {
         let mut mount = Mount::serving(5, seed);
         mount.store.list_failures.store(2, Ordering::SeqCst);
         mount.pass(28 * HOUR);
-        assert_eq!(mount.look().await, (planned_failure(), 1, 1));
+        assert_eq!(mount.look().await, (Err(planned_failure()), 1, 1));
         assert_eq!(mount.confirmed(), START);
 
         mount.publish(6);
@@ -205,7 +256,7 @@ async fn an_outage_costs_one_request_for_each_look() {
     mount.store.root_failures.store(3, Ordering::SeqCst);
     mount.pass(28 * HOUR);
     for _ in 0..3 {
-        assert_eq!(mount.look().await, (planned_failure(), 1, 0));
+        assert_eq!(mount.look().await, (Err(planned_failure()), 1, 0));
     }
     assert_eq!(mount.look().await, (Ok(Found::Nothing), 1, 1));
 }
@@ -233,6 +284,10 @@ async fn the_last_usable_number_has_no_next_one() {
     );
     *locked(&mount.store.max) = None;
     assert_eq!(mount.look().await, (Ok(Found::Older(None)), 0, 1));
+    mount.store.list_failures.store(2, Ordering::SeqCst);
+    for _ in 0..2 {
+        assert_eq!(mount.look().await, (Err(planned_failure()), 0, 1));
+    }
 }
 
 /// 1,000 mounts that started together ask for their lists in every hour of the

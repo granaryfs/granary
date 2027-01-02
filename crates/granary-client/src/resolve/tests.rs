@@ -949,13 +949,8 @@ fn seeded(seed: u64) -> Box<dyn Rng + Send> {
     Box::new(SeededRng::new(seed))
 }
 
-/// A `Clock` reading a shared, externally-mutable value — the
-/// wire-confirmation-stamp test's instrument:
-/// `FakeSeam::advance_clock_on_first_meta_fetch` bumps the SAME
-/// `Arc<AtomicI64>` this reads, at a point (discovery's own wire
-/// confirmation, vs. the resolve proper's first metadata fetch) that
-/// lets the test prove WHICH reading a persisted stamp actually
-/// used.
+/// A `Clock` that reads a value which the test changes while it runs, for
+/// example between two requests of one call.
 pub(crate) struct SharedNow(pub(crate) Arc<AtomicI64>);
 
 impl Clock for SharedNow {

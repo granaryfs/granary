@@ -15,15 +15,15 @@
 use granary_core::rootstore::{RootStore, RootStoreError};
 use granary_core::sheaf::Timestamp;
 
-use super::{DiscoveryError, HeadContext, age_ms, forward_probe_or_fallback};
+use super::{HeadContext, age_ms, walk_forward};
 
 const HOUR_MS: u64 = 60 * 60 * 1000;
 
 /// A list is asked for 20 to 28 hours after the newest number was confirmed.
 /// A list costs one page for each 1,000 stored versions, and the wide range
 /// spreads the lists of many mounts.
-const LIST_WAIT_BASE_MS: u64 = 20 * HOUR_MS;
-const LIST_WAIT_SPAN_MS: u64 = 8 * HOUR_MS;
+const LIST_DELAY_BASE_MS: u64 = 20 * HOUR_MS;
+const LIST_DELAY_SPAN_MS: u64 = 8 * HOUR_MS;
 
 /// After a list that failed, or that disagreed with the numbers the look
 /// found, the next one follows after 60 to 84 minutes.
@@ -37,8 +37,8 @@ pub(crate) enum Found {
     Newer(u64),
     /// Nothing newer than the served version.
     Nothing,
-    /// A list names an older version as the newest one, or none at all. The
-    /// store was set back to an earlier state.
+    /// A list names an older version as the newest one, or none at all.
+    /// Either the store was set back, or a server answered from an older copy.
     Older(Option<u64>),
 }
 
@@ -46,9 +46,11 @@ pub(crate) enum Found {
 #[derive(Debug)]
 pub(crate) struct NewestVersion {
     confirmed_at: Timestamp,
-    /// When the wait for the next list began.
-    listed_at: Timestamp,
-    list_wait_ms: u64,
+    /// From when the delay until the next list counts.
+    delayed_from: Timestamp,
+    list_delay_ms: u64,
+    /// Whether the last list failed.
+    list_failed: bool,
 }
 
 impl NewestVersion {
@@ -58,12 +60,14 @@ impl NewestVersion {
         let now = ctx.now();
         Self {
             confirmed_at: now,
-            listed_at: now,
-            list_wait_ms: ctx.draw_ms(LIST_WAIT_BASE_MS, LIST_WAIT_SPAN_MS),
+            delayed_from: now,
+            list_delay_ms: ctx.draw_ms(LIST_DELAY_BASE_MS, LIST_DELAY_SPAN_MS),
+            list_failed: false,
         }
     }
 
     /// When a list or an accepted version last confirmed the newest number.
+    /// A list confirms the moment before it was asked for.
     pub(crate) fn confirmed_at(&self) -> Timestamp {
         self.confirmed_at
     }
@@ -72,7 +76,8 @@ impl NewestVersion {
     ///
     /// Asks for the versions after `served` until one is missing, and then
     /// for a list if one is due. A look that finds nothing costs one request
-    /// for a root, and one list in 20 to 28 hours.
+    /// for a root, and one list in 20 to 28 hours. After 32 versions in a row
+    /// it asks for a list at once, unless the last list failed.
     ///
     /// # Cancellation safety
     ///
@@ -91,46 +96,50 @@ impl NewestVersion {
         volume: &str,
         served: u64,
     ) -> Result<Found, RootStoreError> {
-        let (reached, listed) = match forward_probe_or_fallback(remote, volume, served).await {
-            Ok(probed) => (probed.seq.max(served), probed.listed.map(Some)),
-            Err(DiscoveryError::NoHead) => (served, Some(None)),
-            Err(DiscoveryError::Remote(error)) => return Err(error),
-        };
-        let listed = match listed {
-            Some(newest) => newest,
-            None if !self.list_is_due(ctx) => return Ok(found(served, reached, Some(reached))),
-            None => match remote.max_seq(volume).await {
-                Ok(newest) => newest,
-                Err(error) => {
-                    self.wait_for_list(ctx, LIST_AGAIN_BASE_MS, LIST_AGAIN_SPAN_MS);
-                    if reached == served {
-                        return Err(error);
-                    }
-                    return Ok(Found::Newer(reached));
+        let walk = walk_forward(remote, volume, served).await?;
+        let reached = walk.reached;
+        // The list shows the store at this time or later.
+        let now = ctx.now();
+        let waits_after_failure = self.list_failed && reached > served;
+        if !self.list_is_due(now) && (walk.found_end || waits_after_failure) {
+            return Ok(found(served, reached, Some(reached)));
+        }
+        match remote.max_seq(volume).await {
+            Ok(listed) => {
+                if listed >= Some(reached) {
+                    self.confirmed_at = now;
                 }
-            },
-        };
-        if listed >= Some(reached) {
-            self.confirmed_at = ctx.now();
+                let delay_ms = if listed == Some(reached) {
+                    ctx.draw_ms(LIST_DELAY_BASE_MS, LIST_DELAY_SPAN_MS)
+                } else {
+                    ctx.draw_ms(LIST_AGAIN_BASE_MS, LIST_AGAIN_SPAN_MS)
+                };
+                self.schedule_list(now, delay_ms, false);
+                Ok(found(served, reached, listed))
+            }
+            Err(error) => {
+                let delay_ms = ctx.draw_ms(LIST_AGAIN_BASE_MS, LIST_AGAIN_SPAN_MS);
+                self.schedule_list(now, delay_ms, true);
+                if reached > served {
+                    Ok(Found::Newer(reached))
+                } else {
+                    Err(error)
+                }
+            }
         }
-        if listed == Some(reached) {
-            self.wait_for_list(ctx, LIST_WAIT_BASE_MS, LIST_WAIT_SPAN_MS);
-        } else {
-            self.wait_for_list(ctx, LIST_AGAIN_BASE_MS, LIST_AGAIN_SPAN_MS);
-        }
-        Ok(found(served, reached, listed))
     }
 
-    /// Whether the wait for the next list is over. A clock that was set back
-    /// ends it, because nobody knows how much of it is left.
-    fn list_is_due(&self, ctx: &HeadContext) -> bool {
-        age_ms(self.listed_at.secs, ctx.now()).is_none_or(|age| age >= self.list_wait_ms)
+    /// Whether the delay until the next list is over. A clock that was set
+    /// back ends it, because nobody knows how much of it is left.
+    fn list_is_due(&self, now: Timestamp) -> bool {
+        age_ms(self.delayed_from.secs, now).is_none_or(|age| age >= self.list_delay_ms)
     }
 
-    /// Starts the wait for the next list.
-    fn wait_for_list(&mut self, ctx: &HeadContext, base_ms: u64, span_ms: u64) {
-        self.listed_at = ctx.now();
-        self.list_wait_ms = ctx.draw_ms(base_ms, span_ms);
+    /// Plans the next list for `delay_ms` after `now`.
+    fn schedule_list(&mut self, now: Timestamp, delay_ms: u64, list_failed: bool) {
+        self.delayed_from = now;
+        self.list_delay_ms = delay_ms;
+        self.list_failed = list_failed;
     }
 }
 

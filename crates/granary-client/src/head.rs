@@ -177,7 +177,7 @@ impl HeadContext {
         self.draw_ms(JITTER_BASE_MS, JITTER_SPAN_MS)
     }
 
-    /// Draws a wait from `[base_ms, base_ms + span_ms)`.
+    /// Draws a delay from `[base_ms, base_ms + span_ms)`.
     fn draw_ms(&self, base_ms: u64, span_ms: u64) -> u64 {
         let mut rng = self.rng.lock().unwrap_or_else(PoisonError::into_inner);
         base_ms.saturating_add(rng.below(span_ms))
@@ -501,11 +501,7 @@ async fn discover_head_uncoalesced<R: RootStore>(
     let hint_derived = probe_from.is_some();
 
     let candidate = match probe_from {
-        Some(hint_seq) => {
-            forward_probe_or_fallback(remote, volume, hint_seq)
-                .await?
-                .seq
-        }
+        Some(hint_seq) => forward_probe_or_fallback(remote, volume, hint_seq).await?,
         None => remote
             .max_seq(volume)
             .await
@@ -521,14 +517,6 @@ async fn discover_head_uncoalesced<R: RootStore>(
         wire_confirmation,
         hint_derived,
     })
-}
-
-/// Where [`forward_probe_or_fallback`] ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Probed {
-    seq: u64,
-    /// The `max_seq` answer, when the walk had to ask for it.
-    listed: Option<u64>,
 }
 
 /// `get_root(hint.checked_add(1))`, walked forward until a `404`
@@ -558,64 +546,77 @@ async fn forward_probe_or_fallback<R: RootStore>(
     remote: &R,
     volume: &str,
     hint_seq: u64,
-) -> Result<Probed, DiscoveryError> {
-    let mut last_seen = hint_seq;
-    let mut confirmed = false;
-    let mut steps: u32 = 0;
-    let mut probe = hint_seq.checked_add(1);
-    // Walk forward while there is a next seq to probe, it is a LEGAL
-    // (non-reserved) seq, and we are under the cap. Stopping BEFORE the
-    // reserved seq `u64::MAX` is deliberate (it is forbidden as a
-    // head): a hostile store answering `Some` there must never become
-    // `last_seen` and displace the highest LEGAL confirmed seq below it —
-    // the walk would otherwise discard a confirmed `u64::MAX - 1` for a
-    // lagging/lying `max_seq`, serving an older head over a newer one it
-    // had just confirmed.
-    while let Some(p) = probe {
-        if is_reserved_seq(p) || steps >= FORWARD_PROBE_MAX {
-            break;
-        }
-        steps += 1;
-        match remote
-            .get_root(volume, p)
-            .await
-            .map_err(DiscoveryError::Remote)?
-        {
-            Some(_) => {
-                last_seen = p;
-                confirmed = true;
-                probe = p.checked_add(1);
-            }
-            None => {
-                return Ok(Probed {
-                    seq: last_seen,
-                    listed: None,
-                });
-            }
-        }
+) -> Result<u64, DiscoveryError> {
+    let walk = walk_forward(remote, volume, hint_seq)
+        .await
+        .map_err(DiscoveryError::Remote)?;
+    if walk.found_end {
+        return Ok(walk.reached);
     }
     // No `None` boundary was found: the walk ran out of legal seqs (the
-    // reserved boundary), hit the cap, or exhausted `u64`. `last_seen` is
-    // a WALK-CONFIRMED legal seq iff `confirmed`; otherwise it is still
-    // the unconfirmed `hint_seq`, which F1's bounded retry backstops.
+    // reserved boundary), hit the cap, or exhausted `u64`. `reached` is
+    // a WALK-CONFIRMED legal seq iff it is above `hint_seq`; otherwise it is
+    // still the unconfirmed hint, which F1's bounded retry backstops.
+    let confirmed = walk.reached > hint_seq;
     let max_answer = remote
         .max_seq(volume)
         .await
         .map_err(DiscoveryError::Remote)?;
-    let seq = match (confirmed, max_answer) {
+    match (confirmed, max_answer) {
         // A confirmed legal seq is a valid FLOOR for the answer: a
         // `max_seq` that lags or lies below it must never win.
-        (true, Some(m)) => m.max(last_seen),
-        (true, None) => last_seen,
+        (true, Some(m)) => Ok(m.max(walk.reached)),
+        (true, None) => Ok(walk.reached),
         // Nothing confirmed — the hint was never validated by this walk;
         // trust `max_seq` (or `NoHead`), and let the resolve's F1 retry
         // catch a still-unresolvable candidate.
-        (false, Some(m)) => m,
-        (false, None) => return Err(DiscoveryError::NoHead),
-    };
-    Ok(Probed {
-        seq,
-        listed: max_answer,
+        (false, Some(m)) => Ok(m),
+        (false, None) => Err(DiscoveryError::NoHead),
+    }
+}
+
+/// How far [`walk_forward`] came.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Walk {
+    /// The last seq with a root, or the one that the walk began from.
+    reached: u64,
+    /// Whether the next seq has no root. Otherwise the walk stopped at its
+    /// limit or at the end of the legal seqs.
+    found_end: bool,
+}
+
+/// Asks for the roots after `from`, one by one, until one is missing.
+async fn walk_forward<R: RootStore>(
+    remote: &R,
+    volume: &str,
+    from: u64,
+) -> Result<Walk, RootStoreError> {
+    let mut reached = from;
+    let mut steps: u32 = 0;
+    // Walk forward while there is a next seq to probe, it is a LEGAL
+    // (non-reserved) seq, and we are under the cap. Stopping BEFORE the
+    // reserved seq `u64::MAX` is deliberate (it is forbidden as a
+    // head): a hostile store answering `Some` there must never become
+    // `reached` and displace the highest LEGAL confirmed seq below it —
+    // the walk would otherwise discard a confirmed `u64::MAX - 1` for a
+    // lagging/lying `max_seq`, serving an older head over a newer one it
+    // had just confirmed.
+    while let Some(next) = reached.checked_add(1)
+        && !is_reserved_seq(next)
+        && steps < FORWARD_PROBE_MAX
+    {
+        steps += 1;
+        if remote.get_root(volume, next).await?.is_none() {
+            return Ok(Walk {
+                reached,
+                found_end: true,
+            });
+        }
+        reached = next;
+    }
+    Ok(Walk {
+        reached,
+        found_end: false,
     })
 }
 
