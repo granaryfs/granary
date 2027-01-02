@@ -7,7 +7,7 @@
 use super::*;
 use crate::overlay_test_support::paused_runtime;
 use crate::{SyncRuntimeError, TokioSyncRuntime};
-use granary_core::rng::SeededRng;
+use granary_core::rng::{Rng as _, SeededRng};
 use std::collections::BTreeSet;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -305,12 +305,15 @@ fn a_look_that_panics_keeps_the_normal_wait() {
             for looks in 1..=3 {
                 pass(MINUTE).await;
                 for _ in 0..10 {
-                    let mount = Arc::clone(&mount);
-                    let entry = TokioSyncRuntime.spawn(async move { mount.enter().await });
-                    let _panicked = entry.await;
+                    mount.enter().await;
                 }
                 assert_eq!(asked.load(Ordering::SeqCst), looks);
             }
+            let timer = TokioSyncRuntime.spawn(Arc::clone(&mount).run_timer());
+            pass(HOUR).await;
+            let looks = asked.load(Ordering::SeqCst);
+            assert!((6..=7).contains(&looks), "{looks} looks with a timer");
+            drop(timer);
         });
     }
 }
@@ -349,18 +352,24 @@ fn a_thousand_mounts_stay_spread_through_an_outage() {
 
         let asked = server.asked();
         let counts = by_minute(&asked, 11 * 60);
-        // 1,000 mounts in 17.5 minutes are 57 a minute.
+        // 1,000 mounts in 17.5 minutes are 57 a minute, and 286 in five. First
+        // and second looks overlap in the first 40 minutes.
+        assert!(counts.iter().all(|looks| *looks <= 100), "{counts:?}");
+        let fives = counts
+            .chunks(5)
+            .map(|minutes| minutes.iter().sum::<usize>())
+            .collect::<Vec<_>>();
+        let (start, rest) = fives.split_at(8);
+        assert!(
+            start.iter().all(|looks| (220..=380).contains(looks)),
+            "{start:?}"
+        );
+        assert!(
+            rest.iter().all(|looks| (220..=350).contains(looks)),
+            "{rest:?}"
+        );
         let (calm, rest) = counts.split_at(4 * 60);
-        let (outage, after) = rest.split_at(3 * 60);
-        for (part, counts) in [("before", calm), ("during", outage), ("after", after)] {
-            let most = counts.iter().max().expect("a part has minutes");
-            assert!(*most <= 100, "{most} looks in one minute {part} the outage");
-            let least = counts.iter().min().expect("a part has minutes");
-            assert!(
-                *least >= 20,
-                "{least} looks in one minute {part} the outage"
-            );
-        }
+        let (outage, _after) = rest.split_at(3 * 60);
         let (calm, outage) = (
             calm.iter().sum::<usize>() / 4,
             outage.iter().sum::<usize>() / 3,
