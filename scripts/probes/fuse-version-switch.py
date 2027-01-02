@@ -23,15 +23,17 @@ import sys
 import tempfile
 import time
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 
 # include/uapi/linux/fuse.h
 LOOKUP, FORGET, GETATTR, READLINK, OPEN, READ, STATFS, RELEASE = 1, 2, 3, 5, 14, 15, 17, 18
-FLUSH, INIT, OPENDIR, READDIR, RELEASEDIR, INTERRUPT, DESTROY, BATCH_FORGET = (
-    25, 26, 27, 28, 29, 36, 38, 42)
+FLUSH, INIT, OPENDIR, READDIR, RELEASEDIR, INTERRUPT, DESTROY, BATCH_FORGET, READDIRPLUS = (
+    25, 26, 27, 28, 29, 36, 38, 42, 44)
+DO_READDIRPLUS = 1 << 13
 NAMES = {LOOKUP: "lookup", GETATTR: "getattr", READLINK: "readlink", OPEN: "open", READ: "read", RELEASE: "release",
-         OPENDIR: "opendir", READDIR: "readdir", RELEASEDIR: "releasedir"}
+         OPENDIR: "opendir", READDIR: "readdir", RELEASEDIR: "releasedir",
+         READDIRPLUS: "readdir"}
 # The last one makes the kernel look up every name again. Linux 6.18 has it, older ones may not.
 NOTIFY_INVAL_INODE, NOTIFY_INVAL_ENTRY, NOTIFY_INC_EPOCH = 2, 3, 8
 FOPEN_KEEP_CACHE, FOPEN_CACHE_DIR = 2, 8
@@ -63,9 +65,12 @@ LATEST_LINK = [{"latest": (80, "@seq/1"), "@seq": (81, {"1": OLD})},
 class Filesystem:
     """Answer the requests of one mount, and change its version when the control socket says so."""
 
-    def __init__(self, device, control, versions, lifetime, folder_flags):
+    def __init__(self, device, control, versions, lifetime, folder_flags=0, old_lifetime=None):
         self.device, self.control, self.versions = device, control, versions
         self.lifetime, self.folder_flags = lifetime, folder_flags
+        # With this set, a listing stays in the version where it began, and also gives the kernel
+        # the files behind its names. Those of an old version may then be kept for this long.
+        self.old_lifetime = old_lifetime
         self.version, self.seen = 0, Counter()
         # The kernel can ask for a node of the old version until it has forgotten it.
         self.nodes = [{ROOT: tree} for tree in versions]
@@ -82,6 +87,10 @@ class Filesystem:
         """The content of a node, and its version: the newest one if that has the node."""
         version = self.version if number in self.nodes[self.version] else 1 - self.version
         return self.nodes[version][number], version
+
+    def entry(self, number, lifetime):
+        """What the kernel learns about a name that leads to the node NUMBER."""
+        return struct.pack("<4Q2I", number, 0, lifetime, self.lifetime, 0, 0) + self.attributes(number)
 
     def attributes(self, number):
         content, version = self.node(number)
@@ -100,7 +109,8 @@ class Filesystem:
         self.seen[NAMES.get(operation, "other")] += 1
         if operation == INIT:
             major, minor = struct.unpack_from("<II", body)
-            self.reply(unique, struct.pack("<4I2H2I2H2I12H", major, min(minor, 31), 65536, 0, 12, 9,
+            self.reply(unique, struct.pack("<4I2H2I2H2I12H", major, min(minor, 31), 65536,
+                                           0 if self.old_lifetime is None else DO_READDIRPLUS, 12, 9,
                                            65536, 1, 1, 0, 0, 0, *[0] * 12))
         elif operation == LOOKUP:
             child = self.node(number)[0].get(body.split(b"\0")[0].decode())
@@ -109,25 +119,28 @@ class Filesystem:
             else:
                 # As in #132, the name `latest` has no lifetime. Every other name has one.
                 lifetime = 0 if body.startswith(b"latest\0") else self.lifetime
-                self.reply(unique, struct.pack("<4Q2I", child[0], 0, lifetime, self.lifetime, 0, 0)
-                           + self.attributes(child[0]))
+                self.reply(unique, self.entry(child[0], lifetime))
         elif operation == GETATTR:
             self.reply(unique, struct.pack("<QII", self.lifetime, 0, 0) + self.attributes(number))
         elif operation == READLINK:
             self.reply(unique, self.node(number)[0].encode())
         elif operation in (OPEN, OPENDIR):
             flags = FOPEN_KEEP_CACHE if operation == OPEN else self.folder_flags
-            self.reply(unique, struct.pack("<QIi", 1, flags, 0))
+            self.reply(unique, struct.pack("<QIi", self.version, flags, 0))
         elif operation == READ:
             _, offset, size = struct.unpack_from("<QQI", body)
             self.reply(unique, self.node(number)[0][offset:offset + size])
-        elif operation == READDIR:
+        elif operation in (READDIR, READDIRPLUS):
             # One name in each reply, whose position in the sorted folder is where the next
             # reply goes on. Real listings do the same with more names.
-            _, offset = struct.unpack_from("<QQ", body)
-            names = sorted(self.node(number)[0].items())[offset:][:1]
+            version, offset = struct.unpack_from("<QQ", body)
+            pinned = self.old_lifetime is not None
+            folder = self.nodes[version][number] if pinned else self.node(number)[0]
+            names = sorted(folder.items())[offset:][:1]
+            lifetime = self.old_lifetime if version != self.version else self.lifetime
             self.reply(unique, b"".join(
-                (struct.pack("<QQII", child, offset + 1, len(name), 0) + name.encode()).ljust(
+                (self.entry(child, lifetime) if operation == READDIRPLUS else b"")
+                + (struct.pack("<QQII", child, offset + 1, len(name), 0) + name.encode()).ljust(
                     24 + (len(name) + 7) // 8 * 8, b"\0") for name, (child, _) in names))
         elif operation == STATFS:
             self.reply(unique, bytes(80))
@@ -181,7 +194,7 @@ class Filesystem:
 
 
 @contextmanager
-def mounted(versions, lifetime, folder_flags=FOPEN_CACHE_DIR):
+def mounted(versions, lifetime, folder_flags=FOPEN_CACHE_DIR, old_lifetime=None):
     """Serve VERSIONS from a second process, and yield the folder and its control function."""
     libc = ctypes.CDLL(None, use_errno=True)
     with tempfile.TemporaryDirectory(prefix="fuse-version-switch-") as folder:
@@ -189,14 +202,19 @@ def mounted(versions, lifetime, folder_flags=FOPEN_CACHE_DIR):
         ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         options = f"fd={device},rootmode=40000,user_id=0,group_id=0,default_permissions".encode()
         if libc.mount(b"probe", folder.encode(), b"fuse", MS_RDONLY_NOSUID_NODEV, options):
-            raise OSError(ctypes.get_errno(), "cannot mount")
+            error = ctypes.get_errno()
+            os.close(device)
+            raise OSError(error, "cannot mount")
+        child = None
         try:
             # A second process, because a page fault holds the interpreter of the first.
             child = os.fork()
             if not child:
-                ours.close()
-                Filesystem(device, theirs, versions, lifetime, folder_flags).serve()
-                os._exit(0)
+                try:
+                    ours.close()
+                    Filesystem(device, theirs, versions, lifetime, folder_flags, old_lifetime).serve()
+                finally:
+                    os._exit(0)
             os.close(device)
             theirs.close()
 
@@ -206,9 +224,12 @@ def mounted(versions, lifetime, folder_flags=FOPEN_CACHE_DIR):
 
             yield Path(folder), control
         finally:
+            # A program inside the mount, such as this one after an error, would keep it in use.
+            os.chdir("/")
             libc.umount2(folder.encode(), MNT_DETACH)
             ours.close()
-        os.waitpid(child, 0)
+            if child:
+                os.waitpid(child, 0)
 
 
 def told(action):
@@ -237,6 +258,17 @@ def say(what, value):
     print(f"- {what}: {value if isinstance(value, str) else json.dumps(value)}", flush=True)
 
 
+@contextmanager
+def opened():
+    """Yield a function that opens a path, and close everything it opened at the end."""
+    with ExitStack() as scope:
+        def open_path(path):
+            descriptor = os.open(path, os.O_RDONLY)
+            scope.callback(os.close, descriptor)
+            return descriptor
+        yield open_path
+
+
 def in_place(folder_flags, notify, lifetime=2):
     """One folder whose files change under the same names, as in #450."""
     print("\n## In place. Opened folders get "
@@ -245,19 +277,21 @@ def in_place(folder_flags, notify, lifetime=2):
           + {None: ". The kernel is not told", "names": ". The kernel is told each name",
              "all": ". The kernel is told once to forget all names"}[notify]
           + f". It may keep names for {lifetime} s")
-    with mounted(IN_PLACE, lifetime, folder_flags) as (top, control):
+    with mounted(IN_PLACE, lifetime, folder_flags) as (top, control), opened() as open_path:
         for name in ("same", "changed", "gone", "replaced/inner", "kept/inner"):
             first_page(top / name)
         os.listdir(top)
         control("seen")
         os.listdir(top)
         say("a second listing of a folder comes from the kernel", "readdir" not in control("seen"))
-        held = os.open(top / "changed", os.O_RDONLY)
+        held = open_path(top / "changed")
         closed = os.open(top / "gone", os.O_RDONLY)
-        mapping = mmap.mmap(closed, 0, prot=mmap.PROT_READ)
-        os.close(closed)
+        try:
+            mapping = mmap.mmap(closed, 0, prot=mmap.PROT_READ)
+        finally:
+            os.close(closed)
         control("seen")
-        inside = {name: os.open(top / name, os.O_RDONLY) for name in ("replaced", "kept")}
+        inside = {name: open_path(top / name) for name in ("replaced", "kept")}
         listing = os.scandir(top)
         started = next(listing).name
         control("switch")
@@ -293,22 +327,47 @@ def in_place(folder_flags, notify, lifetime=2):
         say("the filesystem hears of a closed file only when its mapping ends",
             control("seen").get("release", 0) == 1)
         os.chdir("/")
-        for descriptor in (held, *inside.values()):
-            os.close(descriptor)
+
+
+def listings(folder_flags, old_lifetime):
+    """Two listings of one folder that a switch falls between. Each stays in its own version."""
+    flags = {0: "no flags", FOPEN_CACHE_DIR: "CACHE_DIR"}[folder_flags]
+    print(f"\n## Listings that stay in the version where they began. Opened folders get {flags}. "
+          + f"Names of an old version may be kept for {old_lifetime} s")
+    with mounted(IN_PLACE, 60, folder_flags, old_lifetime) as (top, control):
+        with closing(os.scandir(top)) as early:
+            started = next(early).name
+            control("switch")
+            for name in ("changed", "gone", "replaced"):
+                control("forget entry", name)
+            say("a whole listing that begins after the switch", os.listdir(top))
+            say("the listing that began before it", [started, *(entry.name for entry in early)])
+        say("another whole listing", os.listdir(top))
+        say("then the changed and the removed file", [first_page(top / name)
+                                                      for name in ("changed", "gone")])
+    with mounted(IN_PLACE, 60, folder_flags, old_lifetime) as (top, control), opened() as open_path:
+        old = open_path(top)
+        control("switch")
+        waiting = open_path(top)
+        # The kernel keeps what listings read, and goes by the position alone.
+        with closing(os.scandir(top)) as new:
+            next(new)
+            os.listdir(old)
+            say("a listing of the new version, after one of each version had taken turns",
+                os.listdir(waiting))
 
 
 def latest(versions, kind):
     """A name `latest` that leads to another folder in every version, as in #132."""
     print(f"\n## {kind} `latest` that leads to the newest version, its name kept for 0 s")
-    with mounted(versions, 60) as (top, control):
+    with mounted(versions, 60) as (top, control), opened() as open_path:
         entrance = top / "latest"
         first_page(entrance / "file")
         control("seen")
         for _ in range(10):
             first_page(entrance / "file")
         say("ten more opens through `latest` ask the filesystem for", control("seen"))
-        folder = os.open(entrance, os.O_RDONLY)
-        inner = os.open(entrance / "folder", os.O_RDONLY)
+        folder, inner = open_path(entrance), open_path(entrance / "folder")
         listing = os.scandir(entrance)
         started = next(listing).name
         os.chdir(entrance)
@@ -327,8 +386,6 @@ def latest(versions, kind):
             told(lambda: first_page(Path(os.getcwd(), "inner"))))
         say("a listing that began before the switch", [started, *(entry.name for entry in listing)])
         os.chdir("/")
-        os.close(folder)
-        os.close(inner)
 
 
 def main():
@@ -339,6 +396,9 @@ def main():
     in_place(FOPEN_CACHE_DIR | FOPEN_KEEP_CACHE, notify=None)
     in_place(FOPEN_CACHE_DIR | FOPEN_KEEP_CACHE, notify="names")
     in_place(FOPEN_CACHE_DIR | FOPEN_KEEP_CACHE, notify="all", lifetime=60)
+    for folder_flags in (FOPEN_CACHE_DIR, 0):
+        for old_lifetime in (60, 0):
+            listings(folder_flags, old_lifetime)
     latest(LATEST_FOLDER, "A folder")
     latest(LATEST_LINK, "A symbolic link")
 

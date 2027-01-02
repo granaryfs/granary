@@ -63,6 +63,14 @@ ROUTES = ("hint", "root", "max_seq")
 HEAD_OPERATIONS = ("read_hint", "get_root", "max_seq")
 
 
+def require_root_only(folders):
+    """Refuse FOLDERS that somebody other than root can write to, because keys are kept below them."""
+    for folder in folders:
+        status = folder.stat()
+        REQUIRE(status.st_uid == 0 and not status.st_mode & 0o022,
+                f"{folder} belongs to another user or others may write to it")
+
+
 def listing_pages(metrics):
     """How many pages of object listings MinIO has answered, from the text of its METRICS."""
     counts = re.findall(r'^minio_api_requests_total\{[^}]*name="ListObjectsV2"[^}]*\} (\S+)$',
@@ -311,6 +319,8 @@ class Bench:
 def run_measurement(args):
     """Measure every history, write DIR/results.jsonl and print its summary."""
     signal.signal(signal.SIGTERM, signal.default_int_handler)
+    REQUIRE(sys.platform == "linux" and os.geteuid() == 0, "run it on Linux as root")
+    require_root_only(args.results.absolute().parents)
     args.results.mkdir(0o755)
     # The shield benchmark builds, checks and describes the programs in the same way.
     args.gran, args.granary_server = SHIELD["build_programs"]()

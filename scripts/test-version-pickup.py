@@ -10,6 +10,7 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 
 SCRIPT = runpy.run_path(str(Path(__file__).with_name("measure-version-pickup.py")))
 MINIO = """\
@@ -30,6 +31,26 @@ def step(repetition, **fields):
     return {"record": "step", "step": "normal, new cache", "versions": 9 + repetition,
             "repetition": repetition, "requests": {"max_seq": 1, "get_root": repetition, "get_meta": 4},
             "listing_pages": 1, "first_bytes_ms": 10.0 * repetition} | fields
+
+
+class Folder:
+    """A folder with the owner and the mode that a test needs, also without root."""
+
+    def __init__(self, uid, mode):
+        self.uid, self.mode = uid, mode
+
+    def stat(self):
+        return SimpleNamespace(st_uid=self.uid, st_mode=self.mode)
+
+
+class Results(unittest.TestCase):
+    def test_every_folder_above_the_results_belongs_to_root_alone(self):
+        safe = Folder(0, 0o40755)
+        SCRIPT["require_root_only"]([safe, safe])
+        # The last one is like /tmp, where everybody may write.
+        for unsafe in (Folder(1000, 0o40755), Folder(0, 0o40775), Folder(0, 0o41777)):
+            with self.assertRaises(RuntimeError):
+                SCRIPT["require_root_only"]([safe, unsafe])
 
 
 class Counts(unittest.TestCase):
