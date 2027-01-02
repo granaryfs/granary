@@ -320,7 +320,7 @@ sudo -u granary sh -ec '
   cd /etc/granary/tls/metrics
   umask 077
   test ! -e tls.crt && test ! -e tls.key && test ! -e token || exit 1
-  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc \
+  openssl req -x509 -sha384 -newkey ec -pkeyopt ec_paramgen_curve:P-384 -nodes \
     -days 90 -subj /CN=granary-metrics -addext subjectAltName=IP:127.0.0.1 \
     -addext basicConstraints=critical,CA:FALSE -addext extendedKeyUsage=serverAuth \
     -keyout tls.key -out tls.crt
