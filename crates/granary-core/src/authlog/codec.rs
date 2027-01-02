@@ -8,7 +8,7 @@
 
 use crate::encoding::{Cursor, DecodeError};
 use crate::hash::GrainId;
-use crate::root::{self, ACTIVE_ROOT_FORMAT, RootFormat, VolumeName};
+use crate::root::{self, RootFormat, VolumeName};
 use crate::sheaf::{push_optional_id, push_timestamp, take_id, take_optional_id, take_timestamp};
 
 use super::record::{
@@ -292,9 +292,7 @@ pub(crate) fn build_mark(
 
 /// One record's wire bytes, plus its 97-byte mark, as a single opaque
 /// value — spec §8's "values are the codec's types, never raw slices".
-/// Only `encode_append_with_format` builds one. It is visible in this crate
-/// alone, so other crates get one from [`encode_append`], which calls it with
-/// the active root format. The `record`/`mark` fields are
+/// Only [`encode_append`] builds one. The `record`/`mark` fields are
 /// private so a caller cannot move bytes across the record/mark boundary
 /// (a raw `(Vec<u8>, [u8; MARK_LEN])` tuple lets a caller pass
 /// `record||mark` as the record and an empty mark, writing evidence
@@ -354,7 +352,8 @@ impl Append {
 /// its wire bytes and its mark, bound together with `envelope`'s volume
 /// and epoch in an opaque [`Append`] so a caller cannot split or reorder
 /// the bytes, or write them to a log other than the one `envelope` names
-/// (see [`Append`]'s docs).
+/// (see [`Append`]'s docs). The record carries `envelope`'s version, and a
+/// decision's candidate must be a root of the format that this version holds.
 ///
 /// # Errors
 /// [`EncodeRecordError`] naming the violated field rule — the encoder
@@ -362,21 +361,14 @@ impl Append {
 ///
 /// [`DecisionLog::append`]: crate::decisionlog::DecisionLog::append
 pub fn encode_append(envelope: &Envelope, record: &Record) -> Result<Append, EncodeRecordError> {
-    encode_append_with_format(envelope, record, ACTIVE_ROOT_FORMAT)
-}
-
-/// Encodes one record like [`encode_append`], with the candidate root in `format`.
-///
-/// # Errors
-/// As [`encode_append`].
-pub(crate) fn encode_append_with_format(
-    envelope: &Envelope,
-    record: &Record,
-    format: RootFormat,
-) -> Result<Append, EncodeRecordError> {
     let tag = record.body().tag();
     let mut body = Vec::new();
-    encode_record_body(&mut body, record.body(), envelope.volume(), format)?;
+    encode_record_body(
+        &mut body,
+        record.body(),
+        envelope.volume(),
+        envelope.format(),
+    )?;
 
     let mut out = Vec::with_capacity(RECORD_FIXED_LEN + body.len());
     out.push(tag);
@@ -422,7 +414,7 @@ pub(crate) enum RecordFieldReason {
     TrailingBytes,
     Hex(HexFieldError),
     InvalidPresence,
-    /// A tag the registry reserves and v1 never writes (`0x05`).
+    /// A tag the registry reserves and no version writes (`0x05`).
     ReservedTag,
     UnknownTag,
     CandidateIdMismatch,
@@ -504,7 +496,7 @@ pub(crate) fn decode_record_body(
     volume: &VolumeName,
     format: RootFormat,
 ) -> Result<RecordBody, RecordFieldReason> {
-    // A reserved tag refuses before any of its body is read: no v1 body
+    // A reserved tag refuses before any of its body is read: no body
     // is laid out under it.
     if tag == TAG_RESERVED_05 {
         return Err(RecordFieldReason::ReservedTag);
@@ -706,15 +698,15 @@ pub(crate) fn contains_valid_mark(haystack: &[u8]) -> bool {
 }
 
 /// A whole envelope's parse outcome that is *not* "not whole at all" —
-/// `classify` still needs to tell "unknown version" and "malformed v1
-/// body" apart from a genuinely absent/torn envelope.
+/// `classify` still needs to tell "unknown version" and "malformed body"
+/// apart from a genuinely absent/torn envelope.
 pub(crate) enum WholeEnvelope {
     Ok { envelope: Envelope, len: usize },
     UnknownVersion { version: u16 },
     Malformed,
 }
 
-fn decode_v1_body(body: &[u8]) -> Option<(VolumeName, Epoch)> {
+fn decode_envelope_body(body: &[u8]) -> Option<(VolumeName, Epoch)> {
     let mut c = Cursor::new(body);
     let name_len = usize::from(c.u8().ok()?);
     let name_bytes = c.take(name_len).ok()?;
@@ -728,9 +720,9 @@ fn decode_v1_body(body: &[u8]) -> Option<(VolumeName, Epoch)> {
 /// Try to read a **whole** envelope from the front of `bytes`: magic, a
 /// `length` in bounds, at least `length` bytes, and a check that holds.
 /// `None` means not whole at all — the caller decides "no envelope"
-/// vs. "damaged" from there.
-///
-pub(crate) fn try_whole_envelope(bytes: &[u8]) -> Option<WholeEnvelope> {
+/// vs. "damaged" from there. A whole envelope of any version but the one for
+/// roots in `format` is [`WholeEnvelope::UnknownVersion`].
+pub(crate) fn try_whole_envelope(bytes: &[u8], format: RootFormat) -> Option<WholeEnvelope> {
     let magic = bytes.get(..8)?;
     if magic != super::ENVELOPE_MAGIC {
         return None;
@@ -753,13 +745,13 @@ pub(crate) fn try_whole_envelope(bytes: &[u8]) -> Option<WholeEnvelope> {
     }
 
     // WHOLE. Interpret version and body from here on.
-    if version != super::VERSION {
+    if version != super::version_for(format) {
         return Some(WholeEnvelope::UnknownVersion { version });
     }
     let body = whole.get(12..split_at)?;
-    match decode_v1_body(body) {
+    match decode_envelope_body(body) {
         Some((volume, epoch)) => Some(WholeEnvelope::Ok {
-            envelope: Envelope::new(volume, epoch),
+            envelope: Envelope::with_format(volume, epoch, format),
             len: length,
         }),
         None => Some(WholeEnvelope::Malformed),

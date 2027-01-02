@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
-//! Tests for size limits and crash recovery of logs with alpha roots.
+//! Tests for size limits and crash recovery of version 2 logs, which carry
+//! alpha roots.
 
 use super::super::classify::classify_with_format;
-use super::super::codec::encode_append_with_format;
 use super::*;
 use crate::root::alpha::{self, AlphaRootDoc};
 use crate::root::{RootHeader, WRITER_UUID_LEN};
@@ -17,7 +17,7 @@ const SUITES: [(SignatureSuite, usize, usize); 2] = [
 ];
 
 /// Encodes a root of `volume` with synthetic evidence of the suite's widths.
-fn alpha_root(
+pub(super) fn alpha_root(
     suite: SignatureSuite,
     volume: &VolumeName,
     seq: u64,
@@ -49,6 +49,11 @@ fn alpha_root(
     .unwrap()
 }
 
+/// The envelope of [`test_envelope`] in version 2.
+pub(super) fn alpha_envelope() -> Envelope {
+    Envelope::with_format(test_volume(), test_epoch(), RootFormat::Alpha)
+}
+
 /// The largest decision a log with alpha roots can hold for `suite`, at
 /// record sequence 1, and the envelope of its log.
 fn largest_alpha_decision(suite: SignatureSuite) -> (Envelope, Record) {
@@ -56,7 +61,8 @@ fn largest_alpha_decision(suite: SignatureSuite) -> (Envelope, Record) {
     let parent = GrainId::of(b"parent");
     let chunker_spec = "c".repeat(root::CHUNKER_SPEC_MAX);
     let candidate = alpha_root(suite, &volume, 2, Some(parent), &chunker_spec);
-    largest_decision_of(volume, parent, candidate, 1)
+    let envelope = Envelope::with_format(volume, test_epoch(), RootFormat::Alpha);
+    (envelope, largest_decision_of(parent, candidate, 1))
 }
 
 /// The attestation and the landed and lost outcomes that may follow `decision`.
@@ -88,13 +94,11 @@ fn rest_of_entry(decision: &Record) -> [Record; 3] {
 }
 
 /// A log of `records` and the offset where each record starts, then its length.
-fn alpha_log(envelope: &Envelope, records: &[Record]) -> (Vec<u8>, Vec<usize>) {
+pub(super) fn log_of(envelope: &Envelope, records: &[Record]) -> (Vec<u8>, Vec<usize>) {
     let mut log = encode_envelope(envelope).as_bytes().to_vec();
     let mut starts = vec![log.len()];
     for record in records {
-        let append = encode_append_with_format(envelope, record, RootFormat::Alpha).unwrap();
-        log.extend_from_slice(append.record());
-        log.extend_from_slice(append.mark());
+        append_pair(&mut log, envelope, record);
         starts.push(log.len());
     }
     (log, starts)
@@ -103,9 +107,14 @@ fn alpha_log(envelope: &Envelope, records: &[Record]) -> (Vec<u8>, Vec<usize>) {
 /// Requires that `log` holds `records` and that the bytes after
 /// `committed_len` are a tail to discard.
 #[track_caller]
-fn assert_recovers(log: &[u8], envelope: &Envelope, records: &[Record], committed_len: usize) {
+pub(super) fn assert_recovers(
+    log: &[u8],
+    envelope: &Envelope,
+    records: &[Record],
+    committed_len: usize,
+) {
     assert_eq!(
-        classify_with_format(log, envelope.volume(), RootFormat::Alpha),
+        classify_with_format(log, envelope.volume(), envelope.format()),
         Ok(Classified::Log {
             envelope: envelope.clone(),
             records: records.to_vec(),
@@ -119,9 +128,9 @@ fn assert_recovers(log: &[u8], envelope: &Envelope, records: &[Record], committe
 
 /// Requires that `log` is refused as damaged committed history at `offset`.
 #[track_caller]
-fn assert_refuses(log: &[u8], envelope: &Envelope, offset: usize) {
+pub(super) fn assert_refuses(log: &[u8], envelope: &Envelope, offset: usize) {
     assert_eq!(
-        classify_with_format(log, envelope.volume(), RootFormat::Alpha),
+        classify_with_format(log, envelope.volume(), envelope.format()),
         Err(LogError {
             offset,
             reason: LogErrorReason::DamagedCommittedHistory,
@@ -139,13 +148,13 @@ fn largest_alpha_decision_has_the_computed_length_and_commits() {
             panic!("not a decision");
         };
         assert_eq!(candidate.as_bytes().len(), root_len);
-        let append = encode_append_with_format(&envelope, &decision, RootFormat::Alpha).unwrap();
+        let append = encode_append(&envelope, &decision).unwrap();
         assert_eq!(append.record().len(), record_len);
 
         let [attestation, landed, lost] = rest_of_entry(&decision);
         for outcome in [landed, lost] {
             let records = [decision.clone(), attestation.clone(), outcome];
-            let (log, starts) = alpha_log(&envelope, &records);
+            let (log, starts) = log_of(&envelope, &records);
             assert_recovers(&log, &envelope, &records, log.len());
             // No other record of the entry is longer than its decision.
             assert!(
@@ -169,7 +178,7 @@ fn largest_alpha_decision_has_the_computed_length_and_commits() {
 /// largest v1 and standard records, of the record itself and of its mark.
 #[track_caller]
 fn assert_torn_append_recovers(envelope: &Envelope, records: &[Record], index: usize) {
-    let (log, starts) = alpha_log(envelope, records);
+    let (log, starts) = log_of(envelope, records);
     let (start, pair_len) = (starts[index], starts[index + 1] - starts[index]);
     let record_len = pair_len - MARK_LEN;
     let inside = [
@@ -220,7 +229,7 @@ fn a_damaged_mark_is_a_tail_at_the_end_and_refused_before_a_later_pair() {
     for (suite, _, _) in SUITES {
         let (envelope, decision) = largest_alpha_decision(suite);
         let [attestation, ..] = rest_of_entry(&decision);
-        let (log, starts) = alpha_log(&envelope, &[decision, attestation]);
+        let (log, starts) = log_of(&envelope, &[decision, attestation]);
         // One byte each of the magic, the signed fields and the check.
         for mark_byte in [0, MARK_MAGIC.len(), MARK_LEN - 1] {
             let mut damaged = log.clone();
@@ -237,7 +246,7 @@ fn a_damaged_mark_is_a_tail_at_the_end_and_refused_before_a_later_pair() {
 fn a_valid_mark_for_another_record_refuses() {
     for (suite, _, _) in SUITES {
         let (envelope, decision) = largest_alpha_decision(suite);
-        let (log, starts) = alpha_log(&envelope, &[decision]);
+        let (log, starts) = log_of(&envelope, &[decision]);
         let check = decode_mark(&log[starts[1] - MARK_LEN..])
             .unwrap()
             .record_check;
@@ -263,7 +272,7 @@ fn two_largest_alpha_records_without_marks_refuse() {
     for (suite, _, _) in SUITES {
         let (envelope, decision) = largest_alpha_decision(suite);
         let [attestation, ..] = rest_of_entry(&decision);
-        let (mut log, starts) = alpha_log(&envelope, &[decision, attestation]);
+        let (mut log, starts) = log_of(&envelope, &[decision, attestation]);
         for end in &starts[1..] {
             log[end - MARK_LEN..*end].fill(0);
         }
@@ -275,8 +284,8 @@ fn two_largest_alpha_records_without_marks_refuse() {
 
 #[test]
 fn one_byte_more_than_an_interrupted_alpha_append_can_leave_refuses() {
-    let envelope = test_envelope();
-    let (empty, starts) = alpha_log(&envelope, &[]);
+    let envelope = alpha_envelope();
+    let (empty, starts) = log_of(&envelope, &[]);
     for (len, admitted) in [(19_136, true), (19_137, false)] {
         let mut log = empty.clone();
         log.resize(starts[0] + len, 0x5A);
@@ -291,7 +300,7 @@ fn one_byte_more_than_an_interrupted_alpha_append_can_leave_refuses() {
     // suite this is less than the bound above.
     for (suite, _, record_len) in SUITES {
         let (envelope, decision) = largest_alpha_decision(suite);
-        let (mut log, starts) = alpha_log(&envelope, &[decision]);
+        let (mut log, starts) = log_of(&envelope, &[decision]);
         log.truncate(starts[0] + record_len);
         log.resize(starts[0] + record_len + MARK_LEN, 0x5A);
         assert_recovers(&log, &envelope, &[], starts[0]);
@@ -304,7 +313,7 @@ fn one_byte_more_than_an_interrupted_alpha_append_can_leave_refuses() {
 /// alpha root with the decision's volume, sequence and parent.
 #[test]
 fn a_candidate_that_is_not_the_decisions_alpha_root_is_refused() {
-    let envelope = test_envelope();
+    let envelope = alpha_envelope();
     let volume = envelope.volume();
     let parent = GrainId::of(b"parent");
     let decided_at = Timestamp { secs: 1, nanos: 0 };
@@ -352,10 +361,7 @@ fn a_candidate_that_is_not_the_decisions_alpha_root_is_refused() {
                 },
             )
             .unwrap();
-            assert_eq!(
-                encode_append_with_format(&envelope, &record, RootFormat::Alpha).err(),
-                refusal
-            );
+            assert_eq!(encode_append(&envelope, &record).err(), refusal);
 
             let mut log = encode_envelope(&envelope).as_bytes().to_vec();
             let committed_len = log.len();
@@ -375,15 +381,38 @@ fn a_candidate_that_is_not_the_decisions_alpha_root_is_refused() {
 fn the_active_format_refuses_alpha_decisions() {
     for (suite, _, _) in SUITES {
         let (envelope, decision) = largest_alpha_decision(suite);
+        let active = Envelope::new(envelope.volume().clone(), envelope.epoch());
         assert_eq!(
-            encode_append(&envelope, &decision),
+            encode_append(&active, &decision),
             Err(EncodeRecordError::CandidateNotARoot)
         );
-        let (log, starts) = alpha_log(&envelope, &[decision]);
+        let (log, _) = log_of(&envelope, std::slice::from_ref(&decision));
         assert_eq!(
             classify(&log, envelope.volume()),
             Err(LogError {
-                offset: starts[0],
+                offset: 0,
+                reason: LogErrorReason::UnknownVersion { version: 2 },
+            })
+        );
+
+        // The same decision under the active version, committed by its mark.
+        let mut body = Vec::new();
+        codec::encode_record_body(
+            &mut body,
+            decision.body(),
+            envelope.volume(),
+            RootFormat::Alpha,
+        )
+        .unwrap();
+        let (record, mark) = manual_record(&active, 1, TAG_DECISION, &body);
+        let mut log = encode_envelope(&active).as_bytes().to_vec();
+        let offset = log.len();
+        log.extend_from_slice(&record);
+        log.extend_from_slice(&mark);
+        assert_eq!(
+            classify(&log, active.volume()),
+            Err(LogError {
+                offset,
                 reason: LogErrorReason::DamagedCommittedHistory,
             })
         );

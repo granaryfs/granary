@@ -17,6 +17,7 @@ use crate::root::{
 use crate::sheaf::Timestamp;
 
 mod alpha;
+mod versions;
 
 // ============================================================ fixtures
 
@@ -121,7 +122,13 @@ fn other_identity(candidate_id: GrainId) -> SubmissionIdentity {
 /// `root_seq` 1 (no base).
 fn standard_decision(envelope: &Envelope, seq: u64) -> (Record, Vec<u8>) {
     let candidate_bytes = sample_root(envelope.volume(), 1, None);
-    let candidate_id = GrainId::of(&candidate_bytes);
+    (first_decision_of(&candidate_bytes, seq), candidate_bytes)
+}
+
+/// The decision of [`standard_decision`] with the root `candidate_bytes`,
+/// which must be the first of its volume.
+fn first_decision_of(candidate_bytes: &[u8], seq: u64) -> Record {
+    let candidate_id = GrainId::of(candidate_bytes);
     let body = RecordBody::Decision {
         identity: identity_of(candidate_id),
         root_seq: 1,
@@ -130,12 +137,9 @@ fn standard_decision(envelope: &Envelope, seq: u64) -> (Record, Vec<u8>) {
             secs: 1_700_000_001,
             nanos: 500_000_000,
         },
-        candidate: RootBytes::new(candidate_bytes.clone()).unwrap_or_else(|e| panic!("{e}")),
+        candidate: RootBytes::new(candidate_bytes.to_vec()).unwrap_or_else(|e| panic!("{e}")),
     };
-    (
-        Record::new(seq, body).unwrap_or_else(|e| panic!("{e}")),
-        candidate_bytes,
-    )
+    Record::new(seq, body).unwrap_or_else(|e| panic!("{e}"))
 }
 
 fn standard_attestation(seq: u64, candidate_bytes: &[u8]) -> Record {
@@ -279,6 +283,22 @@ fn manual_record(envelope: &Envelope, seq: u64, tag: u8, body: &[u8]) -> (Vec<u8
     (out, mark)
 }
 
+/// Gives an encoded envelope or record another version and a check that
+/// holds for it. `at` is the offset of its version field.
+fn with_version(encoded: &[u8], at: usize, version: u16, context: &str) -> Vec<u8> {
+    let mut out = encoded.to_vec();
+    out[at..at + 2].copy_from_slice(&version.to_be_bytes());
+    recompute_check(&mut out, context);
+    out
+}
+
+/// Makes the check at the end of an encoded envelope, record or mark hold
+/// for the bytes before it.
+fn recompute_check(encoded: &mut [u8], context: &str) {
+    let (covered, check) = encoded.split_last_chunk_mut::<32>().unwrap();
+    *check = blake3::derive_key(context, covered);
+}
+
 fn manual_decision_body(
     identity: Vec<u8>,
     root_seq: u64,
@@ -358,7 +378,7 @@ const LOST_GOLDEN_HEX: &str = "0400010102030405060708090a0b0c0d0e0f1000000000000
 /// A committed record under the reserved tag `0x05`
 /// ([`crate::testkit::authlog_reserved_tag_pair`]'s record, for
 /// [`test_envelope`], seq 1 and [`standard_decision`]'s candidate id):
-/// a reject vector. v1 never writes the tag, so a log holding it refuses.
+/// a reject vector. No version writes the tag, so a log holding it refuses.
 const RESERVED_TAG_05_RECORD_HEX: &str = "0500010102030405060708090a0b0c0d0e0f1000000000000000010000005a00023131000432323232000233330177f453\
 64de7ed97e3502101650d0da3fcc2d027c6332a20c71deeb24723cc486010100000000000000050135f1ea002bfb00c125\
 884e650f864046b687e0a48a6edc1a591c459f8c341da50c75d6f4298e7fef74a5ed74d9e5883f887805f5d795cf533ce1\
@@ -755,6 +775,24 @@ fn a_mark_with_the_wrong_record_check_refuses() {
     );
 }
 
+/// Everything else about the mark holds, its own check included, so only the
+/// comparison of the magic can refuse it. It is then no mark at all, and its
+/// record is a tail.
+#[test]
+fn a_mark_with_a_damaged_magic_commits_nothing() {
+    for format in [RootFormat::V1, RootFormat::Alpha] {
+        let (envelope, [decision, ..]) = versions::entry(format, test_volume());
+        let (log, starts) = alpha::log_of(&envelope, &[decision]);
+        for byte in 0..MARK_MAGIC.len() {
+            let mut damaged = log.clone();
+            let mark = damaged.last_chunk_mut::<MARK_LEN>().unwrap();
+            mark[byte] ^= 1;
+            recompute_check(mark, MARK_CONTEXT);
+            alpha::assert_recovers(&damaged, &envelope, &[], starts[0]);
+        }
+    }
+}
+
 #[test]
 fn another_epochs_record_with_an_intact_mark_refuses() {
     let envelope = test_envelope();
@@ -804,20 +842,17 @@ fn another_epochs_record_with_no_mark_is_discarded() {
 #[test]
 fn unknown_version_refuses() {
     let envelope = test_envelope();
-    let mut bytes = encode_envelope(&envelope).as_bytes().to_vec();
-    if let Some(slot) = bytes.get_mut(8..10) {
-        slot.copy_from_slice(&2u16.to_be_bytes());
-    }
-    let len = bytes.len();
-    let check = blake3::derive_key(ENVELOPE_CONTEXT, bytes.get(..len - 32).unwrap_or_default());
-    if let Some(slot) = bytes.get_mut(len - 32..) {
-        slot.copy_from_slice(&check);
-    }
+    let bytes = with_version(
+        encode_envelope(&envelope).as_bytes(),
+        8,
+        3,
+        ENVELOPE_CONTEXT,
+    );
     assert_eq!(
         classify(&bytes, envelope.volume()),
         Err(LogError {
             offset: 0,
-            reason: LogErrorReason::UnknownVersion { version: 2 },
+            reason: LogErrorReason::UnknownVersion { version: 3 },
         })
     );
 }
@@ -974,18 +1009,13 @@ fn largest_legal_decision(seq: u64) -> (Envelope, Record) {
         ROOT_V1_MAX_ENCODABLE,
         "the fixture root must itself be the golden vector for ROOT_V1_MAX_ENCODABLE"
     );
-    largest_decision_of(volume, parent, candidate_bytes, seq)
+    let envelope = Envelope::new(volume, test_epoch());
+    (envelope, largest_decision_of(parent, candidate_bytes, seq))
 }
 
-/// The decision that carries `candidate_bytes`, a root of `volume` at
-/// sequence 2 after `parent`, with every other field at its cap, and the
-/// envelope of its log.
-fn largest_decision_of(
-    volume: VolumeName,
-    parent: GrainId,
-    candidate_bytes: Vec<u8>,
-    seq: u64,
-) -> (Envelope, Record) {
+/// The decision that carries `candidate_bytes`, a root at sequence 2 after
+/// `parent`, with every other field at its cap.
+fn largest_decision_of(parent: GrainId, candidate_bytes: Vec<u8>, seq: u64) -> Record {
     let candidate_id = GrainId::of(&candidate_bytes);
 
     let identity = SubmissionIdentity::new(
@@ -1004,9 +1034,7 @@ fn largest_decision_of(
         },
         candidate: RootBytes::new(candidate_bytes).unwrap_or_else(|e| panic!("{e}")),
     };
-    let record = Record::new(seq, body).unwrap_or_else(|e| panic!("{e}"));
-    let envelope = Envelope::new(volume, test_epoch());
-    (envelope, record)
+    Record::new(seq, body).unwrap_or_else(|e| panic!("{e}"))
 }
 
 #[test]
@@ -2168,18 +2196,14 @@ fn foreign_version_tail_uses_generic_bound() {
     let envelope = test_envelope();
     let (decision, _) = standard_decision(&envelope, 2);
     let append = encode_append(&envelope, &decision).unwrap();
-    let mut tail = append.record().to_vec();
-    tail[1..3].copy_from_slice(&2_u16.to_be_bytes());
-    let covered = tail.len() - 32;
-    let check = blake3::derive_key(RECORD_CONTEXT, &tail[..covered]);
-    tail[covered..].copy_from_slice(&check);
+    let mut tail = with_version(append.record(), 1, 3, RECORD_CONTEXT);
     assert_eq!(
         decode_record(&tail, envelope.volume(), RootFormat::V1).map(|decoded| (
             decoded.version,
             decoded.epoch,
             decoded.record.seq()
         )),
-        Some((2, envelope.epoch(), 2)),
+        Some((3, envelope.epoch(), 2)),
         "checksum-valid v1-decodable foreign record premise"
     );
     assert_eq!(
