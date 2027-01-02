@@ -181,10 +181,11 @@ steps for installing and removing.
 `build-static-client.sh` links both programs a second time and runs
 `check-signature-code.py` on them. The script finds the GranaryFS functions that
 can reach Ed25519 or RSA code, or ECDSA or ML-DSA code without rustls,
-rustls-webpki or rcgen. The build fails if one is not on its lists. It also fails if an entry no longer has a use, so remove the entry
-together with the use. `ALLOWED` holds TLS to object stores and the signature
-checks of Nix narinfo files. `KNOWN` holds the uses that an open issue removes.
-Add nothing to `KNOWN`.
+rustls-webpki or rcgen. The build fails if one is not on its lists. It also
+fails if an entry no longer has a use, so remove the entry together with the
+use. `ALLOWED` holds TLS to object stores, the ML-DSA-87 key of the server's
+loopback identity and the signature checks of Nix narinfo files. `KNOWN` holds
+the uses that an open issue removes. Add nothing to `KNOWN`.
 
 The script cannot see which curve or ML-DSA parameter set a function uses. Below
 rustls and rustls-webpki, P-256 and P-521 look like P-384, and ML-DSA-44 and

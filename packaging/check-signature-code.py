@@ -92,6 +92,8 @@ ALLOWED = {
         ("granary_server::authority::content::store::scan_pages", "object_store", ""),
         ("granary_server::config::store_from_env", "object_store", ""),
         ("granary_server::config::store_from_with", "object_store", ""),
+        # The third use is the ML-DSA-87 key of loopback_identity, inlined into its caller.
+        ("granary_server::command_line", "", "<aws_lc_rs::pqdsa::key_pair::PqdsaKeyPair>::"),
     ),
     "granary-artifact-nix-check": NARINFO_CHECK,
     "granary-artifact-nix-release": NARINFO_CHECK,
@@ -118,10 +120,6 @@ KNOWN = {
     },
     "granary-server": {
         ("granary_net::tls::server_tls_config", PROVIDER): "#684",
-        # loopback_identity, inlined into its caller.
-        ("granary_server::command_line", "<rcgen::key_pair::KeyPair>::generate_for"): "#684",
-        ("granary_server::command_line", "<aws_lc_rs::rsa::key::KeyPair>::public_modulus_len"): "#684",
-        ("granary_server::command_line", "<aws_lc_rs::rsa::key::KeyPair>::sign"): "#684",
         ("granary_net::connection_card::check_publisher_key", ANY_KEY): "#682",
         ("granary_net::connection_card::check_publisher_key", CHECK): "#682",
         ("granary_net::connection_card::check_publisher_key", CHECK_DIGEST): "#682",
