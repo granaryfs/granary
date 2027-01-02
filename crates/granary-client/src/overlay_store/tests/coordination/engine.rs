@@ -662,6 +662,12 @@ impl Fixture {
             nodes,
             entries,
         } = basis;
+        let trusted = TrustedKeys::new(
+            trusted
+                .publics()
+                .chain([*crate::recovery::tests::cosigner().public_key()]),
+        )
+        .unwrap();
         let scratch = Scratch::new();
         let io = SimIo::default();
         let mut settings = config(&scratch.0);

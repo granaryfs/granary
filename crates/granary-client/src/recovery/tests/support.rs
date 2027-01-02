@@ -37,8 +37,11 @@ pub(crate) struct Remote {
     pub(super) bins: BTreeMap<[u8; 32], Vec<u8>>,
     pub(super) plans: VecDeque<Plan>,
     pub(crate) sends: Vec<SendTuple>,
+    pub(super) listings_at_send: Vec<usize>,
+    pub(super) probes_at_send: Vec<usize>,
     pub(super) attempts: Vec<u64>,
     pub(crate) probes: usize,
+    pub(super) probed_slots: Vec<u64>,
     pub(crate) status_calls: usize,
     pub(crate) max_seq_calls: usize,
     pub(super) fail_max_seq: bool,
@@ -438,6 +441,10 @@ impl AuthorityTransport for Transport {
         assert_eq!(c.request.epoch, req.epoch().to_bytes());
         assert_eq!(c.request.operation.as_slice(), req.operation());
         let mut r = self.remote.lock().unwrap();
+        let listings = r.max_seq_calls;
+        r.listings_at_send.push(listings);
+        let probes = r.probes;
+        r.probes_at_send.push(probes);
         r.attempts.push(attempt);
         r.sends.push((
             req.candidate().seq(),
@@ -570,6 +577,7 @@ impl AuthorityTransport for Transport {
         }
         let mut r = self.remote.lock().unwrap();
         r.probes += 1;
+        r.probed_slots.push(seq);
         for (seq, bytes) in std::mem::take(&mut r.roots_on_probe) {
             r.roots.insert(seq, bytes);
         }

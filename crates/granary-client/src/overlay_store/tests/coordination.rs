@@ -2575,6 +2575,93 @@ fn sync_register_refusal_does_not_fail_session() {
     );
 }
 
+/// A reply with the wrong root ID leaves the request open across restart.
+#[test]
+fn writable_alternate_registration_retries_after_restart() {
+    let (scratch, io, mut client, mut authority) = serving();
+    let before = captures::create_staged_file(&mut client, "before", b"first");
+    captures::capture(&mut client, before);
+    let request = client
+        .prepare_registration(&root(client.writer_uuid(), 2), vec![], &Tick(10), |_, _| {
+            true
+        })
+        .unwrap();
+    client.dispatch(&request, &Tick(10)).unwrap();
+    let after = captures::create_staged_file(&mut client, "after", b"second");
+    captures::capture(&mut client, after);
+    let journal =
+        io.0.lock()
+            .unwrap()
+            .names
+            .keys()
+            .find(|path| path.file_name().is_some_and(|name| name == "journal"))
+            .unwrap()
+            .clone();
+    let dirty = io.bytes(&journal);
+    let answer = authority.send(&request);
+    let alternate = intent::encode_receipt(Receipt {
+        state: ReceiptState::Live {
+            prepared_root_id: GrainId::of(b"different signed root"),
+        },
+        ..intent::decode_receipt(answer.body()).unwrap()
+    })
+    .unwrap();
+    let dishonest = reply(200, None, Some(intent::MEDIA_RECEIPT), alternate);
+    client
+        .fault_control()
+        .arm("intent.evidence", "after", 1, FaultAction::Crash);
+    assert!(matches!(
+        client.complete(
+            &request,
+            Ok(&dishonest),
+            &Tick(11),
+            &mut SeededRng::new(1),
+            0,
+            None
+        ),
+        Err(CoordinationError::Overlay(OverlayError::InjectedCrash))
+    ));
+    assert_eq!(client.fault_control().fired().len(), 1);
+    drop(client);
+    io.crash();
+    let mut reopened = start(&scratch, &io, 10);
+    let pending = reopened
+        .snapshot()
+        .pending
+        .iter()
+        .find(|pending| pending.body == request.bytes())
+        .expect("the mismatched reply must leave the request retained");
+    assert!(!pending.terminal && !pending.answered);
+    assert_eq!(pending.body, request.bytes());
+    assert!(pending.answer.is_empty());
+    assert!(reopened.clone_history().is_ok());
+    let writer = granary_core::overlay_journal::WriterRecord {
+        writer: reopened.writer_uuid(),
+        ceiling: reopened.snapshot().sent,
+        volume: request.volume().clone(),
+    };
+    assert!(!crate::overlay_discard::carrier_is_settled_for_test(
+        reopened.snapshot(),
+        &writer
+    ));
+    let retry = pending.eligible;
+    assert!(retry < pending.expires);
+    open(&mut reopened, &io);
+    reopened.dispatch(&request, &Tick(retry)).unwrap();
+    reopened
+        .complete(
+            &request,
+            Ok(&answer),
+            &Tick(retry),
+            &mut SeededRng::new(1),
+            0,
+            None,
+        )
+        .unwrap();
+    assert_eq!(reopened.snapshot().current, answer.body());
+    assert!(io.bytes(&journal).starts_with(&dirty));
+}
+
 /// The `op.failed` lines a steady-state registration completion emits, after
 /// the authority has either replaced the owner row or refused the sender.
 fn register_completion_failures(displaced: bool) -> Vec<String> {

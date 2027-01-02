@@ -26,14 +26,28 @@ fn key(d: &Record) -> OperationKey {
 /// the recorded answer take the outcome.
 #[test]
 fn a_decision_attestation_and_landed_close_one_entry() {
+    let test_keys = crate::authority::tests::configs(&[volume()])[0]
+        .keys
+        .clone();
     let d = decision(&volume(), 1, 1, 1, None, 0);
     let mut state = VolumeState::new(envelope(&volume(), 1));
     assert_eq!(state.owed_attestation(), Ok(None));
-    state.apply(&d).unwrap();
+    state.apply(&d, &test_keys).unwrap();
+    let RecordBody::Decision { candidate, .. } = d.body() else {
+        unreachable!()
+    };
+    let bytes = candidate.as_bytes();
+    let doc = granary_core::root::decode_root(bytes).unwrap();
+    let decision_id = root_decision_id(&doc, bytes).unwrap();
+    // The grammar fixture's placeholder signature has no trusted key.
+    assert_eq!(
+        state.decisions.get(&(key(&d), decision_id)),
+        Some(&(candidate_id(&d), false))
+    );
     assert_eq!(state.owed_attestation(), Ok(Some(attestation(&d))));
-    state.apply(&attestation(&d)).unwrap();
+    state.apply(&attestation(&d), &test_keys).unwrap();
     assert_eq!(state.owed_attestation(), Ok(None));
-    state.apply(&landed(&d)).unwrap();
+    state.apply(&landed(&d), &test_keys).unwrap();
 
     assert_eq!(state.open, None);
     assert_eq!(state.grammar.highest_seq(), 1);
@@ -60,10 +74,13 @@ fn a_decision_attestation_and_landed_close_one_entry() {
 /// no store to consult, and the outcome is the record's.
 #[test]
 fn replay_restores_a_lost_outcome_as_recorded() {
+    let test_keys = crate::authority::tests::configs(&[volume()])[0]
+        .keys
+        .clone();
     let d = decision(&volume(), 1, 1, 1, None, 0);
     let occupant = GrainId::of(b"the occupant");
     let records = [d.clone(), attestation(&d), lost(&d, occupant)];
-    let state = VolumeState::replay(envelope(&volume(), 1), &records).unwrap();
+    let state = VolumeState::replay(envelope(&volume(), 1), &records, &test_keys).unwrap();
     assert_eq!(
         state.bindings.get(&key(&d)).map(|b| b.outcome),
         Some(Outcome::Lost { occupant })
@@ -82,15 +99,18 @@ fn replay_restores_a_lost_outcome_as_recorded() {
 /// Every grammar break is refused, and a refused record changes nothing.
 #[test]
 fn a_record_out_of_grammar_is_refused_and_changes_nothing() {
+    let test_keys = crate::authority::tests::configs(&[volume()])[0]
+        .keys
+        .clone();
     let v = volume();
     let d1 = decision(&v, 1, 1, 1, None, 0);
     let fresh = VolumeState::new(envelope(&v, 1));
     let mut open = fresh.clone();
-    open.apply(&d1).unwrap();
+    open.apply(&d1, &test_keys).unwrap();
     let mut attested = open.clone();
-    attested.apply(&attestation(&d1)).unwrap();
+    attested.apply(&attestation(&d1), &test_keys).unwrap();
     let mut landed_state = attested.clone();
-    landed_state.apply(&landed(&d1)).unwrap();
+    landed_state.apply(&landed(&d1), &test_keys).unwrap();
 
     let other_bytes = RootBytes::new(b"other bytes".to_vec()).unwrap();
     let wrong_final = Record::new(
@@ -157,17 +177,19 @@ fn a_record_out_of_grammar_is_refused_and_changes_nothing() {
     ];
     for (n, (state, record, expected)) in cases.into_iter().enumerate() {
         let mut after = state.clone();
-        assert_eq!(after.apply(&record), Err(expected), "case {n}");
+        assert_eq!(after.apply(&record, &test_keys), Err(expected), "case {n}");
         assert_eq!(&after, state, "case {n}: a refused record changes nothing");
     }
 
     // A submission identity decided once is never decided again, even
     // after its candidate lost.
     let mut lost_once = attested;
-    lost_once.apply(&lost(&d1, GrainId::of(b"x"))).unwrap();
+    lost_once
+        .apply(&lost(&d1, GrainId::of(b"x")), &test_keys)
+        .unwrap();
     let again = Record::new(2, d1.body().clone()).unwrap();
     assert_eq!(
-        lost_once.apply(&again),
+        lost_once.apply(&again, &test_keys),
         Err(refused(2, GrammarRule::Rule7DuplicateAnswer))
     );
 }

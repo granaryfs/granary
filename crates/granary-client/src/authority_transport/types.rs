@@ -3,7 +3,7 @@
 
 use granary_core::authlog::{Epoch, OPERATION_MAX};
 use granary_core::authority_answer::{
-    Bound, Head, LAST_CANDIDATE_SEQ, Position, Receipt, VolumeStatus,
+    Bound, Head, LAST_CANDIDATE_SEQ, Position, PublishAnswer, Receipt, VolumeStatus,
 };
 use granary_core::hash::GrainId;
 use granary_core::root::{self, ROOT_MAX_BYTES, VolumeName};
@@ -456,6 +456,10 @@ pub enum AuthorityError {
     Elapsed,
     /// Invalid or unidentified peer response.
     Backend(ProtocolError),
+    /// The authority answered for a different candidate under this operation.
+    /// This includes an `Accepted` reply naming another candidate ID.
+    /// This is evidence of the reply, without proof of this candidate's outcome.
+    AlternateCandidate(Box<PublishAnswer>),
 }
 impl std::fmt::Display for AuthorityError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -464,6 +468,9 @@ impl std::fmt::Display for AuthorityError {
             Self::Transport(e) => e.fmt(f),
             Self::Elapsed => f.write_str("authority call elapsed"),
             Self::Backend(e) => e.fmt(f),
+            Self::AlternateCandidate(_) => {
+                f.write_str("the authority replied with a different signed root for this publication, so ask the volume administrator to check the decision")
+            }
         }
     }
 }
@@ -473,7 +480,7 @@ impl std::error::Error for AuthorityError {
             Self::Request(e) => Some(e),
             Self::Transport(e) => Some(e),
             Self::Backend(e) => Some(e),
-            Self::Elapsed => None,
+            Self::Elapsed | Self::AlternateCandidate(_) => None,
         }
     }
 }

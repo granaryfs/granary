@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Publication selection under one Store lock, checked routing, and winner repair.
+// @file-disposition: STAYS — Publication admission and authority routing share the retained store lock, checked results, and report used by direct and saved publication routes.
 
 use crate::{
     CacheOnDrop, PublishArgs, WallClock,
@@ -34,7 +35,8 @@ use granary_client::{
     StatusResponse, Store, StoreError, VolumeVersion, WritableAuthority,
     begin_harvested_publication_on_parent, bootstrap_publication, check_source_directory, commit,
     harvest_source_directory, open_publish_route_with_client_credential, prepare_excluding_files,
-    read_head_version, resume_publication, write_client_snapshot,
+    publication_uncertain, read_head_root, refetch_landing, resume_publication,
+    verify_landing_at_head, write_client_snapshot,
 };
 use granary_core::{
     binstore::BinStore,
@@ -229,8 +231,7 @@ impl PublishArgs {
             self.next_command(&[SELECTION, START], &format!("--recover {id}"))
         }
     }
-    /// Gives up the saved publication `id` with the options accepted for
-    /// abandonment and without its consent flag.
+    /// Renders a local abandonment with the options its selection accepts.
     fn abandon_command(&self, id: &str) -> String {
         let mode: &[&str] = if self.mode == PublishMode::LegacyServer {
             &["--publish-mode"]
@@ -596,8 +597,7 @@ fn scope(args: &PublishArgs) -> Result<Option<Scope>, String> {
         })
         .transpose()
 }
-/// Refuses `--expect-root` when the saved publication was started on another
-/// version: it can continue only on the version it was started on.
+/// Checks the expected starting version before continuing incomplete work.
 fn check_saved_parent(
     args: &PublishArgs,
     record: &Submission,
@@ -616,18 +616,10 @@ fn check_saved_parent(
         }
     };
     note_selected_publication(args, Some(record), report);
-    let next = if record.is_complete() {
-        let folder = source_folder_hint(args);
-        format!(
-            "It is finished. To compare your source and publish it when authorised, run{folder}:\n  {}",
-            args.next_source_command(&[SELECTION, START], "")
-        )
-    } else {
-        format!(
-            "It is not finished. Finishing it does not read the source. {}",
-            saved_commands(args, &id)
-        )
-    };
+    let next = format!(
+        "It is not finished. Finishing it does not read the source. {}",
+        saved_commands(args, &id)
+    );
     report.fail(
         Outcome::Refused,
         format!(
@@ -642,7 +634,7 @@ fn check_saved_parent(
 /// Inspect resumable records and check mount state before signer admission.
 /// With a publication scope and a source folder, `--new` writes a selected
 /// completion back with the next generation when its store checks pass.
-/// The coordinator loads the selected handle before using its retained state.
+/// The coordinator reloads a selected handle before continuing incomplete work.
 fn select(
     args: &PublishArgs,
     store: &mut Store,
@@ -679,10 +671,7 @@ fn select(
         if args.selection == Selection::New && !record.is_complete() {
             report.publication_id = Some(record.publication_id);
             report.retention = Retention::Live;
-            report.uncertain = record
-                .candidates
-                .iter()
-                .any(|c| !c.evidence.never_decided());
+            report.uncertain = publication_uncertain(record);
             report.fail(
                 Outcome::Refused,
                 "--new refuses an incomplete live publication",
@@ -712,6 +701,7 @@ fn select(
         return Err(());
     }
     if let (Some(record), Replace::Expected(expected)) = (&retained, args.replace)
+        && !record.is_complete()
         && selects_saved_publication(args, record)
     {
         check_saved_parent(args, record, expected, report)?;
@@ -742,6 +732,7 @@ fn report_retained_route(args: &PublishArgs, report: &mut InvocationReport, reco
         );
         report.publication_id = Some(record.publication_id);
         report.retention = Retention::Live;
+        report.uncertain = publication_uncertain(record);
         report.remedy("resume the same publication through the authority");
         report.next_step = Some(args.retained_route_step(&record.scope, record.publication_id));
     }
@@ -1006,11 +997,7 @@ fn note_selected_publication(
     {
         report.publication_id = Some(record.publication_id);
         report.retention = Retention::Live;
-        report.uncertain = !record.is_complete()
-            && record
-                .candidates
-                .iter()
-                .any(|c| !c.evidence.never_decided());
+        report.uncertain = publication_uncertain(record);
     }
 }
 
@@ -1049,8 +1036,8 @@ fn dispatch_publish(
             // so the server may close it before the client can see that. The
             // requests after it use new connections, and the old one must not
             // keep a second server slot. The newest version is the last thing
-            // that the old connection reads. Continuing unfinished work or
-            // reporting with --recover or '-' skips that read.
+            // that the old connection reads. Saved-only selections skip that
+            // read unless redisplay must compare an expectation with the head.
             let publishing = WritableAuthority::read_facade(remote.as_ref())
                 .with_upload_retry(announce_upload_wait);
             let start = async move {
@@ -1089,7 +1076,7 @@ fn dispatch_publish(
                 &protected,
                 &mut cache,
                 report,
-                read_head_verified(remote.as_ref(), &args.volume, trust),
+                head_version_only(read_head_verified(remote.as_ref(), &args.volume, trust)),
             ));
             if args.wire.is_some() {
                 let _ = std::io::Write::write_all(
@@ -1101,34 +1088,67 @@ fn dispatch_publish(
     }
 }
 
-/// The read of the newest version, which starts only when it is awaited. The tree
-/// replaces that version and lands on no other.
-trait HeadRead: Future<Output = Result<Option<VolumeVersion>, HeadReadError>> {}
-impl<F: Future<Output = Result<Option<VolumeVersion>, HeadReadError>>> HeadRead for F {}
+/// The version and exact bytes returned by a verified head read.
+type VerifiedHead = (VolumeVersion, Vec<u8>);
+
+/// The read of the newest version, which starts only when it is awaited.
+trait HeadRead<H = VerifiedHead>: Future<Output = Result<Option<H>, HeadReadError>> {}
+impl<F, H> HeadRead<H> for F where F: Future<Output = Result<Option<H>, HeadReadError>> {}
 
 /// Why the newest version is not known.
+#[derive(Debug)]
 enum HeadReadError {
     /// The configured keys cannot verify any version; nothing was read.
     Keys(ConfigurationError),
     Read(PublishError),
 }
 
+const UNTRUSTED_HEAD: &str = "the newest version was signed by an unknown publisher, so ask the volume administrator for the matching verified publisher public key";
+
+/// Reports an unavailable head when checking an explicit expected root.
+fn report_unavailable_expected_root(args: &PublishArgs, report: &mut InvocationReport) {
+    report.fail(
+        Outcome::Refused,
+        "the newest version is unavailable, so --expect-root could not be checked",
+    );
+    report.next_step = Some(format!(
+        "When the store is available, run:\n  {}",
+        args.next_command(&[], "")
+    ));
+}
+
 /// Reads the newest version and verifies it with the configured keys.
 async fn read_head_verified<T: RootStore>(
     remote: &T,
     volume: &VolumeName,
-    trust: Result<TrustedKeys, ConfigurationError>,
-) -> Result<Option<VolumeVersion>, HeadReadError> {
+    trust: Result<impl std::borrow::Borrow<TrustedKeys>, ConfigurationError>,
+) -> Result<Option<VerifiedHead>, HeadReadError> {
     let trust = trust.map_err(HeadReadError::Keys)?;
-    read_head_version(remote, volume, &trust)
+    read_head_root(remote, volume, trust.borrow())
         .await
+        .map(|head| {
+            head.map(|(bytes, doc)| {
+                (
+                    VolumeVersion {
+                        seq: doc.seq,
+                        id: GrainId::of(&bytes),
+                    },
+                    bytes,
+                )
+            })
+        })
         .map_err(HeadReadError::Read)
 }
+/// Reads a checked head and keeps only its version for the direct route.
+async fn head_version_only(start: impl HeadRead) -> Result<Option<VolumeVersion>, HeadReadError> {
+    Ok(start.await?.map(|(version, _)| version))
+}
+
 /// Checks the source path and the newest version before harvesting on a
 /// direct route or attempting an authority bootstrap that may fall back to one.
 async fn head_before_source(
     args: &PublishArgs,
-    start: impl HeadRead,
+    start: impl HeadRead<VolumeVersion>,
     report: &mut InvocationReport,
 ) -> Result<Option<VolumeVersion>, ()> {
     let newest = read_head_before_source(args, start, report, None).await?;
@@ -1137,12 +1157,12 @@ async fn head_before_source(
 }
 
 /// Checks the source path and reads the verified newest version before harvest.
-async fn read_head_before_source(
+async fn read_head_before_source<H>(
     args: &PublishArgs,
-    start: impl HeadRead,
+    start: impl HeadRead<H>,
     report: &mut InvocationReport,
-    finished_signer: Option<&SigningKey>,
-) -> Result<Option<VolumeVersion>, ()> {
+    finished_trust: Option<&TrustedKeys>,
+) -> Result<Option<H>, ()> {
     fresh_source_checks(args).map_err(|error| report.fail(Outcome::LocalError, error))?;
     let newest = match check_source_directory(&args.source) {
         Ok(()) => start.await,
@@ -1150,21 +1170,34 @@ async fn read_head_before_source(
     };
     newest.map_err(|error| match error {
         HeadReadError::Keys(error) => report.fail(Outcome::LocalError, error.to_string()),
-        HeadReadError::Read(PublishError::UnknownSigner { .. }) if let Some(signer) = finished_signer => {
-            report.fail(Outcome::Refused,
-                "the newest version does not have a trusted publisher signature; verify its publisher key before retrying");
-            // An explicit trust set must include the key that signs this invocation.
-            let add = if args.configuration.publishers.is_explicit() {
-                "--publisher-key".into()
-            } else {
-                format!("--publisher-key ed25519:{} --publisher-key", hex(signer.public_key()))
-            };
-            report.next_step = Some(format!(
-                "If you changed signing keys, verify the old public key and supply it after the last --publisher-key:\n  {}",
-                args.next_source_command(&[], &add)
-            ));
+        HeadReadError::Read(error)
+            if finished_trust.is_some()
+                && args.selection == Selection::Ordinary
+                && matches!(args.replace, Replace::Expected(_))
+                && unreadable_head(&error) =>
+        {
+            report_unavailable_expected_root(args, report);
         }
-        HeadReadError::Read(error) => direct_error(report, args, &error, false),
+        HeadReadError::Read(PublishError::UnknownSigner { .. })
+            if let Some(trust) = finished_trust =>
+        {
+            report.fail(Outcome::Refused, UNTRUSTED_HEAD);
+            report.next_step = inspect_finished_head(args, trust);
+        }
+        HeadReadError::Read(error) => {
+            direct_error(report, args, &error, false);
+            if let Some(trust) = finished_trust
+                && matches!(
+                    error,
+                    PublishError::Decode { .. }
+                        | PublishError::BadSignature { .. }
+                        | PublishError::VolumeMismatch { .. }
+                        | PublishError::SeqMismatch { .. }
+                )
+            {
+                report.next_step = inspect_finished_head(args, trust);
+            }
+        }
     })
 }
 fn fresh_source_checks(args: &PublishArgs) -> Result<(), String> {
@@ -1311,12 +1344,22 @@ fn stopped_status(report: &mut InvocationReport, status: &StatusResponse) {
         }
     }
 }
+/// Reports the authority error and the recovery advice allowed by its outcome.
 fn authority_error(report: &mut InvocationReport, error: &AuthorityError) {
     match error {
         AuthorityError::Backend(_) => report.fail(
             Outcome::BackendError,
             "authority peer response failed validation",
         ),
+        AuthorityError::AlternateCandidate(_) => {
+            report.retention = Retention::Live;
+            report.uncertain = true;
+            report.alternate_candidate = true;
+            report.fail(
+                Outcome::Unresolved,
+                "the authority replied with a different signed root for this publication, so ask the volume administrator to check the decision",
+            );
+        }
         AuthorityError::Elapsed => report.fail(
             Outcome::LocalError,
             "authority call deadline elapsed before submission",
@@ -1398,27 +1441,39 @@ fn report_overtaken(
         None => RecoveryError::ParentChanged(None).to_string(),
     });
     if report.outcome == Outcome::Refused {
-        let (publish, expect_root) = if newest.is_some() {
-            (
-                "Then update your source from that version and run",
-                "--expect-root",
-            )
-        } else {
+        if newest.is_none() {
             report.remedy("give up the saved publication, then publish again");
-            ("Then publish your source", "")
-        };
-        report.next_step = Some(format!(
-            "To give it up, run:\n  {}\n\
-             {ABANDON_CONSENT_NOTE}\n\
-             {publish}{}:\n  {}\n\
-             {NEW_AFTER_ABANDON_NOTE}",
-            args.abandon_command(&id),
-            source_folder_hint(args),
-            args.next_source_command(&[SELECTION, START], expect_root)
+        }
+        report.next_step = Some(abandon_then_publish(
+            args,
+            &id,
+            "To give it up, run",
+            newest.is_some(),
         ));
     } else {
         report.next_step = Some(saved_commands(args, &id));
     }
+}
+
+/// Gives the commands that give up a saved publication and then publish the source.
+fn abandon_then_publish(args: &PublishArgs, id: &str, advice: &str, newer_version: bool) -> String {
+    let (publish, expect_root) = if newer_version {
+        (
+            "Then update your source from that version and run",
+            "--expect-root",
+        )
+    } else {
+        ("Then publish your source", "")
+    };
+    format!(
+        "{advice}:\n  {}\n\
+         {ABANDON_CONSENT_NOTE}\n\
+         {publish}{}:\n  {}\n\
+         {NEW_AFTER_ABANDON_NOTE}",
+        args.abandon_command(id),
+        source_folder_hint(args),
+        args.next_source_command(&[SELECTION, START], expect_root)
+    )
 }
 
 /// The next commands for the saved publication `id`: one that checks and
@@ -1489,6 +1544,10 @@ fn apply_result(args: &PublishArgs, report: &mut InvocationReport, result: Publi
         | "probe unresolved; explicit recovery required" | "loaded rebase; explicit recovery required"
         | "unresolved retired candidate is not at target" | "stale retry release was not proven"
         | "open entry under foreign occupancy: possible wedge, repaired out of band" => message,
+        "the authority replied with a different signed root, and the numbered store proves this publication did not land" => {
+            report.alternate_candidate = true;
+            message
+        }
         _ => "publication work stopped; inspect checked response and explicitly recover retained content".into(),
     }));
     report.outcome = match result.outcome {
@@ -1503,7 +1562,7 @@ fn apply_result(args: &PublishArgs, report: &mut InvocationReport, result: Publi
     };
     if let Some(Overtaken { newest }) = result.overtaken_by {
         report_overtaken(args, report, &result.handle, newest);
-    } else if report.outcome != Outcome::Landed {
+    } else if report.outcome != Outcome::Landed && !report.alternate_candidate {
         report.remedy("continue or explicitly recover the retained publication; abandonment stops local recovery but cannot repair a wedged volume");
         report.next_step = Some(saved_commands(args, &hex(&result.handle.publication_id)));
     }
@@ -1533,6 +1592,16 @@ fn recovery_error(report: &mut InvocationReport, args: &PublishArgs, error: &Rec
             Outcome::BackendError,
             format!("remote publication history failed verification: {rule}"),
         ),
+        RecoveryError::LandingConflict(seq) => report.fail(
+            Outcome::Refused,
+            format!("the store has a conflicting root at version {seq}"),
+        ),
+        RecoveryError::MissingHeadSigner(missing) => {
+            report_missing_signer(report, *missing, "verify the newest version", Outcome::Unresolved);
+        }
+        RecoveryError::UntrustedHead(seq, _, missing) => {
+            report_missing_signer(report, *missing, &format!("verify version {seq}"), Outcome::Refused);
+        }
         RecoveryError::Remote(_) => report.fail(
             Outcome::BackendError,
             "remote verification evidence is unusable",
@@ -1596,18 +1665,28 @@ enum FinishedDecision {
     Refuse,
 }
 
-/// Chooses what an ordinary invocation may do with a captured source tree.
+/// Checks whether the expected original parent still describes the completed tree.
+fn matches_finished_parent(replace: Replace, initial: &RootDoc, completed: &RootDoc) -> bool {
+    replace == Replace::Expected(initial.parent)
+        && completed.parent == initial.parent
+        && completed.manifest_root == initial.manifest_root
+}
+
+/// Chooses whether to repeat a completion or publish on a verified newest version.
 fn finished_decision(
     replace: Replace,
     unchanged: bool,
-    started_on: Option<GrainId>,
+    repeat_on_original_parent: bool,
     completion: VolumeVersion,
-    newest: VolumeVersion,
+    newest: Option<VolumeVersion>,
     same_source: bool,
 ) -> FinishedDecision {
-    if unchanged && (replace == Replace::Unstated || replace == Replace::Expected(started_on)) {
+    if unchanged && (replace == Replace::Unstated || repeat_on_original_parent) {
         return FinishedDecision::Repeat;
     }
+    let Some(newest) = newest else {
+        return FinishedDecision::Refuse;
+    };
     if replace == Replace::Newest
         || replace == Replace::Expected(Some(newest.id))
         || (replace == Replace::Unstated && newest == completion && same_source)
@@ -1632,6 +1711,7 @@ fn compare_finished_tree(
     report: &mut InvocationReport,
     record: &Submission,
     done: &Completion,
+    from_chain: bool,
     trust: &TrustedKeys,
     signer: &SigningKey,
     scope: &Scope,
@@ -1642,7 +1722,12 @@ fn compare_finished_tree(
         seq: done.seq,
         id: done.id,
     };
-    let completed = match verify_completion(done, &args.volume, trust) {
+    let checked = if from_chain {
+        decode_root(&done.root).map_err(|_| CompletionError::Invalid)
+    } else {
+        verify_completion(done, &args.volume, trust)
+    };
+    let completed = match checked {
         Ok(completed) => completed,
         Err(CompletionError::Untrusted) => {
             if args.replace == Replace::Newest || args.replace == Replace::Expected(Some(newest.id))
@@ -1664,8 +1749,14 @@ fn compare_finished_tree(
         }
     };
     let initial = decode_root(&record.frozen.initial_root).map_err(|_| unusable_store(report))?;
+    let candidate = record
+        .completion_candidate()
+        .and_then(|candidate| decode_root(&candidate.root).ok())
+        .ok_or_else(|| unusable_store(report))?;
     let mismatch = scope_mismatch(&record.scope, scope).or_else(|| {
-        if !has_single_signer(&initial, signer) || !has_single_signer(&completed, signer) {
+        if initial.sigs.len() > 1 || candidate.sigs.len() > 1 {
+            Some("automatic replacement requires the current signing key to be the sole signer of both saved roots")
+        } else if !has_single_signer(&initial, signer) || !has_single_signer(&candidate, signer) {
             Some("the signing key differs from the saved publication")
         } else if record.frozen.source_directory.is_none()
             || record.frozen.source_directory != source.directory
@@ -1680,9 +1771,9 @@ fn compare_finished_tree(
     match finished_decision(
         args.replace,
         completed.manifest_root == source.manifest,
-        initial.parent,
+        matches_finished_parent(args.replace, &initial, &completed),
         completion,
-        newest,
+        Some(newest),
         mismatch.is_none(),
     ) {
         FinishedDecision::Repeat => Ok(false),
@@ -1874,6 +1965,7 @@ async fn server_with_scope<T: AuthorityTransport, S: HeadRead>(
     let Some(source) = select_authority_source(
         args,
         euid,
+        remote,
         store,
         protected,
         &trust,
@@ -1895,7 +1987,7 @@ async fn server_with_scope<T: AuthorityTransport, S: HeadRead>(
         _ => None,
     });
     let Some(result) = drive_authority(
-        args, euid, remote, store, signer, &trust, &scope, retained, source, report,
+        args, euid, remote, store, signer, &trust, &scope, retained, &source, report,
     )
     .await
     else {
@@ -1933,8 +2025,10 @@ async fn server_with_scope<T: AuthorityTransport, S: HeadRead>(
     report_authority_result(
         args,
         remote,
-        signer,
-        &trust,
+        PublicationKeys {
+            signer,
+            trust: &trust,
+        },
         cache,
         report,
         result,
@@ -1994,7 +2088,16 @@ async fn server_preflight<T: AuthorityTransport, S: HeadRead>(
                     return None;
                 }
                 seam(
-                    args, euid, remote, store, signer, protected, cache, report, &status, start,
+                    args,
+                    euid,
+                    remote,
+                    store,
+                    signer,
+                    protected,
+                    cache,
+                    report,
+                    &status,
+                    head_version_only(start),
                 )
                 .await;
                 return None;
@@ -2032,7 +2135,7 @@ async fn server_without_scope<T: AuthorityTransport, S: HeadRead>(
                 report.fail(Outcome::LocalError, e.to_string());
                 return;
             }
-            let Ok(start) = head_before_source(args, start, report).await else {
+            let Ok(start) = head_before_source(args, head_version_only(start), report).await else {
                 return;
             };
             start
@@ -2072,11 +2175,12 @@ async fn server_without_scope<T: AuthorityTransport, S: HeadRead>(
     }
 }
 
-#[derive(Clone, Copy)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "one value exists for each invocation"
-)]
+/// The signing key and the trusted publisher keys for this invocation.
+struct PublicationKeys<'a> {
+    signer: &'a SigningKey,
+    trust: &'a TrustedKeys,
+}
+
 enum AuthoritySource {
     Publish {
         parent: Option<VolumeVersion>,
@@ -2085,17 +2189,20 @@ enum AuthoritySource {
     Saved {
         unchanged: bool,
         redisplay: bool,
+        stored_root: Option<Vec<u8>>,
     },
 }
 
 /// Selects a saved operation or captures a tree on the checked newest version.
 #[expect(
     clippy::too_many_arguments,
-    reason = "the comparison needs the protected files, trust and current publication identity"
+    clippy::too_many_lines,
+    reason = "selection keeps the saved identity, chain evidence and source admission in order"
 )]
 async fn select_authority_source<S: HeadRead>(
     args: &PublishArgs,
     euid: u32,
+    remote: &impl RootStore,
     store: &mut Store,
     protected: &[FileIdentity],
     trust: &TrustedKeys,
@@ -2106,16 +2213,42 @@ async fn select_authority_source<S: HeadRead>(
     report: &mut InvocationReport,
 ) -> Option<AuthoritySource> {
     if let Some(record) = retained.filter(|_| args.selection != Selection::New) {
+        let start = async {
+            match start.await {
+                Err(HeadReadError::Read(error)) if unreadable_head(&error) => {
+                    read_head_verified(remote, &args.volume, Ok(trust)).await
+                }
+                result => result,
+            }
+        };
         if let Phase::Complete(done) = &record.phase
             && args.selection == Selection::Ordinary
             && args.source.as_os_str() != "-"
         {
-            let newest = read_head_before_source(args, start, report, Some(signer))
+            // Borrow the lazy read so the source check does not store it in its own future.
+            let head = read_head_before_source(args, std::pin::pin!(start), report, Some(trust))
                 .await
                 .ok()?;
-            let Some(newest) = newest
-                .filter(|head| head.seq > done.seq || (head.seq == done.seq && head.id == done.id))
-            else {
+            let newest = head.as_ref().map(|(version, _)| *version);
+            let at_completion = head.as_ref().filter(|(version, _)| version.seq == done.seq);
+            let replacing_newer = newest.is_some_and(|version| {
+                version.seq > done.seq
+                    && (args.replace == Replace::Newest
+                        || args.replace == Replace::Expected(Some(version.id)))
+            });
+            let stored = if (done.receipt.is_none() && !replacing_newer)
+                || at_completion.is_some_and(|(version, _)| version.id != done.id)
+            {
+                verify_saved_completion(remote, record, done, at_completion, trust, args, report)
+                    .await
+                    .ok()?
+            } else {
+                None
+            };
+            let compared = stored.as_ref().unwrap_or(done);
+            let Some(newest) = newest.filter(|head| {
+                head.seq > done.seq || (head.seq == done.seq && head.id == compared.id)
+            }) else {
                 report.fail(
                     Outcome::Refused,
                     "the server does not show the saved publication or a later version",
@@ -2127,9 +2260,18 @@ async fn select_authority_source<S: HeadRead>(
             };
             let source = harvest_source(args, store, protected, report).ok()?;
             let publish = compare_finished_tree(
-                args, report, record, done, trust, signer, scope, newest, source,
+                args,
+                report,
+                record,
+                compared,
+                stored.is_some(),
+                trust,
+                signer,
+                scope,
+                newest,
+                source,
             );
-            if publish.is_err() && newest.id != done.id && report.next_step.is_some() {
+            if publish.is_err() && newest.id != compared.id && report.next_step.is_some() {
                 check_changed_scope(args, euid, store, scope, newest, report).ok()?;
             }
             let publish = publish.ok()?;
@@ -2144,26 +2286,30 @@ async fn select_authority_source<S: HeadRead>(
                 AuthoritySource::Saved {
                     unchanged: true,
                     redisplay: true,
+                    stored_root: stored.map(|done| done.root),
                 }
             });
         }
-        if let Phase::Complete(done) = &record.phase
-            && let Err(error) = verify_completion(done, &args.volume, trust)
-        {
-            report.fail(Outcome::Refused, error.diagnostic());
-            return None;
-        }
+        let stored_root = if let Phase::Complete(done) = &record.phase {
+            select_saved_completion(args, remote, record, done, trust, start, report)
+                .await
+                .ok()?
+        } else {
+            None
+        };
         return Some(AuthoritySource::Saved {
             unchanged: false,
             redisplay: record.is_complete(),
+            stored_root,
         });
     }
-    let finished_signer = retained
+    let finished_trust = retained
         .filter(|record| record.is_complete())
-        .map(|_| signer);
-    let parent = read_head_before_source(args, start, report, finished_signer)
+        .map(|_| trust);
+    let head = read_head_before_source(args, start, report, finished_trust)
         .await
         .ok()?;
+    let parent = head.as_ref().map(|(version, _)| *version);
     let finished_here = match parent {
         Some(newest)
             if retained.is_some_and(
@@ -2183,6 +2329,91 @@ async fn select_authority_source<S: HeadRead>(
     check_parent(args, report, parent, finished_here).ok()?;
     let source = harvest_source(args, store, protected, report).ok()?;
     Some(AuthoritySource::Publish { parent, source })
+}
+
+/// Verifies a saved-only completion and checks any explicit expected root.
+async fn select_saved_completion(
+    args: &PublishArgs,
+    remote: &impl RootStore,
+    record: &Submission,
+    done: &Completion,
+    trust: &TrustedKeys,
+    start: impl HeadRead,
+    report: &mut InvocationReport,
+) -> Result<Option<Vec<u8>>, ()> {
+    let explicit = matches!(args.replace, Replace::Expected(_));
+    let repeat_on_original_parent = if explicit {
+        let initial =
+            decode_root(&record.frozen.initial_root).map_err(|_| unusable_store(report))?;
+        let completed = decode_root(&done.root).map_err(|_| unusable_store(report))?;
+        matches_finished_parent(args.replace, &initial, &completed)
+    } else {
+        false
+    };
+    let mut completion = VolumeVersion {
+        seq: done.seq,
+        id: done.id,
+    };
+    let head = if explicit
+        && finished_decision(
+            args.replace,
+            true,
+            repeat_on_original_parent,
+            completion,
+            None,
+            false,
+        ) != FinishedDecision::Repeat
+    {
+        match start.await {
+            Ok(head) => head,
+            Err(HeadReadError::Read(error)) if unreadable_head(&error) => {
+                report_unavailable_expected_root(args, report);
+                return Err(());
+            }
+            Err(HeadReadError::Read(PublishError::UnknownSigner { .. })) => {
+                report.fail(Outcome::Refused, UNTRUSTED_HEAD);
+                report.next_step = inspect_finished_head(args, trust);
+                return Err(());
+            }
+            Err(HeadReadError::Read(error)) => {
+                direct_error(report, args, &error, false);
+                report.next_step = inspect_finished_head(args, trust);
+                return Err(());
+            }
+            Err(HeadReadError::Keys(error)) => {
+                report.fail(Outcome::LocalError, error.to_string());
+                return Err(());
+            }
+        }
+    } else {
+        drop(start);
+        None
+    };
+    let at_completion = head.as_ref().filter(|(version, _)| version.seq == done.seq);
+    let stored =
+        verify_saved_completion(remote, record, done, at_completion, trust, args, report).await?;
+    if let Some(stored) = &stored {
+        completion.id = stored.id;
+    }
+    let newest = head.as_ref().map(|(version, _)| *version);
+    if explicit
+        && finished_decision(
+            args.replace,
+            true,
+            repeat_on_original_parent,
+            completion,
+            newest,
+            false,
+        ) != FinishedDecision::Repeat
+    {
+        report.fail(
+            Outcome::Refused,
+            "the version in --expect-root does not permit reporting the saved publication",
+        );
+        report.next_step = inspect_finished_head(args, trust);
+        return Err(());
+    }
+    Ok(stored.map(|done| done.root))
 }
 
 /// Checks whether this scope finished the verified head and explains a foreign-scope refusal.
@@ -2221,7 +2452,7 @@ async fn drive_authority<T: AuthorityTransport>(
     trust: &TrustedKeys,
     scope: &Scope,
     retained: Option<Submission>,
-    source: AuthoritySource,
+    source: &AuthoritySource,
     report: &mut InvocationReport,
 ) -> Option<Result<PublicationResult, RecoveryError>> {
     let mut journal = match store.publications(euid) {
@@ -2251,6 +2482,17 @@ async fn drive_authority<T: AuthorityTransport>(
         source,
     )
     .await;
+    if report.publication_id.is_none()
+        && matches!(
+            result,
+            Err(RecoveryError::Authority(
+                AuthorityError::AlternateCandidate(_)
+            ))
+        )
+        && let Ok(Some(saved)) = journal.observe(scope, &args.volume)
+    {
+        report.publication_id = Some(saved.publication_id);
+    }
     drop(journal);
     if let Err(RecoveryError::ParentChanged(Some(newest))) = &result {
         check_changed_scope(args, euid, store, scope, *newest, report).ok()?;
@@ -2264,15 +2506,31 @@ async fn coordinate_authority<T: AuthorityTransport>(
     p: RecoveryParts<'_, T, PublicationStore<'_>>,
     scope: Scope,
     retained: Option<Submission>,
-    selection: AuthoritySource,
+    selection: &AuthoritySource,
 ) -> Result<PublicationResult, RecoveryError> {
     let AuthoritySource::Publish { parent, source } = selection else {
         let record = retained.ok_or(RecoveryError::Invalid("no selected publication"))?;
         let handle = PublicationHandle {
-            scope: record.scope,
-            volume: record.volume,
+            scope: record.scope.clone(),
+            volume: record.volume.clone(),
             publication_id: record.publication_id,
         };
+        if let Phase::Complete(done) = &record.phase {
+            // A resume load can advance the generation even for a completed record.
+            let result = PublicationResult::new(
+                handle,
+                PublicationOutcome::Landed(done.clone()),
+                None,
+                false,
+                None,
+            );
+            #[cfg(feature = "publish-restart-tests")]
+            let result = PublicationResult {
+                restart_record: Some(record),
+                ..result
+            };
+            return Ok(result);
+        }
         let intent = if matches!(args.selection, Selection::Recover(_)) {
             RecoveryIntent::ExplicitRecovery
         } else {
@@ -2299,7 +2557,7 @@ async fn coordinate_authority<T: AuthorityTransport>(
             },
             scope.clone(),
             args.volume.clone(),
-            source,
+            *source,
             Policy::default(),
             parent,
             HarvestedPublicationStart::New,
@@ -2310,7 +2568,7 @@ async fn coordinate_authority<T: AuthorityTransport>(
             p,
             scope,
             args.volume.clone(),
-            source,
+            *source,
             Policy::default(),
             parent,
             if retained.is_some_and(|record| record.is_complete()) {
@@ -2331,47 +2589,70 @@ async fn coordinate_authority<T: AuthorityTransport>(
 async fn report_authority_result<T: AuthorityTransport>(
     args: &PublishArgs,
     remote: &T,
-    signer: &SigningKey,
-    trust: &TrustedKeys,
+    keys: PublicationKeys<'_>,
     cache: &mut CacheOnDrop,
     report: &mut InvocationReport,
     result: Result<PublicationResult, RecoveryError>,
     source: AuthoritySource,
     saved_completion: Option<GrainId>,
 ) {
-    let (published, unchanged, redisplay) = match source {
-        AuthoritySource::Publish { .. } => (true, false, false),
+    let trust = keys.trust;
+    let (published, unchanged, redisplay, stored_root) = match source {
+        AuthoritySource::Publish { .. } => (true, false, false, None),
         AuthoritySource::Saved {
             unchanged,
             redisplay,
-        } => (false, unchanged, redisplay),
+            stored_root,
+        } => (false, unchanged, redisplay, stored_root),
     };
     match result {
-        Ok(result) => {
-            let completion = if let PublicationOutcome::Landed(done) = &result.outcome {
+        Ok(mut result) => {
+            let stored_root = stored_root.or_else(|| result.stored_root.take());
+            let from_chain = stored_root.is_some();
+            let completion = if let PublicationOutcome::Landed(done) = &mut result.outcome {
+                if let Some(root) = stored_root {
+                    done.id = GrainId::of(&root);
+                    done.root = root;
+                }
                 Some(done.clone())
             } else {
                 None
             };
             apply_result(args, report, result);
             if let Some(done) = completion {
-                let verified = repair(
-                    (!redisplay).then_some(remote),
-                    cache.0.as_mut(),
-                    &args.volume,
-                    signer,
-                    trust,
-                    &done,
-                    report,
-                )
-                .await;
+                if let Some(winner) = &mut report.completion {
+                    winner.signers = crate::publication_report::verified_signers(&done.root, trust);
+                }
+                let saved_copy = redisplay && done.receipt.is_none() && !from_chain;
+                let verified = if saved_copy {
+                    if cache.0.is_some() {
+                        report.cache = Advisory::new(
+                            "skipped",
+                            Some("the saved copy was not compared with the store"),
+                        );
+                    }
+                    report.hint =
+                        Advisory::new("not-attempted", Some("redisplaying a saved completion"));
+                    true
+                } else {
+                    repair(
+                        (!redisplay).then_some(remote),
+                        cache.0.as_mut(),
+                        &args.volume,
+                        keys,
+                        from_chain,
+                        &done,
+                        report,
+                    )
+                    .await
+                };
                 if published {
                     report.source_result = Some("published");
                 } else {
                     report.source_result = Some(if unchanged { "unchanged" } else { "not-read" });
                 }
                 if !published && verified {
-                    note_saved_source(args, report, unchanged);
+                    note_saved_source(args, report, unchanged, saved_copy);
                 }
             }
         }
@@ -2385,7 +2666,25 @@ async fn report_authority_result<T: AuthorityTransport>(
                 }
             }
         }
+        Err(error @ RecoveryError::MissingHeadSigner(_)) => {
+            recovery_error(report, args, &error);
+            report.next_step = inspect_finished_head(args, trust);
+        }
         Err(error) => recovery_error(report, args, &error),
+    }
+    if let (true, Some(id)) = (report.alternate_candidate, report.publication_id) {
+        let advice = if report.uncertain {
+            "After the volume administrator checks the decision, give up this local publication only if you accept that it may have landed or may still land"
+        } else {
+            "The volume has a newer version. To give up this local publication, run"
+        };
+        let recovery = abandon_then_publish(args, &hex(&id), advice, !report.uncertain);
+        if let Some(step) = &mut report.next_step {
+            step.push('\n');
+            step.push_str(&recovery);
+        } else {
+            report.next_step = Some(recovery);
+        }
     }
 }
 /// Checks whether bootstrap may fall back to direct publication.
@@ -2404,14 +2703,24 @@ fn bootstrap_seam(
         )
 }
 /// Explains when a successful result reports the saved publication.
-fn note_saved_source(args: &PublishArgs, report: &mut InvocationReport, unchanged: bool) {
+fn note_saved_source(
+    args: &PublishArgs,
+    report: &mut InvocationReport,
+    unchanged: bool,
+    saved_copy: bool,
+) {
     let note = if unchanged {
         "this repeats an earlier publication; the source is unchanged."
     } else {
         "this is an earlier publication; the source was not read."
     };
-    report.diagnostic = Some(note.into());
+    let note = if saved_copy {
+        format!("{note} the ID is from the saved copy and was not compared with the store.")
+    } else {
+        note.to_owned()
+    };
     let mut step = format!("gran publish: {note}");
+    report.diagnostic = Some(note);
     if !unchanged {
         step.push('\n');
         step.push_str(&repeat_source_step(args));
@@ -2434,7 +2743,7 @@ fn warn_new() {
     clippy::too_many_arguments,
     reason = "seam admission uses the same selected store and configured transport"
 )]
-async fn seam<T: RootStore + BinStore, S: HeadRead>(
+async fn seam<T: RootStore + BinStore, S: HeadRead<VolumeVersion>>(
     args: &PublishArgs,
     euid: u32,
     remote: &T,
@@ -2470,7 +2779,7 @@ async fn seam<T: RootStore + BinStore, S: HeadRead>(
     clippy::too_many_arguments,
     reason = "direct publication preserves exact prepared bytes under the selected Store lock"
 )]
-async fn direct<T: RootStore + BinStore, S: HeadRead>(
+async fn direct<T: RootStore + BinStore, S: HeadRead<VolumeVersion>>(
     args: &PublishArgs,
     euid: u32,
     remote: &T,
@@ -2547,6 +2856,7 @@ async fn direct<T: RootStore + BinStore, S: HeadRead>(
             start,
             &root,
             summary,
+            signer,
         ),
         Err(error) => {
             direct_error(report, args, &error, true);
@@ -2566,6 +2876,7 @@ fn report_direct_landing(
     parent: Option<VolumeVersion>,
     root: &[u8],
     summary: granary_client::PublishSummary,
+    signer: &SigningKey,
 ) {
     report.outcome = Outcome::Landed;
     report.source_result = Some("published");
@@ -2577,10 +2888,14 @@ fn report_direct_landing(
         manifest_root: Some(summary.manifest_root),
         root_epoch: Some(summary.epoch),
         evidence: "direct",
+        signers: TrustedKeys::new([*signer.public_key()]).map_or_else(
+            |_| Vec::new(),
+            |trust| crate::publication_report::verified_signers(root, &trust),
+        ),
         receipt: None,
         replaced: Some(parent.map(|version| version.id).into()),
     });
-    cache_winner(cache, volume, summary.seq, root, report);
+    cache_winner(cache, volume, summary.seq, root, None, report);
     report.hint = if summary.hint_written {
         Advisory::new("written", None)
     } else {
@@ -2601,7 +2916,7 @@ async fn report_lost_race<T: RootStore>(
     // listing and root read one budget so this advice cannot take two full
     // store calls' timeouts.
     let trust = args.configuration.publishers.build(*signer.public_key());
-    if let Ok(Ok(Some(newest))) = tokio::time::timeout(
+    if let Ok(Ok(Some((newest, _)))) = tokio::time::timeout(
         SEAM_DEADLINE_BASE,
         read_head_verified(remote, &args.volume, trust),
     )
@@ -2742,6 +3057,7 @@ fn cache_winner(
     volume: &VolumeName,
     seq: u64,
     root: &[u8],
+    trust: Option<&TrustedKeys>,
     report: &mut InvocationReport,
 ) {
     if let Some(cache) = cache {
@@ -2753,14 +3069,27 @@ fn cache_winner(
         } else {
             #[cfg(feature = "publish-restart-tests")]
             report.restart_point("cache-repair", "before");
+            if let Some(trust) = trust
+                && let Some(existing) = cache.get_root_bytes(volume, seq)
+                && existing != root
+                && matches!(
+                    granary_store::crypto::compare_signed_roots(&existing, root, trust),
+                    Ok(granary_store::crypto::RootComparison::Same)
+                )
+            {
+                cache.evict_root_bytes(volume, seq);
+            }
             cache.put_root_bytes(volume, seq, root);
             cache.raise_anchor(volume, Some(seq), HintUpdate::Unchanged);
-            report.cache = if cache.get_root_bytes(volume, seq).as_deref() == Some(root)
-                && matches!(cache.read_anchor(volume), Ok(Some(a)) if a.seq >= seq)
-            {
-                Advisory::new("written", None)
-            } else {
-                Advisory::new("failed", Some("root or anchor admission failed"))
+            report.cache = match cache.get_root_bytes(volume, seq) {
+                Some(existing) if existing != root => Advisory {
+                    result: "failed",
+                    reason: Some(format!("the cache has a different root at version {seq}").into()),
+                },
+                Some(_) if matches!(cache.read_anchor(volume), Ok(Some(a)) if a.seq >= seq) => {
+                    Advisory::new("written", None)
+                }
+                _ => Advisory::new("failed", Some("root or anchor admission failed")),
             };
             #[cfg(feature = "publish-restart-tests")]
             report.restart_point("cache-repair", "after");
@@ -2798,19 +3127,132 @@ fn verify_completion(
     })
 }
 
-/// Repairs the cache after verifying the completion and writes the hint when
-/// given a remote, including a landing discovered during resume.
+/// A receipt pins the local ID. Otherwise check the store before reporting or caching its envelope.
+async fn verify_saved_completion(
+    remote: &impl RootStore,
+    record: &Submission,
+    done: &Completion,
+    head: Option<&VerifiedHead>,
+    trust: &TrustedKeys,
+    args: &PublishArgs,
+    report: &mut InvocationReport,
+) -> Result<Option<Completion>, ()> {
+    let local = verify_completion(done, &record.volume, trust);
+    if matches!(local, Err(CompletionError::Invalid)) {
+        report.fail(Outcome::Refused, CompletionError::Invalid.diagnostic());
+        return Err(());
+    }
+    let fetched = match (done.receipt, head) {
+        (_, Some((version, _))) if version.id != done.id && done.receipt.is_some() => {
+            Err(RecoveryError::LandingConflict(version.seq))
+        }
+        (Some(_), _) if local.is_ok() => return Ok(None),
+        (_, Some((version, bytes))) => {
+            verify_landing_at_head(record, bytes, trust).map(|()| Some((bytes.clone(), version.id)))
+        }
+        _ => refetch_landing(remote, record, None, trust).await,
+    };
+    match fetched {
+        Ok(Some((root, id))) => Ok(Some(Completion {
+            root,
+            id,
+            seq: done.seq,
+            receipt: done.receipt,
+        })),
+        Ok(None) if done.receipt.is_none() => {
+            report.fail(
+                Outcome::Refused,
+                "the store does not list the saved version",
+            );
+            report.next_step = inspect_finished_head(args, trust);
+            Err(())
+        }
+        Err(RecoveryError::Remote(error)) if local.is_ok() && unreadable_store(&error) => Ok(None),
+        Err(error @ (RecoveryError::LandingConflict(_) | RecoveryError::UntrustedHead(..))) => {
+            recovery_error(report, args, &error);
+            report.next_step = inspect_finished_head(args, trust);
+            Err(())
+        }
+        _ => {
+            let diagnostic = if local.is_err() {
+                report.saved_signer_step = inspect_finished_head(args, trust).map(|step| {
+                    format!("Ask the volume administrator for the matching verified publisher public key.\n{step}")
+                });
+                CompletionError::Untrusted.diagnostic()
+            } else {
+                report.next_step = inspect_finished_head(args, trust);
+                "the store could not verify the envelope for the saved publication"
+            };
+            report.fail(Outcome::Refused, diagnostic);
+            Err(())
+        }
+    }
+}
+
+/// Reports the verification step that needs another trusted publisher key.
+fn report_missing_signer(
+    report: &mut InvocationReport,
+    missing: granary_store::crypto::MissingRootSigner,
+    purpose: &str,
+    outcome: Outcome,
+) {
+    report.retention = Retention::Live;
+    report.uncertain = outcome == Outcome::Unresolved;
+    report.missing_signer = true;
+    report.fail(outcome, format!(
+        "publisher key ID {} is needed to {purpose}, so ask the volume administrator for the matching verified public key",
+        hex(&missing.0)
+    ));
+}
+
+/// Builds an inspection command that uses the current connection and publisher keys.
+fn inspect_finished_head(args: &PublishArgs, trust: &TrustedKeys) -> Option<String> {
+    crate::command::newest::inspection_command(
+        &args.volume,
+        &args.endpoint,
+        args.tls_pins.as_deref().unwrap_or_default(),
+        trust,
+        &args.logging,
+    )
+    .map(|command| format!("To inspect the current version, run:\n  {command}"))
+}
+
+/// Checks whether the newest version could not be read from the store.
+fn unreadable_head(error: &PublishError) -> bool {
+    match error {
+        PublishError::MissingRoot { .. } => true,
+        PublishError::Remote(error) => unreadable_store(error),
+        _ => false,
+    }
+}
+
+/// A failed store call can leave the envelope unavailable for comparison.
+fn unreadable_store(error: &RootStoreError) -> bool {
+    matches!(
+        error,
+        RootStoreError::NotFound
+            | RootStoreError::Unavailable { .. }
+            | RootStoreError::Elapsed { .. }
+            | RootStoreError::UnexpectedStatus { .. }
+            | RootStoreError::PeerRefused(_)
+            | RootStoreError::Transport { .. }
+            | RootStoreError::Backend(_)
+    )
+}
+
+/// Repairs the cache for a verified completion and writes the hint when
+/// given a remote. Only chain evidence can replace an equivalent cached envelope.
 async fn repair<T: RootStore>(
     hint_remote: Option<&T>,
     cache: Option<&mut Cache>,
     volume: &VolumeName,
-    signer: &SigningKey,
-    trust: &TrustedKeys,
+    keys: PublicationKeys<'_>,
+    from_chain: bool,
     done: &Completion,
     report: &mut InvocationReport,
 ) -> bool {
     // Completion's owned binding is checked independently of the cache origin.
-    if verify_completion(done, volume, trust).is_err() {
+    if !from_chain && verify_completion(done, volume, keys.trust).is_err() {
         report.cache = Advisory::new("skipped", Some("winner binding could not be verified"));
         report.hint = Advisory::new(
             "not-attempted",
@@ -2818,12 +3260,19 @@ async fn repair<T: RootStore>(
         );
         return false;
     }
-    let origin = TrustedKeys::new([*signer.public_key()]);
+    let origin = TrustedKeys::new([*keys.signer.public_key()]);
     if origin
         .as_ref()
         .is_ok_and(|keys| check_head(&done.root, volume.as_str(), done.seq, keys).is_ok())
     {
-        cache_winner(cache, volume, done.seq, &done.root, report);
+        cache_winner(
+            cache,
+            volume,
+            done.seq,
+            &done.root,
+            from_chain.then_some(keys.trust),
+            report,
+        );
     } else if cache.is_some() {
         report.cache = Advisory::new(
             "skipped",

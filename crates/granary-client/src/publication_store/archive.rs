@@ -99,13 +99,9 @@ impl ArchiveRecord {
         }
     }
 
+    /// Reports whether the archive still carries an unresolved publication.
     fn evidence(self) -> ArchiveEvidence {
-        let uncertain = !self.settled
-            && self
-                .submission
-                .candidates
-                .iter()
-                .any(|c| !c.evidence.never_decided());
+        let uncertain = !self.settled && crate::recovery::publication_uncertain(&self.submission);
         ArchiveEvidence {
             path: self.path,
             submission: self.submission,
@@ -172,6 +168,7 @@ impl PublicationStore<'_> {
             .ok_or_else(|| error(path, "archive disappeared"))
     }
 
+    /// Reads an archive and checks whether its settlement can be used.
     fn optional_archive(
         &self,
         path: &Path,

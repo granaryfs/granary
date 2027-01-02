@@ -144,6 +144,8 @@ impl WritableAuthority for RecoveryRemote {
 pub(crate) struct Journal {
     pub(crate) scratch: Scratch,
     pub(crate) remote: Arc<Remote>,
+    /// Extra trusted publisher for a fixture that supplies co-signed envelopes.
+    pub(crate) cosigner: Option<[u8; 32]>,
     runtime: Arc<SimSyncRuntime>,
     writer: [u8; 16],
 }
@@ -154,10 +156,12 @@ impl Journal {
         Self {
             scratch,
             remote,
+            cosigner: None,
             runtime,
             writer,
         }
     }
+    /// Reopens and recovers the journal with the fixture's trusted publishers.
     pub(crate) fn run(
         &self,
         incarnation: u32,
@@ -170,7 +174,7 @@ impl Journal {
             .build()
             .unwrap();
         let key = SigningKey::from_seed(&[39; 32]).unwrap();
-        let keys = TrustedKeys::new([*key.public_key()]).unwrap();
+        let keys = TrustedKeys::new([*key.public_key()].into_iter().chain(self.cosigner)).unwrap();
         let clock = Time {
             runtime: self.runtime.clone(),
             domain: MonotonicDomain::default(),

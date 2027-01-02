@@ -15,6 +15,7 @@ pub(super) struct Peer {
     pub(super) fail_bin_upload: AtomicBool,
     pub(super) probes: AtomicUsize,
     pub(super) root_reads: AtomicUsize,
+    pub(super) fail_root_read: AtomicBool,
     pub(super) hints: Mutex<Vec<u64>>,
     pub(super) fail_hint: bool,
     pub(super) status_unreachable: bool,
@@ -27,6 +28,10 @@ pub(super) struct Peer {
     pub(super) lose_on_bin_upload: Mutex<Option<(GrainId, PathBuf)>>,
     /// A competing publication to commit when the next candidate is submitted.
     pub(super) rival_on_publish: Mutex<Option<Prepared>>,
+    /// A second signer to add to the next submitted root before returning stale-base.
+    pub(super) cosigner_on_publish: Mutex<Option<SigningKey>>,
+    /// One submission receives a reply naming a different envelope.
+    pub(super) alternate_on_publish: AtomicBool,
 }
 impl Peer {
     /// Waits as long as a slow store would. A test that sets a delay starts with
@@ -48,6 +53,7 @@ impl Peer {
             fail_bin_upload: AtomicBool::new(false),
             probes: AtomicUsize::new(0),
             root_reads: AtomicUsize::new(0),
+            fail_root_read: AtomicBool::new(false),
             hints: Mutex::new(Vec::new()),
             fail_hint: false,
             status_unreachable: false,
@@ -55,6 +61,8 @@ impl Peer {
             rival_root: None,
             head_read_delay: None,
             rival_on_publish: Mutex::new(None),
+            cosigner_on_publish: Mutex::new(None),
+            alternate_on_publish: AtomicBool::new(false),
             lose_on_bin_upload: Mutex::new(None),
         }
     }
@@ -79,6 +87,9 @@ impl RootStore for Peer {
     }
     async fn get_root(&self, volume: &str, seq: u64) -> Result<Option<Vec<u8>>, RootStoreError> {
         self.root_reads.fetch_add(1, Ordering::SeqCst);
+        if self.fail_root_read.swap(false, Ordering::SeqCst) {
+            return Err(RootStoreError::Backend("fixture numbered root read".into()));
+        }
         self.delay_head_read().await;
         self.remote.get_root(volume, seq).await
     }
@@ -163,7 +174,7 @@ impl AuthorityTransport for Peer {
         self.probes.fetch_add(1, Ordering::SeqCst);
         self.get_root(volume, seq).await
     }
-    /// Lands any scheduled rival before applying the candidate's sequence check.
+    /// Applies a scheduled competing write or lands the submitted candidate.
     async fn publish_once(
         &self,
         request: &PublishRequest,
@@ -180,6 +191,40 @@ impl AuthorityTransport for Peer {
             );
         }
         let candidate = request.candidate();
+        if self.alternate_on_publish.swap(false, Ordering::SeqCst) {
+            return validate_publish_answer(
+                request,
+                200,
+                None,
+                &authority_answer::encode(PublishAnswer::Landed {
+                    receipt: Receipt {
+                        position: Position {
+                            epoch: request.epoch(),
+                            entry_seq: 77,
+                        },
+                        root_seq: candidate.seq(),
+                        stored_id: GrainId::of(b"alternate envelope"),
+                    },
+                    head: None,
+                })
+                .unwrap(),
+            );
+        }
+        let cosigner = self.cosigner_on_publish.lock().unwrap().take();
+        if let Some(cosigner) = cosigner {
+            let stored = granary_store::testkit::cosign_root(candidate.bytes(), &cosigner);
+            let head = authority_answer::Head::new(Some((candidate.seq(), GrainId::of(&stored))));
+            self.remote
+                .put_root(request.volume(), candidate.seq(), stored)
+                .await
+                .unwrap();
+            return validate_publish_answer(
+                request,
+                409,
+                Some("stale-base"),
+                &authority_answer::encode(PublishAnswer::StaleBase(head)).unwrap(),
+            );
+        }
         let rival = self.rival_on_publish.lock().unwrap().take();
         if let Some(rival) = rival {
             assert_eq!(candidate.seq(), rival.seq());

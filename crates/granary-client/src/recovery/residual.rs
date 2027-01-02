@@ -141,7 +141,7 @@ fn source_error(
             "ViewRootUnavailable" | "ViewRootUnpublished",
         ))
         | RecoveryCommandError::Publication(RecoveryError::RemoteIntegrity(
-            "probe chain root missing" | "recovery root missing",
+            super::MISSING_PROBE_ROOT | "recovery root missing",
         )) => refused("RecoveryResidualUnavailable"),
         RecoveryCommandError::Publication(
             RecoveryError::Remote(error)

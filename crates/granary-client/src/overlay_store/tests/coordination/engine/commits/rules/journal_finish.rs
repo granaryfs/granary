@@ -1114,7 +1114,7 @@ fn settled_and_plain_dirty_journals_finish_without_archive_provenance() {
     ] {
         let (scratch, io, remote, writer, expected, sends) = if matches!(case, "landed" | "variant")
         {
-            let cut = landing_cut(&runtime, false, Some(b"suffix"));
+            let cut = landing_cut(&runtime, false, Some(b"suffix"), case == "variant");
             if case == "variant" {
                 let bytes = super::archived::published(&cut.record, true, false);
                 cut.remote
@@ -1657,7 +1657,7 @@ fn completed_settlement_and_install_do_not_hide_unfinished_remainder() {
     let mut cases = 0;
     for installed in [false, true] {
         let (scratch, io, remote, writer) = if installed {
-            let cut = landing_cut(&runtime, false, Some(b"suffix"));
+            let cut = landing_cut(&runtime, false, Some(b"suffix"), false);
             (cut.scratch, cut.io, cut.remote, cut.writer)
         } else {
             let fixture = exhausted_boundary(&runtime, COUNTED_NO_WRITE, COUNTED_NO_WRITE);

@@ -705,6 +705,82 @@ fn abandonment_settles_only_what_no_open_mount_commit_holds() {
     }
 }
 
+#[test]
+fn abandonment_keeps_a_deferred_stale_answer_unsettled() {
+    let scratch = Scratch::new();
+    let mut store = Store::open(&scratch.0).unwrap();
+    let mut publications = store.publications(scratch.uid()).unwrap();
+    let mut record = fixture("ready");
+    record.last_response = None;
+    record.candidates[0].evidence = codec::Evidence::default();
+    let active = &mut record.candidates[0];
+    let attempt = active.evidence.start().unwrap();
+    active.evidence.answer(attempt, true, false).unwrap();
+    record.last_response = Some(LastResponse {
+        candidate: active.number,
+        attempt,
+        status: 409,
+        token: b"stale-base".to_vec(),
+        answer: authority_answer::encode(PublishAnswer::StaleBase(Head::new(Some((
+            active.seq,
+            GrainId::of(b"stored envelope"),
+        )))))
+        .unwrap(),
+    });
+    record.phase = Phase::Unresolved(Probe {
+        cycle: record.generation,
+        seq: active.seq,
+        reason: ProbeReason::ContentUnavailable,
+    });
+    publications.begin(&record).unwrap();
+    assert!(crate::NoWriteProof::from_submission(&record, 0).is_none());
+    let mut classified = record.clone();
+    classified.phase = Phase::Ready;
+    let proof = crate::RejectionProof::NoWrite(
+        crate::NoWriteProof::from_submission(&classified, 0).unwrap(),
+    );
+    let error = publications
+        .abandon(
+            &record.scope,
+            &record.volume,
+            record.publication_id,
+            AbandonAcknowledgement::Proven(&proof, &crate::FaultControl::default()),
+        )
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("abandonment proof binding"),
+        "{error}"
+    );
+    let unsettled = ArchiveName {
+        volume: record.volume.clone(),
+        publication_id: record.publication_id,
+        settled: false,
+    }
+    .file_name();
+    let archive = publications
+        .abandon_and_settle(&record.scope, &record.volume, record.publication_id, ACK)
+        .unwrap()
+        .archive;
+    assert_eq!((archive.settled, archive.uncertain), (false, true));
+    assert_eq!(archive.path.file_name().unwrap(), unsettled.as_str());
+    assert_eq!(
+        publications
+            .list_archives(&record.volume)
+            .unwrap()
+            .as_slice(),
+        std::slice::from_ref(&archive)
+    );
+    record.generation += 1;
+    assert_eq!(archive.submission, record);
+    assert_eq!(
+        publications
+            .load(&archive.submission.scope, &archive.submission.volume)
+            .unwrap_err()
+            .kind,
+        PublicationStoreErrorKind::Abandoned,
+    );
+}
+
 type Abandon =
     fn(&mut PublicationStore<'_>, &Submission) -> Result<Abandonment, PublicationStoreError>;
 

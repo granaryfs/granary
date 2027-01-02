@@ -12,6 +12,8 @@ mod reconcile;
 #[cfg(test)]
 pub(crate) use export::read_export;
 pub use export::{OverlayExport, OverlayExportError, export_overlay};
+#[cfg(test)]
+pub(crate) use inventory::carrier_is_settled as carrier_is_settled_for_test;
 pub use reconcile::{ArchiveReconciliation, ReconcileRow};
 #[cfg(test)]
 pub(crate) use reconcile::{archive_publication_bindings, probe_archive_rows};

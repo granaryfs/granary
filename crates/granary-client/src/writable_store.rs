@@ -948,16 +948,31 @@ impl<P: OverlayIo> WritableStore<P> {
                             candidate.seq == doc.seq
                                 && match &record.phase {
                                     granary_core::retained_submission::Phase::Complete(done) => {
-                                        candidate.id == done.id
+                                        granary_core::root::same_signed_prefix(
+                                            &candidate.root,
+                                            &done.root,
+                                        )
                                     }
                                     _ => true,
                                 }
-                                && crate::recovery::finish_landing_matches(&candidate.root, root)
+                                && {
+                                    #[cfg(test)]
+                                    let substitute = crate::recovery::take_finish_substitute();
+                                    #[cfg(test)]
+                                    let root = substitute.as_deref().unwrap_or(root);
+                                    granary_core::root::same_signed_prefix(&candidate.root, root)
+                                }
                         })
                 })
             })
         {
             return Ok(None);
+        }
+        if let Some(record) = retained
+            && record.is_complete()
+            && !crate::recovery::completion_matches_landing(&record, doc.seq, id)
+        {
+            return Err(refused("IntentLandedReplayInvalid"));
         }
         Ok(Some(landed))
     }
@@ -2226,13 +2241,7 @@ impl<P: OverlayIo> WritableStore<P> {
                     let r =
                         intent::decode_register(&request.body, &self.config.volume, |_, _| true)
                             .map_err(|_| refused("IntentRegister"))?;
-                    reply.registration(&intent::RegisterRequest {
-                        writer: r.writer,
-                        epoch: r.epoch,
-                        instance: r.instance,
-                        generation: r.generation,
-                        root_id: r.root_id(),
-                    })
+                    reply.registration(&intent::RegisterRequest::from(&r))
                 }
                 Operation::Release => {
                     let r = intent::decode_release(&request.body)
@@ -2307,8 +2316,8 @@ impl<P: OverlayIo> WritableStore<P> {
             );
             return Ok(Ok(IntentCompletion::Unknown));
         }
-        // A refusal cannot settle an earlier dispatch. A backend
-        // disagreement cannot settle even the first dispatch.
+        // A refusal cannot settle an earlier dispatch. A backend disagreement
+        // leaves even the first dispatch unresolved.
         let keep_unresolved = match verdict {
             Verdict::Backend(_) => true,
             Verdict::NotImplemented | Verdict::Refused(_) => {
@@ -2572,9 +2581,8 @@ impl<P: OverlayIo> WritableStore<P> {
                 true
             });
         }
-        // Contexts stay until their callers are failed. Of the empty-context
-        // terminal Registers, keep only a previously established marker or
-        // the proof marker established by this grant.
+        // Contexts stay until their callers are failed. Empty-context terminal
+        // Registers stay only if they hold a proof marker.
         next.pending.retain(|p| {
             !(p.operation == Operation::Register
                 && p.terminal

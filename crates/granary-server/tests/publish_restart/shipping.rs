@@ -553,7 +553,7 @@ pub(super) async fn run() {
     );
 }
 
-/// Checks the shipping client's single landing and request-free redisplay.
+/// Checks the shipping client's single landing and read-only redisplay.
 async fn assert_shipping_landing(fx: &Composition, server: Process) {
     let mut command = fx.client.command(false);
     let rendezvous = Rendezvous::arm(&mut command, &fx.client.scratch.0, "dispatch", "after", 1);
@@ -618,6 +618,7 @@ async fn assert_shipping_landing(fx: &Composition, server: Process) {
         "shipping gateway publishes exactly once and lands A\n{diagnostic}"
     );
     let before = fx.responses();
+    let saved = fx.client.record().unwrap();
     let human = Process::spawn(&mut fx.client.shipping_command(true, false))
         .output()
         .await;
@@ -628,9 +629,12 @@ async fn assert_shipping_landing(fx: &Composition, server: Process) {
         diagnostics(&human)
     );
     assert_eq!(
-        oracle::request_trace(fx.responses().strip_prefix(&before).unwrap()),
-        Ok(((0, 0, 0, 0), Vec::new())),
-        "saved completion redisplay sends no requests\n{}",
+        (
+            oracle::request_trace(fx.responses().strip_prefix(&before).unwrap()),
+            fx.client.record().unwrap(),
+        ),
+        (Ok(oracle::saved_completion_trace()), saved),
+        "saved completion redisplay checks the chain and leaves the record as it was\n{}",
         diagnostics(&human)
     );
     assert!(send_signal(server.id(), "TERM").unwrap().success());

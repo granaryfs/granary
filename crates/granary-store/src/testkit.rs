@@ -19,6 +19,11 @@ use crate::codec::GrainCodec;
 #[cfg(feature = "crypto")]
 use crate::crypto::SigningKey;
 
+#[cfg(feature = "crypto")]
+mod root_signatures;
+#[cfg(feature = "crypto")]
+pub use root_signatures::resign_cosigned_root;
+
 /// Hash and compress a grain for a test bin.
 ///
 /// # Panics
@@ -48,6 +53,33 @@ pub fn sign_root(mut doc: RootDoc, key: &SigningKey) -> Vec<u8> {
         key_id: key.key_id(),
         sig: key.sign(&prefix),
     }];
+    root::encode_root(&doc).unwrap_or_else(|error| panic!("fixture root: {error}"))
+}
+
+/// The second publisher in fixtures that compare co-signed envelopes.
+///
+/// # Panics
+/// Panics if the backend cannot derive the fixture key.
+#[cfg(feature = "crypto")]
+#[must_use]
+pub fn cosigner() -> SigningKey {
+    SigningKey::from_seed(&[41; 32]).unwrap_or_else(|error| panic!("fixture cosigner: {error}"))
+}
+
+/// Appends a signer to an encoded fixture root while keeping its original slots.
+///
+/// # Panics
+/// Panics if the fixture root cannot be decoded, signed, or encoded.
+#[cfg(feature = "crypto")]
+#[must_use]
+pub fn cosign_root(bytes: &[u8], signer: &SigningKey) -> Vec<u8> {
+    let mut doc = root::decode_root(bytes).unwrap_or_else(|error| panic!("fixture root: {error}"));
+    let prefix =
+        root::signed_prefix(bytes).unwrap_or_else(|error| panic!("fixture prefix: {error}"));
+    doc.sigs.push(RootSig {
+        key_id: signer.key_id(),
+        sig: signer.sign(prefix),
+    });
     root::encode_root(&doc).unwrap_or_else(|error| panic!("fixture root: {error}"))
 }
 

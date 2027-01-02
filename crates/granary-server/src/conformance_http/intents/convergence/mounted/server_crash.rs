@@ -75,6 +75,24 @@ fn publication(harness: &Harness, writer: &WritableHandle) -> retained_submissio
     retained_submission::decode(&std::fs::read(publication_path(harness, writer)).unwrap()).unwrap()
 }
 
+/// Checks the sampled phase and the minimum generation advance after fsync fails.
+#[track_caller]
+fn assert_probe_restored(
+    before_submit: &retained_submission::Submission,
+    after_probe: &retained_submission::Submission,
+) {
+    assert_eq!(after_probe.phase, retained_submission::Phase::Ready);
+    assert!(
+        after_probe
+            .generation
+            .saturating_sub(before_submit.generation)
+            >= 4,
+        "retained generation advanced too little after the failed fsync: {} to {}",
+        before_submit.generation,
+        after_probe.generation
+    );
+}
+
 fn candidate(harness: &Harness, writer: &WritableHandle) -> retained_submission::Candidate {
     let record = publication(harness, writer);
     let active: Vec<_> = record
@@ -1343,16 +1361,7 @@ fn writable_linux_server_crash_publication_before_submit() {
             "before-submit seam did not hold the unacknowledged caller: {events:?}"
         );
         let retained_record = publication(&harness, &writer);
-        assert!(
-            !matches!(
-                &retained_record.phase,
-                retained_submission::Phase::Unresolved(retained_submission::Probe {
-                    reason: retained_submission::ProbeReason::Transport,
-                    ..
-                })
-            ),
-            "publication was unresolved before boot 42 stopped"
-        );
+        assert_eq!(retained_record.phase, retained_submission::Phase::Ready);
         let retained = candidate(&harness, &writer);
         progress("sync.commit", "before_submit", kill, "client-held");
         let mut authority = if kill {
@@ -1364,23 +1373,6 @@ fn writable_linux_server_crash_publication_before_submit() {
                 "before-submit hold dispatched to boot 42: {packets:?}"
             );
             writer.faults.resume();
-            wait_until(
-                || {
-                    matches!(
-                        publication(&harness, &writer).phase,
-                        retained_submission::Phase::Unresolved(retained_submission::Probe {
-                            reason: retained_submission::ProbeReason::Transport,
-                            ..
-                        })
-                    )
-                },
-                "transport failure did not reach the retained publication record",
-            );
-            assert_eq!(
-                writer.faults.sync_fired().len(),
-                1,
-                "transport classification waited on a second before-submit hold"
-            );
             join_fuse_within(
                 operation,
                 &mut writer.mount,
@@ -1388,11 +1380,17 @@ fn writable_linux_server_crash_publication_before_submit() {
                 "unreachable authority did not fail the held fsync",
             );
             assert_eq!(
+                writer.faults.sync_fired().len(),
+                1,
+                "transport failure reached a second before-submit hold"
+            );
+            assert_eq!(
                 *result.lock().unwrap(),
                 CallerState::Failed(Some(libc::EIO)),
                 "unreachable authority acknowledged the held fsync"
             );
             let unresolved = publication(&harness, &writer);
+            assert_probe_restored(&retained_record, &unresolved);
             let evidence = unresolved
                 .candidates
                 .iter()
@@ -1642,6 +1640,8 @@ fn writable_linux_server_crash_stale_epoch_reinitialise_recovers_chain() {
             ("sync.commit", "before_submit", 1, true, false),
             "stale-candidate seam did not hold the caller: {events:?}"
         );
+        let retained_record = publication(&harness, &writer);
+        assert_eq!(retained_record.phase, retained_submission::Phase::Ready);
         let retained = candidate(&harness, &writer);
         assert_eq!(
             retained.request.epoch,
@@ -1650,18 +1650,6 @@ fn writable_linux_server_crash_stale_epoch_reinitialise_recovers_chain() {
         );
         child.stop_mounted(kill);
         writer.faults.resume();
-        wait_until(
-            || {
-                matches!(
-                    publication(&harness, &writer).phase,
-                    retained_submission::Phase::Unresolved(retained_submission::Probe {
-                        reason: retained_submission::ProbeReason::Transport,
-                        ..
-                    })
-                )
-            },
-            "dead old epoch did not leave an unresolved retained candidate",
-        );
         let stale_result = join_fuse_within(
             stale,
             &mut writer.mount,
@@ -1672,6 +1660,15 @@ fn writable_linux_server_crash_stale_epoch_reinitialise_recovers_chain() {
             stale_result.err().and_then(|error| error.raw_os_error()),
             Some(libc::EIO),
             "dead old epoch acknowledged the stale candidate"
+        );
+        let unresolved = publication(&harness, &writer);
+        assert_probe_restored(&retained_record, &unresolved);
+        let mut attempted = retained.clone();
+        attempted.evidence.started += 1;
+        assert_eq!(
+            candidate(&harness, &writer),
+            attempted,
+            "dead old epoch changed more than the attempt count"
         );
         std::fs::remove_file(
             harness

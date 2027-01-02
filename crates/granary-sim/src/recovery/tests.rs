@@ -2,15 +2,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use granary_core::root;
+use granary_store::crypto::TrustedKeys;
+use granary_store::testkit::{cosign_root, cosigner, sign_root};
 
+/// Lost and stale-base answers settle the stored envelope for matching signed content.
 #[test]
 #[expect(
     clippy::too_many_lines,
     reason = "single and multi-sequence answer variants share one authority behavior row"
 )]
-fn lost_answer_variant_finishes_without_rebase() {
-    for stale in [false, true] {
-        let seed = 726 + u64::from(stale);
+fn lost_and_stale_answers_settle_authenticated_envelopes() {
+    for (stale, unknown_signer) in [(false, false), (true, false), (false, true), (true, true)] {
+        let seed = 726 + u64::from(stale) + 4 * u64::from(unknown_signer);
         let () = scenario::run(
             seed,
             Box::pin(async move {
@@ -18,20 +22,37 @@ fn lost_answer_variant_finishes_without_rebase() {
                 let manifest = scenario::seed_tree(&sim, scenario::ONE);
                 let shared = Arc::new(Mutex::new(World::new(sim, seed)));
                 lock(&shared).actions.push_back(if stale {
-                    Action::StoreVariantAndStale
+                    Action::StoreVariantAndStale { unknown_signer }
                 } else {
-                    Action::StoreVariantAndLose
+                    Action::StoreVariantAndLose { unknown_signer }
                 });
                 let transport = Transport {
                     world: shared.clone(),
                     store: lock(&shared).sim.node(1, Faults::none()),
                 };
                 let key = scenario::key();
-                let keys = granary_store::crypto::TrustedKeys::new([*key.public_key()]).unwrap();
+                let other = cosigner();
+                let keys = TrustedKeys::new([*key.public_key(), *other.public_key()]).unwrap();
                 let mut journal = Journal::new(shared.clone());
                 let mut random = SeededSecureRandom::for_incarnation(seed, 0);
                 let mut delay = Delay;
-                let out = begin_publication(
+                let volume = scenario::volume();
+                let writer = scenario::identity(1);
+                let prepared = granary_client::prepare_from_manifest(
+                    &transport,
+                    &journal,
+                    manifest,
+                    granary_client::HarvestStats::default(),
+                    &volume,
+                    &key,
+                    &writer,
+                    scenario::now(),
+                    granary_client::Policy::default(),
+                )
+                .await
+                .unwrap();
+                let writer = root::decode_root(&prepared.root_bytes).unwrap().writer_uuid;
+                let out = granary_client::begin_exact_publication(
                     RecoveryParts {
                         transport: &transport,
                         journal: &mut journal,
@@ -46,13 +67,17 @@ fn lost_answer_variant_finishes_without_rebase() {
                         pins: vec![],
                         credential_context: b"writer".to_vec(),
                     },
-                    scenario::volume(),
-                    manifest,
-                    granary_client::Policy::default(),
+                    volume,
+                    writer,
+                    if unknown_signer {
+                        prepared.root_bytes
+                    } else {
+                        cosign_root(&prepared.root_bytes, &other)
+                    },
                 )
-                .await
-                .unwrap();
+                .await;
                 let record = lock(&shared).record().unwrap();
+                let out = out.unwrap();
                 let granary_core::retained_submission::Phase::Complete(done) = &record.phase else {
                     panic!("variant answer did not complete: {out:?}, record={record:?}")
                 };
@@ -77,155 +102,149 @@ fn lost_answer_variant_finishes_without_rebase() {
                     ),
                     "stale={stale}: candidate completion, stored variant, catalogue and send count"
                 );
-                assert_ne!(done.id, GrainId::of(&stored), "stale={stale}");
+                assert_eq!(done.id, GrainId::of(&stored), "stale={stale}");
+                assert_ne!(done.id, record.candidates[0].id, "stale={stale}");
             }),
         );
     }
 
-    let seed = 729;
-    let () = scenario::run(
-        seed,
-        Box::pin(async move {
-            let sim = Sim::new();
-            let manifest = scenario::seed_tree(&sim, scenario::ONE);
-            let shared = Arc::new(Mutex::new(World::new(sim, seed)));
-            lock(&shared).actions.push_back(Action::QueueAndLose);
-            let transport = Transport {
-                world: shared.clone(),
-                store: lock(&shared).sim.node(1, Faults::none()),
-            };
-            let key = scenario::key();
-            let keys = granary_store::crypto::TrustedKeys::new([*key.public_key()]).unwrap();
-            let mut journal = Journal::new(shared.clone());
-            let mut random = SeededSecureRandom::for_incarnation(seed, 0);
-            let mut delay = Delay;
-            let first = begin_publication(
-                RecoveryParts {
-                    transport: &transport,
-                    journal: &mut journal,
-                    publisher_keys: &keys,
-                    signer: &key,
-                    secure: &mut random,
-                    clock: &ClockValue(1),
-                    delay: &mut delay,
-                },
-                Scope {
-                    authority_base: b"https://sim-authority".to_vec(),
-                    pins: vec![],
-                    credential_context: b"writer".to_vec(),
-                },
-                scenario::volume(),
-                manifest,
-                granary_client::Policy::default(),
-            )
-            .await
-            .unwrap();
-            let base = lock(&shared).record().unwrap();
-            let template = base.candidates[0].clone();
-            let mut chain = Vec::new();
-            let mut parent = None;
-            let mut candidates = Vec::new();
-            let mut stored_seven = None;
-            for seq in 1..=9 {
-                let mut doc = granary_core::root::decode_root(&template.root).unwrap();
-                doc.seq = seq;
-                doc.parent = parent;
-                doc.sigs.clear();
-                doc.sigs.push(granary_core::root::RootSig {
-                    key_id: key.key_id(),
-                    sig: key.sign(&granary_core::root::signing_prefix_of(&doc).unwrap()),
-                });
-                let candidate_root = granary_core::root::encode_root(&doc).unwrap();
-                let stored = if seq == 5 || seq == 7 {
-                    let mut variant = granary_core::root::decode_root(&candidate_root).unwrap();
-                    variant.sigs.push(granary_core::root::RootSig {
-                        key_id: [98; 32],
-                        sig: [0; 64],
-                    });
-                    granary_core::root::encode_root(&variant).unwrap()
-                } else if seq == 9 {
-                    let mut foreign = granary_core::root::decode_root(&candidate_root).unwrap();
-                    foreign.writer_uuid = [99; 16];
-                    foreign.sigs.clear();
-                    foreign.sigs.push(granary_core::root::RootSig {
-                        key_id: key.key_id(),
-                        sig: key.sign(&granary_core::root::signing_prefix_of(&foreign).unwrap()),
-                    });
-                    granary_core::root::encode_root(&foreign).unwrap()
-                } else {
-                    candidate_root.clone()
+    for unknown_signer in [false, true] {
+        let seed = 729 + 4 * u64::from(unknown_signer);
+        let () = scenario::run(
+            seed,
+            Box::pin(async move {
+                let sim = Sim::new();
+                let manifest = scenario::seed_tree(&sim, scenario::ONE);
+                let shared = Arc::new(Mutex::new(World::new(sim, seed)));
+                lock(&shared).actions.push_back(Action::QueueAndLose);
+                let transport = Transport {
+                    world: shared.clone(),
+                    store: lock(&shared).sim.node(1, Faults::none()),
                 };
-                if seq == 5 || seq == 7 || seq == 9 {
-                    let mut candidate = template.clone();
-                    candidate.number = u64::try_from(candidates.len() + 1).unwrap();
-                    candidate.role = if seq == 9 {
-                        granary_core::retained_submission::Role::Active
+                let key = scenario::key();
+                let other = cosigner();
+                let untrusted = granary_store::crypto::SigningKey::from_seed(&[98; 32]).unwrap();
+                let keys = TrustedKeys::new([*key.public_key(), *other.public_key()]).unwrap();
+                let mut journal = Journal::new(shared.clone());
+                let mut random = SeededSecureRandom::for_incarnation(seed, 0);
+                let mut delay = Delay;
+                let first = begin_publication(
+                    RecoveryParts {
+                        transport: &transport,
+                        journal: &mut journal,
+                        publisher_keys: &keys,
+                        signer: &key,
+                        secure: &mut random,
+                        clock: &ClockValue(1),
+                        delay: &mut delay,
+                    },
+                    Scope {
+                        authority_base: b"https://sim-authority".to_vec(),
+                        pins: vec![],
+                        credential_context: b"writer".to_vec(),
+                    },
+                    scenario::volume(),
+                    manifest,
+                    granary_client::Policy::default(),
+                )
+                .await
+                .unwrap();
+                let base = lock(&shared).record().unwrap();
+                let template = base.candidates[0].clone();
+                let mut chain = Vec::new();
+                let mut parent = None;
+                let mut candidates = Vec::new();
+                let mut stored_seven = None;
+                for seq in 1..=9 {
+                    let mut doc = granary_core::root::decode_root(&template.root).unwrap();
+                    doc.seq = seq;
+                    doc.parent = parent;
+                    let mut candidate_root = sign_root(doc, &key);
+                    let stored = if seq == 5 || seq == 7 {
+                        let signer = if unknown_signer { &untrusted } else { &other };
+                        candidate_root = cosign_root(&candidate_root, signer);
+                        let mut doc = root::decode_root(&candidate_root).unwrap();
+                        doc.sigs.reverse();
+                        root::encode_root(&doc).unwrap()
+                    } else if seq == 9 {
+                        let mut foreign = granary_core::root::decode_root(&candidate_root).unwrap();
+                        foreign.writer_uuid = [99; 16];
+                        sign_root(foreign, &key)
                     } else {
-                        granary_core::retained_submission::Role::History
+                        candidate_root.clone()
                     };
-                    candidate.seq = seq;
-                    candidate.id = GrainId::of(&candidate_root);
-                    candidate.root = candidate_root;
-                    candidates.push(candidate);
+                    if seq == 5 || seq == 7 || seq == 9 {
+                        let mut candidate = template.clone();
+                        candidate.number = u64::try_from(candidates.len() + 1).unwrap();
+                        candidate.role = if seq == 9 {
+                            granary_core::retained_submission::Role::Active
+                        } else {
+                            granary_core::retained_submission::Role::History
+                        };
+                        candidate.seq = seq;
+                        candidate.id = GrainId::of(&candidate_root);
+                        candidate.root = candidate_root;
+                        candidates.push(candidate);
+                    }
+                    if seq == 7 {
+                        stored_seven = Some(stored.clone());
+                    }
+                    parent = Some(GrainId::of(&stored));
+                    chain.push((seq, stored));
                 }
-                if seq == 7 {
-                    stored_seven = Some(stored.clone());
+                let expected = candidates[1].clone();
+                let stored_seven = stored_seven.unwrap();
+                let mut record = base;
+                record.candidates = candidates;
+                record.phase = granary_core::retained_submission::Phase::Ready;
+                record.last_response = None;
+                granary_core::retained_submission::validate(&record).unwrap();
+                {
+                    let mut world = lock(&shared);
+                    world.set_record(&record);
+                    // Only a commit prepares candidates on other versions.
+                    world.set_commit_writer().unwrap();
+                    world.answer_roots = chain;
+                    world.actions.push_back(Action::StoreChainAndLose);
                 }
-                parent = Some(GrainId::of(&stored));
-                chain.push((seq, stored));
-            }
-            let expected = candidates[1].clone();
-            let stored_seven = stored_seven.unwrap();
-            let mut record = base;
-            record.candidates = candidates;
-            record.phase = granary_core::retained_submission::Phase::Ready;
-            record.last_response = None;
-            granary_core::retained_submission::validate(&record).unwrap();
-            {
-                let mut world = lock(&shared);
-                world.set_record(&record);
-                // Only a commit prepares candidates on other versions.
-                world.set_commit_writer().unwrap();
-                world.answer_roots = chain;
-                world.actions.push_back(Action::StoreChainAndLose);
-            }
-            let sends = lock(&shared).send_calls;
-            let out = invoke(
-                &shared,
-                &transport,
-                &keys,
-                &key,
-                &first.handle,
-                1,
-                RecoveryIntent::Continue,
-            )
-            .await
-            .unwrap();
-            let durable = lock(&shared).record().unwrap();
-            let completion = granary_core::retained_submission::Completion {
-                seq: expected.seq,
-                id: expected.id,
-                root: expected.root,
-                receipt: None,
-            };
-            assert_eq!(
-                (
-                    out.outcome,
-                    durable.phase,
-                    durable.candidates.len(),
-                    lock(&shared).send_calls - sends,
-                ),
-                (
-                    PublicationOutcome::Landed(completion.clone()),
-                    granary_core::retained_submission::Phase::Complete(completion),
-                    3,
+                let sends = lock(&shared).send_calls;
+                let out = invoke(
+                    &shared,
+                    &transport,
+                    &keys,
+                    &key,
+                    &first.handle,
                     1,
-                ),
-                "the answer walk must pass the foreign seq-9 occupant and select seq 7"
-            );
-            assert_ne!(expected.id, GrainId::of(&stored_seven));
-        }),
-    );
+                    RecoveryIntent::Continue,
+                )
+                .await;
+                let durable = lock(&shared).record().unwrap();
+                let out = out.unwrap();
+                let completion = granary_core::retained_submission::Completion {
+                    seq: expected.seq,
+                    id: GrainId::of(&stored_seven),
+                    root: stored_seven.clone(),
+                    receipt: None,
+                };
+                assert_eq!(
+                    (
+                        out.outcome,
+                        durable.phase,
+                        durable.candidates.len(),
+                        lock(&shared).send_calls - sends,
+                    ),
+                    (
+                        PublicationOutcome::Landed(completion.clone()),
+                        granary_core::retained_submission::Phase::Complete(completion),
+                        3,
+                        1,
+                    ),
+                    "the answer walk must pass the foreign seq-9 occupant and select seq 7"
+                );
+                assert_ne!(expected.id, GrainId::of(&stored_seven));
+            }),
+        );
+    }
 }
 
 #[test]

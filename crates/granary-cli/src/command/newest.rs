@@ -100,6 +100,28 @@ impl Connection {
     }
 }
 
+/// Builds an inspection command from the endpoint and publisher keys already in use.
+pub(crate) fn inspection_command(
+    volume: &VolumeName,
+    endpoint: &str,
+    pins: &[SpkiPin],
+    trusted: &TrustedKeys,
+    logging: &logging::Flags,
+) -> Option<String> {
+    check_base(endpoint).ok()?;
+    let connection = Connection {
+        volume: volume.clone(),
+        endpoint: endpoint.to_owned(),
+        pins: pins.to_vec(),
+        publisher_keys: trusted.publics().collect(),
+    };
+    Some(format!(
+        "{} {}",
+        logging.command("newest").ok()?,
+        connection.arguments().ok()?
+    ))
+}
+
 /// The volume of one call.
 #[derive(Debug, PartialEq, Eq)]
 enum Target {

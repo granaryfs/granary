@@ -7,13 +7,11 @@
 //! feeds it the committed records `classify` returned; the live path
 //! feeds it each record after that record's `append` has returned `Ok`,
 //! never before. So nothing reads state a record would create before the
-//! record is committed, and the state after recovery is exactly the state
-//! the same records gave while the engine ran: there is one code path,
-//! and a test compares the two.
+//! record is committed. With the same publisher trust, replaying the
+//! same records gives the same state as the live path.
 //!
-//! **Replay re-classifies nothing.** `apply` takes a record and nothing
-//! else: it has no store and no clock to consult, so a committed landed
-//! or lost outcome is restored exactly as it was written.
+//! **Replay restores each committed outcome.** The publisher keys only
+//! determine whether different envelopes can refer to the same decision.
 //!
 //! `apply` holds each record to the committed log's grammar
 //! through the same [`Grammar`] `classify` uses, and refuses one that
@@ -32,6 +30,10 @@ use granary_core::authlog::{
 };
 use granary_core::hash::GrainId;
 use granary_core::sheaf::Timestamp;
+
+use granary_store::crypto::{
+    MissingRootSigner, TrustedKeys, root_decision_id, verify_root_signers,
+};
 
 /// Where an accepted candidate's publication stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,12 +116,18 @@ impl std::error::Error for ApplyError {}
 /// identity (spec §2: an operation is scoped to all three).
 type OperationKey = (Tenant, Principal, Operation);
 
+/// Gets the scope shared by all candidate envelopes for an operation.
 pub(crate) fn operation_key(identity: &SubmissionIdentity) -> OperationKey {
     (
         identity.tenant().clone(),
         identity.principal().clone(),
         identity.operation().clone(),
     )
+}
+
+/// Scopes the signed decision to its submitting tenant, principal and operation.
+fn decision_key(identity: &SubmissionIdentity, decision: GrainId) -> (OperationKey, GrainId) {
+    (operation_key(identity), decision)
 }
 
 /// One volume's state: its envelope, the committed log's grammar state,
@@ -132,6 +140,8 @@ pub(crate) struct VolumeState {
     grammar: Grammar,
     bindings: BTreeMap<OperationKey, Binding>,
     recorded: BTreeMap<SubmissionIdentity, Recorded>,
+    /// First candidate ID without a bad signature under the supplied keys, and whether all its slots verified.
+    decisions: BTreeMap<(OperationKey, GrainId), (GrainId, bool)>,
     open: Option<OpenEntry>,
     /// A refusal the next [`Self::apply`] returns in place of applying,
     /// for a test to prove what a refused committed record does.
@@ -147,6 +157,7 @@ impl VolumeState {
             grammar: Grammar::new(),
             bindings: BTreeMap::new(),
             recorded: BTreeMap::new(),
+            decisions: BTreeMap::new(),
             open: None,
             #[cfg(test)]
             refuse_next_apply: None,
@@ -159,10 +170,14 @@ impl VolumeState {
     /// # Errors
     /// The refusal of the first record [`Self::apply`] refuses, which
     /// names that record's seq.
-    pub(crate) fn replay(envelope: Envelope, records: &[Record]) -> Result<Self, ApplyError> {
+    pub(crate) fn replay(
+        envelope: Envelope,
+        records: &[Record],
+        keys: &TrustedKeys,
+    ) -> Result<Self, ApplyError> {
         let mut state = Self::new(envelope);
         for record in records {
-            state.apply(record)?;
+            state.apply(record, keys)?;
         }
         Ok(state)
     }
@@ -227,9 +242,37 @@ impl VolumeState {
         self.open.as_ref()
     }
 
-    /// The answer recorded for `identity`, if one is (spec §3 rule 3).
-    pub(crate) fn recorded(&self, identity: &SubmissionIdentity) -> Option<&Recorded> {
-        self.recorded.get(identity)
+    /// Gets the recorded answer and its original candidate ID (spec §3 rule 3).
+    /// The first decision wins an equivalent replay. An exact lookup can still
+    /// answer when present keys do not prove an equivalence to an earlier frame.
+    pub(super) fn recorded(
+        &self,
+        identity: &SubmissionIdentity,
+        decision: GrainId,
+        missing: Option<MissingRootSigner>,
+    ) -> Result<Option<(GrainId, &Recorded)>, MissingRootSigner> {
+        let first = self.decisions.get(&decision_key(identity, decision));
+        if let Some(&(id, true)) = first
+            && missing.is_none()
+            && id != identity.candidate_id()
+        {
+            let original = SubmissionIdentity::new(
+                identity.tenant().clone(),
+                identity.principal().clone(),
+                identity.operation().clone(),
+                id,
+            );
+            return Ok(self.recorded.get(&original).map(|recorded| (id, recorded)));
+        }
+        if let Some(recorded) = self.recorded.get(identity) {
+            return Ok(Some((identity.candidate_id(), recorded)));
+        }
+        if first.is_some()
+            && let Some(missing) = missing
+        {
+            return Err(missing);
+        }
+        Ok(None)
     }
 
     /// The binding of `identity`'s operation, if it has one (spec §5).
@@ -284,7 +327,7 @@ impl VolumeState {
     ///
     /// # Errors
     /// The grammar rule `record` breaks; the state is then unchanged.
-    pub(crate) fn apply(&mut self, record: &Record) -> Result<(), ApplyError> {
+    pub(crate) fn apply(&mut self, record: &Record, keys: &TrustedKeys) -> Result<(), ApplyError> {
         let seq = record.seq();
         #[cfg(test)]
         if let Some(refusal) = self.refuse_next_apply.take() {
@@ -318,6 +361,15 @@ impl VolumeState {
                         outcome: Outcome::Open,
                     },
                 );
+                let bytes = candidate.as_bytes();
+                if let Ok(doc) = granary_core::root::decode_root(bytes)
+                    && let Ok(decision) = root_decision_id(&doc, bytes)
+                    && let std::collections::btree_map::Entry::Vacant(entry) =
+                        self.decisions.entry(decision_key(identity, decision))
+                    && let Ok(missing) = verify_root_signers(&doc, bytes, keys)
+                {
+                    entry.insert((identity.candidate_id(), missing.is_none()));
+                }
                 self.open = Some(OpenEntry {
                     seq,
                     identity: identity.clone(),

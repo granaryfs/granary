@@ -59,6 +59,70 @@ fn first_root(signers: &[&SigningKey]) -> Vec<u8> {
     signed_root(draft(VOL, 1, None), signers)
 }
 
+/// Prefix and signer-set differences are distinguishable without a co-signer key.
+#[test]
+fn root_comparison_distinguishes_prefix_and_signer_set() {
+    let author = key(1);
+    let cosigner = key(2);
+    let keys = keys_of(&[&author]);
+    let single = first_root(&[&author]);
+    let two_signers = first_root(&[&author, &cosigner]);
+    let different = signed_root(draft("other-vol", 1, None), &[&author, &cosigner]);
+    assert_eq!(
+        compare_signed_roots(&single, &two_signers, &keys).unwrap(),
+        RootComparison::DifferentSigners
+    );
+    assert_eq!(
+        compare_signed_roots(&single, &different, &keys).unwrap(),
+        RootComparison::DifferentPrefix
+    );
+}
+
+/// The same signer set compares equal with independently verified signature bytes.
+#[test]
+fn root_comparison_accepts_different_signatures_from_the_same_signers() {
+    let author = key(1);
+    let other = crate::testkit::cosigner();
+    let original = first_root(&[&author, &other]);
+    let original_doc = root::decode_root(&original).unwrap();
+    let alternate = crate::testkit::resign_cosigned_root(&original);
+    let doc = root::decode_root(&alternate).unwrap();
+    assert_eq!(doc.sigs[0], original_doc.sigs[0]);
+    assert_eq!(doc.sigs[1].key_id, original_doc.sigs[1].key_id);
+    assert_ne!(doc.sigs[1].sig, original_doc.sigs[1].sig);
+    let keys = keys_of(&[&author, &other]);
+    assert_ne!(GrainId::of(&original), GrainId::of(&alternate));
+    assert_eq!(verify_root_signers(&doc, &alternate, &keys).unwrap(), None);
+    assert_eq!(
+        verify_root_signers(&original_doc, &original, &keys).unwrap(),
+        None
+    );
+    assert_eq!(
+        compare_signed_roots(&original, &alternate, &keys).unwrap(),
+        RootComparison::Same
+    );
+    assert_eq!(
+        root_decision_id(&original_doc, &original).unwrap(),
+        root_decision_id(&doc, &alternate).unwrap()
+    );
+}
+
+/// A known publisher's bad extra signature cannot be treated as signer disagreement.
+#[test]
+fn root_comparison_refuses_a_bad_extra_signature() {
+    let author = key(1);
+    let cosigner = key(2);
+    let single = first_root(&[&author]);
+    let mut double = first_root(&[&author, &cosigner]);
+    *double.last_mut().unwrap() ^= 1;
+    assert_eq!(
+        compare_signed_roots(&single, &double, &keys_of(&[&author, &cosigner])),
+        Err(HeadError::BadSignature {
+            key_id: cosigner.key_id()
+        }),
+    );
+}
+
 // ------------------------------------------------------------ key set
 
 #[test]

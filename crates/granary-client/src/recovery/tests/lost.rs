@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Adrian Ana <adrian@adrianana.com>
 // SPDX-License-Identifier: Apache-2.0
 
+#![cfg(test)]
+
 use super::*;
 use crate::{OwnedCandidate, PublishRequest, validate_publish_answer};
 use granary_core::authority_answer::{self, Head, Receipt};
@@ -51,6 +53,493 @@ fn lost_answer(r: &Submission, number: u64, occupant: GrainId) -> PublishRespons
         .unwrap(),
     )
     .unwrap()
+}
+
+/// A resend must reject loss or stale-base evidence that rewrites a checked slot.
+#[tokio::test]
+async fn resend_rejects_loss_and_stale_base_against_verified_occupancy() {
+    let mut outcomes = Vec::new();
+    for lost in [true, false] {
+        let (transport, mut journal, _, keys, _, _) = setup();
+        let mut record = record();
+        let active = record.candidates[0].clone();
+        let mut history = candidate(2, 1, root_bytes(2));
+        history.role = Role::History;
+        record.candidates.push(history.clone());
+        let occupant = foreign(&transport, &record);
+        let ProbeOutcome::NeverLanded(proof) = probe_submission(&transport, &record, 8, &keys)
+            .await
+            .unwrap()
+        else {
+            panic!("foreign occupant must rule out both retained candidates");
+        };
+        assert_eq!(proof.occupants.get(&active.seq), Some(&occupant));
+        *transport.durable.lock().unwrap() = Some(record.clone());
+        {
+            let mut remote = transport.remote.lock().unwrap();
+            remote
+                .roots_on_send
+                .push((history.seq, history.root.clone()));
+            let plan = if lost {
+                Plan::Reply(lost_answer(&record, active.number, history.id))
+            } else {
+                Plan::Wire(PublishAnswer::StaleBase(Head::new(Some((
+                    history.seq,
+                    history.id,
+                )))))
+            };
+            remote.plans.push_back(plan);
+        }
+        let result = coordinator::send_once(
+            &transport,
+            &mut journal,
+            &mut record,
+            &active,
+            None,
+            Some(&proof.occupants),
+            &keys,
+            |_| {},
+            || {},
+        )
+        .await
+        .unwrap();
+        let durable = transport.durable.lock().unwrap();
+        let saved = durable.as_ref().unwrap();
+        outcomes.push((
+            matches!(result, Err(coordinator::SendFailure::Invalid(_))),
+            saved.is_complete(),
+            saved
+                .candidates
+                .iter()
+                .map(|c| (c.id, c.role))
+                .collect::<Vec<_>>(),
+            saved.candidates[0].evidence.proved_no_write,
+            transport.remote.lock().unwrap().sends.len(),
+        ));
+    }
+    let active = GrainId::of(&root_bytes(1));
+    let history = GrainId::of(&root_bytes(2));
+    let refused = (
+        true,
+        false,
+        vec![(active, Role::Active), (history, Role::History)],
+        0,
+        1,
+    );
+    assert_eq!(outcomes, [refused.clone(), refused]);
+}
+
+/// A stale-base reply cannot replace a previously checked slot or erase the head.
+#[tokio::test]
+async fn rebased_send_rejects_stale_base_before_reading_the_store() {
+    let mut outcomes = Vec::new();
+    for case in ["conflict", "empty"] {
+        let (transport, mut journal, key, keys, _, _) = setup();
+        let mut record = second_root_record();
+        let occupied = linked_root(1, None, 5);
+        let occupant = GrainId::of(&occupied);
+        reparent_candidate(&mut record.candidates[0], occupant, &key);
+        freeze_first_candidate(&mut record);
+        let active = record.candidates[0].clone();
+        *transport.durable.lock().unwrap() = Some(record.clone());
+        {
+            let mut remote = transport.remote.lock().unwrap();
+            remote.roots.insert(1, occupied);
+            remote.fail_probe = true;
+            let claimed = match case {
+                "conflict" => Some((1, GrainId::of(b"other occupant"))),
+                _ => None,
+            };
+            remote
+                .plans
+                .push_back(Plan::Wire(PublishAnswer::StaleBase(Head::new(claimed))));
+        }
+        let result = coordinator::send_once(
+            &transport,
+            &mut journal,
+            &mut record,
+            &active,
+            None,
+            Some(&BTreeMap::from([
+                (1, occupant),
+                (2, GrainId::of(b"verified successor")),
+            ])),
+            &keys,
+            |_| {},
+            || {},
+        )
+        .await
+        .unwrap();
+        let saved = transport.durable.lock().unwrap().clone().unwrap();
+        let remote = transport.remote.lock().unwrap();
+        outcomes.push((
+            matches!(result, Err(coordinator::SendFailure::Invalid(_))),
+            remote.probes,
+            remote.max_seq_calls,
+            saved.last_response.is_none(),
+            saved.phase,
+        ));
+    }
+    assert_eq!(
+        outcomes,
+        [
+            (true, 0, 0, true, Phase::Ready),
+            (true, 0, 0, true, Phase::Ready)
+        ]
+    );
+}
+
+/// A reply's chain walk can reveal that the store changed an authenticated slot.
+#[tokio::test]
+async fn changed_verified_slot_is_reported_as_store_integrity() {
+    let (transport, mut journal, _, keys, _, _) = setup();
+    let mut saved = record();
+    let active = saved.candidates[0].clone();
+    let old = foreign(&transport, &saved);
+    let changed = linked_root(1, None, 11);
+    let head = linked_root(2, Some(GrainId::of(&changed)), 12);
+    *transport.durable.lock().unwrap() = Some(saved.clone());
+    {
+        let mut remote = transport.remote.lock().unwrap();
+        remote
+            .plans
+            .push_back(Plan::Wire(PublishAnswer::StaleBase(Head::new(Some((
+                2,
+                GrainId::of(&head),
+            ))))));
+        remote.roots_on_send = vec![(1, changed), (2, head)];
+    }
+    let answer = coordinator::send_once(
+        &transport,
+        &mut journal,
+        &mut saved,
+        &active,
+        None,
+        Some(&BTreeMap::from([(1, old)])),
+        &keys,
+        |_| {},
+        || {},
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(answer, Err(coordinator::SendFailure::Invalid(message))
+        if message == "the store changed a verified version")
+    );
+    assert!(!saved.is_complete());
+    assert_eq!(transport.remote.lock().unwrap().sends.len(), 1);
+}
+
+/// Retained history rules out a stale-base claim before reading the claimed slot.
+#[tokio::test]
+async fn retained_history_rejects_stale_base_on_dispatch() {
+    for (keep_history, diagnostic) in [
+        (true, "answer contradicts verified occupancy"),
+        (false, "stored landing mismatch"),
+    ] {
+        let (transport, mut journal, key, _, _, mut delay) = setup();
+        let mut record = second_root_record();
+        let occupied = linked_root(1, None, 5);
+        let occupant = GrainId::of(&occupied);
+        reparent_candidate(&mut record.candidates[0], occupant, &key);
+        freeze_first_candidate(&mut record);
+        if keep_history {
+            let mut history = candidate(2, 1, root_bytes(2));
+            history.role = Role::History;
+            record.candidates.push(history);
+        }
+        *transport.durable.lock().unwrap() = Some(record.clone());
+        {
+            let mut remote = transport.remote.lock().unwrap();
+            remote.roots.insert(1, occupied);
+            remote
+                .plans
+                .push_back(Plan::Wire(PublishAnswer::StaleBase(Head::new(Some((
+                    1,
+                    GrainId::of(b"other occupant"),
+                ))))));
+        }
+        let result = resume(
+            &transport,
+            &mut journal,
+            &record,
+            RecoveryIntent::Continue,
+            &mut delay,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            result.diagnostic.as_deref(),
+            Some(diagnostic),
+            "history={keep_history}"
+        );
+        let saved = transport.durable.lock().unwrap().clone().unwrap();
+        assert!(saved.last_response.is_none());
+        let remote = transport.remote.lock().unwrap();
+        assert_eq!(
+            (remote.sends.len(), remote.probes, remote.max_seq_calls),
+            (1, 2, 1)
+        );
+        let after_dispatch = &remote.probed_slots[remote.probes_at_send[0]..];
+        if keep_history {
+            assert!(after_dispatch.is_empty());
+        } else {
+            assert_eq!(after_dispatch, [1]);
+        }
+    }
+}
+
+/// A first-winner ID that belongs to another envelope is kept without resending.
+#[tokio::test]
+async fn first_winner_reply_stops_resends_without_settling_the_candidate() {
+    let (transport, mut journal, _, _, _, mut delay) = setup();
+    let record = record();
+    let occupant = foreign(&transport, &record);
+    let reply = PublishAnswer::Lost {
+        position: Position {
+            epoch: Epoch::from_bytes([1; 16]),
+            entry_seq: 91,
+        },
+        candidate_id: GrainId::of(b"first candidate"),
+        occupant,
+        head: None,
+    };
+    *transport.durable.lock().unwrap() = Some(record.clone());
+    transport
+        .remote
+        .lock()
+        .unwrap()
+        .plans
+        .push_back(Plan::Wire(reply));
+    for intent in [RecoveryIntent::Continue, RecoveryIntent::ExplicitRecovery] {
+        let result = resume(&transport, &mut journal, &record, intent, &mut delay)
+            .await
+            .unwrap();
+        assert_eq!(result.outcome, PublicationOutcome::Unresolved);
+        assert!(!result.uncertain);
+        let durable = transport.durable.lock().unwrap().clone().unwrap();
+        assert_eq!(durable.candidates[0].root, record.candidates[0].root);
+        assert!(!durable.is_complete());
+        assert_eq!(
+            durable.last_response.unwrap().answer,
+            authority_answer::encode(reply).unwrap()
+        );
+        assert_eq!(transport.remote.lock().unwrap().sends.len(), 1);
+    }
+}
+
+/// The store can prove an owned landing after an alternate reply was saved.
+#[tokio::test]
+async fn alternate_publication_reply_yields_to_a_proven_landing() {
+    for (lands_on_send, crash, variant, intent) in [
+        (true, false, "exact", RecoveryIntent::Continue),
+        (false, false, "exact", RecoveryIntent::Continue),
+        (false, true, "resigned", RecoveryIntent::ExplicitRecovery),
+        (false, false, "cosigned", RecoveryIntent::Continue),
+    ] {
+        let (transport, mut journal, _, _, _, mut delay) = setup();
+        let mut saved = record();
+        let stored = match variant {
+            "resigned" => {
+                let (retained, stored) = cosigned_envelopes(&saved.candidates[0].root, &cosigner());
+                saved.candidates[0] = candidate(1, 1, retained);
+                freeze_first_candidate(&mut saved);
+                stored
+            }
+            "cosigned" => {
+                granary_store::testkit::cosign_root(&saved.candidates[0].root, &cosigner())
+            }
+            _ => saved.candidates[0].root.clone(),
+        };
+        let position = Position {
+            epoch: Epoch::from_bytes(saved.candidates[0].request.epoch),
+            entry_seq: 91,
+        };
+        let reply = if lands_on_send {
+            PublishAnswer::Accepted {
+                position,
+                candidate_id: GrainId::of(b"alternate envelope"),
+            }
+        } else {
+            PublishAnswer::Landed {
+                receipt: Receipt {
+                    position,
+                    root_seq: 1,
+                    stored_id: if variant == "exact" {
+                        GrainId::of(b"alternate envelope")
+                    } else {
+                        GrainId::of(&stored)
+                    },
+                },
+                head: None,
+            }
+        };
+        if crash {
+            journal.fail_at = Some(6); // The saved reply survives the first probe reservation.
+        }
+        *transport.durable.lock().unwrap() = Some(saved.clone());
+        {
+            let mut remote = transport.remote.lock().unwrap();
+            remote.plans.push_back(Plan::Wire(reply));
+            if lands_on_send {
+                remote.roots_on_send.push((1, stored.clone()));
+            }
+        }
+        let first = resume(&transport, &mut journal, &saved, intent, &mut delay).await;
+        let landed = if lands_on_send {
+            first
+        } else {
+            if crash {
+                assert!(matches!(first, Err(RecoveryError::Journal(_))), "{first:?}");
+            } else {
+                assert!(
+                    matches!(first, Err(RecoveryError::Authority(crate::AuthorityError::AlternateCandidate(answer))) if *answer == reply)
+                );
+                assert_eq!(transport.remote.lock().unwrap().probes, 2);
+            }
+            let durable = transport.durable.lock().unwrap().clone().unwrap();
+            assert_eq!(
+                durable.last_response.unwrap().answer,
+                authority_answer::encode(reply).unwrap()
+            );
+            transport
+                .remote
+                .lock()
+                .unwrap()
+                .roots
+                .insert(1, stored.clone());
+            let mut reopened = Journal::new(transport.durable.clone());
+            resume(&transport, &mut reopened, &saved, intent, &mut delay).await
+        };
+        let landed = landed.unwrap();
+        assert!(matches!(landed.outcome, PublicationOutcome::Landed(done)
+            if done.root == stored && done.id == GrainId::of(&stored) && done.receipt.is_none()));
+        assert_eq!(landed.stored_root, Some(stored));
+        assert_eq!(transport.remote.lock().unwrap().sends.len(), 1);
+    }
+}
+
+/// Ordinary continuation checks an interrupted alternate-reply probe without another send.
+#[tokio::test]
+async fn interrupted_alternate_reply_probe_is_checked_without_dispatch() {
+    let (transport, mut journal, _, _, _, mut delay) = setup();
+    let saved = record();
+    let reply = PublishAnswer::Accepted {
+        position: Position {
+            epoch: Epoch::from_bytes(saved.candidates[0].request.epoch),
+            entry_seq: 91,
+        },
+        candidate_id: GrainId::of(b"alternate envelope"),
+    };
+    *transport.durable.lock().unwrap() = Some(saved.clone());
+    transport
+        .remote
+        .lock()
+        .unwrap()
+        .plans
+        .push_back(Plan::Wire(reply));
+    journal.fail_at = Some(7); // Cut the result save after the post-reply probe starts.
+    let first = resume(
+        &transport,
+        &mut journal,
+        &saved,
+        RecoveryIntent::Continue,
+        &mut delay,
+    )
+    .await;
+    assert!(matches!(first, Err(RecoveryError::Journal(_))), "{first:?}");
+    let interrupted = transport.durable.lock().unwrap().clone().unwrap();
+    assert!(matches!(interrupted.phase, Phase::ProbeStarted(_)));
+    assert_eq!(
+        interrupted.last_response.unwrap().answer,
+        authority_answer::encode(reply).unwrap()
+    );
+    let before = {
+        let remote = transport.remote.lock().unwrap();
+        assert_eq!(remote.sends.len(), 1);
+        remote.probes
+    };
+
+    let mut reopened = Journal::new(transport.durable.clone());
+    let continued = resume(
+        &transport,
+        &mut reopened,
+        &saved,
+        RecoveryIntent::Continue,
+        &mut delay,
+    )
+    .await;
+    let remote = transport.remote.lock().unwrap();
+    assert_eq!(remote.sends.len(), 1);
+    assert!(
+        remote.probes > before,
+        "ordinary continuation skipped the numbered probe: {continued:?}"
+    );
+    assert!(
+        matches!(continued, Err(RecoveryError::Authority(crate::AuthorityError::AlternateCandidate(answer))) if *answer == reply)
+    );
+}
+
+/// Losing the alternate-answer save permits only a resend of the retained request.
+#[tokio::test]
+async fn alternate_answer_save_failure_retries_the_retained_request() {
+    let (transport, mut journal, _, _, _, mut delay) = setup();
+    let record = record();
+    let occupant = foreign(&transport, &record);
+    let reply = PublishAnswer::Lost {
+        position: Position {
+            epoch: Epoch::from_bytes(record.candidates[0].request.epoch),
+            entry_seq: 91,
+        },
+        candidate_id: GrainId::of(b"first candidate"),
+        occupant,
+        head: None,
+    };
+    *transport.durable.lock().unwrap() = Some(record.clone());
+    transport
+        .remote
+        .lock()
+        .unwrap()
+        .plans
+        .extend([Plan::Wire(reply), Plan::Wire(reply)]);
+    journal.fail_at = Some(5); // load, probe start, probe end, dispatch, answer
+    let cut = resume(
+        &transport,
+        &mut journal,
+        &record,
+        RecoveryIntent::Continue,
+        &mut delay,
+    )
+    .await;
+    assert!(matches!(cut, Err(RecoveryError::Journal(_))));
+    let saved = transport.durable.lock().unwrap().clone().unwrap();
+    assert!(matches!(
+        saved.phase,
+        Phase::AwaitingAnswer { attempt: 2, .. }
+    ));
+    assert!(saved.last_response.is_none());
+
+    let mut reopened = Journal::new(transport.durable.clone());
+    let resumed = resume(
+        &transport,
+        &mut reopened,
+        &record,
+        RecoveryIntent::Continue,
+        &mut delay,
+    )
+    .await;
+    let resumed = resumed.unwrap();
+    assert_eq!(resumed.outcome, PublicationOutcome::Unresolved);
+    assert!(!resumed.uncertain);
+    let kept = transport.durable.lock().unwrap().clone().unwrap();
+    assert_eq!(
+        kept.last_response.unwrap().answer,
+        authority_answer::encode(reply).unwrap()
+    );
+    let remote = transport.remote.lock().unwrap();
+    assert!(
+        matches!(remote.sends.as_slice(), [first, second] if first == second && second.3 == saved.candidates[0].root)
+    );
 }
 
 #[test]
@@ -567,7 +1056,9 @@ async fn resume(
     delay: &mut Delay,
 ) -> Result<PublicationResult, RecoveryError> {
     let key = SigningKey::from_seed(&[9; 32]).unwrap();
-    let keys = granary_store::crypto::TrustedKeys::new([*key.public_key()]).unwrap();
+    let keys =
+        granary_store::crypto::TrustedKeys::new([*key.public_key(), *cosigner().public_key()])
+            .unwrap();
     resume_publication(
         parts(
             t,
@@ -603,15 +1094,6 @@ fn linked_root(seq: u64, parent: Option<GrainId>, stamp: i64) -> Vec<u8> {
     sign_doc(doc, &SigningKey::from_seed(&[9; 32]).unwrap())
 }
 
-fn slot_variant(bytes: &[u8], slot: u8) -> Vec<u8> {
-    let mut doc = root::decode_root(bytes).unwrap();
-    doc.sigs.push(RootSig {
-        key_id: [slot; 32],
-        sig: [0; 64],
-    });
-    root::encode_root(&doc).unwrap()
-}
-
 fn candidate_shape(record: &Submission) -> Vec<(u64, Role, u64, GrainId, Vec<u8>)> {
     record
         .candidates
@@ -642,10 +1124,10 @@ async fn live_barrier_selects_highest_variant_before_dispatch() {
     let mut stored_seven = None;
     for seq in 1..=7 {
         let candidate = linked_root(seq, parent, i64::try_from(seq).unwrap());
-        let stored = if seq == 5 || seq == 7 {
-            slot_variant(&candidate, u8::try_from(90 + seq).unwrap())
+        let (candidate, stored) = if seq == 5 || seq == 7 {
+            cosigned_envelopes(&candidate, &cosigner())
         } else {
-            candidate.clone()
+            (candidate.clone(), candidate)
         };
         if seq == 5 {
             candidate_five = Some(candidate);
@@ -691,6 +1173,7 @@ async fn live_barrier_selects_highest_variant_before_dispatch() {
     .await
     .unwrap();
     let durable = transport.durable.lock().unwrap().clone().unwrap();
+    assert_eq!(out.stored_root.as_deref(), Some(stored_seven.as_slice()));
     let actual = match (&out.outcome, &durable.phase) {
         (PublicationOutcome::Landed(done), Phase::Complete(_)) => {
             let remote = transport.remote.lock().unwrap();
@@ -713,18 +1196,17 @@ async fn live_barrier_selects_highest_variant_before_dispatch() {
         ("reordered-ancestor", true, "reordered"),
     ] {
         let (transport, mut journal, key, _, _, mut delay) = setup();
-        let record = record();
+        let mut record = record();
         let mut doc = root::decode_root(&record.candidates[0].root).unwrap();
         let stored = match envelope {
             "exact" => record.candidates[0].root.clone(),
-            "extra" => slot_variant(&record.candidates[0].root, 96),
+            "extra" => cosigned_envelopes(&record.candidates[0].root, &cosigner()).1,
             "reordered" => {
-                doc.sigs.push(RootSig {
-                    key_id: [96; 32],
-                    sig: [0; 64],
-                });
-                doc.sigs.swap(0, 1);
-                root::encode_root(&doc).unwrap()
+                let (retained, stored) =
+                    cosigned_envelopes(&record.candidates[0].root, &cosigner());
+                record.candidates[0] = candidate(1, 1, retained);
+                freeze_first_candidate(&mut record);
+                stored
             }
             _ => {
                 doc.writer_uuid = [99; 16];
@@ -739,7 +1221,7 @@ async fn live_barrier_selects_highest_variant_before_dispatch() {
         {
             let mut remote = transport.remote.lock().unwrap();
             remote.roots = roots;
-            if envelope == "foreign" {
+            if matches!(envelope, "foreign" | "extra") {
                 remote.plans.push_back(Plan::Reply(PublishResponse::Refused(
                     crate::PublishRefusal::NotEnrolled,
                 )));
@@ -752,19 +1234,24 @@ async fn live_barrier_selects_highest_variant_before_dispatch() {
             RecoveryIntent::Continue,
             &mut delay,
         )
-        .await
-        .unwrap();
+        .await;
         let sends = transport.remote.lock().unwrap().sends.len();
         if envelope == "foreign" {
             assert_eq!(
-                (out.outcome, sends),
+                (out.unwrap().outcome, sends),
                 (PublicationOutcome::Refused, 1),
                 "{name}"
             );
         } else {
+            let out = out.unwrap();
             assert!(
-                matches!(&out.outcome, PublicationOutcome::Landed(done) if done.id == record.candidates[0].id),
+                matches!(&out.outcome, PublicationOutcome::Landed(done) if done.id == GrainId::of(&stored)),
                 "{name}: {out:?}"
+            );
+            assert_eq!(
+                out.stored_root.as_deref(),
+                Some(stored.as_slice()),
+                "{name}"
             );
             assert_eq!(sends, 0, "{name}");
         }
@@ -774,7 +1261,7 @@ async fn live_barrier_selects_highest_variant_before_dispatch() {
     assert_eq!(
         actual,
         Some((
-            GrainId::of(&candidate_seven),
+            GrainId::of(&stored_seven),
             Some(GrainId::of(&stored_seven)),
             0
         )),
@@ -787,8 +1274,10 @@ async fn live_barrier_selects_highest_variant_before_dispatch() {
 #[tokio::test]
 async fn candidate_landing_during_probe_is_classified_before_dispatch() {
     let (transport, mut journal, _, _, _, mut delay) = setup();
-    let record = record();
-    let stored = slot_variant(&record.candidates[0].root, 94);
+    let mut record = record();
+    let (retained, stored) = cosigned_envelopes(&record.candidates[0].root, &cosigner());
+    record.candidates[0] = candidate(1, 1, retained);
+    freeze_first_candidate(&mut record);
     let stored_id = GrainId::of(&stored);
     *transport.durable.lock().unwrap() = Some(record.clone());
     transport
@@ -796,7 +1285,7 @@ async fn candidate_landing_during_probe_is_classified_before_dispatch() {
         .lock()
         .unwrap()
         .roots_on_probe
-        .push((record.candidates[0].seq, stored));
+        .push((record.candidates[0].seq, stored.clone()));
 
     let out = resume(
         &transport,
@@ -807,6 +1296,7 @@ async fn candidate_landing_during_probe_is_classified_before_dispatch() {
     )
     .await
     .unwrap();
+    assert_eq!(out.stored_root.as_deref(), Some(stored.as_slice()));
     let remote = transport.remote.lock().unwrap();
     assert_eq!(
         (
@@ -821,8 +1311,8 @@ async fn candidate_landing_during_probe_is_classified_before_dispatch() {
         (
             PublicationOutcome::Landed(Completion {
                 seq: record.candidates[0].seq,
-                id: record.candidates[0].id,
-                root: record.candidates[0].root.clone(),
+                id: stored_id,
+                root: stored.clone(),
                 receipt: None,
             }),
             Some(stored_id),
@@ -833,6 +1323,282 @@ async fn candidate_landing_during_probe_is_classified_before_dispatch() {
     );
 }
 
+/// A failed middle-version read leaves the saved phase available for ordinary continuation.
+#[tokio::test]
+async fn chain_walk_read_failure_allows_ordinary_continuation() {
+    let (transport, mut journal, _, _, _, mut delay) = setup();
+    let record = record();
+    let first = &record.candidates[0];
+    *transport.durable.lock().unwrap() = Some(record.clone());
+    {
+        let mut remote = transport.remote.lock().unwrap();
+        let middle = linked_root(2, Some(first.id), 2);
+        let newest = linked_root(3, Some(GrainId::of(&middle)), 3);
+        remote
+            .roots
+            .extend([(1, first.root.clone()), (2, middle), (3, newest)]);
+        // Read the candidate and then the newest version before failing at the middle version.
+        remote.fail_probe_at = Some(3);
+    }
+    let unresolved = resume(
+        &transport,
+        &mut journal,
+        &record,
+        RecoveryIntent::Continue,
+        &mut delay,
+    )
+    .await
+    .unwrap();
+    assert_eq!(unresolved.diagnostic.as_deref(), Some("probe unresolved"));
+    assert_eq!(
+        transport.durable.lock().unwrap().as_ref().unwrap().phase,
+        record.phase
+    );
+    {
+        let remote = transport.remote.lock().unwrap();
+        assert_eq!((remote.probes, remote.max_seq_calls), (3, 1));
+        assert!(remote.sends.is_empty());
+    }
+    let recovered = resume(
+        &transport,
+        &mut journal,
+        &record,
+        RecoveryIntent::Continue,
+        &mut delay,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(recovered.outcome, PublicationOutcome::Landed(done) if done.id == first.id));
+    assert!(transport.remote.lock().unwrap().sends.is_empty());
+}
+
+/// A missing successor signer leaves ordinary continuation available once trust is restored.
+#[tokio::test]
+async fn continuation_lands_after_restoring_the_successor_signer() {
+    let (transport, mut journal, key, reduced, mut entropy, mut delay) = setup();
+    let other = cosigner();
+    let record = record();
+    let first = &record.candidates[0];
+    let successor = sign_doc(
+        root::decode_root(&linked_root(2, Some(first.id), 2)).unwrap(),
+        &other,
+    );
+    *transport.durable.lock().unwrap() = Some(record.clone());
+    transport
+        .remote
+        .lock()
+        .unwrap()
+        .roots
+        .extend([(1, first.root.clone()), (2, successor)]);
+    let error = resume_exact_publication(
+        parts(
+            &transport,
+            &mut journal,
+            &key,
+            &reduced,
+            &mut entropy,
+            &FixedClock(2),
+            &mut delay,
+        ),
+        &handle(&record),
+        RecoveryIntent::ExplicitRecovery,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        RecoveryError::MissingHeadSigner(missing) if missing.0 == other.key_id()
+    ));
+    assert_eq!(
+        transport.durable.lock().unwrap().as_ref().unwrap().phase,
+        record.phase
+    );
+    let restored =
+        granary_store::crypto::TrustedKeys::new([*key.public_key(), *other.public_key()]).unwrap();
+    let recovered = resume_exact_publication(
+        parts(
+            &transport,
+            &mut journal,
+            &key,
+            &restored,
+            &mut entropy,
+            &FixedClock(3),
+            &mut delay,
+        ),
+        &handle(&record),
+        RecoveryIntent::Continue,
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(&recovered.outcome, PublicationOutcome::Landed(done) if done.id == first.id),
+        "{recovered:?}"
+    );
+    assert!(transport.remote.lock().unwrap().sends.is_empty());
+}
+
+#[tokio::test]
+async fn deferred_lost_reclassifies_after_restoring_the_successor_signer() {
+    check_deferred_answer_after_restoring_trust(false).await;
+}
+
+#[tokio::test]
+async fn deferred_stale_reclassifies_after_restoring_the_successor_signer() {
+    check_deferred_answer_after_restoring_trust(true).await;
+}
+
+/// Replays a deferred answer only after its successor chain can be verified.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one sequence checks the unavailable read, both trust sets and ordinary continuation"
+)]
+async fn check_deferred_answer_after_restoring_trust(stale: bool) {
+    let (transport, mut journal, key, keys, mut entropy, mut delay) = setup();
+    let record = if stale {
+        let mut record = second_root_record();
+        let mut retired = record.candidates[0].clone();
+        retired.number = 2;
+        retired.role = Role::Retired;
+        retired.request = RequestIdentity {
+            epoch: [2; 16],
+            operation: [2; 16],
+        };
+        record.candidates.push(retired);
+        record
+    } else {
+        record()
+    };
+    let foreign = linked_root(1, None, 51 + i64::from(stale));
+    let foreign_id = GrainId::of(&foreign);
+    *transport.durable.lock().unwrap() = Some(record.clone());
+    {
+        let mut remote = transport.remote.lock().unwrap();
+        remote.roots_on_send.push((1, foreign));
+        let plan = if stale {
+            Plan::Wire(PublishAnswer::StaleBase(Head::new(Some((1, foreign_id)))))
+        } else {
+            Plan::Reply(lost_answer(&record, 1, foreign_id))
+        };
+        remote.plans.push_back(plan);
+    }
+
+    let why = format!("stale={stale}: the unavailable answer read must retain accounting and stop");
+    let deferred =
+        resume_with_deferred_answer(&transport, &mut journal, &mut delay, &record, &why).await;
+    assert_eq!(
+        deferred.phase,
+        Phase::Unresolved(Probe {
+            cycle: deferred.generation - 1,
+            seq: record.candidates[0].seq,
+            reason: ProbeReason::ContentUnavailable,
+        }),
+        "{why}"
+    );
+    let continued = resume(
+        &transport,
+        &mut journal,
+        &record,
+        RecoveryIntent::Continue,
+        &mut delay,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        continued.outcome,
+        PublicationOutcome::Unresolved,
+        "stale={stale}: ordinary continuation must leave explicit recovery owed"
+    );
+    let other = cosigner();
+    let successor = sign_doc(
+        root::decode_root(&linked_root(2, Some(foreign_id), 2)).unwrap(),
+        &other,
+    );
+    let successor_id = GrainId::of(&successor);
+    transport.remote.lock().unwrap().roots.insert(2, successor);
+    let restored =
+        granary_store::crypto::TrustedKeys::new([*key.public_key(), *other.public_key()]).unwrap();
+    for (trust_restored, trust) in [(false, &keys), (true, &restored)] {
+        let result = resume_exact_publication(
+            parts(
+                &transport,
+                &mut journal,
+                &key,
+                trust,
+                &mut entropy,
+                &FixedClock(3),
+                &mut delay,
+            ),
+            &handle(&record),
+            RecoveryIntent::ExplicitRecovery,
+        )
+        .await;
+        let saved = transport.durable.lock().unwrap().clone().unwrap();
+        if trust_restored {
+            assert_eq!(result.unwrap().outcome, PublicationOutcome::Unresolved);
+            // The verified chain releases the retired twin. An answer about
+            // version 1 leaves the active version-2 request ready to retry.
+            assert_eq!(
+                saved.phase,
+                if stale { Phase::Ready } else { Phase::Rebase }
+            );
+            assert_eq!(saved.last_response.is_some(), stale);
+            assert!(!deferred_answer_pending(&saved));
+            if stale {
+                assert_eq!(saved.last_response, deferred.last_response);
+                assert_eq!(saved.candidates, deferred.candidates[..1]);
+            }
+        } else {
+            assert_eq!(saved.phase, deferred.phase, "stale={stale}");
+            assert_eq!(saved.last_response, deferred.last_response);
+            assert_eq!(saved.candidates, deferred.candidates);
+            assert_eq!(
+                saved.unavailable_exemptions,
+                deferred.unavailable_exemptions
+            );
+            assert!(
+                matches!(result, Err(RecoveryError::MissingHeadSigner(missing)) if missing.0 == other.key_id())
+            );
+        }
+        assert!(matches!(
+            transport.remote.lock().unwrap().sends.as_slice(),
+            [sent] if sent.3 == record.candidates[0].root
+        ));
+    }
+    if stale {
+        let head = Head::new(Some((2, successor_id)));
+        let listings_before_retry = {
+            let mut remote = transport.remote.lock().unwrap();
+            remote
+                .plans
+                .push_back(Plan::Wire(PublishAnswer::StaleBase(head)));
+            remote.max_seq_calls
+        };
+        let continued = resume_exact_publication(
+            parts(
+                &transport,
+                &mut journal,
+                &key,
+                &restored,
+                &mut entropy,
+                &FixedClock(3),
+                &mut delay,
+            ),
+            &handle(&record),
+            RecoveryIntent::Continue,
+        )
+        .await
+        .unwrap();
+        assert_eq!(continued.outcome, PublicationOutcome::Unresolved);
+        let saved = transport.durable.lock().unwrap().clone().unwrap();
+        assert_eq!(saved.phase, Phase::Rebase);
+        assert!(saved.candidates.is_empty());
+        let remote = transport.remote.lock().unwrap();
+        assert!(matches!(remote.sends.as_slice(), [first, retry] if retry == first));
+        assert!(remote.listings_at_send[1] > listings_before_retry);
+    }
+}
+
+/// Classifies a deferred loss or stale answer under full trust before another send.
 #[tokio::test]
 async fn deferred_answers_reclassify_before_phase_rewrite_or_dispatch() {
     for stale in [false, true] {
@@ -890,6 +1656,7 @@ async fn deferred_answers_reclassify_before_phase_rewrite_or_dispatch() {
             PublicationOutcome::Unresolved,
             "stale={stale}: ordinary continuation must leave explicit recovery owed"
         );
+        let listings_before_recovery = transport.remote.lock().unwrap().max_seq_calls;
         let classified = resume_exact_publication(
             parts(
                 &transport,
@@ -907,6 +1674,7 @@ async fn deferred_answers_reclassify_before_phase_rewrite_or_dispatch() {
         .unwrap();
         let applied = transport.durable.lock().unwrap().clone().unwrap();
         let remote = transport.remote.lock().unwrap();
+        assert_eq!(remote.max_seq_calls, listings_before_recovery + 1);
         assert_eq!(
             (
                 classified.outcome,
@@ -1245,17 +2013,12 @@ async fn deferred_stale_decision_contradiction_ends_once() {
     .await
     .unwrap();
     let after = transport.durable.lock().unwrap().clone().unwrap();
-    assert!(
-        matches!(
-            after.phase,
-            Phase::Unresolved(Probe {
-                reason: ProbeReason::Transport,
-                ..
-            })
-        ),
-        "the next run must take the ordinary fresh barrier: outcome={:?}, record={after:?}",
-        third.outcome
+    assert_eq!(
+        after.phase,
+        Phase::Ready,
+        "the fresh barrier restores Ready"
     );
+    assert_eq!(third.outcome, PublicationOutcome::Unresolved);
     assert_eq!(
         (
             after.last_response.is_some(),
@@ -1456,8 +2219,11 @@ async fn deferred_stale_integrity_does_not_prove_no_write() {
 #[tokio::test]
 async fn occupied_barrier_defers_when_head_read_is_unavailable() {
     let (transport, mut journal, _, _, _, mut delay) = setup();
-    let record = record();
-    let stored = slot_variant(&record.candidates[0].root, 95);
+    let mut record = record();
+    let (retained, stored) = cosigned_envelopes(&record.candidates[0].root, &cosigner());
+    record.candidates[0] = candidate(1, 1, retained);
+    freeze_first_candidate(&mut record);
+    assert_ne!(record.candidates[0].root, stored);
     *transport.durable.lock().unwrap() = Some(record.clone());
     {
         let mut remote = transport.remote.lock().unwrap();
@@ -1490,12 +2256,25 @@ async fn occupied_barrier_defers_when_head_read_is_unavailable() {
         ),
         "an unavailable head read must preserve the occupied catalogue without dispatch"
     );
-    assert!(matches!(durable.phase, Phase::Unresolved(_)));
+    assert_eq!(durable.phase, record.phase);
 }
 
+/// Builds a retained attempt and numbered history for one checked-answer case.
 fn answer_integrity_case(name: &str) -> (Submission, Vec<(u64, Vec<u8>)>, GrainId) {
     let mut record = record();
-    let stored = slot_variant(&record.candidates[0].root, 97);
+    let (retained, stored) = cosigned_envelopes(&record.candidates[0].root, &cosigner());
+    let alias = match name {
+        "ambiguous" => Some(retained.clone()),
+        "exact-alias" => Some(stored.clone()),
+        "single-signer-alias" => {
+            let single = record.candidates[0].root.clone();
+            assert!(single != retained && single != stored && retained != stored);
+            Some(single)
+        }
+        _ => None,
+    };
+    record.candidates[0] = candidate(1, 1, retained);
+    freeze_first_candidate(&mut record);
     let mut answer_id = GrainId::of(&stored);
     let mut roots = vec![(1, stored.clone())];
     if name == "id-mismatch" {
@@ -1505,12 +2284,7 @@ fn answer_integrity_case(name: &str) -> (Submission, Vec<(u64, Vec<u8>)>, GrainI
             2,
             linked_root(2, Some(GrainId::of(b"different ancestor")), 2),
         ));
-    } else if name == "ambiguous" || name == "exact-alias" {
-        let alias_root = if name == "exact-alias" {
-            stored
-        } else {
-            slot_variant(&record.candidates[0].root, 96)
-        };
+    } else if let Some(alias_root) = alias {
         let mut alias = Candidate {
             number: 2,
             role: Role::History,
@@ -1535,6 +2309,7 @@ async fn live_answer_occupancy_requires_the_exact_verified_chain() {
         "missing",
         "ambiguous",
         "exact-alias",
+        "single-signer-alias",
     ] {
         let (transport, mut journal, _, _, _, mut delay) = setup();
         let (record, mut roots, answer_id) = answer_integrity_case(name);
@@ -1564,7 +2339,7 @@ async fn live_answer_occupancy_requires_the_exact_verified_chain() {
             "id-mismatch" => Some((PublicationOutcome::BackendError, "stored landing mismatch")),
             "off-chain" => Some((PublicationOutcome::BackendError, "probe ancestry mismatch")),
             "missing" => Some((PublicationOutcome::Unresolved, "probe chain root missing")),
-            "ambiguous" => Some((
+            "ambiguous" | "single-signer-alias" => Some((
                 PublicationOutcome::BackendError,
                 "ambiguous probe candidate",
             )),
@@ -1599,14 +2374,9 @@ async fn live_answer_occupancy_requires_the_exact_verified_chain() {
                 "{name}: answer occupancy refusal must preserve the catalogue and stop after one send"
             );
         } else {
-            let expected = if name == "exact-alias" {
-                record.candidates[1].id
-            } else {
-                record.candidates[0].id
-            };
             assert!(
-                matches!(&out.outcome, PublicationOutcome::Landed(done) if done.id == expected && done.receipt.is_none()),
-                "{name}: expected candidate completion, got outcome={:?}, phase={:?}, sends={sends}",
+                matches!(&out.outcome, PublicationOutcome::Landed(done) if done.id == answer_id && done.receipt.is_none()),
+                "{name}: expected stored completion, got outcome={:?}, phase={:?}, sends={sends}",
                 out.outcome,
                 durable.phase
             );
@@ -1614,7 +2384,7 @@ async fn live_answer_occupancy_requires_the_exact_verified_chain() {
         }
         cases += 1;
     }
-    assert_eq!(cases, 6);
+    assert_eq!(cases, 7);
 }
 
 #[tokio::test]
@@ -1632,7 +2402,10 @@ async fn deferred_replay_integrity_errors_end_once() {
         "over-cap-behind-listing",
         "valid",
     ] {
-        let (transport, mut journal, key, keys, mut entropy, mut delay) = setup();
+        let (transport, mut journal, key, _, mut entropy, mut delay) = setup();
+        let keys =
+            granary_store::crypto::TrustedKeys::new([*key.public_key(), *cosigner().public_key()])
+                .unwrap();
         let (record, roots, answer_id) = answer_integrity_case(name);
         *transport.durable.lock().unwrap() = Some(record.clone());
         {
@@ -1722,17 +2495,8 @@ async fn deferred_replay_integrity_errors_end_once() {
             .await
             .unwrap();
             let after = transport.durable.lock().unwrap().clone().unwrap();
-            assert!(
-                matches!(
-                    after.phase,
-                    Phase::Unresolved(Probe {
-                        reason: ProbeReason::Transport,
-                        ..
-                    })
-                ),
-                "{name}: later ordinary probe must not re-enter deferred replay: outcome={:?}, record={after:?}",
-                third.outcome
-            );
+            assert_eq!(after.phase, Phase::Ready, "{name}");
+            assert_eq!(third.outcome, PublicationOutcome::Unresolved, "{name}");
             assert!(
                 after.last_response.is_none(),
                 "{name}: marker replayed twice"
@@ -1994,6 +2758,41 @@ async fn bound_open_activates_history_before_the_next_exact_send() {
 }
 
 #[tokio::test]
+async fn bound_landing_cannot_overrule_verified_foreign_occupancy() {
+    let (t, mut j, _, _, _, mut delay) = setup();
+    let mut r = record();
+    let mut history = candidate(2, 1, root_bytes(2));
+    history.role = Role::History;
+    history.evidence.answer(1, false, true).unwrap();
+    r.candidates.push(history.clone());
+    *t.durable.lock().unwrap() = Some(r.clone());
+    foreign(&t, &r);
+    t.remote
+        .lock()
+        .unwrap()
+        .plans
+        .push_back(Plan::Wire(PublishAnswer::OperationBound(Bound::Landed(
+            Receipt {
+                position: Position {
+                    epoch: Epoch::from_bytes([1; 16]),
+                    entry_seq: 91,
+                },
+                root_seq: history.seq,
+                stored_id: history.id,
+            },
+        ))));
+    let out = resume(&t, &mut j, &r, RecoveryIntent::Continue, &mut delay)
+        .await
+        .unwrap();
+    assert_eq!(out.outcome, PublicationOutcome::BackendError);
+    let saved = t.durable.lock().unwrap().clone().unwrap();
+    assert_eq!(saved.phase, Phase::Ready);
+    assert_eq!(candidate_shape(&saved), candidate_shape(&r));
+    assert!(saved.last_response.is_none());
+    assert_eq!(t.remote.lock().unwrap().sends.len(), 1);
+}
+
+#[tokio::test]
 async fn forward_stale_releases_unanswered_current_twins_atomically() {
     let (t, mut j, _, _, _, mut delay) = setup();
     let mut r = record();
@@ -2028,6 +2827,7 @@ async fn forward_stale_releases_unanswered_current_twins_atomically() {
     assert_eq!(t.remote.lock().unwrap().sends.len(), 1);
 }
 
+/// Only a verified, forward-consistent stale head can release an exact retry.
 #[tokio::test]
 async fn stale_release_requires_a_witness_and_forward_consistent_head() {
     for head_case in 0..5 {
@@ -2043,10 +2843,15 @@ async fn stale_release_requires_a_witness_and_forward_consistent_head() {
         };
         let forward = (head_case == 3).then(|| linked_root(3, Some(id), 3));
         let head = Head::new(match head_case {
+            // The answer lacks a claimed occupant to verify.
             0 => None,
+            // An older head cannot establish loss at the candidate slot.
             1 => Some((1, id)),
+            // The ID contradicts the occupant already verified at version 2.
             2 => Some((2, GrainId::of(b"different occupant"))),
+            // A verified successor extends the observed occupant.
             3 => forward.as_ref().map(|bytes| (3, GrainId::of(bytes))),
+            // This head was never present in the store.
             _ => Some((2, id)),
         });
         {
@@ -2070,11 +2875,12 @@ async fn stale_release_requires_a_witness_and_forward_consistent_head() {
         if head_case < 3 {
             assert_eq!(
                 out.outcome,
-                if head_case == 2 {
-                    PublicationOutcome::BackendError
-                } else {
+                if head_case == 1 {
                     PublicationOutcome::Unresolved
-                }
+                } else {
+                    PublicationOutcome::BackendError
+                },
+                "case={head_case}"
             );
             if head_case == 1 {
                 assert_eq!(
@@ -2089,6 +2895,7 @@ async fn stale_release_requires_a_witness_and_forward_consistent_head() {
                 assert!(durable.last_response.is_some(), "case={head_case}");
             } else {
                 assert_eq!(durable.phase, Phase::Ready, "case={head_case}");
+                assert!(durable.last_response.is_none(), "case={head_case}");
             }
             assert!(t.remote.lock().unwrap().max_seq_calls >= 1);
         }

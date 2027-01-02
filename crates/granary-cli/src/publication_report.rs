@@ -10,7 +10,7 @@ use granary_core::{
     retained_submission::Completion,
     root::{VolumeName, decode_root},
 };
-use std::{io::Write, path::PathBuf, process::ExitCode};
+use std::{borrow::Cow, io::Write, path::PathBuf, process::ExitCode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Outcome {
@@ -131,16 +131,23 @@ impl Identification {
 #[derive(Debug, Clone)]
 pub(crate) struct Advisory {
     pub(crate) result: &'static str,
-    pub(crate) reason: Option<&'static str>,
+    pub(crate) reason: Option<Cow<'static, str>>,
 }
 impl Advisory {
+    /// Builds an advisory with an optional static reason.
     pub(crate) const fn new(result: &'static str, reason: Option<&'static str>) -> Self {
-        Self { result, reason }
+        Self {
+            result,
+            reason: match reason {
+                Some(reason) => Some(Cow::Borrowed(reason)),
+                None => None,
+            },
+        }
     }
     fn json(&self) -> String {
         object(&[
             ("result", quote(self.result)),
-            ("reason", optional(self.reason)),
+            ("reason", optional(self.reason.as_deref())),
         ])
     }
 }
@@ -173,6 +180,7 @@ pub(crate) struct Winner {
     pub(crate) manifest_root: Option<GrainId>,
     pub(crate) root_epoch: Option<u64>,
     pub(crate) evidence: &'static str,
+    pub(crate) signers: Vec<String>,
     pub(crate) receipt: Option<granary_core::authority_answer::Receipt>,
     /// What this version replaced. Absent if the root does not decode.
     pub(crate) replaced: Option<Replaced>,
@@ -192,6 +200,7 @@ impl Winner {
                 "chain"
             },
             receipt: done.receipt,
+            signers: Vec::new(),
         }
     }
     fn json(&self) -> String {
@@ -204,6 +213,10 @@ impl Winner {
             ),
             ("root_epoch", number(self.root_epoch)),
             ("evidence", quote(self.evidence)),
+            (
+                "signers",
+                array(self.signers.iter().map(|signer| quote(signer))),
+            ),
             (
                 "receipt",
                 self.receipt.map_or_else(null, |r| {
@@ -220,6 +233,27 @@ impl Winner {
         ])
     }
 }
+/// Lists the published envelope's signature slots that verify under current trust.
+/// Bytes that fail to decode yield an empty list.
+pub(crate) fn verified_signers(
+    bytes: &[u8],
+    trust: &granary_store::crypto::TrustedKeys,
+) -> Vec<String> {
+    let (Ok(root), Ok(prefix)) = (decode_root(bytes), granary_core::root::signed_prefix(bytes))
+    else {
+        return Vec::new();
+    };
+    root.sigs
+        .iter()
+        .filter(|slot| {
+            trust.public_for(&slot.key_id).is_some_and(|public| {
+                granary_store::crypto::verify(public, prefix, &slot.sig).is_ok()
+            })
+        })
+        .map(|slot| hex(&slot.key_id))
+        .collect()
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct Remedy {
     pub(crate) action: &'static str,
@@ -237,6 +271,10 @@ impl Remedy {
     }
 }
 #[derive(Debug)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "landing evidence and whether to offer resume advice are separate report facts"
+)]
 pub(crate) struct InvocationReport {
     #[cfg(feature = "publish-restart-tests")]
     pub(crate) restart_record: Option<granary_core::retained_submission::Submission>,
@@ -247,6 +285,10 @@ pub(crate) struct InvocationReport {
     pub(crate) previous_completion_id: Option<[u8; 16]>,
     pub(crate) outcome: Outcome,
     pub(crate) uncertain: bool,
+    /// The invocation stopped dispatch because of a retained alternate reply.
+    pub(crate) alternate_candidate: bool,
+    /// Trust must be restored before resuming can resolve the publication.
+    pub(crate) missing_signer: bool,
     /// The abandoned publication is proven not to have landed, and cannot land.
     pub(crate) settled: bool,
     pub(crate) retention: Retention,
@@ -259,6 +301,8 @@ pub(crate) struct InvocationReport {
     /// The next commands for a terminal, or the input to supply when they cannot be shown.
     /// JSON leaves it out.
     pub(crate) next_step: Option<String>,
+    /// Terminal advice when the saved completion itself lacks a trusted signature.
+    pub(crate) saved_signer_step: Option<String>,
     pub(crate) completion: Option<Winner>,
     pub(crate) archive: Option<PathBuf>,
     pub(crate) pin_difference: Option<PinDifference>,
@@ -279,6 +323,8 @@ impl InvocationReport {
             previous_completion_id: None,
             outcome: Outcome::LocalError,
             uncertain: false,
+            alternate_candidate: false,
+            missing_signer: false,
             settled: false,
             retention: Retention::None,
             routing_evidence: None,
@@ -287,6 +333,7 @@ impl InvocationReport {
             source_result: None,
             next_action: None,
             next_step: None,
+            saved_signer_step: None,
             completion: None,
             archive: None,
             pin_difference: None,
@@ -551,7 +598,7 @@ impl InvocationReport {
             if let Some(archive) = &self.archive {
                 let _ = writeln!(err, "archive={}", archive.display());
             }
-            if self.uncertain {
+            if self.uncertain && !self.alternate_candidate && !self.missing_signer {
                 let _ = writeln!(
                     err,
                     "the publication may have landed; {}",
@@ -566,6 +613,11 @@ impl InvocationReport {
                 let _ = writeln!(err, "next action: {}", remedy.action);
             }
         }
+        if let Some(winner) = &self.completion {
+            for signer in &winner.signers {
+                writeln!(out, "publisher key ID {signer}")?;
+            }
+        }
         for (name, advisory, warned) in [
             ("cache", &self.cache, summary_warned_cache),
             ("hint", &self.hint, summary_warned_hint),
@@ -575,11 +627,14 @@ impl InvocationReport {
                     err,
                     "gran publish: {name} {}: {} (advisory)",
                     advisory.result,
-                    advisory.reason.unwrap_or("repair on the next invocation")
+                    advisory
+                        .reason
+                        .as_deref()
+                        .unwrap_or("repair on the next invocation")
                 );
             }
         }
-        if let Some(step) = &self.next_step {
+        if let Some(step) = self.next_step.as_ref().or(self.saved_signer_step.as_ref()) {
             let _ = writeln!(err, "{step}");
         }
         Ok(())

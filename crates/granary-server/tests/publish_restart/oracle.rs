@@ -20,6 +20,23 @@ pub(super) fn open_log_positions(records: &[granary_core::authlog::Record]) -> b
             && matches!(attestation.body(), RecordBody::Attestation { .. }))
 }
 
+/// The gateway requests for redisplaying a receiptless completion at version 1.
+pub(super) fn saved_completion_trace() -> RequestTrace {
+    (
+        (0, 1, 1, 0),
+        vec![
+            (
+                RequestClass::Preparation,
+                "GET /volume/alpha/max-seq".into(),
+            ),
+            (
+                RequestClass::Recovery,
+                format!("GET {}", super::support::ROOT_PATH),
+            ),
+        ],
+    )
+}
+
 /// Counts and exact method/path order share one oracle; no request is discarded.
 pub(super) fn request_trace(responses: &str) -> Result<RequestTrace, String> {
     let mut counts = (0, 0, 0, 0);

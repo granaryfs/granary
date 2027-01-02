@@ -38,10 +38,10 @@ use std::{
     time::Duration,
 };
 
-fn volume() -> VolumeName {
+pub(super) fn volume() -> VolumeName {
     VolumeName::new("v".into()).unwrap()
 }
-fn scope() -> Scope {
+pub(super) fn scope() -> Scope {
     Scope {
         authority_base: b"https://fixture.invalid".to_vec(),
         pins: vec![],
@@ -1811,6 +1811,7 @@ impl RootStore for Remote {
 }
 pub(crate) enum PublishPlan {
     Land,
+    AlternateLanded,
     Accepted,
     Timeout,
     DelayedLand,
@@ -1874,6 +1875,18 @@ impl AuthorityTransport for Remote {
                 PublishAnswer::Accepted {
                     position,
                     candidate_id: request.candidate().id(),
+                },
+            ),
+            PublishPlan::AlternateLanded => (
+                200,
+                None,
+                PublishAnswer::Landed {
+                    receipt: authority_answer::Receipt {
+                        position,
+                        root_seq: request.candidate().seq(),
+                        stored_id: GrainId::of(b"alternate fixture envelope"),
+                    },
+                    head: None,
                 },
             ),
             PublishPlan::StaleRoot(bytes) => {

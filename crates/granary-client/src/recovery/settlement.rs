@@ -15,6 +15,7 @@ use granary_core::{
     hash::GrainId, overlay_ownership::ReportRefusal, retained_submission::Submission,
 };
 use granary_store::crypto::TrustedKeys;
+use std::collections::BTreeMap;
 
 /// Settle an open boundary on its journal base under this instance's grant.
 /// Returns whether conflicting paths were reported.
@@ -104,6 +105,7 @@ pub(crate) async fn settle_recovery_boundary_with_conflicts<
     {
         return Err(CoordinationError::Refused("SyncCommitIdentity").into());
     }
+    let alternate = super::coordinator::saved_alternate_candidate(&record);
     let admission = if !archived && !record.is_complete() {
         super::coordinator::saved_admission_refusal(&record)
             .map(|(refusal, candidate)| (crate::PublishResponse::Refused(refusal), candidate.seq))
@@ -122,8 +124,9 @@ pub(crate) async fn settle_recovery_boundary_with_conflicts<
         *answer == crate::PublishResponse::Refused(crate::PublishRefusal::MissingReference)
     });
     // A pending repair has no reserved replacement to resend.
-    let acknowledged =
-        acknowledge_resend == Some(*publication_id) && !super::reference_repair_pending(&record);
+    let acknowledged = acknowledge_resend == Some(*publication_id)
+        && alternate.is_none()
+        && !super::reference_repair_pending(&record);
     // The shared finishing engine reconstructs only this matched live boundary.
     // An explicit acknowledgement retains every existing selector and refusal below.
     if !archived
@@ -145,9 +148,18 @@ pub(crate) async fn settle_recovery_boundary_with_conflicts<
         if !acknowledged {
             return Err(missing_error());
         }
-        return resend(store, remote, keys, record, *index, progress.attempts, seq)
-            .await
-            .map(|()| false);
+        return resend(
+            store,
+            remote,
+            keys,
+            record,
+            *index,
+            progress.attempts,
+            seq,
+            None,
+        )
+        .await
+        .map(|()| false);
     }
     let deferred = deferred_probe(&record);
     if archived
@@ -163,7 +175,14 @@ pub(crate) async fn settle_recovery_boundary_with_conflicts<
     let mut never_landed = false;
     let proof = loop {
         let mut deferred_unresolved = None;
-        let proof = if let Some(proof) = NoWriteProof::from_submission(&record, progress.attempts) {
+        let proof = if deferred_probe(&record).is_some()
+            && super::probe::possibly_written_candidates(&record)
+                .next()
+                .is_none()
+        {
+            // Only replay can classify the saved answer before it becomes proof.
+            None
+        } else if let Some(proof) = NoWriteProof::from_submission(&record, progress.attempts) {
             Some(RejectionProof::NoWrite(proof))
         } else {
             let outcome = probe_submission(remote, &record, progress.attempts, keys).await?;
@@ -176,14 +195,29 @@ pub(crate) async fn settle_recovery_boundary_with_conflicts<
                         if !acknowledged {
                             return Err(missing_error());
                         }
-                        return resend(store, remote, keys, record, *index, progress.attempts, seq)
-                            .await
-                            .map(|()| false);
+                        return resend(
+                            store,
+                            remote,
+                            keys,
+                            record,
+                            *index,
+                            progress.attempts,
+                            seq,
+                            Some(&proof.occupants),
+                        )
+                        .await
+                        .map(|()| false);
                     }
                     never_landed = true;
                     Some(RejectionProof::NeverLanded(proof))
                 }
-                ProbeOutcome::Unresolved { seq } => {
+                ProbeOutcome::Unresolved { seq, occupants } => {
+                    if !archived && let Some(answer) = alternate {
+                        return Err(RecoveryError::Authority(
+                            crate::AuthorityError::AlternateCandidate(Box::new(answer)),
+                        )
+                        .into());
+                    }
                     if !archived && deferred_probe(&record).is_some() {
                         deferred_unresolved = Some(seq);
                         None
@@ -198,6 +232,7 @@ pub(crate) async fn settle_recovery_boundary_with_conflicts<
                                 *index,
                                 progress.attempts,
                                 missing.map_or(seq, |(_, active_seq)| active_seq),
+                                Some(&occupants),
                             )
                             .await
                             .map(|()| false);
@@ -211,7 +246,7 @@ pub(crate) async fn settle_recovery_boundary_with_conflicts<
                 ProbeOutcome::Landed {
                     candidate,
                     stored_id,
-                    ..
+                    stored_root,
                 } => {
                     if let Some(settled) = archive {
                         return Err(archived_landed(candidate.seq, settled));
@@ -223,8 +258,8 @@ pub(crate) async fn settle_recovery_boundary_with_conflicts<
                     record.phase = granary_core::retained_submission::Phase::Complete(
                         granary_core::retained_submission::Completion {
                             seq: candidate.seq,
-                            id: candidate.id,
-                            root: candidate.root,
+                            id: stored_id,
+                            root: stored_root,
                             receipt: None,
                         },
                     );
@@ -394,6 +429,10 @@ fn unresolved(seq: u64, archived: bool) -> RecoveryCommandError {
 
 /// One acknowledged exact attempt. Its reservation is durable before dispatch;
 /// even a lost answer leaves the fence and all candidates for the next probe.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the reservation and the preceding read-only walk supply separate evidence"
+)]
 async fn resend<P: OverlayIo + Send + Sync, T: AuthorityTransport + Sync>(
     store: &mut WritableStore<P>,
     remote: &T,
@@ -402,6 +441,7 @@ async fn resend<P: OverlayIo + Send + Sync, T: AuthorityTransport + Sync>(
     boundary: u64,
     attempts: u64,
     seq: u64,
+    occupants: Option<&BTreeMap<u64, GrainId>>,
 ) -> Result<(), RecoveryCommandError> {
     let missing = super::coordinator::saved_admission_refusal(&record)
         .filter(|(refusal, _)| *refusal == crate::PublishRefusal::MissingReference);
@@ -425,6 +465,7 @@ async fn resend<P: OverlayIo + Send + Sync, T: AuthorityTransport + Sync>(
         &mut record,
         &candidate,
         None,
+        occupants,
         keys,
         |_| {},
         || recover(RecoverEvent::Resent(seq)),
@@ -432,7 +473,7 @@ async fn resend<P: OverlayIo + Send + Sync, T: AuthorityTransport + Sync>(
     .await?;
     let refusal = match answer {
         Ok(_) if record.is_complete() => "WritableRecoveryRequired",
-        Ok(answer @ crate::PublishResponse::Refused(_)) => {
+        Ok((answer @ crate::PublishResponse::Refused(_), _)) => {
             let uncertain = super::probe::possibly_written_candidates(&record)
                 .next()
                 .is_some();
@@ -448,7 +489,7 @@ async fn resend<P: OverlayIo + Send + Sync, T: AuthorityTransport + Sync>(
             })
             .into());
         }
-        Ok(answer) if answer.request_wrote_nothing() => "RecoveryResendNoWrite",
+        Ok((answer, _)) if answer.request_wrote_nothing() => "RecoveryResendNoWrite",
         Ok(_) | Err(super::coordinator::SendFailure::Deferred(_, _)) => "RecoveryResendPending",
         Err(super::coordinator::SendFailure::Authority(_)) => "RecoveryResendUnanswered",
         Err(super::coordinator::SendFailure::Invalid(_)) => "RecoveryResendInvalidAnswer",

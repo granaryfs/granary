@@ -975,6 +975,13 @@ pub(super) fn live_barrier(
     ));
     expected
 }
+/// The head listing and numbered-root read when version 1 is the fixture head.
+pub(super) fn saved_completion_reads(root: &[u8]) -> Vec<Exchange> {
+    let mut reads = live_barrier([], Some(1));
+    reads.push(probe(Some(root.to_vec())));
+    reads
+}
+
 /// The requests of a recovery on an empty volume whose record takes no other
 /// candidate: the barrier, then the newest version for the parent check.
 pub(super) fn full_record_reads() -> Vec<Exchange> {

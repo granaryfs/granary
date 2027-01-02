@@ -244,7 +244,11 @@ mod root_check;
 pub(crate) use root_check::draft;
 #[cfg(all(test, feature = "codec"))]
 pub(crate) use root_check::signed_root;
-pub use root_check::{HeadError, TrustedKeys, TrustedKeysError, check_head, check_signatures};
+pub use root_check::{
+    HeadError, MissingRootSigner, RootComparison, TrustedKeys, TrustedKeysError, check_head,
+    check_signatures, compare_signed_roots, missing_root_signer, root_decision_id,
+    verify_root_signers,
+};
 
 #[cfg(test)]
 mod tests;

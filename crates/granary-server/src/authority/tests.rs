@@ -781,14 +781,19 @@ pub(super) fn signed_root(
         sheaf_head: GrainId::of(b"sheaf"),
         sigs: Vec::new(),
     };
-    let prefix = root::signing_prefix_of(&doc).unwrap();
+    add_root_signatures(&mut doc, signers);
+    root::encode_root(&doc).unwrap()
+}
+
+/// Adds the named publishers' signatures to a fixture's signed prefix.
+fn add_root_signatures(doc: &mut RootDoc, signers: &[&SigningKey]) {
+    let prefix = root::signing_prefix_of(doc).unwrap();
     for signer in signers {
         doc.sigs.push(RootSig {
             key_id: signer.key_id(),
             sig: signer.sign(&prefix),
         });
     }
-    root::encode_root(&doc).unwrap()
 }
 
 /// A root signed by the volume's publisher.
@@ -1305,7 +1310,7 @@ fn recovery_truncates_resyncs_and_completes_before_serving() {
     assert_eq!(
         states,
         [
-            Some(VolumeState::replay(env_a, &records_a).unwrap()),
+            Some(VolumeState::replay(env_a, &records_a, &configs(&[a()])[0].keys).unwrap()),
             Some(VolumeState::new(env_b)),
             None,
         ]
@@ -1467,7 +1472,8 @@ fn live_commits_and_replay_give_the_same_state() {
                 panic!("the log has an envelope");
             };
             assert_eq!(records, script[..=n], "record {n} is committed");
-            let replayed = VolumeState::replay(envelope, &records).unwrap();
+            let replayed =
+                VolumeState::replay(envelope, &records, &configs(&[a()])[0].keys).unwrap();
             assert_eq!(worker.state(), Some(&replayed), "after record {n}");
         }
         script.len()

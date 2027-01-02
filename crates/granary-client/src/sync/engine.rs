@@ -123,6 +123,9 @@ pub(crate) fn failure_class(error: &CoordinationError) -> crate::observe::Failur
                 Class::Corrupt
             }
             crate::RecoveryError::Authority(crate::AuthorityError::Backend(_)) => Class::Corrupt,
+            crate::RecoveryError::Authority(crate::AuthorityError::AlternateCandidate(_))
+            | crate::RecoveryError::ParentChanged(_)
+            | crate::RecoveryError::LandingConflict(_) => Class::Conflict,
             crate::RecoveryError::Authority(_)
             | crate::RecoveryError::Remote(_)
             | crate::RecoveryError::Entropy(_) => Class::Unavailable,
@@ -139,8 +142,10 @@ pub(crate) fn failure_class(error: &CoordinationError) -> crate::observe::Failur
                 }
                 _ => Class::Corrupt,
             },
-            crate::RecoveryError::Bootstrap(_) | crate::RecoveryError::Refused(_) => Class::Refused,
-            crate::RecoveryError::ParentChanged(_) => Class::Conflict,
+            crate::RecoveryError::Bootstrap(_)
+            | crate::RecoveryError::MissingHeadSigner(_)
+            | crate::RecoveryError::UntrustedHead(..)
+            | crate::RecoveryError::Refused(_) => Class::Refused,
             crate::RecoveryError::Invalid(_) => Class::Internal,
         },
     }
@@ -764,6 +769,8 @@ pub struct SyncEngine<P: OverlayIo, R, S, C, M, E = TokioSyncRuntime> {
     monotonic: Arc<M>,
     runtime: Arc<E>,
     key: SigningKey,
+    #[cfg(test)]
+    pub(crate) commit_cosigner: Mutex<Option<SigningKey>>,
     trusted: TrustedKeys,
     base: Mutex<VerifiedBase>,
     metrics: ClientMetrics,
@@ -1464,6 +1471,8 @@ where
                 monotonic,
                 runtime,
                 key,
+                #[cfg(test)]
+                commit_cosigner: Mutex::new(None),
                 trusted,
                 base: Mutex::new(base),
                 metrics,

@@ -358,9 +358,8 @@ impl super::State {
 /// Attempt-local admission failures such as a 429 cannot settle a previously
 /// accepted or unknown submission. The coordinator alone removes a lost tuple.
 pub(crate) fn terminal_non_landing(record: &Submission) -> bool {
-    !crate::recovery::deferred_answer_pending(record)
-        && !record.is_complete()
-        && record.candidates.iter().all(|c| c.evidence.never_decided())
+    !record.is_complete()
+        && !crate::recovery::publication_uncertain(record)
         && (record.candidates.is_empty()
             || record.last_response.as_ref().is_some_and(|answer| {
                 match (answer.status, answer.token.as_slice()) {
@@ -1386,10 +1385,11 @@ where
             .await?
             .map_err(|error| match error {
                 crate::RecoveryError::Remote(error) => readback_refusal(&error),
-                crate::RecoveryError::RemoteIntegrity("probe chain root missing") => {
+                crate::RecoveryError::RemoteIntegrity(crate::recovery::MISSING_PROBE_ROOT) => {
                     refused("ViewRootUnpublished")
                 }
-                crate::RecoveryError::RemoteIntegrity("stored landing mismatch") => {
+                crate::RecoveryError::LandingConflict(_)
+                | crate::RecoveryError::RemoteIntegrity("stored landing mismatch") => {
                     refused("SyncCommitLandingBinding")
                 }
                 error => CoordinationError::Recovery(error),
@@ -1409,7 +1409,12 @@ where
                 ),
             )
             .await??;
-            if !crate::recovery::same_landing(&done.root, published.bytes()) {
+            if !crate::recovery::completion_matches_landing(
+                &record,
+                published.seq(),
+                published.id(),
+            ) || !granary_core::root::same_signed_prefix(&done.root, published.bytes())
+            {
                 return Err(refused("SyncCommitLandingBinding"));
             }
             published.id()

@@ -22,13 +22,16 @@ pub struct NeverLandedProof {
     attempts: u64,
     scope: Scope,
     candidates: Vec<(u64, GrainId)>,
+    pub(super) occupants: BTreeMap<u64, GrainId>,
 }
 impl NeverLandedProof {
     pub(crate) fn matches(&self, publication: [u8; 16], candidate: GrainId, attempts: u64) -> bool {
         (self.publication, self.candidate, self.attempts) == (publication, candidate, attempts)
     }
+    /// Checks the proof against the current catalogue and classification state.
     pub(crate) fn matches_submission(&self, record: &Submission) -> bool {
         !record.is_complete()
+            && !super::deferred_answer_pending(record)
             && self.scope == record.scope
             && self.matches(
                 record.publication_id,
@@ -49,6 +52,8 @@ pub enum ProbeOutcome {
     NeverLanded(NeverLandedProof),
     Unresolved {
         seq: u64,
+        /// Occupants authenticated by a completed walk.
+        occupants: BTreeMap<u64, GrainId>,
     },
 }
 
@@ -100,20 +105,27 @@ pub async fn probe_submission<T: AuthorityTransport>(
 }
 
 /// Recover a terminal candidate's stored envelope without changing Completion.
-/// A journalled landing pins the exact stored id; it is never reselected.
+/// A receipt or journalled landing pins the exact stored ID. A receiptless
+/// completion pins the stored ID when it records an ID distinct from its candidate's.
 /// No envelope is returned while the listing is behind the completed seq.
-pub(crate) async fn refetch_landing<T: RootStore>(
+///
+/// # Errors
+/// The journal is invalid, a read fails or the current chain cannot prove the landing.
+///
+/// # Cancellation safety
+/// Dropping abandons only reads.
+pub async fn refetch_landing<T: RootStore>(
     remote: &T,
     record: &Submission,
     expected: Option<(u64, GrainId)>,
     keys: &TrustedKeys,
 ) -> Result<Option<(Vec<u8>, GrainId)>, RecoveryError> {
-    if !record.is_complete() {
+    let retained_submission::Phase::Complete(done) = &record.phase else {
         return Err(RecoveryError::Invalid(
             "landing requires complete submission",
         ));
-    }
-    match probe_candidates(remote, record, 0, keys, ProbeMode::Recovery, |seq| {
+    };
+    match probe_candidates(remote, record, 0, keys, ProbeMode::Refetch, |seq| {
         remote.get_root(record.volume.as_str(), seq)
     })
     .await?
@@ -122,17 +134,47 @@ pub(crate) async fn refetch_landing<T: RootStore>(
             candidate,
             stored_root,
             stored_id,
-        } if expected.is_none_or(|expected| expected == (candidate.seq, stored_id)) => {
+        } => {
+            if expected.is_some_and(|expected| expected != (candidate.seq, stored_id)) {
+                return Err(RecoveryError::RemoteIntegrity("stored landing mismatch"));
+            }
             Ok(Some((stored_root, stored_id)))
         }
+        ProbeOutcome::NeverLanded(_) => Err(RecoveryError::LandingConflict(done.seq)),
         ProbeOutcome::Unresolved { .. } => Ok(None),
-        _ => Err(RecoveryError::RemoteIntegrity("stored landing mismatch")),
     }
 }
 
+/// Verifies a numbered head envelope at the retained completion's sequence.
+///
+/// # Errors
+/// Invalid retained state or an untrusted or conflicting envelope.
+pub fn verify_landing_at_head(
+    record: &Submission,
+    head: &[u8],
+    keys: &TrustedKeys,
+) -> Result<(), RecoveryError> {
+    retained_submission::validate(record)?;
+    let retained_submission::Phase::Complete(done) = &record.phase else {
+        return Err(RecoveryError::Invalid(
+            "landing requires complete submission",
+        ));
+    };
+    crypto::check_head(head, record.volume.as_str(), done.seq, keys)
+        .map_err(|_| RecoveryError::RemoteIntegrity("untrusted probe head"))?;
+    if !super::completion_matches_landing(record, done.seq, GrainId::of(head))
+        || !root::same_signed_prefix(&done.root, head)
+    {
+        return Err(RecoveryError::LandingConflict(done.seq));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
-enum ProbeMode {
+pub(super) enum ProbeMode {
+    Live,
     Recovery,
+    Refetch,
     Archive { witness_seq: Option<u64> },
 }
 
@@ -159,6 +201,7 @@ pub(crate) async fn probe_archive(
     .await
 }
 
+/// Probes the selected candidates and retains occupancy from a completed walk.
 async fn probe_candidates<T: RootStore, F, Fut>(
     remote: &T,
     record: &Submission,
@@ -178,7 +221,7 @@ where
     let candidate_floor = candidate_floor(record, false)?;
     let witness_seq = match mode {
         ProbeMode::Archive { witness_seq } => witness_seq,
-        ProbeMode::Recovery => None,
+        _ => None,
     };
     let first = witness_seq.map_or(candidate_floor, |seq| seq.min(candidate_floor));
     let unresolved = deferred.map_or(first, |probe| probe.seq);
@@ -196,41 +239,35 @@ where
                     return Err(RecoveryError::RemoteIntegrity(diagnostic));
                 }
                 Ok(Some(_)) => return Err(RecoveryError::RemoteIntegrity("untrusted probe head")),
-                Err(_) => return Ok(ProbeOutcome::Unresolved { seq: unresolved }),
+                Err(_) => return Ok(unresolved_probe(unresolved, BTreeMap::new())),
             }
         }
     }
     let head = match remote.max_seq(record.volume.as_str()).await {
         Ok(head) => head,
-        Err(_) if deferred.is_some() => return Ok(ProbeOutcome::Unresolved { seq: unresolved }),
+        Err(_) if deferred.is_some() => {
+            return Ok(unresolved_probe(unresolved, BTreeMap::new()));
+        }
         Err(error) => return Err(error.into()),
     };
-    let head = known.last_key_value().map_or(head, |(seq, _)| {
-        Some(head.map_or(*seq, |head| head.max(*seq)))
-    });
-    let Some(head) = head else {
-        return Ok(ProbeOutcome::Unresolved { seq: unresolved });
+    let head = head.max(known.last_key_value().map(|(seq, _)| *seq));
+    let Some(head) =
+        head.filter(|head| *head >= first && witness_seq.is_none_or(|seq| seq <= *head))
+    else {
+        return Ok(unresolved_probe(unresolved, BTreeMap::new()));
     };
-    if head < first || witness_seq.is_some_and(|seq| seq > head) {
-        return Ok(ProbeOutcome::Unresolved { seq: unresolved });
-    }
-    let verified = match walk_chain(record, false, head, first, &known, keys, read).await? {
+    let verified = match walk_chain(record, mode, head, first, &known, keys, read).await? {
         Ok(verified) => verified,
-        Err(ChainReadError::Missing)
-            if deferred.is_some() || matches!(mode, ProbeMode::Archive { .. }) =>
-        {
-            return Ok(ProbeOutcome::Unresolved { seq: unresolved });
-        }
-        Err(ChainReadError::Read(error))
-            if deferred.is_some() || matches!(mode, ProbeMode::Archive { .. }) =>
-        {
-            if let Some(diagnostic) = classify_deferred_read(&error) {
+        Err(error) if deferred.is_some() || matches!(mode, ProbeMode::Archive { .. }) => {
+            if let ChainReadError::Read(error) = error
+                && let Some(diagnostic) = classify_deferred_read(&error)
+            {
                 return Err(RecoveryError::RemoteIntegrity(diagnostic));
             }
-            return Ok(ProbeOutcome::Unresolved { seq: unresolved });
+            return Ok(unresolved_probe(unresolved, BTreeMap::new()));
         }
         Err(ChainReadError::Missing) => {
-            return Err(RecoveryError::RemoteIntegrity("probe chain root missing"));
+            return Err(RecoveryError::RemoteIntegrity(super::MISSING_PROBE_ROOT));
         }
         Err(ChainReadError::Read(error)) => return Err(error.into()),
     };
@@ -252,7 +289,10 @@ where
         .filter(|seq| *seq > head)
         .min()
     {
-        return Ok(ProbeOutcome::Unresolved { seq });
+        return Ok(unresolved_probe(
+            seq,
+            verified.occupants.into_iter().collect(),
+        ));
     }
     Ok(ProbeOutcome::NeverLanded(NeverLandedProof {
         publication: record.publication_id,
@@ -260,16 +300,20 @@ where
         attempts,
         scope: record.scope.clone(),
         candidates,
+        occupants: verified.occupants.into_iter().collect(),
     }))
+}
+
+/// Reports an unresolved slot with any occupancy proved by the walk.
+fn unresolved_probe(seq: u64, occupants: BTreeMap<u64, GrainId>) -> ProbeOutcome {
+    ProbeOutcome::Unresolved { seq, occupants }
 }
 
 fn selected_candidates(record: &Submission, live: bool) -> Vec<&retained_submission::Candidate> {
     match &record.phase {
-        retained_submission::Phase::Complete(done) => record
-            .candidates
-            .iter()
-            .filter(|c| (c.seq, c.id) == (done.seq, done.id))
-            .collect(),
+        retained_submission::Phase::Complete(_) => {
+            record.completion_candidate().into_iter().collect()
+        }
         _ if live => record.candidates.iter().collect(),
         _ => possibly_written_candidates(record).collect(),
     }
@@ -294,9 +338,10 @@ pub(super) fn candidate_floor(record: &Submission, live: bool) -> Result<u64, Re
         ))
 }
 
+/// Reads and verifies the numbered chain and compares its candidates with the retained record.
 pub(super) async fn walk_chain<F, Fut, E>(
     record: &Submission,
-    live: bool,
+    mode: ProbeMode,
     head: u64,
     first: u64,
     known: &BTreeMap<u64, Vec<u8>>,
@@ -307,7 +352,7 @@ where
     F: FnMut(u64) -> Fut,
     Fut: std::future::Future<Output = Result<Option<Vec<u8>>, E>>,
 {
-    let selected = selected_candidates(record, live);
+    let selected = selected_candidates(record, matches!(mode, ProbeMode::Live));
     let mut parent = None;
     let mut landing = None;
     let mut occupants = Vec::new();
@@ -327,16 +372,37 @@ where
             return Err(RecoveryError::RemoteIntegrity("untrusted probe head"));
         }
         let doc = if seq == head {
-            crypto::check_head(bytes, record.volume.as_str(), seq, keys)
-                .map_err(|_| RecoveryError::RemoteIntegrity("untrusted probe head"))?
+            match crypto::check_head(bytes, record.volume.as_str(), seq, keys) {
+                Ok(doc) => doc,
+                Err(crypto::HeadError::NoTrustedSlot) => {
+                    let doc = root::decode_root(bytes)
+                        .map_err(|_| RecoveryError::RemoteIntegrity("untrusted probe head"))?;
+                    let missing = crypto::missing_root_signer(&doc, keys)
+                        .ok_or(RecoveryError::RemoteIntegrity("untrusted probe head"))?;
+                    return Err(if record.is_complete() {
+                        RecoveryError::UntrustedHead(seq, GrainId::of(bytes), missing)
+                    } else {
+                        RecoveryError::MissingHeadSigner(missing)
+                    });
+                }
+                Err(_) => return Err(RecoveryError::RemoteIntegrity("untrusted probe head")),
+            }
         } else {
             root::check_link(parent, bytes, record.volume.as_str(), seq)
                 .map_err(|_| RecoveryError::RemoteIntegrity("probe ancestry mismatch"))?
         };
         let stored_id = GrainId::of(bytes);
+        if matches!(mode, ProbeMode::Refetch)
+            && let retained_submission::Phase::Complete(done) = &record.phase
+            && seq == done.seq
+            && !super::completion_matches_landing(record, seq, stored_id)
+        {
+            return Err(RecoveryError::LandingConflict(seq));
+        }
         if landing.is_none()
             && let Some(candidate) =
-                matching_candidate(selected.iter().copied(), seq, stored_id, bytes)?
+                retained_submission::matching_candidate(selected.iter().copied(), seq, bytes)
+                    .map_err(|_| RecoveryError::RemoteIntegrity("ambiguous probe candidate"))?
         {
             landing = Some(VerifiedLanding {
                 candidate: candidate.clone(),
@@ -366,41 +432,14 @@ pub(super) async fn read_landing_candidate<'a, T: RootStore>(
 > {
     let root =
         crate::sync::PublishedRoot::read(remote, &record.volume, seq, Some(id), keys).await?;
-    let matched = matching_candidate(
+    let matched = retained_submission::matching_candidate(
         possibly_written_candidates(record),
         seq,
-        root.id(),
         root.bytes(),
-    )?
+    )
+    .map_err(|_| RecoveryError::RemoteIntegrity("ambiguous probe candidate"))?
     .ok_or_else(|| crate::sync::refused("SyncCommitLandingBinding"))?;
     Ok((root, matched))
-}
-
-pub(super) fn matching_candidate<'a>(
-    candidates: impl Iterator<Item = &'a retained_submission::Candidate>,
-    seq: u64,
-    stored_id: GrainId,
-    stored_root: &[u8],
-) -> Result<Option<&'a retained_submission::Candidate>, RecoveryError> {
-    let matching: Vec<_> = candidates
-        .filter(|candidate| candidate.seq == seq && same_landing(&candidate.root, stored_root))
-        .collect();
-    let exact = matching
-        .iter()
-        .copied()
-        .find(|candidate| candidate.id == stored_id);
-    if exact.is_none() && matching.len() > 1 {
-        return Err(RecoveryError::RemoteIntegrity("ambiguous probe candidate"));
-    }
-    Ok(exact.or_else(|| matching.first().copied()))
-}
-
-/// Complete envelopes bind the same landing only through their signed prefix.
-pub(crate) fn same_landing(candidate: &[u8], stored: &[u8]) -> bool {
-    root::signed_prefix(candidate)
-        .ok()
-        .zip(root::signed_prefix(stored).ok())
-        .is_some_and(|(candidate, stored)| candidate == stored)
 }
 
 fn possibly_written(record: &Submission) -> Vec<(u64, GrainId)> {
@@ -411,7 +450,7 @@ fn possibly_written(record: &Submission) -> Vec<(u64, GrainId)> {
 
 pub(super) fn possibly_written_candidates(
     record: &Submission,
-) -> impl Iterator<Item = &retained_submission::Candidate> {
+) -> impl Iterator<Item = &retained_submission::Candidate> + Clone {
     record
         .candidates
         .iter()

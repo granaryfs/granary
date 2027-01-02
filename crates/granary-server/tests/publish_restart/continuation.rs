@@ -405,7 +405,9 @@ async fn source_changes_after_acceptance() {
         "{stderr}"
     );
     assert_eq!(fx.peer.lock().unwrap().landings, 1);
-    assert!(fx.record().unwrap().is_complete());
+    let saved = fx.record().unwrap();
+    assert!(matches!(&saved.phase, Phase::Complete(done) if done.receipt.is_none()));
+    fx.reset_transcript();
 
     let repeated = run(
         fx.command(false)
@@ -419,6 +421,11 @@ async fn source_changes_after_acceptance() {
         "{repeated}"
     );
     assert_eq!(fx.peer.lock().unwrap().landings, 1);
+    assert_eq!(
+        fx.transcript(),
+        super::support::saved_completion_reads(&before.candidates[0].root)
+    );
+    assert_eq!(fx.record().unwrap(), saved);
     assert_source_change_lands(&fx, &before).await;
     observe(
         "continuation::source_changes_after_acceptance",
@@ -441,8 +448,15 @@ async fn source_changes_after_completion() {
             assert_eq!(fx.peer.lock().unwrap().landings, 1);
             assert_source_change_lands(&fx, &before).await;
         } else {
+            fx.reset_transcript();
             let unchanged = run(&mut fx.command(false), 0).await;
             assert_landed_report(&unchanged, &before);
+            // Supplying a folder checks the current head before comparing its tree.
+            assert_eq!(
+                fx.transcript(),
+                super::support::saved_completion_reads(&before.candidates[0].root)
+            );
+            assert_eq!(fx.record().unwrap(), before);
             assert!(
                 unchanged.contains("\"source_result\":\"unchanged\""),
                 "{unchanged}"
@@ -1389,6 +1403,7 @@ async fn c8_historical_winner_complete_repair_and_output() {
                 );
             }
             fx.reset_transcript();
+            let prior = fx.record().unwrap();
             let json = run(&mut cached(&fx), 0).await;
             assert_landed_report(&json, &before);
             let expected = if name == "complete-save" && side == "before" {
@@ -1399,14 +1414,12 @@ async fn c8_historical_winner_complete_repair_and_output() {
                 expected.push(hint());
                 expected
             } else {
+                assert_eq!(fx.record().unwrap(), prior);
                 Vec::new()
             };
-            assert_eq!(
-                fx.transcript(),
-                expected,
-                "Complete must skip catalogue recovery"
-            );
+            assert_eq!(fx.transcript(), expected);
             assert_winner(&fx, &before, true);
+            let saved = fx.record().unwrap();
             fx.reset_transcript();
             let mut human = fx.shipping_command(true, false);
             human.arg("--cache-dir").arg(fx.scratch.0.join("cache"));
@@ -1420,7 +1433,13 @@ async fn c8_historical_winner_complete_repair_and_output() {
                 !text.contains(&before.candidates[1].id.to_string()),
                 "{text}"
             );
-            assert!(fx.transcript().is_empty());
+            let expected = if name == "complete-save" && side == "before" {
+                super::support::saved_completion_reads(&before.candidates[0].root)
+            } else {
+                Vec::new()
+            };
+            assert_eq!(fx.transcript(), expected);
+            assert_eq!(fx.record().unwrap(), saved);
             observed.push(format!("{name}:{side}"));
         }
     }
@@ -1452,10 +1471,12 @@ async fn check_historical_winner_after_output_failure() {
     assert_exit(&output, 1);
     assert!(String::from_utf8_lossy(&output.stderr).contains("output failed"));
     assert_winner(&fx, &before, true);
+    let saved = fx.record().unwrap();
     fx.reset_transcript();
     let json = run(&mut cached(&fx), 0).await;
     assert_landed_report(&json, &before);
     assert!(fx.transcript().is_empty());
+    assert_eq!(fx.record().unwrap(), saved);
 }
 
 /// Checks authority output and saved redisplay through the shipping binary.
@@ -1494,10 +1515,12 @@ async fn shipping_authority_routing_and_output_smoke() {
         "{text}"
     );
     assert!(fx.transcript().is_empty());
+    assert_eq!(fx.record().unwrap(), record);
     fx.reset_transcript();
     let json = run(&mut fx.shipping_command(true, true), 0).await;
     assert_landed_report(&json, &record);
     assert!(fx.transcript().is_empty());
+    assert_eq!(fx.record().unwrap(), record);
     observe(
         "continuation::shipping_authority_routing_and_output_smoke",
         &[],
@@ -1831,6 +1854,9 @@ async fn check_physical_save_restart(
         }
         "complete-save" => {
             let json = run(&mut cached(fx), 0).await;
+            if new {
+                assert_eq!(&fx.record().unwrap(), saved);
+            }
             assert_landed_report(&json, old);
             assert_eq!(
                 fx.transcript(),

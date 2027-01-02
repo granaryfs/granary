@@ -105,22 +105,39 @@ pub(crate) fn answer_tuple(answer: PublishAnswer) -> (u16, Option<&'static str>)
     }
 }
 
-/// Validate decoded fields against the same immutable request sent on the wire.
+/// How a decoded answer disagrees with its immutable request.
+#[derive(Debug)]
+pub(crate) enum AnswerDisagreement {
+    AlternateCandidate(&'static str),
+    Other(&'static str),
+}
+
+impl AnswerDisagreement {
+    /// Returns the diagnostic for an answer that cannot be applied to this request.
+    pub(crate) const fn reason(self) -> &'static str {
+        match self {
+            Self::AlternateCandidate(reason) | Self::Other(reason) => reason,
+        }
+    }
+}
+
+/// Checks decoded fields against the same immutable request sent on the wire.
 pub(crate) fn check_answer(
     request: &PublishRequest,
     answer: PublishAnswer,
-) -> Result<PublishResponse, &'static str> {
+) -> Result<PublishResponse, AnswerDisagreement> {
+    use AnswerDisagreement::{AlternateCandidate, Other};
     let epoch = |position: Position| {
         if position.epoch == request.epoch {
             Ok(())
         } else {
-            Err("position epoch mismatch")
+            Err(Other("position epoch mismatch"))
         }
     };
     let decision = |position: Position, candidate_id| {
         epoch(position)?;
         if candidate_id != request.candidate.id {
-            return Err("candidate id mismatch");
+            return Err(AlternateCandidate("candidate id mismatch"));
         }
         Ok(CheckedDecision {
             position,
@@ -130,11 +147,11 @@ pub(crate) fn check_answer(
     Ok(match answer {
         PublishAnswer::Landed { receipt, head } => {
             epoch(receipt.position)?;
-            if receipt.stored_id != request.candidate.id {
-                return Err("stored id mismatch");
-            }
             if receipt.root_seq != request.candidate.seq {
-                return Err("landed root sequence mismatch");
+                return Err(Other("landed root sequence mismatch"));
+            }
+            if receipt.stored_id != request.candidate.id {
+                return Err(AlternateCandidate("stored id mismatch"));
             }
             PublishResponse::Landed(CheckedLanded { receipt, head })
         }
@@ -159,7 +176,7 @@ pub(crate) fn check_answer(
         PublishAnswer::StaleBase(head) => {
             // Kind 5 reports a head the candidate does not extend.
             if head.extended_by(request.candidate.seq, request.candidate.parent) {
-                return Err("stale head extended by the candidate");
+                return Err(Other("stale head extended by the candidate"));
             }
             PublishResponse::Conflict(CheckedConflict::StaleBase(head))
         }
@@ -176,15 +193,15 @@ pub(crate) fn check_answer(
                 .owned
                 .iter()
                 .find(|c| c.id == id)
-                .ok_or("binding not owned")?;
+                .ok_or(Other("binding not owned"))?;
             // Kind 6 binds the operation to another candidate.
             if owned.id == request.candidate.id {
-                return Err("binding names the submitted candidate");
+                return Err(Other("binding names the submitted candidate"));
             }
             if let Bound::Landed(receipt) = bound
                 && receipt.root_seq != owned.seq
             {
-                return Err("bound root sequence mismatch");
+                return Err(Other("bound root sequence mismatch"));
             }
             PublishResponse::Conflict(CheckedConflict::OperationBound(CheckedBound { bound }))
         }
@@ -197,7 +214,7 @@ pub(crate) fn check_answer(
         }
         PublishAnswer::EpochMismatch { epoch, head } => {
             if epoch == request.epoch {
-                return Err("unchanged mismatch epoch");
+                return Err(Other("unchanged mismatch epoch"));
             }
             PublishResponse::Conflict(CheckedConflict::EpochMismatch(epoch, head))
         }
@@ -205,6 +222,7 @@ pub(crate) fn check_answer(
     })
 }
 
+/// Checks the encoded answer's HTTP and request identities.
 fn checked_bytes(
     request: &PublishRequest,
     status: u16,
@@ -217,7 +235,13 @@ fn checked_bytes(
     if answer_tuple(answer) != (status, token) {
         return Err(backend(status, headers, "kind/status/token mismatch"));
     }
-    check_answer(request, answer).map_err(|reason| backend(status, headers, reason))
+    match check_answer(request, answer) {
+        Ok(checked) => Ok(checked),
+        Err(AnswerDisagreement::AlternateCandidate(_)) => {
+            Err(AuthorityError::AlternateCandidate(Box::new(answer)))
+        }
+        Err(AnswerDisagreement::Other(reason)) => Err(backend(status, headers, reason)),
+    }
 }
 
 /// Validate one complete authority answer without I/O. Simulation and HTTP

@@ -31,9 +31,13 @@ use std::{
 pub(super) enum Action {
     DecideAndLose,
     #[cfg(test)]
-    StoreVariantAndLose,
+    StoreVariantAndLose {
+        unknown_signer: bool,
+    },
     #[cfg(test)]
-    StoreVariantAndStale,
+    StoreVariantAndStale {
+        unknown_signer: bool,
+    },
     #[cfg(test)]
     StoreChainAndLose,
     QueueAndLose,
@@ -146,13 +150,14 @@ impl World {
         self.commit_writer = Some(initial.writer_uuid);
         Ok(())
     }
+    /// Records an event and checks the durable oracle state after it.
     pub(super) fn event(&mut self, event: String) {
+        let r = self.record();
         if event.starts_with("invoke ") {
             self.invocation += 1;
             self.oracle.begin_invocation(self.invocation);
         }
         self.events.push(event);
-        let r = self.record();
         let roots = self.sim.root_snapshot();
         self.violations
             .extend(self.oracle.check(r.as_ref(), &roots));
@@ -214,8 +219,11 @@ impl Journal {
                 1 => w.temporary = Some(bytes.clone()),
                 3 => w.canonical = w.temporary.take(),
                 4 => {
+                    let previous = w.record();
                     let canonical = w.canonical.clone();
                     w.durable.clone_from(&canonical);
+                    w.oracle
+                        .saved_phase(previous.as_ref().map(|record| &record.phase), &r.phase);
                 }
                 _ => {}
             }
@@ -493,14 +501,21 @@ fn plant_foreign(w: &mut World, r: &PublishRequest) -> Result<(), AuthorityError
     w.event(format!("foreign contender after empty probe {}", doc.seq));
     Ok(())
 }
+/// Plants the request with another slot or with its existing slots reversed.
 #[cfg(test)]
-fn plant_variant(w: &mut World, r: &PublishRequest) -> Result<(), AuthorityError> {
-    let mut doc = root::decode_root(r.candidate().bytes()).map_err(|_| AuthorityError::Elapsed)?;
-    doc.sigs.push(RootSig {
-        key_id: [99; 32],
-        sig: [0; 64],
-    });
-    let bytes = root::encode_root(&doc).map_err(|_| AuthorityError::Elapsed)?;
+fn plant_variant(
+    w: &mut World,
+    r: &PublishRequest,
+    unknown_signer: bool,
+) -> Result<(), AuthorityError> {
+    let doc = root::decode_root(r.candidate().bytes()).map_err(|_| AuthorityError::Elapsed)?;
+    let bytes = if unknown_signer {
+        let other = granary_store::crypto::SigningKey::from_seed(&[99; 32]).unwrap();
+        granary_store::testkit::cosign_root(r.candidate().bytes(), &other)
+    } else {
+        granary_store::testkit::resign_cosigned_root(r.candidate().bytes())
+    };
+    assert_ne!(bytes.as_slice(), r.candidate().bytes().as_ref());
     if !w.sim.admin().plant_root(&doc.volume, doc.seq, bytes) {
         return Err(AuthorityError::Elapsed);
     }
@@ -683,14 +698,14 @@ impl AuthorityTransport for Transport {
                     answer
                 }
                 #[cfg(test)]
-                Action::StoreVariantAndLose => {
+                Action::StoreVariantAndLose { unknown_signer } => {
                     let answer = engine(&mut w, r);
-                    plant_variant(&mut w, r)?;
+                    plant_variant(&mut w, r, unknown_signer)?;
                     classified(&mut w, r, answer)
                 }
                 #[cfg(test)]
-                Action::StoreVariantAndStale => {
-                    plant_variant(&mut w, r)?;
+                Action::StoreVariantAndStale { unknown_signer } => {
+                    plant_variant(&mut w, r, unknown_signer)?;
                     engine(&mut w, r)
                 }
                 #[cfg(test)]

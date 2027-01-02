@@ -15,6 +15,12 @@ fn boundary(runtime: &tokio::runtime::Runtime, fenced: bool) -> Fixture {
     let fixture = runtime.block_on(Fixture::new());
     fixture.create("local", b"sealed");
     runtime.block_on(authenticate_registration(&fixture));
+    fixture
+        .engine
+        .commit_cosigner
+        .lock()
+        .unwrap()
+        .replace(commit_cosigner());
     let lane = runtime
         .block_on(
             fixture
@@ -82,12 +88,7 @@ pub(super) fn published(record: &submission::Submission, variant: bool, foreign:
         bytes = signed(doc);
     }
     if variant {
-        let mut doc = granary_core::root::decode_root(&bytes).unwrap();
-        doc.sigs.push(RootSig {
-            key_id: [98; 32],
-            sig: [0; 64],
-        });
-        bytes = granary_core::root::encode_root(&doc).unwrap();
+        bytes = granary_store::testkit::resign_cosigned_root(&bytes);
     }
     bytes
 }
@@ -167,7 +168,7 @@ fn live_deferred_nonconflicting_boundary_probes_before_replay() {
     remote.post_listing_probe.arm();
     *remote.root_probe_fault.lock().unwrap() =
         Some(RootStoreError::Backend("proof read fixture".into()));
-    let keys = TrustedKeys::new([*SigningKey::from_seed(&[39; 32]).unwrap().public_key()]).unwrap();
+    let keys = trusted();
     let result = runtime.block_on(crate::settle_recovery_boundary(
         &mut local,
         remote.as_ref(),
@@ -229,7 +230,7 @@ fn acknowledged_resend_waits_for_live_deferred_classification() {
         .attempts;
     let events = super::super::selected::Events::default();
     let _guard = events.guard();
-    let keys = TrustedKeys::new([*SigningKey::from_seed(&[39; 32]).unwrap().public_key()]).unwrap();
+    let keys = trusted();
     let result = runtime.block_on(crate::settle_recovery_boundary(
         &mut local,
         remote.as_ref(),
@@ -402,10 +403,7 @@ fn archived_landing_refuses_without_changing_evidence() {
                         let sends = remote.authority.lock().unwrap().sends.len();
                         let events = super::super::selected::Events::default();
                         let _guard = events.guard();
-                        let keys = TrustedKeys::new([*SigningKey::from_seed(&[39; 32])
-                            .unwrap()
-                            .public_key()])
-                        .unwrap();
+                        let keys = trusted();
                         let result = runtime.block_on(crate::settle_recovery_boundary(
                             &mut local,
                             remote.as_ref(),
@@ -477,8 +475,7 @@ fn archived_finish_refuses_before_landed_append() {
         for archived in [None, Some(false), Some(true)] {
             let fixture = boundary(&runtime, fenced);
             let record = budget::saved(&fixture);
-            let keys = TrustedKeys::new([*SigningKey::from_seed(&[39; 32]).unwrap().public_key()])
-                .unwrap();
+            let keys = trusted();
             fixture
                 .remote
                 .published
@@ -626,8 +623,7 @@ fn recovery_command_stops_at_each_archived_refusal() {
                 .lock()
                 .unwrap()
                 .insert(record.candidates[0].seq, published(&record, false, true));
-            let keys = TrustedKeys::new([*SigningKey::from_seed(&[39; 32]).unwrap().public_key()])
-                .unwrap();
+            let keys = trusted();
             let outcome = runtime
                 .block_on(crate::probe_submission(
                     fixture.remote.as_ref(),
@@ -935,9 +931,7 @@ fn archived_deferred_answer_case(fences: &[bool], endings: &[&str]) {
                     );
                     let events = super::super::selected::Events::default();
                     let _guard = events.guard();
-                    let keys =
-                        TrustedKeys::new([*SigningKey::from_seed(&[39; 32]).unwrap().public_key()])
-                            .unwrap();
+                    let keys = trusted();
                     for (site, error) in read_faults(fenced, ending) {
                         let target = if site == "listing" {
                             &remote.listing_fault
